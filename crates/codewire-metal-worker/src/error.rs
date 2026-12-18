@@ -44,6 +44,24 @@ pub enum WorkerError {
     #[error("VMM confinement or launch failed: {0}")]
     Vmm(String),
 
+    #[error(
+        "stale migration epoch for VM {vm_id}: active epoch {active_epoch}, presented {presented_epoch}"
+    )]
+    StaleEpoch {
+        vm_id: String,
+        active_epoch: u64,
+        presented_epoch: u64,
+    },
+
+    #[error("epoch fencing violation: {0}")]
+    EpochFencingViolation(String),
+
+    #[error("overlay dataplane operation failed: {0}")]
+    Overlay(String),
+
+    #[error("live migration failed: {0}")]
+    Migration(String),
+
     #[error("filesystem I/O failed: {0}")]
     Io(#[from] io::Error),
 }
@@ -53,13 +71,18 @@ impl WorkerError {
         match self {
             Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::EpochFencingViolation(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::AlreadyExists(_) | Self::InvalidStateTransition { .. } => StatusCode::CONFLICT,
+            Self::AlreadyExists(_)
+            | Self::InvalidStateTransition { .. }
+            | Self::StaleEpoch { .. }
+            | Self::Migration(_) => StatusCode::CONFLICT,
             Self::CapacityExhausted(_) | Self::UidPoolExhausted => StatusCode::SERVICE_UNAVAILABLE,
             Self::Cgroup(_)
             | Self::Netns(_)
             | Self::Credentials(_)
             | Self::Vmm(_)
+            | Self::Overlay(_)
             | Self::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

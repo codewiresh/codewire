@@ -10,6 +10,10 @@ use axum::{Json, Router};
 use crate::credentials::constant_time_token_eq;
 use crate::error::WorkerError;
 use crate::manager::MetalVmManager;
+use crate::migration::{
+    AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse,
+    PrepareMigrationRequest, PrepareMigrationResponse, QuiesceAndFenceRequest, SourceFenceReceipt,
+};
 use crate::types::{AttestRequest, AttestResponse, CreateVmRequest, NodeCapacity, VmRecord};
 
 #[derive(Clone)]
@@ -29,6 +33,13 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/vms/{vm_id}/start", post(start_vm))
         .route("/v1/vms/{vm_id}/suspend", post(suspend_vm))
         .route("/v1/vms/{vm_id}/resume", post(resume_vm))
+        .route("/v1/vms/{vm_id}/migrate/prepare", post(prepare_migration))
+        .route(
+            "/v1/vms/{vm_id}/migrate/quiesce-and-fence",
+            post(quiesce_and_fence_migration),
+        )
+        .route("/v1/vms/{vm_id}/migrate/commit", post(commit_migration))
+        .route("/v1/vms/{vm_id}/migrate/abort", post(abort_migration))
         .route("/v1/attest", post(attest_vm))
         .with_state(state)
 }
@@ -139,4 +150,57 @@ async fn attest_vm(
 ) -> Result<Json<AttestResponse>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     Ok(Json(state.manager.attest_vm(&req)?))
+}
+
+async fn prepare_migration(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(mut req): Json<PrepareMigrationRequest>,
+) -> Result<(StatusCode, Json<PrepareMigrationResponse>), WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    if req.vm_id != vm_id {
+        return Err(WorkerError::InvalidRequest(format!(
+            "path vm_id {vm_id:?} does not match body vm_id {:?}",
+            req.vm_id
+        )));
+    }
+    req.vm_id = vm_id;
+    let resp = state.manager.prepare_migration_target(req).await?;
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+async fn quiesce_and_fence_migration(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<QuiesceAndFenceRequest>,
+) -> Result<Json<SourceFenceReceipt>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(
+        state.manager.quiesce_and_fence_source(&vm_id, req).await?,
+    ))
+}
+
+async fn commit_migration(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<CommitMigrationRequest>,
+) -> Result<Json<CommitMigrationResponse>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(
+        state.manager.commit_migration_target(&vm_id, req).await?,
+    ))
+}
+
+async fn abort_migration(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<AbortMigrationRequest>,
+) -> Result<StatusCode, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    state.manager.abort_migration_target(&vm_id, req).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

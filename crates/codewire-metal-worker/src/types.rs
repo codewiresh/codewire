@@ -1,7 +1,11 @@
 //! Wire protocol and domain types for `cw-metal-worker` and `MetalDriver` (#8109).
 
+use std::net::Ipv4Addr;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::migration::INITIAL_MIGRATION_EPOCH;
 
 /// Lifecycle phase of a VM supervised by `cw-metal-worker`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +14,8 @@ pub enum VmPhase {
     Creating,
     Running,
     Paused,
+    Migrating,
+    Fenced,
     Stopped,
     Terminated,
 }
@@ -20,6 +26,8 @@ impl VmPhase {
             Self::Creating => "creating",
             Self::Running => "running",
             Self::Paused => "paused",
+            Self::Migrating => "migrating",
+            Self::Fenced => "fenced",
             Self::Stopped => "stopped",
             Self::Terminated => "terminated",
         }
@@ -79,6 +87,15 @@ pub struct CreateVmRequest {
     /// Optional workspace image digest pinned for trust evidence.
     #[serde(default)]
     pub image_digest: Option<String>,
+    /// Optional stable tenant-scoped virtual IP assigned on the overlay.
+    #[serde(default)]
+    pub virtual_ip: Option<Ipv4Addr>,
+    /// Optional 24-bit Geneve tenant VNI; derived from `organization_id` if omitted.
+    #[serde(default)]
+    pub tenant_vni: Option<u32>,
+    /// Optional initial migration epoch; defaults to `1`.
+    #[serde(default)]
+    pub migration_epoch: Option<u64>,
 }
 
 impl std::fmt::Debug for CreateVmRequest {
@@ -94,6 +111,9 @@ impl std::fmt::Debug for CreateVmRequest {
             .field("daemon_token", &"[REDACTED]")
             .field("egress_token", &"[REDACTED]")
             .field("image_digest", &self.image_digest)
+            .field("virtual_ip", &self.virtual_ip)
+            .field("tenant_vni", &self.tenant_vni)
+            .field("migration_epoch", &self.migration_epoch)
             .finish()
     }
 }
@@ -116,6 +136,14 @@ pub struct VmRecord {
     pub cgroup_path: String,
     pub netns_name: String,
     pub guest_ip: String,
+    /// Stable tenant-scoped virtual IP on the eBPF/Geneve overlay that never
+    /// changes across live migrations.
+    pub virtual_ip: Ipv4Addr,
+    /// 24-bit Geneve Virtual Network Identifier scoped to `organization_id`.
+    pub tenant_vni: u32,
+    /// Monotonically increasing cryptographic migration epoch (`1` on create).
+    #[serde(default = "default_migration_epoch")]
+    pub migration_epoch: u64,
     pub daemon_addr: String,
     pub ssh_addr: String,
     /// Unconditionally `true`: `cw-metal-worker` standardizes on `shared=off`.
@@ -126,6 +154,10 @@ pub struct VmRecord {
     pub image_digest: Option<String>,
     pub created_at: DateTime<Utc>,
     pub stopped_at: Option<DateTime<Utc>>,
+}
+
+fn default_migration_epoch() -> u64 {
+    INITIAL_MIGRATION_EPOCH
 }
 
 /// Node capacity and security posture reported by `GET /v1/capacity`.
@@ -207,6 +239,9 @@ mod tests {
             daemon_token: "super-secret-daemon-token".into(),
             egress_token: "super-secret-egress-token".into(),
             image_digest: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
         };
         let create_dbg = format!("{create:?}");
         assert!(!create_dbg.contains("super-secret-daemon-token"));

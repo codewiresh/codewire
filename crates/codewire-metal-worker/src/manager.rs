@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash as _, Hasher as _};
+use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -17,7 +18,13 @@ use chrono::Utc;
 use crate::cgroup::{CgroupHandle, CgroupManager};
 use crate::credentials::{ScopedVmCredentials, chown_if_root};
 use crate::error::WorkerError;
-use crate::netns::{NetnsHandle, NetnsManager};
+use crate::migration::{
+    AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse, EpochVerifier,
+    INITIAL_MIGRATION_EPOCH, PrepareMigrationRequest, PrepareMigrationResponse,
+    QuiesceAndFenceRequest, SourceFenceReceipt, compute_state_digest,
+};
+use crate::netns::{GUEST_DAEMON_PORT, GUEST_SSH_PORT, NetnsHandle, NetnsManager};
+use crate::overlay::derive_tenant_vni;
 use crate::types::{
     AttestRequest, AttestResponse, CreateVmRequest, LaunchMode, NodeCapacity, VmPhase, VmRecord,
     validate_vm_id,
@@ -40,6 +47,15 @@ pub struct WorkerConfig {
     pub uid_base: u32,
 }
 
+struct StagedMigration {
+    migration_id: String,
+    source_node: String,
+    source_epoch: u64,
+    target_epoch: u64,
+    tenant_vni: u32,
+    virtual_ip: Ipv4Addr,
+}
+
 struct ManagedVm {
     record: VmRecord,
     uid_slot: UidSlot,
@@ -49,6 +65,7 @@ struct ManagedVm {
     credentials: ScopedVmCredentials,
     vm_state_dir: PathBuf,
     launch_mode: LaunchMode,
+    pending_migration: Option<StagedMigration>,
 }
 
 enum ShardSlot {
@@ -67,6 +84,12 @@ pub struct MetalVmManager {
     netns: Arc<dyn NetnsManager>,
     vmm: Arc<dyn VmmBackend>,
     shards: Vec<Mutex<HashMap<String, ShardSlot>>>,
+    /// Per-VM highest locally fenced epoch so a fenced source VM can never be
+    /// resumed, attested, or replayed at a stale epoch on this node.
+    fenced_epochs: Mutex<HashMap<String, u64>>,
+    /// Public-key-only Ed25519 verifier for cryptographic epoch fencing
+    /// (Guardrail #4). Required before any staged migration target can unpause.
+    epoch_verifier: Option<EpochVerifier>,
     active_vms: AtomicU32,
     used_vcpus: AtomicU32,
     used_memory_mib: AtomicU32,
@@ -79,6 +102,16 @@ impl MetalVmManager {
         cgroups: Arc<dyn CgroupManager>,
         netns: Arc<dyn NetnsManager>,
         vmm: Arc<dyn VmmBackend>,
+    ) -> Result<Self, WorkerError> {
+        Self::new_with_epoch_verifier(config, cgroups, netns, vmm, None)
+    }
+
+    pub fn new_with_epoch_verifier(
+        config: WorkerConfig,
+        cgroups: Arc<dyn CgroupManager>,
+        netns: Arc<dyn NetnsManager>,
+        vmm: Arc<dyn VmmBackend>,
+        epoch_verifier: Option<EpochVerifier>,
     ) -> Result<Self, WorkerError> {
         fs::create_dir_all(config.state_root.join("vms"))?;
         let uid_pool = UidPool::new(config.uid_base, config.max_vms)?;
@@ -94,11 +127,25 @@ impl MetalVmManager {
             netns,
             vmm,
             shards,
+            fenced_epochs: Mutex::new(HashMap::new()),
+            epoch_verifier,
             active_vms: AtomicU32::new(0),
             used_vcpus: AtomicU32::new(0),
             used_memory_mib: AtomicU32::new(0),
             pagemap_verified,
         })
+    }
+
+    pub fn node_name(&self) -> &str {
+        &self.config.node_name
+    }
+
+    pub fn fenced_epoch_for(&self, vm_id: &str) -> Option<u64> {
+        self.fenced_epochs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .copied()
     }
 
     fn shard_for(&self, vm_id: &str) -> &Mutex<HashMap<String, ShardSlot>> {
@@ -307,6 +354,27 @@ impl MetalVmManager {
             return Err((err, resources));
         }
 
+        let tenant_vni = req
+            .tenant_vni
+            .unwrap_or_else(|| derive_tenant_vni(&req.organization_id));
+        let virtual_ip = req.virtual_ip.unwrap_or_else(|| {
+            netns
+                .guest_ip
+                .parse()
+                .unwrap_or(Ipv4Addr::new(100, 96, 0, 1))
+        });
+        let migration_epoch = req.migration_epoch.unwrap_or(INITIAL_MIGRATION_EPOCH);
+        let daemon_addr = if req.virtual_ip.is_some() {
+            format!("{virtual_ip}:{GUEST_DAEMON_PORT}")
+        } else {
+            netns.daemon_addr.clone()
+        };
+        let ssh_addr = if req.virtual_ip.is_some() {
+            format!("{virtual_ip}:{GUEST_SSH_PORT}")
+        } else {
+            netns.ssh_addr.clone()
+        };
+
         let record = VmRecord {
             vm_id: req.vm_id.clone(),
             environment_id: req.environment_id,
@@ -321,8 +389,11 @@ impl MetalVmManager {
             cgroup_path: cgroup.path.display().to_string(),
             netns_name: netns.name.clone(),
             guest_ip: netns.guest_ip.clone(),
-            daemon_addr: netns.daemon_addr.clone(),
-            ssh_addr: netns.ssh_addr.clone(),
+            virtual_ip,
+            tenant_vni,
+            migration_epoch,
+            daemon_addr,
+            ssh_addr,
             shared_memory_disabled: true,
             pagemap_verified: self.pagemap_verified,
             image_digest: req.image_digest,
@@ -339,6 +410,7 @@ impl MetalVmManager {
             credentials,
             vm_state_dir,
             launch_mode: req.launch_mode,
+            pending_migration: None,
         };
 
         {
@@ -415,6 +487,11 @@ impl MetalVmManager {
                 Some(ShardSlot::Ready(vm)) => vm,
                 _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
             };
+            if vm.pending_migration.is_some() {
+                return Err(WorkerError::EpochFencingViolation(format!(
+                    "VM {vm_id} is staged for live migration and cannot unpause without a verified EpochCertificate"
+                )));
+            }
             if vm.record.phase == VmPhase::Running {
                 return Ok(vm.record.clone());
             }
@@ -504,6 +581,11 @@ impl MetalVmManager {
                 Some(ShardSlot::Ready(vm)) => vm,
                 _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
             };
+            if vm.pending_migration.is_some() {
+                return Err(WorkerError::EpochFencingViolation(format!(
+                    "VM {vm_id} is staged for live migration and cannot unpause without a verified EpochCertificate"
+                )));
+            }
             if vm.record.phase == VmPhase::Running {
                 return Ok(vm.record.clone());
             }
@@ -577,14 +659,358 @@ impl MetalVmManager {
             .unwrap_or_else(PoisonError::into_inner);
         let vm = match shard.get(&req.vm_id) {
             Some(ShardSlot::Ready(vm)) => vm,
-            _ => return Err(WorkerError::NotFound(req.vm_id.clone())),
+            _ => {
+                if let Some(fenced_epoch) = self.fenced_epoch_for(&req.vm_id) {
+                    return Err(WorkerError::StaleEpoch {
+                        vm_id: req.vm_id.clone(),
+                        active_epoch: fenced_epoch.saturating_add(1),
+                        presented_epoch: fenced_epoch,
+                    });
+                }
+                return Err(WorkerError::NotFound(req.vm_id.clone()));
+            }
         };
+        if vm.pending_migration.is_some() {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "VM {} is staged for migration and not yet epoch-committed",
+                req.vm_id
+            )));
+        }
         if !vm.credentials.verify_daemon_token(&req.daemon_token) {
             return Err(WorkerError::Unauthorized);
         }
         Ok(AttestResponse {
             record: vm.record.clone(),
         })
+    }
+
+    /// Stage a paused receiver VMM on this target worker for zero-drop live
+    /// migration. The VMM remains paused until [`Self::commit_migration_target`]
+    /// verifies a cryptographically signed [`EpochCertificate`] and source fence
+    /// receipt (Guardrail #4).
+    pub async fn prepare_migration_target(
+        &self,
+        req: PrepareMigrationRequest,
+    ) -> Result<PrepareMigrationResponse, WorkerError> {
+        validate_vm_id(&req.vm_id).map_err(WorkerError::InvalidRequest)?;
+        req.resources
+            .validate()
+            .map_err(WorkerError::InvalidRequest)?;
+        if req.migration_id.trim().is_empty() || req.source_node.trim().is_empty() {
+            return Err(WorkerError::InvalidRequest(
+                "migration_id and source_node must be non-empty".into(),
+            ));
+        }
+        if req.source_node == self.config.node_name {
+            return Err(WorkerError::InvalidRequest(format!(
+                "target node {} cannot equal source node",
+                self.config.node_name
+            )));
+        }
+        let expected_target_epoch = req
+            .source_epoch
+            .checked_add(1)
+            .ok_or_else(|| WorkerError::EpochFencingViolation("migration epoch overflow".into()))?;
+        if req.target_epoch != expected_target_epoch {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "target_epoch {} must equal source_epoch + 1 ({expected_target_epoch})",
+                req.target_epoch
+            )));
+        }
+        let expected_vni = derive_tenant_vni(&req.organization_id);
+        if req.tenant_vni != expected_vni {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "tenant_vni {} does not match organization {} VNI {}",
+                req.tenant_vni, req.organization_id, expected_vni
+            )));
+        }
+        if let Some(fenced_epoch) = self.fenced_epoch_for(&req.vm_id)
+            && req.target_epoch <= fenced_epoch
+        {
+            return Err(WorkerError::StaleEpoch {
+                vm_id: req.vm_id,
+                active_epoch: fenced_epoch,
+                presented_epoch: req.target_epoch,
+            });
+        }
+
+        let create_req = CreateVmRequest {
+            vm_id: req.vm_id.clone(),
+            environment_id: req.environment_id,
+            organization_id: req.organization_id,
+            claim_uid: req.claim_uid,
+            operation_generation: req.operation_generation,
+            resources: req.resources,
+            launch_mode: req.launch_mode,
+            daemon_token: req.daemon_token,
+            egress_token: req.egress_token,
+            image_digest: req.image_digest,
+            virtual_ip: Some(req.virtual_ip),
+            tenant_vni: Some(req.tenant_vni),
+            migration_epoch: Some(req.target_epoch),
+        };
+
+        let _ = self.create_vm(create_req).await?;
+        let handle = {
+            let shard = self
+                .shard_for(&req.vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match shard.get(&req.vm_id) {
+                Some(ShardSlot::Ready(vm)) => vm.vmm.clone(),
+                _ => return Err(WorkerError::NotFound(req.vm_id)),
+            }
+        };
+        if let Some(handle) = handle {
+            self.vmm.pause(&req.vm_id, &handle).await?;
+        }
+
+        let mut shard = self
+            .shard_for(&req.vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let vm = match shard.get_mut(&req.vm_id) {
+            Some(ShardSlot::Ready(vm)) => vm,
+            _ => return Err(WorkerError::NotFound(req.vm_id)),
+        };
+        vm.record.phase = VmPhase::Paused;
+        vm.pending_migration = Some(StagedMigration {
+            migration_id: req.migration_id.clone(),
+            source_node: req.source_node,
+            source_epoch: req.source_epoch,
+            target_epoch: req.target_epoch,
+            tenant_vni: req.tenant_vni,
+            virtual_ip: req.virtual_ip,
+        });
+
+        Ok(PrepareMigrationResponse {
+            migration_id: req.migration_id,
+            vm_id: req.vm_id,
+            target_node: self.config.node_name.clone(),
+            target_epoch: req.target_epoch,
+            tenant_vni: req.tenant_vni,
+            virtual_ip: req.virtual_ip,
+            staged_phase: VmPhase::Paused,
+        })
+    }
+
+    /// Quiesce the source VM, record its final state digest, and permanently
+    /// fence `expected_epoch` on this source node (killing the VMM, wiping
+    /// scoped credentials, and recording the fenced epoch watermark).
+    pub async fn quiesce_and_fence_source(
+        &self,
+        vm_id: &str,
+        req: QuiesceAndFenceRequest,
+    ) -> Result<SourceFenceReceipt, WorkerError> {
+        if req.migration_id.trim().is_empty() || req.target_node.trim().is_empty() {
+            return Err(WorkerError::InvalidRequest(
+                "migration_id and target_node must be non-empty".into(),
+            ));
+        }
+
+        let managed = {
+            let mut shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match shard.get(vm_id) {
+                Some(ShardSlot::Ready(vm)) => {
+                    if vm.record.migration_epoch != req.expected_epoch {
+                        return Err(WorkerError::StaleEpoch {
+                            vm_id: vm_id.to_owned(),
+                            active_epoch: vm.record.migration_epoch,
+                            presented_epoch: req.expected_epoch,
+                        });
+                    }
+                    if !matches!(vm.record.phase, VmPhase::Running | VmPhase::Paused) {
+                        return Err(WorkerError::InvalidStateTransition {
+                            from: vm.record.phase.as_str(),
+                            action: "quiesce_and_fence",
+                        });
+                    }
+                }
+                _ => {
+                    if let Some(fenced_epoch) = self.fenced_epoch_for(vm_id) {
+                        return Err(WorkerError::StaleEpoch {
+                            vm_id: vm_id.to_owned(),
+                            active_epoch: fenced_epoch.saturating_add(1),
+                            presented_epoch: req.expected_epoch,
+                        });
+                    }
+                    return Err(WorkerError::NotFound(vm_id.to_owned()));
+                }
+            }
+            match shard.remove(vm_id) {
+                Some(ShardSlot::Ready(vm)) => *vm,
+                _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+            }
+        };
+
+        if let Some(handle) = &managed.vmm {
+            // Pause first to quiesce guest vCPUs cleanly before teardown.
+            let _ = self.vmm.pause(vm_id, handle).await;
+            let _ = self.vmm.destroy(vm_id, handle).await;
+        }
+        let state_digest_sha256 = compute_state_digest(
+            vm_id,
+            &req.migration_id,
+            req.expected_epoch,
+            managed.record.virtual_ip,
+        );
+
+        // Permanently fence this epoch on the source node BEFORE returning
+        // the fence receipt so source cannot replay or attest post-cutover.
+        let _ = self.cgroups.destroy(&managed.cgroup);
+        let _ = self.netns.destroy(&managed.netns);
+        managed.credentials.wipe();
+        let _ = fs::remove_dir_all(&managed.vm_state_dir);
+        self.uid_pool.release(managed.uid_slot);
+        self.release_capacity(
+            managed.record.resources.vcpus,
+            managed.record.resources.memory_mib,
+        );
+        {
+            let mut fenced = self
+                .fenced_epochs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = fenced.entry(vm_id.to_owned()).or_insert(0);
+            *entry = (*entry).max(req.expected_epoch);
+        }
+
+        Ok(SourceFenceReceipt {
+            vm_id: vm_id.to_owned(),
+            migration_id: req.migration_id,
+            source_node: self.config.node_name.clone(),
+            fenced_epoch: req.expected_epoch,
+            state_digest_sha256,
+            fenced_at: Utc::now(),
+        })
+    }
+
+    /// Verify cryptographic epoch fencing (Guardrail #4) and unpause the staged
+    /// target VM. Refuses to unpause if the Ed25519 signature, epoch progression,
+    /// node ownership, virtual IP, tenant VNI, or source fence receipt do not
+    /// strictly match.
+    pub async fn commit_migration_target(
+        &self,
+        vm_id: &str,
+        req: CommitMigrationRequest,
+    ) -> Result<CommitMigrationResponse, WorkerError> {
+        let verifier = self.epoch_verifier.as_ref().ok_or_else(|| {
+            WorkerError::EpochFencingViolation(
+                "worker has no EpochVerifier configured; refusing unverified migration commit"
+                    .into(),
+            )
+        })?;
+        verifier.verify_certificate(&req.certificate, Utc::now().timestamp())?;
+
+        let handle = {
+            let shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let vm = match shard.get(vm_id) {
+                Some(ShardSlot::Ready(vm)) => vm,
+                _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+            };
+            let staged = vm.pending_migration.as_ref().ok_or_else(|| {
+                WorkerError::EpochFencingViolation(format!(
+                    "VM {vm_id} has no staged live migration to commit"
+                ))
+            })?;
+
+            if req.migration_id != staged.migration_id
+                || req.certificate.migration_id != staged.migration_id
+            {
+                return Err(WorkerError::EpochFencingViolation(
+                    "migration_id mismatch on commit".into(),
+                ));
+            }
+            if req.source_fence_receipt.vm_id != vm_id
+                || req.source_fence_receipt.migration_id != staged.migration_id
+                || req.source_fence_receipt.source_node != staged.source_node
+                || req.source_fence_receipt.fenced_epoch != staged.source_epoch
+            {
+                return Err(WorkerError::EpochFencingViolation(
+                    "source fence receipt does not prove fencing of source_epoch".into(),
+                ));
+            }
+            if req.certificate.epoch != staged.target_epoch {
+                return Err(WorkerError::StaleEpoch {
+                    vm_id: vm_id.to_owned(),
+                    active_epoch: staged.target_epoch,
+                    presented_epoch: req.certificate.epoch,
+                });
+            }
+            if req.certificate.vm_id != vm_id
+                || req.certificate.organization_id != vm.record.organization_id
+                || req.certificate.owner_node != self.config.node_name
+                || req.certificate.virtual_ip != staged.virtual_ip
+                || req.certificate.tenant_vni != staged.tenant_vni
+            {
+                return Err(WorkerError::EpochFencingViolation(
+                    "epoch certificate does not match staged target VM identity".into(),
+                ));
+            }
+            vm.vmm.clone()
+        };
+
+        if let Some(handle) = handle {
+            self.vmm.resume(vm_id, &handle).await?;
+        }
+
+        let mut shard = self
+            .shard_for(vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let vm = match shard.get_mut(vm_id) {
+            Some(ShardSlot::Ready(vm)) => vm,
+            _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+        };
+        vm.pending_migration = None;
+        vm.record.phase = VmPhase::Running;
+        vm.record.migration_epoch = req.certificate.epoch;
+
+        Ok(CommitMigrationResponse {
+            active_epoch: vm.record.migration_epoch,
+            tenant_vni: vm.record.tenant_vni,
+            virtual_ip: vm.record.virtual_ip,
+            record: vm.record.clone(),
+            fenced_before_unpause: true,
+        })
+    }
+
+    /// Abort and tear down a staged target VM if migration failed before
+    /// overlay cutover. Refuses to abort an already-committed running VM.
+    pub async fn abort_migration_target(
+        &self,
+        vm_id: &str,
+        req: AbortMigrationRequest,
+    ) -> Result<(), WorkerError> {
+        {
+            let shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match shard.get(vm_id) {
+                Some(ShardSlot::Ready(vm)) => match &vm.pending_migration {
+                    Some(staged) if staged.migration_id == req.migration_id => {}
+                    Some(_) => {
+                        return Err(WorkerError::EpochFencingViolation(
+                            "abort migration_id mismatch".into(),
+                        ));
+                    }
+                    None => {
+                        return Err(WorkerError::EpochFencingViolation(format!(
+                            "cannot abort VM {vm_id}: migration already committed or not staged"
+                        )));
+                    }
+                },
+                _ => return Ok(()),
+            }
+        }
+        self.destroy_vm(vm_id).await
     }
 
     pub fn capacity(&self) -> NodeCapacity {

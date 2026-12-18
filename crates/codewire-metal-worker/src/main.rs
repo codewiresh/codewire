@@ -8,6 +8,7 @@ use anyhow::Context as _;
 use clap::Parser;
 use codewire_metal_worker::cgroup::LinuxCgroupV2Manager;
 use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
+use codewire_metal_worker::migration::EpochVerifier;
 use codewire_metal_worker::netns::LinuxNetnsManager;
 use codewire_metal_worker::server::{ServerState, build_router};
 use codewire_metal_worker::uid_pool::DEFAULT_UID_BASE;
@@ -56,6 +57,11 @@ struct Cli {
     /// Shared bearer token authenticating `MetalDriver` control-plane calls.
     #[arg(long)]
     auth_token: Option<String>,
+
+    /// Optional hex-encoded Ed25519 public key used to verify `EpochCertificate`s
+    /// before unpausing a live-migrated target VM (Guardrail #4).
+    #[arg(long)]
+    epoch_verifier_pubkey: Option<String>,
 }
 
 impl std::fmt::Debug for Cli {
@@ -77,6 +83,7 @@ impl std::fmt::Debug for Cli {
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("epoch_verifier_pubkey", &self.epoch_verifier_pubkey)
             .finish()
     }
 }
@@ -189,11 +196,26 @@ async fn main() -> anyhow::Result<()> {
         uid_base,
     };
 
+    let epoch_verifier_pubkey = env_or(
+        cli.epoch_verifier_pubkey,
+        "CW_METAL_EPOCH_VERIFIER_PUBKEY",
+        String::new(),
+        |s| Ok(s.to_owned()),
+    )?;
+    let epoch_verifier = if epoch_verifier_pubkey.trim().is_empty() {
+        None
+    } else {
+        Some(
+            EpochVerifier::from_public_key_hex(epoch_verifier_pubkey.trim())
+                .context("parse CW_METAL_EPOCH_VERIFIER_PUBKEY")?,
+        )
+    };
+
     let cgroups = Arc::new(LinuxCgroupV2Manager::new(cgroup_root));
     let netns = Arc::new(LinuxNetnsManager::new(netns_dir));
     let vmm = Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary));
     let manager = Arc::new(
-        MetalVmManager::new(config, cgroups, netns, vmm)
+        MetalVmManager::new_with_epoch_verifier(config, cgroups, netns, vmm, epoch_verifier)
             .context("initialize cw-metal-worker VM manager")?,
     );
     let capacity = manager.capacity();

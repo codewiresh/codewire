@@ -12,6 +12,10 @@ use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
 use async_trait::async_trait;
+use codewire_metal_worker::migration::{EpochAuthority, INITIAL_MIGRATION_EPOCH};
+use codewire_metal_worker::overlay::{
+    InMemoryOverlayDataplane, OverlayDataplane, VirtualIpAllocator, derive_tenant_vni,
+};
 use codewire_metal_worker::types::{
     AttestRequest, AttestResponse, CreateVmRequest, LaunchMode, NodeCapacity, VmPhase, VmRecord,
     VmResources,
@@ -39,6 +43,9 @@ use crate::sandbox::template::{
     validate_managed_runtime_profile,
 };
 use crate::sandbox::{ClaimOpts, claim_name};
+
+mod migration;
+pub use migration::LiveMigrationReceipt;
 
 #[cfg(test)]
 mod tests;
@@ -86,10 +93,26 @@ pub struct MetalDriver {
     /// Maps `vm_id` -> endpoint index so observe/stop/destroy hit the owning
     /// node in one round trip.
     placement_index: Mutex<HashMap<String, usize>>,
+    /// Control-plane Ed25519 epoch authority for Guardrail #4 migration fencing.
+    epoch_authority: EpochAuthority,
+    /// Stable tenant-scoped virtual IP allocator (`100.96.0.0/12`).
+    vip_allocator: VirtualIpAllocator,
+    /// eBPF-ready tenant-scoped overlay routing table.
+    overlay: Arc<dyn OverlayDataplane>,
 }
 
 impl MetalDriver {
     pub fn new(config: MetalDriverConfig) -> anyhow::Result<Self> {
+        let authority = EpochAuthority::generate();
+        let overlay = Arc::new(InMemoryOverlayDataplane::new(authority.verifier()));
+        Self::new_with_overlay(config, authority, overlay)
+    }
+
+    pub fn new_with_overlay(
+        config: MetalDriverConfig,
+        epoch_authority: EpochAuthority,
+        overlay: Arc<dyn OverlayDataplane>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             !config.endpoints.is_empty(),
             "MetalDriver requires at least one cw-metal-worker endpoint"
@@ -107,6 +130,9 @@ impl MetalDriver {
             config,
             next_endpoint: AtomicUsize::new(0),
             placement_index: Mutex::new(HashMap::new()),
+            epoch_authority,
+            vip_allocator: VirtualIpAllocator::default(),
+            overlay,
         })
     }
 
@@ -269,8 +295,8 @@ impl MetalDriver {
     fn record_to_member(placement: &Placement, rec: &VmRecord) -> RuntimeMember {
         let phase = match rec.phase {
             VmPhase::Creating => MemberPhase::Pending,
-            VmPhase::Running | VmPhase::Paused => MemberPhase::Running,
-            VmPhase::Stopped | VmPhase::Terminated => MemberPhase::Terminated,
+            VmPhase::Running | VmPhase::Paused | VmPhase::Migrating => MemberPhase::Running,
+            VmPhase::Stopped | VmPhase::Fenced | VmPhase::Terminated => MemberPhase::Terminated,
         };
         let cpu_millicores =
             i32::try_from(rec.resources.vcpus.saturating_mul(1_000)).unwrap_or(i32::MAX);
@@ -313,11 +339,11 @@ impl MetalDriver {
             rec.organization_id.clone(),
         );
         let phase_str = match rec.phase {
-            VmPhase::Running => "Running",
+            VmPhase::Running | VmPhase::Paused | VmPhase::Migrating => "Running",
             VmPhase::Creating => "Pending",
-            VmPhase::Paused => "Running",
-            VmPhase::Stopped | VmPhase::Terminated => "Succeeded",
+            VmPhase::Stopped | VmPhase::Fenced | VmPhase::Terminated => "Succeeded",
         };
+        let stable_ip = rec.virtual_ip.to_string();
         MemberFacts {
             name: Some(rec.vm_id.clone()),
             namespace: Some(placement.namespace.clone()),
@@ -336,8 +362,8 @@ impl MetalDriver {
                 .as_ref()
                 .map(|digest| vec![("workspace".to_owned(), digest.clone())])
                 .unwrap_or_default(),
-            ip: rec.guest_ip.clone(),
-            ips: vec![rec.guest_ip.clone()],
+            ip: stable_ip.clone(),
+            ips: vec![stable_ip],
             phase: Some(phase_str.to_owned()),
             node_name: Some(rec.node_name.clone()),
             spec_json: serde_json::json!({
@@ -348,6 +374,8 @@ impl MetalDriver {
                 "gid": rec.gid,
                 "cgroupPath": rec.cgroup_path,
                 "netnsName": rec.netns_name,
+                "tenantVni": rec.tenant_vni,
+                "migrationEpoch": rec.migration_epoch,
             }),
         }
     }
@@ -435,6 +463,11 @@ impl RuntimeClaims for MetalDriver {
             },
             None => LaunchMode::ColdBoot,
         };
+        let tenant_vni = derive_tenant_vni(&claim.org_id);
+        let virtual_ip = self
+            .vip_allocator
+            .allocate(tenant_vni)
+            .context("allocate stable tenant-scoped virtual IP")?;
         let req = CreateVmRequest {
             vm_id: vm_id.clone(),
             environment_id: claim.environment_id.clone(),
@@ -450,6 +483,9 @@ impl RuntimeClaims for MetalDriver {
             daemon_token: Uuid::new_v4().to_string(),
             egress_token: Uuid::new_v4().to_string(),
             image_digest: None,
+            virtual_ip: Some(virtual_ip),
+            tenant_vni: Some(tenant_vni),
+            migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
         };
 
         let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
@@ -467,6 +503,7 @@ impl RuntimeClaims for MetalDriver {
             .await
             .with_context(|| format!("decode {url}"))?;
 
+        self.register_initial_overlay_route(&record, idx)?;
         self.record_vm_endpoint(&record.vm_id, idx);
         Ok(ClaimCreated {
             claim: ClaimRef {
@@ -538,7 +575,7 @@ impl RuntimeLifecycle for MetalDriver {
             node_name: rec.node_name,
             pod_name: rec.vm_id,
             pod_uid: rec.claim_uid,
-            pod_ip: rec.guest_ip,
+            pod_ip: rec.virtual_ip.to_string(),
             pod_timeline: PodStartTimeline::default(),
             workspace_pvc_name: String::new(),
             launch_type: "metal-v2".into(),
@@ -650,7 +687,7 @@ impl RuntimeLifecycle for MetalDriver {
         } else {
             teardown.known_member.to_owned()
         };
-        if let Some((idx, _)) = self.find_vm(&vm_id).await? {
+        if let Some((idx, rec)) = self.find_vm(&vm_id).await? {
             let ep = &self.config.endpoints[idx];
             let url = format!("{}/v1/vms/{vm_id}", ep.base_url.trim_end_matches('/'));
             self.client
@@ -661,6 +698,7 @@ impl RuntimeLifecycle for MetalDriver {
                 .with_context(|| format!("DELETE {url}"))?
                 .error_for_status()
                 .with_context(|| format!("DELETE {url} status"))?;
+            self.remove_overlay_route_for_vm(&rec);
         }
         self.forget_vm_endpoint(&vm_id);
         Ok(())
@@ -1258,7 +1296,7 @@ impl RuntimeAccess for MetalDriver {
         Some(MemberEvidence {
             runtime: Some(RUNTIME_PROFILE_METAL_V2.to_owned()),
             host: Some(rec.node_name),
-            address: Some(rec.guest_ip),
+            address: Some(rec.virtual_ip.to_string()),
             workspace_image_id: rec.image_digest,
             ..MemberEvidence::default()
         })
@@ -1274,7 +1312,7 @@ impl RuntimeAccess for MetalDriver {
             .find_vm(&vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
-        Ok(rec.guest_ip)
+        Ok(rec.virtual_ip.to_string())
     }
 
     async fn claim_member_address(
@@ -1286,7 +1324,7 @@ impl RuntimeAccess for MetalDriver {
             .find_vm(claim_name)
             .await?
             .ok_or_else(|| anyhow!("metal VM {claim_name} not found"))?;
-        Ok(rec.guest_ip)
+        Ok(rec.virtual_ip.to_string())
     }
 
     async fn ensure_access(
