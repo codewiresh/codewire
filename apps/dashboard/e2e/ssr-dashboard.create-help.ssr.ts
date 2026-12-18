@@ -283,3 +283,32 @@ test("Create section headings read like field labels in dark and light mode", { 
     }
   }
 });
+
+test("field help ignores synthetic hover under a stationary click point", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+  await page.goto(`${origin}/reference/fixtures/create-sandbox.html`);
+
+  const trigger = page.locator("#fixture-ttl-help-trigger");
+  const help = page.locator("#fixture-ttl-help");
+  const box = (await trigger.boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+
+  // Simulate a screen swap that places a help trigger directly beneath the
+  // cursor that just clicked a section button, without any pointer movement.
+  await trigger.evaluate((node, coords) => {
+    node.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerType: "mouse", clientX: coords.x, clientY: coords.y }));
+    node.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse", clientX: coords.x, clientY: coords.y }));
+  }, { x, y });
+  await expect(help).toBeHidden();
+
+  // Moving the pointer to a distinct position re-enables hover help as usual.
+  if ((page.viewportSize()?.width || 0) > 672) {
+    await page.mouse.move(Math.max(1, x - 20), Math.max(1, y - 20));
+    await trigger.hover();
+    await expect(help).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(help).toBeHidden();
+  }
+});

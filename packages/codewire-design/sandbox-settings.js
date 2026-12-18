@@ -679,6 +679,7 @@
       if (key === current) return;
       if (!previous) history.push({ key: current, trigger, scroll: body.scrollTop });
       resize?.cancel();
+      for (const help of panel.querySelectorAll("[data-field-help-popover]:popover-open")) help.hidePopover();
       const before = panel.getBoundingClientRect().height;
       current = key;
       editingCustomImage = false;

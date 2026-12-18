@@ -413,6 +413,20 @@ function cwT(key) {
   window.addEventListener("pageshow", () => {
     addCreditForms().forEach(restoreAddCreditForm);
   });
+  // Ignore synthetic pointerover on a help trigger that slides under a stationary
+  // cursor right after a click (e.g. a Create Sandbox drill-in transition) until
+  // the pointer actually moves away from the click point.
+  let fieldHelpPointerSuppressedAt = null;
+  const fieldHelpMovedPastSuppression = (event) => {
+    if (!fieldHelpPointerSuppressedAt) return true;
+    if (Math.hypot(event.clientX - fieldHelpPointerSuppressedAt.x, event.clientY - fieldHelpPointerSuppressedAt.y) < 4) return false;
+    fieldHelpPointerSuppressedAt = null;
+    return true;
+  };
+  document.addEventListener("pointerup", (event) => {
+    if (event.pointerType !== "mouse") return;
+    fieldHelpPointerSuppressedAt = { x: event.clientX, y: event.clientY };
+  }, true);
   document.addEventListener("pointerover", (event) => {
     if (event.pointerType !== "mouse" || !(event.target instanceof Element)) return;
     const popover = event.target.closest("[data-field-help-popover]");
@@ -423,6 +437,7 @@ function cwT(key) {
     }
     const trigger = event.target.closest("[data-field-help-trigger]");
     if (trigger && !(event.relatedTarget instanceof Node && trigger.contains(event.relatedTarget))) {
+      if (!fieldHelpMovedPastSuppression(event)) return;
       const help = fieldHelp(trigger);
       if (help && !fieldHelpPinned.has(help)) showFieldHelp(trigger);
     }
@@ -442,6 +457,7 @@ function cwT(key) {
   });
   document.addEventListener("pointermove", (event) => {
     if (event.pointerType !== "mouse") return;
+    fieldHelpMovedPastSuppression(event);
     const help = document.querySelector("[data-field-help-popover]:popover-open");
     if (!help || fieldHelpPinned.has(help)) return;
     const exit = fieldHelpExitPoints.get(help);
