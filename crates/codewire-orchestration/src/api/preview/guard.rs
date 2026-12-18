@@ -169,6 +169,56 @@ impl PreviewTargetCache {
         }
         entries.insert(Self::key(host_match), (cached, Instant::now()));
     }
+
+    pub(super) fn invalidate_environment(&self, org_id: &str, env_id: &str) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|(cached_org, _, cached_prefix), _| {
+            !(cached_org == org_id && env_id.starts_with(cached_prefix.as_str()))
+        });
+    }
+
+    pub(super) fn invalidate_org(&self, org_id: &str) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|(cached_org, _, _), _| cached_org != org_id);
+    }
+
+    pub(super) fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(super) fn spawn_invalidation(
+        &self,
+        live: &crate::api::live::LiveNotifications,
+    ) -> tokio::task::JoinHandle<()> {
+        use crate::api::live::LiveSignal;
+        use tokio::sync::broadcast::error::RecvError;
+
+        let cache = self.clone();
+        let mut rx = live.subscribe_signals();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(LiveSignal::Sandbox { org, environment })
+                    | Ok(LiveSignal::PreviewTarget {
+                        org: Some(org),
+                        environment: Some(environment),
+                    }) => cache.invalidate_environment(&org, &environment),
+                    Ok(LiveSignal::PreviewTarget {
+                        org: Some(org),
+                        environment: None,
+                    }) => cache.invalidate_org(&org),
+                    Ok(LiveSignal::PreviewTarget { org: None, .. })
+                    | Ok(LiveSignal::Resync)
+                    | Err(RecvError::Lagged(_)) => cache.clear(),
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        })
+    }
 }
 
 impl Default for PreviewTargetCache {
@@ -291,5 +341,108 @@ mod tests {
         assert!(cache.get(&m1).is_some());
         std::thread::sleep(Duration::from_millis(20));
         assert!(cache.get(&m1).is_none());
+    }
+
+    #[test]
+    fn target_cache_invalidates_matching_environment_org_and_clear() {
+        let cache = PreviewTargetCache::new(Duration::from_secs(5), 16);
+        let env_a_web = PreviewHostMatch {
+            org_id: "org-1".to_owned(),
+            label: "web".to_owned(),
+            env_prefix: "env-a".to_owned(),
+        };
+        let env_a_api = PreviewHostMatch {
+            org_id: "org-1".to_owned(),
+            label: "api".to_owned(),
+            env_prefix: "env-a".to_owned(),
+        };
+        let env_b_web = PreviewHostMatch {
+            org_id: "org-1".to_owned(),
+            label: "web".to_owned(),
+            env_prefix: "env-b".to_owned(),
+        };
+        let other_org = PreviewHostMatch {
+            org_id: "org-2".to_owned(),
+            label: "web".to_owned(),
+            env_prefix: "env-a".to_owned(),
+        };
+
+        cache.insert(&env_a_web, &Ok(sample_target("running", false, false)));
+        cache.insert(&env_a_api, &Err(PreviewTargetError::NotFound));
+        cache.insert(&env_b_web, &Ok(sample_target("running", false, false)));
+        cache.insert(&other_org, &Ok(sample_target("running", false, false)));
+
+        cache.invalidate_environment("org-1", "env-abcd1234");
+        assert!(
+            cache.get(&env_a_web).is_none(),
+            "removed port target must be evicted immediately"
+        );
+        assert!(
+            cache.get(&env_a_api).is_none(),
+            "negative NotFound entry for the same sandbox must be evicted immediately"
+        );
+        assert!(
+            cache.get(&env_b_web).is_some(),
+            "unrelated sandbox in same org must remain cached"
+        );
+        assert!(
+            cache.get(&other_org).is_some(),
+            "same prefix in a different org must remain cached"
+        );
+
+        cache.invalidate_org("org-1");
+        assert!(cache.get(&env_b_web).is_none());
+        assert!(cache.get(&other_org).is_some());
+
+        cache.clear();
+        assert!(cache.get(&other_org).is_none());
+    }
+
+    #[tokio::test]
+    async fn target_cache_invalidates_on_live_signals_across_replicas() {
+        use crate::api::live::{
+            ENVIRONMENT_CHANGES_CHANNEL, LiveNotifications, PREVIEW_TARGET_CHANGES_CHANNEL,
+        };
+
+        let cache = PreviewTargetCache::new(Duration::from_secs(5), 16);
+        let live = LiveNotifications::new(4, 16);
+        let handle = cache.spawn_invalidation(&live);
+
+        let m1 = sample_host_match("web");
+        let m2 = PreviewHostMatch {
+            org_id: "org-2".to_owned(),
+            label: "web".to_owned(),
+            env_prefix: "env-zzzz".to_owned(),
+        };
+
+        // Port mutation notice evicts only the affected sandbox.
+        cache.insert(&m1, &Ok(sample_target("running", false, false)));
+        cache.insert(&m2, &Ok(sample_target("running", false, false)));
+        live.notify(PREVIEW_TARGET_CHANGES_CHANNEL, "org-1:env-abcd1234");
+        tokio::task::yield_now().await;
+        assert!(cache.get(&m1).is_none());
+        assert!(cache.get(&m2).is_some());
+
+        // Sandbox lifecycle notice also evicts the affected sandbox.
+        cache.insert(&m1, &Ok(sample_target("running", false, false)));
+        live.notify(ENVIRONMENT_CHANGES_CHANNEL, "org-1:env-abcd1234");
+        tokio::task::yield_now().await;
+        assert!(cache.get(&m1).is_none());
+        assert!(cache.get(&m2).is_some());
+
+        // Wildcard clear notice evicts every entry (used on admin suspension).
+        cache.insert(&m1, &Ok(sample_target("running", false, false)));
+        live.notify(PREVIEW_TARGET_CHANGES_CHANNEL, "*");
+        tokio::task::yield_now().await;
+        assert!(cache.get(&m1).is_none());
+        assert!(cache.get(&m2).is_none());
+
+        // Listener reconnect resync clears the cache so missed notices never serve stale routes.
+        cache.insert(&m2, &Ok(sample_target("running", false, false)));
+        live.resync();
+        tokio::task::yield_now().await;
+        assert!(cache.get(&m2).is_none());
+
+        handle.abort();
     }
 }

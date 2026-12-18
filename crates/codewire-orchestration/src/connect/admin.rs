@@ -697,6 +697,10 @@ impl AdminService for AdminConnectService {
         )
         .await
         .map_err(|error| rpc_app_error(&error, &ctx))?;
+        if suspension.ports_restricted > 0 || !suspension.suspended_organizations.is_empty() {
+            self.state.preview_upstream.clear_target_cache();
+            crate::api::live::notify_preview_targets_cleared(&self.state.pool).await;
+        }
         connectrpc::Response::ok(SuspendAccountResponse {
             account_id: account_id.to_owned(),
             suspended_organization_ids: suspension.suspended_organizations,

@@ -175,6 +175,33 @@ impl PreviewUpstream {
         self.target_cache.insert(host_match, outcome);
     }
 
+    /// Invalidates cached preview route lookups for `env_id` in `org_id` so
+    /// port create/delete and Sandbox lifecycle changes take effect immediately.
+    pub fn invalidate_environment(&self, org_id: &str, env_id: &str) {
+        self.target_cache.invalidate_environment(org_id, env_id);
+    }
+
+    /// Invalidates cached preview route lookups for every Sandbox in `org_id`.
+    pub fn invalidate_org(&self, org_id: &str) {
+        self.target_cache.invalidate_org(org_id);
+    }
+
+    /// Clears every cached preview route lookup (used on admin suspension or
+    /// live-listener resync/lag).
+    pub fn clear_target_cache(&self) {
+        self.target_cache.clear();
+    }
+
+    /// Subscribes this replica's preview target cache to the process-wide
+    /// `LiveNotifications` listener so port mutations and Sandbox state changes
+    /// on peer replicas invalidate cached targets immediately.
+    pub fn spawn_target_cache_invalidation(
+        &self,
+        live: &crate::api::live::LiveNotifications,
+    ) -> tokio::task::JoinHandle<()> {
+        self.target_cache.spawn_invalidation(live)
+    }
+
     /// Whether the environment's daemon offers `ForwardTcp`. Only a daemon's
     /// own answer is reused, for a few minutes: its capability list, or
     /// `Unimplemented` from a daemon too old to have one. A daemon that can't

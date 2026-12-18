@@ -44,6 +44,10 @@ pub(crate) const SESSION_CHANGES_CHANNEL: &str = "session_changes";
 /// `org`, sent by network policy and selection writes.
 pub(crate) const NETWORK_POLICY_CHANGES_CHANNEL: &str =
     codewire_orchestration_core::network_policies::NETWORK_POLICY_CHANGES_CHANNEL;
+/// A preview port was created, deleted, or had its access restricted;
+/// `org:environment`, `org`, or `*`, used to invalidate `PreviewTargetCache`
+/// across orchestration replicas.
+pub(crate) const PREVIEW_TARGET_CHANGES_CHANNEL: &str = "preview_target_changes";
 /// Watches one account may hold at once in this process: about one per open
 /// signed-in tab.
 pub const MAX_WATCHES_PER_ACCOUNT: usize = 16;
@@ -88,6 +92,10 @@ pub(crate) enum LiveSignal {
     NetworkPolicy {
         org: Arc<str>,
     },
+    PreviewTarget {
+        org: Option<Arc<str>>,
+        environment: Option<Arc<str>>,
+    },
     /// Notices may have been missed while the listener was not listening.
     Resync,
 }
@@ -103,6 +111,24 @@ impl LiveSignal {
             NETWORK_POLICY_CHANGES_CHANNEL => valid_id(payload).then(|| Self::NetworkPolicy {
                 org: payload.into(),
             }),
+            PREVIEW_TARGET_CHANGES_CHANNEL => {
+                if payload == "*" {
+                    Some(Self::PreviewTarget {
+                        org: None,
+                        environment: None,
+                    })
+                } else if let Some((org, environment)) = payload.split_once(':') {
+                    (valid_id(org) && valid_id(environment)).then(|| Self::PreviewTarget {
+                        org: Some(org.into()),
+                        environment: Some(environment.into()),
+                    })
+                } else {
+                    valid_id(payload).then(|| Self::PreviewTarget {
+                        org: Some(payload.into()),
+                        environment: None,
+                    })
+                }
+            }
             ENVIRONMENT_CHANGES_CHANNEL
             | RESIZE_CHANGES_CHANNEL
             | AUDIT_CHANGES_CHANNEL
@@ -216,6 +242,7 @@ impl Audience {
                 self.organizations.contains(&**org)
                     && self.operator_environments.contains(&**environment)
             }
+            LiveSignal::PreviewTarget { .. } => false,
         }
     }
 }
@@ -261,6 +288,12 @@ impl LiveNotifications {
 
     pub(crate) fn resync(&self) {
         let _ = self.signals.send(LiveSignal::Resync);
+    }
+
+    /// Subscribes an internal process-level consumer (such as the preview
+    /// target cache invalidator) without consuming a user watch permit.
+    pub(crate) fn subscribe_signals(&self) -> broadcast::Receiver<LiveSignal> {
+        self.signals.subscribe()
     }
 
     /// One watch for `account_id`, or `None` at the account's or the
@@ -358,6 +391,7 @@ async fn listen(pool: &PgPool, notifications: &LiveNotifications) -> anyhow::Res
             AUDIT_CHANGES_CHANNEL,
             SESSION_CHANGES_CHANNEL,
             NETWORK_POLICY_CHANGES_CHANNEL,
+            PREVIEW_TARGET_CHANGES_CHANNEL,
         ])
         .await?;
     notifications.resync();
@@ -507,6 +541,7 @@ pub(crate) fn start_live_watch(
                             LiveSignal::Audit { org, environment } => LiveEvent::Audit { org, environment },
                             LiveSignal::Session { org, environment } => LiveEvent::Session { org, environment },
                             LiveSignal::NetworkPolicy { org } => LiveEvent::NetworkPolicy { org },
+                            LiveSignal::PreviewTarget { .. } => continue,
                             LiveSignal::Resync => LiveEvent::Resync,
                         }
                     }
@@ -604,6 +639,42 @@ pub(crate) async fn notify_session_changed(pool: &PgPool, org_id: &str, environm
         .await
     {
         tracing::debug!(error = %error, "failed to publish session_changes live notice");
+    }
+}
+
+/// Publishes a `preview_target_changes` notice across orchestration replicas
+/// so peer `PreviewTargetCache` instances evict stale entries immediately.
+pub(crate) async fn notify_preview_target_changed(
+    pool: &PgPool,
+    org_id: &str,
+    environment_id: Option<&str>,
+) {
+    if !valid_id(org_id) {
+        return;
+    }
+    let payload = match environment_id {
+        Some(env_id) if valid_id(env_id) => format!("{org_id}:{env_id}"),
+        Some(_) => return,
+        None => org_id.to_owned(),
+    };
+    if let Err(error) = sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(PREVIEW_TARGET_CHANGES_CHANNEL)
+        .bind(&payload)
+        .execute(pool)
+        .await
+    {
+        tracing::debug!(error = %error, "failed to publish preview_target_changes live notice");
+    }
+}
+
+/// Broadcasts a full `PreviewTargetCache` clear across orchestration replicas.
+pub(crate) async fn notify_preview_targets_cleared(pool: &PgPool) {
+    if let Err(error) = sqlx::query("SELECT pg_notify($1, '*')")
+        .bind(PREVIEW_TARGET_CHANGES_CHANNEL)
+        .execute(pool)
+        .await
+    {
+        tracing::debug!(error = %error, "failed to publish preview_target_changes clear notice");
     }
 }
 

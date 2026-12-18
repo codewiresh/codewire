@@ -252,6 +252,10 @@ pub(crate) async fn create_port_core(
     })
     .await;
     if created.is_ok() {
+        state
+            .preview_upstream
+            .invalidate_environment(org_id, env_id);
+        super::live::notify_preview_target_changed(&state.pool, org_id, Some(env_id)).await;
         spawn_app_ports_push(state, env_id);
     }
     created
@@ -421,6 +425,10 @@ pub(crate) async fn delete_port_core(
     })
     .await;
     if deleted.is_ok() {
+        state
+            .preview_upstream
+            .invalidate_environment(org_id, env_id);
+        super::live::notify_preview_target_changed(&state.pool, org_id, Some(env_id)).await;
         spawn_app_ports_push(state, env_id);
     }
     deleted

@@ -1074,6 +1074,10 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         artifact_store: artifact_store.clone(),
     };
 
+    api_state
+        .preview_upstream
+        .spawn_target_cache_invalidation(&api_state.live);
+
     if let Some(store) = artifact_store {
         let sweep_pool = pool.clone();
         tokio::spawn(async move {
