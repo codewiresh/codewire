@@ -43,6 +43,12 @@ impl SyntheticPki {
         let certificate = directory.path().join("tls.crt");
         let key = directory.path().join("tls.key");
         std::fs::write(&roots, ca.pem()).expect("write synthetic roots");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&roots, std::fs::Permissions::from_mode(0o444))
+                .expect("set synthetic roots mode");
+        }
         std::fs::write(&certificate, leaf.pem()).expect("write synthetic leaf");
         std::fs::write(&key, leaf_key.serialize_pem()).expect("write synthetic key");
         Self {

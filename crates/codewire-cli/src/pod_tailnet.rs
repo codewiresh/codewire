@@ -289,8 +289,9 @@ async fn run_host_tailnet(context: HostTailnetContext) -> anyhow::Result<()> {
     let _keep_fresh = AbortOnDrop(tokio::spawn(
         grants.clone().keep_fresh(context.shutdown.clone()),
     ));
-    let mut coordinator = PublicCoordinator::with_extra_roots_file(
-        context.hosted_paths.coordinator_extra_roots.join("ca.crt"),
+    let mut coordinator = PublicCoordinator::with_extra_roots_mount(
+        &context.hosted_paths.coordinator_extra_roots,
+        "ca.crt",
     );
     if let Some(platform) = platform.as_ref() {
         coordinator = coordinator.on_platform(platform);

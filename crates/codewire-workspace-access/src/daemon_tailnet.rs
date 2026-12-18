@@ -29,7 +29,7 @@ use codewire_client::{
 };
 use codewire_daemon::access::WorkspaceAccessGrant;
 use codewire_daemon::app_ports::AppPorts;
-use codewire_daemon_proto::COORDINATOR_EXTRA_ROOTS_FILE;
+use codewire_daemon_proto::COORDINATOR_EXTRA_ROOTS_MOUNT_PATH;
 use codewire_tailnet::conn::{Conn, Options};
 use codewire_tailnet::derp_transport::{
     DerpHold, DerpTarget, DerpTransport, connect_derp_transport_absolute_held,
@@ -193,6 +193,18 @@ pub trait CoordinatorDialer: Send + Sync + 'static {
     ) -> Result<CoordinatorPeerSession, CoordinatorError>;
 }
 
+enum ExtraRootsSource {
+    /// WebPKI roots only (confidential / measured workspace, or host without a
+    /// deployment CA).
+    None,
+    /// A read-only platform ConfigMap mount, checked as a read-only mount root
+    /// through `codewire_tls::read_mounted_optional_roots`.
+    PlatformMount { mount: PathBuf, file: String },
+    /// An explicit bundle file in a contained directory (e.g. a host's
+    /// enrollment directory), checked through `codewire_tls::read_optional_roots`.
+    File(PathBuf),
+}
+
 /// The public coordinator named by the grant, through the public gRPC edge.
 /// It trusts the WebPKI roots plus, only when a bundle is mounted at its
 /// extra-roots path, that bundle; a present but unusable bundle refuses
@@ -200,21 +212,35 @@ pub trait CoordinatorDialer: Send + Sync + 'static {
 /// WebPKI roots compiled into its measured daemon only. Like every endpoint
 /// the daemon dials, its host is looked up as an absolute DNS name (#2701).
 pub struct PublicCoordinator {
-    extra_roots_file: Option<PathBuf>,
+    extra_roots: ExtraRootsSource,
     /// A broker-mode daemon's coordinator address and Pod-interface dial:
     /// its URL's host is then never looked up.
     platform: Option<(SocketAddr, codewire_tailnet::platform_dial::TcpDial)>,
 }
 
 impl PublicCoordinator {
-    /// Extra roots from [`COORDINATOR_EXTRA_ROOTS_FILE`] when mounted.
+    /// Extra roots from [`COORDINATOR_EXTRA_ROOTS_MOUNT_PATH`]/`ca.crt` when
+    /// mounted as a read-only platform volume.
     pub fn new() -> Self {
-        Self::with_extra_roots_file(COORDINATOR_EXTRA_ROOTS_FILE)
+        Self::with_extra_roots_mount(COORDINATOR_EXTRA_ROOTS_MOUNT_PATH, "ca.crt")
     }
 
+    /// Extra roots from `file` inside a read-only platform mount at `mount`.
+    pub fn with_extra_roots_mount(mount: impl Into<PathBuf>, file: impl Into<String>) -> Self {
+        Self {
+            extra_roots: ExtraRootsSource::PlatformMount {
+                mount: mount.into(),
+                file: file.into(),
+            },
+            platform: None,
+        }
+    }
+
+    /// Extra roots from an explicit file inside a non-mount directory (such as
+    /// a host's enrollment directory).
     pub fn with_extra_roots_file(extra_roots_file: impl Into<PathBuf>) -> Self {
         Self {
-            extra_roots_file: Some(extra_roots_file.into()),
+            extra_roots: ExtraRootsSource::File(extra_roots_file.into()),
             platform: None,
         }
     }
@@ -223,7 +249,7 @@ impl PublicCoordinator {
     /// workspace (B2c), whose host supplies every mounted file.
     pub fn webpki_only() -> Self {
         Self {
-            extra_roots_file: None,
+            extra_roots: ExtraRootsSource::None,
             platform: None,
         }
     }
@@ -248,12 +274,18 @@ impl CoordinatorDialer for PublicCoordinator {
         grant: &WorkspaceAccessGrant,
         environment_id: Uuid,
     ) -> Result<CoordinatorPeerSession, CoordinatorError> {
-        let extra_roots = match &self.extra_roots_file {
-            Some(file) => codewire_tls::read_optional_roots(file)
+        let extra_roots = match &self.extra_roots {
+            ExtraRootsSource::PlatformMount { mount, file } => {
+                codewire_tls::read_mounted_optional_roots(mount, file)
+                    .await
+                    .map_err(|_| CoordinatorError::Trust)?
+                    .unwrap_or_default()
+            }
+            ExtraRootsSource::File(file) => codewire_tls::read_optional_roots(file)
                 .await
                 .map_err(|_| CoordinatorError::Trust)?
                 .unwrap_or_default(),
-            None => Default::default(),
+            ExtraRootsSource::None => Default::default(),
         };
         let identity = PrimaryCoordinateIdentity::sidecar(environment_id);
         match &self.platform {

@@ -207,6 +207,13 @@ pub(crate) fn root_store(pem: &[u8]) -> Result<RootCertStore, TlsError> {
     Ok(roots)
 }
 
+pub(crate) fn acquire_file_job() -> Result<tokio::sync::OwnedSemaphorePermit, TlsError> {
+    FILE_JOBS
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| TlsError::Files)
+}
+
 pub(crate) fn validate_path(path: &Path) -> Result<(), TlsError> {
     if !path.is_absolute() || path.file_name().is_none() {
         Err(TlsError::Configuration)
@@ -298,29 +305,6 @@ fn read_regular_blocking(path: &Path, limit: usize, canceled: impl Fn() -> bool)
     }
     check_live()?;
     Ok(bytes)
-}
-
-/// An optional mounted trust bundle: `None` when nothing exists at `path`,
-/// its certificates when it holds a valid PEM bundle, and an error when it is
-/// present but unreadable, empty or malformed, so a broken mount never
-/// silently changes trust.
-pub async fn read_optional_roots(
-    path: &Path,
-) -> Result<Option<Vec<CertificateDer<'static>>>, TlsError> {
-    validate_path(path)?;
-    if !tokio::fs::try_exists(path)
-        .await
-        .map_err(|_| TlsError::Files)?
-    {
-        return Ok(None);
-    }
-    let bytes = tokio::time::timeout(
-        crate::TLS_TIMEOUT,
-        read_regular(path, MAX_CERTIFICATE_BYTES),
-    )
-    .await
-    .map_err(|_| TlsError::Timeout)??;
-    certificates(&bytes).map(Some)
 }
 
 /// The certificates of a PEM trust bundle the caller has read itself: each

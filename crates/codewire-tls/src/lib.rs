@@ -10,6 +10,7 @@
 
 mod client;
 mod connect;
+mod extra_roots;
 mod files;
 mod incoming;
 mod peer;
@@ -17,11 +18,14 @@ mod pq;
 
 pub use client::ClientTlsEndpoint;
 pub use connect::{ConnectOriginTransport, PeerDial, is_tls_failure};
+pub use extra_roots::{
+    read_mounted_optional_roots, read_mounted_optional_roots_sync, read_optional_roots,
+};
 pub use pq::{pq_client_config, pq_crypto_provider};
 
 #[cfg(feature = "test-support")]
 pub mod test_support;
-pub use files::{ServerTlsFiles, read_optional_roots, roots_from_pem};
+pub use files::{ServerTlsFiles, roots_from_pem};
 pub use incoming::{PeerTlsListener, TlsIncoming, TlsListener};
 pub use peer::{TlsPeer, VerifiedClient};
 

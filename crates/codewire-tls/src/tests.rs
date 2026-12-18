@@ -1040,6 +1040,11 @@ async fn an_optional_trust_bundle_is_absent_valid_or_refused() {
     // A valid bundle is returned whole.
     let bundle = format!("{}{}", Ca::new().pem(), Ca::new().pem());
     write(&path, &bundle);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     let roots = crate::read_optional_roots(&path).await.unwrap().unwrap();
     assert_eq!(roots.len(), 2);
     // A present but empty or malformed bundle fails closed.

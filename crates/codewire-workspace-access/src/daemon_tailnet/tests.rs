@@ -657,6 +657,97 @@ async fn the_coordinator_is_trusted_through_mounted_extra_roots_only() {
     assert_eq!(coordinator.seen().len(), 1);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_coordinator_refuses_writable_or_escaping_extra_roots_and_ignores_unmounted_dirs() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let coordinator = fake_coordinator(0);
+    let pki = codewire_tls::test_support::SyntheticPki::new("localhost");
+    let app = connectrpc::Router::new()
+        .add_service(Arc::new(coordinator.clone()))
+        .into_axum_router();
+    let address = pki.serve(app).await;
+    let grant = grant_for(&format!("https://localhost:{}", address.port()));
+    let ca_pem = std::fs::read(&pki.roots).unwrap();
+
+    // Group- or world-writable bundle file: refused before dialing.
+    for mode in [0o464, 0o446, 0o666] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = dir.path().join("ca.crt");
+        std::fs::write(&file, &ca_pem).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        let client = PublicCoordinator::with_extra_roots_file(&file);
+        assert!(
+            matches!(
+                client.dial(&grant, ENVIRONMENT).await,
+                Err(CoordinatorError::Trust)
+            ),
+            "file mode {mode:o}"
+        );
+    }
+
+    // Group- or world-writable directory: refused before dialing.
+    for mode in [0o775, 0o757, 0o777] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ca.crt");
+        std::fs::write(&file, &ca_pem).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        let client = PublicCoordinator::with_extra_roots_file(&file);
+        assert!(
+            matches!(
+                client.dial(&grant, ENVIRONMENT).await,
+                Err(CoordinatorError::Trust)
+            ),
+            "dir mode {mode:o}"
+        );
+    }
+
+    // Symlink leaving the directory: refused before dialing.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let escaping = dir.path().join("ca.crt");
+    symlink(&pki.roots, &escaping).unwrap();
+    let client = PublicCoordinator::with_extra_roots_file(&escaping);
+    assert!(matches!(
+        client.dial(&grant, ENVIRONMENT).await,
+        Err(CoordinatorError::Trust)
+    ));
+    assert!(coordinator.seen().is_empty());
+
+    // Platform-mount mode ignores a bundle planted in a plain directory: the
+    // cluster CA is not trusted and the dial fails TLS verification.
+    let planted = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(planted.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let planted_file = planted.path().join("ca.crt");
+    std::fs::write(&planted_file, &ca_pem).unwrap();
+    std::fs::set_permissions(&planted_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let mounted_client = PublicCoordinator::with_extra_roots_mount(planted.path(), "ca.crt");
+    assert!(mounted_client.dial(&grant, ENVIRONMENT).await.is_err());
+    assert!(coordinator.seen().is_empty());
+
+    // Kubelet-style symlink staying inside the directory is read and trusted.
+    let kubelet = tempfile::tempdir().unwrap();
+    let versioned = kubelet.path().join("..2026_11_16_13_00_00.1");
+    std::fs::create_dir(&versioned).unwrap();
+    std::fs::write(versioned.join("ca.crt"), &ca_pem).unwrap();
+    std::fs::set_permissions(
+        versioned.join("ca.crt"),
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    std::fs::set_permissions(&versioned, std::fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("..2026_11_16_13_00_00.1", kubelet.path().join("..data")).unwrap();
+    symlink("..data/ca.crt", kubelet.path().join("ca.crt")).unwrap();
+    std::fs::set_permissions(kubelet.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let kubelet_client = PublicCoordinator::with_extra_roots_file(kubelet.path().join("ca.crt"));
+    let session = kubelet_client.dial(&grant, ENVIRONMENT).await.unwrap();
+    assert!(session.setup_derp_map().is_some());
+    assert_eq!(coordinator.seen(), [connected("peer-token-0")]);
+}
+
 mod app_ports {
     use std::net::{IpAddr, Ipv6Addr};
 
