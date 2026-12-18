@@ -1,0 +1,362 @@
+//! Minimal HTTP/1.1-over-Unix-domain-socket client for the Cloud Hypervisor
+//! `v55.0` REST API (`ch.sock`) used by `cw-metal-worker` (#8109).
+//!
+//! Covers lifecycle pause/resume/shutdown and live migration
+//! (`PUT /api/v1/vm.receive-migration`, `PUT /api/v1/vm.send-migration`)
+//! without pulling in extra HTTP client dependencies.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::UnixStream;
+
+use crate::error::WorkerError;
+
+/// Default timeout for control calls (`vm.pause`, `vm.resume`, `vm.shutdown`).
+pub const DEFAULT_CH_API_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default timeout for live-migration stream setup and transfer calls.
+pub const DEFAULT_CH_MIGRATION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum response body read from Cloud Hypervisor's local API socket.
+const MAX_CH_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Validated transport endpoint passed to Cloud Hypervisor's
+/// `vm.receive-migration` (`receiver_url`) and `vm.send-migration`
+/// (`destination_url`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MigrationTransportUrl {
+    /// Local Unix domain socket (`unix:<abs_path>`), typically bridged across
+    /// nodes by an encrypted WireGuard/mTLS tunnel.
+    UnixSocket(PathBuf),
+    /// Direct TCP socket (`tcp:<ip>:<port>`) on an encrypted node overlay.
+    Tcp(SocketAddr),
+}
+
+impl MigrationTransportUrl {
+    /// Parse and validate a `unix:<abs_path>` or `tcp:<ip>:<port>` transport URL.
+    pub fn parse(raw: &str) -> Result<Self, WorkerError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\r')
+            || trimmed.contains('\n')
+            || trimmed.contains('\0')
+        {
+            return Err(WorkerError::InvalidRequest(
+                "migration transport URL contains disallowed control characters".into(),
+            ));
+        }
+        if let Some(path_str) = trimmed.strip_prefix("unix:") {
+            let path = PathBuf::from(path_str);
+            if !path.is_absolute() {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "unix migration transport path must be absolute: {path_str:?}"
+                )));
+            }
+            return Ok(Self::UnixSocket(path));
+        }
+        if let Some(addr_str) = trimmed.strip_prefix("tcp:") {
+            let addr: SocketAddr = addr_str.parse().map_err(|err| {
+                WorkerError::InvalidRequest(format!(
+                    "invalid tcp migration transport address {addr_str:?}: {err}"
+                ))
+            })?;
+            return Ok(Self::Tcp(addr));
+        }
+        Err(WorkerError::InvalidRequest(format!(
+            "unsupported migration transport URL scheme {trimmed:?}; expected unix: or tcp:"
+        )))
+    }
+
+    pub fn to_ch_url(&self) -> String {
+        match self {
+            Self::UnixSocket(path) => format!("unix:{}", path.display()),
+            Self::Tcp(addr) => format!("tcp:{addr}"),
+        }
+    }
+}
+
+impl fmt::Display for MigrationTransportUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_ch_url())
+    }
+}
+
+#[derive(Serialize)]
+struct ReceiveMigrationPayload {
+    receiver_url: String,
+}
+
+#[derive(Serialize)]
+struct SendMigrationPayload {
+    destination_url: String,
+    local: bool,
+}
+
+/// Pause a running Cloud Hypervisor VMM (`PUT /api/v1/vm.pause`).
+pub async fn vm_pause(api_socket: &Path) -> Result<(), WorkerError> {
+    put_json(api_socket, "/api/v1/vm.pause", None, DEFAULT_CH_API_TIMEOUT).await
+}
+
+/// Resume a paused Cloud Hypervisor VMM (`PUT /api/v1/vm.resume`).
+pub async fn vm_resume(api_socket: &Path) -> Result<(), WorkerError> {
+    put_json(
+        api_socket,
+        "/api/v1/vm.resume",
+        None,
+        DEFAULT_CH_API_TIMEOUT,
+    )
+    .await
+}
+
+/// Gracefully shut down a Cloud Hypervisor VMM (`PUT /api/v1/vm.shutdown`).
+pub async fn vm_shutdown(api_socket: &Path) -> Result<(), WorkerError> {
+    put_json(
+        api_socket,
+        "/api/v1/vm.shutdown",
+        None,
+        DEFAULT_CH_API_TIMEOUT,
+    )
+    .await
+}
+
+/// Put a target Cloud Hypervisor VMM into live-migration receive mode
+/// (`PUT /api/v1/vm.receive-migration`).
+pub async fn vm_receive_migration(
+    api_socket: &Path,
+    receiver_url: &MigrationTransportUrl,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    let body = serde_json::to_vec(&ReceiveMigrationPayload {
+        receiver_url: receiver_url.to_ch_url(),
+    })
+    .map_err(|err| WorkerError::Migration(format!("encode vm.receive-migration: {err}")))?;
+    put_json(
+        api_socket,
+        "/api/v1/vm.receive-migration",
+        Some(&body),
+        timeout,
+    )
+    .await
+}
+
+/// Stream a running source Cloud Hypervisor VMM's state and sparse memory to
+/// `destination_url` (`PUT /api/v1/vm.send-migration`).
+pub async fn vm_send_migration(
+    api_socket: &Path,
+    destination_url: &MigrationTransportUrl,
+    local: bool,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    let body = serde_json::to_vec(&SendMigrationPayload {
+        destination_url: destination_url.to_ch_url(),
+        local,
+    })
+    .map_err(|err| WorkerError::Migration(format!("encode vm.send-migration: {err}")))?;
+    put_json(
+        api_socket,
+        "/api/v1/vm.send-migration",
+        Some(&body),
+        timeout,
+    )
+    .await
+}
+
+async fn put_json(
+    api_socket: &Path,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    tokio::time::timeout(timeout, put_json_inner(api_socket, path, body))
+        .await
+        .map_err(|_| {
+            WorkerError::Vmm(format!(
+                "Cloud Hypervisor API {path} on {} timed out after {}s",
+                api_socket.display(),
+                timeout.as_secs()
+            ))
+        })?
+}
+
+async fn put_json_inner(
+    api_socket: &Path,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<(), WorkerError> {
+    let mut stream = UnixStream::connect(api_socket).await.map_err(|err| {
+        WorkerError::Vmm(format!(
+            "connect Cloud Hypervisor socket {}: {err}",
+            api_socket.display()
+        ))
+    })?;
+
+    let payload = body.unwrap_or(&[]);
+    let mut request = Vec::with_capacity(192 + payload.len());
+    request.extend_from_slice(
+        format!(
+            "PUT {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+            payload.len()
+        )
+        .as_bytes(),
+    );
+    if !payload.is_empty() {
+        request.extend_from_slice(b"Content-Type: application/json\r\n");
+    }
+    request.extend_from_slice(b"\r\n");
+    request.extend_from_slice(payload);
+
+    stream.write_all(&request).await.map_err(|err| {
+        WorkerError::Vmm(format!(
+            "write Cloud Hypervisor API {path} on {}: {err}",
+            api_socket.display()
+        ))
+    })?;
+    stream.flush().await.map_err(|err| {
+        WorkerError::Vmm(format!(
+            "flush Cloud Hypervisor API {path} on {}: {err}",
+            api_socket.display()
+        ))
+    })?;
+
+    let mut raw = Vec::new();
+    let mut limited = stream.take(u64::try_from(MAX_CH_RESPONSE_BYTES).unwrap_or(u64::MAX));
+    limited.read_to_end(&mut raw).await.map_err(|err| {
+        WorkerError::Vmm(format!(
+            "read Cloud Hypervisor API {path} response on {}: {err}",
+            api_socket.display()
+        ))
+    })?;
+
+    let status = parse_http_status(&raw)?;
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let body_preview = extract_body_preview(&raw);
+    Err(WorkerError::Vmm(format!(
+        "Cloud Hypervisor API {path} returned HTTP {status}: {body_preview}"
+    )))
+}
+
+fn parse_http_status(raw: &[u8]) -> Result<u16, WorkerError> {
+    let header_end = raw
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(raw.len());
+    let status_line = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| WorkerError::Vmm("non-UTF-8 Cloud Hypervisor HTTP status line".into()))?;
+    let mut parts = status_line.split_whitespace();
+    let _version = parts.next();
+    let code_str = parts.next().ok_or_else(|| {
+        WorkerError::Vmm(format!(
+            "malformed Cloud Hypervisor HTTP status line: {status_line:?}"
+        ))
+    })?;
+    code_str.parse::<u16>().map_err(|_| {
+        WorkerError::Vmm(format!(
+            "invalid Cloud Hypervisor HTTP status code: {code_str:?}"
+        ))
+    })
+}
+
+fn extract_body_preview(raw: &[u8]) -> String {
+    let body = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(&[][..], |idx| &raw[idx + 4..]);
+    String::from_utf8_lossy(body)
+        .trim()
+        .chars()
+        .take(256)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn transport_url_validates_unix_and_tcp_schemes() {
+        let unix = MigrationTransportUrl::parse("unix:/var/lib/cw-metal-worker/vm-1/rx.sock")
+            .expect("parse unix url");
+        assert_eq!(
+            unix.to_ch_url(),
+            "unix:/var/lib/cw-metal-worker/vm-1/rx.sock"
+        );
+
+        let tcp = MigrationTransportUrl::parse("tcp:10.240.0.2:49152").expect("parse tcp url");
+        assert_eq!(tcp.to_ch_url(), "tcp:10.240.0.2:49152");
+
+        assert!(MigrationTransportUrl::parse("unix:relative/path.sock").is_err());
+        assert!(MigrationTransportUrl::parse("http://127.0.0.1:8080").is_err());
+        assert!(MigrationTransportUrl::parse("unix:/tmp/a\r\nb").is_err());
+    }
+
+    #[tokio::test]
+    async fn ch_api_client_sends_valid_http_over_uds_for_pause_resume_and_migration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock ch.sock");
+
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..4 {
+                let (mut conn, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0_u8; 4096];
+                let n = conn.read(&mut buf).await.expect("read request");
+                captured.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .expect("write response");
+            }
+            captured
+        });
+
+        vm_pause(&sock_path).await.expect("vm_pause");
+        vm_resume(&sock_path).await.expect("vm_resume");
+        let rx_url = MigrationTransportUrl::UnixSocket(dir.path().join("rx.sock"));
+        vm_receive_migration(&sock_path, &rx_url, Duration::from_secs(5))
+            .await
+            .expect("vm_receive_migration");
+        vm_send_migration(&sock_path, &rx_url, false, Duration::from_secs(5))
+            .await
+            .expect("vm_send_migration");
+
+        let requests = server.await.expect("join mock server");
+        assert!(requests[0].starts_with("PUT /api/v1/vm.pause HTTP/1.1\r\n"));
+        assert!(requests[1].starts_with("PUT /api/v1/vm.resume HTTP/1.1\r\n"));
+        assert!(requests[2].starts_with("PUT /api/v1/vm.receive-migration HTTP/1.1\r\n"));
+        assert!(requests[2].contains("\"receiver_url\":\"unix:"));
+        assert!(requests[3].starts_with("PUT /api/v1/vm.send-migration HTTP/1.1\r\n"));
+        assert!(requests[3].contains("\"destination_url\":\"unix:"));
+        assert!(requests[3].contains("\"local\":false"));
+    }
+
+    #[tokio::test]
+    async fn ch_api_client_surfaces_non_2xx_error_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch-err.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock ch.sock");
+
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0_u8; 1024];
+            let _ = conn.read(&mut buf).await;
+            let _ = conn
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 16\r\n\r\nmigration failed")
+                .await;
+        });
+
+        let err = vm_pause(&sock_path)
+            .await
+            .expect_err("500 response must fail");
+        assert!(err.to_string().contains("HTTP 500"));
+        assert!(err.to_string().contains("migration failed"));
+    }
+}

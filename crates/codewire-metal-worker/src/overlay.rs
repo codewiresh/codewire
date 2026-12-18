@@ -188,6 +188,9 @@ pub trait OverlayDataplane: Send + Sync {
     /// Export a deterministic snapshot of all `(OverlayRouteKey, OverlayRouteValue)`
     /// entries ready to program into an `aya::maps::HashMap`.
     fn export_bpf_map_entries(&self) -> Vec<(OverlayRouteKey, OverlayRouteValue)>;
+
+    /// Return all active overlay route entries for observability and sync checks.
+    fn list_routes(&self) -> Vec<OverlayRouteEntry>;
 }
 
 #[derive(Default)]
@@ -429,6 +432,16 @@ impl OverlayDataplane for InMemoryOverlayDataplane {
                 let ifindex = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
                 entry.to_bpf_pair(ifindex)
             })
+            .collect()
+    }
+
+    fn list_routes(&self) -> Vec<OverlayRouteEntry> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .routes
+            .values()
+            .cloned()
             .collect()
     }
 }

@@ -2,11 +2,14 @@
 //! (#8109 Milestone 2, Guardrail #4).
 //!
 //! Orchestrates zero-drop VM cutover between two `cw-metal-worker` nodes:
-//! 1. Stage paused receiver VMM on target with identical `(tenant_vni, virtual_ip)`.
-//! 2. Quiesce and permanently fence source VMM at `source_epoch`.
-//! 3. Mint Ed25519-signed [`EpochCertificate`] for `source_epoch + 1`.
-//! 4. Atomically cut over the [`OverlayDataplane`] route to `target_node`
-//!    BEFORE unpausing the target VMM.
+//! 1. Stage paused receiver VMM on target (`vm.receive-migration`) with identical
+//!    `(tenant_vni, virtual_ip)`.
+//! 2. Stream live VM state from source to target (`vm.send-migration`), rolling
+//!    back source to `Running` and aborting target if transfer fails.
+//! 3. Quiesce and permanently fence source VMM at `source_epoch`.
+//! 4. Mint Ed25519-signed [`EpochCertificate`] for `source_epoch + 1`, commit
+//!    the control-plane [`OverlayDataplane`] cutover, and synchronize the signed
+//!    route to every worker node BEFORE unpausing target.
 //! 5. Commit the signed certificate and source fence receipt on target to
 //!    unpause the VMM and resume active TCP/SSH/egress sessions seamlessly.
 
@@ -20,10 +23,11 @@ use codewire_metal_worker::migration::{
     AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse,
     DEFAULT_EPOCH_CERT_TTL_SECS, EpochCertificate, EpochIssueParams, EpochVerifier,
     INITIAL_MIGRATION_EPOCH, MigrationStartParams, MigrationStateMachine, PrepareMigrationRequest,
-    PrepareMigrationResponse, QuiesceAndFenceRequest, SourceFenceReceipt,
+    PrepareMigrationResponse, QuiesceAndFenceRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
+    TransferMigrationRequest, TransferMigrationResponse,
 };
 use codewire_metal_worker::overlay::{
-    DEFAULT_GENEVE_PORT, OverlayDataplane, OverlayRouteUpdate, SessionIdentity,
+    DEFAULT_GENEVE_PORT, OverlayDataplane, OverlayRouteEntry, OverlayRouteUpdate, SessionIdentity,
 };
 use codewire_metal_worker::types::{LaunchMode, VmRecord};
 use uuid::Uuid;
@@ -43,6 +47,10 @@ pub struct LiveMigrationReceipt {
     pub new_epoch: u64,
     pub certificate: EpochCertificate,
     pub source_fence_receipt: SourceFenceReceipt,
+    pub bytes_transferred: u64,
+    pub transfer_duration_ms: u64,
+    pub sparse_pagemap_enabled: bool,
+    pub synced_worker_nodes: usize,
     pub pause_duration_ms: u64,
     pub fenced_before_unpause: bool,
     pub target_record: VmRecord,
@@ -160,84 +168,63 @@ impl MetalDriver {
         .context("initialize migration state machine")?;
 
         // Step 1: Stage paused receiver VMM on target with identical VIP + VNI.
-        let launch_mode = match &self.config.default_golden_snapshot_id {
-            Some(snapshot_id) => LaunchMode::GoldenSnapshotFork {
-                snapshot_id: snapshot_id.clone(),
-            },
-            None => LaunchMode::ColdBoot,
-        };
-        let prepare_req = PrepareMigrationRequest {
-            migration_id: migration_id.clone(),
-            vm_id: source_record.vm_id.clone(),
-            environment_id: source_record.environment_id.clone(),
-            organization_id: source_record.organization_id.clone(),
-            claim_uid: source_record.claim_uid.clone(),
-            operation_generation: source_record.operation_generation,
-            resources: source_record.resources,
-            launch_mode,
-            source_node: source_ep.node_name.clone(),
-            source_epoch: sm.source_epoch,
-            target_epoch: sm.target_epoch,
-            tenant_vni: source_record.tenant_vni,
-            virtual_ip: source_record.virtual_ip,
-            daemon_token: Uuid::new_v4().to_string(),
-            egress_token: Uuid::new_v4().to_string(),
-            image_digest: source_record.image_digest.clone(),
-        };
-        let prepare_url = format!(
-            "{}/v1/vms/{vm_id}/migrate/prepare",
-            target_ep.base_url.trim_end_matches('/')
-        );
-        let prepared: PrepareMigrationResponse = self
-            .client
-            .post(&prepare_url)
-            .bearer_auth(&self.config.auth_token)
-            .json(&prepare_req)
-            .send()
-            .await
-            .with_context(|| format!("POST {prepare_url}"))?
-            .error_for_status()
-            .with_context(|| format!("POST {prepare_url} status"))?
-            .json()
-            .await
-            .with_context(|| format!("decode {prepare_url}"))?;
+        let prepared = self
+            .prepare_target_worker(
+                &target_ep.base_url,
+                &source_ep.node_name,
+                &source_record,
+                &migration_id,
+                sm.source_epoch,
+                sm.target_epoch,
+            )
+            .await?;
         anyhow::ensure!(
             prepared.virtual_ip == source_record.virtual_ip
                 && prepared.tenant_vni == source_record.tenant_vni
-                && prepared.target_epoch == sm.target_epoch,
-            "target prepare response drifted from source VM identity"
+                && prepared.target_epoch == sm.target_epoch
+                && !prepared.receiver_url.trim().is_empty(),
+            "target prepare response drifted from source VM identity or omitted receiver_url"
         );
         sm.mark_target_staged().context("mark target staged")?;
 
-        // Step 2: Quiesce and permanently fence source VM at `source_epoch`.
-        // If this fails before source fencing, abort the staged target cleanly.
-        let pause_started = Instant::now();
-        sm.begin_source_quiesce().context("begin source quiesce")?;
-        let fence_url = format!(
-            "{}/v1/vms/{vm_id}/migrate/quiesce-and-fence",
-            source_ep.base_url.trim_end_matches('/')
-        );
-        let fence_result = self
-            .client
-            .post(&fence_url)
-            .bearer_auth(&self.config.auth_token)
-            .json(&QuiesceAndFenceRequest {
-                migration_id: migration_id.clone(),
-                expected_epoch: sm.source_epoch,
-                target_node: target_ep.node_name.clone(),
-            })
-            .send()
+        // Step 2: Stream live VM memory & device state (`vm.send-migration`).
+        // Any pre-fencing failure rolls back source to Running and aborts target.
+        sm.begin_state_transfer().context("begin state transfer")?;
+        let transfer = match self
+            .transfer_source_state(
+                &source_ep.base_url,
+                vm_id,
+                &migration_id,
+                sm.source_epoch,
+                &prepared.receiver_url,
+            )
             .await
-            .with_context(|| format!("POST {fence_url}"))
-            .and_then(|resp| {
-                resp.error_for_status()
-                    .with_context(|| format!("POST {fence_url} status"))
-            });
-        let source_fence_receipt: SourceFenceReceipt = match fence_result {
-            Ok(resp) => resp
-                .json()
-                .await
-                .with_context(|| format!("decode {fence_url}"))?,
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                // Pre-fencing rollback: source remains authoritative; discard staged target.
+                let _ = sm.abort();
+                self.best_effort_abort_target(&target_ep.base_url, vm_id, &migration_id)
+                    .await;
+                return Err(err);
+            }
+        };
+        sm.record_state_transferred(transfer.clone())
+            .context("record state transfer receipt")?;
+
+        // Step 3: Quiesce and permanently fence source VM at `source_epoch`.
+        let pause_started = Instant::now();
+        let source_fence_receipt = match self
+            .quiesce_and_fence_source_worker(
+                &source_ep.base_url,
+                vm_id,
+                &migration_id,
+                sm.source_epoch,
+                &target_ep.node_name,
+            )
+            .await
+        {
+            Ok(receipt) => receipt,
             Err(err) => {
                 let _ = sm.abort();
                 self.best_effort_abort_target(&target_ep.base_url, vm_id, &migration_id)
@@ -248,8 +235,9 @@ impl MetalDriver {
         sm.record_source_fenced(source_fence_receipt.clone())
             .context("record source fence receipt")?;
 
-        // Step 3 & 4 (Guardrail #4): Mint Ed25519 EpochCertificate(epoch + 1)
-        // and atomically flip the overlay route to target BEFORE unpausing.
+        // Step 4 (Guardrail #4): Mint Ed25519 EpochCertificate(epoch + 1),
+        // flip control-plane overlay route, and sync every worker's local
+        // overlay table BEFORE unpausing target.
         let now = Utc::now().timestamp();
         let cert = self
             .epoch_authority
@@ -270,6 +258,9 @@ impl MetalDriver {
         self.overlay
             .upsert_route(&cert, target_node_ip, DEFAULT_GENEVE_PORT, now)
             .context("commit epoch-fenced overlay cutover")?;
+        let synced_worker_nodes = self
+            .sync_overlay_route_to_workers(&cert, target_node_ip, DEFAULT_GENEVE_PORT)
+            .await?;
         sm.record_overlay_cutover(cert.clone(), &self.epoch_authority.verifier(), now)
             .context("record overlay cutover in migration state machine")?;
 
@@ -278,27 +269,15 @@ impl MetalDriver {
             sm.can_unpause_target(),
             "refusing target unpause before epoch fencing completes"
         );
-        let commit_url = format!(
-            "{}/v1/vms/{vm_id}/migrate/commit",
-            target_ep.base_url.trim_end_matches('/')
-        );
-        let committed: CommitMigrationResponse = self
-            .client
-            .post(&commit_url)
-            .bearer_auth(&self.config.auth_token)
-            .json(&CommitMigrationRequest {
-                migration_id: migration_id.clone(),
-                certificate: cert.clone(),
-                source_fence_receipt: source_fence_receipt.clone(),
-            })
-            .send()
-            .await
-            .with_context(|| format!("POST {commit_url}"))?
-            .error_for_status()
-            .with_context(|| format!("POST {commit_url} status"))?
-            .json()
-            .await
-            .with_context(|| format!("decode {commit_url}"))?;
+        let committed = self
+            .commit_target_worker(
+                &target_ep.base_url,
+                vm_id,
+                &migration_id,
+                &cert,
+                &source_fence_receipt,
+            )
+            .await?;
         let pause_duration_ms =
             u64::try_from(pause_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -317,10 +296,182 @@ impl MetalDriver {
             new_epoch: committed.active_epoch,
             certificate: cert,
             source_fence_receipt,
+            bytes_transferred: transfer.bytes_transferred,
+            transfer_duration_ms: transfer.transfer_duration_ms,
+            sparse_pagemap_enabled: transfer.sparse_pagemap_enabled,
+            synced_worker_nodes,
             pause_duration_ms,
             fenced_before_unpause: committed.fenced_before_unpause,
             target_record: committed.record,
         })
+    }
+
+    async fn prepare_target_worker(
+        &self,
+        target_base_url: &str,
+        source_node: &str,
+        source_record: &VmRecord,
+        migration_id: &str,
+        source_epoch: u64,
+        target_epoch: u64,
+    ) -> anyhow::Result<PrepareMigrationResponse> {
+        let prepare_req = PrepareMigrationRequest {
+            migration_id: migration_id.to_owned(),
+            vm_id: source_record.vm_id.clone(),
+            environment_id: source_record.environment_id.clone(),
+            organization_id: source_record.organization_id.clone(),
+            claim_uid: source_record.claim_uid.clone(),
+            operation_generation: source_record.operation_generation,
+            resources: source_record.resources,
+            launch_mode: LaunchMode::ReceiveMigration,
+            source_node: source_node.to_owned(),
+            source_epoch,
+            target_epoch,
+            tenant_vni: source_record.tenant_vni,
+            virtual_ip: source_record.virtual_ip,
+            daemon_token: Uuid::new_v4().to_string(),
+            egress_token: Uuid::new_v4().to_string(),
+            image_digest: source_record.image_digest.clone(),
+        };
+        let url = format!(
+            "{}/v1/vms/{}/migrate/prepare",
+            target_base_url.trim_end_matches('/'),
+            source_record.vm_id
+        );
+        self.client
+            .post(&url)
+            .bearer_auth(&self.config.auth_token)
+            .json(&prepare_req)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?
+            .error_for_status()
+            .with_context(|| format!("POST {url} status"))?
+            .json()
+            .await
+            .with_context(|| format!("decode {url}"))
+    }
+
+    async fn transfer_source_state(
+        &self,
+        source_base_url: &str,
+        vm_id: &str,
+        migration_id: &str,
+        expected_epoch: u64,
+        destination_url: &str,
+    ) -> anyhow::Result<TransferMigrationResponse> {
+        let url = format!(
+            "{}/v1/vms/{vm_id}/migrate/transfer",
+            source_base_url.trim_end_matches('/')
+        );
+        self.client
+            .post(&url)
+            .bearer_auth(&self.config.auth_token)
+            .json(&TransferMigrationRequest {
+                migration_id: migration_id.to_owned(),
+                expected_epoch,
+                destination_url: destination_url.to_owned(),
+            })
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?
+            .error_for_status()
+            .with_context(|| format!("POST {url} status"))?
+            .json()
+            .await
+            .with_context(|| format!("decode {url}"))
+    }
+
+    async fn quiesce_and_fence_source_worker(
+        &self,
+        source_base_url: &str,
+        vm_id: &str,
+        migration_id: &str,
+        expected_epoch: u64,
+        target_node: &str,
+    ) -> anyhow::Result<SourceFenceReceipt> {
+        let url = format!(
+            "{}/v1/vms/{vm_id}/migrate/quiesce-and-fence",
+            source_base_url.trim_end_matches('/')
+        );
+        self.client
+            .post(&url)
+            .bearer_auth(&self.config.auth_token)
+            .json(&QuiesceAndFenceRequest {
+                migration_id: migration_id.to_owned(),
+                expected_epoch,
+                target_node: target_node.to_owned(),
+            })
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?
+            .error_for_status()
+            .with_context(|| format!("POST {url} status"))?
+            .json()
+            .await
+            .with_context(|| format!("decode {url}"))
+    }
+
+    async fn sync_overlay_route_to_workers(
+        &self,
+        cert: &EpochCertificate,
+        owner_node_ip: Ipv4Addr,
+        geneve_port: u16,
+    ) -> anyhow::Result<usize> {
+        let req = SyncOverlayRouteRequest {
+            certificate: cert.clone(),
+            owner_node_ip,
+            geneve_port,
+        };
+        let mut synced = 0usize;
+        for ep in &self.config.endpoints {
+            let url = format!("{}/v1/overlay/routes", ep.base_url.trim_end_matches('/'));
+            let _: OverlayRouteEntry = self
+                .client
+                .post(&url)
+                .bearer_auth(&self.config.auth_token)
+                .json(&req)
+                .send()
+                .await
+                .with_context(|| format!("POST {url}"))?
+                .error_for_status()
+                .with_context(|| format!("POST {url} status"))?
+                .json()
+                .await
+                .with_context(|| format!("decode {url}"))?;
+            synced = synced.saturating_add(1);
+        }
+        Ok(synced)
+    }
+
+    async fn commit_target_worker(
+        &self,
+        target_base_url: &str,
+        vm_id: &str,
+        migration_id: &str,
+        certificate: &EpochCertificate,
+        source_fence_receipt: &SourceFenceReceipt,
+    ) -> anyhow::Result<CommitMigrationResponse> {
+        let url = format!(
+            "{}/v1/vms/{vm_id}/migrate/commit",
+            target_base_url.trim_end_matches('/')
+        );
+        self.client
+            .post(&url)
+            .bearer_auth(&self.config.auth_token)
+            .json(&CommitMigrationRequest {
+                migration_id: migration_id.to_owned(),
+                certificate: certificate.clone(),
+                source_fence_receipt: source_fence_receipt.clone(),
+            })
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?
+            .error_for_status()
+            .with_context(|| format!("POST {url} status"))?
+            .json()
+            .await
+            .with_context(|| format!("decode {url}"))
     }
 
     async fn best_effort_abort_target(&self, base_url: &str, vm_id: &str, migration_id: &str) {

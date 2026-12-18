@@ -276,6 +276,8 @@ async fn metal_driver_live_migrates_vm_preserving_stable_vip_and_enforcing_epoch
         .await
         .expect("live migrate VM");
     assert!(receipt.fenced_before_unpause);
+    assert!(receipt.bytes_transferred > 0);
+    assert_eq!(receipt.synced_worker_nodes, 2);
     assert_eq!(receipt.source_node, "metal-v2-node-0");
     assert_eq!(receipt.target_node, "metal-v2-node-1");
     assert_eq!(receipt.previous_epoch, 1);
@@ -333,4 +335,105 @@ async fn metal_driver_live_migrates_vm_preserving_stable_vip_and_enforcing_epoch
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn metal_driver_rolls_back_cleanly_when_transfer_fails_before_fencing() {
+    let authority = EpochAuthority::from_seed([77_u8; 32]);
+    let verifier = authority.verifier();
+    let overlay = Arc::new(InMemoryOverlayDataplane::new(verifier.clone()));
+
+    let src_vmm = Arc::new(InProcessVmmBackend::new());
+    let src_dir = tempfile::tempdir().expect("src tempdir");
+    let src_manager = Arc::new(
+        MetalVmManager::new_with_epoch_verifier(
+            WorkerConfig {
+                node_name: "metal-v2-rb-0".into(),
+                state_root: src_dir.path().to_path_buf(),
+                kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: src_dir.path().join("snapshots"),
+                total_vcpus: 64,
+                total_memory_mib: 131_072,
+                max_vms: 256,
+                uid_base: DEFAULT_UID_BASE,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            src_vmm.clone(),
+            Some(verifier.clone()),
+        )
+        .expect("init src manager"),
+    );
+    let src_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind src");
+    let src_addr = src_listener.local_addr().expect("src addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            src_listener,
+            build_router(ServerState {
+                manager: src_manager,
+                auth_token: Arc::new("rb-token".into()),
+            }),
+        )
+        .await;
+    });
+
+    let (_dst_dir, dst_url) =
+        spawn_named_test_worker("metal-v2-rb-1", "rb-token", Some(verifier)).await;
+
+    let driver = MetalDriver::new_with_overlay(
+        MetalDriverConfig {
+            endpoints: vec![
+                MetalWorkerEndpoint {
+                    node_name: "metal-v2-rb-0".into(),
+                    base_url: format!("http://{src_addr}"),
+                },
+                MetalWorkerEndpoint {
+                    node_name: "metal-v2-rb-1".into(),
+                    base_url: dst_url,
+                },
+            ],
+            auth_token: "rb-token".into(),
+            default_golden_snapshot_id: Some("std-v1".into()),
+            org_gate: MetalV2OrgGate::parse("org-rb").expect("parse gate"),
+            request_timeout: Duration::from_secs(5),
+        },
+        authority,
+        overlay.clone(),
+    )
+    .expect("construct driver");
+
+    let placement = Placement::new("metal-v2");
+    let created = driver
+        .claim_with_details(&placement, &sample_claim("org-rb", "env-rb-1"))
+        .await
+        .expect("claim VM");
+    let vm_id = created.claim.name.clone();
+    let pre_session = driver.session_identity_for_vm(&vm_id).expect("pre session");
+
+    // Inject vm.send-migration failure on source.
+    src_vmm.set_fail_send_migration(true);
+    let err = driver
+        .live_migrate_vm(&vm_id, "metal-v2-rb-1")
+        .await
+        .expect_err("transfer failure must fail live migration");
+    assert!(err.to_string().contains("/migrate/transfer"));
+
+    // Source remains authoritative at epoch 1 and target has 0 active VMs.
+    let post_probe = driver.probe(&placement, "env-rb-1").await.expect("probe");
+    assert!(post_probe.claim_ready);
+    assert_eq!(post_probe.node_name, "metal-v2-rb-0");
+    assert_eq!(post_probe.pod_ip, pre_session.virtual_ip.to_string());
+    overlay
+        .verify_packet_epoch(
+            pre_session.tenant_vni,
+            pre_session.virtual_ip,
+            1,
+            "metal-v2-rb-0",
+        )
+        .expect("epoch 1 remains active on source after pre-cutover rollback");
+    let caps = driver.node_capacities().await.expect("capacities");
+    assert_eq!(caps[0].active_vms, 1);
+    assert_eq!(caps[1].active_vms, 0);
 }

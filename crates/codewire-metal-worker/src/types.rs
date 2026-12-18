@@ -60,13 +60,15 @@ impl VmResources {
     }
 }
 
-/// How the VMM boots: cold boot or `MAP_PRIVATE` CoW fork from a golden
-/// snapshot (`shared=off` unconditionally).
+/// How the VMM boots: cold boot, `MAP_PRIVATE` CoW fork from a golden
+/// snapshot (`shared=off` unconditionally), or a confined live-migration
+/// receiver awaiting `PUT /api/v1/vm.receive-migration`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LaunchMode {
     ColdBoot,
     GoldenSnapshotFork { snapshot_id: String },
+    ReceiveMigration,
 }
 
 /// Request sent by `MetalDriver` to create or CoW-fork a VM on a metal worker.

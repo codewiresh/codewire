@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::WorkerError;
+use crate::overlay::OverlayRouteEntry;
 use crate::types::{LaunchMode, VmPhase, VmRecord, VmResources, validate_vm_id};
 
 /// Domain separator prefixed to every Ed25519 epoch certificate transcript.
@@ -271,7 +272,10 @@ pub enum MigrationPhase {
     PreparingTarget,
     /// Target receiver VMM is staged in `Paused` state; source still runs.
     TargetStaged,
-    /// Pausing source VMM and transferring final dirty state.
+    /// Streaming live guest memory and device state from source to target
+    /// (`vm.send-migration` -> `vm.receive-migration`).
+    TransferringState,
+    /// Pausing source VMM and finalizing dirty state before fencing.
     QuiescingSource,
     /// Source VMM has been fenced (terminated + credentials wiped + route detached).
     SourceFenced,
@@ -290,6 +294,7 @@ impl MigrationPhase {
         match self {
             Self::PreparingTarget => "preparing_target",
             Self::TargetStaged => "target_staged",
+            Self::TransferringState => "transferring_state",
             Self::QuiescingSource => "quiescing_source",
             Self::SourceFenced => "source_fenced",
             Self::OverlayCutoverCommitted => "overlay_cutover_committed",
@@ -315,6 +320,7 @@ pub struct MigrationStateMachine {
     pub source_epoch: u64,
     pub target_epoch: u64,
     phase: MigrationPhase,
+    transfer_receipt: Option<TransferMigrationResponse>,
     source_fence_receipt: Option<SourceFenceReceipt>,
     epoch_certificate: Option<EpochCertificate>,
 }
@@ -360,6 +366,7 @@ impl MigrationStateMachine {
             source_epoch: params.source_epoch,
             target_epoch,
             phase: MigrationPhase::PreparingTarget,
+            transfer_receipt: None,
             source_fence_receipt: None,
             epoch_certificate: None,
         })
@@ -367,6 +374,10 @@ impl MigrationStateMachine {
 
     pub const fn phase(&self) -> MigrationPhase {
         self.phase
+    }
+
+    pub fn transfer_receipt(&self) -> Option<&TransferMigrationResponse> {
+        self.transfer_receipt.as_ref()
     }
 
     pub fn source_fence_receipt(&self) -> Option<&SourceFenceReceipt> {
@@ -391,8 +402,47 @@ impl MigrationStateMachine {
         Ok(())
     }
 
+    pub fn begin_state_transfer(&mut self) -> Result<(), WorkerError> {
+        self.expect_phase(MigrationPhase::TargetStaged, "begin_state_transfer")?;
+        self.phase = MigrationPhase::TransferringState;
+        Ok(())
+    }
+
+    pub fn record_state_transferred(
+        &mut self,
+        receipt: TransferMigrationResponse,
+    ) -> Result<(), WorkerError> {
+        self.expect_phase(
+            MigrationPhase::TransferringState,
+            "record_state_transferred",
+        )?;
+        if receipt.vm_id != self.vm_id || receipt.migration_id != self.migration_id {
+            return Err(WorkerError::EpochFencingViolation(
+                "state transfer receipt identity mismatch".into(),
+            ));
+        }
+        if receipt.source_epoch != self.source_epoch {
+            return Err(WorkerError::StaleEpoch {
+                vm_id: self.vm_id.clone(),
+                active_epoch: self.source_epoch,
+                presented_epoch: receipt.source_epoch,
+            });
+        }
+        self.transfer_receipt = Some(receipt);
+        self.phase = MigrationPhase::QuiescingSource;
+        Ok(())
+    }
+
     pub fn begin_source_quiesce(&mut self) -> Result<(), WorkerError> {
-        self.expect_phase(MigrationPhase::TargetStaged, "begin_source_quiesce")?;
+        if !matches!(
+            self.phase,
+            MigrationPhase::TargetStaged | MigrationPhase::TransferringState
+        ) {
+            return Err(WorkerError::InvalidStateTransition {
+                from: self.phase.as_str(),
+                action: "begin_source_quiesce",
+            });
+        }
         self.phase = MigrationPhase::QuiescingSource;
         Ok(())
     }
@@ -479,6 +529,7 @@ impl MigrationStateMachine {
         match self.phase {
             MigrationPhase::PreparingTarget
             | MigrationPhase::TargetStaged
+            | MigrationPhase::TransferringState
             | MigrationPhase::QuiescingSource => {
                 self.phase = MigrationPhase::Aborted;
                 Ok(())
@@ -558,6 +609,49 @@ pub struct PrepareMigrationResponse {
     pub tenant_vni: u32,
     pub virtual_ip: Ipv4Addr,
     pub staged_phase: VmPhase,
+    /// Validated Cloud Hypervisor `vm.receive-migration` transport URL
+    /// (`unix:<path>` or `tcp:<ip>:<port>`).
+    #[serde(default)]
+    pub receiver_url: String,
+}
+
+/// Request sent to source `cw-metal-worker` (`POST /v1/vms/{vm_id}/migrate/transfer`)
+/// to stream live VM memory and device state via `PUT /api/v1/vm.send-migration`.
+/// If transfer fails, source cleanly rolls back to `Running` without fencing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferMigrationRequest {
+    pub migration_id: String,
+    pub expected_epoch: u64,
+    pub destination_url: String,
+}
+
+/// Telemetry and digest proof returned once `vm.send-migration` finishes on source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferMigrationResponse {
+    pub migration_id: String,
+    pub vm_id: String,
+    pub source_epoch: u64,
+    pub bytes_transferred: u64,
+    pub transfer_duration_ms: u64,
+    pub sparse_pagemap_enabled: bool,
+    pub state_digest_sha256: String,
+}
+
+/// Request sent by `MetalDriver` (`POST /v1/overlay/routes`) to synchronize a
+/// cryptographically signed [`EpochCertificate`] route onto a worker's local
+/// eBPF-ready overlay routing table before target unpause.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncOverlayRouteRequest {
+    pub certificate: EpochCertificate,
+    pub owner_node_ip: Ipv4Addr,
+    pub geneve_port: u16,
+}
+
+/// Snapshot of a worker's local overlay routing table (`GET /v1/overlay/routes`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayRoutesResponse {
+    pub routes: Vec<OverlayRouteEntry>,
+    pub bpf_entry_count: usize,
 }
 
 /// Request sent to source `cw-metal-worker` (`POST /v1/vms/{vm_id}/migrate/quiesce-and-fence`)

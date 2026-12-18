@@ -16,15 +16,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use chrono::Utc;
 
 use crate::cgroup::{CgroupHandle, CgroupManager};
+use crate::ch_api::MigrationTransportUrl;
 use crate::credentials::{ScopedVmCredentials, chown_if_root};
 use crate::error::WorkerError;
 use crate::migration::{
     AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse, EpochVerifier,
-    INITIAL_MIGRATION_EPOCH, PrepareMigrationRequest, PrepareMigrationResponse,
-    QuiesceAndFenceRequest, SourceFenceReceipt, compute_state_digest,
+    INITIAL_MIGRATION_EPOCH, OverlayRoutesResponse, PrepareMigrationRequest,
+    PrepareMigrationResponse, QuiesceAndFenceRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
+    TransferMigrationRequest, TransferMigrationResponse, compute_state_digest,
 };
 use crate::netns::{GUEST_DAEMON_PORT, GUEST_SSH_PORT, NetnsHandle, NetnsManager};
-use crate::overlay::derive_tenant_vni;
+use crate::overlay::{
+    InMemoryOverlayDataplane, OverlayDataplane, OverlayRouteEntry, derive_tenant_vni,
+};
 use crate::types::{
     AttestRequest, AttestResponse, CreateVmRequest, LaunchMode, NodeCapacity, VmPhase, VmRecord,
     validate_vm_id,
@@ -90,6 +94,9 @@ pub struct MetalVmManager {
     /// Public-key-only Ed25519 verifier for cryptographic epoch fencing
     /// (Guardrail #4). Required before any staged migration target can unpause.
     epoch_verifier: Option<EpochVerifier>,
+    /// Worker-local eBPF-ready overlay dataplane synced by `MetalDriver` via
+    /// Ed25519-signed [`EpochCertificate`]s before target unpause.
+    overlay: Option<Arc<dyn OverlayDataplane>>,
     active_vms: AtomicU32,
     used_vcpus: AtomicU32,
     used_memory_mib: AtomicU32,
@@ -120,6 +127,9 @@ impl MetalVmManager {
         for _ in 0..NUM_SHARDS {
             shards.push(Mutex::new(HashMap::new()));
         }
+        let overlay = epoch_verifier.as_ref().map(|v| {
+            Arc::new(InMemoryOverlayDataplane::new(v.clone())) as Arc<dyn OverlayDataplane>
+        });
         Ok(Self {
             config,
             uid_pool,
@@ -129,6 +139,7 @@ impl MetalVmManager {
             shards,
             fenced_epochs: Mutex::new(HashMap::new()),
             epoch_verifier,
+            overlay,
             active_vms: AtomicU32::new(0),
             used_vcpus: AtomicU32::new(0),
             used_memory_mib: AtomicU32::new(0),
@@ -146,6 +157,50 @@ impl MetalVmManager {
             .unwrap_or_else(PoisonError::into_inner)
             .get(vm_id)
             .copied()
+    }
+
+    /// Reference to this worker's local eBPF-ready overlay dataplane, when
+    /// configured with an [`EpochVerifier`].
+    pub fn overlay_dataplane(&self) -> Option<&Arc<dyn OverlayDataplane>> {
+        self.overlay.as_ref()
+    }
+
+    /// Install or atomically cut over a VM's virtual-IP route in this worker's
+    /// local overlay dataplane after verifying the Ed25519 [`EpochCertificate`].
+    pub fn sync_overlay_route(
+        &self,
+        req: SyncOverlayRouteRequest,
+    ) -> Result<OverlayRouteEntry, WorkerError> {
+        let overlay = self.overlay.as_ref().ok_or_else(|| {
+            WorkerError::EpochFencingViolation(
+                "worker has no EpochVerifier configured; refusing overlay route sync".into(),
+            )
+        })?;
+        let update = overlay.upsert_route(
+            &req.certificate,
+            req.owner_node_ip,
+            req.geneve_port,
+            Utc::now().timestamp(),
+        )?;
+        Ok(update.entry)
+    }
+
+    /// Return all active routes in this worker's local overlay dataplane.
+    pub fn list_overlay_routes(&self) -> OverlayRoutesResponse {
+        match &self.overlay {
+            Some(overlay) => {
+                let routes = overlay.list_routes();
+                let bpf_entry_count = overlay.export_bpf_map_entries().len();
+                OverlayRoutesResponse {
+                    routes,
+                    bpf_entry_count,
+                }
+            }
+            None => OverlayRoutesResponse {
+                routes: Vec::new(),
+                bpf_entry_count: 0,
+            },
+        }
     }
 
     fn shard_for(&self, vm_id: &str) -> &Mutex<HashMap<String, ShardSlot>> {
@@ -307,7 +362,7 @@ impl MetalVmManager {
         };
 
         let snapshot_dir = match &req.launch_mode {
-            LaunchMode::ColdBoot => None,
+            LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => None,
             LaunchMode::GoldenSnapshotFork { snapshot_id } => {
                 if validate_vm_id(snapshot_id).is_err() {
                     let _ = self.netns.destroy(&netns);
@@ -502,7 +557,7 @@ impl MetalVmManager {
                 });
             }
             let snapshot_dir = match &vm.launch_mode {
-                LaunchMode::ColdBoot => None,
+                LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => None,
                 LaunchMode::GoldenSnapshotFork { snapshot_id } => {
                     Some(self.config.snapshot_root.join(snapshot_id))
                 }
@@ -741,7 +796,7 @@ impl MetalVmManager {
             claim_uid: req.claim_uid,
             operation_generation: req.operation_generation,
             resources: req.resources,
-            launch_mode: req.launch_mode,
+            launch_mode: LaunchMode::ReceiveMigration,
             daemon_token: req.daemon_token,
             egress_token: req.egress_token,
             image_digest: req.image_digest,
@@ -751,18 +806,26 @@ impl MetalVmManager {
         };
 
         let _ = self.create_vm(create_req).await?;
-        let handle = {
+        let (handle, vm_state_dir) = {
             let shard = self
                 .shard_for(&req.vm_id)
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             match shard.get(&req.vm_id) {
-                Some(ShardSlot::Ready(vm)) => vm.vmm.clone(),
+                Some(ShardSlot::Ready(vm)) => (vm.vmm.clone(), vm.vm_state_dir.clone()),
                 _ => return Err(WorkerError::NotFound(req.vm_id)),
             }
         };
-        if let Some(handle) = handle {
-            self.vmm.pause(&req.vm_id, &handle).await?;
+        let receiver_url = MigrationTransportUrl::UnixSocket(vm_state_dir.join("migrate-rx.sock"));
+        if let Some(handle) = handle
+            && let Err(err) = self
+                .vmm
+                .receive_migration(&req.vm_id, &handle, &receiver_url)
+                .await
+        {
+            // Best-effort cleanup of the staged receiver VM if `vm.receive-migration` fails.
+            let _ = self.destroy_vm(&req.vm_id).await;
+            return Err(err);
         }
 
         let mut shard = self
@@ -791,6 +854,96 @@ impl MetalVmManager {
             tenant_vni: req.tenant_vni,
             virtual_ip: req.virtual_ip,
             staged_phase: VmPhase::Paused,
+            receiver_url: receiver_url.to_ch_url(),
+        })
+    }
+
+    /// Stream live VM memory and device state from this source worker to
+    /// `req.destination_url` via Cloud Hypervisor `vm.send-migration`.
+    ///
+    /// If transfer fails before fencing, the VM cleanly rolls back from
+    /// [`VmPhase::Migrating`] to [`VmPhase::Running`] without fencing the epoch.
+    pub async fn transfer_migration_source(
+        &self,
+        vm_id: &str,
+        req: TransferMigrationRequest,
+    ) -> Result<TransferMigrationResponse, WorkerError> {
+        if req.migration_id.trim().is_empty() {
+            return Err(WorkerError::InvalidRequest(
+                "migration_id must be non-empty".into(),
+            ));
+        }
+        let destination_url = MigrationTransportUrl::parse(&req.destination_url)?;
+
+        let (handle, virtual_ip) = {
+            let mut shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let vm = match shard.get_mut(vm_id) {
+                Some(ShardSlot::Ready(vm)) => vm,
+                _ => {
+                    if let Some(fenced_epoch) = self.fenced_epoch_for(vm_id) {
+                        return Err(WorkerError::StaleEpoch {
+                            vm_id: vm_id.to_owned(),
+                            active_epoch: fenced_epoch.saturating_add(1),
+                            presented_epoch: req.expected_epoch,
+                        });
+                    }
+                    return Err(WorkerError::NotFound(vm_id.to_owned()));
+                }
+            };
+            if vm.record.migration_epoch != req.expected_epoch {
+                return Err(WorkerError::StaleEpoch {
+                    vm_id: vm_id.to_owned(),
+                    active_epoch: vm.record.migration_epoch,
+                    presented_epoch: req.expected_epoch,
+                });
+            }
+            if vm.record.phase != VmPhase::Running {
+                return Err(WorkerError::InvalidStateTransition {
+                    from: vm.record.phase.as_str(),
+                    action: "transfer_migration",
+                });
+            }
+            let handle = vm.vmm.clone().ok_or_else(|| {
+                WorkerError::Migration(format!("VM {vm_id} has no running VMM handle"))
+            })?;
+            vm.record.phase = VmPhase::Migrating;
+            (handle, vm.record.virtual_ip)
+        };
+
+        let stats = match self
+            .vmm
+            .send_migration(vm_id, &handle, &destination_url)
+            .await
+        {
+            Ok(stats) => stats,
+            Err(err) => {
+                // Pre-cutover rollback: source was not fenced, so return to Running.
+                let mut shard = self
+                    .shard_for(vm_id)
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id)
+                    && vm.record.phase == VmPhase::Migrating
+                {
+                    vm.record.phase = VmPhase::Running;
+                }
+                return Err(err);
+            }
+        };
+
+        let state_digest_sha256 =
+            compute_state_digest(vm_id, &req.migration_id, req.expected_epoch, virtual_ip);
+        Ok(TransferMigrationResponse {
+            migration_id: req.migration_id,
+            vm_id: vm_id.to_owned(),
+            source_epoch: req.expected_epoch,
+            bytes_transferred: stats.bytes_transferred,
+            transfer_duration_ms: stats.transfer_duration_ms,
+            sparse_pagemap_enabled: stats.sparse_pagemap_enabled,
+            state_digest_sha256,
         })
     }
 
@@ -822,7 +975,10 @@ impl MetalVmManager {
                             presented_epoch: req.expected_epoch,
                         });
                     }
-                    if !matches!(vm.record.phase, VmPhase::Running | VmPhase::Paused) {
+                    if !matches!(
+                        vm.record.phase,
+                        VmPhase::Running | VmPhase::Paused | VmPhase::Migrating
+                    ) {
                         return Err(WorkerError::InvalidStateTransition {
                             from: vm.record.phase.as_str(),
                             action: "quiesce_and_fence",

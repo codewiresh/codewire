@@ -10,10 +10,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
+use crate::ch_api::{self, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::error::WorkerError;
 use crate::types::{LaunchMode, VmResources};
 use crate::uid_pool::UidSlot;
@@ -84,6 +88,11 @@ impl CloudHypervisorArgs {
                     format!("source_url=file://{},prefault=off", snapshot_dir.display()),
                 ]);
             }
+            LaunchMode::ReceiveMigration => {
+                // Confined bare VMM waiting for `PUT /api/v1/vm.receive-migration`
+                // on `api_socket`; memory and device topology arrive over the
+                // sparse `shared=off` migration stream.
+            }
         }
 
         let built = Self {
@@ -124,6 +133,14 @@ pub struct VmmHandle {
     pub api_socket: PathBuf,
 }
 
+/// Telemetry returned when a source VMM finishes `vm.send-migration`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationTransferStats {
+    pub bytes_transferred: u64,
+    pub transfer_duration_ms: u64,
+    pub sparse_pagemap_enabled: bool,
+}
+
 /// Abstract VMM supervisor backend (real Cloud Hypervisor on Linux KVM or
 /// in-process backend for unit/integration tests and control-plane benchmarks).
 #[async_trait]
@@ -131,6 +148,18 @@ pub trait VmmBackend: Send + Sync {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError>;
     async fn pause(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     async fn resume(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
+    async fn receive_migration(
+        &self,
+        vm_id: &str,
+        handle: &VmmHandle,
+        receiver_url: &MigrationTransportUrl,
+    ) -> Result<(), WorkerError>;
+    async fn send_migration(
+        &self,
+        vm_id: &str,
+        handle: &VmmHandle,
+        destination_url: &MigrationTransportUrl,
+    ) -> Result<MigrationTransferStats, WorkerError>;
     async fn stop(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     async fn destroy(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     fn verify_pagemap(&self) -> Result<bool, WorkerError>;
@@ -225,12 +254,49 @@ impl VmmBackend for CloudHypervisorBackend {
         }
     }
 
-    async fn pause(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
-        Ok(())
+    async fn pause(&self, _vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+        ch_api::vm_pause(&handle.api_socket).await
     }
 
-    async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
-        Ok(())
+    async fn resume(&self, _vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+        ch_api::vm_resume(&handle.api_socket).await
+    }
+
+    async fn receive_migration(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+        receiver_url: &MigrationTransportUrl,
+    ) -> Result<(), WorkerError> {
+        ch_api::vm_receive_migration(
+            &handle.api_socket,
+            receiver_url,
+            DEFAULT_CH_MIGRATION_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn send_migration(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+        destination_url: &MigrationTransportUrl,
+    ) -> Result<MigrationTransferStats, WorkerError> {
+        let started = Instant::now();
+        let sparse_pagemap_enabled = self.verify_pagemap().unwrap_or(false);
+        ch_api::vm_send_migration(
+            &handle.api_socket,
+            destination_url,
+            false,
+            DEFAULT_CH_MIGRATION_TIMEOUT,
+        )
+        .await?;
+        let transfer_duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(MigrationTransferStats {
+            bytes_transferred: 0,
+            transfer_duration_ms,
+            sparse_pagemap_enabled,
+        })
     }
 
     async fn stop(&self, vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
@@ -271,14 +337,30 @@ impl VmmBackend for CloudHypervisorBackend {
 /// worker-plane throughput benchmarks.
 #[derive(Debug, Default)]
 pub struct InProcessVmmBackend {
-    next_pid: std::sync::atomic::AtomicU32,
+    next_pid: AtomicU32,
+    fail_send_migration: AtomicBool,
+    fail_receive_migration: AtomicBool,
 }
 
 impl InProcessVmmBackend {
     pub fn new() -> Self {
         Self {
-            next_pid: std::sync::atomic::AtomicU32::new(10_000),
+            next_pid: AtomicU32::new(10_000),
+            fail_send_migration: AtomicBool::new(false),
+            fail_receive_migration: AtomicBool::new(false),
         }
+    }
+
+    /// Inject a synthetic `vm.send-migration` failure to verify pre-cutover
+    /// rollback behavior without fencing the source VM.
+    pub fn set_fail_send_migration(&self, fail: bool) {
+        self.fail_send_migration.store(fail, Ordering::Release);
+    }
+
+    /// Inject a synthetic `vm.receive-migration` failure to verify staged
+    /// target cleanup on prepare failure.
+    pub fn set_fail_receive_migration(&self, fail: bool) {
+        self.fail_receive_migration.store(fail, Ordering::Release);
     }
 }
 
@@ -286,9 +368,7 @@ impl InProcessVmmBackend {
 impl VmmBackend for InProcessVmmBackend {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
         let built = CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), spec)?;
-        let pid = self
-            .next_pid
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
         Ok(VmmHandle {
             pid,
             api_socket: built.api_socket,
@@ -301,6 +381,40 @@ impl VmmBackend for InProcessVmmBackend {
 
     async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
         Ok(())
+    }
+
+    async fn receive_migration(
+        &self,
+        vm_id: &str,
+        _handle: &VmmHandle,
+        _receiver_url: &MigrationTransportUrl,
+    ) -> Result<(), WorkerError> {
+        if self.fail_receive_migration.load(Ordering::Acquire) {
+            return Err(WorkerError::Migration(format!(
+                "injected vm.receive-migration failure for VM {vm_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn send_migration(
+        &self,
+        vm_id: &str,
+        _handle: &VmmHandle,
+        _destination_url: &MigrationTransportUrl,
+    ) -> Result<MigrationTransferStats, WorkerError> {
+        if self.fail_send_migration.load(Ordering::Acquire) {
+            return Err(WorkerError::Migration(format!(
+                "injected vm.send-migration failure for VM {vm_id}"
+            )));
+        }
+        let sparse_pagemap_enabled = self.verify_pagemap().unwrap_or(true);
+        Ok(MigrationTransferStats {
+            // Deterministic representative sparse transfer size for tests.
+            bytes_transferred: 416 * 1024 * 1024,
+            transfer_duration_ms: 1,
+            sparse_pagemap_enabled,
+        })
     }
 
     async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
@@ -386,6 +500,21 @@ mod tests {
                 .any(|a| a
                     == "source_url=file:///var/lib/cw-metal-worker/golden/std-v1,prefault=off")
         );
+    }
+
+    #[test]
+    fn receive_migration_mode_builds_confined_bare_vmm_args() {
+        let built = CloudHypervisorArgs::build(
+            Path::new("/usr/bin/cloud-hypervisor"),
+            &sample_spec(LaunchMode::ReceiveMigration),
+        )
+        .expect("build receive-migration args");
+
+        assert!(built.args.iter().any(|a| a == "--api-socket"));
+        assert!(built.args.iter().any(|a| a == "--seccomp"));
+        assert!(built.args.iter().any(|a| a == "--landlock"));
+        assert!(!built.args.iter().any(|a| a == "--kernel"));
+        assert!(!built.args.iter().any(|a| a.contains("shared=on")));
     }
 
     #[test]

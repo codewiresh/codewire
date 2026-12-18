@@ -16,6 +16,7 @@ use codewire_metal_worker::migration::{
     AbortMigrationRequest, CommitMigrationRequest, DEFAULT_EPOCH_CERT_TTL_SECS, EpochAuthority,
     EpochIssueParams, EpochVerifier, INITIAL_MIGRATION_EPOCH, MigrationPhase, MigrationStartParams,
     MigrationStateMachine, PrepareMigrationRequest, QuiesceAndFenceRequest, SourceFenceReceipt,
+    SyncOverlayRouteRequest, TransferMigrationRequest,
 };
 use codewire_metal_worker::netns::InMemoryNetnsManager;
 use codewire_metal_worker::overlay::{
@@ -513,6 +514,263 @@ async fn worker_blocks_unverified_target_unpause_and_permanently_fences_source_e
                 },
             )
             .await,
+        Err(WorkerError::EpochFencingViolation(_))
+    ));
+}
+
+#[tokio::test]
+async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() {
+    let authority = EpochAuthority::from_seed([41_u8; 32]);
+    let src_vmm = Arc::new(InProcessVmmBackend::new());
+    let dst_vmm = Arc::new(InProcessVmmBackend::new());
+
+    let src_dir = tempfile::tempdir().expect("src tempdir");
+    let source = Arc::new(
+        MetalVmManager::new_with_epoch_verifier(
+            WorkerConfig {
+                node_name: "metal-src".into(),
+                state_root: src_dir.path().to_path_buf(),
+                kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: src_dir.path().join("snapshots"),
+                total_vcpus: 32,
+                total_memory_mib: 65_536,
+                max_vms: 128,
+                uid_base: DEFAULT_UID_BASE,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            src_vmm.clone(),
+            Some(authority.verifier()),
+        )
+        .expect("init source"),
+    );
+
+    let dst_dir = tempfile::tempdir().expect("dst tempdir");
+    let target = Arc::new(
+        MetalVmManager::new_with_epoch_verifier(
+            WorkerConfig {
+                node_name: "metal-dst".into(),
+                state_root: dst_dir.path().to_path_buf(),
+                kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: dst_dir.path().join("snapshots"),
+                total_vcpus: 32,
+                total_memory_mib: 65_536,
+                max_vms: 128,
+                uid_base: DEFAULT_UID_BASE,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            dst_vmm.clone(),
+            Some(authority.verifier()),
+        )
+        .expect("init target"),
+    );
+
+    let vni = derive_tenant_vni("org-rollback");
+    let vip = Ipv4Addr::new(100, 96, 12, 7);
+    let created = source
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-rb-1".into(),
+            environment_id: "env-rb-1".into(),
+            organization_id: "org-rollback".into(),
+            claim_uid: "claim-rb-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "rb-daemon".into(),
+            egress_token: "rb-egress".into(),
+            image_digest: None,
+            virtual_ip: Some(vip),
+            tenant_vni: Some(vni),
+            migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
+        })
+        .await
+        .expect("create source vm");
+
+    // 1. Injected vm.receive-migration failure on target must clean up all target capacity.
+    dst_vmm.set_fail_receive_migration(true);
+    assert!(matches!(
+        target
+            .prepare_migration_target(PrepareMigrationRequest {
+                migration_id: "mig-fail-rx".into(),
+                vm_id: "sandbox-rb-1".into(),
+                environment_id: "env-rb-1".into(),
+                organization_id: "org-rollback".into(),
+                claim_uid: "claim-rb-1".into(),
+                operation_generation: 1,
+                resources: created.resources,
+                launch_mode: LaunchMode::ReceiveMigration,
+                source_node: "metal-src".into(),
+                source_epoch: 1,
+                target_epoch: 2,
+                tenant_vni: vni,
+                virtual_ip: vip,
+                daemon_token: "dst-daemon".into(),
+                egress_token: "dst-egress".into(),
+                image_digest: None,
+            })
+            .await,
+        Err(WorkerError::Migration(_))
+    ));
+    assert_eq!(target.capacity().active_vms, 0);
+    dst_vmm.set_fail_receive_migration(false);
+
+    // 2. Stage target cleanly, then inject vm.send-migration failure on source.
+    let prepared = target
+        .prepare_migration_target(PrepareMigrationRequest {
+            migration_id: "mig-fail-tx".into(),
+            vm_id: "sandbox-rb-1".into(),
+            environment_id: "env-rb-1".into(),
+            organization_id: "org-rollback".into(),
+            claim_uid: "claim-rb-1".into(),
+            operation_generation: 1,
+            resources: created.resources,
+            launch_mode: LaunchMode::ReceiveMigration,
+            source_node: "metal-src".into(),
+            source_epoch: 1,
+            target_epoch: 2,
+            tenant_vni: vni,
+            virtual_ip: vip,
+            daemon_token: "dst-daemon".into(),
+            egress_token: "dst-egress".into(),
+            image_digest: None,
+        })
+        .await
+        .expect("prepare target");
+    assert!(prepared.receiver_url.starts_with("unix:"));
+
+    src_vmm.set_fail_send_migration(true);
+    assert!(matches!(
+        source
+            .transfer_migration_source(
+                "sandbox-rb-1",
+                TransferMigrationRequest {
+                    migration_id: "mig-fail-tx".into(),
+                    expected_epoch: 1,
+                    destination_url: prepared.receiver_url.clone(),
+                },
+            )
+            .await,
+        Err(WorkerError::Migration(_))
+    ));
+
+    // Source must roll back cleanly to Running with zero fencing and intact attestation.
+    assert_eq!(
+        source
+            .get_vm("sandbox-rb-1")
+            .expect("source still present")
+            .phase,
+        VmPhase::Running
+    );
+    assert_eq!(source.fenced_epoch_for("sandbox-rb-1"), None);
+    source
+        .attest_vm(&AttestRequest {
+            vm_id: "sandbox-rb-1".into(),
+            daemon_token: "rb-daemon".into(),
+        })
+        .expect("source attestation remains valid after transfer rollback");
+
+    // Staged target can be aborted cleanly before cutover.
+    target
+        .abort_migration_target(
+            "sandbox-rb-1",
+            AbortMigrationRequest {
+                migration_id: "mig-fail-tx".into(),
+            },
+        )
+        .await
+        .expect("abort staged target");
+    assert_eq!(target.capacity().active_vms, 0);
+}
+
+#[test]
+fn worker_overlay_sync_verifies_ed25519_and_rejects_stale_epoch_replays() {
+    let authority = EpochAuthority::from_seed([61_u8; 32]);
+    let rogue = EpochAuthority::from_seed([62_u8; 32]);
+    let (_dir, worker) = test_worker("metal-overlay-0", Some(authority.verifier()));
+
+    let vni = derive_tenant_vni("org-overlay");
+    let vip = Ipv4Addr::new(100, 96, 20, 1);
+    let now = Utc::now().timestamp();
+
+    let cert_e2 = authority
+        .issue_certificate(EpochIssueParams {
+            vm_id: "sandbox-ov-1".into(),
+            organization_id: "org-overlay".into(),
+            tenant_vni: vni,
+            virtual_ip: vip,
+            epoch: 2,
+            owner_node: "metal-overlay-0".into(),
+            previous_owner_node: Some("metal-overlay-prev".into()),
+            migration_id: "mig-ov-2".into(),
+            now_unix_secs: now,
+            ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
+        })
+        .expect("issue cert e2");
+
+    let entry = worker
+        .sync_overlay_route(SyncOverlayRouteRequest {
+            certificate: cert_e2,
+            owner_node_ip: Ipv4Addr::new(10, 240, 0, 2),
+            geneve_port: DEFAULT_GENEVE_PORT,
+        })
+        .expect("sync valid cert e2");
+    assert_eq!(entry.active_epoch, 2);
+    assert_eq!(entry.virtual_ip, vip);
+
+    let listing = worker.list_overlay_routes();
+    assert_eq!(listing.routes.len(), 1);
+    assert_eq!(listing.bpf_entry_count, 1);
+
+    // Stale epoch 1 certificate must be rejected.
+    let cert_e1 = authority
+        .issue_certificate(EpochIssueParams {
+            vm_id: "sandbox-ov-1".into(),
+            organization_id: "org-overlay".into(),
+            tenant_vni: vni,
+            virtual_ip: vip,
+            epoch: 1,
+            owner_node: "metal-overlay-prev".into(),
+            previous_owner_node: None,
+            migration_id: "mig-ov-1".into(),
+            now_unix_secs: now,
+            ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
+        })
+        .expect("issue cert e1");
+    assert!(matches!(
+        worker.sync_overlay_route(SyncOverlayRouteRequest {
+            certificate: cert_e1,
+            owner_node_ip: Ipv4Addr::new(10, 240, 0, 1),
+            geneve_port: DEFAULT_GENEVE_PORT,
+        }),
+        Err(WorkerError::StaleEpoch { .. })
+    ));
+
+    // Rogue certificate at epoch 3 must be rejected.
+    let forged = rogue
+        .issue_certificate(EpochIssueParams {
+            vm_id: "sandbox-ov-1".into(),
+            organization_id: "org-overlay".into(),
+            tenant_vni: vni,
+            virtual_ip: vip,
+            epoch: 3,
+            owner_node: "metal-overlay-rogue".into(),
+            previous_owner_node: Some("metal-overlay-0".into()),
+            migration_id: "mig-ov-3".into(),
+            now_unix_secs: now,
+            ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
+        })
+        .expect("forged cert");
+    assert!(matches!(
+        worker.sync_overlay_route(SyncOverlayRouteRequest {
+            certificate: forged,
+            owner_node_ip: Ipv4Addr::new(10, 240, 0, 9),
+            geneve_port: DEFAULT_GENEVE_PORT,
+        }),
         Err(WorkerError::EpochFencingViolation(_))
     ));
 }

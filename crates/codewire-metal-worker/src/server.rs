@@ -11,9 +11,11 @@ use crate::credentials::constant_time_token_eq;
 use crate::error::WorkerError;
 use crate::manager::MetalVmManager;
 use crate::migration::{
-    AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse,
+    AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse, OverlayRoutesResponse,
     PrepareMigrationRequest, PrepareMigrationResponse, QuiesceAndFenceRequest, SourceFenceReceipt,
+    SyncOverlayRouteRequest, TransferMigrationRequest, TransferMigrationResponse,
 };
+use crate::overlay::OverlayRouteEntry;
 use crate::types::{AttestRequest, AttestResponse, CreateVmRequest, NodeCapacity, VmRecord};
 
 #[derive(Clone)]
@@ -34,12 +36,17 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/vms/{vm_id}/suspend", post(suspend_vm))
         .route("/v1/vms/{vm_id}/resume", post(resume_vm))
         .route("/v1/vms/{vm_id}/migrate/prepare", post(prepare_migration))
+        .route("/v1/vms/{vm_id}/migrate/transfer", post(transfer_migration))
         .route(
             "/v1/vms/{vm_id}/migrate/quiesce-and-fence",
             post(quiesce_and_fence_migration),
         )
         .route("/v1/vms/{vm_id}/migrate/commit", post(commit_migration))
         .route("/v1/vms/{vm_id}/migrate/abort", post(abort_migration))
+        .route(
+            "/v1/overlay/routes",
+            get(list_overlay_routes).post(sync_overlay_route),
+        )
         .route("/v1/attest", post(attest_vm))
         .with_state(state)
 }
@@ -170,6 +177,18 @@ async fn prepare_migration(
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
+async fn transfer_migration(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<TransferMigrationRequest>,
+) -> Result<Json<TransferMigrationResponse>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(
+        state.manager.transfer_migration_source(&vm_id, req).await?,
+    ))
+}
+
 async fn quiesce_and_fence_migration(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -203,4 +222,21 @@ async fn abort_migration(
     require_auth(&headers, &state.auth_token)?;
     state.manager.abort_migration_target(&vm_id, req).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_overlay_routes(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<OverlayRoutesResponse>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.list_overlay_routes()))
+}
+
+async fn sync_overlay_route(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<SyncOverlayRouteRequest>,
+) -> Result<Json<OverlayRouteEntry>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.sync_overlay_route(req)?))
 }
