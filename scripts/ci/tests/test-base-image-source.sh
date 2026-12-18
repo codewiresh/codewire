@@ -23,8 +23,10 @@ bash -n "$ENTRYPOINT" "$APT_RETRY"
 
 grep -Eq '^FROM ubuntu:noble@sha256:[0-9a-f]{64}$' "$DOCKERFILE" ||
   fail 'base image is not rooted in a digest-pinned Ubuntu Noble definition'
-grep -qF 'snapshot.ubuntu.com/ubuntu/20261210T000000Z/' "$SOURCES" ||
+grep -qF 'snapshot.ubuntu.com/ubuntu/20261218T000000Z/' "$SOURCES" ||
   fail 'base image does not use the reviewed Ubuntu snapshot'
+grep -qF 'login=1:4.13+dfsg1-4ubuntu3.4 passwd=1:4.13+dfsg1-4ubuntu3.4' "$DOCKERFILE" ||
+  fail 'base image does not upgrade login and passwd to the CVE-2026-150246 fix'
 grep -qxF 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' "$SOURCES" ||
   fail 'base Ubuntu snapshot does not require archive signature verification'
 grep -qxF 'Acquire::http::Timeout "30";' "$APT_TRANSPORT" ||
