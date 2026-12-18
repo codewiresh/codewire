@@ -8,7 +8,7 @@ walk observed on macOS 27 and on macOS 26. The format is in
 
 ## Where it stands
 
-Updated 2026-12-16.
+Updated 2026-12-18.
 
 | ID | macOS 27 | macOS 26 |
 | --- | --- | --- |
@@ -24,6 +24,7 @@ Updated 2026-12-16.
 | `mac-vm-image-disk` | observed on a development build of #6825 (first build, warm reuse, isolation, retention, prune, missing disk, v0.4.43 compat; mid-build kill not yet observed) | not yet observed |
 | `mac-vm-systemd` | observed on v0.4.80 (`212e0a8e0b`, #6880: `systemd` PID 1, system + user managers, masked units, guest Docker, SSH + HTTP credential forwarding, `stop`/`start`, `alpine:3.20` custom `--image` fallback) | not yet observed |
 | `mac-vm-setup-logs` | observed on v0.4.85 (`9176f6c5fc`, #5475: inline exit status + sanitized tail + `cw logs --setup`, >64 KiB truncation, `0700`/`0600` boundaries, zero guest output in host logs, lifecycle replacement, `stop`/`start` preservation) | not yet observed |
+| `mac-vm-mount-hint` | not yet observed (#5477) | not yet observed |
 
 ## Before the walk
 
@@ -579,3 +580,21 @@ Issues: #5475.
     - **File permissions and host-log boundaries:** `engine/setup-logs` mode `0700`, `failed-create-mac-fail-5475.log` mode `0600` (`120` B); `logs/supervisor.log` and `logs/runner-*.log` contained only closed codes (`runner_error=guest_start_failed error_code=create_failed`) and zero guest output.
     - **> 64 KiB truncation (`mac-big-5475`, 3000 filler lines + `FINAL_TAIL_MARKER_5475`, exit `7`):** failed `cw create --local` exited `1` with exit status `7`, `last lines of setup output (truncated to last 64 KiB):` (last 20 lines ending with `FINAL_TAIL_MARKER_5475`), and `→ cw logs mac-big-5475 --setup`; `failed-create-mac-big-5475.log` was mode `0600` and capped at `65568` B (32 B header + 64 KiB payload); `cw logs mac-big-5475 --setup` printed `(last 64 KiB; earlier output truncated)` ending in `FINAL_TAIL_MARKER_5475`; `logs/` had zero matches for any setup output.
     - **Lifecycle replacement, unrelated-error guard, `stop`/`start` preservation, and exact-ID cleanup (`mac-fail-5475`, ID `0f531ff3-5e2f-460c-b592-4ee61b61b36f`):** subsequent succeeding create with `--install 'echo "ok-install-marker-5475"'` removed `failed-create-mac-fail-5475.log`, persisted `env-0f531ff3-5e2f-460c-b592-4ee61b61b36f.log` (`55` B, mode `0600`, exit `0`), reported `already exists` cleanly on a duplicate create without leaking stale setup logs, preserved `cw logs mac-fail-5475 --setup` across `cw --local stop` and `cw --local start`, and `cw --local rm --yes 0f531ff3-5e2f-460c-b592-4ee61b61b36f` removed both the VM and its `env-*.log` (`cw --local ls --output json` returned `[]`); the isolated scratch supervisor and `.noindex` root were removed cleanly.
+
+## 12. `mac-vm-mount-hint`: local create review hints `--path-mode mount` when cloning the current checkout
+
+Issues: #5477.
+
+- **Entry points:** `cw create --local`, `cw create --help` on Apple silicon macOS.
+- **States to exercise:**
+  - standing in a Git checkout whose `codewire.yaml` lists that repository in `repositories:` and running `cw create --local` without `--path-mode`: the create review says in one line that the directory is already a checkout of a repository being cloned and names `--path-mode mount`;
+  - passing `--path-mode clone` explicitly omits the hint;
+  - running `cw create --help` names both local modes (`--path-mode mount` and `--path-mode clone`) in one sentence.
+- **Driving it:**
+  1. In an isolated `.noindex` root, initialize a Git checkout with an `origin` remote and a `codewire.yaml` listing that repository under `repositories:`.
+  2. Run `cw create --local` (interactive review, cancelling before create, and direct create with `--yes` / piped stderr) and inspect the review output.
+  3. Run `cw create --help` and inspect the local placement description.
+- **Proof:**
+  - the create review prints the one-line notice naming the directory and `--path-mode mount` when cloning a repository that the current directory is already a checkout of;
+  - `cw create --help` names both `--path-mode mount` and `--path-mode clone` in one sentence for local VMs.
+- **Observed:** not yet observed.

@@ -44,6 +44,7 @@ pub(crate) use labels::{native_environments_labelled, update_native_labels};
 mod lifecycle;
 mod local_https;
 mod mesh_attachment;
+mod mount_hint;
 pub(crate) use mesh_attachment::resolve_host_mesh_attachment;
 pub(crate) mod mesh_peer_bridge;
 pub(crate) use mesh_peer_bridge::{resolve_bridge_client, run_native_mesh_peer_bridge};
@@ -3561,8 +3562,15 @@ fn resolve_native_workspace(
         } else {
             Vec::new()
         };
+        let notice = mount_hint::clone_checkout_notice(
+            source_path,
+            &project.spec.repositories,
+            requested_mode,
+            mounts_supported,
+        );
         return Ok(NativeWorkspace {
             description: declared_workspace(&project.spec.repositories, &project.local_mounts),
+            notice,
             kept_in_vm: applies.then(|| codewire_project::vm_only_summary(&vm_only)),
             vm_only_notes: if applies {
                 project
