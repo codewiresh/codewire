@@ -204,6 +204,7 @@ fn cases() -> BTreeMap<&'static str, Check> {
         "codewire.v1.MintLocalIdentityTokenResponse" => v1::MintLocalIdentityTokenResponse,
         "codewire.v1.OpenHostTunnelRequest" => v1::OpenHostTunnelRequest,
         "codewire.v1.OpenHostTunnelResponse" => v1::OpenHostTunnelResponse,
+        "codewire.v1.OrgOtelHeaderMutation" => v1::OrgOtelHeaderMutation,
         "codewire.v1.RedeemMeshNodeEnrollmentRequest" => v1::RedeemMeshNodeEnrollmentRequest,
         "codewire.v1.RotateApiKeyCredentialRequest" => v1::RotateApiKeyCredentialRequest,
         "codewire.v1.RunStart" => v1::RunStart,

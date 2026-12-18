@@ -294,6 +294,13 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.OrganizationService/AcceptInvitation", NeverKey),
     ("/codewire.v1.OrganizationService/GetInvitationByToken", NeverKey),
 
+    // Organization OpenTelemetry export stores encrypted custom headers and
+    // controls outbound telemetry destinations (#7761).
+    ("/codewire.v1.OrgOtelService/GetOrgOtelConfig", Needs(P::ManageSecrets)),
+    ("/codewire.v1.OrgOtelService/UpdateOrgOtelConfig", Needs(P::ManageSecrets)),
+    ("/codewire.v1.OrgOtelService/DeleteOrgOtelConfig", Needs(P::ManageSecrets)),
+    ("/codewire.v1.OrgOtelService/TestOrgOtelConnection", Needs(P::ManageSecrets)),
+
     ("/codewire.v1.PortService/ListPorts", EveryKey),
     ("/codewire.v1.PortService/CreatePort", EveryKey),
     ("/codewire.v1.PortService/DeletePort", EveryKey),

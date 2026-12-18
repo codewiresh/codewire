@@ -34,6 +34,9 @@ pub use builtin::{
 };
 use cidr::IpNetwork;
 use hostname::{NamePattern, canonical_hostname, protected_name};
+pub use hostname::{
+    canonical_hostname as canonicalize_hostname, protected_name as classify_protected_name,
+};
 
 pub const POLICY_SCHEMA_VERSION: u32 = 1;
 /// Internal reference label for the Phase 1 arbitrary-OCI image-pull policy

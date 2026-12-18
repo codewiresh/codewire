@@ -2114,6 +2114,9 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "mesh_rex_configs:cascade",
             "org_invitations:cascade",
             "org_members:cascade",
+            // Organization OTLP export configuration and encrypted headers go
+            // with their organization (0138, #7761).
+            "org_otel_configs:cascade",
             "org_subscriptions:cascade",
             "platform_access_profiles:cascade",
             "platform_credentials:cascade",

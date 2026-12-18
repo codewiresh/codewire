@@ -69,7 +69,9 @@
     "deployments/k8s/overlays/local-kind-static/ingress.yaml": "codewire-mesh",
     "tests/e2e/kind/ingress.yaml": "codewire-mesh"
   },
-  "pending": {},
+  "pending": {
+    "codewire.v1.OrgOtelService": "orchestration (Slice 1 proto contract; RPC handlers land in Slice 2 for #7761)"
+  },
   "unrouted": {
     "codewire.internal.v1.CellControlService": {
       "binary": "orchestration",

@@ -56,6 +56,7 @@ fn main() {
         "codewire/v1/mesh_peer.proto",
         "codewire/v1/mesh_rex.proto",
         "codewire/v1/organization.proto",
+        "codewire/v1/otel_export.proto",
         "codewire/v1/port.proto",
         "codewire/v1/preset.proto",
         "codewire/v1/sandbox_identity.proto",

@@ -1524,12 +1524,21 @@ pub async fn finalize_organization_deletion_database(
     .execute(&mut *tx)
     .await
     .map_err(AppError::from)?;
+    sqlx::query("DELETE FROM org_otel_configs WHERE org_id = $1")
+        .bind(organization_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::from)?;
     sqlx::query(
         r#"DELETE FROM tenant_secret_deks
            WHERE scope = 'org' AND scope_id = $1
              AND NOT EXISTS (
                  SELECT 1 FROM tenant_secrets
                  WHERE tenant_secrets.dek_id = tenant_secret_deks.dek_id
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM org_otel_headers
+                 WHERE org_otel_headers.dek_id = tenant_secret_deks.dek_id
              )"#,
     )
     .bind(organization_id)

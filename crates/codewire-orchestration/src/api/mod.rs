@@ -53,6 +53,7 @@ pub mod mesh_rex;
 pub mod network_policies;
 #[cfg(test)]
 mod org_deleting_database_tests;
+pub mod org_otel;
 pub mod organizations;
 pub mod platform_agents;
 pub mod ports;

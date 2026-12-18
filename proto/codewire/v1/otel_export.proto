@@ -1,0 +1,143 @@
+syntax = "proto3";
+
+package codewire.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// OrgOtelService manages organization-level OpenTelemetry (OTLP/HTTP) export
+// settings for Metrics, Traces, and Audit/Lifecycle Logs. Restricted to
+// organization owners and admins on Max, Ultra, or unlimited plans.
+service OrgOtelService {
+  // GetOrgOtelConfig returns the organization's OTLP export configuration,
+  // plan eligibility, write-only header metadata, and latest delivery status.
+  rpc GetOrgOtelConfig(GetOrgOtelConfigRequest) returns (GetOrgOtelConfigResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // UpdateOrgOtelConfig validates and upserts the organization's OTLP export
+  // configuration and write-only encrypted custom headers.
+  rpc UpdateOrgOtelConfig(UpdateOrgOtelConfigRequest) returns (UpdateOrgOtelConfigResponse);
+
+  // DeleteOrgOtelConfig deletes the organization's OTLP export configuration
+  // and encrypted custom headers. Permitted regardless of current plan so
+  // downgraded organizations can purge stored state.
+  rpc DeleteOrgOtelConfig(DeleteOrgOtelConfigRequest) returns (DeleteOrgOtelConfigResponse);
+
+  // TestOrgOtelConnection sends synthetic `codewire.otel.test` payloads for
+  // each enabled signal through the SSRF-safe OTLP/HTTP client against the
+  // saved configuration. Rate-limited to 10 requests per minute per org.
+  rpc TestOrgOtelConnection(TestOrgOtelConnectionRequest) returns (TestOrgOtelConnectionResponse);
+}
+
+enum OrgOtelSignal {
+  ORG_OTEL_SIGNAL_UNSPECIFIED = 0;
+  ORG_OTEL_SIGNAL_METRICS = 1;
+  ORG_OTEL_SIGNAL_TRACES = 2;
+  ORG_OTEL_SIGNAL_LOGS = 3;
+}
+
+enum OrgOtelDeliveryState {
+  ORG_OTEL_DELIVERY_STATE_UNSPECIFIED = 0;
+  ORG_OTEL_DELIVERY_STATE_NOT_CONFIGURED = 1;
+  ORG_OTEL_DELIVERY_STATE_DISABLED = 2;
+  ORG_OTEL_DELIVERY_STATE_PAUSED_PLAN_INELIGIBLE = 3;
+  ORG_OTEL_DELIVERY_STATE_HEALTHY = 4;
+  ORG_OTEL_DELIVERY_STATE_DEGRADED = 5;
+  ORG_OTEL_DELIVERY_STATE_CIRCUIT_OPEN = 6;
+}
+
+// Write-only metadata for one stored custom OTLP HTTP header. Header values
+// are encrypted at rest and never returned by any read API.
+message OrgOtelHeaderMetadata {
+  string name = 1;
+  bool is_set = 2;
+  google.protobuf.Timestamp updated_at = 3;
+}
+
+// Per-header mutation applied transactionally by UpdateOrgOtelConfig.
+message OrgOtelHeaderMutation {
+  string name = 1;
+  oneof action {
+    bool keep_existing = 2;
+    string set_value = 3 [debug_redact = true];
+    bool remove = 4;
+  }
+}
+
+message OrgOtelDeliveryStatus {
+  OrgOtelDeliveryState state = 1;
+  optional google.protobuf.Timestamp last_delivery_at = 2;
+  optional google.protobuf.Timestamp last_success_at = 3;
+  optional google.protobuf.Timestamp last_error_at = 4;
+  optional int32 last_http_status = 5;
+  string last_error_code = 6;
+  string last_error_summary = 7;
+  int32 consecutive_failures = 8;
+  optional google.protobuf.Timestamp circuit_open_until = 9;
+}
+
+message OrgOtelConfig {
+  string org_id = 1;
+  bool enabled = 2;
+  string endpoint_url = 3;
+  bool metrics_enabled = 4;
+  bool traces_enabled = 5;
+  bool logs_enabled = 6;
+  repeated OrgOtelHeaderMetadata headers = 7;
+  string updated_by_user_id = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message GetOrgOtelConfigRequest {
+  string org_id = 1;
+}
+
+message GetOrgOtelConfigResponse {
+  bool plan_eligible = 1;
+  string current_plan_key = 2;
+  optional OrgOtelConfig config = 3;
+  OrgOtelDeliveryStatus delivery_status = 4;
+}
+
+message UpdateOrgOtelConfigRequest {
+  string org_id = 1;
+  bool enabled = 2;
+  string endpoint_url = 3;
+  bool metrics_enabled = 4;
+  bool traces_enabled = 5;
+  bool logs_enabled = 6;
+  repeated OrgOtelHeaderMutation headers = 7;
+}
+
+message UpdateOrgOtelConfigResponse {
+  OrgOtelConfig config = 1;
+  OrgOtelDeliveryStatus delivery_status = 2;
+}
+
+message DeleteOrgOtelConfigRequest {
+  string org_id = 1;
+}
+
+message DeleteOrgOtelConfigResponse {
+  bool deleted = 1;
+}
+
+message TestOrgOtelConnectionRequest {
+  string org_id = 1;
+}
+
+message OrgOtelSignalTestResult {
+  OrgOtelSignal signal = 1;
+  bool ok = 2;
+  optional int32 http_status = 3;
+  uint32 latency_ms = 4;
+  string error_code = 5;
+  string error_summary = 6;
+}
+
+message TestOrgOtelConnectionResponse {
+  bool ok = 1;
+  repeated OrgOtelSignalTestResult results = 2;
+  OrgOtelDeliveryStatus delivery_status = 3;
+}

@@ -57,7 +57,7 @@ impl fmt::Display for NamePattern {
     }
 }
 
-pub(crate) fn canonical_hostname(value: &str) -> Result<String, String> {
+pub fn canonical_hostname(value: &str) -> Result<String, String> {
     if value.is_empty() || value.len() > MAX_HOSTNAME_BYTES || value.trim() != value {
         return Err("hostname must be a bounded canonical value".to_string());
     }
@@ -87,7 +87,7 @@ pub(crate) fn canonical_hostname(value: &str) -> Result<String, String> {
     Ok(canonical)
 }
 
-pub(crate) fn protected_name(hostname: &str) -> Option<NameClass> {
+pub fn protected_name(hostname: &str) -> Option<NameClass> {
     if hostname == "metadata.google.internal" || hostname == "instance-data" {
         return Some(NameClass::Metadata);
     }

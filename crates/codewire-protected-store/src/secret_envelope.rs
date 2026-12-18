@@ -195,6 +195,9 @@ impl DekContext {
             ["org-secrets", org_id] if valid_scope_id(org_id) => {
                 (TenantSecretScope::Organization, *org_id)
             }
+            ["org-otel-headers", org_id] if valid_scope_id(org_id) => {
+                (TenantSecretScope::Organization, *org_id)
+            }
             ["projects", org_id, project_id]
                 if valid_scope_id(org_id) && valid_scope_id(project_id) =>
             {
