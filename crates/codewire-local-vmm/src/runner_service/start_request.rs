@@ -334,6 +334,20 @@ pub(super) fn parse_managed_credential_clients(
         .map_err(|_| Status::invalid_argument("invalid managed credential client selection"))
 }
 
+pub(super) fn parse_sandbox_server_url(
+    request: &v1::StartVmRequest,
+) -> Result<Option<String>, Status> {
+    if request.sandbox_server_url.is_empty() {
+        return Ok(None);
+    }
+    codewire_daemon_proto::sandbox_server_origin(&request.sandbox_server_url)
+        .filter(|origin| origin.len() <= codewire_vmm_guest_probe::MAX_SANDBOX_SERVER_URL_BYTES)
+        .map(|origin| Some(origin.to_owned()))
+        .ok_or_else(|| {
+            Status::invalid_argument("sandbox_server_url must be an absolute https origin")
+        })
+}
+
 pub(super) fn daemon_ready_timeout(has_setup: bool) -> std::time::Duration {
     if has_setup {
         SETUP_DAEMON_READY_TIMEOUT
@@ -438,6 +452,37 @@ mod tests {
                     .unwrap_err()
                     .code(),
                 tonic::Code::InvalidArgument
+            );
+        }
+    }
+
+    #[test]
+    fn parse_sandbox_server_url_accepts_https_origins_and_rejects_others() {
+        let request = |url: &str| v1::StartVmRequest {
+            sandbox_server_url: url.to_owned(),
+            ..v1::StartVmRequest::default()
+        };
+        assert_eq!(parse_sandbox_server_url(&request("")).unwrap(), None);
+        assert_eq!(
+            parse_sandbox_server_url(&request("https://codewire-dev.sh/")).unwrap(),
+            Some("https://codewire-dev.sh".to_owned())
+        );
+        assert_eq!(
+            parse_sandbox_server_url(&request("https://codewire-dev.sh:8443")).unwrap(),
+            Some("https://codewire-dev.sh:8443".to_owned())
+        );
+        for bad in [
+            "http://codewire.sh",
+            "http://localhost:8080",
+            "https://user:secret@codewire.sh",
+            "https://codewire.sh/path",
+            "https://codewire.sh?a=1",
+            "https://codewire.sh#frag",
+        ] {
+            assert_eq!(
+                parse_sandbox_server_url(&request(bad)).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "{bad:?}"
             );
         }
     }

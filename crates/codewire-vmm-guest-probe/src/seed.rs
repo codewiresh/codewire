@@ -28,12 +28,12 @@ pub const SCRATCH_DISK_SERIAL: &str = "CWSCRATCH1";
 const MAGIC: &[u8; 8] = b"CWSEED1\0";
 // One current format. Retired versions, including the unshipped material-
 // bearing v6, are never decoded or selected by a constructor.
-const FORMAT_VERSION: u16 = 15;
+const FORMAT_VERSION: u16 = 16;
 // Referenced by the guest entrypoint and inspected in the admitted init ELF.
 // A retained boot without this capability is never sent the current seed,
 // and neither is one that speaks another network session protocol: a VM
 // checkpoint taken under it would restore without a network (#4000).
-pub const GUEST_RUNTIME_ABI_MARKER: &[u8] = b"\0CWGUESTABI\0seed=15;cw_catalog=1;net=2\0";
+pub const GUEST_RUNTIME_ABI_MARKER: &[u8] = b"\0CWGUESTABI\0seed=16;cw_catalog=1;net=2\0";
 const HEADER_LEN: usize = 320;
 const CHECKSUM_LEN: usize = 32;
 const CHECKSUM_OFFSET: usize = SEED_LEN - CHECKSUM_LEN;
@@ -58,14 +58,20 @@ const MANAGED_CREDENTIAL_CLIENTS_OFFSET: usize = 216;
 const MANAGED_CREDENTIAL_CLIENTS_END: usize = 248;
 const CW_RUNTIME_CATALOG_SHA256_OFFSET: usize = 248;
 const EGRESS_CA_LEN_OFFSET: usize = 280;
-const RESERVED_OFFSET: usize = 282;
+const SANDBOX_SERVER_URL_LEN_OFFSET: usize = 282;
+const RESERVED_OFFSET: usize = 284;
 const RESERVED_END: usize = 288;
 const CW_RUNTIME_MOVED_FROM_SHA256_OFFSET: usize = 288;
 const TOKEN_OFFSET: usize = HEADER_LEN;
-/// The credential placeholders, then the egress CA's DER, start after the
-/// longest token, so their places never depend on the token's length.
+/// Longest valid `https://<253-byte-host>:65535` origin accepted by
+/// [`codewire_daemon_proto::sandbox_server_origin`].
+pub const MAX_SANDBOX_SERVER_URL_BYTES: usize = 267;
+/// The credential placeholders, the optional sandbox server origin, then the
+/// egress CA's DER start after the longest token, so their places never depend
+/// on the token's length.
 const PLACEHOLDERS_OFFSET: usize = TOKEN_OFFSET + TOKEN_MAX_LEN;
-const EGRESS_CA_OFFSET: usize = PLACEHOLDERS_OFFSET + PLACEHOLDER_REGION_LEN;
+const SANDBOX_SERVER_URL_OFFSET: usize = PLACEHOLDERS_OFFSET + PLACEHOLDER_REGION_LEN;
+const EGRESS_CA_OFFSET: usize = SANDBOX_SERVER_URL_OFFSET + MAX_SANDBOX_SERVER_URL_BYTES;
 const _: () = assert!(EGRESS_CA_OFFSET + MAX_EGRESS_CA_DER_BYTES == CHECKSUM_OFFSET);
 const SETUP_PRESENT_FLAG: u16 = 1;
 const DIRECT_SHARES_PRESENT_FLAG: u16 = 1 << 1;
@@ -91,6 +97,9 @@ const HOSTED_FLAG: u16 = 1 << 11;
 /// and transient scratch disk (rw), pulls over `cw-egress` (`ImagePull`), and
 /// powers off. Exclusive of every workspace, state, root, or credential flag.
 const OCI_PULL_FLAG: u16 = 1 << 12;
+/// The host's saved public `https` server origin (#5103), passed to guest
+/// sessions as `CODEWIRE_SANDBOX_SERVER_URL` (never a credential).
+const SANDBOX_SERVER_URL_PRESENT_FLAG: u16 = 1 << 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetupBinding {
@@ -152,6 +161,7 @@ pub struct Seed {
     cw_runtime_moved_from_sha256: Option<Sha256Value>,
     egress_ca: Option<EgressCaCertificate>,
     placeholders: SeedPlaceholders,
+    sandbox_server_url: Option<String>,
     image_build: bool,
     image_disk: bool,
     hosted: bool,
@@ -180,6 +190,7 @@ impl Seed {
             cw_runtime_moved_from_sha256: None,
             egress_ca: None,
             placeholders: SeedPlaceholders::default(),
+            sandbox_server_url: None,
             image_build: false,
             image_disk: false,
             hosted: false,
@@ -242,6 +253,7 @@ impl Seed {
             cw_runtime_moved_from_sha256: None,
             egress_ca: None,
             placeholders: SeedPlaceholders::default(),
+            sandbox_server_url: None,
             image_build: false,
             image_disk: false,
             hosted: false,
@@ -274,6 +286,7 @@ impl Seed {
             cw_runtime_moved_from_sha256: None,
             egress_ca: None,
             placeholders: SeedPlaceholders::default(),
+            sandbox_server_url: None,
             image_build: false,
             image_disk: false,
             hosted: false,
@@ -307,6 +320,7 @@ impl Seed {
             cw_runtime_moved_from_sha256: None,
             egress_ca: None,
             placeholders: SeedPlaceholders::default(),
+            sandbox_server_url: None,
             image_build: false,
             image_disk: false,
             hosted: false,
@@ -434,6 +448,21 @@ impl Seed {
         &self.placeholders
     }
 
+    /// Pass the host's saved public `https` server origin to the guest (#5103).
+    /// Rejects non-`https`, credentialed, or malformed URLs.
+    pub fn with_sandbox_server_url(mut self, url: impl AsRef<str>) -> Result<Self, SeedError> {
+        let origin = codewire_daemon_proto::sandbox_server_origin(url.as_ref())
+            .filter(|origin| origin.len() <= MAX_SANDBOX_SERVER_URL_BYTES)
+            .ok_or(SeedError::InvalidSandboxServerUrl)?;
+        self.sandbox_server_url = Some(origin.to_owned());
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn sandbox_server_url(&self) -> Option<&str> {
+        self.sandbox_server_url.as_deref()
+    }
+
     pub fn image_build(&self) -> bool {
         self.image_build
     }
@@ -524,7 +553,15 @@ impl Seed {
         if !self.placeholders.is_empty() {
             flags |= PLACEHOLDERS_PRESENT_FLAG;
             self.placeholders
-                .encode_into(&mut bytes[PLACEHOLDERS_OFFSET..EGRESS_CA_OFFSET]);
+                .encode_into(&mut bytes[PLACEHOLDERS_OFFSET..SANDBOX_SERVER_URL_OFFSET]);
+        }
+        if let Some(origin) = &self.sandbox_server_url {
+            flags |= SANDBOX_SERVER_URL_PRESENT_FLAG;
+            let len = u16::try_from(origin.len())
+                .expect("a sandbox server origin is at most MAX_SANDBOX_SERVER_URL_BYTES");
+            put_u16(&mut bytes, SANDBOX_SERVER_URL_LEN_OFFSET, len);
+            bytes[SANDBOX_SERVER_URL_OFFSET..SANDBOX_SERVER_URL_OFFSET + origin.len()]
+                .copy_from_slice(origin.as_bytes());
         }
         if self.image_build {
             flags |= IMAGE_BUILD_FLAG;
@@ -589,7 +626,8 @@ impl Seed {
                 | IMAGE_BUILD_FLAG
                 | IMAGE_DISK_FLAG
                 | HOSTED_FLAG
-                | OCI_PULL_FLAG)
+                | OCI_PULL_FLAG
+                | SANDBOX_SERVER_URL_PRESENT_FLAG)
             != 0
             || bytes[RESERVED_OFFSET..RESERVED_END]
                 .iter()
@@ -637,6 +675,7 @@ impl Seed {
             .filter(|end| *end <= PLACEHOLDERS_OFFSET)
             .ok_or(SeedError::InvalidTokenLength { actual: token_len })?;
         let (egress_ca, placeholders) = decode_egress_trust(bytes, flags, token_end)?;
+        let sandbox_server_url = decode_sandbox_server_url(bytes, flags)?;
 
         let token = std::str::from_utf8(&bytes[TOKEN_OFFSET..token_end])
             .map_err(|_| SeedError::InvalidTokenCharacters)?;
@@ -678,6 +717,7 @@ impl Seed {
             seed
         };
         let mut seed = seed.with_managed_credential_clients(clients);
+        seed.sandbox_server_url = sandbox_server_url;
         seed.image_build = flags & IMAGE_BUILD_FLAG != 0;
         seed.image_disk = flags & IMAGE_DISK_FLAG != 0;
         seed.hosted = flags & HOSTED_FLAG != 0;
@@ -715,10 +755,19 @@ impl Seed {
         if let Some(setup) = self.setup {
             setup.validate()?;
         }
+        if let Some(origin) = &self.sandbox_server_url
+            && (origin.len() > MAX_SANDBOX_SERVER_URL_BYTES
+                || codewire_daemon_proto::sandbox_server_origin(origin) != Some(origin.as_str()))
+        {
+            return Err(SeedError::InvalidSandboxServerUrl);
+        }
         // Build mode fails closed: a builder carries its setup pack and
         // nothing an environment could use (condition 2 on #4646).
         // The hosted daemon runs from the sealed cw runtime.
         if self.hosted && self.cw_runtime_catalog_sha256.is_none() {
+            return Err(SeedError::InvalidHosted);
+        }
+        if self.hosted && self.sandbox_server_url.is_some() {
             return Err(SeedError::InvalidHosted);
         }
         if self.image_build
@@ -734,7 +783,8 @@ impl Seed {
                 || self.cw_runtime_catalog_sha256.is_some()
                 || self.cw_runtime_moved_from_sha256.is_some()
                 || self.egress_ca.is_some()
-                || !self.placeholders.is_empty())
+                || !self.placeholders.is_empty()
+                || self.sandbox_server_url.is_some())
         {
             return Err(SeedError::InvalidImageBuild);
         }
@@ -753,7 +803,8 @@ impl Seed {
                 || self.managed_credential_clients != ManagedCredentialClients::default()
                 || self.cw_runtime_moved_from_sha256.is_some()
                 || self.egress_ca.is_some()
-                || !self.placeholders.is_empty())
+                || !self.placeholders.is_empty()
+                || self.sandbox_server_url.is_some())
         {
             return Err(SeedError::InvalidOciPull);
         }
@@ -784,6 +835,7 @@ impl fmt::Debug for Seed {
             )
             .field("egress_ca", &self.egress_ca)
             .field("credential_placeholders", &self.placeholders)
+            .field("sandbox_server_url", &self.sandbox_server_url)
             .field(
                 "managed_credential_clients",
                 &self.managed_credential_clients,
@@ -844,6 +896,8 @@ pub enum SeedError {
     InvalidHosted,
     #[error("an OCI pull guest's seed carries only its cw runtime catalog binding")]
     InvalidOciPull,
+    #[error("seed sandbox server URL must be an absolute https origin")]
+    InvalidSandboxServerUrl,
 }
 
 /// The egress trust a seed carries (#3999): the CA certificate and, only
@@ -868,13 +922,14 @@ fn decode_egress_trust(
         if flags & EGRESS_CA_PRESENT_FLAG == 0 {
             return Err(SeedError::InvalidPlaceholders);
         }
-        let placeholders = SeedPlaceholders::decode(&bytes[PLACEHOLDERS_OFFSET..EGRESS_CA_OFFSET])?;
+        let placeholders =
+            SeedPlaceholders::decode(&bytes[PLACEHOLDERS_OFFSET..SANDBOX_SERVER_URL_OFFSET])?;
         if placeholders.is_empty() {
             return Err(SeedError::InvalidPlaceholders);
         }
         placeholders
     } else {
-        if bytes[PLACEHOLDERS_OFFSET..EGRESS_CA_OFFSET]
+        if bytes[PLACEHOLDERS_OFFSET..SANDBOX_SERVER_URL_OFFSET]
             .iter()
             .any(|byte| *byte != 0)
         {
@@ -898,6 +953,36 @@ fn decode_egress_trust(
         None
     };
     Ok((egress_ca, placeholders))
+}
+
+fn decode_sandbox_server_url(bytes: &[u8], flags: u16) -> Result<Option<String>, SeedError> {
+    let url_len = usize::from(get_u16(bytes, SANDBOX_SERVER_URL_LEN_OFFSET));
+    if flags & SANDBOX_SERVER_URL_PRESENT_FLAG == 0 {
+        if url_len != 0
+            || bytes[SANDBOX_SERVER_URL_OFFSET..EGRESS_CA_OFFSET]
+                .iter()
+                .any(|byte| *byte != 0)
+        {
+            return Err(SeedError::NonZeroReserved);
+        }
+        return Ok(None);
+    }
+    if url_len == 0 || url_len > MAX_SANDBOX_SERVER_URL_BYTES {
+        return Err(SeedError::InvalidSandboxServerUrl);
+    }
+    let url_end = SANDBOX_SERVER_URL_OFFSET + url_len;
+    if bytes[url_end..EGRESS_CA_OFFSET]
+        .iter()
+        .any(|byte| *byte != 0)
+    {
+        return Err(SeedError::NonZeroPadding);
+    }
+    let url = std::str::from_utf8(&bytes[SANDBOX_SERVER_URL_OFFSET..url_end])
+        .map_err(|_| SeedError::InvalidSandboxServerUrl)?;
+    if codewire_daemon_proto::sandbox_server_origin(url) != Some(url) {
+        return Err(SeedError::InvalidSandboxServerUrl);
+    }
+    Ok(Some(url.to_owned()))
 }
 
 /// The one-boot setup binding, present only with its flag; without it the

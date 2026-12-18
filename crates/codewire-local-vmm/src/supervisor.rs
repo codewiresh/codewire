@@ -40,6 +40,7 @@ mod runner_report;
 mod runtime;
 mod runtime_move;
 mod sandbox_api;
+mod sandbox_server;
 mod seed_placeholders;
 mod sleep;
 mod snapshots;
@@ -4580,6 +4581,9 @@ impl Supervisor {
                 managed_credential_clients,
             )
             .await?;
+        let sandbox_server_url =
+            sandbox_server::saved_sandbox_server_url(&self.config.platform_config_dir)
+                .unwrap_or_default();
         let start_request = v1::StartVmRequest {
             credential_policy_label: Some(broker_request.network_policy_label.clone()),
             credential_broker: broker_request.enabled,
@@ -4607,6 +4611,7 @@ impl Supervisor {
             checkpoint: None,
             image_disk_id: workspace.image_disk_id,
             image_disk_build_id: workspace.image_disk_build_id,
+            sandbox_server_url,
             ..egress.start_request(credential_placeholders)
         };
         let mut start_request = checkpoints::attach_boot(self, operation_id, start_request)?;

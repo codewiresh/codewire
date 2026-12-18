@@ -628,6 +628,7 @@ mod tests {
             udp_peers: Vec::new(),
             intercepts: Default::default(),
             credential_placeholders: Default::default(),
+            sandbox_server_url: None,
             bound_secrets: Default::default(),
             checkpoint: Some(RestoreBoot {
                 checkpoint_id: Uuid::new_v4(),

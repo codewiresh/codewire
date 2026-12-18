@@ -258,6 +258,9 @@ pub struct CreateVmRequest {
     pub bound_secrets: BootRecords,
     /// With `intercepts`, the seed's placeholders beside the front door's CA (#3999).
     pub credential_placeholders: codewire_vmm_guest_probe::SeedPlaceholders,
+    /// Host's saved public `https` server origin (#5103), passed into the guest
+    /// seed so guest daemon sessions carry `CODEWIRE_SANDBOX_SERVER_URL`.
+    pub sandbox_server_url: Option<String>,
     /// Restore this boot from the VM checkpoint placed in
     /// `checkpoints/in` instead of booting it (#3046 R4; macOS #4654).
     pub checkpoint: Option<RestoreBoot>,
@@ -4939,6 +4942,7 @@ mod tests {
             skill_snapshot_sha256: None,
             environment_projection_sha256: None,
             managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
+            sandbox_server_url: None,
         }
     }
 

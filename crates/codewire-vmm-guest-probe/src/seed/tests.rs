@@ -21,7 +21,7 @@ fn seed_round_trip_is_exact_and_stable() {
     assert_eq!(&encoded[..8], MAGIC);
     assert_eq!(
         format!("{:x}", Sha256::digest(encoded)),
-        "d4c05cb4de82c32cdccf2b242c70799fd3a8ed4f0ea82c836dfe0849e7ca20e7"
+        "cfcc188e89da7419b3410f8f86156def92a9a062b29b3f93f019072d646c60e3"
     );
     assert_eq!(Seed::decode(&encoded).unwrap(), seed);
     assert_eq!(seed.encode(), encoded);
@@ -248,7 +248,7 @@ fn current_seed_binds_one_boot_setup_with_source_compatible_constructor() {
     let encoded = seed.encode();
     assert_eq!(
         format!("{:x}", Sha256::digest(encoded)),
-        "a9f1524e855d440994a70894d553d50e3caf482263a2c8bcc5168ed3a4c4b206"
+        "27b905d8022015b542564936ad5a8e4b6d663d60e44111e4eb724944e66de979"
     );
     assert_eq!(get_u16(&encoded, VERSION_OFFSET), FORMAT_VERSION);
     assert_eq!(get_u16(&encoded, HEADER_LEN_OFFSET), HEADER_LEN as u16);
@@ -1071,4 +1071,80 @@ fn an_oci_pull_seed_round_trips_and_refuses_workspace_flags() {
     let mut missing_catalog = seed;
     missing_catalog.cw_runtime_catalog_sha256 = None;
     assert_eq!(missing_catalog.validate(), Err(SeedError::InvalidOciPull));
+}
+
+#[test]
+fn sandbox_server_url_round_trips_and_rejects_non_https_or_credentialed_urls() {
+    let seed = sample_seed()
+        .with_sandbox_server_url("https://codewire-dev.sh/")
+        .unwrap();
+    assert_eq!(seed.sandbox_server_url(), Some("https://codewire-dev.sh"));
+    let encoded = seed.encode();
+    assert!(get_u16(&encoded, FLAGS_OFFSET) & SANDBOX_SERVER_URL_PRESENT_FLAG != 0);
+    let decoded = Seed::decode(&encoded).unwrap();
+    assert_eq!(decoded, seed);
+    assert_eq!(
+        decoded.sandbox_server_url(),
+        Some("https://codewire-dev.sh")
+    );
+
+    let with_port = sample_seed()
+        .with_sandbox_server_url("https://codewire-dev.sh:8443")
+        .unwrap();
+    assert_eq!(
+        Seed::decode(&with_port.encode())
+            .unwrap()
+            .sandbox_server_url(),
+        Some("https://codewire-dev.sh:8443")
+    );
+
+    for bad in [
+        "",
+        "http://codewire.sh",
+        "http://127.0.0.1:8080",
+        "https://user@codewire.sh",
+        "https://user:secret@codewire.sh",
+        "https://codewire.sh/api",
+        "https://codewire.sh?token=secret",
+        "https://codewire.sh#frag",
+        "https://Codewire.sh",
+    ] {
+        assert_eq!(
+            sample_seed().with_sandbox_server_url(bad),
+            Err(SeedError::InvalidSandboxServerUrl),
+            "{bad:?}"
+        );
+    }
+
+    // Non-zero bytes in the sandbox server region without the flag are refused.
+    let mut dirty_reserved = sample_seed().encode();
+    dirty_reserved[SANDBOX_SERVER_URL_OFFSET] = b'x';
+    refresh_checksum(&mut dirty_reserved);
+    assert_eq!(
+        Seed::decode(&dirty_reserved),
+        Err(SeedError::NonZeroReserved)
+    );
+
+    // Non-zero trailing padding after the URL is refused.
+    let mut dirty_padding = seed.encode();
+    dirty_padding[EGRESS_CA_OFFSET - 1] = b'x';
+    refresh_checksum(&mut dirty_padding);
+    assert_eq!(Seed::decode(&dirty_padding), Err(SeedError::NonZeroPadding));
+
+    // Builder, OCI pull, and hosted seeds refuse sandbox_server_url.
+    let mut builder = Seed::for_image_build(Uuid::new_v4(), 17777, TOKEN, sample_setup()).unwrap();
+    builder.sandbox_server_url = Some("https://codewire.sh".to_owned());
+    assert_eq!(builder.validate(), Err(SeedError::InvalidImageBuild));
+
+    let catalog = Sha256Value::from_bytes([0x6b; 32]);
+    let mut pull = Seed::for_oci_pull(Uuid::new_v4(), 17777, TOKEN, catalog).unwrap();
+    pull.sandbox_server_url = Some("https://codewire.sh".to_owned());
+    assert_eq!(pull.validate(), Err(SeedError::InvalidOciPull));
+
+    let hosted = sample_seed()
+        .with_cw_runtime_catalog_sha256(catalog)
+        .with_sandbox_server_url("https://codewire.sh")
+        .unwrap()
+        .with_hosted();
+    assert_eq!(hosted.validate(), Err(SeedError::InvalidHosted));
 }

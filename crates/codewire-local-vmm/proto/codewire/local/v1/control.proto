@@ -1640,6 +1640,11 @@ message StartVmRequest {
   // protocol 20): the runner binds them on the front door on 443 and holds
   // them for the boot's brokers and VM checkpoints.
   repeated string bound_credential_hosts = 37;
+  // Host's saved public https server origin (#5103, runner protocol 21),
+  // passed into the guest seed so guest daemon sessions carry
+  // CODEWIRE_SANDBOX_SERVER_URL. Empty when absent or not a public https
+  // origin; never carries credentials.
+  string sandbox_server_url = 38;
 }
 
 // A boot's sealed record of its platform sources' secrets

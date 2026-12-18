@@ -1103,6 +1103,7 @@ fn boot_request(
         },
         intercepts: InterceptSet::default(),
         credential_placeholders: Default::default(),
+        sandbox_server_url: None,
         bound_secrets: Default::default(),
         checkpoint,
     })

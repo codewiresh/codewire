@@ -18,7 +18,7 @@ mod subject_hash;
 /// The most DER bytes the seed holds: everything between the credential
 /// placeholders, after the longest daemon token, and the checksum. An ECDSA
 /// P-256 CA constrained to a handful of hosts is about 600 bytes.
-pub const MAX_EGRESS_CA_DER_BYTES: usize = 2937;
+pub const MAX_EGRESS_CA_DER_BYTES: usize = 2670;
 
 /// The DER of one X.509 CA certificate. It parses as a certificate, with
 /// nothing after it, whose basic constraints mark it a CA, so neither a key
@@ -149,18 +149,19 @@ mod tests {
     /// took 32 bytes from the CA's room (cw-security, 2026-11-16), seed
     /// format 12's GitHub placeholder entry took 49 more (#4001), seed format
     /// 13's Gemini placeholder entry took 49 more (#6555), seed format
-    /// 14's OpenAI placeholder entry took 49 more (#4002), and seed format
-    /// 15's Amp placeholder entry took 49 more.
+    /// 14's OpenAI placeholder entry took 49 more (#4002), seed format
+    /// 15's Amp placeholder entry took 49 more, and seed format 16's sandbox
+    /// server origin took 267 more (#5103).
     #[test]
-    fn the_seed_holds_exactly_2937_bytes_of_ca() {
-        assert_eq!(MAX_EGRESS_CA_DER_BYTES, 2937);
+    fn the_seed_holds_exactly_2670_bytes_of_ca() {
+        assert_eq!(MAX_EGRESS_CA_DER_BYTES, 2670);
         assert_eq!(
-            EgressCaCertificate::from_der(vec![0x30; 2938]),
-            Err(EgressCaError::TooLarge { actual: 2938 })
+            EgressCaCertificate::from_der(vec![0x30; 2671]),
+            Err(EgressCaError::TooLarge { actual: 2671 })
         );
         assert_ne!(
-            EgressCaCertificate::from_der(vec![0x30; 2937]),
-            Err(EgressCaError::TooLarge { actual: 2937 })
+            EgressCaCertificate::from_der(vec![0x30; 2670]),
+            Err(EgressCaError::TooLarge { actual: 2670 })
         );
     }
 

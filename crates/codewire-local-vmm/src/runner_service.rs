@@ -81,10 +81,12 @@ const RUNNER_WATCH_BUFFER: usize = 8;
 //     image_disk_build_id for shared read-only image disks (#4646, #6825).
 // 20: StartVmRequest, GetBootSecretsResponse, and CheckpointBootBindings carry
 //     bound_credential_hosts for local VM host-bound credential interception (#5043).
+// 21: StartVmRequest carries sandbox_server_url, passed into the guest seed
+//     for CODEWIRE_SANDBOX_SERVER_URL (#5103).
 /// The protocol a runner speaks, and the only one [`RunnerClient`] admits.
 /// A local credential authority reports it for the brokers it starts, which
 /// connect as that client (#5238).
-pub const NATIVE_RUNNER_PROTOCOL_VERSION: u32 = 20;
+pub const NATIVE_RUNNER_PROTOCOL_VERSION: u32 = 21;
 const RUNNER_PROTOCOL_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const RUNNER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 pub(crate) const RUNNER_SERVER_DRAIN_TIMEOUT: std::time::Duration =
@@ -907,6 +909,7 @@ impl EnvironmentRunnerService for RunnerRpc {
         let cw_runtime_moved_from_generation = parse_cw_runtime_moved_from_generation(&request)?;
         let image_disk = parse_image_disk(&request.image_disk_id, &request.image_disk_build_id)?;
         let managed_credential_clients = parse_managed_credential_clients(&request)?;
+        let sandbox_server_url = start_request::parse_sandbox_server_url(&request)?;
         let interception = start_request::parse_interception(&request)?;
         let checkpoint = checkpoint::parse_checkpoint_boot(&request)?;
         let daemon_ready_timeout = daemon_ready_timeout(setup.is_some());
@@ -966,6 +969,7 @@ impl EnvironmentRunnerService for RunnerRpc {
                 udp_peers: Vec::new(),
                 intercepts,
                 credential_placeholders,
+                sandbox_server_url,
                 bound_secrets,
                 checkpoint,
             })

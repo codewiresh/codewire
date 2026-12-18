@@ -2134,8 +2134,10 @@ authenticates nothing. `cw` uses it only after `--server`,
 config itself, and ignores any value that is not an `https` origin. A
 command that needs a sign-in says this is a sandbox on that server, that
 `cw network connect` works here, and that `cw login` here would store a key
-that anything in the sandbox could use. Not yet observed working
-(`sandbox-cw-knows-its-server`); a local VM gets the same later (#5103).
+that anything in the sandbox could use. Not yet observed working in a local VM
+(`sandbox-cw-knows-its-server`): the local VM supervisor hands the guest the
+host's saved public `https` server origin through the boot seed as
+`CODEWIRE_SANDBOX_SERVER_URL`, never a credential (#5103).
 
 **A user's own tailnet** (#5741). The workspace image
 ships `tailscale` and `tailscaled`, pinned and not started. A user may join

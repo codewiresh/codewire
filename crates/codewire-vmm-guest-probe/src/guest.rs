@@ -678,7 +678,7 @@ pub async fn run_daemon() -> Result<()> {
             ingress_gid: plan.identity.gid,
         }),
         session_working_dir: None,
-        sandbox_server_url: None,
+        sandbox_server_url: seed.sandbox_server_url().map(str::to_owned),
         cache_env: Vec::new(),
     };
 

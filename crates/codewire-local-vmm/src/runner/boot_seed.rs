@@ -57,6 +57,10 @@ pub(super) fn boot_seed(
     };
     // Placeholders ride only beside the CA (#3999).
     let seed = seed.with_credential_placeholders(request.credential_placeholders.clone())?;
+    let seed = match request.sandbox_server_url.as_deref() {
+        Some(origin) => seed.with_sandbox_server_url(origin)?,
+        None => seed,
+    };
     Ok(seed)
 }
 
@@ -73,4 +77,47 @@ pub(super) fn generate_auth_token() -> String {
         let _ = write!(&mut token, "{byte:02x}");
     }
     token
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_seed_carries_valid_sandbox_server_url_and_rejects_invalid() {
+        let mut request = super::super::tests::request(2, 1024);
+        request.sandbox_server_url = Some("https://codewire-dev.sh/".to_owned());
+        let seed = boot_seed(
+            &request,
+            &generate_auth_token(),
+            None,
+            false,
+            None,
+            false,
+            None,
+        )
+        .expect("valid https origin should enter seed");
+        assert_eq!(seed.sandbox_server_url(), Some("https://codewire-dev.sh"));
+
+        for bad in [
+            "http://codewire-dev.sh",
+            "https://user:secret@codewire-dev.sh",
+            "https://codewire-dev.sh/api",
+        ] {
+            request.sandbox_server_url = Some(bad.to_owned());
+            assert!(
+                boot_seed(
+                    &request,
+                    &generate_auth_token(),
+                    None,
+                    false,
+                    None,
+                    false,
+                    None
+                )
+                .is_err(),
+                "{bad:?}"
+            );
+        }
+    }
 }

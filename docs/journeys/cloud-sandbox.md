@@ -24,7 +24,7 @@ Updated 2026-12-08.
 | `sandbox-run-env` | cw-cli | partly observed 2026-12-01 (#5222), Dev source `609828ede5`, `cw` from `fcc15987cb` (cloud `cw run --env KEY` / `KEY=VALUE` / empty / unset, `ps` argv & server-log zero-leak, `cw create`/`init`/`exec --env KEY` refusals; local-VM `--agent claude --env KEY`, live `cw exec --cloud --env KEY`, and #5041 dispatch step not yet walked) | not yet observed |
 | `sandbox-shell` | cw-cleanup | observed 2026-11-14 | not yet observed |
 | `sandbox-msg-session` | cw-cli | observed 2026-11-21 (#5085), a build of ab7223798f; an unnamed session not walked; named keys on a select menu (#5934) not yet observed | not yet observed |
-| `sandbox-cw-knows-its-server` | cw-identity | observed 2026-11-23 (#5202); a real agent's `cw` not walked; a home another tool wrote first, and a refusal's words, observed 2026-11-24 (#6315); the hand-off to the release's copy, observed 2026-11-25 (#6331) | not yet observed |
+| `sandbox-cw-knows-its-server` | cw-identity | observed 2026-11-23 (#5202); a real agent's `cw` not walked; a home another tool wrote first, and a refusal's words, observed 2026-11-24 (#6315); the hand-off to the release's copy, observed 2026-11-25 (#6331); local VM (#5103) not yet observed | not yet observed |
 | `sandbox-attach-stays` | cw-mesh | observed 2026-11-18 (#5120); 4.5 h attach 2026-11-21 | observed in part 2026-11-21 (#5120): the attach only, no cut or `cw shell` |
 | `sandbox-stop-start` | cw-cleanup | observed 2026-11-14; named sessions and `cw run --name` 2026-11-20 (#5494, #5497) | not yet observed |
 | `sandbox-update-startup` | cw-cli | observed 2026-11-23 (#5949); other members, admins, the audit row and the creator leaving not yet observed | not yet observed |
@@ -694,8 +694,8 @@ arguments.
 (#5100). A sandbox holds no Codewire sign-in. `cw` inside it knows which
 server it belongs to and says what it can do, instead of asking for a URL.
 
-- **Entry points:** `cw` in a shell inside a cloud sandbox. A local VM gets
-  the same later (#5103, not yet built).
+- **Entry points:** `cw` in a shell inside a cloud sandbox, or inside a local
+  VM whose host has a saved public `https` server (#5103, not yet observed).
 - **States to exercise:**
   - a command that needs a sign-in, run with no sign-in;
   - `cw network connect`, which works without one;
@@ -723,6 +723,15 @@ server it belongs to and says what it can do, instead of asking for a URL.
   Then run an agent in `walk` and ask it to run `cw whoami` and `cw ls`, with
   a bare `cw` as it would type it.
 
+  In a local VM `walk-local` on a host with a saved public `https` server
+  (#5103, not yet observed):
+
+  ```sh
+  cw --local exec --in walk-local -- sh -c 'echo "$CODEWIRE_SANDBOX_SERVER_URL"; cw whoami; echo "exit $?"'
+  cw --local exec --in walk-local -- sh -c 'timeout 8 cw login </dev/null'
+  cw --local exec --in walk-local -- sh -c 'CODEWIRE_SERVER_URL=https://other.invalid cw whoami'
+  ```
+
 - **Proof:**
   - The first line is the server you created `walk` on (`https://codewire-dev.sh`
     on Dev).
@@ -748,6 +757,12 @@ server it belongs to and says what it can do, instead of asking for a URL.
     `cw` exits 1, says "Your cw version store under ~/.local is not
     private", and gives a `→` line with the `ls -ld` to check. It never
     prints only "platform CW default selection refused" (#6315).
+  - In a local VM (`walk-local`, #5103, not yet observed), the supervisor hands
+    the guest the host's saved public `https` server origin in the boot seed,
+    and daemon sessions carry it as `CODEWIRE_SANDBOX_SERVER_URL`; `cw whoami`,
+    `cw login`, and `CODEWIRE_SERVER_URL` precedence behave identically to a
+    cloud sandbox, while a missing, non-`https`, or credentialed host server
+    omits the variable.
   - In the trace, the first `execve` is `/usr/local/bin/cw`. The next one
     runs `/codewire/bin/cw` through the descriptor an `open` or `openat` of
     `/codewire/bin/cw` returned, with no `close` of it between: an
