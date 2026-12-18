@@ -1244,6 +1244,84 @@ class ChartEquivalence(unittest.TestCase):
         self.assertIn("ALL", sc["capabilities"]["drop"])
         self.assertNotIn("SYS_MODULE", sc["capabilities"]["add"])
 
+    def test_metal_worker_kustomize_component_is_dormant_and_matches_guardrail_2(self) -> None:
+        """Guardrail #2 (#8109): deployments/k8s/metal-worker is a dormant
+        Kustomize Component matching the Helm DaemonSet's isolation contract."""
+        component_dir = K8S / "metal-worker"
+        base_kustomization = (K8S / "base" / "kustomization.yaml").read_text()
+        self.assertNotIn("metal-worker", base_kustomization)
+        for overlay in (K8S / "overlays").glob("**/kustomization.yaml"):
+            self.assertNotIn("metal-worker", overlay.read_text(), f"unexpected inclusion in {overlay}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            overlay = Path(tmpdir)
+            rel_component = os.path.relpath(component_dir, overlay)
+            (overlay / "kustomization.yaml").write_text(
+                "\n".join(
+                    [
+                        "apiVersion: kustomize.config.k8s.io/v1beta1",
+                        "kind: Kustomization",
+                        "namespace: dev",
+                        "components:",
+                        f"  - {rel_component}",
+                        "",
+                    ]
+                )
+            )
+            proc = subprocess.run(
+                ["kustomize", "build", "--load-restrictor=LoadRestrictionsNone", str(overlay)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            docs = [d for d in yaml.safe_load_all(proc.stdout) if d]
+
+        by_kind = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        self.assertEqual(
+            set(by_kind),
+            {
+                ("ServiceAccount", "cw-metal-worker"),
+                ("Service", "cw-metal-worker"),
+                ("DaemonSet", "cw-metal-worker"),
+                ("NetworkPolicy", "cw-metal-worker"),
+            },
+        )
+        self.assertIs(by_kind[("ServiceAccount", "cw-metal-worker")]["automountServiceAccountToken"], False)
+        self.assertEqual(by_kind[("Service", "cw-metal-worker")]["spec"]["clusterIP"], "None")
+
+        pod_spec = by_kind[("DaemonSet", "cw-metal-worker")]["spec"]["template"]["spec"]
+        self.assertIs(pod_spec["automountServiceAccountToken"], False)
+        self.assertEqual(pod_spec["nodeSelector"], {"codewire.sh/runtime-pool": "metal-v2"})
+        self.assertEqual(
+            pod_spec["tolerations"],
+            [{
+                "key": "codewire.sh/runtime-pool",
+                "operator": "Equal",
+                "value": "metal-v2",
+                "effect": "NoSchedule",
+            }],
+        )
+        terms = pod_spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+        exprs = {(e["key"], e["operator"]) for e in terms[0]["matchExpressions"]}
+        self.assertIn(("codewire.sh/runtime-pool", "In"), exprs)
+        self.assertIn(("node-role.kubernetes.io/control-plane", "DoesNotExist"), exprs)
+        self.assertIn(("node-role.kubernetes.io/master", "DoesNotExist"), exprs)
+        self.assertIn(("node.codewire.sh/confidential-snp", "DoesNotExist"), exprs)
+
+        container = pod_spec["containers"][0]
+        self.assertIn("@sha256:", container["image"])
+        sc = container["securityContext"]
+        self.assertIs(sc["allowPrivilegeEscalation"], False)
+        self.assertIs(sc["readOnlyRootFilesystem"], True)
+        self.assertIn("ALL", sc["capabilities"]["drop"])
+        self.assertNotIn("SYS_MODULE", sc["capabilities"]["add"])
+
+        netpol = by_kind[("NetworkPolicy", "cw-metal-worker")]
+        self.assertEqual(netpol["spec"]["policyTypes"], ["Ingress", "Egress"])
+        self.assertEqual(netpol["spec"]["ingress"][0]["ports"][0]["port"], 9443)
+        self.assertEqual(netpol["spec"]["egress"][0]["ports"][0]["port"], 9443)
+
     def test_sandbox_pdb_and_priority_class_render(self) -> None:
         """Sandbox Pods render with a disruption budget and a priority class (#6097)."""
         rendered = objects(helm("prod", [SOURCE_VALUES]))

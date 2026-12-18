@@ -1,0 +1,162 @@
+# Parallel bare-metal Talos worker DaemonSet (`cw-metal-worker`, #8109).
+#
+# Guardrail #2: matches deployments/helm/codewire/templates/metal-worker-daemonset.yaml
+# (#8120). Strictly schedules ONLY on dedicated, tainted `metal-v2` Talos test
+# nodes (`codewire.sh/runtime-pool=metal-v2:NoSchedule`) and schedules 0 Pods
+# on clusters without one. Zero custom host kernel modules; Secure Boot ON.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: cw-metal-worker
+  namespace: prod
+  labels:
+    app.kubernetes.io/name: cw-metal-worker
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-pool: metal-v2
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cw-metal-worker
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cw-metal-worker
+        app.kubernetes.io/part-of: codewire
+        codewire.sh/runtime-pool: metal-v2
+    spec:
+      serviceAccountName: cw-metal-worker
+      automountServiceAccountToken: false
+      # Guardrail #2: strictly schedule ONLY on dedicated, tainted `metal-v2`
+      # Talos test nodes; explicitly exclude control-plane and confidential
+      # nodes, and tolerate ONLY the `metal-v2` taint (never control-plane or
+      # standard runtime taints).
+      nodeSelector:
+        codewire.sh/runtime-pool: metal-v2
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: codewire.sh/runtime-pool
+                    operator: In
+                    values:
+                      - metal-v2
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: DoesNotExist
+                  - key: node-role.kubernetes.io/master
+                    operator: DoesNotExist
+                  - key: node.codewire.sh/confidential-snp
+                    operator: DoesNotExist
+      tolerations:
+        - key: codewire.sh/runtime-pool
+          operator: Equal
+          value: metal-v2
+          effect: NoSchedule
+      containers:
+        - name: cw-metal-worker
+          image: git.example.com/codewire/metal-worker
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: control
+              containerPort: 9443
+              protocol: TCP
+          env:
+            - name: CW_METAL_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: CW_METAL_LISTEN_ADDR
+              value: "0.0.0.0:9443"
+            - name: CW_METAL_STATE_ROOT
+              value: "/var/lib/cw-metal-worker"
+            - name: CW_METAL_CGROUP_ROOT
+              value: "/sys/fs/cgroup/cw-metal-worker.slice"
+            - name: CW_METAL_NETNS_DIR
+              value: "/run/netns"
+            - name: CW_METAL_CH_BINARY
+              value: "/opt/codewire/runtime/artifacts/cloud-hypervisor"
+            - name: CW_METAL_KERNEL_PATH
+              value: "/opt/codewire/runtime/artifacts/vmlinux"
+            - name: CW_METAL_SNAPSHOT_ROOT
+              value: "/var/lib/cw-metal-worker/snapshots"
+            - name: CW_METAL_TOTAL_VCPUS
+              value: "128"
+            - name: CW_METAL_TOTAL_MEMORY_MIB
+              value: "262144"
+            - name: CW_METAL_MAX_VMS
+              value: "1500"
+            - name: CW_METAL_UID_BASE
+              value: "200000"
+            - name: CW_METAL_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: cw-metal-worker-auth
+                  key: token
+          # Supervisor requires SETUID/SETGID/SETPCAP/NET_ADMIN/SYS_ADMIN to
+          # create per-VM cgroup v2 slices, netns, and drop every VMM child to
+          # its own unprivileged UID/GID + Landlock + seccomp; zero kernel
+          # module loading (CAP_SYS_MODULE is explicitly dropped).
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - SETUID
+                - SETGID
+                - SETPCAP
+                - CHOWN
+                - DAC_OVERRIDE
+                - NET_ADMIN
+                - SYS_ADMIN
+          readinessProbe:
+            httpGet:
+              path: /v1/healthz
+              port: control
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /v1/healthz
+              port: control
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: "4"
+              memory: 4Gi
+          volumeMounts:
+            - name: dev-kvm
+              mountPath: /dev/kvm
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
+            - name: state
+              mountPath: /var/lib/cw-metal-worker
+            - name: netns
+              mountPath: /run/netns
+              mountPropagation: Bidirectional
+      volumes:
+        - name: dev-kvm
+          hostPath:
+            path: /dev/kvm
+            type: CharDevice
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        - name: state
+          hostPath:
+            path: /var/lib/cw-metal-worker
+            type: DirectoryOrCreate
+        - name: netns
+          hostPath:
+            path: /run/netns
+            type: DirectoryOrCreate

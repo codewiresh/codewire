@@ -18,6 +18,7 @@ use codewire_orchestration_core::cell_control::{
 };
 use codewire_orchestration_core::drain::{DRAIN_WINDOW, Drain};
 use codewire_orchestration_core::runtime::kubernetes::KubernetesDriver;
+use codewire_orchestration_core::runtime::routing::build_runtime_driver_from_env;
 use codewire_orchestration_core::sandbox::direct_pool::cell_pool_db::ensure_cell_pool_schema;
 use codewire_orchestration_worker::temporal::{
     DEFAULT_TASK_QUEUE, TemporalTrigger, spawn_temporal_worker_for_role,
@@ -290,7 +291,9 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
         cloudflare: worker::cloudflare::CloudflareClient::from_env(),
         preview_base_domain: std::env::var("PREVIEW_BASE_DOMAIN").unwrap_or_default(),
         kube: kube.clone(),
-        runtime: kube.map(|k| KubernetesDriver::shared(k, (&sandbox_cfg).into())),
+        runtime: build_runtime_driver_from_env(
+            kube.map(|k| KubernetesDriver::shared(k, (&sandbox_cfg).into())),
+        )?,
         secrets,
         sandbox_cfg,
         confidential_storage: None,

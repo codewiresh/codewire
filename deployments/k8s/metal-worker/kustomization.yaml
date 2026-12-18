@@ -1,0 +1,23 @@
+# cw-metal-worker, the parallel bare-metal Talos worker DaemonSet (#8109).
+#
+# Guardrail #2: a dormant Kustomize Component, never part of base. An overlay
+# opts in explicitly, and even when opted in the DaemonSet schedules 0 Pods on
+# any cluster without a dedicated, tainted `metal-v2` node
+# (`codewire.sh/runtime-pool=metal-v2:NoSchedule`). Never co-schedules on
+# standard K8s Pod runtime, confidential-snp, or control-plane nodes.
+#
+# The placeholder digest below resolves to nothing until the first signed
+# `cw-metal-worker` image is pinned by a merged image-pin pull request, so an
+# overlay that opts in early fails closed rather than running an unpinned tag.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - serviceaccount.yaml
+  - service.yaml
+  - daemonset.yaml
+  - network-policy.yaml
+
+images:
+  - name: git.example.com/codewire/metal-worker
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

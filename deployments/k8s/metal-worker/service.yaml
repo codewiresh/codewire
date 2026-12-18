@@ -1,0 +1,20 @@
+# Headless Service exposing each dedicated `metal-v2` worker pod's control API
+# on TCP 9443 for `MetalDriver` in `codewire-orchestration` (#8109).
+apiVersion: v1
+kind: Service
+metadata:
+  name: cw-metal-worker
+  namespace: prod
+  labels:
+    app.kubernetes.io/name: cw-metal-worker
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-pool: metal-v2
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: cw-metal-worker
+  ports:
+    - name: control
+      port: 9443
+      targetPort: control
+      protocol: TCP

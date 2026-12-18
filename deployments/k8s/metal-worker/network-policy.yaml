@@ -1,0 +1,43 @@
+# Default-deny NetworkPolicy for `cw-metal-worker` (#8109).
+#
+# Ingress: TCP 9443 strictly from `codewire-orchestration` Pods in the same
+# namespace (control-plane `MetalDriver` calls) and peer `cw-metal-worker` Pods
+# (epoch-fenced live migration / overlay sync).
+# Egress: TCP 9443 strictly to peer `cw-metal-worker` Pods in the same
+# namespace. No Kubernetes API, no metadata, no public internet egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cw-metal-worker
+  namespace: prod
+  labels:
+    app.kubernetes.io/name: cw-metal-worker
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-pool: metal-v2
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: cw-metal-worker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: codewire
+              app.kubernetes.io/component: orchestration
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cw-metal-worker
+      ports:
+        - protocol: TCP
+          port: 9443
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cw-metal-worker
+      ports:
+        - protocol: TCP
+          port: 9443

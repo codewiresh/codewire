@@ -15,6 +15,7 @@ pub mod kubernetes;
 pub mod metal;
 pub mod observation;
 pub mod rendering;
+pub mod routing;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
