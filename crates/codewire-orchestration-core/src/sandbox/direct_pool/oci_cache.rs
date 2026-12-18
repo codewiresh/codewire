@@ -174,13 +174,25 @@ pub fn match_seeded_oci_warm_image(cache_cfg: &OciCacheConfig, image_ref: &str) 
         .then_some(canonical)
 }
 
-/// Picks the primary configured `standard` warm-pool shape (the active
-/// `standard` pool entry with the largest member count) used for seeded OCI
+/// Picks the primary configured `standard` warm-pool shape used for seeded OCI
 /// image warm-Pod slots.
+///
+/// Prefers an active `standard` pool matching the hosted `standard` create
+/// default (`2000m / 8192 MiB / 120 GiB`), then an active `standard` pool
+/// matching the default CPU and memory (for clusters with a non-default disk
+/// size), and falls back to the largest active `standard` pool when no
+/// default-shape pool is configured.
 pub fn primary_standard_oci_warm_shape<'a>(
     pools: impl IntoIterator<Item = (crate::sandbox::warm_pool::ConfiguredShape, Option<&'a str>)>,
     default_profile: &str,
 ) -> Option<WorkspaceShape> {
+    let (default_cpu, default_mem, default_disk) =
+        codewire_project::compute_defaults::cloud_default_resources(RUNTIME_PROFILE_STANDARD);
+    let default_shape = WorkspaceShape {
+        cpu_millicores: i64::from(default_cpu),
+        memory_mib: i64::try_from(default_mem).unwrap_or(i64::MAX),
+        disk_gib: i64::try_from(default_disk).unwrap_or(i64::MAX),
+    };
     pools
         .into_iter()
         .filter(|(configured, profile_override)| {
@@ -190,7 +202,12 @@ pub fn primary_standard_oci_warm_shape<'a>(
                 .unwrap_or(default_profile);
             configured.members > 0 && profile == RUNTIME_PROFILE_STANDARD
         })
-        .max_by_key(|(configured, _)| configured.members)
+        .max_by_key(|(configured, _)| {
+            let exact_default = configured.shape == default_shape;
+            let default_cpu_mem = configured.shape.cpu_millicores == default_shape.cpu_millicores
+                && configured.shape.memory_mib == default_shape.memory_mib;
+            (exact_default, default_cpu_mem, configured.members)
+        })
         .map(|(configured, _)| configured.shape)
 }
 
@@ -971,5 +988,134 @@ mod tests {
         // Unclaimed warm slot carries no identity labels.
         let labels = objects.pod.metadata.labels.as_ref().unwrap();
         assert!(!labels.contains_key(crate::sandbox::LABEL_ENV_ID));
+    }
+
+    #[test]
+    fn primary_standard_oci_warm_shape_prefers_default_shape_over_larger_pools() {
+        use crate::sandbox::warm_pool::ConfiguredShape;
+
+        let default_shape = WorkspaceShape {
+            cpu_millicores: 2000,
+            memory_mib: 8192,
+            disk_gib: 120,
+        };
+        let small_large_pool = WorkspaceShape {
+            cpu_millicores: 1000,
+            memory_mib: 1024,
+            disk_gib: 120,
+        };
+        let browser_pool = WorkspaceShape {
+            cpu_millicores: 4000,
+            memory_mib: 4096,
+            disk_gib: 120,
+        };
+        let default_custom_disk = WorkspaceShape {
+            cpu_millicores: 2000,
+            memory_mib: 8192,
+            disk_gib: 50,
+        };
+
+        // Exact hosted default wins even when other shapes have far more members.
+        let selected = primary_standard_oci_warm_shape(
+            [
+                (
+                    ConfiguredShape {
+                        shape: small_large_pool,
+                        members: 100,
+                    },
+                    None,
+                ),
+                (
+                    ConfiguredShape {
+                        shape: default_shape,
+                        members: 8,
+                    },
+                    None,
+                ),
+                (
+                    ConfiguredShape {
+                        shape: browser_pool,
+                        members: 16,
+                    },
+                    None,
+                ),
+            ],
+            RUNTIME_PROFILE_STANDARD,
+        );
+        assert_eq!(selected, Some(default_shape));
+
+        // Non-standard or zero-member default pools are ignored; default CPU/mem
+        // with custom disk still beats a larger non-default pool.
+        let selected_custom_disk = primary_standard_oci_warm_shape(
+            [
+                (
+                    ConfiguredShape {
+                        shape: default_shape,
+                        members: 8,
+                    },
+                    Some("gvisor"),
+                ),
+                (
+                    ConfiguredShape {
+                        shape: default_shape,
+                        members: 0,
+                    },
+                    Some(RUNTIME_PROFILE_STANDARD),
+                ),
+                (
+                    ConfiguredShape {
+                        shape: small_large_pool,
+                        members: 100,
+                    },
+                    None,
+                ),
+                (
+                    ConfiguredShape {
+                        shape: default_custom_disk,
+                        members: 2,
+                    },
+                    None,
+                ),
+            ],
+            RUNTIME_PROFILE_STANDARD,
+        );
+        assert_eq!(selected_custom_disk, Some(default_custom_disk));
+
+        // Falls back to the largest active standard pool when no default-shape pool exists.
+        let fallback = primary_standard_oci_warm_shape(
+            [
+                (
+                    ConfiguredShape {
+                        shape: small_large_pool,
+                        members: 10,
+                    },
+                    None,
+                ),
+                (
+                    ConfiguredShape {
+                        shape: browser_pool,
+                        members: 16,
+                    },
+                    None,
+                ),
+            ],
+            RUNTIME_PROFILE_STANDARD,
+        );
+        assert_eq!(fallback, Some(browser_pool));
+
+        // Returns None when no active standard pool exists.
+        assert_eq!(
+            primary_standard_oci_warm_shape(
+                [(
+                    ConfiguredShape {
+                        shape: default_shape,
+                        members: 8,
+                    },
+                    Some("gvisor"),
+                )],
+                RUNTIME_PROFILE_STANDARD,
+            ),
+            None
+        );
     }
 }
