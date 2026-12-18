@@ -1201,8 +1201,26 @@ fn standard_block_storage_layout_renders_raw_block_rwx_pvc_and_direct_device() {
     assert_eq!(claim["resources"]["requests"]["storage"], json!("30Gi"));
 
     // Workspace container attaches /dev/codewire-workspace via volumeDevices,
-    // mounts runtime-state emptyDir at /state, and sets the block device env.
-    let ws = &rendered["spec"]["podTemplate"]["spec"]["containers"][0];
+    // omits hostUsers (Kubernetes forbids volumeDevices under hostUsers: false),
+    // keeps the rest of the hardened security context, mounts runtime-state
+    // emptyDir at /state, and sets the block device env.
+    let pod_spec = &rendered["spec"]["podTemplate"]["spec"];
+    assert!(
+        pod_spec.get("hostUsers").is_none(),
+        "raw Block standard Pod must omit hostUsers"
+    );
+    assert_eq!(pod_spec["securityContext"]["runAsNonRoot"], json!(true));
+    assert_eq!(pod_spec["securityContext"]["runAsUser"], json!(1000));
+    assert_eq!(
+        pod_spec["securityContext"]["seccompProfile"]["type"],
+        json!("RuntimeDefault")
+    );
+    let ws = &pod_spec["containers"][0];
+    assert_eq!(ws["securityContext"]["readOnlyRootFilesystem"], json!(true));
+    assert_eq!(
+        ws["securityContext"]["capabilities"]["drop"],
+        json!(["ALL"])
+    );
     assert_eq!(
         ws["volumeDevices"],
         json!([{ "name": "workspace", "devicePath": "/dev/codewire-workspace" }])
@@ -1245,8 +1263,8 @@ fn standard_block_storage_layout_renders_raw_block_rwx_pvc_and_direct_device() {
     };
     assert!(super::standard::validate(&oci_block).is_err());
 
-    // Existing Filesystem layout keeps ReadWriteOnce, no volumeMode/volumeDevices,
-    // and retains hibernate memory headroom.
+    // Existing Filesystem layout keeps ReadWriteOnce, hostUsers: false,
+    // no volumeMode/volumeDevices, and retains hibernate memory headroom.
     let fs_opts = TemplateOpts {
         disk_gib: 30,
         memory_mib: 8_192,
@@ -1258,6 +1276,10 @@ fn standard_block_storage_layout_renders_raw_block_rwx_pvc_and_direct_device() {
     assert!(fs_claim.get("volumeMode").is_none());
     assert_eq!(fs_claim["accessModes"], json!(["ReadWriteOnce"]));
     assert_eq!(fs_claim["resources"]["requests"]["storage"], json!("39Gi"));
+    assert_eq!(
+        fs_rendered["spec"]["podTemplate"]["spec"]["hostUsers"],
+        json!(false)
+    );
     assert!(
         fs_rendered["spec"]["podTemplate"]["spec"]["containers"][0]
             .get("volumeDevices")

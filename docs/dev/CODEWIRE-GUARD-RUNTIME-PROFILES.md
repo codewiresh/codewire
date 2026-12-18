@@ -316,7 +316,9 @@ templates:
   arguments is refused, because the rule pins the image and not what is run
   from it;
 - it does not run as root, runs in an unprivileged user namespace
-  (`hostUsers: false`), mounts its container root filesystem read-only
+  (`hostUsers: false`) on `filesystem` storage layout (omitted on raw `Block`
+  layout because Kubernetes forbids `volumeDevices` with `hostUsers: false`),
+  mounts its container root filesystem read-only
   (`readOnlyRootFilesystem: true`), is not privileged, cannot escalate
   privilege, drops every capability and keeps the runtime's default seccomp
   profile;

@@ -518,6 +518,14 @@ fn normalize_spec_for_rollout_family(template_spec: &Value, runtime_profile: &st
     // or tuning e.g. `priorityClassName` rotates slots via #7979 surge-before-drain
     // instead of draining every warm pool at once.
     if let Some(pod_obj) = pod_spec.as_object_mut() {
+        // Filesystem-layout standard Pods set `hostUsers: false` while raw
+        // Block standard Pods omit `hostUsers` (Kubernetes forbids
+        // `volumeDevices` under `hostUsers: false`, #8023). Normalize only the
+        // `false` value so Filesystem <-> Block cutovers keep the same
+        // `rollout_family` for surge-before-drain.
+        if is_standard && pod_obj.get("hostUsers") == Some(&Value::Bool(false)) {
+            pod_obj.remove("hostUsers");
+        }
         for field in [
             "priorityClassName",
             "preemptionPolicy",

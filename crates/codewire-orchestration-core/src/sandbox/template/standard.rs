@@ -1086,7 +1086,11 @@ pub(super) fn pod_spec(
     spec.insert("serviceAccountName".into(), SANDBOX_SERVICE_ACCOUNT.into());
     spec.insert("automountServiceAccountToken".into(), false.into());
     spec.insert("enableServiceLinks".into(), false.into());
-    spec.insert("hostUsers".into(), false.into());
+    // Kubernetes forbids raw Block `volumeDevices` when `hostUsers: false`, so
+    // only `Filesystem`-layout standard Pods set `hostUsers: false` (#8023).
+    if !block_layout {
+        spec.insert("hostUsers".into(), false.into());
+    }
     spec.insert(
         "securityContext".into(),
         json!({
