@@ -666,6 +666,15 @@ Issues: #4714 (local), #2559 (cloud).
   **Reconnect needed**. The same for Codex and a GitHub App login. Observed
   through the broker's `refresh_rate_limited` log lines and the outcome after
   the wait on Dev and Production, never by provoking a 429. Not yet observed.
+- **Provider refuses the connection on refresh** (#5290): with a due sign-in
+  whose provider token host resolves but refuses the TCP connection (or fails
+  the TLS handshake before any request byte is written), the request fails with
+  `upstream_failed` (502), the refresh attempt is recorded as not sent rather
+  than failed, `cw credentials list` still shows the sign-in active (not
+  `refresh_failed`), and once the provider accepts connections again a later
+  request refreshes the sign-in and succeeds. A failure after request bytes are
+  written still ends the sign-in as `refresh_failed`. The same for Codex,
+  Claude, Antigravity and GitHub App sign-ins. Not yet observed.
 - **Remove:** `cw` says the sign-in keeps working at Claude until it expires,
   or until you sign out of other sessions in Claude's settings.
 - **Dashboard:** Settings → Credentials → Add credential lists "Connect

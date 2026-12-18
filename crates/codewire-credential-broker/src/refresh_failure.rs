@@ -262,6 +262,17 @@ impl ProviderErrorType {
 }
 
 impl RefreshFailure {
+    /// Whether this failure happened before any request byte was written to
+    /// the provider, so the attempt is recorded as not sent and the sign-in
+    /// stays refreshable (#5290).
+    pub(crate) fn is_not_sent(self) -> bool {
+        match self {
+            Self::RequestBuild => true,
+            Self::Transport(error) => error.is_not_sent(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn class(self) -> &'static str {
         match self {
             Self::Start(error) => match error {

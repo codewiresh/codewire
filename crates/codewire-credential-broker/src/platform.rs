@@ -1340,6 +1340,19 @@ impl<A: PlatformRuntimeAuthority + 'static> BrokerLeaseProvider for PlatformBrok
             .map_err(refresh_store_error)
     }
 
+    async fn abort_not_sent_credential_refresh(
+        &self,
+        permit: Self::StartedRefresh,
+    ) -> Result<(), BrokerRefreshError> {
+        if permit.instance_id != self.instance_id {
+            return Err(BrokerRefreshError::Denied);
+        }
+        self.credentials
+            .abort_not_sent_oauth_refresh(permit.started)
+            .await
+            .map_err(refresh_store_error)
+    }
+
     async fn rate_limit_credential_refresh(
         &self,
         permit: Self::StartedRefresh,

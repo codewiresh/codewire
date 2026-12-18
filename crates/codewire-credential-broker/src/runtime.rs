@@ -180,12 +180,24 @@ pub enum BrokerUpstreamError {
     /// A refresh that gets it was never sent (#3999).
     #[error("credential broker upstream destination was denied")]
     DestinationDenied,
+    /// Raised only before any request byte is written: an unresolvable host, a
+    /// refused connection, a connect timeout, or a TLS handshake failure
+    /// (#5290). A request timeout after the connection opened is `Protocol`,
+    /// not `Connect`.
     #[error("credential broker upstream connection failed")]
     Connect,
     #[error("credential broker upstream protocol failed")]
     Protocol,
     #[error("credential broker upstream response exceeded a resource limit")]
     ResourceLimit,
+}
+
+impl BrokerUpstreamError {
+    /// Whether the transport proved no request byte was written to the
+    /// provider (#5290).
+    pub(crate) fn is_not_sent(self) -> bool {
+        matches!(self, Self::DestinationDenied | Self::Connect)
+    }
 }
 
 /// Secret-bearing outbound request. This type intentionally has no `Debug`,
@@ -2582,6 +2594,22 @@ mod tests {
             Ok(())
         }
 
+        async fn abort_not_sent_credential_refresh(
+            &self,
+            permit: Self::StartedRefresh,
+        ) -> Result<(), BrokerRefreshError> {
+            if self.refuse_failure {
+                return Err(BrokerRefreshError::Unavailable);
+            }
+            if permit.credential_id != self.credential_id
+                || !self.refresh_active.swap(false, Ordering::AcqRel)
+            {
+                return Err(BrokerRefreshError::Denied);
+            }
+            self.abort_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
         async fn rate_limit_credential_refresh(
             &self,
             permit: Self::StartedRefresh,
@@ -4239,7 +4267,7 @@ mod tests {
         let (mut broker, state) =
             oauth_broker(StatusCode::OK, Vec::new(), "unused".into(), Duration::ZERO);
         Arc::get_mut(&mut broker.upstream).unwrap().refresh_error =
-            Some(BrokerUpstreamError::Connect);
+            Some(BrokerUpstreamError::Protocol);
         assert!(matches!(
             broker.execute(request()).await,
             Err(BrokerRequestError::UpstreamFailed)
@@ -4253,6 +4281,52 @@ mod tests {
             Err(BrokerRequestError::Denied)
         ));
         assert_eq!(state.refresh_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn pre_send_connect_failure_aborts_refresh_and_later_request_refreshes() {
+        let access_token = jwt(json!({
+            "exp": current_unix_time().expect("current time") + 3_600
+        }));
+        let refresh_response = serde_json::to_vec(&json!({
+            "id_token": jwt(json!({
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "account-work",
+                    "chatgpt_account_is_fedramp": false
+                }
+            })),
+            "access_token": access_token.clone(),
+            "refresh_token": "synthetic-new-refresh-token"
+        }))
+        .unwrap();
+        let (mut broker, state) = oauth_broker(
+            StatusCode::OK,
+            refresh_response,
+            access_token,
+            Duration::ZERO,
+        );
+        Arc::get_mut(&mut broker.upstream).unwrap().refresh_error =
+            Some(BrokerUpstreamError::Connect);
+        assert!(matches!(
+            broker.execute(request()).await,
+            Err(BrokerRequestError::UpstreamFailed)
+        ));
+        assert_eq!(broker.leases.start_count.load(Ordering::Acquire), 1);
+        assert_eq!(state.refresh_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.abort_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.failure_count.load(Ordering::Relaxed), 0);
+        assert_eq!(state.commit_count.load(Ordering::Relaxed), 0);
+
+        // Once the provider accepts connections again, a later request refreshes
+        // the same sign-in and succeeds.
+        Arc::get_mut(&mut broker.upstream).unwrap().refresh_error = None;
+        let response = broker.execute(request()).await.expect("refreshed response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(broker.leases.start_count.load(Ordering::Acquire), 2);
+        assert_eq!(state.refresh_count.load(Ordering::Relaxed), 2);
+        assert_eq!(state.abort_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.failure_count.load(Ordering::Relaxed), 0);
+        assert_eq!(state.commit_count.load(Ordering::Relaxed), 1);
     }
 
     /// Thread-local WARN capture. `#[tokio::test]` runs the tracked refresh
@@ -4524,7 +4598,8 @@ mod tests {
             broker.execute(request()).await,
             Err(BrokerRequestError::UpstreamFailed)
         ));
-        assert_eq!(state.failure_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.abort_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.failure_count.load(Ordering::Relaxed), 0);
         assert_refresh_warning(&log.take(), &[r#"failure="transport_connect""#], &[]);
 
         // Rejected rotated material is classified without logging new tokens.

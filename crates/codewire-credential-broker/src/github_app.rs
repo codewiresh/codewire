@@ -735,25 +735,35 @@ impl GitHubAppAuthorizationOwner {
             serializer.append_pair("refresh_token", refresh_token);
             Zeroizing::new(serializer.finish().into_bytes())
         };
-        let response = request(
-            self.upstream.as_ref(),
-            Method::POST,
-            TOKEN_EXCHANGE_URL,
-            HeaderMap::from_iter([
-                (header::ACCEPT, HeaderValue::from_static("application/json")),
-                (
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/x-www-form-urlencoded"),
-                ),
-                (
-                    header::USER_AGENT,
-                    HeaderValue::from_static("Codewire-Credential-Service"),
-                ),
-            ]),
-            std::mem::take(&mut *body),
-        )
-        .await
-        .map_err(GitHubAppRefreshError::from_authorization)?;
+        let target = Url::parse(TOKEN_EXCHANGE_URL).map_err(|_| {
+            GitHubAppRefreshError::NotSent(crate::BrokerUpstreamError::DestinationDenied)
+        })?;
+        let response = self
+            .upstream
+            .execute(BrokerUpstreamRequest::new(
+                Method::POST,
+                target,
+                HeaderMap::from_iter([
+                    (header::ACCEPT, HeaderValue::from_static("application/json")),
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/x-www-form-urlencoded"),
+                    ),
+                    (
+                        header::USER_AGENT,
+                        HeaderValue::from_static("Codewire-Credential-Service"),
+                    ),
+                ]),
+                std::mem::take(&mut *body),
+            ))
+            .await
+            .map_err(|error| {
+                if error.is_not_sent() {
+                    GitHubAppRefreshError::NotSent(error)
+                } else {
+                    GitHubAppRefreshError::Uncertain
+                }
+            })?;
         if response.status() == StatusCode::TOO_MANY_REQUESTS {
             return Err(rate_limited(response).await);
         }
@@ -959,6 +969,8 @@ pub enum GitHubAppStatusError {
 pub enum GitHubAppRefreshError {
     Permanent,
     Uncertain,
+    /// The transport failed before any request byte was written (#5290).
+    NotSent(crate::BrokerUpstreamError),
     /// The token endpoint answered 429 and its whole bounded response was
     /// read: not processed, so the attempt waits this long (#4975).
     RateLimited {

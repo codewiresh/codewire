@@ -51,6 +51,19 @@ where
         error: BrokerRequestError,
     ) -> Result<(), BrokerRequestError> {
         failure.warn(provider);
+        if failure.is_not_sent() {
+            return match leases.abort_not_sent_credential_refresh(permit).await {
+                Ok(()) => Err(error),
+                Err(_) => {
+                    tracing::warn!(
+                        provider,
+                        failure = failure.class(),
+                        "provider credential refresh not-sent abort could not be recorded"
+                    );
+                    Err(BrokerRequestError::AuthorityUnavailable)
+                }
+            };
+        }
         if let RefreshFailure::RateLimited { wait_seconds } = failure {
             return match leases
                 .rate_limit_credential_refresh(permit, wait_seconds)

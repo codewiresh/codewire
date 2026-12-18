@@ -319,6 +319,18 @@ pub trait BrokerLeaseProvider: Send + Sync {
         permit: Self::StartedRefresh,
     ) -> Result<(), BrokerRefreshError>;
 
+    /// Close the exact started attempt as not sent, after the transport proved
+    /// no request byte was written to the provider (#5290). The sign-in stays
+    /// as it was so a later request may try the refresh again. A placement
+    /// without the record fails the attempt instead, as before: closed, never
+    /// retried.
+    async fn abort_not_sent_credential_refresh(
+        &self,
+        permit: Self::StartedRefresh,
+    ) -> Result<(), BrokerRefreshError> {
+        self.fail_credential_refresh(permit).await
+    }
+
     /// Close the exact started attempt as rate-limited, its provider having
     /// answered 429 in full, so the sign-in waits `wait_seconds` instead of
     /// needing Reconnect (#4975). A placement without the record fails the

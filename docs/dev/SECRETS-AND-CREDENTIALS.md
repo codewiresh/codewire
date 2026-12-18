@@ -1161,9 +1161,11 @@ so is Claude's 401 when the forced refresh fails. A retry Codewire refuses
 to lease again, or whose refresh the authority refuses to begin, is Codewire's
 denial of the request, since Claude never saw that refresh (#4974). A refused
 or uncertain refresh is terminal and the credential reads **Reconnect needed**;
-the old refresh token is never sent again. A refresh Claude rate-limited is
-neither
-([A refresh the provider rate-limited](#a-refresh-the-provider-rate-limited)).
+the old refresh token is never sent again. A refresh that never reached the
+provider ([A refresh that never reached the provider](#a-refresh-that-never-reached-the-provider))
+or one Claude rate-limited
+([A refresh the provider rate-limited](#a-refresh-the-provider-rate-limited)) is
+neither.
 Idle sign-ins are kept alive (see
 [Idle OAuth keep-alive](#idle-oauth-keep-alive)). The plan is read only at
 sign-in and reconnect. Revocation in Codewire applies to the next request.
@@ -5913,6 +5915,37 @@ it. During the wait a request whose access token has expired is answered
 than that answer, or a wait outside the bounds, reads it as
 `credential_unavailable` (503).
 
+### A refresh that never reached the provider
+
+When a started refresh fails before any byte of the HTTP request was written to
+the provider, the attempt is recorded as **not sent** (cancelled in the refresh
+journal) rather than as an unknown outcome (#5290): the sign-in keeps its
+refresh token and stays usable, the request that triggered it fails with an
+upstream error (`upstream_failed` / 502), and a later request may try the
+refresh again.
+
+The transport distinguishes the two without guessing:
+
+- **Not sent** — only when no request byte was written: the destination was
+  refused locally (`DestinationDenied`, including request-build errors) or the
+  connection failed before the HTTP exchange began (`Connect`: an unresolvable
+  host, a refused TCP connection, a connect timeout, or a TLS handshake
+  failure).
+- **Unknown outcome** — every failure once a connection is open and request
+  bytes may have been written: a whole-request timeout after connect, a reset
+  or EOF while writing the request or reading the response (`Protocol`), an
+  invalid response encoding, body or token payload, a non-429 provider
+  rejection, or a publication failure. Any such failure remains terminal: the
+  credential reads **Reconnect needed** and the old refresh token is never sent
+  again.
+
+Only the broker holding the `Started` refresh permit may record that exact
+attempt as not sent; a crash mid-exchange still leaves a `Started` row in the
+journal, which recovery fails closed as an unknown outcome. This holds for
+Codex, Claude, Antigravity and GitHub App sign-ins, on demand, in the
+keep-alive, and in the credential service's repository access, in both
+placements.
+
 ### Idle OAuth keep-alive
 
 The broker refreshes OAuth material on demand only when a request finds its
@@ -5938,8 +5971,11 @@ A keep-alive refresh is an ordinary durable refresh: the same journal,
 provider exchange, rotated-material validation, publication and closed
 failure logging as on demand. PostgreSQL serializes it with other replicas and
 with on-demand refresh, so a credential is never refreshed twice. Any failure
-after Start is terminal exactly as on demand, except a rate limit, as on
-demand ([A refresh the provider rate-limited](#a-refresh-the-provider-rate-limited)),
+after Start is terminal exactly as on demand, except a refresh that never
+reached the provider
+([A refresh that never reached the provider](#a-refresh-that-never-reached-the-provider))
+or a rate limit, as on demand
+([A refresh the provider rate-limited](#a-refresh-the-provider-rate-limited)),
 and Settings → Credentials then shows the credential as **Reconnect needed**
 with its Reconnect action on the row. Shutdown stops new selection and waits for a started refresh to finish.
 No material, token or provider response is logged; each sweep that does work

@@ -745,6 +745,45 @@ impl PlatformCredentialStore {
         Ok(())
     }
 
+    /// Close the exact started attempt as cancelled after the transport proved
+    /// no request byte was written to the provider (#5290). The credential and
+    /// its material stay as they were, so a later request may try the refresh
+    /// again. Only the holder of the process-local `StartedOAuthRefresh`
+    /// send-owner permit may call this; another replica with only `attempt_id`
+    /// still cannot cancel a started attempt through `cancel_oauth_refresh`.
+    pub async fn abort_not_sent_oauth_refresh(
+        &self,
+        started: StartedOAuthRefresh,
+    ) -> Result<(), Error> {
+        let identity = &started.0.identity;
+        let mut tx = self.pool().begin().await.map_err(database_error)?;
+        let current = lock_record(self, &mut tx, identity).await?;
+        compare_version(&current, identity.expected)?;
+        let attempt = exact_attempt(&mut tx, identity).await?;
+        match attempt.state()? {
+            OAuthRefreshState::Cancelled => {}
+            OAuthRefreshState::Started if current.metadata.status == CredentialStatus::Active => {
+                delete_attempt_material(&mut tx, identity.attempt_id).await?;
+                let changed = sqlx::query(
+                    "UPDATE platform_credential_refresh_attempts SET state='cancelled',updated_at=clock_timestamp() \
+                     WHERE credential_id=$1 AND state='started'",
+                )
+                .bind(identity.credential_id.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(database_error)?
+                .rows_affected();
+                if changed != 1 {
+                    return Err(Error::StaleRefresh);
+                }
+            }
+            _ => return Err(Error::StaleRefresh),
+        }
+        tx.commit().await.map_err(database_error)?;
+        identity.log_transition("not_sent", identity.expected);
+        Ok(())
+    }
+
     /// Consume the exact process-local send-owner permit after an unsuccessful
     /// or ambiguous exchange with no durable result. Unlike another replica,
     /// this caller need not wait for the execution deadline. A lost database

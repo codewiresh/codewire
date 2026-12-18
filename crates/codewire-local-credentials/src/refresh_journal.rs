@@ -209,4 +209,40 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         drop(connection);
         self.release_credential_refresh(id, channel_id, refresh_id)
     }
+
+    /// Close a started refresh whose transport proved no request byte was
+    /// written to the provider (#5290): drop the journal without failing the
+    /// credential, so a later request may try the refresh again.
+    pub(crate) fn abort_not_sent_environment_credential_refresh(
+        &self,
+        channel_id: Uuid,
+        refresh_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<(), LocalCredentialError> {
+        let permit = self.active_refresh_permit(channel_id, refresh_id, request_id)?;
+        let id = permit.credential_id();
+        let connection = self.material_connection()?;
+        let marker = load_credential_refresh_marker(&connection, id)?
+            .filter(|marker| {
+                marker.permit == permit
+                    && matches!(marker.phase, CredentialRefreshPhase::Started { .. })
+            })
+            .ok_or(LocalCredentialError::StaleCredentialRefresh)?;
+        let current = load_internal_credential(&connection, id, Some(MaterialState::Ready))?;
+        validate_refresh_current(&current, &marker)?;
+        let journal = load_validated_protected_entry_journal(&connection, &current)?
+            .filter(|journal| journal.operation == JournalOperation::RollbackWrite)
+            .ok_or(LocalCredentialError::StaleCredentialRefresh)?;
+        if MaterialStore::new(&connection, &self.protected_store)
+            .get(&journal.protected_entry_id)?
+            .is_some()
+        {
+            return Err(LocalCredentialError::CorruptMetadata);
+        }
+        let transaction = crate::immediate(&connection)?;
+        delete_journal_in(&transaction, id)?;
+        transaction.commit().map_err(database_error)?;
+        drop(connection);
+        self.release_credential_refresh(id, channel_id, refresh_id)
+    }
 }

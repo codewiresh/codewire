@@ -620,6 +620,24 @@ impl OAuthKeepAlive {
             }
             Err((failure, _)) => {
                 failure.warn(provider);
+                // A failure before any request byte was written cancels the
+                // attempt so the next sweep or request may refresh (#5290).
+                if failure.is_not_sent() {
+                    if self
+                        .store
+                        .abort_not_sent_oauth_refresh(started)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(
+                            provider,
+                            failure = failure.class(),
+                            "provider credential refresh not-sent abort could not be recorded"
+                        );
+                        return Outcome::Failed;
+                    }
+                    return Outcome::Skipped;
+                }
                 // A provider rate limit closes the attempt as waiting; the
                 // sweep skips the sign-in until its wait ends (#4975).
                 if let RefreshFailure::RateLimited { wait_seconds } = failure {

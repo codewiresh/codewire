@@ -555,6 +555,26 @@ where
         Ok(())
     }
 
+    /// Close a started refresh whose transport proved no request byte was
+    /// written to the provider (#5290), keeping the credential refreshable.
+    /// Any error leaves the attempt started: the caller then fails it with
+    /// `fail_credential_refresh`, which is terminal.
+    pub async fn abort_not_sent_credential_refresh(
+        &mut self,
+        started: &StartedBrokerCredentialRefresh,
+    ) -> Result<(), BrokerLeaseChannelError> {
+        let permit = &started.reservation;
+        self.validate_refresh_channel(permit)?;
+        self.inner
+            .abort_not_sent_credential_refresh(v1::BrokerCredentialRefreshAbortRequest {
+                refresh_id: permit.refresh_id.to_string(),
+                request_id: permit.request_id.to_string(),
+            })
+            .await
+            .map_err(map_client_status)?;
+        Ok(())
+    }
+
     /// Invalidate the old generation after an unsuccessful Started attempt. The
     /// failure RPC contains no provider response body or credential value.
     pub async fn fail_credential_refresh(
@@ -1345,6 +1365,33 @@ where
         tokio::task::spawn_blocking(move || {
             let _operation = operation;
             authority.abort_environment_credential_refresh(channel_id, refresh_id, request_id)
+        })
+        .await
+        .map_err(|_| Status::unavailable("credential refresh authority is unavailable"))?
+        .map_err(map_server_error)?;
+        Ok(Response::new(v1::BrokerCredentialRefreshAbortResponse {}))
+    }
+
+    async fn abort_not_sent_credential_refresh(
+        &self,
+        request: Request<v1::BrokerCredentialRefreshAbortRequest>,
+    ) -> Result<Response<v1::BrokerCredentialRefreshAbortResponse>, Status> {
+        self.require_local_mode()?;
+        let request = request.into_inner();
+        let refresh_id =
+            parse_canonical_uuid(&request.refresh_id, "credential refresh not-sent abort")?;
+        let request_id =
+            parse_canonical_uuid(&request.request_id, "credential refresh not-sent abort")?;
+        let authority = Arc::clone(&self.authority);
+        let channel_id = self.channel_id;
+        let operation = self
+            .refresh_lifetime
+            .acquire()
+            .ok_or_else(|| Status::unavailable("credential broker lease channel is unavailable"))?;
+        tokio::task::spawn_blocking(move || {
+            let _operation = operation;
+            authority
+                .abort_not_sent_environment_credential_refresh(channel_id, refresh_id, request_id)
         })
         .await
         .map_err(|_| Status::unavailable("credential refresh authority is unavailable"))?
@@ -2646,6 +2693,44 @@ mod tests {
         };
         assert!(!server.is_finished());
         client.abort_credential_refresh(next).await.unwrap();
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(30), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    /// #5290: a started refresh closed as not sent drops the journal without
+    /// failing the credential, so a later refresh commits normally.
+    #[tokio::test]
+    async fn not_sent_started_refresh_abort_leaves_credential_refreshable() {
+        let fixture = RefreshFixture::new();
+        let (server, mut client) = fixture.channel().await;
+        let BrokerCredentialRefreshAdmission::Reserved(permit) =
+            begin_refresh(&mut client).await.unwrap()
+        else {
+            panic!("expected reservation");
+        };
+        let started = client.start_credential_refresh(permit).await.unwrap();
+        client
+            .abort_not_sent_credential_refresh(&started)
+            .await
+            .unwrap();
+        // A later refresh on the same credential succeeds cleanly.
+        let BrokerCredentialRefreshAdmission::Reserved(next) =
+            begin_refresh(&mut client).await.unwrap()
+        else {
+            panic!("expected second reservation after not-sent abort");
+        };
+        let started = client.start_credential_refresh(next).await.unwrap();
+        client
+            .commit_credential_refresh(
+                started,
+                ProtectedValue::from_slice(b"synthetic-new-oauth-bundle").unwrap(),
+            )
+            .await
+            .unwrap();
         drop(client);
         tokio::time::timeout(std::time::Duration::from_secs(30), server)
             .await

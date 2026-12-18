@@ -512,6 +512,8 @@ struct AppRefreshAuthority {
     begins: Arc<AtomicUsize>,
     starts: Arc<AtomicUsize>,
     commits: Arc<AtomicUsize>,
+    /// Recorded not-sent aborts. The login stays refreshable (#5290).
+    aborts: Arc<AtomicUsize>,
     /// Recorded refresh failures. A failed login then needs Reconnect.
     failures: Arc<AtomicUsize>,
     /// The authority refuses the commit and keeps its owner, as a local
@@ -643,6 +645,14 @@ impl BrokerLeaseProvider for AppRefreshAuthority {
         Ok(())
     }
 
+    async fn abort_not_sent_credential_refresh(
+        &self,
+        _: Self::StartedRefresh,
+    ) -> Result<(), BrokerRefreshError> {
+        self.aborts.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     async fn wait_for_active_operations(&self) -> Result<(), BrokerRefreshError> {
         Ok(())
     }
@@ -660,6 +670,8 @@ struct AppAuthorizationUpstream {
     initial_access_lifetime: u64,
     /// The refresh exchange fails in transport, after it may have been sent.
     refresh_unreachable: AtomicBool,
+    /// The refresh exchange fails before any request byte is written (#5290).
+    refresh_connect_refused: AtomicBool,
     /// The refresh endpoint has no address (#5286).
     refresh_unresolved: AtomicBool,
 }
@@ -671,6 +683,7 @@ impl AppAuthorizationUpstream {
             refreshes: AtomicUsize::new(0),
             initial_access_lifetime,
             refresh_unreachable: AtomicBool::new(false),
+            refresh_connect_refused: AtomicBool::new(false),
             refresh_unresolved: AtomicBool::new(false),
         }
     }
@@ -725,8 +738,11 @@ impl BrokerUpstreamTransport for AppAuthorizationUpstream {
                     == Some(APP_INITIAL_REFRESH_TOKEN)
             {
                 self.refreshes.fetch_add(1, Ordering::SeqCst);
-                if self.refresh_unreachable.load(Ordering::SeqCst) {
+                if self.refresh_connect_refused.load(Ordering::SeqCst) {
                     return Err(BrokerUpstreamError::Connect);
+                }
+                if self.refresh_unreachable.load(Ordering::SeqCst) {
+                    return Err(BrokerUpstreamError::Protocol);
                 }
                 return Ok(json_upstream_response(serde_json::json!({
                     "access_token": APP_REFRESHED_ACCESS_TOKEN,
@@ -943,6 +959,7 @@ async fn github_app_401_refreshes_once_then_retries_with_the_direct_successor() 
             begins: begins.clone(),
             starts: starts.clone(),
             commits: commits.clone(),
+            aborts: Arc::new(AtomicUsize::new(0)),
             failures: Arc::new(AtomicUsize::new(0)),
             refuse_commit: false,
         },
@@ -1027,6 +1044,7 @@ async fn a_due_github_app_login_without_an_owner_is_refused_for_that_request_onl
             begins: begins.clone(),
             starts: Arc::new(AtomicUsize::new(0)),
             commits: Arc::new(AtomicUsize::new(0)),
+            aborts: Arc::new(AtomicUsize::new(0)),
             failures: Arc::new(AtomicUsize::new(0)),
             refuse_commit: false,
         },
@@ -1084,6 +1102,7 @@ async fn github_app_early_refresh_does_not_rotate_again_after_a_successor_401() 
             begins: begins.clone(),
             starts: starts.clone(),
             commits: commits.clone(),
+            aborts: Arc::new(AtomicUsize::new(0)),
             failures: Arc::new(AtomicUsize::new(0)),
             refuse_commit: false,
         },
@@ -1152,6 +1171,7 @@ async fn a_streamed_github_app_push_answered_401_is_returned_without_a_replay() 
             begins: begins.clone(),
             starts: Arc::new(AtomicUsize::new(0)),
             commits: Arc::new(AtomicUsize::new(0)),
+            aborts: Arc::new(AtomicUsize::new(0)),
             failures: Arc::new(AtomicUsize::new(0)),
             refuse_commit: false,
         },
@@ -1236,6 +1256,7 @@ impl AppSignIn {
                 begins: self.begins.clone(),
                 starts: Arc::new(AtomicUsize::new(0)),
                 commits: Arc::new(AtomicUsize::new(0)),
+                aborts: Arc::new(AtomicUsize::new(0)),
                 failures: self.failures.clone(),
                 refuse_commit: false,
             },
@@ -1388,6 +1409,7 @@ async fn due_github_app_broker(
             begins: Arc::new(AtomicUsize::new(0)),
             starts: Arc::new(AtomicUsize::new(0)),
             commits: commits.clone(),
+            aborts: Arc::new(AtomicUsize::new(0)),
             failures: failures.clone(),
             refuse_commit,
         },
@@ -1483,4 +1505,71 @@ async fn a_refused_github_app_refresh_commit_ends_the_epoch_to_release_its_owner
     assert_eq!(upstream.refreshes.load(Ordering::SeqCst), 1);
     assert_eq!(failures.load(Ordering::SeqCst), 0);
     assert_eq!(commits.load(Ordering::SeqCst), 0);
+}
+
+/// #5290: a GitHub App refresh that fails before any request byte is written
+/// (`Connect`) aborts the started attempt rather than failing it, so a later
+/// request refreshes the sign-in once the provider accepts connections again.
+#[tokio::test]
+async fn github_app_refresh_connect_failure_aborts_and_later_request_refreshes() {
+    use crate::bridge::tests::{Answer, TestEpoch};
+    let upstream = Arc::new(AppAuthorizationUpstream::new(60));
+    upstream
+        .refresh_connect_refused
+        .store(true, Ordering::SeqCst);
+    let owner = Arc::new(GitHubAppAuthorizationOwner::new(
+        app_authorization_config(),
+        upstream.clone(),
+    ));
+    let mut import = owner
+        .complete(Zeroizing::new(b"synthetic-code-123".to_vec()))
+        .await
+        .expect("initial App authorization");
+    let (material, _) = import.take_import().expect("protected App import");
+    let aborts = Arc::new(AtomicUsize::new(0));
+    let failures = Arc::new(AtomicUsize::new(0));
+    let commits = Arc::new(AtomicUsize::new(0));
+    let broker = OpenAiBroker::new(
+        AppRefreshAuthority {
+            state: Arc::new(Mutex::new(AppRefreshState {
+                material,
+                revocation_generation: 7,
+                material_generation: 2,
+            })),
+            begins: Arc::new(AtomicUsize::new(0)),
+            starts: Arc::new(AtomicUsize::new(0)),
+            commits: commits.clone(),
+            aborts: aborts.clone(),
+            failures: failures.clone(),
+            refuse_commit: false,
+        },
+        GitAppUpstream {
+            authorizations: Arc::new(Mutex::new(Vec::new())),
+            refreshed_status: StatusCode::OK,
+        },
+    )
+    .expect("broker")
+    .with_github_app_authorization_owner(owner);
+    let mut epoch = TestEpoch::start(Arc::new(broker)).await;
+    assert_eq!(
+        epoch.answer(github_user_request()).await,
+        Answer::Failure(v1::CredentialBridgeFailureReason::UpstreamFailed)
+    );
+    assert_eq!(upstream.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(aborts.load(Ordering::SeqCst), 1);
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+    assert_eq!(commits.load(Ordering::SeqCst), 0);
+
+    upstream
+        .refresh_connect_refused
+        .store(false, Ordering::SeqCst);
+    assert!(matches!(
+        epoch.answer(github_user_request()).await,
+        Answer::Response { status: 200, .. }
+    ));
+    assert_eq!(upstream.refreshes.load(Ordering::SeqCst), 2);
+    assert_eq!(aborts.load(Ordering::SeqCst), 1);
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+    epoch.close().await;
 }

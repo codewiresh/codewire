@@ -1423,7 +1423,11 @@ fn validate_transfer_coding(headers: &HeaderMap) -> Result<(), BrokerUpstreamErr
 }
 
 fn map_reqwest_error(error: reqwest::Error) -> BrokerUpstreamError {
-    if error.is_timeout() || error.is_connect() {
+    // Only a connector failure (`is_connect()`) proves no request byte was
+    // written (TCP connect refused/timed out or TLS handshake failed). A
+    // whole-request timeout after the connection opened has `is_timeout()`
+    // without `is_connect()` and stays `Protocol` (unknown outcome) (#5290).
+    if error.is_connect() {
         BrokerUpstreamError::Connect
     } else if error.is_builder() {
         BrokerUpstreamError::DestinationDenied
@@ -3130,5 +3134,151 @@ mod tests {
                 "{presented}"
             );
         }
+    }
+
+    /// #5290: the transport separates failures before any request byte is
+    /// written (`Connect`) from failures after the connection opened and
+    /// request bytes were written (`Protocol`, including post-send EOF and
+    /// whole-request timeout).
+    #[tokio::test]
+    async fn transport_classifies_pre_send_connect_separately_from_post_send_failures() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        use tokio::io::AsyncReadExt as _;
+
+        let host = "auth.openai.com";
+
+        // 1. Connection refused -> Connect (not sent).
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let client = pinned_client(
+            client_builder(ConnectionReuse::PerRequest),
+            host,
+            closed_addr,
+        )
+        .unwrap();
+        let err = client
+            .post(format!("https://{host}:{}/oauth/token", closed_addr.port()))
+            .send()
+            .await
+            .unwrap_err();
+        let mapped = map_reqwest_error(err);
+        assert_eq!(mapped, BrokerUpstreamError::Connect);
+        assert!(mapped.is_not_sent());
+
+        // 2. TCP accepts then closes before TLS handshake -> Connect (not sent).
+        let tls_fail_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_fail_addr = tls_fail_listener.local_addr().unwrap();
+        let tls_fail_server = tokio::spawn(async move {
+            let (stream, _) = tls_fail_listener.accept().await.unwrap();
+            drop(stream);
+        });
+        let client = pinned_client(
+            client_builder(ConnectionReuse::PerRequest),
+            host,
+            tls_fail_addr,
+        )
+        .unwrap();
+        let err = client
+            .post(format!(
+                "https://{host}:{}/oauth/token",
+                tls_fail_addr.port()
+            ))
+            .send()
+            .await
+            .unwrap_err();
+        tls_fail_server.await.unwrap();
+        let mapped = map_reqwest_error(err);
+        assert_eq!(mapped, BrokerUpstreamError::Connect);
+        assert!(mapped.is_not_sent());
+
+        // Set up a valid TLS server for post-send failure cases.
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec![host.to_owned()])
+            .unwrap()
+            .signed_by(&leaf_key, &ca, &ca_key)
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+
+        // 3. Server reads request bytes after TLS handshake, then closes (EOF) -> Protocol (unknown outcome).
+        let eof_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_addr = eof_listener.local_addr().unwrap();
+        let eof_acceptor = acceptor.clone();
+        let eof_server = tokio::spawn(async move {
+            let (stream, _) = eof_listener.accept().await.unwrap();
+            let mut tls = eof_acceptor.accept(stream).await.unwrap();
+            let mut buf = [0_u8; 512];
+            let n = tls.read(&mut buf).await.unwrap();
+            assert!(n > 0, "server should have received request bytes");
+            drop(tls);
+        });
+        let client = pinned_client(
+            client_builder(ConnectionReuse::PerRequest)
+                .add_root_certificate(reqwest::Certificate::from_der(ca.der()).unwrap()),
+            host,
+            eof_addr,
+        )
+        .unwrap();
+        let err = client
+            .post(format!("https://{host}:{}/oauth/token", eof_addr.port()))
+            .body("grant_type=refresh_token")
+            .send()
+            .await
+            .unwrap_err();
+        eof_server.await.unwrap();
+        let mapped = map_reqwest_error(err);
+        assert_eq!(mapped, BrokerUpstreamError::Protocol);
+        assert!(!mapped.is_not_sent());
+
+        // 4. Server reads request bytes after TLS handshake, then stalls past request timeout -> Protocol (unknown outcome).
+        let timeout_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let timeout_addr = timeout_listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let timeout_server = tokio::spawn(async move {
+            let (stream, _) = timeout_listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            let mut buf = [0_u8; 512];
+            let n = tls.read(&mut buf).await.unwrap();
+            assert!(n > 0, "server should have received request bytes");
+            let _ = done_rx.await;
+        });
+        let client = pinned_client(
+            client_builder(ConnectionReuse::PerRequest)
+                .add_root_certificate(reqwest::Certificate::from_der(ca.der()).unwrap()),
+            host,
+            timeout_addr,
+        )
+        .unwrap();
+        let err = client
+            .post(format!(
+                "https://{host}:{}/oauth/token",
+                timeout_addr.port()
+            ))
+            .body("grant_type=refresh_token")
+            .timeout(Duration::from_millis(150))
+            .send()
+            .await
+            .unwrap_err();
+        let _ = done_tx.send(());
+        timeout_server.await.unwrap();
+        assert!(err.is_timeout());
+        let mapped = map_reqwest_error(err);
+        assert_eq!(mapped, BrokerUpstreamError::Protocol);
+        assert!(!mapped.is_not_sent());
     }
 }

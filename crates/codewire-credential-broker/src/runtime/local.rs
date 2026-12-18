@@ -278,6 +278,24 @@ where
         .map_err(map_local_refresh_error)
     }
 
+    async fn abort_not_sent_credential_refresh(
+        &self,
+        permit: Self::StartedRefresh,
+    ) -> Result<(), BrokerRefreshError> {
+        let mut client = self.clone();
+        // Any refusal (including an older authority without the RPC) leaves
+        // the attempt started: fail it closed rather than stranding it (#5290).
+        match codewire_local_credentials::LocalCredentialBrokerLeaseClient::abort_not_sent_credential_refresh(
+            &mut client,
+            &permit,
+        )
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(_) => self.fail_credential_refresh(permit).await,
+        }
+    }
+
     async fn rate_limit_credential_refresh(
         &self,
         permit: Self::StartedRefresh,

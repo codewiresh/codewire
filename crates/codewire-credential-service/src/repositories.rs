@@ -853,6 +853,21 @@ async fn complete_github_app_refresh(
             )
             .await;
         }
+        Ok(Err(GitHubAppRefreshError::NotSent(_))) => {
+            tracing::warn!(
+                provider = "github",
+                failure = "transport_not_sent",
+                "provider credential refresh was not sent"
+            );
+            if store.abort_not_sent_oauth_refresh(started).await.is_err() {
+                tracing::warn!(
+                    provider = "github",
+                    failure = "transport_not_sent",
+                    "provider credential refresh not-sent abort could not be recorded"
+                );
+            }
+            return Err(Error::Unavailable);
+        }
         // Not processed: the attempt waits, and the next refresh after the
         // wait is the one retry; a refused close fails it (#4975).
         Ok(Err(GitHubAppRefreshError::RateLimited { wait_seconds })) => {

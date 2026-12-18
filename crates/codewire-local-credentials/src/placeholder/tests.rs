@@ -1094,6 +1094,13 @@ impl LocalCredentialBrokerLeaseService for FixedLeaseResponse {
         Err(Status::unimplemented("not under test"))
     }
 
+    async fn abort_not_sent_credential_refresh(
+        &self,
+        _: Request<v1::BrokerCredentialRefreshAbortRequest>,
+    ) -> Result<Response<v1::BrokerCredentialRefreshAbortResponse>, Status> {
+        Err(Status::unimplemented("not under test"))
+    }
+
     async fn fail_credential_refresh(
         &self,
         _: Request<v1::BrokerCredentialRefreshFailureRequest>,
