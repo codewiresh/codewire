@@ -641,6 +641,20 @@ grep -Eq '^kvm-device-plugin_candidate_ref=registry\.example\.invalid/codewire/k
 grep -qx "kvm-device-plugin_built_from=$head_sha" "$plugin_output" ||
   fail 'the kvm-device-plugin group omitted its built-from source'
 
+# The cw-metal-worker image (#8109) builds alone from its own Dockerfile,
+# with the checkout as its context.
+metal_output="$work/metal-output"
+metal_context_log="$work/metal-context.log"
+run_group metal-worker "$metal_output" "$work/metal-docker.log" "$work/metal-build.log" 57 \
+  CONTEXT_LOG="$metal_context_log" >/dev/null 2>"$work/metal.stderr" ||
+  fail "the metal-worker group failed: $(cat "$work/metal.stderr")"
+[[ "$(cat "$metal_context_log")" == "metal-worker deployments/docker/metal-worker.Dockerfile ." ]] ||
+  fail "the metal-worker image was not built alone from its Dockerfile: $(cat "$metal_context_log")"
+grep -Eq '^metal-worker_candidate_ref=registry\.example\.invalid/codewire/metal-worker@sha256:[0-9a-f]{64}$' "$metal_output" ||
+  fail 'the metal-worker group omitted its exact candidate output'
+grep -qx "metal-worker_built_from=$head_sha" "$metal_output" ||
+  fail 'the metal-worker group omitted its built-from source'
+
 # The standard workspace disk (#5602) builds alone from the disk directory
 # the KVM runner handed back, unpacked inside the checkout; anything else
 # builds nothing.

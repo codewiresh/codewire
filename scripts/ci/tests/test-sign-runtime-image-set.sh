@@ -568,6 +568,36 @@ for refused in \
   [[ ! -s "$signature_state" ]] || fail "device plugin signing signed something for $refused"
 done
 
+# The cw-metal-worker image (#8109) likewise (--metal-worker).
+metal_ref="registry.example.invalid/codewire/metal-worker@$digest"
+: >"$signature_state"
+: >"$signature_annotations"
+: >"$curl_log"
+if ! PATH="$work/bin:$PATH" RUNNER_TEMP="$work/tmp" \
+    "$SIGNER" --metal-worker "$metal_ref" "$public_key" >"$work/metal.out" 2>"$work/metal.err"; then
+  sed -n '1,40p' "$work/metal.err" >&2
+  fail 'metal-worker signing fixture failed'
+fi
+[[ "$(wc -l <"$signature_state")" -eq 1 ]] && grep -Fxq "$metal_ref" "$signature_state" ||
+  fail 'metal-worker signing did not sign exactly the metal-worker reference'
+grep -Fq "$metal_ref dev.codewire.image-family=metal-worker" "$signature_annotations" ||
+  fail 'metal-worker signature did not name its family'
+grep -Fq 'Verified and signed the exact metal-worker image in Harbor' "$work/metal.out" ||
+  fail 'metal-worker signing omitted its result'
+for refused in \
+    "registry.example.invalid/codewire/pod-runtime@$digest" \
+    "registry.example.invalid/codewire/metal-worker:$source_sha" \
+    "ghcr.io/codewiresh/metal-worker@$digest"; do
+  : >"$signature_state"
+  if PATH="$work/bin:$PATH" RUNNER_TEMP="$work/tmp" \
+      "$SIGNER" --metal-worker "$refused" "$public_key" >/dev/null 2>"$work/metal-refused.err"; then
+    fail "metal-worker signing accepted $refused"
+  fi
+  grep -Fq 'must be a codewire/metal-worker digest reference in Harbor' "$work/metal-refused.err" ||
+    fail "metal-worker refusal of $refused was not attributable"
+  [[ ! -s "$signature_state" ]] || fail "metal-worker signing signed something for $refused"
+done
+
 # The standard workspace disk (#5602) likewise (--workspace-disk).
 disk_ref="registry.example.invalid/codewire/workspace-disk@$digest"
 : >"$signature_state"

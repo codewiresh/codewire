@@ -1292,6 +1292,7 @@ class ChartEquivalence(unittest.TestCase):
 
         pod_spec = by_kind[("DaemonSet", "cw-metal-worker")]["spec"]["template"]["spec"]
         self.assertIs(pod_spec["automountServiceAccountToken"], False)
+        self.assertEqual(pod_spec["imagePullSecrets"], [{"name": "harbor-registry"}])
         self.assertEqual(pod_spec["nodeSelector"], {"codewire.sh/runtime-pool": "metal-v2"})
         self.assertEqual(
             pod_spec["tolerations"],

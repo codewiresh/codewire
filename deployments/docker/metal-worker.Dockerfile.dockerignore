@@ -1,0 +1,14 @@
+# BuildKit per-Dockerfile ignore for the cw-metal-worker image (#8109).
+*
+!Cargo.toml
+!Cargo.lock
+!third_party
+!third_party/sqlx-sqlite-unused
+!third_party/sqlx-sqlite-unused/**
+!crates
+!crates/**
+!proto
+!proto/**
+!libs/daemon-proto
+!libs/daemon-proto/**
+crates/**/target

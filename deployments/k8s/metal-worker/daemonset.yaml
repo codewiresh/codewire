@@ -30,6 +30,8 @@ spec:
     spec:
       serviceAccountName: cw-metal-worker
       automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: harbor-registry
       # Guardrail #2: strictly schedule ONLY on dedicated, tainted `metal-v2`
       # Talos test nodes; explicitly exclude control-plane and confidential
       # nodes, and tolerate ONLY the `metal-v2` taint (never control-plane or
@@ -143,6 +145,9 @@ spec:
             - name: netns
               mountPath: /run/netns
               mountPropagation: Bidirectional
+            - name: runtime-artifacts
+              mountPath: /opt/codewire/runtime/artifacts
+              readOnly: true
       volumes:
         - name: dev-kvm
           hostPath:
@@ -159,4 +164,8 @@ spec:
         - name: netns
           hostPath:
             path: /run/netns
+            type: DirectoryOrCreate
+        - name: runtime-artifacts
+          hostPath:
+            path: /var/lib/cw-metal-worker/runtime
             type: DirectoryOrCreate

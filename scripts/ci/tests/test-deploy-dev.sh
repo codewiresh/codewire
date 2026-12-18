@@ -161,7 +161,9 @@ scan_job="$(sed -n '/^  scan-runtime-images-os:/,/^  # cw-egress is built and si
 egress_build_job="$(sed -n '/^  build-egress-image:/,/^  sign-egress-image:/p' "$WORKFLOW")"
 egress_sign_job="$(sed -n '/^  sign-egress-image:/,/^  build-kvm-device-plugin-image:/p' "$WORKFLOW")"
 plugin_build_job="$(sed -n '/^  build-kvm-device-plugin-image:/,/^  sign-kvm-device-plugin-image:/p' "$WORKFLOW")"
-plugin_sign_job="$(sed -n '/^  sign-kvm-device-plugin-image:/,/^  build-pod-runtime-image:/p' "$WORKFLOW")"
+plugin_sign_job="$(sed -n '/^  sign-kvm-device-plugin-image:/,/^  build-metal-worker-image:/p' "$WORKFLOW")"
+metal_worker_build_job="$(sed -n '/^  build-metal-worker-image:/,/^  sign-metal-worker-image:/p' "$WORKFLOW")"
+metal_worker_sign_job="$(sed -n '/^  sign-metal-worker-image:/,/^  build-pod-runtime-image:/p' "$WORKFLOW")"
 pod_build_job="$(sed -n '/^  build-pod-runtime-image:/,/^  sign-pod-runtime-image:/p' "$WORKFLOW")"
 pod_sign_job="$(sed -n '/^  sign-pod-runtime-image:/,/^  prepare-workspace-disk-inputs:/p' "$WORKFLOW")"
 disk_inputs_job="$(sed -n '/^  prepare-workspace-disk-inputs:/,/^  build-workspace-disk:/p' "$WORKFLOW")"
@@ -778,6 +780,36 @@ tag_line="$(grep -n 'kvm-device-plugin-image-tag.sh tag' <<<"$plugin_sign_job" |
 [[ -n "$source_check_line" && -n "$sign_line" && -n "$tag_line" ]] &&
   ((source_check_line < sign_line && sign_line < tag_line)) ||
   fail 'the device plugin sign job does not check the source tag, then sign, then tag, in that order'
+# The parallel bare-metal Talos worker image (cw-metal-worker, #8109) is built
+# and signed the same way: only on the run that holds the delivery turn, never
+# delivered, and signed only after main CI's verdict, as the build reported it.
+[[ -n "$metal_worker_build_job" && -n "$metal_worker_sign_job" ]] || fail 'the metal-worker build or sign job is missing'
+grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]' <<<"$metal_worker_build_job" ||
+  fail 'the metal-worker build does not wait for the delivery turn and the publish job'
+grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$metal_worker_build_job" ||
+  fail 'the metal-worker build runs on a commit that does not hold the delivery turn'
+grep -Fq "scripts/ci/images/metal-worker-image-tag.sh exists" <<<"$metal_worker_build_job" ||
+  fail 'the metal-worker build does not look for a signed image of its inputs first'
+grep -Fq 'run: scripts/ci/images/build-push-runtime-images.sh metal-worker' <<<"$metal_worker_build_job" ||
+  fail 'the metal-worker build does not build its own family'
+if grep -Eq 'sign-runtime-image-set|cosign|image-tag.sh tag|dispatch-deploy-dev' <<<"$metal_worker_build_job"; then
+  fail 'the metal-worker build signs, tags or dispatches'
+fi
+if [[ "$(grep -cE '^    needs:.*build-metal-worker-image' "$WORKFLOW")" -ne 1 ]]; then
+  fail 'a job other than the metal-worker sign job waits for the metal-worker build'
+fi
+grep -Fq 'main-ci-verdict.py check' <<<"$metal_worker_sign_job" ||
+  fail 'the metal-worker sign job does not read main CI'"'"'s verdict'
+grep -Fq "if: \${{ steps.verdict.outputs.verified == 'true' }}" <<<"$metal_worker_sign_job" ||
+  fail 'the metal-worker sign job signs without a verified verdict'
+grep -Fq 'CODEWIRE_METAL_WORKER_CANDIDATE: ${{ needs.build-metal-worker-image.outputs.candidate_ref }}' <<<"$metal_worker_sign_job" ||
+  fail 'the metal-worker sign job signs something other than the build'"'"'s digest'
+source_check_line="$(grep -n 'metal-worker-image-tag.sh source-digest' <<<"$metal_worker_sign_job" | cut -d: -f1)"
+sign_line="$(grep -n 'sign-runtime-image-set.sh --metal-worker' <<<"$metal_worker_sign_job" | cut -d: -f1)"
+tag_line="$(grep -n 'metal-worker-image-tag.sh tag' <<<"$metal_worker_sign_job" | cut -d: -f1)"
+[[ -n "$source_check_line" && -n "$sign_line" && -n "$tag_line" ]] &&
+  ((source_check_line < sign_line && sign_line < tag_line)) ||
+  fail 'the metal-worker sign job does not check the source tag, then sign, then tag, in that order'
 # Each single-image OS-package sign job (egress, kvm-device-plugin, pod-runtime)
 # runs the OS-package scan after signing, shreds the pull-only Harbor login in
 # always(), signs clean passes with --os-scan-pass, uploads findings JSON/SBOM
@@ -836,16 +868,17 @@ assert_single_image_os_scan() {
 }
 assert_single_image_os_scan egress "$egress_sign_job"
 assert_single_image_os_scan kvm-device-plugin "$plugin_sign_job"
+assert_single_image_os_scan metal-worker "$metal_worker_sign_job"
 assert_single_image_os_scan pod-runtime "$pod_sign_job"
 if grep -Fq 'IMAGE_VULN_EXCEPTIONS_FILE' "$WORKFLOW"; then
   fail 'Deploy Dev overrides the tracked image vulnerability exceptions file'
 fi
-# Only the publish job and the four single-image sign jobs sign, in every workflow
-# (6 delivery/mirror/single image signatures + 4 --os-scan-pass attestation steps).
+# Only the publish job and the five single-image sign jobs sign, in every workflow
+# (7 delivery/mirror/single image signatures + 5 --os-scan-pass attestation steps).
 signers="$(grep -l 'sign-runtime-image-set.sh' "$ROOT"/.gitea/workflows/*.yaml)"
 [[ "$signers" == "$WORKFLOW" ]] || fail "a workflow other than Deploy Dev signs runtime images: $signers"
-[[ "$(grep -c 'sign-runtime-image-set.sh' "$WORKFLOW")" -eq 10 ]] ||
-  fail 'a job other than the publish job and the cw-egress, device plugin, pod-runtime and workspace disk sign jobs signs runtime images'
+[[ "$(grep -c 'sign-runtime-image-set.sh' "$WORKFLOW")" -eq 12 ]] ||
+  fail 'a job other than the publish job and the cw-egress, device plugin, metal-worker, pod-runtime and workspace disk sign jobs signs runtime images'
 
 # The standard workspace disk (#5602): its inputs are prepared on the trusted
 # light runner, it is built on the KVM runner, which holds no credential, and

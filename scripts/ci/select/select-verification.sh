@@ -2799,6 +2799,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/images/egress-image-tag.sh|\
       scripts/ci/images/pod-runtime-image-tag.sh|\
       scripts/ci/images/kvm-device-plugin-image-tag.sh|\
+      scripts/ci/images/metal-worker-image-tag.sh|\
       scripts/ci/images/workspace-disk-image-tag.sh|\
       scripts/ci/tests/test-egress-image-tag.sh|\
       scripts/ci/images/verify-runtime-image-signatures.sh|\

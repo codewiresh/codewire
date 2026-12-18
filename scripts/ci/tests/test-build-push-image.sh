@@ -408,6 +408,7 @@ verify_debian_snapshot_origin_contract() {
       "$DERP_DOCKERFILE" \
       "$ROOT/deployments/docker/egress.Dockerfile" \
       "$ROOT/deployments/docker/kvm-device-plugin.Dockerfile" \
+      "$ROOT/deployments/docker/metal-worker.Dockerfile" \
       "$MESH_DOCKERFILE" \
       "$SERVICES_DOCKERFILE"; do
     for architecture in amd64 arm64; do

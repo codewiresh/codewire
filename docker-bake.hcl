@@ -128,6 +128,16 @@ target "kvm-device-plugin" {
   }
 }
 
+# Parallel bare-metal Talos worker DaemonSet (`cw-metal-worker`, #8109).
+target "metal-worker" {
+  inherits   = ["_rust-product"]
+  dockerfile = "deployments/docker/metal-worker.Dockerfile"
+  tags       = ["${IMAGE_PREFIX}-metal-worker:${IMAGE_TAG}"]
+  labels = {
+    "org.opencontainers.image.title" = "codewire-metal-worker"
+  }
+}
+
 target "daemon" {
   # Build through scripts/ci/images/build-product-images.sh (or the owning
   # Kind/protected wrapper). It admits and binds codewire-verified-cw before

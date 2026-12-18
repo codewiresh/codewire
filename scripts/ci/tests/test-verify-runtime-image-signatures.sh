@@ -319,6 +319,36 @@ for refused in "registry.example.invalid/codewire/pod-runtime@$digest" "registry
   fi
 done
 
+# --metal-worker verifies the cw-metal-worker image (#8109) the same way: a
+# pod-runtime signature on the same digest does not count.
+metal_ref="registry.example.invalid/codewire/metal-worker@$digest"
+verify_metal() {
+  PATH="$work/bin:$PATH" RUNNER_TEMP="$work/tmp" \
+    DOCKER_LOG="$docker_log" COSIGN_LOG="$cosign_log" FETCH_LOG="$fetch_log" \
+    SIGNATURES="$signatures" FAKE_COSIGN_BINARY="$work/fake-cosign" \
+    OPENBAO_HARBOR_CREDENTIAL_FETCHER="$work/fetcher" \
+    "$VERIFIER" --metal-worker "$1" "$public_key"
+}
+: >"$signatures"
+printf '%s pod-runtime %s main-ci\n' "$metal_ref" "$source_sha" >>"$signatures"
+if verify_metal "$metal_ref" >"$work/metal-none.out" 2>"$work/metal-none.err"; then
+  fail 'a metal-worker image signed only as another family was accepted'
+fi
+grep -Fq 'The metal-worker image has no valid main-CI-verified signature' "$work/metal-none.err" ||
+  fail 'the unsigned metal-worker refusal was not attributable'
+printf '%s metal-worker %s main-ci\n' "$metal_ref" "$source_sha" >>"$signatures"
+verify_metal "$metal_ref" >"$work/metal.out" 2>"$work/metal.err" || {
+  cat "$work/metal.err" >&2
+  fail 'a signed metal-worker image was refused'
+}
+[[ "$(cat "$work/metal.out")" == "$source_sha" ]] ||
+  fail 'the verifier did not print exactly the source of the verified metal-worker signature'
+for refused in "registry.example.invalid/codewire/pod-runtime@$digest" "registry.example.invalid/codewire/metal-worker:$source_sha"; do
+  if verify_metal "$refused" >/dev/null 2>&1; then
+    fail "the metal-worker verifier accepted $refused"
+  fi
+done
+
 # --workspace-disk verifies the standard workspace disk (#5602) the
 # same way: a pod-runtime signature on the same digest does not count.
 disk_ref="registry.example.invalid/codewire/workspace-disk@$digest"

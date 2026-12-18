@@ -149,6 +149,20 @@ plugin="registry.example.invalid/codewire/kvm-device-plugin@sha256:$(printf 'd%.
 if "$PLUGIN_SCRIPT" tag "$pod" "$fingerprint" >/dev/null 2>&1; then
   fail 'the device plugin wrapper tagged a pod-runtime reference'
 fi
+# The cw-metal-worker image (#8109) likewise.
+readonly METAL_SCRIPT="$ROOT/scripts/ci/images/metal-worker-image-tag.sh"
+metal="registry.example.invalid/codewire/metal-worker@sha256:$(printf 'f%.0s' {1..64})"
+[[ "$("$METAL_SCRIPT" exists "$fingerprint")" == absent ]] ||
+  fail 'the metal-worker tag was read from another repository'
+"$METAL_SCRIPT" tag "$metal" "$fingerprint" | grep -Fq "Tagged $metal" || fail 'the metal-worker image was not tagged'
+[[ "$(cat "$FAKE_REGISTRY/metal-worker_fp-$fingerprint")" == "${metal##*@}" ]] ||
+  fail 'the metal-worker tag does not name its image'
+[[ "$(cat "$FAKE_REGISTRY/pod-runtime_fp-$fingerprint")" == "${pod##*@}" ]] ||
+  fail 'tagging the metal-worker image moved the pod-runtime tag'
+: >"$FAKE_DOCKER_LOG"
+if "$METAL_SCRIPT" tag "$pod" "$fingerprint" >/dev/null 2>&1; then
+  fail 'the metal-worker wrapper tagged a pod-runtime reference'
+fi
 # The standard workspace disk (#5602) likewise.
 readonly DISK_SCRIPT="$ROOT/scripts/ci/images/workspace-disk-image-tag.sh"
 disk="registry.example.invalid/codewire/workspace-disk@sha256:$(printf 'e%.0s' {1..64})"

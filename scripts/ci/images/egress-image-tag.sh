@@ -31,9 +31,9 @@ usage() {
 
 readonly REGISTRY="${CODEWIRE_IMAGE_REGISTRY:?set to the image registry host}"
 case "${CODEWIRE_SIGNED_IMAGE_REPOSITORY:-codewire/egress}" in
-  codewire/egress|codewire/pod-runtime|codewire/kvm-device-plugin|codewire/workspace-disk) ;;
+  codewire/egress|codewire/pod-runtime|codewire/kvm-device-plugin|codewire/metal-worker|codewire/workspace-disk) ;;
   *)
-    echo 'CODEWIRE_SIGNED_IMAGE_REPOSITORY must be codewire/egress, codewire/pod-runtime, codewire/kvm-device-plugin or codewire/workspace-disk' >&2
+    echo 'CODEWIRE_SIGNED_IMAGE_REPOSITORY must be codewire/egress, codewire/pod-runtime, codewire/kvm-device-plugin, codewire/metal-worker or codewire/workspace-disk' >&2
     exit 2
     ;;
 esac

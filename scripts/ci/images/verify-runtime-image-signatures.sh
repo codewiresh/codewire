@@ -41,7 +41,7 @@ if [[ "${1:-}" == --require-os-scan ]]; then
 fi
 single_ref=''
 single_family=''
-if [[ "${1:-}" == --egress || "${1:-}" == --pod-runtime || "${1:-}" == --kvm-device-plugin || "${1:-}" == --workspace-disk ]]; then
+if [[ "${1:-}" == --egress || "${1:-}" == --pod-runtime || "${1:-}" == --kvm-device-plugin || "${1:-}" == --metal-worker || "${1:-}" == --workspace-disk ]]; then
   single_family="${1#--}"
   single_ref="${2:-}"
   shift 2 || true
@@ -52,6 +52,7 @@ if [[ $# -ne 2 ]]; then
   echo '       verify-runtime-image-signatures.sh [--require-os-scan] --egress HARBOR_EGRESS_REF PUBLIC_KEY' >&2
   echo '       verify-runtime-image-signatures.sh [--require-os-scan] --pod-runtime HARBOR_POD_RUNTIME_REF PUBLIC_KEY' >&2
   echo '       verify-runtime-image-signatures.sh [--require-os-scan] --kvm-device-plugin HARBOR_KVM_DEVICE_PLUGIN_REF PUBLIC_KEY' >&2
+  echo '       verify-runtime-image-signatures.sh [--require-os-scan] --metal-worker HARBOR_METAL_WORKER_REF PUBLIC_KEY' >&2
   echo '       verify-runtime-image-signatures.sh --workspace-disk HARBOR_WORKSPACE_DISK_REF PUBLIC_KEY' >&2
   exit 2
 fi

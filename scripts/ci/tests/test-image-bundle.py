@@ -229,7 +229,7 @@ class ImageBundleTests(unittest.TestCase):
         # The pod-runtime image and workspace disk (#5602) and the /dev/kvm
         # device plugin (#6202) are built, signed and pinned outside the runtime
         # bundle, as cw-egress is.
-        for family in ("pod-runtime", "workspace-disk", "kvm-device-plugin"):
+        for family in ("pod-runtime", "workspace-disk", "kvm-device-plugin", "metal-worker"):
             with self.subTest(family=family), tempfile.TemporaryDirectory() as directory:
                 metadata = Path(directory) / "metadata.json"
                 digest = "sha256:" + "e" * 64

@@ -53,6 +53,7 @@ KNOWN_IMAGES = frozenset({
     "egress",
     "kvm-device-plugin",
     "mesh",
+    "metal-worker",
     "pod-runtime",
     "services",
     "workspace",

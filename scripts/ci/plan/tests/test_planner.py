@@ -368,6 +368,14 @@ class FixtureRepository:
                         "crates/**",
                     ],
                 },
+                "metal_worker_image": {
+                    "kind": "file-set",
+                    "inputs": [
+                        "Cargo.toml",
+                        "Cargo.lock",
+                        "crates/**",
+                    ],
+                },
                 "workspace_disk_image": {
                     "kind": "file-set",
                     "inputs": [

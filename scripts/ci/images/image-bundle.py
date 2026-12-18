@@ -27,6 +27,7 @@ PUBLICATION_FAMILIES = FAMILIES + (
     "confidential-probe",
     "egress",
     "kvm-device-plugin",
+    "metal-worker",
     "pod-runtime",
     "workspace-disk",
     "workspace-systemd",

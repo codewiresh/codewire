@@ -59,6 +59,7 @@ jobs:
       egress_image_fingerprint: ${{ steps.select.outputs.egress_image_fingerprint }}
       pod_runtime_image_fingerprint: ${{ steps.select.outputs.pod_runtime_image_fingerprint }}
       kvm_device_plugin_image_fingerprint: ${{ steps.select.outputs.kvm_device_plugin_image_fingerprint }}
+      metal_worker_image_fingerprint: ${{ steps.select.outputs.metal_worker_image_fingerprint }}
       workspace_disk_image_fingerprint: ${{ steps.select.outputs.workspace_disk_image_fingerprint }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -961,6 +962,168 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci/images/kvm-device-plugin-image-tag.sh tag "$CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE" "$CODEWIRE_KVM_DEVICE_PLUGIN_FINGERPRINT"
+
+  # The parallel bare-metal Talos worker DaemonSet image (`cw-metal-worker`,
+  # #8109) is built and signed here and never delivered, exactly as cw-egress
+  # and kvm-device-plugin are: only a merged pin in
+  # deployments/k8s/metal-worker/kustomization.yaml decides what a deployment
+  # runs. Its fingerprint is the metal-worker crate's own closure and its
+  # Dockerfile, so it builds rarely, and only on the run that holds the
+  # delivery turn, so a deferred or replaced commit never builds.
+  build-metal-worker-image:
+    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
+    name: Build and push the metal-worker image
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
+    enable-openid-connect: true
+    timeout-minutes: 60
+    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]
+    if: ${{ always() && needs.deploy-selection.result == 'success' && needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go' && needs.deploy-selection.outputs.metal_worker_image_fingerprint != '' }}
+    outputs:
+      candidate_ref: ${{ steps.build.outputs.metal-worker_candidate_ref }}
+    env:
+      OPENBAO_ROLE: codewire-source-dev-publisher
+      CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
+      OPENBAO_AUDIENCE: openbao-codewire-source-dev-publisher
+      CODEWIRE_METAL_WORKER_FINGERPRINT: ${{ needs.deploy-selection.outputs.metal_worker_image_fingerprint }}
+      CODEWIRE_IN_JOB_BUILD: ${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}
+    steps:
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # A fp- tag exists only once a build of these inputs was signed
+      # (metal-worker-image-tag.sh), so a present one means there is
+      # nothing to build.
+      - name: Look for a signed image of these inputs
+        id: existing
+        run: |
+          set -euo pipefail
+          state="$(scripts/ci/images/metal-worker-image-tag.sh exists "$CODEWIRE_METAL_WORKER_FINGERPRINT")"
+          echo "metal-worker image for fingerprint $CODEWIRE_METAL_WORKER_FINGERPRINT: $state"
+          echo "state=$state" >>"$GITHUB_OUTPUT"
+
+      - name: Build and push the metal-worker image
+        id: build
+        if: ${{ steps.existing.outputs.state == 'absent' }}
+        # No protected R2 compiler cache: the worker's closure is small and
+        # builds rarely, so the job holds no cache credential.
+        env:
+          CODEWIRE_SCCACHE_MODE: local
+          CODEWIRE_RUNTIME_CARRY_FORWARD: '0'
+        run: scripts/ci/images/build-push-runtime-images.sh metal-worker
+
+  # Signs only the digest this run's build reported, after main CI's verdict
+  # for this exact commit, as sign-egress-image and sign-kvm-device-plugin-image do.
+  sign-metal-worker-image:
+    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
+    name: Sign the metal-worker image
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
+    enable-openid-connect: true
+    timeout-minutes: 30
+    needs: [deploy-selection, build-metal-worker-image]
+    if: ${{ always() && needs.build-metal-worker-image.result == 'success' && needs.build-metal-worker-image.outputs.candidate_ref != '' }}
+    env:
+      OPENBAO_ROLE: codewire-source-dev-publisher
+      CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
+      OPENBAO_AUDIENCE: openbao-codewire-source-dev-publisher
+    steps:
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Read main CI's verdict for this commit
+        id: verdict
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/ci/plan/main-ci-verdict.py check \
+            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
+
+      # Signs nothing a tag points at: only the build's reported digest, and
+      # only while this commit's source tag still names it. The fp- alias is
+      # published only after the OS-package scan and --os-scan-pass signing
+      # succeed (#7446).
+      - name: Sign the exact metal-worker image this run built
+        id: sign
+        if: ${{ steps.verdict.outputs.verified == 'true' }}
+        env:
+          CODEWIRE_MAIN_CI_RUN: ${{ steps.verdict.outputs.ci_run }}
+          CODEWIRE_METAL_WORKER_CANDIDATE: ${{ needs.build-metal-worker-image.outputs.candidate_ref }}
+        run: |
+          set -euo pipefail
+          source_digest="$(scripts/ci/images/metal-worker-image-tag.sh source-digest "$GITHUB_SHA")"
+          [[ "$source_digest" == "${CODEWIRE_METAL_WORKER_CANDIDATE##*@}" ]] || {
+            echo "::error::the metal-worker source tag names $source_digest, not the digest this run built" >&2
+            exit 1
+          }
+          scripts/ci/images/sign-runtime-image-set.sh --metal-worker "$CODEWIRE_METAL_WORKER_CANDIDATE" \
+            scripts/ci/trust/codewire-runtime-signing.pub
+
+      # Blocking OS-package scan of the signed metal-worker digest (codewire#5402).
+      - name: Prepare the image scan's Harbor pull login
+        id: scan-auth
+        if: ${{ steps.sign.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IMAGE: ${{ needs.build-metal-worker-image.outputs.candidate_ref }}
+        run: scripts/ci/images/image-scan-login.sh prepare "$IMAGE"
+
+      - name: Scan the metal-worker image's OS packages
+        id: scan
+        if: ${{ steps.scan-auth.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
+          IMAGE: ${{ needs.build-metal-worker-image.outputs.candidate_ref }}
+        run: scripts/ci/images/scan-runtime-image-os.sh metal-worker "$IMAGE"
+
+      - name: Remove the image scan's Harbor pull login
+        if: ${{ always() && steps.scan-auth.outputs.docker_config != '' }}
+        env:
+          SCAN_DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
+        run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
+
+      - name: Sign the metal-worker image scan pass
+        id: sign-scan
+        if: ${{ steps.scan.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IMAGE: ${{ needs.build-metal-worker-image.outputs.candidate_ref }}
+        run: |
+          scripts/ci/images/sign-runtime-image-set.sh --os-scan-pass \
+            metal-worker "$IMAGE" "${RUNNER_TEMP:?}/os-scan-metal-worker-pass.json" \
+            scripts/ci/trust/codewire-runtime-signing.pub
+
+      - name: Upload the metal-worker image scan findings
+        if: ${{ always() && steps.scan-auth.outcome == 'success' }}
+        continue-on-error: true
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: metal-worker-os-scan-findings-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/os-scan-metal-worker-findings.json
+            ${{ runner.temp }}/os-scan-metal-worker.spdx.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Enforce the metal-worker OS-package vulnerability gate
+        if: ${{ always() && steps.sign.outcome == 'success' }}
+        env:
+          SCAN_AUTH_OUTCOME: ${{ steps.scan-auth.outcome }}
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          SIGN_SCAN_OUTCOME: ${{ steps.sign-scan.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$SCAN_AUTH_OUTCOME" != success || "$SCAN_OUTCOME" != success || "$SIGN_SCAN_OUTCOME" != success ]]; then
+            echo "::error::metal-worker failed the OS-package vulnerability scan gate (no dev.codewire.os-scan=pass signature attached)" >&2
+            exit 1
+          fi
+
+      - name: Publish the metal-worker fingerprint tag
+        if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
+        env:
+          CODEWIRE_METAL_WORKER_CANDIDATE: ${{ needs.build-metal-worker-image.outputs.candidate_ref }}
+          CODEWIRE_METAL_WORKER_FINGERPRINT: ${{ needs.deploy-selection.outputs.metal_worker_image_fingerprint }}
+        run: |
+          set -euo pipefail
+          scripts/ci/images/metal-worker-image-tag.sh tag "$CODEWIRE_METAL_WORKER_CANDIDATE" "$CODEWIRE_METAL_WORKER_FINGERPRINT"
 
   # The standard pod-runtime image (#5602) is built and signed here and never
   # delivered, exactly as cw-egress is: only a merged pin in
