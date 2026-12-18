@@ -570,6 +570,13 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # Print the skipped walk's reason here rather than taking a separate
+      # runner slot: a skipped walk-local-vm-darwin job prints nothing (#5253).
+      - name: Say that no runtime was walked
+        if: steps.superseded.outputs.superseded == 'false' && steps.runtime.outputs.present != 'true'
+        run: |
+          echo '::warning::NO LOCAL VM WALKED ON THE MAC: this dry run embeds no runtime, so "Walk a local VM on the Mac" is skipped and the release tag receipt does not count this run. A dispatched candidate dry run builds missing slow parts (#5253).'
+
   build-darwin:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this job's capabilities come from its runner label and whether it requests OIDC.
     name: Build the macOS cw natively
@@ -690,10 +697,10 @@ jobs:
     # this run's own arm64 cw and packed runtime create a VM on the Mac, run in
     # it, fail closed, stall and resume, and remove it
     # (scripts/dev/test-cli-local-vm-macos.py). A run that embeds no runtime
-    # walks nothing, so this job is skipped, never green (#5253), and the next
-    # job says why; the release tag receipt counts only a walk that printed
-    # its test's own pass line. The walk is advisory until a run passes on the
-    # Mac; #4506 makes it blocking.
+    # walks nothing, so this job is skipped, never green (#5253), and
+    # pack-runtime prints why; the release tag receipt counts only a walk that
+    # printed its test's own pass line. The walk is advisory until a run passes
+    # on the Mac; #4506 makes it blocking.
     name: Walk a local VM on the Mac
     needs: [protected-main, pack-runtime, build-darwin]
     if: needs.build-darwin.outputs.superseded == 'false' && needs.pack-runtime.outputs.runtime == 'true'
@@ -760,20 +767,6 @@ jobs:
         if: steps.superseded.outputs.superseded == 'false' && steps.walk.outcome == 'failure'
         run: |
           echo '::warning::THE ADVISORY LOCAL VM WALK ON THE MAC FAILED; #4506 makes it blocking. Read its step above.'
-
-  say-no-mac-walk:
-    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this job's capabilities come from its runner label and whether it requests OIDC.
-    # The skipped walk's reason, on the run (#5253). A skipped job prints
-    # nothing of its own.
-    name: Say why no local VM was walked on the Mac
-    needs: [protected-main, pack-runtime, build-darwin]
-    if: needs.build-darwin.outputs.superseded == 'false' && needs.pack-runtime.outputs.runtime != 'true'
-    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_UNTRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_LIGHT' }}
-    timeout-minutes: 5
-    steps:
-      - name: Say that no runtime was walked
-        run: |
-          echo '::warning::NO LOCAL VM WALKED ON THE MAC: this dry run embeds no runtime, so "Walk a local VM on the Mac" is skipped and the release tag receipt does not count this run. A dispatched candidate dry run builds missing slow parts (#5253).'
 
   sign-darwin:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this job's capabilities come from its runner label and whether it requests OIDC.

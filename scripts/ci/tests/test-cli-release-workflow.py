@@ -1421,14 +1421,14 @@ def check_dry_run(text, release):
     blocks = jobs(text)
     need(list(blocks) == ["protected-main", "superseded", "build-runtime-linux", "build-helper-darwin",
                           "sign-helper", "pack-runtime", "build-darwin", "test-vz-helper-darwin",
-                          "walk-local-vm-darwin", "say-no-mac-walk", "sign-darwin",
+                          "walk-local-vm-darwin", "sign-darwin",
                           "build-linux-musl", "build-linux-gnu", "build-windows", "assemble"],
          "unexpected dry-run job set")
     # A wedged step must fail within its job's limit instead of holding the
     # one-at-a-time dry-run queue until the runner's 330-minute limit.
     for job, limit in (("build-runtime-linux", 100), ("build-helper-darwin", 30), ("sign-helper", 20),
                        ("pack-runtime", 30), ("build-darwin", 60), ("test-vz-helper-darwin", 15),
-                       ("walk-local-vm-darwin", 30), ("say-no-mac-walk", 5), ("sign-darwin", 20),
+                       ("walk-local-vm-darwin", 30), ("sign-darwin", 20),
                        ("build-linux-musl", 60), ("build-linux-gnu", 60), ("build-windows", 60), ("assemble", 30)):
         found = re.findall(r"^    timeout-minutes: ([0-9]+)$", blocks.get(job, ""), re.M)
         need(found == [str(limit)], f"dry-run job {job} lacks its {limit}-minute limit")
@@ -1474,16 +1474,8 @@ def check_dry_run(text, release):
          and 'python3 scripts/ci/images/workspace-image-pin.py check --release --commit "$SOURCE_SHA"'
          in guard_steps[3][1],
          "a dispatched dry run does not fail fast on a stale or incomplete workspace image pin")
-    # The skipped walk's reason reads no source: it checks out nothing and
-    # runs on the untrusted light runner, only when no runtime was built.
-    say = blocks.get("say-no-mac-walk", "")
-    need("actions-checkout@" not in say and "SOURCE_SHA" not in say and "secrets." not in say
-         and "    needs: [protected-main, pack-runtime, build-darwin]\n"
-         "    if: needs.build-darwin.outputs.superseded == 'false' && needs.pack-runtime.outputs.runtime != 'true'\n"
-         f"    runs-on: {UNTRUSTED_LIGHT}\n" in say,
-         "the skipped Mac walk's reason runs with source or a credential, or when a runtime was walked")
     for job, body in blocks.items():
-        if job in ("protected-main", "say-no-mac-walk"):
+        if job == "protected-main":
             continue
         need(f"      SOURCE_SHA: {DRY_RUN_SOURCE}\n" in body
              and body.count("actions-checkout@") == body.count(f"          ref: {DRY_RUN_SOURCE}\n") > 0,
@@ -1564,7 +1556,7 @@ def check_dry_run(text, release):
     # The Mac walks a local VM with exactly this run's arm64 cw and packed
     # runtime (#4478), and the VZ helper's own tests run in their own job. A
     # run that embeds no runtime walks nothing, so the walk job is skipped,
-    # never green, and another job says why (#5253). Only the two checks may
+    # never green, and pack-runtime prints why (#5253). Only the two checks may
     # continue on error, until #4506 makes them blocking.
     walk = blocks.get("walk-local-vm-darwin", "")
     walked = dict(steps(walk))
@@ -1593,8 +1585,11 @@ def check_dry_run(text, release):
          in walked.get("Walk a local VM with this run's cw and runtime", "")
          and "        run: scripts/ci/verify/macos-vz-helper-tests.sh" in helped.get("Test the VZ helper", ""),
          "the Mac's local VM walk does not run the checked-in journey and helper tests")
-    need("::warning::NO LOCAL VM WALKED ON THE MAC" in dict(steps(say)).get("Say that no runtime was walked", ""),
-         "a dry run without a runtime does not say that no local VM was walked")
+    no_walk_step = dict(steps(pack)).get("Say that no runtime was walked", "")
+    need("        if: steps.superseded.outputs.superseded == 'false' && steps.runtime.outputs.present != 'true'\n"
+         in no_walk_step
+         and "::warning::NO LOCAL VM WALKED ON THE MAC" in no_walk_step,
+         "a dry run without a runtime does not say that no local VM was walked from pack-runtime")
     advisory = sorted(name for job in (walk, helper) for name, body in steps(job)
                       if "        continue-on-error: true\n" in body)
     need(advisory == ["Test the VZ helper", "Walk a local VM with this run's cw and runtime"]
@@ -1800,9 +1795,10 @@ DRY_RUN_MUTATIONS = {
         t, "walk-local-vm-darwin",
         "    if: needs.build-darwin.outputs.superseded == 'false' && needs.pack-runtime.outputs.runtime == 'true'\n",
         "    if: needs.build-darwin.outputs.superseded == 'false'\n"),
-    "the skipped walk's reason checks out source": lambda t: in_job(
-        t, "say-no-mac-walk", "    steps:\n",
-        "    steps:\n      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"),
+    "the skipped walk's reason runs even when a runtime was packed": lambda t: in_job(
+        t, "pack-runtime",
+        "        if: steps.superseded.outputs.superseded == 'false' && steps.runtime.outputs.present != 'true'\n",
+        "        if: steps.superseded.outputs.superseded == 'false'\n"),
     "a dry run without a runtime walks nothing silently": lambda t: t.replace(
         "::warning::NO LOCAL VM WALKED ON THE MAC", "no local VM walked", 1),
     "Linux side without a job limit": lambda t: t.replace("    timeout-minutes: 100\n", "", 1),
