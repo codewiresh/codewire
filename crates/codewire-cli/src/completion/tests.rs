@@ -339,6 +339,7 @@ fn every_slice3_name_argument_has_a_completer_and_new_names_do_not() {
         (&["credentials", "revoke"], "credential"),
         (&["credentials", "delete"], "credential"),
         (&["credentials", "set"], "credential"),
+        (&["credentials", "use"], "credential"),
         (&["credentials", "unset"], "credential"),
         (&["credentials", "profiles", "default"], "profile"),
         (&["create"], "profile"),

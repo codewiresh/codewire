@@ -113,6 +113,9 @@ pub(super) fn missing_input_repair(command: &CredentialsCommand) -> &'static str
         CredentialsCommand::Set(_) => {
             "pass --profile PROFILE, the provider, and the credential name (for example `cw credentials --local --profile work set openai work`)"
         }
+        CredentialsCommand::Use(_) => {
+            "pass --profile PROFILE and the credential name (for example `cw credentials --local --profile work use work`)"
+        }
         _ => "supply the required arguments (see `cw credentials --help`)",
     }
 }

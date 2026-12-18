@@ -24,7 +24,7 @@ mod bound;
 pub(in crate::commands) mod confirm;
 mod delete;
 mod github_reach;
-mod local_profiles;
+pub(super) mod local_profiles;
 mod names;
 pub(in crate::commands) mod output;
 mod store_notice;
@@ -32,7 +32,9 @@ mod store_wait;
 
 #[cfg(test)]
 use local_profiles::now_default_message;
-use local_profiles::{local_profile_for_set, set_profile_entry, unset_profile_entry};
+use local_profiles::{
+    local_profile_for_set, set_profile_entry, unset_profile_entry, use_profile_entry,
+};
 use names::{local_kind, local_lookups, resolve_credential};
 use output::save_refusal::{Answer, Kind, Save, save_error};
 
@@ -64,8 +66,9 @@ use super::storage_placement::resolve_storage_placement;
 use super::{
     CredentialAddArgs, CredentialConnectArgs, CredentialConnectProviderArg, CredentialListArgs,
     CredentialProfileCommand, CredentialProfileDeleteArgs, CredentialProfileSetArgs,
-    CredentialProfileSlotArgs, CredentialRenameArgs, CredentialRotateArgs, CredentialSelectorArgs,
-    CredentialsCommand, OutputFormat, connect_local_credential_authority, trimmed_required,
+    CredentialProfileSlotArgs, CredentialProfileUseArgs, CredentialRenameArgs,
+    CredentialRotateArgs, CredentialSelectorArgs, CredentialsCommand, OutputFormat,
+    connect_local_credential_authority, trimmed_required,
 };
 use output::{authentication_kind_label, status_label};
 
@@ -181,6 +184,7 @@ async fn handle_local_with_receipt(
         CredentialsCommand::Revoke(args) => revoke_credential(&mut client, args).await,
         CredentialsCommand::Delete(args) => delete::delete_credential(&mut client, args).await,
         CredentialsCommand::Set(_)
+        | CredentialsCommand::Use(_)
         | CredentialsCommand::Unset(_)
         | CredentialsCommand::Revisions(_)
         | CredentialsCommand::Profiles { .. } => {
@@ -1368,6 +1372,7 @@ async fn profile_command(
             }
         }
         CredentialProfileCommand::Set(args) => set_profile_entry(client, args).await,
+        CredentialProfileCommand::Use(args) => use_profile_entry(client, args).await,
         CredentialProfileCommand::Unset(args) => unset_profile_entry(client, args).await,
         CredentialProfileCommand::Revisions(args) => {
             if args.revision.is_some() {

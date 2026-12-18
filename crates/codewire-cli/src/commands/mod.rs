@@ -440,6 +440,10 @@ pub(crate) enum CredentialsCommand {
     Delete(CredentialDeleteArgs),
     #[command(about = "Put one credential in --profile; creates the profile on first set")]
     Set(CredentialProfileSetArgs),
+    #[command(
+        about = "Put a credential in --profile by name; creates the profile if missing (including a GitHub-only profile)"
+    )]
+    Use(CredentialProfileUseArgs),
     #[command(about = "Take one provider's credential out of --profile")]
     Unset(CredentialProfileSlotArgs),
     #[command(about = "List revisions of --profile")]

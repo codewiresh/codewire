@@ -358,6 +358,44 @@ fn next_step_commands_cover_save_and_profile_changes() {
         next_step_after_profile_change(StoragePlacement::Platform, None),
         "cw create --cloud"
     );
+    assert_eq!(
+        crate::commands::credentials::output::next_step_after_github_without_profile(
+            StoragePlacement::Platform,
+            "walk-gh"
+        ),
+        "cw credentials --profile PROFILE use walk-gh"
+    );
+    assert_eq!(
+        crate::commands::credentials::output::next_step_after_github_without_profile(
+            StoragePlacement::Local,
+            "walk-gh"
+        ),
+        "cw credentials --local --profile PROFILE use walk-gh"
+    );
+    assert_eq!(
+        crate::commands::credentials::output::next_step_after_default_profile(
+            StoragePlacement::Platform,
+            "walk-gh-only",
+            true
+        ),
+        "cw create"
+    );
+    assert_eq!(
+        crate::commands::credentials::output::next_step_after_default_profile(
+            StoragePlacement::Local,
+            "walk-gh-only",
+            true
+        ),
+        "cw create --local"
+    );
+    assert_eq!(
+        crate::commands::credentials::output::next_step_after_default_profile(
+            StoragePlacement::Platform,
+            "walk-gh-two",
+            false
+        ),
+        "cw create --cloud --profile walk-gh-two"
+    );
 
     let slot_for = |argv: &[&str]| {
         let cli = Cli::try_parse_from(argv).unwrap();

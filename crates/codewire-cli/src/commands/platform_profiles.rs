@@ -6,9 +6,10 @@ use codewire_access::{AccessProfileScope, CredentialAuthKind, ProviderId};
 use codewire_client::{self as rpc, CodewireClient};
 
 use super::credential_input::{
-    CredentialOperation, ParsedProfileSelector, is_bound_slot, is_registry_slot,
+    CredentialOperation, ParsedProfileSelector, UseSlotChoice, is_bound_slot, is_registry_slot,
     parse_profile_selector, profile_bound_slot_for, profile_registry_slot_for,
-    profile_set_credential, profile_slot_for, profile_unset_slot, slot_provider,
+    profile_set_credential, profile_slot_for, profile_unset_slot, resolve_openai_api_key_slot,
+    slot_provider, use_slot_for,
 };
 use super::*;
 
@@ -123,7 +124,7 @@ async fn handle_profile_on_server(
                     .retain(|entry| entry.capability_slot != slot);
                 profile.entries.push(entry);
                 let done = super::credentials::output::profile_now_holds(&profile.name, &held);
-                update_profile(client, profile, &done, args.yes).await
+                update_profile(client, profile, &done, args.yes, OutputFormat::Text).await
             } else {
                 // No empty revision is published first. A failed/uncertain
                 // create is not retried as update or treated as success.
@@ -148,6 +149,7 @@ async fn handle_profile_on_server(
                 Ok(())
             }
         }
+        CredentialProfileCommand::Use(args) => use_profile(client, args).await,
         CredentialProfileCommand::Unset(args) => {
             if is_registry_slot(&args.slot) || is_bound_slot(&args.slot) {
                 let provider_slot = if is_registry_slot(&args.slot) {
@@ -210,7 +212,7 @@ async fn handle_profile_on_server(
                 );
                 let done =
                     super::credentials::output::profile_removed(&profile.name, provider_slot);
-                return update_profile(client, profile, &done, false).await;
+                return update_profile(client, profile, &done, false, OutputFormat::Text).await;
             }
             anyhow::ensure!(
                 args.credential.is_none(),
@@ -234,7 +236,7 @@ async fn handle_profile_on_server(
             {
                 let done = super::credentials::output::profile_removed(&profile.name, slot);
                 // Removing a slot never delivers anything, so it asks nothing.
-                update_profile(client, profile, &done, false).await
+                update_profile(client, profile, &done, false, OutputFormat::Text).await
             }
         }
         CredentialProfileCommand::Delete(args) => {
@@ -539,6 +541,7 @@ async fn update_profile(
     profile: rpc::AccessProfile,
     done: &str,
     yes: bool,
+    output: OutputFormat,
 ) -> anyhow::Result<()> {
     // Exactly one read/modify/CAS attempt; preserve every other selected slot.
     // A conflict is returned, never refetched and silently overwritten.
@@ -582,7 +585,7 @@ async fn update_profile(
                     question: &question,
                 },
                 yes,
-                OutputFormat::Text,
+                output,
             )? {
                 return Ok(());
             }
@@ -596,10 +599,13 @@ async fn update_profile(
         }
         Ok(response) => response,
     };
-    response
+    let updated = response
         .access_profile
         .into_option()
         .context("Codewire returned no profile")?;
+    if matches!(output, OutputFormat::Json) {
+        return print_profiles(client, &[updated], output).await;
+    }
     super::credentials::output::print_done(done);
     if let Some(reach) = response.reach.into_option()
         && let Some(line) = super::credentials::output::edit_reach(
@@ -617,6 +623,149 @@ async fn update_profile(
         ),
     );
     Ok(())
+}
+
+/// Create a cloud profile with no entries (which still includes the user's
+/// GitHub connection) (#5480).
+pub(super) async fn create_empty_platform_profile(
+    client: &CodewireClient,
+    name: String,
+) -> anyhow::Result<rpc::AccessProfile> {
+    let response = client
+        .create_access_profile(rpc::CreateAccessProfileRequest {
+            name,
+            entries: vec![],
+            ..Default::default()
+        })
+        .await
+        .context("create the cloud profile; inspect before retrying an uncertain result")?;
+    response
+        .access_profile
+        .into_option()
+        .context("Codewire returned no profile")
+}
+
+/// Put a credential in a cloud profile by name (`--profile P use NAME`),
+/// creating a GitHub-only profile when `NAME` is the GitHub connection (#5480).
+async fn use_profile(
+    client: &CodewireClient,
+    args: CredentialProfileUseArgs,
+) -> anyhow::Result<()> {
+    let selector = args
+        .credential
+        .as_deref()
+        .context("select a credential to put in this profile")?;
+    let credential = super::platform_credentials::resolve_in(client, selector, None).await?;
+    let kind = platform_authentication_kind(&credential)?;
+    let provider = ProviderId::parse(&credential.provider)?;
+    let held = credential.name.clone();
+    match use_slot_for(&provider, kind)? {
+        UseSlotChoice::GitHubOnly => {
+            let (profile, name) = profile_for_set(client, &args.profile).await?;
+            if let Some(profile) = profile {
+                if matches!(args.output, OutputFormat::Json) {
+                    return print_profiles(client, &[profile], args.output).await;
+                }
+                println!(
+                    "{}",
+                    super::credentials::output::github_profile_already_included(&profile.name)
+                );
+                return Ok(());
+            }
+            let created =
+                create_empty_platform_profile(client, name.context("new profiles require a name")?)
+                    .await?;
+            if matches!(args.output, OutputFormat::Json) {
+                return print_profiles(client, &[created], args.output).await;
+            }
+            super::credentials::output::print_done(&super::credentials::output::profile_created(
+                &created.name,
+                &held,
+            ));
+            super::credentials::output::print_next(
+                &super::credentials::output::next_step_after_default_profile(
+                    super::storage_placement::StoragePlacement::Platform,
+                    &created.name,
+                    created.is_default,
+                ),
+            );
+            Ok(())
+        }
+        choice => {
+            let slot_arg = match choice {
+                UseSlotChoice::Slot(slot) => slot,
+                UseSlotChoice::OpenAiApiKey => resolve_openai_api_key_slot(
+                    &args.profile,
+                    &held,
+                    super::storage_placement::StoragePlacement::Platform,
+                    args.output,
+                )?,
+                UseSlotChoice::GitHubOnly => unreachable!(),
+            };
+            let slot = if is_registry_slot(slot_arg) {
+                profile_registry_slot_for(&credential.name, &provider, kind, &credential.id)?
+            } else if is_bound_slot(slot_arg) {
+                profile_bound_slot_for(&credential.name, &provider, kind, &credential.id)?
+            } else {
+                profile_slot_for(&credential.name, slot_arg, &provider, kind)?.to_string()
+            };
+            let (profile, name) = profile_for_set(client, &args.profile).await?;
+            let entry = rpc::AccessProfileEntry {
+                capability_slot: slot.clone(),
+                credential_id: credential.id.clone(),
+                ..Default::default()
+            };
+            if let Some(mut profile) = profile {
+                if profile
+                    .entries
+                    .iter()
+                    .any(|e| e.capability_slot == slot && e.credential_id == credential.id)
+                {
+                    if matches!(args.output, OutputFormat::Json) {
+                        return print_profiles(client, &[profile], args.output).await;
+                    }
+                    println!(
+                        "{}",
+                        super::credentials::output::profile_already_uses(&profile.name, &held)
+                    );
+                    return Ok(());
+                }
+                profile
+                    .entries
+                    .retain(|entry| entry.capability_slot != slot);
+                profile.entries.push(entry);
+                let done = super::credentials::output::profile_now_holds(&profile.name, &held);
+                update_profile(client, profile, &done, args.yes, args.output).await
+            } else {
+                let response = client
+                    .create_access_profile(rpc::CreateAccessProfileRequest {
+                        name: name.context("new profiles require a name")?,
+                        entries: vec![entry],
+                        ..Default::default()
+                    })
+                    .await
+                    .context("create the cloud profile with its first credential; inspect before retrying an uncertain result")?;
+                let created = response
+                    .access_profile
+                    .into_option()
+                    .context("Codewire returned no profile")?;
+                if matches!(args.output, OutputFormat::Json) {
+                    return print_profiles(client, &[created], args.output).await;
+                }
+                super::credentials::output::print_done(
+                    &super::credentials::output::profile_created(&created.name, &held),
+                );
+                super::credentials::output::print_next(
+                    &super::credentials::output::next_step_after_default_profile(
+                        super::storage_placement::StoragePlacement::Platform,
+                        &created.name,
+                        created.is_default,
+                    ),
+                );
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1649,5 +1798,106 @@ mod tests {
         .await
         .unwrap();
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn use_github_creates_empty_cloud_profile_and_leaves_existing_unchanged() {
+        const GH_CRED: &str = "55555555-5555-4555-8555-555555555555";
+        let gh_credential = rpc::Credential {
+            id: GH_CRED.into(),
+            name: "walk-gh".into(),
+            provider: "github".into(),
+            authentication_kind: rpc::CredentialAuthenticationKind::GithubApp.into(),
+            status: rpc::CredentialStatus::Active.into(),
+            ..Default::default()
+        };
+
+        // 1. Missing profile: CreateAccessProfile is called with empty entries.
+        let server = MockServer::start().await;
+        unary(
+            &server,
+            "CredentialService",
+            "GetCredential",
+            rpc::GetCredentialRequest {
+                selector: Some(rpc::get_credential_request::Selector::Name(
+                    "walk-gh".into(),
+                )),
+                ..Default::default()
+            },
+            rpc::GetCredentialResponse {
+                credential: Some(gh_credential.clone()).into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        expect_list(&server, vec![]).await;
+        let created = rpc::AccessProfile {
+            id: PROFILE.into(),
+            name: "walk-gh-only".into(),
+            revision: 1,
+            entries: vec![],
+            is_default: true,
+            ..Default::default()
+        };
+        unary(
+            &server,
+            "AccessProfileService",
+            "CreateAccessProfile",
+            rpc::CreateAccessProfileRequest {
+                name: "walk-gh-only".into(),
+                entries: vec![],
+                ..Default::default()
+            },
+            rpc::CreateAccessProfileResponse {
+                access_profile: Some(created.clone()).into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        handle_profile(
+            &client(&server),
+            CredentialProfileCommand::Use(CredentialProfileUseArgs {
+                profile: "walk-gh-only".into(),
+                credential: Some("walk-gh".into()),
+                yes: false,
+                output: OutputFormat::Text,
+            }),
+        )
+        .await
+        .unwrap();
+        server.verify().await;
+
+        // 2. Existing profile: no CreateAccessProfile or UpdateAccessProfile RPC.
+        let server = MockServer::start().await;
+        unary(
+            &server,
+            "CredentialService",
+            "GetCredential",
+            rpc::GetCredentialRequest {
+                selector: Some(rpc::get_credential_request::Selector::Name(
+                    "walk-gh".into(),
+                )),
+                ..Default::default()
+            },
+            rpc::GetCredentialResponse {
+                credential: Some(gh_credential).into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        expect_list(&server, vec![created]).await;
+        handle_profile(
+            &client(&server),
+            CredentialProfileCommand::Use(CredentialProfileUseArgs {
+                profile: "walk-gh-only".into(),
+                credential: Some("walk-gh".into()),
+                yes: false,
+                output: OutputFormat::Text,
+            }),
+        )
+        .await
+        .unwrap();
+        server.verify().await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 }

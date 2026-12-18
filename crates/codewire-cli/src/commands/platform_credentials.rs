@@ -240,6 +240,7 @@ async fn handle_with_receipt(
             print(&[rotated], OutputFormat::Text)
         }
         CredentialsCommand::Set(_)
+        | CredentialsCommand::Use(_)
         | CredentialsCommand::Unset(_)
         | CredentialsCommand::Revisions(_)
         | CredentialsCommand::Profiles { .. } => {

@@ -74,12 +74,15 @@ pub(crate) async fn handle_credentials_command(
             output: OutputFormat::Text,
         }),
     };
-    if matches!(
-        &command,
-        CredentialsCommand::Set(set)
-            if set.slot.as_deref().and_then(canonical_profile_slot) == Some("github")
-    ) {
-        anyhow::bail!(GITHUB_ALWAYS_INCLUDED);
+    if let CredentialsCommand::Set(set) = &command
+        && set.slot.as_deref().and_then(canonical_profile_slot) == Some("github")
+    {
+        return Err(super::guided_credentials::refuse_github_set(
+            globals,
+            profile.as_deref(),
+            set.credential.as_deref(),
+        )
+        .await);
     }
     if super::guided_credentials::missing(profile.as_deref(), &command)
         && !super::guided::available(OutputFormat::Text)
@@ -120,6 +123,17 @@ pub(crate) async fn handle_credentials_command(
     )
     .await?;
     let is_json = credential_command_json(&command);
+    let github_connect = match &command {
+        CredentialsCommand::Connect(args)
+            if matches!(
+                args.provider,
+                Some(super::CredentialConnectProviderArg::Github)
+            ) =>
+        {
+            Some(args.yes)
+        }
+        _ => None,
+    };
     let follow_up = if profile.is_none() {
         super::guided_credentials::assignment_slot(&command)
     } else {
@@ -134,7 +148,17 @@ pub(crate) async fn handle_credentials_command(
     let operation = resolve_credential_operation(profile, command, placement)?;
     let execution = execute_credential_operation(globals, operation, placement).await?;
     if let CredentialExecution::Saved(saved) = execution {
-        if let Some(slot) = follow_up {
+        if let Some(connect_yes) = github_connect {
+            if !is_json && !has_profile {
+                super::guided_credentials::after_github_connect(
+                    globals,
+                    placement,
+                    &saved,
+                    connect_yes,
+                )
+                .await?;
+            }
+        } else if let Some(slot) = follow_up {
             super::guided_credentials::offer_assignment(globals, placement, &slot, &saved).await?;
         } else if !is_json && !has_profile {
             super::credentials::output::print_next(
@@ -257,6 +281,7 @@ pub(super) fn resolve_credential_operation(
     let Some(profile) = profile else {
         match &command {
             CredentialsCommand::Set(_)
+            | CredentialsCommand::Use(_)
             | CredentialsCommand::Unset(_)
             | CredentialsCommand::Revisions(_) => {
                 anyhow::bail!("this operation requires --profile=NAME")
@@ -326,6 +351,10 @@ pub(super) fn resolve_credential_operation(
                 args.slot = Some(canonical.to_owned());
             }
             CredentialProfileCommand::Set(args)
+        }
+        CredentialsCommand::Use(mut args) => {
+            args.profile = profile;
+            CredentialProfileCommand::Use(args)
         }
         CredentialsCommand::Unset(mut args) => {
             args.profile = profile;
@@ -401,6 +430,7 @@ pub(super) fn credential_command_json(command: &CredentialsCommand) -> bool {
         CredentialsCommand::Revoke(args) => Some(args.output),
         CredentialsCommand::Connect(args) => Some(args.output),
         CredentialsCommand::Add(args) => Some(args.output),
+        CredentialsCommand::Use(args) => Some(args.output),
         _ => None,
     };
     output == Some(OutputFormat::Json)
@@ -1445,10 +1475,11 @@ pub(super) use profile_slot::CLAUDE_SLOT_ALIAS;
 #[cfg(test)]
 use profile_slot::PROFILE_PROVIDERS;
 pub(super) use profile_slot::{
-    PROFILE_SLOTS, ProfileSlotParser, SLOT_HELP, UNSUPPORTED_PROFILE_SLOT, canonical_profile_slot,
-    is_bound_slot, is_registry_slot, profile_bound_slot_for, profile_registry_slot_for,
-    profile_set_credential, profile_slot_for, profile_unset_slot, slot_provider,
-    supported_profile_slot,
+    PROFILE_SLOTS, ProfileSlotParser, SLOT_HELP, UNSUPPORTED_PROFILE_SLOT, UseSlotChoice,
+    canonical_profile_slot, github_set_refusal, is_bound_slot, is_registry_slot,
+    profile_bound_slot_for, profile_registry_slot_for, profile_set_credential, profile_slot_for,
+    profile_unset_slot, resolve_openai_api_key_slot, slot_provider, supported_profile_slot,
+    use_slot_for,
 };
 
 #[cfg(test)]

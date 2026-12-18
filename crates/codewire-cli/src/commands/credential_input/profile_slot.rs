@@ -98,14 +98,129 @@ fn profile_slot_possible_values() -> Vec<PossibleValue> {
         .collect()
 }
 
+/// What `--profile P use NAME` does for a credential's provider and kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::commands) enum UseSlotChoice {
+    /// GitHub is included in every profile; `use` creates a new profile with no
+    /// entries, or leaves an existing profile unchanged.
+    GitHubOnly,
+    /// A single canonical profile slot.
+    Slot(&'static str),
+    /// An OpenAI API key fits both `codex` and `openai`.
+    OpenAiApiKey,
+}
+
+/// Infer the profile entry for `--profile P use NAME` from a credential's
+/// provider and authentication kind (#5480, #4944).
+pub(in crate::commands) fn use_slot_for(
+    provider: &ProviderId,
+    kind: CredentialAuthKind,
+) -> anyhow::Result<UseSlotChoice> {
+    match provider.as_str() {
+        "github" => return Ok(UseSlotChoice::GitHubOnly),
+        "registry" => return Ok(UseSlotChoice::Slot("registry")),
+        "bound" => return Ok(UseSlotChoice::Slot("bound")),
+        "openai" if kind == CredentialAuthKind::ApiKey => return Ok(UseSlotChoice::OpenAiApiKey),
+        _ => {}
+    }
+    if let Some(row) = codewire_access::CREDENTIAL_TYPES
+        .iter()
+        .find(|row| row.provider == provider.as_str() && row.form == kind)
+        && let [slot] = row.slots
+    {
+        return Ok(UseSlotChoice::Slot(slot));
+    }
+    match (provider.as_str(), kind) {
+        ("anthropic", _) => Ok(UseSlotChoice::Slot("anthropic")),
+        ("ssh", CredentialAuthKind::SshKey) => Ok(UseSlotChoice::Slot("ssh")),
+        _ => anyhow::bail!("this credential can't be placed in a profile"),
+    }
+}
+
+/// Choose between `codex` and `openai` for an OpenAI API key passed to `use`.
+pub(in crate::commands) fn resolve_openai_api_key_slot(
+    profile: &str,
+    name: &str,
+    placement: crate::commands::storage_placement::StoragePlacement,
+    output: crate::commands::OutputFormat,
+) -> anyhow::Result<&'static str> {
+    if matches!(output, crate::commands::OutputFormat::Text)
+        && crate::commands::guided::available(output)
+    {
+        let index = crate::commands::guided::choose(
+            "Which entry should this OpenAI API key fill?",
+            &[
+                crate::commands::guided::Choice::new("Codex", "the `codex` command"),
+                crate::commands::guided::Choice::new(
+                    "OpenAI API",
+                    "your own code and other tools that call the OpenAI API",
+                ),
+            ],
+        )?;
+        return Ok(if index == 0 { "codex" } else { "openai" });
+    }
+    let prefix = if placement == crate::commands::storage_placement::StoragePlacement::Local {
+        "cw credentials --local"
+    } else {
+        "cw credentials"
+    };
+    let next = format!(
+        "{prefix} --profile {} set codex {}",
+        crate::commands::platform_commands::shell_word(profile),
+        crate::commands::platform_commands::shell_word(name),
+    );
+    Err(crate::error_report::with_next_step(
+        anyhow::anyhow!("credential {name:?} fits Codex and OpenAI API; choose one with `set`"),
+        next,
+    ))
+}
+
+/// Refusal when `set github` is attempted, pointing to `use` when a GitHub
+/// connection exists or `connect github` when none does (#5480).
+pub(in crate::commands) fn github_set_refusal(
+    placement: Option<crate::commands::storage_placement::StoragePlacement>,
+    profile: Option<&str>,
+    credential_name: Option<&str>,
+    has_github_connection: bool,
+) -> anyhow::Error {
+    if has_github_connection && let Some(name) = credential_name {
+        let profile_arg = profile.unwrap_or("PROFILE");
+        let prefix =
+            if placement == Some(crate::commands::storage_placement::StoragePlacement::Local) {
+                "cw credentials --local"
+            } else {
+                "cw credentials"
+            };
+        let next = format!(
+            "{prefix} --profile {} use {}",
+            crate::commands::platform_commands::shell_word(profile_arg),
+            crate::commands::platform_commands::shell_word(name),
+        );
+        return crate::error_report::with_next_step(
+            anyhow::anyhow!(
+                "every profile includes your one GitHub connection; to make a profile with only GitHub:"
+            ),
+            next,
+        );
+    }
+    crate::error_report::with_next_step(
+        anyhow::anyhow!(GITHUB_ALWAYS_INCLUDED),
+        "cw credentials connect github",
+    )
+}
+
 /// The credential a `profile set` selects; every slot names exactly one.
 pub(in crate::commands) fn profile_set_credential(
     args: &CredentialProfileSetArgs,
 ) -> anyhow::Result<&str> {
-    anyhow::ensure!(
-        args.slot.as_deref().and_then(canonical_profile_slot) != Some("github"),
-        GITHUB_ALWAYS_INCLUDED
-    );
+    if args.slot.as_deref().and_then(canonical_profile_slot) == Some("github") {
+        return Err(github_set_refusal(
+            None,
+            (!args.profile.is_empty()).then_some(args.profile.as_str()),
+            args.credential.as_deref(),
+            false,
+        ));
+    }
     args.credential
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("select a credential for this provider"))
@@ -411,5 +526,143 @@ mod tests {
                 assert_eq!(args.slot, "anthropic", "{placement} {input}");
             }
         }
+    }
+
+    #[test]
+    fn use_slot_infers_github_only_and_every_credential_kind() {
+        let cases = [
+            (
+                "github",
+                CredentialAuthKind::GitHubApp,
+                UseSlotChoice::GitHubOnly,
+            ),
+            (
+                "github",
+                CredentialAuthKind::OAuth,
+                UseSlotChoice::GitHubOnly,
+            ),
+            (
+                "openai",
+                CredentialAuthKind::OAuth,
+                UseSlotChoice::Slot("codex"),
+            ),
+            (
+                "openai",
+                CredentialAuthKind::ApiKey,
+                UseSlotChoice::OpenAiApiKey,
+            ),
+            (
+                "anthropic",
+                CredentialAuthKind::ApiKey,
+                UseSlotChoice::Slot("anthropic"),
+            ),
+            (
+                "anthropic",
+                CredentialAuthKind::AccessToken,
+                UseSlotChoice::Slot("anthropic"),
+            ),
+            (
+                "anthropic",
+                CredentialAuthKind::ClaudeSignIn,
+                UseSlotChoice::Slot("anthropic"),
+            ),
+            (
+                "google",
+                CredentialAuthKind::ApiKey,
+                UseSlotChoice::Slot("gemini"),
+            ),
+            (
+                "google",
+                CredentialAuthKind::OAuth,
+                UseSlotChoice::Slot("antigravity"),
+            ),
+            (
+                "amp",
+                CredentialAuthKind::ApiKey,
+                UseSlotChoice::Slot("amp"),
+            ),
+            (
+                "ssh",
+                CredentialAuthKind::SshKey,
+                UseSlotChoice::Slot("ssh"),
+            ),
+            (
+                "registry",
+                CredentialAuthKind::AccessToken,
+                UseSlotChoice::Slot("registry"),
+            ),
+            (
+                "bound",
+                CredentialAuthKind::AccessToken,
+                UseSlotChoice::Slot("bound"),
+            ),
+        ];
+        for (provider, kind, expected) in cases {
+            let provider_id = ProviderId::parse(provider).unwrap();
+            assert_eq!(
+                use_slot_for(&provider_id, kind).unwrap(),
+                expected,
+                "{provider} {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_set_refusal_guides_to_use_when_connected_and_connect_when_not() {
+        let with_conn = github_set_refusal(
+            Some(crate::commands::storage_placement::StoragePlacement::Platform),
+            Some("walk-gh-two"),
+            Some("walk-gh"),
+            true,
+        );
+        assert!(format!("{with_conn:#}").contains(
+            "every profile includes your one GitHub connection; to make a profile with only GitHub:"
+        ));
+        assert_eq!(
+            crate::error_report::next_step(&with_conn).as_deref(),
+            Some("cw credentials --profile walk-gh-two use walk-gh")
+        );
+
+        let local_with_conn = github_set_refusal(
+            Some(crate::commands::storage_placement::StoragePlacement::Local),
+            Some("walk-gh-two"),
+            Some("walk-gh"),
+            true,
+        );
+        assert_eq!(
+            crate::error_report::next_step(&local_with_conn).as_deref(),
+            Some("cw credentials --local --profile walk-gh-two use walk-gh")
+        );
+
+        let without_conn = github_set_refusal(
+            Some(crate::commands::storage_placement::StoragePlacement::Platform),
+            Some("walk-gh-x"),
+            Some("walk-gh"),
+            false,
+        );
+        assert!(
+            format!("{without_conn:#}")
+                .contains("every profile includes your one GitHub connection")
+        );
+        assert_eq!(
+            crate::error_report::next_step(&without_conn).as_deref(),
+            Some("cw credentials connect github")
+        );
+    }
+
+    #[test]
+    fn openai_api_key_use_refuses_in_json_mode_with_set_next_step() {
+        let err = resolve_openai_api_key_slot(
+            "work",
+            "oa-key",
+            crate::commands::storage_placement::StoragePlacement::Platform,
+            crate::commands::OutputFormat::Json,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("fits Codex and OpenAI API; choose one with `set`"));
+        assert_eq!(
+            crate::error_report::next_step(&err).as_deref(),
+            Some("cw credentials --profile work set codex oa-key")
+        );
     }
 }

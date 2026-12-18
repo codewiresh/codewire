@@ -5,7 +5,7 @@ use codewire_client::{self as rpc, CodewireClient};
 
 use super::credential_input::{
     PROFILE_SLOTS, UNSUPPORTED_PROFILE_SLOT, canonical_profile_slot, execute_credential_operation,
-    resolve_credential_operation, supported_profile_slot, types,
+    github_set_refusal, resolve_credential_operation, supported_profile_slot, types,
 };
 use super::guided::{self, Choice};
 use super::storage_placement::StoragePlacement;
@@ -31,6 +31,7 @@ pub(super) fn missing(profile: Option<&str>, command: &CredentialsCommand) -> bo
         CredentialsCommand::Set(a) => {
             profile.is_none() || a.slot.is_none() || a.credential.is_none()
         }
+        CredentialsCommand::Use(a) => profile.is_none() || a.credential.is_none(),
         _ => false,
     }
 }
@@ -113,6 +114,11 @@ pub(super) async fn complete(
     {
         complete_profile(globals, profile, command, placement).await?;
     }
+    if let CredentialsCommand::Use(use_args) = command
+        && (profile.is_none() || use_args.credential.is_none())
+    {
+        complete_use(globals, profile, use_args, placement).await?;
+    }
     Ok(())
 }
 
@@ -159,6 +165,317 @@ fn fill_name(name: &mut Option<String>) -> anyhow::Result<()> {
         )?);
     }
     Ok(())
+}
+
+fn choose_profile_with_new_flag(profiles: &[(String, String)]) -> anyhow::Result<(String, bool)> {
+    let mut choices = profiles
+        .iter()
+        .map(|(name, _)| Choice::new(name, "Existing profile"))
+        .collect::<Vec<_>>();
+    choices.push(Choice::new(
+        "Create a new profile…",
+        "Make a new profile in this store",
+    ));
+    let index = guided::choose("Which profile?", &choices)?;
+    if let Some((_, selector)) = profiles.get(index) {
+        return Ok((selector.clone(), false));
+    }
+    let name = guided::text(super::credential_input::PROFILE_NAME_HELP, None, |name| {
+        AccessProfileName::parse(name)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })?;
+    Ok((name, true))
+}
+
+async fn active_github_connection(
+    globals: &Globals,
+    placement: StoragePlacement,
+) -> Option<(String, String)> {
+    if placement == StoragePlacement::Local {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            if super::credential_input::local_store_is_uninitialized()
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return None;
+            }
+            let mut client = connect_local_credential_authority().await.ok()?;
+            let records = client.list_credentials().await.ok()?;
+            records
+                .into_iter()
+                .find(|record| {
+                    record.metadata.status == CredentialStatus::Active
+                        && record.metadata.provider.as_str() == "github"
+                })
+                .map(|record| (record.metadata.id.to_string(), record.metadata.display_name))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            None
+        }
+    } else {
+        let client = platform_client(globals).ok()?;
+        let records = platform_credentials(&client).await.ok()?;
+        records
+            .into_iter()
+            .find(|record| {
+                record.status == rpc::CredentialStatus::Active && record.provider == "github"
+            })
+            .map(|record| (record.id, record.name))
+    }
+}
+
+/// Refuse `set github`, pointing to `--profile P use NAME` when a GitHub
+/// connection exists in that store or `connect github` when none does (#5480).
+pub(super) async fn refuse_github_set(
+    globals: &Globals,
+    profile: Option<&str>,
+    credential: Option<&str>,
+) -> anyhow::Error {
+    let placement = match globals.placement {
+        Some(super::EnvironmentPlacement::Local) => Some(StoragePlacement::Local),
+        Some(super::EnvironmentPlacement::Platform) => Some(StoragePlacement::Platform),
+        None => None,
+    };
+    let github = if let Some(placement) = placement {
+        active_github_connection(globals, placement).await
+    } else {
+        None
+    };
+    let has_github = github.is_some();
+    let suggested_name = credential.or_else(|| github.as_ref().map(|(_, name)| name.as_str()));
+    github_set_refusal(placement, profile, suggested_name, has_github)
+}
+
+/// Post-save flow for `connect github` in both placements (#5480).
+pub(super) async fn after_github_connect(
+    globals: &Globals,
+    placement: StoragePlacement,
+    saved: &super::credential_input::SavedCredential,
+    connect_yes: bool,
+) -> anyhow::Result<()> {
+    let profiles = profile_choices(globals, placement).await?;
+    if !profiles.is_empty() {
+        println!(
+            "{}",
+            super::credentials::output::GITHUB_EVERY_PROFILE_INCLUDES
+        );
+        return Ok(());
+    }
+    if connect_yes || !guided::available(OutputFormat::Text) {
+        super::credentials::output::print_next(
+            &super::credentials::output::next_step_after_github_without_profile(
+                placement,
+                &saved.name,
+            ),
+        );
+        return Ok(());
+    }
+    eprintln!(
+        "A profile is the set of credentials a sandbox or VM may use. Every profile includes your GitHub connection."
+    );
+    let choice = guided::choose(
+        &format!("Which profiles may use {}?", saved.name),
+        &[
+            Choice::new(
+                "Create a new profile…",
+                "Make a profile with only your GitHub connection",
+            ),
+            Choice::new("Skip", "Keep the connection without creating a profile yet"),
+        ],
+    );
+    match choice {
+        Ok(0) => {
+            let name_raw =
+                guided::text(super::credential_input::PROFILE_NAME_HELP, None, |name| {
+                    AccessProfileName::parse(name)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })?;
+            let (created_name, is_default) =
+                create_empty_profile_in_placement(globals, placement, &name_raw).await?;
+            super::credentials::output::print_done(&format!(
+                "{} is now in {}",
+                saved.name, created_name
+            ));
+            super::credentials::output::print_next(
+                &super::credentials::output::next_step_after_default_profile(
+                    placement,
+                    &created_name,
+                    is_default,
+                ),
+            );
+            Ok(())
+        }
+        Ok(_) => {
+            println!("Not in a profile yet.");
+            super::credentials::output::print_next(
+                &super::credentials::output::next_step_after_github_without_profile(
+                    placement,
+                    &saved.name,
+                ),
+            );
+            Ok(())
+        }
+        Err(error)
+            if error
+                .to_string()
+                .contains(super::credentials::output::refusal::CANCELLED) =>
+        {
+            println!("Not in a profile yet.");
+            super::credentials::output::print_next(
+                &super::credentials::output::next_step_after_github_without_profile(
+                    placement,
+                    &saved.name,
+                ),
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn create_empty_profile_in_placement(
+    globals: &Globals,
+    placement: StoragePlacement,
+    name: &str,
+) -> anyhow::Result<(String, bool)> {
+    let parsed = AccessProfileName::parse(name)?;
+    if placement == StoragePlacement::Local {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut client = connect_local_credential_authority().await?;
+            let created = super::credentials::local_profiles::create_empty_local_profile(
+                &mut client,
+                &parsed,
+            )
+            .await?;
+            return Ok((created.profile.name.to_string(), created.is_default));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        anyhow::bail!("local credential storage is unavailable on this host");
+    }
+    let client = platform_client(globals)?;
+    let created =
+        super::platform_profiles::create_empty_platform_profile(&client, parsed.to_string())
+            .await?;
+    Ok((created.name, created.is_default))
+}
+
+async fn complete_use(
+    globals: &Globals,
+    profile: &mut Option<String>,
+    use_args: &mut CredentialProfileUseArgs,
+    placement: StoragePlacement,
+) -> anyhow::Result<()> {
+    let profiles = profile_choices(globals, placement).await?;
+    let is_new_profile = if let Some(existing_selector) = profile.as_deref() {
+        !profiles.iter().any(|(label, selector)| {
+            selector == existing_selector
+                || label == existing_selector
+                || label.strip_suffix(" (default)") == Some(existing_selector)
+        })
+    } else {
+        let (selected, is_new) = choose_profile_with_new_flag(&profiles)?;
+        *profile = Some(selected);
+        is_new
+    };
+    if use_args.credential.is_some() {
+        return Ok(());
+    }
+    let profile_label = profile.as_deref().unwrap_or("this profile");
+    let (non_github, github) = list_active_credentials_for_use(globals, placement).await?;
+    let mut choices = non_github
+        .iter()
+        .map(|(_, name, kind)| Choice::new(name, kind))
+        .collect::<Vec<_>>();
+    let only_github_index = if is_new_profile && github.is_some() {
+        let index = choices.len();
+        choices.push(Choice::new(
+            "Only GitHub for now",
+            "Create a profile with no other credentials; every profile includes GitHub",
+        ));
+        Some(index)
+    } else {
+        None
+    };
+    if choices.is_empty() {
+        return Err(crate::error_report::with_next_step(
+            anyhow::anyhow!("no active credentials are available in this store"),
+            "cw credentials connect",
+        ));
+    }
+    let index = guided::choose(
+        &format!("Which credential should {profile_label} use?"),
+        &choices,
+    )?;
+    if Some(index) == only_github_index
+        && let Some((github_id, _)) = github
+    {
+        use_args.credential = Some(format!("id:{github_id}"));
+    } else {
+        use_args.credential = Some(format!("id:{}", non_github[index].0));
+    }
+    Ok(())
+}
+
+async fn list_active_credentials_for_use(
+    globals: &Globals,
+    placement: StoragePlacement,
+) -> anyhow::Result<(Vec<(String, String, String)>, Option<(String, String)>)> {
+    let mut non_github = Vec::new();
+    let mut github = None;
+    if placement == StoragePlacement::Local {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut client = connect_local_credential_authority().await?;
+            for record in client.list_credentials().await? {
+                if record.metadata.status != CredentialStatus::Active {
+                    continue;
+                }
+                if record.metadata.provider.as_str() == "github" {
+                    github.get_or_insert_with(|| {
+                        (
+                            record.metadata.id.to_string(),
+                            record.metadata.display_name.clone(),
+                        )
+                    });
+                } else {
+                    let kind = super::credentials::output::kind_label(
+                        record.metadata.provider.as_str(),
+                        super::credentials::output::authentication_kind_label(
+                            record.metadata.authentication_kind,
+                        ),
+                    );
+                    non_github.push((
+                        record.metadata.id.to_string(),
+                        record.metadata.display_name,
+                        kind,
+                    ));
+                }
+            }
+        }
+    } else {
+        let client = platform_client(globals)?;
+        for record in platform_credentials(&client).await? {
+            if record.status != rpc::CredentialStatus::Active {
+                continue;
+            }
+            if record.provider == "github" {
+                github.get_or_insert_with(|| (record.id.clone(), record.name.clone()));
+            } else {
+                let kind = super::credentials::output::CredentialView::cloud(&record)
+                    .map(|view| view.kind_label())
+                    .unwrap_or_else(|_| record.provider.clone());
+                non_github.push((record.id, record.name, kind));
+            }
+        }
+    }
+    Ok((non_github, github))
 }
 
 fn choose_profile(profiles: &[(String, String)]) -> anyhow::Result<String> {
@@ -547,36 +864,21 @@ pub(super) async fn choose_profile_reference(
         .collect::<Vec<_>>();
     choices.push(Choice::new(
         "Set up a profile",
-        "Choose its first provider credential",
+        "Choose a credential, or create a profile with only GitHub",
     ));
     let index = guided::choose("Choose a profile", &choices)?;
     let selector = if let Some((_, selector)) = profiles.get(index) {
         selector.clone()
     } else {
         let mut profile = None;
-        let mut command = CredentialsCommand::Set(CredentialProfileSetArgs {
+        let mut command = CredentialsCommand::Use(CredentialProfileUseArgs {
             profile: String::new(),
-            slot: None,
             credential: None,
             yes: false,
+            output: OutputFormat::Text,
         });
         complete(globals, &mut profile, &mut command, placement, false).await?;
         let selector = profile.clone().context("profile is required")?;
-        if let CredentialsCommand::Set(set) = &command {
-            eprintln!("  Profile       {}", progress::terminal_text(&selector));
-            eprintln!(
-                "  Provider      {}",
-                progress::terminal_text(set.slot.as_deref().unwrap_or_default())
-            );
-            eprintln!(
-                "  Credential    {}",
-                progress::terminal_text(set.credential.as_deref().unwrap_or_default())
-            );
-        }
-        anyhow::ensure!(
-            guided::confirm("Put this credential in the profile?")?,
-            super::credentials::output::refusal::CANCELLED
-        );
         let operation = resolve_credential_operation(profile, command, placement)?;
         execute_credential_operation(globals, operation, placement).await?;
         selector
@@ -605,6 +907,8 @@ mod tests {
             vec!["cw", "credentials", "connect"],
             vec!["cw", "credentials", "generate"],
             vec!["cw", "credentials", "set"],
+            vec!["cw", "credentials", "use"],
+            vec!["cw", "credentials", "--profile", "work", "use"],
         ] {
             let cli = Cli::try_parse_from(argv).unwrap();
             let Command::Credentials(args) = cli.command else {

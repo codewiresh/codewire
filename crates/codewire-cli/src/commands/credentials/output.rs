@@ -1253,6 +1253,52 @@ pub(in crate::commands) fn profile_created(name: &str, credential: &str) -> Stri
     format!("Created profile {name:?} with {credential}")
 }
 
+/// What `use` says when the profile already exists and the credential is GitHub.
+pub(in crate::commands) fn github_profile_already_included(name: &str) -> String {
+    format!("{name:?} already includes GitHub, as every profile does")
+}
+
+/// What `use` says when the profile's entry already holds that credential.
+pub(in crate::commands) fn profile_already_uses(name: &str, credential: &str) -> String {
+    format!("{name:?} already uses {credential}")
+}
+
+/// What `connect github` says when at least one profile already exists in that store.
+pub(in crate::commands) const GITHUB_EVERY_PROFILE_INCLUDES: &str =
+    "Every profile includes your GitHub connection.";
+
+/// Next command after `connect github` when no profile exists yet.
+pub(in crate::commands) fn next_step_after_github_without_profile(
+    placement: super::super::storage_placement::StoragePlacement,
+    saved_name: &str,
+) -> String {
+    let prefix = if placement == super::super::storage_placement::StoragePlacement::Local {
+        "cw credentials --local"
+    } else {
+        "cw credentials"
+    };
+    let name = super::super::platform_commands::shell_word(saved_name);
+    format!("{prefix} --profile PROFILE use {name}")
+}
+
+/// Next command to create an environment with a newly created GitHub-only
+/// profile (omits `--profile` when the profile is the store's default).
+pub(in crate::commands) fn next_step_after_default_profile(
+    placement: super::super::storage_placement::StoragePlacement,
+    profile: &str,
+    is_default: bool,
+) -> String {
+    if is_default {
+        if placement == super::super::storage_placement::StoragePlacement::Local {
+            "cw create --local".to_owned()
+        } else {
+            "cw create".to_owned()
+        }
+    } else {
+        next_step_after_profile_change(placement, Some(profile))
+    }
+}
+
 /// What a `set` into an existing profile says.
 pub(in crate::commands) fn profile_now_holds(name: &str, credential: &str) -> String {
     format!("{credential} is now in profile {name:?}")

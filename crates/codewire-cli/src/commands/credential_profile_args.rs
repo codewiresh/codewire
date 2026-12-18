@@ -8,6 +8,7 @@ pub(crate) enum CredentialProfileCommand {
     List(CredentialListArgs),
     Get(CredentialProfileSelectorArgs),
     Set(CredentialProfileSetArgs),
+    Use(CredentialProfileUseArgs),
     Unset(CredentialProfileSlotArgs),
     Revisions(CredentialProfileSelectorArgs),
     Delete(CredentialProfileDeleteArgs),
@@ -64,6 +65,28 @@ impl CredentialProfileSetArgs {
             yes: false,
         }
     }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct CredentialProfileUseArgs {
+    #[arg(skip)]
+    pub(crate) profile: String,
+    #[arg(value_name = "CREDENTIAL", help = SELECTOR_HELP)]
+    pub(crate) credential: Option<String>,
+    #[arg(
+        short,
+        long,
+        help = "Put a sign-in into the environments that use the profile without asking; needed without a terminal"
+    )]
+    pub(crate) yes: bool,
+    #[arg(
+        short,
+        long,
+        value_enum,
+        default_value_t = OutputFormat::Text,
+        help = "Output format"
+    )]
+    pub(crate) output: OutputFormat,
 }
 
 #[derive(Debug, Args)]

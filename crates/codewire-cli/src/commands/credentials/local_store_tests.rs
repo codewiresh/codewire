@@ -650,5 +650,65 @@ async fn local_profile_edit_reports_stopped_reach_with_owner_wording() {
     );
 }
 
+/// #5480: `--profile P use NAME` on a local GitHub connection creates an empty
+/// profile (which becomes the store's default), and repeating it on an
+/// existing profile changes nothing and exits 0.
+#[tokio::test]
+async fn local_use_github_creates_empty_profile_and_is_idempotent_on_existing() {
+    let (_authority, mut client) = serve(Store::default()).await;
+    let github = client
+        .add_credential(
+            codewire_local_credentials::NewCredential {
+                provider: codewire_access::ProviderId::parse("github").unwrap(),
+                authentication_kind: codewire_access::CredentialAuthKind::OAuth,
+                display_name: "walk-gh".into(),
+                account_hint: Some("octocat".into()),
+                expires_at_unix: None,
+            },
+            ProtectedValue::from_slice(b"ghu_synthetic_token_for_test").unwrap(),
+        )
+        .await
+        .unwrap();
+
+    super::local_profiles::use_profile_entry(
+        &mut client,
+        crate::commands::CredentialProfileUseArgs {
+            profile: "walk-gh-only".into(),
+            credential: Some("walk-gh".into()),
+            yes: false,
+            output: crate::commands::OutputFormat::Text,
+        },
+    )
+    .await
+    .unwrap();
+
+    let profiles = client.list_profiles().await.unwrap();
+    assert_eq!(profiles.len(), 1);
+    let created = &profiles[0];
+    assert_eq!(created.profile.name.as_str(), "walk-gh-only");
+    assert_eq!(created.profile.revision, 1);
+    assert!(created.profile.entries.is_empty());
+    assert!(created.profile.bound_entries.is_empty());
+    assert!(created.is_default);
+
+    // Repeating `use` on the existing profile leaves revision untouched.
+    super::local_profiles::use_profile_entry(
+        &mut client,
+        crate::commands::CredentialProfileUseArgs {
+            profile: "walk-gh-only".into(),
+            credential: Some(format!("id:{}", github.metadata.id)),
+            yes: false,
+            output: crate::commands::OutputFormat::Text,
+        },
+    )
+    .await
+    .unwrap();
+
+    let after = client.list_profiles().await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].profile.revision, 1);
+    assert!(after[0].profile.entries.is_empty());
+}
+
 #[path = "bound_tests.rs"]
 mod bound_tests;
