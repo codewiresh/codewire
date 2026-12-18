@@ -7,6 +7,8 @@
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
 
+use crate::sandbox::template::StandardStorageLayout;
+
 /// Closed lifecycle state of one row in `public.warm_pool_slots`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectSlotState {
@@ -51,6 +53,7 @@ pub struct WarmPoolSlotRow {
     pub runtime_profile: String,
     pub workspace_pvc_name: String,
     pub workspace_pvc_uid: String,
+    pub storage_layout: String,
     pub state: String,
     pub daemon_parked_at: Option<DateTime<Utc>>,
     pub leased_environment_id: Option<String>,
@@ -59,6 +62,11 @@ pub struct WarmPoolSlotRow {
 impl WarmPoolSlotRow {
     pub fn slot_state(&self) -> anyhow::Result<DirectSlotState> {
         DirectSlotState::parse(&self.state)
+    }
+
+    pub fn parsed_storage_layout(&self) -> anyhow::Result<StandardStorageLayout> {
+        StandardStorageLayout::parse(&self.storage_layout)
+            .map_err(|err| anyhow::anyhow!("warm_pool_slots.storage_layout: {err}"))
     }
 }
 
@@ -75,6 +83,7 @@ pub struct NewWarmPoolSlot<'a> {
     pub runtime_profile: &'a str,
     pub workspace_pvc_name: &'a str,
     pub workspace_pvc_uid: &'a str,
+    pub storage_layout: &'a str,
 }
 
 /// Insert a newly created Pod + PVC pair in `'warming'` state.
@@ -83,8 +92,8 @@ pub async fn insert_warming_slot(pool: &PgPool, slot: &NewWarmPoolSlot<'_>) -> a
         r#"INSERT INTO warm_pool_slots
                (pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
                 rollout_family, shape, runtime_profile, workspace_pvc_name,
-                workspace_pvc_uid, state)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'warming')
+                workspace_pvc_uid, storage_layout, state)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'warming')
            ON CONFLICT (pod_uid) DO NOTHING"#,
     )
     .bind(slot.pod_uid)
@@ -98,6 +107,7 @@ pub async fn insert_warming_slot(pool: &PgPool, slot: &NewWarmPoolSlot<'_>) -> a
     .bind(slot.runtime_profile)
     .bind(slot.workspace_pvc_name)
     .bind(slot.workspace_pvc_uid)
+    .bind(slot.storage_layout)
     .execute(pool)
     .await?;
     Ok(())
@@ -205,7 +215,8 @@ pub async fn list_reconciler_slots(
     let rows = sqlx::query_as::<_, WarmPoolSlotRow>(
         r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
                   rollout_family, shape, runtime_profile, workspace_pvc_name,
-                  workspace_pvc_uid, state, daemon_parked_at, leased_environment_id
+                  workspace_pvc_uid, storage_layout, state, daemon_parked_at,
+                  leased_environment_id
              FROM warm_pool_slots
             WHERE namespace = $1
               AND (state IN ('warming', 'ready', 'draining')
@@ -304,8 +315,8 @@ pub async fn lease_ready_slot_in_tx(
             WHERE s.pod_uid = candidate.pod_uid
            RETURNING s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.pool_name,
                      s.pool_revision, s.rollout_family, s.shape, s.runtime_profile,
-                     s.workspace_pvc_name, s.workspace_pvc_uid, s.state,
-                     s.daemon_parked_at, s.leased_environment_id"#,
+                     s.workspace_pvc_name, s.workspace_pvc_uid, s.storage_layout,
+                     s.state, s.daemon_parked_at, s.leased_environment_id"#,
     )
     .bind(shape)
     .bind(runtime_profile)
@@ -327,7 +338,8 @@ pub async fn load_slot_for_environment_in_tx(
     let row = sqlx::query_as::<_, WarmPoolSlotRow>(
         r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
                   rollout_family, shape, runtime_profile, workspace_pvc_name,
-                  workspace_pvc_uid, state, daemon_parked_at, leased_environment_id
+                  workspace_pvc_uid, storage_layout, state, daemon_parked_at,
+                  leased_environment_id
              FROM warm_pool_slots
             WHERE leased_environment_id = $1"#,
     )
@@ -345,7 +357,8 @@ pub async fn load_slot_for_environment(
     let row = sqlx::query_as::<_, WarmPoolSlotRow>(
         r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
                   rollout_family, shape, runtime_profile, workspace_pvc_name,
-                  workspace_pvc_uid, state, daemon_parked_at, leased_environment_id
+                  workspace_pvc_uid, storage_layout, state, daemon_parked_at,
+                  leased_environment_id
              FROM warm_pool_slots
             WHERE leased_environment_id = $1"#,
     )
@@ -368,7 +381,8 @@ pub async fn list_stale_leased_slots(
     let rows = sqlx::query_as::<_, WarmPoolSlotRow>(
         r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
                   rollout_family, shape, runtime_profile, workspace_pvc_name,
-                  workspace_pvc_uid, state, daemon_parked_at, leased_environment_id
+                  workspace_pvc_uid, storage_layout, state, daemon_parked_at,
+                  leased_environment_id
              FROM warm_pool_slots
             WHERE namespace = $1
               AND state = 'leased'
@@ -397,8 +411,8 @@ pub async fn list_destroyed_leased_slots(
     let rows = sqlx::query_as::<_, WarmPoolSlotRow>(
         r#"SELECT s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.pool_name,
                   s.pool_revision, s.rollout_family, s.shape, s.runtime_profile,
-                  s.workspace_pvc_name, s.workspace_pvc_uid, s.state,
-                  s.daemon_parked_at, s.leased_environment_id
+                  s.workspace_pvc_name, s.workspace_pvc_uid, s.storage_layout,
+                  s.state, s.daemon_parked_at, s.leased_environment_id
              FROM warm_pool_slots s
              LEFT JOIN environments e ON e.id = s.leased_environment_id
             WHERE s.namespace = $1

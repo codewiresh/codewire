@@ -415,7 +415,22 @@ fn verify_and_clean_for_direct_keep_strips_stale_trees_and_fails_closed() {
 
     // Fails closed when state.raw is missing.
     assert_eq!(
-        verify_and_clean_for_direct_keep(&engine, &record),
+        verify_and_clean_for_direct_keep(&engine, &record, None),
+        Err("state_disk_unverified")
+    );
+
+    // Raw-block standard Pods verify the block device instead of state.raw.
+    let raw_block_dev = dir.path().join("codewire-workspace.blk");
+    assert_eq!(
+        verify_and_clean_for_direct_keep(&engine, &record, Some(&raw_block_dev)),
+        Err("state_disk_unverified")
+    );
+    fs::write(&raw_block_dev, b"blk").unwrap();
+    verify_and_clean_for_direct_keep(&engine, &record, Some(&raw_block_dev)).unwrap();
+    let symlink_dev = dir.path().join("symlink.blk");
+    std::os::unix::fs::symlink(&raw_block_dev, &symlink_dev).unwrap();
+    assert_eq!(
+        verify_and_clean_for_direct_keep(&engine, &record, Some(&symlink_dev)),
         Err("state_disk_unverified")
     );
 
@@ -451,7 +466,7 @@ fn verify_and_clean_for_direct_keep_strips_stale_trees_and_fails_closed() {
     .unwrap();
 
     // Clean pass strips stale trees and preserves checkpoints/ inode.
-    verify_and_clean_for_direct_keep(&engine, &record).unwrap();
+    verify_and_clean_for_direct_keep(&engine, &record, None).unwrap();
     assert!(!hib_dir.exists());
     assert!(!stale_in.exists());
     assert!(!stale_out.exists());
@@ -460,7 +475,7 @@ fn verify_and_clean_for_direct_keep_strips_stale_trees_and_fails_closed() {
     // Fails closed on unexpected entry in checkpoints/.
     fs::write(ckpts.join("unexpected"), b"bad").unwrap();
     assert_eq!(
-        verify_and_clean_for_direct_keep(&engine, &record),
+        verify_and_clean_for_direct_keep(&engine, &record, None),
         Err("checkpoints_unexpected_entry")
     );
     fs::remove_file(ckpts.join("unexpected")).unwrap();
@@ -472,7 +487,7 @@ fn verify_and_clean_for_direct_keep_strips_stale_trees_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(
-        verify_and_clean_for_direct_keep(&engine, &record),
+        verify_and_clean_for_direct_keep(&engine, &record, None),
         Err("dir_unexpected_entry")
     );
     fs::remove_file(engine.join(SNAPSHOT_CHECKPOINT_DIR_NAME).join("extra")).unwrap();
@@ -482,7 +497,7 @@ fn verify_and_clean_for_direct_keep_strips_stale_trees_and_fails_closed() {
     fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&cfg_path, b"{\"tampered\":true}").unwrap();
     assert_eq!(
-        verify_and_clean_for_direct_keep(&engine, &record),
+        verify_and_clean_for_direct_keep(&engine, &record, None),
         Err("vmm_metadata_digest_mismatch")
     );
 }

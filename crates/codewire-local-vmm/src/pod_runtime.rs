@@ -1350,6 +1350,7 @@ async fn restore_and_wait(
         )
         .with_snapshot_capture(snapshot_capture_context(
             engine_root,
+            &paths.run_directory,
             settings,
             image,
             vmm_sha,
@@ -1558,6 +1559,7 @@ async fn boot_and_wait(
                 )
                 .with_snapshot_capture(snapshot_capture_context(
                     engine_root,
+                    &paths.run_directory,
                     settings,
                     image,
                     vmm_sha,
@@ -1756,12 +1758,14 @@ async fn perform_hibernate(
 
 fn snapshot_capture_context(
     engine_root: &Path,
+    run_directory: &Path,
     settings: &PodSettings,
     image: &AdmittedImage,
     vmm_sha256: String,
 ) -> suspend::SnapshotCaptureContext {
     suspend::SnapshotCaptureContext {
         engine_root: engine_root.to_owned(),
+        run_directory: run_directory.to_owned(),
         settings: settings.clone(),
         image_disk_id: image.image_disk_id().to_owned(),
         build_id: image.build_id_hex().to_owned(),

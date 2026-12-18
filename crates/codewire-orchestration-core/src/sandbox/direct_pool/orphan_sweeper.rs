@@ -176,6 +176,7 @@ mod tests {
             runtime_profile: "standard".to_owned(),
             workspace_pvc_name: format!("cw-dpool-{env_id}-workspace"),
             workspace_pvc_uid: "11111111-1111-1111-1111-111111111111".to_owned(),
+            storage_layout: "filesystem".to_owned(),
             state: "leased".to_owned(),
             daemon_parked_at: None,
             leased_environment_id: Some(env_id.to_owned()),

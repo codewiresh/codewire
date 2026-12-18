@@ -693,6 +693,20 @@ impl SandboxWorkerCfg {
             pools,
         }))
     }
+
+    /// Effective workspace `StorageClass` for newly provisioned `standard`
+    /// pools, OCI cache builders, and blank PVCs: uses
+    /// `standard_block_storage_class` when `standard_storage_layout == Block`,
+    /// otherwise `workspace_storage_class`.
+    pub fn effective_standard_storage_class(&self) -> &str {
+        if self.standard_storage_layout == crate::sandbox::template::StandardStorageLayout::Block
+            && !self.standard_block_storage_class.trim().is_empty()
+        {
+            self.standard_block_storage_class.trim()
+        } else {
+            self.workspace_storage_class.trim()
+        }
+    }
 }
 
 /// Mirrors `parseDERPPort`.

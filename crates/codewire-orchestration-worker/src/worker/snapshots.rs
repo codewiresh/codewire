@@ -608,7 +608,9 @@ async fn capture_raw_locked(
         QuiesceOutcome::Proceed { captured } => captured,
         QuiesceOutcome::TerminalFailure(failure_code) => return Ok(Some(failure_code)),
     };
-    let live_metadata = if source_interception && !source.raw_block {
+    let live_metadata = if source_interception
+        && (!source.raw_block || row.runtime_profile == RUNTIME_PROFILE_STANDARD)
+    {
         captured.as_ref().and_then(|record| {
             let vcpu_count =
                 u8::try_from(standard_vcpus_for_millicores(i64::from(row.cpu_millicores))).ok()?;

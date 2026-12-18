@@ -1516,6 +1516,68 @@ async fn db_live_snapshot_checkpoint_requires_interception_and_host_captured_rec
         "AlreadyExists retry must leave live_checkpoint_record NULL to prevent drift"
     );
     cleanup_source(&pool, &seeded_retry).await;
+
+    // 5. Live `standard` raw-block VM + interception=true + verified_clean=true ->
+    // direct-keep VolumeSnapshot and persisted live_checkpoint_record (#8177).
+    let seeded_blk = seed_source(&pool, "running", "started", "standard", "standard", None).await;
+    attach_live_binding(&pool, &seeded_blk.env_id, Some(true)).await;
+    let mut blk_vol = standard_volume();
+    blk_vol.raw_block = true;
+    let runtime_blk = FakeRuntimeDriver {
+        volume_identity: Some(blk_vol).into(),
+        kept_size: Some("20Gi".to_owned()).into(),
+        ..Default::default()
+    };
+    let mut verified_entry = captured_entry.clone();
+    if let SnapshotRecord::Captured(ref mut rec) = verified_entry.record {
+        rec.verified_clean = true;
+    }
+    let quiescer_blk = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::Accepted,
+        vec![
+            RuntimeLogRecords {
+                pause: vec![running_0],
+                snapshot: vec![],
+            },
+            RuntimeLogRecords {
+                pause: vec![running_0, paused_1],
+                snapshot: vec![verified_entry],
+            },
+        ],
+    );
+    capture_raw_with(
+        &pool,
+        &runtime_blk,
+        quiescer_blk.clone(),
+        RawCaptureOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            snapshot_id: &seeded_blk.snapshot_id,
+            capture_timeout: Duration::from_secs(5),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *runtime_blk.snapshot_calls.lock().unwrap(),
+        vec![
+            format!("direct-keep {} linstor-snap", seeded_blk.snapshot_id),
+            format!("wait {} Kept", seeded_blk.snapshot_id),
+        ]
+    );
+    let stored_blk: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT live_checkpoint_record FROM hosted_snapshots WHERE id = $1")
+            .bind(&seeded_blk.snapshot_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let parsed_blk = stored_blk
+        .as_ref()
+        .and_then(LiveCheckpointMetadata::from_metadata_json)
+        .expect("raw-block standard live snapshot must persist live_checkpoint_record");
+    assert_eq!(parsed_blk.restore_generation, 3);
+    cleanup_source(&pool, &seeded_blk).await;
 }
 
 #[tokio::test]

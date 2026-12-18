@@ -331,6 +331,7 @@ pub(super) async fn receive_and_wait(
         )
         .with_snapshot_capture(snapshot_capture_context(
             engine_root,
+            &paths.run_directory,
             settings,
             image,
             vmm_sha,

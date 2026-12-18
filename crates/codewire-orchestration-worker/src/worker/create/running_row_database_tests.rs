@@ -342,6 +342,7 @@ async fn db_commit_direct_create_tx3_fast_paths_noop_setup_and_defers_real_setup
                     pod_ip: "10.92.0.10".into(),
                     workspace_pvc_name: "cw-dpool-slot-1-workspace".into(),
                     workspace_pvc_uid: pvc_uid,
+                    storage_layout: "filesystem".into(),
                     shape: "1000m-1024mi-20gi".into(),
                     runtime_profile: "standard".into(),
                     pool_name: "cw-dpool".into(),
@@ -576,6 +577,7 @@ async fn db_atomic_insert_claim_and_lease_direct_slot_and_fallback_when_empty() 
                         runtime_profile: &target.runtime_profile,
                         workspace_pvc_name: &format!("{pod_name}-workspace"),
                         workspace_pvc_uid: &pvc_uid,
+                        storage_layout: "filesystem",
                     },
                 )
                 .await?;
@@ -683,8 +685,8 @@ async fn db_atomic_insert_claim_and_lease_direct_slot_and_fallback_when_empty() 
 
         let mut tx_a = db.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO environments(id,org_id,created_by,type,state,desired_state,project_spec) \
-             VALUES ($1,$2,$3,'sandbox','pending','started',$4)",
+            "INSERT INTO environments(id,org_id,created_by,type,state,desired_state,project_spec,storage_layout) \
+             VALUES ($1,$2,$3,'sandbox','pending','started',$4,'block')",
         )
         .bind(env_a)
         .bind(ORGANIZATION)
@@ -696,7 +698,25 @@ async fn db_atomic_insert_claim_and_lease_direct_slot_and_fallback_when_empty() 
             &mut tx_a, &db.pool, &row_a, intent_a, boot_a, &target,
         )
         .await?;
-        ensure!(matches!(leased_a, DirectWarmInsertLease::Leased(_)));
+        let DirectWarmInsertLease::Leased(preleased_a) = leased_a else {
+            anyhow::bail!("expected tx_a to lease the ready filesystem slot");
+        };
+        ensure!(
+            preleased_a.row.storage_layout
+                == codewire_orchestration_core::sandbox::template::StandardStorageLayout::Filesystem
+                && preleased_a.intent.standard_storage_layout
+                    == codewire_orchestration_core::sandbox::template::StandardStorageLayout::Filesystem,
+            "leasing a filesystem slot must propagate filesystem layout to in-memory row and intent"
+        );
+        let db_layout_a: String =
+            sqlx::query_scalar("SELECT storage_layout FROM environments WHERE id = $1")
+                .bind(env_a)
+                .fetch_one(&mut *tx_a)
+                .await?;
+        ensure!(
+            db_layout_a == "filesystem",
+            "leasing a filesystem slot must atomically overwrite environments.storage_layout from 'block' to 'filesystem'"
+        );
 
         // While tx_a still holds the FOR UPDATE SKIP LOCKED row lock, tx_b runs.
         let mut tx_b = db.pool.begin().await?;
@@ -854,6 +874,7 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
                     pod_ip: "10.92.0.70".into(),
                     workspace_pvc_name: "cw-dpool-tx3-1-workspace".into(),
                     workspace_pvc_uid: pvc_uid,
+                    storage_layout: "filesystem".into(),
                     shape: "1000m-1024mi-20gi".into(),
                     runtime_profile: "standard".into(),
                     pool_name: "cw-dpool".into(),

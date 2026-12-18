@@ -34,12 +34,16 @@
 
 use codewire_daemon_proto::{
     POD_RUNTIME_IMAGE_DIGEST_ENV, POD_RUNTIME_IMAGE_DISK_BUILD_ID_ENV,
-    POD_RUNTIME_IMAGE_DISK_ID_ENV, POD_RUNTIME_WORKSPACE_IMAGE_ENV,
+    POD_RUNTIME_IMAGE_DISK_ID_ENV, POD_RUNTIME_STATE_MOUNT_PATH,
+    POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV, POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_PATH,
+    POD_RUNTIME_WORKSPACE_IMAGE_ENV,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::template::{RUNTIME_PROFILE_CONFIDENTIAL, TemplateOpts, render_sandbox_template};
+use super::template::{
+    RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_STANDARD, TemplateOpts, render_sandbox_template,
+};
 use super::{EXTENSIONS_API_VERSION, LABEL_TYPE};
 
 /// Every warm pool and its template carry this prefix, and nothing else does.
@@ -356,7 +360,7 @@ pub fn pool_rollout_family(template_spec: &Value, runtime_profile: &str, epoch: 
     {
         return String::new();
     }
-    let normalized = normalize_spec_for_rollout_family(template_spec);
+    let normalized = normalize_spec_for_rollout_family(template_spec, runtime_profile);
     let payload = serde_json::json!({
         "epoch": epoch,
         "spec": normalized,
@@ -377,8 +381,37 @@ fn strip_image_digest(image: &str) -> &str {
     }
 }
 
-fn normalize_spec_for_rollout_family(template_spec: &Value) -> Value {
+fn normalize_spec_for_rollout_family(template_spec: &Value, runtime_profile: &str) -> Value {
     let mut spec = without_revision_marker(template_spec);
+    let is_standard = runtime_profile == RUNTIME_PROFILE_STANDARD;
+
+    if is_standard
+        && let Some(vcts) = spec
+            .get_mut("volumeClaimTemplates")
+            .and_then(Value::as_array_mut)
+    {
+        for vct in vcts {
+            if vct.pointer("/metadata/name").and_then(Value::as_str) == Some("workspace")
+                && let Some(vct_spec) = vct.get_mut("spec").and_then(Value::as_object_mut)
+            {
+                // Standard Filesystem vs raw Block differ in PVC accessModes,
+                // volumeMode, storageClassName, and hibernate-headroom PVC size
+                // while keeping guest disk sizing pinned in `CODEWIRE_VM_*_DISK_MIB`.
+                // `warm_pool_slots.storage_layout` propagates the leased slot's
+                // exact layout into `environments.storage_layout` atomically (#8177).
+                vct_spec.remove("accessModes");
+                vct_spec.remove("volumeMode");
+                vct_spec.remove("storageClassName");
+                if let Some(requests) = vct_spec
+                    .get_mut("resources")
+                    .and_then(|r| r.get_mut("requests"))
+                    .and_then(Value::as_object_mut)
+                {
+                    requests.remove("storage");
+                }
+            }
+        }
+    }
 
     let Some(pod_spec) = spec.pointer_mut("/podTemplate/spec") else {
         return spec;
@@ -405,6 +438,35 @@ fn normalize_spec_for_rollout_family(template_spec: &Value) -> Value {
                         requests.remove("cpu");
                         requests.remove("memory");
                     }
+                    if is_standard {
+                        if let Some(mounts) = container
+                            .get_mut("volumeMounts")
+                            .and_then(Value::as_array_mut)
+                        {
+                            for mount in mounts {
+                                if mount.get("name").and_then(Value::as_str)
+                                    == Some("runtime-state")
+                                    && mount.get("mountPath").and_then(Value::as_str)
+                                        == Some(POD_RUNTIME_STATE_MOUNT_PATH)
+                                {
+                                    mount["name"] = Value::String("workspace".to_owned());
+                                }
+                            }
+                        }
+                        let is_standard_block_device = container
+                            .get("volumeDevices")
+                            .and_then(Value::as_array)
+                            .is_some_and(|devices| {
+                                devices.len() == 1
+                                    && devices[0].get("name").and_then(Value::as_str)
+                                        == Some("workspace")
+                                    && devices[0].get("devicePath").and_then(Value::as_str)
+                                        == Some(POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_PATH)
+                            });
+                        if is_standard_block_device && let Some(obj) = container.as_object_mut() {
+                            obj.remove("volumeDevices");
+                        }
+                    }
                     if let Some(env) = container.get_mut("env").and_then(Value::as_array_mut) {
                         let is_image_disk = env
                             .iter()
@@ -416,6 +478,8 @@ fn normalize_spec_for_rollout_family(template_spec: &Value) -> Value {
                                     if name == POD_RUNTIME_IMAGE_DISK_ID_ENV
                                         || name == POD_RUNTIME_IMAGE_DISK_BUILD_ID_ENV
                                         || name == POD_RUNTIME_IMAGE_DIGEST_ENV
+                                        || (is_standard
+                                            && name == POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV)
                             )
                         });
                         if is_image_disk {
@@ -434,8 +498,12 @@ fn normalize_spec_for_rollout_family(template_spec: &Value) -> Value {
         }
     }
 
-    // Strip @sha256:... digest on the published workspace `image-disk` volume.
+    // Strip @sha256:... digest on the published workspace `image-disk` volume,
+    // and strip the Block-only `runtime-state` emptyDir volume on `standard`.
     if let Some(volumes) = pod_spec.get_mut("volumes").and_then(Value::as_array_mut) {
+        if is_standard {
+            volumes.retain(|v| v.get("name").and_then(Value::as_str) != Some("runtime-state"));
+        }
         for volume in volumes {
             if volume.get("name").and_then(Value::as_str) == Some("image-disk")
                 && let Some(reference) = volume.pointer("/image/reference").and_then(Value::as_str)

@@ -333,7 +333,12 @@ pub async fn try_direct_warm_create(
     else {
         return Ok(None);
     };
-    execute_leased_direct_warm_create(ctx, kube, runtime, authority, env, intent, leased, None)
+    let leased_layout = leased.slot.parsed_storage_layout()?;
+    let mut env = env.clone();
+    env.storage_layout = leased_layout;
+    let mut intent = intent.clone();
+    intent.standard_storage_layout = leased_layout;
+    execute_leased_direct_warm_create(ctx, kube, runtime, authority, &env, &intent, leased, None)
         .await
 }
 
@@ -586,7 +591,13 @@ async fn lease_or_resume_direct_slot(
     let claim_elapsed = started.elapsed();
     let claim_meta = elapsed_meta(claim_elapsed);
     let updated: i64 = sqlx::query_scalar(
-        r#"WITH backend_upd AS (
+        r#"WITH env_upd AS (
+               UPDATE environments
+                  SET storage_layout = $12
+                WHERE id = $7
+               RETURNING id
+           ),
+           backend_upd AS (
                UPDATE sandbox_environment_backend
                   SET sandbox_claim_name = $1,
                       sandbox_claim_uid = $2,
@@ -594,7 +605,7 @@ async fn lease_or_resume_direct_slot(
                       pod_ip = $4,
                       workspace_pvc_name = $5,
                       workspace_pvc_uid = $6
-                WHERE environment_id = $7
+                WHERE environment_id IN (SELECT id FROM env_upd)
                RETURNING environment_id
            ),
            log_ins AS (
@@ -624,6 +635,7 @@ async fn lease_or_resume_direct_slot(
     .bind(claim_meta)
     .bind(uuid::Uuid::new_v4().simple().to_string())
     .bind(ACCESS_READY_STARTED_MESSAGE)
+    .bind(&slot.storage_layout)
     .fetch_one(&mut *tx)
     .await?;
     anyhow::ensure!(

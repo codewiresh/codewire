@@ -96,8 +96,8 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                 WHERE s.pod_uid = slot_candidate.pod_uid
                RETURNING s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.pool_name,
                          s.pool_revision, s.rollout_family, s.shape, s.runtime_profile,
-                         s.workspace_pvc_name, s.workspace_pvc_uid, s.state,
-                         s.daemon_parked_at, s.leased_environment_id
+                         s.workspace_pvc_name, s.workspace_pvc_uid, s.storage_layout,
+                         s.state, s.daemon_parked_at, s.leased_environment_id
            ),
            env_ins AS (
                INSERT INTO environments
@@ -114,7 +114,8 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
                       CASE WHEN $12::int IS NOT NULL THEN NOW() + make_interval(secs => $12::int) END,
                       $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
-                      $25, $26, $27, $28, $29, $48, $49, $51, $52,
+                      $25, $26, $27, $28, $29, $48, $49, $51,
+                      COALESCE((SELECT storage_layout FROM leased_slot), $52),
                       CASE WHEN EXISTS (SELECT 1 FROM leased_slot) THEN 'creating' ELSE 'pending' END,
                       CASE WHEN EXISTS (SELECT 1 FROM leased_slot) THEN 1 ELSE 0 END
                  FROM name_free
@@ -198,6 +199,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                   s.runtime_profile AS slot_runtime_profile,
                   s.workspace_pvc_name AS slot_workspace_pvc_name,
                   s.workspace_pvc_uid AS slot_workspace_pvc_uid,
+                  s.storage_layout AS slot_storage_layout,
                   s.state AS slot_state,
                   s.daemon_parked_at AS slot_daemon_parked_at,
                   s.leased_environment_id AS slot_leased_environment_id,
@@ -294,6 +296,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
             runtime_profile: row.try_get("slot_runtime_profile")?,
             workspace_pvc_name: row.try_get("slot_workspace_pvc_name")?,
             workspace_pvc_uid: row.try_get("slot_workspace_pvc_uid")?,
+            storage_layout: row.try_get("slot_storage_layout")?,
             state: row.try_get("slot_state")?,
             daemon_parked_at: row.try_get("slot_daemon_parked_at")?,
             leased_environment_id: row.try_get("slot_leased_environment_id")?,

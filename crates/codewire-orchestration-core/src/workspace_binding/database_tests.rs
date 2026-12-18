@@ -460,6 +460,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
                     runtime_profile: profile,
                     workspace_pvc_name: pvc,
                     workspace_pvc_uid: pvc_uid,
+                    storage_layout: "filesystem",
                 },
             )
             .await?;
@@ -598,6 +599,11 @@ async fn db_warm_pool_rollout_family_fallback_and_immutability() -> Result<()> {
                     runtime_profile: profile,
                     workspace_pvc_name: pvc,
                     workspace_pvc_uid: pvc_uid,
+                    storage_layout: if rev == new_rev {
+                        "block"
+                    } else {
+                        "filesystem"
+                    },
                 },
             )
             .await?;
@@ -696,6 +702,10 @@ async fn db_warm_pool_rollout_family_fallback_and_immutability() -> Result<()> {
             first.as_ref().map(|s| s.pod_uid.as_str()) == Some(uid_new_exact),
             "exact pool_revision slot must be preferred over N-1 rollout_family slot"
         );
+        ensure!(
+            first.as_ref().map(|s| s.storage_layout.as_str()) == Some("block"),
+            "exact new_rev slot must return its recorded block storage_layout"
+        );
 
         // 2. With 0 exact new_rev slots left, has_ready_parked_slot + lease_ready_slot_in_tx
         //    MUST fall back to the compatible N-1 family_a slot.
@@ -711,6 +721,10 @@ async fn db_warm_pool_rollout_family_fallback_and_immutability() -> Result<()> {
         ensure!(
             second.as_ref().map(|s| s.pod_uid.as_str()) == Some(uid_old_compat),
             "compatible N-1 slot must be leased when 0 exact-revision slots remain"
+        );
+        ensure!(
+            second.as_ref().map(|s| s.storage_layout.as_str()) == Some("filesystem"),
+            "N-1 fallback slot must return its recorded filesystem storage_layout"
         );
 
         // 3. Remaining old slots (family_b and strict "") must NOT satisfy family_a or strict "".
@@ -983,6 +997,7 @@ async fn db_list_destroyed_leased_slots_decodes_rollout_family() -> Result<()> {
                     runtime_profile: "standard",
                     workspace_pvc_name: pvc,
                     workspace_pvc_uid: pvc_uid,
+                    storage_layout: "filesystem",
                 },
             )
             .await?;

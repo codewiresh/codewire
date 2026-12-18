@@ -187,7 +187,8 @@ async fn capture_raw_locked(
     let source = runtime
         .volume(opts.placement, &workspace_pvc_anchor(&backend))
         .await?;
-    if source.raw_block {
+    if source.raw_block && row.runtime_profile != crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+    {
         return Ok(Some(FAILURE_NOT_FORKABLE.to_owned()));
     }
     let pod_namespace = if backend.namespace.trim().is_empty() {

@@ -1323,6 +1323,36 @@ fn pool_rollout_family_matches_rendered_standard_template_across_digest_and_shar
         "cpu_sharing / memory_sharing ratio tuning must preserve rollout_family"
     );
 
+    // 2b. Flipping Filesystem -> Block (linstor-local -> linstor-standard-block)
+    // changes pool_revision while preserving rollout_family so #7979
+    // surge-before-drain avoids a warm-pool blackout (#8177).
+    let block_pool = render(&TemplateOpts {
+        standard_storage_layout: crate::sandbox::template::StandardStorageLayout::Block,
+        workspace_storage_class: "linstor-standard-block".into(),
+        ..base_opts.clone()
+    });
+    assert_ne!(base_pool.revision, block_pool.revision);
+    assert_eq!(
+        fam_base,
+        pool_rollout_family(&block_pool.template["spec"], RUNTIME_PROFILE_STANDARD, "v1"),
+        "Filesystem -> Block cutover must preserve rollout_family for surge-before-drain"
+    );
+    let bigger_disk_block = render(&TemplateOpts {
+        disk_gib: 200,
+        standard_storage_layout: crate::sandbox::template::StandardStorageLayout::Block,
+        workspace_storage_class: "linstor-standard-block".into(),
+        ..base_opts.clone()
+    });
+    assert_ne!(
+        fam_base,
+        pool_rollout_family(
+            &bigger_disk_block.template["spec"],
+            RUNTIME_PROFILE_STANDARD,
+            "v1"
+        ),
+        "distinct disk_gib must remain distinct rollout_family even on Block layout"
+    );
+
     // 3. Shape change, prewarm_browser change, and epoch bump MUST still separate families.
     let smaller_shape = render(&TemplateOpts {
         memory_mib: 4096,

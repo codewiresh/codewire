@@ -32,6 +32,11 @@ pub const HIBERNATE_BUNDLE_MAGIC: [u8; 8] = *b"CWBNDL1\0";
 /// SIGTERM hibernating a raw Block PVC Pod (#8023, Guardrail #4).
 pub const RAM_BLOB_UPLOAD_GRANT_FILE_NAME: &str = "ram-blob-upload.json";
 pub const RAM_BLOB_UPLOAD_GRANT_FILE_ENV: &str = "CODEWIRE_RAM_BLOB_UPLOAD_GRANT_FILE";
+/// Host-only one-shot upload grant filename placed under `run_directory` before
+/// capturing a live `vm.snapshot` checkpoint on a raw Block PVC Pod (#8177).
+pub const RAM_BLOB_SNAPSHOT_UPLOAD_GRANT_FILE_NAME: &str = "ram-blob-snapshot-upload.json";
+pub const RAM_BLOB_SNAPSHOT_UPLOAD_GRANT_FILE_ENV: &str =
+    "CODEWIRE_RAM_BLOB_SNAPSHOT_UPLOAD_GRANT_FILE";
 pub const RAM_BLOB_DOWNLOAD_URL_ENV: &str = "CODEWIRE_RAM_BLOB_DOWNLOAD_URL";
 pub const RAM_BLOB_DEK_B64_ENV: &str = "CODEWIRE_RAM_BLOB_DEK_B64";
 pub const RAM_BLOB_ORG_ID_ENV: &str = "CODEWIRE_RAM_BLOB_ORG_ID";
@@ -730,21 +735,67 @@ const BUNDLE_CONFIG_ENTRY: &str = "checkpoints/in/config.json";
 const BUNDLE_STATE_ENTRY: &str = "checkpoints/in/state.json";
 const BUNDLE_MEMORY_ENTRY: &str = "checkpoints/in/memory-ranges";
 
-fn bundle_entries(engine_root: &Path) -> [(&'static str, std::path::PathBuf, u32); 4] {
-    let ckpt_in =
-        super::hibernate::vm_checkpoints_dir(engine_root).join(crate::state::CHECKPOINT_IN);
-    [
-        (
-            BUNDLE_RECORD_ENTRY,
-            engine_root
-                .join(super::hibernate::HIBERNATE_DIR_NAME)
-                .join(super::hibernate::RECORD_FILE_NAME),
-            0o600,
-        ),
-        (BUNDLE_CONFIG_ENTRY, ckpt_in.join("config.json"), 0o400),
-        (BUNDLE_STATE_ENTRY, ckpt_in.join("state.json"), 0o400),
-        (BUNDLE_MEMORY_ENTRY, ckpt_in.join("memory-ranges"), 0o400),
-    ]
+const SNAPSHOT_BUNDLE_RECORD_ENTRY: &str = "snapshot-checkpoint/record.json";
+const SNAPSHOT_BUNDLE_CONFIG_ENTRY: &str = "checkpoints/snapshot/config.json";
+const SNAPSHOT_BUNDLE_STATE_ENTRY: &str = "checkpoints/snapshot/state.json";
+const SNAPSHOT_BUNDLE_MEMORY_ENTRY: &str = "checkpoints/snapshot/memory-ranges";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BundleKind {
+    Hibernate,
+    Snapshot,
+}
+
+fn bundle_entries(
+    engine_root: &Path,
+    kind: BundleKind,
+) -> [(&'static str, std::path::PathBuf, u32); 4] {
+    match kind {
+        BundleKind::Hibernate => {
+            let ckpt_in =
+                super::hibernate::vm_checkpoints_dir(engine_root).join(crate::state::CHECKPOINT_IN);
+            [
+                (
+                    BUNDLE_RECORD_ENTRY,
+                    engine_root
+                        .join(super::hibernate::HIBERNATE_DIR_NAME)
+                        .join(super::hibernate::RECORD_FILE_NAME),
+                    0o600,
+                ),
+                (BUNDLE_CONFIG_ENTRY, ckpt_in.join("config.json"), 0o400),
+                (BUNDLE_STATE_ENTRY, ckpt_in.join("state.json"), 0o400),
+                (BUNDLE_MEMORY_ENTRY, ckpt_in.join("memory-ranges"), 0o400),
+            ]
+        }
+        BundleKind::Snapshot => {
+            let ckpt_snap = super::hibernate::vm_checkpoints_dir(engine_root)
+                .join(crate::state::CHECKPOINT_SNAPSHOT);
+            [
+                (
+                    SNAPSHOT_BUNDLE_RECORD_ENTRY,
+                    engine_root
+                        .join(super::snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+                        .join(super::hibernate::RECORD_FILE_NAME),
+                    0o600,
+                ),
+                (
+                    SNAPSHOT_BUNDLE_CONFIG_ENTRY,
+                    ckpt_snap.join("config.json"),
+                    0o400,
+                ),
+                (
+                    SNAPSHOT_BUNDLE_STATE_ENTRY,
+                    ckpt_snap.join("state.json"),
+                    0o400,
+                ),
+                (
+                    SNAPSHOT_BUNDLE_MEMORY_ENTRY,
+                    ckpt_snap.join("memory-ranges"),
+                    0o400,
+                ),
+            ]
+        }
+    }
 }
 
 struct BundleReader {
@@ -754,9 +805,9 @@ struct BundleReader {
 }
 
 impl BundleReader {
-    fn open(engine_root: &Path) -> io::Result<Self> {
+    fn open(engine_root: &Path, kind: BundleKind) -> io::Result<Self> {
         let mut entries = std::collections::VecDeque::new();
-        for (name, path, _) in bundle_entries(engine_root) {
+        for (name, path, _) in bundle_entries(engine_root, kind) {
             let file = std::fs::File::open(&path)?;
             let len = file.metadata()?.len();
             let mut prefix = Vec::with_capacity(2 + name.len() + 8);
@@ -822,6 +873,25 @@ pub async fn upload_hibernate_bundle(
     engine_root: &Path,
     grant: &RamBlobUploadGrant,
 ) -> Result<RamBlobTransferStats, RamBlobError> {
+    upload_bundle(engine_root, grant, BundleKind::Hibernate).await
+}
+
+/// Streams the 4 live-snapshot checkpoint files (`snapshot-checkpoint/record.json`
+/// and `checkpoints/snapshot/{config.json,state.json,memory-ranges}`) directly
+/// through chunked AES-256-GCM into the single-object presigned R2 `PUT` URL
+/// for raw Block PVC live snapshots (#8177).
+pub async fn upload_snapshot_bundle(
+    engine_root: &Path,
+    grant: &RamBlobUploadGrant,
+) -> Result<RamBlobTransferStats, RamBlobError> {
+    upload_bundle(engine_root, grant, BundleKind::Snapshot).await
+}
+
+async fn upload_bundle(
+    engine_root: &Path,
+    grant: &RamBlobUploadGrant,
+    kind: BundleKind,
+) -> Result<RamBlobTransferStats, RamBlobError> {
     validate_presigned_url(&grant.presigned_put_url)?;
     let engine_root = engine_root.to_owned();
     let dek_copy = grant.dek.clone();
@@ -830,7 +900,7 @@ pub async fn upload_hibernate_bundle(
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, io::Error>>(4);
     let encrypt_task = tokio::task::spawn_blocking(move || {
-        let mut src = BundleReader::open(&engine_root)?;
+        let mut src = BundleReader::open(&engine_root, kind)?;
         let mut sink = ChannelWriter::new(tx);
         encrypt_ram_stream(
             &mut src,
@@ -916,7 +986,8 @@ fn unpack_hibernate_bundle_file(
         ));
     }
 
-    let entries = bundle_entries(engine_root);
+    let mut kind: Option<BundleKind> = None;
+    let mut entries: Option<[(&'static str, std::path::PathBuf, u32); 4]> = None;
     let mut seen = [false; 4];
     let mut copy_buf = vec![0u8; 64 * 1024];
 
@@ -940,7 +1011,25 @@ fn unpack_hibernate_bundle_file(
             .map_err(|_| RamBlobError::TruncatedStream)?;
         let mut remaining = u64::from_be_bytes(len_buf);
 
-        let Some(slot) = entries.iter().position(|(allowed, _, _)| *allowed == name) else {
+        let active_entries = match entries.as_ref() {
+            Some(existing) => existing,
+            None => {
+                let detected = if name.starts_with("snapshot-checkpoint/")
+                    || name.starts_with("checkpoints/snapshot/")
+                {
+                    BundleKind::Snapshot
+                } else {
+                    BundleKind::Hibernate
+                };
+                kind = Some(detected);
+                entries.insert(bundle_entries(engine_root, detected))
+            }
+        };
+
+        let Some(slot) = active_entries
+            .iter()
+            .position(|(allowed, _, _)| *allowed == name)
+        else {
             return Err(RamBlobError::InvalidHeader(
                 "unexpected hibernate bundle entry",
             ));
@@ -952,7 +1041,7 @@ fn unpack_hibernate_bundle_file(
         }
         seen[slot] = true;
 
-        let (_, dst_path, mode) = &entries[slot];
+        let (_, dst_path, mode) = &active_entries[slot];
         if let Some(parent) = dst_path.parent() {
             std::fs::DirBuilder::new()
                 .recursive(true)
@@ -976,11 +1065,18 @@ fn unpack_hibernate_bundle_file(
         dst.sync_all()?;
     }
 
-    let record_bytes = std::fs::read(&entries[0].1)?;
+    let active_entries = entries
+        .as_ref()
+        .ok_or(RamBlobError::InvalidHeader("empty checkpoint bundle"))?;
+    let record_bytes = std::fs::read(&active_entries[0].1)?;
     let record: super::hibernate::HibernateRecord = serde_json::from_slice(&record_bytes)
         .map_err(|_| RamBlobError::InvalidHeader("invalid hibernate record in bundle"))?;
+    let gen_dir = match kind.unwrap_or(BundleKind::Hibernate) {
+        BundleKind::Hibernate => super::hibernate::HIBERNATE_DIR_NAME,
+        BundleKind::Snapshot => super::snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME,
+    };
     let gen_path = engine_root
-        .join(super::hibernate::HIBERNATE_DIR_NAME)
+        .join(gen_dir)
         .join(super::hibernate::GENERATION_FILE_NAME);
     let mut gen_file = std::fs::OpenOptions::new()
         .write(true)
@@ -1456,6 +1552,130 @@ mod tests {
             )
             .unwrap(),
             vec![0x7a_u8; 4096]
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_bundle_upload_and_download_round_trips_snapshot_checkpoint() {
+        use std::sync::{Arc, Mutex};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let captured_put = Arc::clone(&captured);
+        Mock::given(method("PUT"))
+            .and(path("/snapshot-bundle"))
+            .respond_with(move |req: &Request| {
+                *captured_put.lock().unwrap() = req.body.clone();
+                ResponseTemplate::new(200)
+            })
+            .mount(&server)
+            .await;
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let snap_dir = src_dir
+            .path()
+            .join(super::super::snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME);
+        let ckpt_snap = super::super::hibernate::vm_checkpoints_dir(src_dir.path())
+            .join(crate::state::CHECKPOINT_SNAPSHOT);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::create_dir_all(&ckpt_snap).unwrap();
+        let record = super::super::hibernate::HibernateRecord {
+            schema_version: 1,
+            restore_generation: 11,
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_generation: 2,
+            config_sha256: "a".repeat(64),
+            state_sha256: "b".repeat(64),
+            setup_disk_bytes: None,
+            cw_runtime_catalog_generation: None,
+            daemon_vsock_port: 7777,
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: "sha256:5678".to_owned(),
+            workspace_image: "ghcr.io/codewiresh/workspace:1".to_owned(),
+            image_disk_id: "img-1".to_owned(),
+            build_id: "build-1".to_owned(),
+            vcpus: 2,
+            memory_mib: 2048,
+            egress_mode: "broker".to_owned(),
+            docker: false,
+            unified_disk: true,
+            memory_bytes: 2048,
+        };
+        std::fs::write(
+            snap_dir.join(super::super::hibernate::RECORD_FILE_NAME),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(ckpt_snap.join("config.json"), b"{\"vcpus\":2}").unwrap();
+        std::fs::write(ckpt_snap.join("state.json"), b"{\"state\":\"snap\"}").unwrap();
+        std::fs::write(ckpt_snap.join("memory-ranges"), vec![0x5c_u8; 2048]).unwrap();
+
+        let dek = generate_ephemeral_dek();
+        let aad = sample_aad();
+        let upload_grant = RamBlobUploadGrant {
+            presigned_put_url: url::Url::parse(&format!(
+                "{}/snapshot-bundle?X-Amz-Signature=put",
+                server.uri()
+            ))
+            .unwrap(),
+            dek: dek.clone(),
+            wrapped_dek: "vault:v1:snap-bundle-dek".to_owned(),
+            aad: aad.clone(),
+        };
+        let put_stats = upload_snapshot_bundle(src_dir.path(), &upload_grant)
+            .await
+            .expect("snapshot bundle upload");
+        assert!(put_stats.plaintext_bytes > 2048);
+
+        let stored = captured.lock().unwrap().clone();
+        Mock::given(method("GET"))
+            .and(path("/snapshot-bundle"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(stored))
+            .mount(&server)
+            .await;
+
+        let dst_dir = tempfile::tempdir().unwrap();
+        let download_grant = RamBlobDownloadGrant {
+            presigned_get_url: url::Url::parse(&format!(
+                "{}/snapshot-bundle?X-Amz-Signature=get",
+                server.uri()
+            ))
+            .unwrap(),
+            dek,
+            aad,
+        };
+        let (header, _) = download_hibernate_bundle(dst_dir.path(), &download_grant)
+            .await
+            .expect("snapshot bundle download");
+        assert_eq!(header.wrapped_dek, "vault:v1:snap-bundle-dek");
+        assert_eq!(
+            std::fs::read_to_string(
+                dst_dir
+                    .path()
+                    .join(super::super::snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+                    .join(super::super::hibernate::GENERATION_FILE_NAME)
+            )
+            .unwrap()
+            .trim(),
+            "11"
+        );
+        assert_eq!(
+            std::fs::read(
+                super::super::hibernate::vm_checkpoints_dir(dst_dir.path())
+                    .join(crate::state::CHECKPOINT_SNAPSHOT)
+                    .join("memory-ranges")
+            )
+            .unwrap(),
+            vec![0x5c_u8; 2048]
+        );
+        assert!(
+            !dst_dir
+                .path()
+                .join(super::super::hibernate::HIBERNATE_DIR_NAME)
+                .exists(),
+            "snapshot bundle must unpack into snapshot-checkpoint/, not hibernate/"
         );
     }
 }

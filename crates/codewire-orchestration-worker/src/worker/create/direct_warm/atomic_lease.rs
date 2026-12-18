@@ -112,10 +112,13 @@ impl DirectWarmPreleasePlan {
             !slot.namespace.trim().is_empty(),
             "leased direct warm-Pod slot missing namespace"
         );
+        let leased_layout = slot.parsed_storage_layout()?;
         super::record_rollout_fallback_lease_if_stale(&self.target, &slot, &self.row.id);
         let claim_elapsed = started.elapsed();
         let authority = ActivityAuthority::from_inline_claimed(pool, &self.row.id, &self.run_id, 1);
         self.row.state = "creating".to_owned();
+        self.row.storage_layout = leased_layout;
+        self.intent.standard_storage_layout = leased_layout;
         Ok(PreLeasedDirectSlot {
             authority,
             row: self.row,
@@ -302,7 +305,8 @@ pub(crate) async fn claim_and_lease_direct_slot_for_target_in_tx(
                UPDATE environments
                   SET environment_operation_generation = $2,
                       state = 'creating',
-                      state_changed_at = NOW()
+                      state_changed_at = NOW(),
+                      storage_layout = $20
                 WHERE id IN (SELECT id FROM locked)
                RETURNING id
            ),
@@ -371,6 +375,7 @@ pub(crate) async fn claim_and_lease_direct_slot_for_target_in_tx(
     .bind(uuid::Uuid::new_v4().simple().to_string())
     .bind(ACCESS_READY_STARTED_MESSAGE)
     .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&slot.storage_layout)
     .fetch_one(&mut **tx)
     .await?;
     anyhow::ensure!(
@@ -378,9 +383,13 @@ pub(crate) async fn claim_and_lease_direct_slot_for_target_in_tx(
         "environment row missing or ineligible during atomic direct warm claim+lease"
     );
 
+    let leased_layout = slot.parsed_storage_layout()?;
     let authority = ActivityAuthority::from_inline_claimed(pool, &row.id, &run_id, generation);
     let mut creating_row = row.clone();
     creating_row.state = "creating".to_owned();
+    creating_row.storage_layout = leased_layout;
+    let mut intent = intent;
+    intent.standard_storage_layout = leased_layout;
     Ok(DirectWarmInsertLease::Leased(Box::new(
         PreLeasedDirectSlot {
             authority,

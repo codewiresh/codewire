@@ -185,6 +185,7 @@ type SnapshotLineSink = Box<dyn Fn(&str) + Send + Sync>;
 /// checkpoint while the VM stays paused (#7242).
 pub(super) struct SnapshotCaptureContext {
     pub(super) engine_root: PathBuf,
+    pub(super) run_directory: PathBuf,
     pub(super) settings: PodSettings,
     pub(super) image_disk_id: String,
     pub(super) build_id: String,
@@ -534,6 +535,7 @@ impl<V: PausableVm> Suspender<V> {
                             match snapshot_checkpoint::verify_and_clean_for_direct_keep(
                                 &ctx.engine_root,
                                 &record,
+                                ctx.settings.workspace_block_device.as_deref(),
                             ) {
                                 Ok(()) => true,
                                 Err(reason) => {
@@ -543,10 +545,70 @@ impl<V: PausableVm> Suspender<V> {
                                     false
                                 }
                             };
-                        (ctx.emit_line)(&snapshot_checkpoint::format_captured_line(
-                            &record,
-                            verified_clean,
-                        ));
+                        // Raw Block PVCs keep `/state` on an ephemeral emptyDir, so
+                        // live memory checkpoints MUST be uploaded off-disk via a
+                        // one-shot presigned R2 RAM blob grant before emitting
+                        // `captured`; otherwise fail closed to disk-only (#8177).
+                        let raw_block_upload_err = if ctx.settings.workspace_block_device.is_some()
+                        {
+                            let grant_path = std::env::var_os(
+                                super::ram_blob::RAM_BLOB_SNAPSHOT_UPLOAD_GRANT_FILE_ENV,
+                            )
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(|| {
+                                ctx.run_directory
+                                    .join(super::ram_blob::RAM_BLOB_SNAPSHOT_UPLOAD_GRANT_FILE_NAME)
+                            });
+                            match super::ram_blob::RamBlobUploadGrant::consume_from_file(
+                                &grant_path,
+                            ) {
+                                Ok(grant) => {
+                                    match super::ram_blob::upload_snapshot_bundle(
+                                        &ctx.engine_root,
+                                        &grant,
+                                    )
+                                    .await
+                                    {
+                                        Ok(stats) => {
+                                            eprintln!(
+                                                "standard runtime: uploaded encrypted R2 live snapshot RAM blob ({} plaintext bytes -> {} ciphertext bytes in {} chunks)",
+                                                stats.plaintext_bytes,
+                                                stats.ciphertext_bytes,
+                                                stats.chunk_count
+                                            );
+                                            None
+                                        }
+                                        Err(error) => {
+                                            eprintln!(
+                                                "standard runtime: encrypted R2 live snapshot RAM blob upload failed: {error}"
+                                            );
+                                            Some("ram-blob-upload-failed")
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    eprintln!(
+                                        "standard runtime: raw-block live snapshot missing upload grant at {}; failing closed to disk-only",
+                                        grant_path.display()
+                                    );
+                                    Some("ram-blob-upload-grant-missing")
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = raw_block_upload_err {
+                            snapshot_checkpoint::clear_snapshot_artifacts(&ctx.engine_root);
+                            self.vm.clear_snapshot_files();
+                            (ctx.emit_line)(&snapshot_checkpoint::format_capture_failed_line(
+                                reason,
+                            ));
+                        } else {
+                            (ctx.emit_line)(&snapshot_checkpoint::format_captured_line(
+                                &record,
+                                verified_clean,
+                            ));
+                        }
                     }
                     Err(error) => {
                         eprintln!(

@@ -42,7 +42,9 @@ use super::{
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::kubernetes::warm_pools::deterministic_jitter;
 use crate::sandbox::LABEL_TYPE;
-use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, render_sandbox_template};
+use crate::sandbox::template::{
+    RUNTIME_PROFILE_STANDARD, StandardStorageLayout, render_sandbox_template,
+};
 use crate::sandbox::warm_pool::WorkspaceShape;
 use crate::worker_config::SandboxWorkerCfg;
 
@@ -353,11 +355,31 @@ pub fn render_oci_cache_build_objects(
         memory_mib: 2048,
         disk_gib: i64::from(size_gib),
     };
+    let block_layout = cfg.standard_storage_layout == StandardStorageLayout::Block
+        && !storage_class.trim().is_empty()
+        && storage_class.trim() == cfg.standard_block_storage_class.trim();
     let mut opts = render_cfg.pool_for_profile(shape, Some(RUNTIME_PROFILE_STANDARD))?;
     opts.image = canonical_image.to_owned();
+    opts.standard_storage_layout = if block_layout {
+        StandardStorageLayout::Block
+    } else {
+        StandardStorageLayout::Filesystem
+    };
     opts.workspace_storage_class = storage_class.to_owned();
     let template = render_sandbox_template(namespace, &opts);
 
+    let mut pvc_spec = json!({
+        "accessModes": [if block_layout { "ReadWriteMany" } else { "ReadWriteOnce" }],
+        "storageClassName": storage_class,
+        "resources": {
+            "requests": {
+                "storage": format!("{size_gib}Gi"),
+            },
+        },
+    });
+    if block_layout {
+        pvc_spec["volumeMode"] = json!("Block");
+    }
     let pvc_json = json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
@@ -370,15 +392,7 @@ pub fn render_oci_cache_build_objects(
                 OCI_CACHE_KEY_LABEL: cache_key,
             },
         },
-        "spec": {
-            "accessModes": ["ReadWriteOnce"],
-            "storageClassName": storage_class,
-            "resources": {
-                "requests": {
-                    "storage": format!("{size_gib}Gi"),
-                },
-            },
-        },
+        "spec": pvc_spec,
     });
     let pvc: PersistentVolumeClaim = serde_json::from_value(pvc_json)
         .map_err(|err| anyhow::anyhow!("deserialize oci cache build PVC {pvc_name}: {err}"))?;
@@ -581,12 +595,13 @@ pub async fn reconcile_oci_image_cache(
     let now = Utc::now();
 
     // 1. Seed configured public images when not draining.
-    if !draining {
+    let storage_class = cfg.effective_standard_storage_class();
+    if !draining && !storage_class.is_empty() {
         for canonical in &cache_cfg.seed_images {
             record_oci_cache_demand(
                 pool,
                 namespace,
-                &cfg.workspace_storage_class,
+                storage_class,
                 cache_cfg.size_gib,
                 canonical,
             )
@@ -1137,6 +1152,121 @@ mod tests {
             labels.get(OCI_CACHE_KEY_LABEL).map(String::as_str),
             Some(key)
         );
+    }
+
+    #[test]
+    fn render_oci_cache_build_objects_is_layout_aware_for_block_and_filesystem() {
+        let mut cfg = SandboxWorkerCfg {
+            pod_namespace: "prod".to_owned(),
+            coordinator_url: "https://coord.example.com".to_owned(),
+            workspace_storage_class: "linstor-local".to_owned(),
+            standard_block_storage_class: "linstor-standard-block".to_owned(),
+            standard_storage_layout: StandardStorageLayout::Block,
+            hosted_egress: crate::egress::own_mode::HostedEgress::on(
+                crate::sandbox::template::HostedEgressTemplate {
+                    stream_addr: "10.96.0.10:8089".to_owned(),
+                    binding_addr: "10.96.0.11:8087".to_owned(),
+                    fence_revision: "rev-1".to_owned(),
+                    derp_tls_port: 8443,
+                    gateway: crate::sandbox::template::GatewayPeer {
+                        namespace: "envoy-gateway".to_owned(),
+                        gateway_name: "codewire".to_owned(),
+                        gateway_namespace: "prod".to_owned(),
+                        port: 443,
+                    },
+                    gateway_addr: "10.96.0.12:443".to_owned(),
+                    derp_addr: "derp.example.com=10.96.0.13:8443".to_owned(),
+                    cluster_dns_ip: "10.96.0.10".to_owned(),
+                    udp_relay_peers: Vec::new(),
+                    oci_mirror_addr: None,
+                },
+            ),
+            standard_runtime: Some(
+                StandardRuntime::from_config(
+                    &format!("registry.example/pod-runtime@sha256:{}", "a".repeat(64)),
+                    &[crate::sandbox::runtime_config::WorkspaceDiskConfig {
+                        workspace_image: crate::sandbox::canonical_workspace_runtime_image()
+                            .to_owned(),
+                        disk_image: format!(
+                            "registry.example/workspace-disk@sha256:{}",
+                            "b".repeat(64)
+                        ),
+                        verity_root_hash: "c".repeat(64),
+                        verity_salt: "d".repeat(32),
+                        dm_verity_root_hash: None,
+                        dm_verity_data_blocks: None,
+                    }],
+                )
+                .unwrap()
+                .with_arbitrary_images(true),
+            ),
+            ..Default::default()
+        };
+        let key = "0000000000000002";
+        let pod_name = "cw-ocicache-0000000000000002-build-cafebabe";
+
+        // Block storage class renders Block + ReadWriteMany PVC matching Pod volumeDevices.
+        let block_objects = render_oci_cache_build_objects(
+            &cfg,
+            "sandboxes",
+            key,
+            "docker.io/library/ubuntu:24.04",
+            "linstor-standard-block",
+            20,
+            pod_name,
+        )
+        .unwrap();
+        let block_pvc_spec = block_objects.pvc.spec.as_ref().unwrap();
+        assert_eq!(block_pvc_spec.volume_mode.as_deref(), Some("Block"));
+        assert_eq!(
+            block_pvc_spec.access_modes.as_deref(),
+            Some(&["ReadWriteMany".to_owned()][..])
+        );
+        assert_eq!(
+            block_pvc_spec.storage_class_name.as_deref(),
+            Some("linstor-standard-block")
+        );
+        let block_ws = &block_objects.pod.spec.as_ref().unwrap().containers[0];
+        assert!(
+            block_ws
+                .volume_devices
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|d| d.name == "workspace" && d.device_path == "/dev/codewire-workspace"),
+            "Block builder Pod must expose workspace via volumeDevices"
+        );
+
+        // Pre-existing Filesystem row on linstor-local still renders matching
+        // Filesystem/ReadWriteOnce PVC + Pod volumeMounts (no kubelet mismatch).
+        let fs_objects = render_oci_cache_build_objects(
+            &cfg,
+            "sandboxes",
+            key,
+            "docker.io/library/ubuntu:24.04",
+            "linstor-local",
+            20,
+            pod_name,
+        )
+        .unwrap();
+        let fs_pvc_spec = fs_objects.pvc.spec.as_ref().unwrap();
+        assert_eq!(fs_pvc_spec.volume_mode, None);
+        assert_eq!(
+            fs_pvc_spec.access_modes.as_deref(),
+            Some(&["ReadWriteOnce".to_owned()][..])
+        );
+        let fs_ws = &fs_objects.pod.spec.as_ref().unwrap().containers[0];
+        assert!(
+            fs_ws
+                .volume_devices
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty(),
+            "Filesystem builder Pod must not declare volumeDevices"
+        );
+
+        cfg.standard_storage_layout = StandardStorageLayout::Filesystem;
+        assert_eq!(cfg.effective_standard_storage_class(), "linstor-local");
     }
 
     #[test]

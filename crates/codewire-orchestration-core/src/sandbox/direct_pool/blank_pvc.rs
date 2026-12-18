@@ -30,7 +30,7 @@ use super::{MANAGED_BY_CODEWIRE, MANAGED_BY_LABEL};
 use crate::runtime::kubernetes::warm_pools::node_unfit;
 use crate::sandbox::LABEL_TYPE;
 use crate::sandbox::template::{
-    KVM_DEVICE_RESOURCE, RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD,
+    KVM_DEVICE_RESOURCE, RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD, StandardStorageLayout,
 };
 use crate::worker_config::SandboxWorkerCfg;
 
@@ -150,8 +150,9 @@ pub fn is_blank_pvc_name(name: &str) -> bool {
 }
 
 /// Extract `(storage_class, size_gib)` from a fresh (no `dataSource`) rendered
-/// non-confidential `Filesystem`/`ReadWriteOnce` direct workspace PVC so direct
-/// cold-create can attempt a blank-pool lease.
+/// non-confidential direct workspace PVC (`Filesystem`/`ReadWriteOnce` or
+/// `Block`/`ReadWriteMany`) so direct cold-create can attempt a blank-pool
+/// lease.
 pub fn blank_pvc_lease_key(pvc: &PersistentVolumeClaim) -> Option<(String, i32)> {
     if pvc
         .metadata
@@ -165,14 +166,12 @@ pub fn blank_pvc_lease_key(pvc: &PersistentVolumeClaim) -> Option<(String, i32)>
     if spec.data_source.is_some() || spec.data_source_ref.is_some() {
         return None;
     }
-    if spec
-        .volume_mode
-        .as_deref()
-        .is_some_and(|mode| mode != "Filesystem")
-    {
-        return None;
-    }
-    if spec.access_modes.as_deref() != Some(&["ReadWriteOnce".to_owned()]) {
+    let expected_access_mode = match spec.volume_mode.as_deref() {
+        None | Some("Filesystem") => "ReadWriteOnce",
+        Some("Block") => "ReadWriteMany",
+        _ => return None,
+    };
+    if spec.access_modes.as_deref() != Some(&[expected_access_mode.to_owned()]) {
         return None;
     }
     let storage_class = spec
@@ -190,7 +189,7 @@ pub fn blank_pvc_lease_key(pvc: &PersistentVolumeClaim) -> Option<(String, i32)>
     Some((storage_class, size_gib))
 }
 
-/// Render a pre-provisioned blank workspace PVC matching
+/// Render a pre-provisioned `Filesystem` blank workspace PVC matching
 /// `codewire-orchestration-direct-warm-pool-pvc` VAP.
 pub fn render_blank_pvc(
     namespace: &str,
@@ -198,6 +197,27 @@ pub fn render_blank_pvc(
     size_gib: i32,
     node_name: &str,
     pvc_name: &str,
+) -> anyhow::Result<PersistentVolumeClaim> {
+    render_blank_pvc_for_layout(
+        namespace,
+        storage_class,
+        size_gib,
+        node_name,
+        pvc_name,
+        StandardStorageLayout::Filesystem,
+    )
+}
+
+/// Render a layout-aware pre-provisioned blank workspace PVC (`Filesystem` +
+/// `ReadWriteOnce`, or `Block` + `ReadWriteMany`) matching
+/// `codewire-orchestration-direct-warm-pool-pvc` VAP.
+pub fn render_blank_pvc_for_layout(
+    namespace: &str,
+    storage_class: &str,
+    size_gib: i32,
+    node_name: &str,
+    pvc_name: &str,
+    layout: StandardStorageLayout,
 ) -> anyhow::Result<PersistentVolumeClaim> {
     anyhow::ensure!(
         is_blank_pvc_name(pvc_name),
@@ -211,6 +231,19 @@ pub fn render_blank_pvc(
         !node_name.trim().is_empty(),
         "blank PVC requires a non-empty selected node name"
     );
+    let block_layout = layout == StandardStorageLayout::Block;
+    let mut pvc_spec = json!({
+        "accessModes": [if block_layout { "ReadWriteMany" } else { "ReadWriteOnce" }],
+        "storageClassName": storage_class,
+        "resources": {
+            "requests": {
+                "storage": format!("{size_gib}Gi"),
+            },
+        },
+    });
+    if block_layout {
+        pvc_spec["volumeMode"] = json!("Block");
+    }
     let pvc_json = json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
@@ -226,18 +259,28 @@ pub fn render_blank_pvc(
                 SELECTED_NODE_ANNOTATION: node_name,
             },
         },
-        "spec": {
-            "accessModes": ["ReadWriteOnce"],
-            "storageClassName": storage_class,
-            "resources": {
-                "requests": {
-                    "storage": format!("{size_gib}Gi"),
-                },
-            },
-        },
+        "spec": pvc_spec,
     });
     serde_json::from_value(pvc_json)
         .map_err(|err| anyhow::anyhow!("deserialize blank pool PVC {pvc_name}: {err}"))
+}
+
+fn pvc_matches_layout(pvc: &PersistentVolumeClaim, layout: StandardStorageLayout) -> bool {
+    let Some(spec) = pvc.spec.as_ref() else {
+        return false;
+    };
+    match layout {
+        StandardStorageLayout::Filesystem => {
+            spec.volume_mode
+                .as_deref()
+                .is_none_or(|m| m == "Filesystem")
+                && spec.access_modes.as_deref() == Some(&["ReadWriteOnce".to_owned()])
+        }
+        StandardStorageLayout::Block => {
+            spec.volume_mode.as_deref() == Some("Block")
+                && spec.access_modes.as_deref() == Some(&["ReadWriteMany".to_owned()])
+        }
+    }
 }
 
 /// Reconcile pre-provisioned blank PVCs for `namespace` on the leader tick.
@@ -261,7 +304,8 @@ pub async fn reconcile_blank_pvc_pool(
     }
     let mut wrote = false;
 
-    let storage_class = cfg.workspace_storage_class.trim();
+    let layout = cfg.standard_storage_layout;
+    let storage_class = cfg.effective_standard_storage_class();
     let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
     let rc_api: Api<RuntimeClass> = Api::all(client.clone());
     let label_selector = ListParams::default().labels(&format!("{LABEL_TYPE}={BLANK_PVC_TYPE}"));
@@ -333,6 +377,7 @@ pub async fn reconcile_blank_pvc_pool(
                 };
                 if pvc.metadata.deletion_timestamp.is_some()
                     || unfit
+                    || !pvc_matches_layout(pvc, layout)
                     || age >= PROVISIONING_STUCK_AGE
                 {
                     if drain_and_delete_row(pool, &pvcs_api, row, Some(pvc)).await {
@@ -369,6 +414,7 @@ pub async fn reconcile_blank_pvc_pool(
                 let already_kept = kept_per_size.get(&row.size_gib).copied().unwrap_or(0);
                 let unfit = !fit_node_set.contains(row.node_name.as_str())
                     || row.storage_class != storage_class
+                    || !pvc_matches_layout(pvc, layout)
                     || !pvc_is_bound(pvc)
                     || pvc.metadata.deletion_timestamp.is_some();
                 if unfit || already_kept >= target {
@@ -460,8 +506,14 @@ pub async fn reconcile_blank_pvc_pool(
         {
             let node_name = pick_least_loaded_node(&fit_nodes, &active_per_node);
             let pvc_name = generate_blank_pvc_name(size_gib)?;
-            let pvc_obj =
-                render_blank_pvc(namespace, storage_class, size_gib, &node_name, &pvc_name)?;
+            let pvc_obj = render_blank_pvc_for_layout(
+                namespace,
+                storage_class,
+                size_gib,
+                &node_name,
+                &pvc_name,
+                layout,
+            )?;
             match pvcs_api.create(&PostParams::default(), &pvc_obj).await {
                 Ok(created_pvc) => {
                     let Some(pvc_uid) = created_pvc.metadata.uid.filter(|u| !u.is_empty()) else {
@@ -714,6 +766,53 @@ mod tests {
                 name: "cw-snap-00000000-0000-0000-0000-000000000001".to_owned(),
             });
         assert_eq!(blank_pvc_lease_key(&pvc), None);
+    }
+
+    #[test]
+    fn blank_pvc_block_layout_renders_block_rwx_and_matches_lease_key() {
+        let name = generate_blank_pvc_name(120).unwrap();
+        let pvc = render_blank_pvc_for_layout(
+            "prod-sandboxes",
+            "linstor-standard-block",
+            120,
+            "node-2",
+            &name,
+            StandardStorageLayout::Block,
+        )
+        .unwrap();
+        let spec = pvc.spec.as_ref().unwrap();
+        assert_eq!(spec.volume_mode.as_deref(), Some("Block"));
+        assert_eq!(
+            spec.access_modes.as_deref(),
+            Some(&["ReadWriteMany".to_owned()][..])
+        );
+        assert_eq!(
+            spec.storage_class_name.as_deref(),
+            Some("linstor-standard-block")
+        );
+        assert!(pvc_matches_layout(&pvc, StandardStorageLayout::Block));
+        assert!(!pvc_matches_layout(&pvc, StandardStorageLayout::Filesystem));
+        assert_eq!(
+            blank_pvc_lease_key(&pvc),
+            Some(("linstor-standard-block".to_owned(), 120))
+        );
+
+        // Block + ReadWriteOnce (or ReadWriteOncePod) must NOT match blank pool.
+        let mut bad_rwo = pvc.clone();
+        bad_rwo.spec.as_mut().unwrap().access_modes = Some(vec!["ReadWriteOnce".to_owned()]);
+        assert_eq!(blank_pvc_lease_key(&bad_rwo), None);
+
+        let mut bad_rwop = pvc.clone();
+        bad_rwop.spec.as_mut().unwrap().access_modes = Some(vec!["ReadWriteOncePod".to_owned()]);
+        assert_eq!(blank_pvc_lease_key(&bad_rwop), None);
+
+        // Confidential label must still be excluded even with Block + ReadWriteMany.
+        let mut confidential = pvc;
+        confidential.metadata.labels.as_mut().unwrap().insert(
+            super::super::ISOLATION_TIER_LABEL.to_owned(),
+            "confidential".to_owned(),
+        );
+        assert_eq!(blank_pvc_lease_key(&confidential), None);
     }
 
     #[tokio::test]

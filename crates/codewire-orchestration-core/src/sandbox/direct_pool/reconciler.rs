@@ -830,7 +830,7 @@ async fn append_seeded_oci_warm_pools(
             return;
         }
     };
-    let storage_class = cfg.workspace_storage_class.trim();
+    let storage_class = cfg.effective_standard_storage_class();
     let max_size_gib = i32::try_from(shape.disk_gib).unwrap_or(i32::MAX);
     for seed_image in &cache_cfg.seed_images {
         if !sr.uses_oci_pull(seed_image) {
@@ -1569,6 +1569,7 @@ async fn create_one_slot(
             runtime_profile: &pool_def.profile,
             workspace_pvc_name: &objects.pvc_name,
             workspace_pvc_uid: &pvc_uid,
+            storage_layout: pool_def.opts.standard_storage_layout.as_str(),
         },
     )
     .await
@@ -1789,6 +1790,7 @@ mod tests {
             runtime_profile: runtime_profile.to_owned(),
             workspace_pvc_name: "cw-dpool-test-aaaa1111-workspace".to_owned(),
             workspace_pvc_uid: "22222222-2222-2222-2222-222222222222".to_owned(),
+            storage_layout: "filesystem".to_owned(),
             state: "ready".to_owned(),
             daemon_parked_at,
             leased_environment_id: None,

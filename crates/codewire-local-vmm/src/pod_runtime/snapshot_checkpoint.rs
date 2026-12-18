@@ -272,14 +272,23 @@ fn stage_snapshot_into_input(engine_root: &Path) -> io::Result<()> {
 pub(super) fn verify_and_clean_for_direct_keep(
     engine_root: &Path,
     record: &HibernateRecord,
+    workspace_block_device: Option<&Path>,
 ) -> Result<(), &'static str> {
     const MAX_RECORD_BYTES: u64 = 128 * 1024;
     const EXPECTED_RECORD_FILES: [&str; 2] = [GENERATION_FILE_NAME, RECORD_FILE_NAME];
 
-    // Verify `state.raw` is a regular file (no symlink) and flush its parent.
-    let state_disk = crate::state::state_disk_path(engine_root, POD_VM_ID);
-    let state_file = open_regular_nofollow(&state_disk).map_err(|_| "state_disk_unverified")?;
-    drop(state_file);
+    // Verify the backing state disk without following symlinks: raw Block
+    // standard Pods expose the workspace volume directly at
+    // `workspace_block_device`, whereas Filesystem Pods store `state.raw`.
+    let state_disk_parent = if let Some(block_device) = workspace_block_device {
+        verify_block_or_regular_nofollow(block_device).map_err(|_| "state_disk_unverified")?;
+        None
+    } else {
+        let state_disk = crate::state::state_disk_path(engine_root, POD_VM_ID);
+        let state_file = open_regular_nofollow(&state_disk).map_err(|_| "state_disk_unverified")?;
+        drop(state_file);
+        state_disk.parent().map(Path::to_path_buf)
+    };
 
     // Strip any stale `runtime/hibernate` directory while leaving `checkpoints/snapshot`
     // intact (`checkpoints/in` and `checkpoints/out-*` are removed selectively below).
@@ -357,7 +366,7 @@ pub(super) fn verify_and_clean_for_direct_keep(
         return Err("memory_ranges_size_mismatch");
     }
 
-    if let Some(parent) = state_disk.parent() {
+    if let Some(parent) = state_disk_parent.as_deref() {
         sync_dir(parent).map_err(|_| "state_dir_sync_failed")?;
     }
     sync_dir(&checkpoints_path).map_err(|_| "checkpoints_dir_sync_failed")?;
@@ -383,6 +392,20 @@ fn ensure_exact_entries(dir: &Path, expected: &[&str]) -> Result<(), &'static st
     }
     if seen.len() != expected_set.len() {
         return Err("dir_missing_expected_entry");
+    }
+    Ok(())
+}
+
+fn verify_block_or_regular_nofollow(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let meta = fs::symlink_metadata(path)?;
+    let ft = meta.file_type();
+    if ft.is_symlink() || !(ft.is_block_device() || ft.is_file()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a block device or regular file",
+        ));
     }
     Ok(())
 }

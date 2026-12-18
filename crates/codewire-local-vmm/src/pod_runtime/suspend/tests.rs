@@ -14,6 +14,7 @@ struct FakeVm {
     snapshot_entered: Option<Arc<tokio::sync::Notify>>,
     snapshot_release: Option<Arc<tokio::sync::Notify>>,
     on_clear_snapshot: Option<Arc<dyn Fn() + Send + Sync>>,
+    snapshot_hashes: Option<(String, String, u64)>,
 }
 
 impl FakeVm {
@@ -51,12 +52,16 @@ impl PausableVm for FakeVm {
                 "vm.snapshot failed".to_owned(),
             ));
         }
+        let (config_sha256, state_sha256, memory_bytes) = self
+            .snapshot_hashes
+            .clone()
+            .unwrap_or_else(|| ("a".repeat(64), "b".repeat(64), 8192));
         Ok(RestoreBoot {
             checkpoint_id: operation,
             source_environment_id: super::super::POD_VM_ID,
-            config_sha256: "a".repeat(64),
-            state_sha256: "b".repeat(64),
-            memory_bytes: 8192,
+            config_sha256,
+            state_sha256,
+            memory_bytes,
             setup_disk_bytes: None,
             vmm_sha256: "c".repeat(64),
             source_generation: 7,
@@ -886,6 +891,7 @@ async fn snapshot_request_captures_record_while_paused_and_cleans_up_on_wake() {
     let suspender =
         suspender(&vm, &current, &records).with_snapshot_capture(SnapshotCaptureContext {
             engine_root: engine.clone(),
+            run_directory: engine.clone(),
             settings: snapshot_settings(Some(&digest)),
             image_disk_id: "1".repeat(64),
             build_id: "2".repeat(32),
@@ -959,6 +965,7 @@ async fn snapshot_capture_failure_leaves_vm_paused_and_emits_failure_record() {
     let suspender =
         suspender(&vm, &current, &records).with_snapshot_capture(SnapshotCaptureContext {
             engine_root: engine.clone(),
+            run_directory: engine.clone(),
             settings: snapshot_settings(Some(&digest)),
             image_disk_id: "1".repeat(64),
             build_id: "2".repeat(32),
@@ -1025,6 +1032,7 @@ async fn snapshot_request_is_refused_when_hibernate_is_armed_or_digest_missing()
     let digest = format!("sha256:{}", "d".repeat(64));
     let suspender = suspender.with_snapshot_capture(SnapshotCaptureContext {
         engine_root: engine,
+        run_directory: dir.path().to_path_buf(),
         settings: snapshot_settings(Some(&digest)),
         image_disk_id: "1".repeat(64),
         build_id: "2".repeat(32),
@@ -1073,6 +1081,7 @@ async fn wake_returns_before_slow_snapshot_cleanup_and_next_snapshot_waits_for_c
     let suspender = Arc::new(suspender(&vm, &current, &records).with_snapshot_capture(
         SnapshotCaptureContext {
             engine_root: engine.clone(),
+            run_directory: engine.clone(),
             settings: snapshot_settings(Some(&digest)),
             image_disk_id: "1".repeat(64),
             build_id: "2".repeat(32),
@@ -1181,6 +1190,7 @@ async fn snapshot_cleanup_panic_preserves_retry_on_next_wake() {
     let suspender =
         suspender(&vm, &current, &records).with_snapshot_capture(SnapshotCaptureContext {
             engine_root: engine,
+            run_directory: dir.path().to_path_buf(),
             settings: snapshot_settings(Some(&digest)),
             image_disk_id: "1".repeat(64),
             build_id: "2".repeat(32),
@@ -1241,6 +1251,7 @@ async fn inbound_wake_during_active_snapshot_freeze_does_not_prematurely_resume_
     let suspender = Arc::new(suspender(&vm, &current, &records).with_snapshot_capture(
         SnapshotCaptureContext {
             engine_root: engine.clone(),
+            run_directory: engine.clone(),
             settings: snapshot_settings(Some(&digest)),
             image_disk_id: "1".repeat(64),
             build_id: "2".repeat(32),
@@ -1362,6 +1373,7 @@ async fn pre_snapshot_open_stream_bytes_do_not_wake_snapshot_freeze_while_idle_s
     let suspender = Arc::new(suspender(&vm, &current, &records).with_snapshot_capture(
         SnapshotCaptureContext {
             engine_root: engine.clone(),
+            run_directory: engine.clone(),
             settings: snapshot_settings(Some(&digest)),
             image_disk_id: "1".repeat(64),
             build_id: "2".repeat(32),
@@ -1525,6 +1537,7 @@ async fn stop_awake_during_active_snapshot_freeze_waits_and_resumes_cleanly() {
     let suspender = Arc::new(suspender(&vm, &current, &records).with_snapshot_capture(
         SnapshotCaptureContext {
             engine_root: engine,
+            run_directory: dir.path().to_path_buf(),
             settings: snapshot_settings(Some(&digest)),
             image_disk_id: "1".repeat(64),
             build_id: "2".repeat(32),
@@ -1681,4 +1694,143 @@ async fn inbound_wake_after_suspend_accept_cancels_stale_pause() {
             ..
         }))
     ));
+}
+
+#[tokio::test]
+async fn raw_block_snapshot_capture_uploads_ram_blob_and_fails_closed_without_grant() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let uploaded = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let uploaded_put = Arc::clone(&uploaded);
+    Mock::given(method("PUT"))
+        .and(path("/snap-put"))
+        .respond_with(move |req: &Request| {
+            *uploaded_put.lock().unwrap() = req.body.clone();
+            ResponseTemplate::new(200)
+        })
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir(&engine).unwrap();
+    std::fs::create_dir(&run_dir).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let block_dev = dir.path().join("codewire-workspace.blk");
+    std::fs::write(&block_dev, b"raw-block-disk").unwrap();
+
+    let ckpt_snap = super::super::hibernate::vm_checkpoints_dir(&engine)
+        .join(crate::state::CHECKPOINT_SNAPSHOT);
+    std::fs::create_dir_all(&ckpt_snap).unwrap();
+    std::fs::set_permissions(
+        super::super::hibernate::vm_checkpoints_dir(&engine),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ckpt_snap, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg_bytes = b"{\"vcpus\":2}";
+    let state_bytes = b"{\"state\":\"ok\"}";
+    let mem_bytes = vec![0x42_u8; 4096];
+    std::fs::write(ckpt_snap.join("config.json"), cfg_bytes).unwrap();
+    std::fs::write(ckpt_snap.join("state.json"), state_bytes).unwrap();
+    std::fs::write(ckpt_snap.join("memory-ranges"), &mem_bytes).unwrap();
+    for name in ["config.json", "state.json", "memory-ranges"] {
+        std::fs::set_permissions(ckpt_snap.join(name), std::fs::Permissions::from_mode(0o400))
+            .unwrap();
+    }
+
+    let config_sha =
+        super::super::hibernate::sha256_regular_file(&ckpt_snap.join("config.json")).unwrap();
+    let state_sha =
+        super::super::hibernate::sha256_regular_file(&ckpt_snap.join("state.json")).unwrap();
+
+    let (mut vm, current, records) = parts();
+    vm.snapshot_hashes = Some((config_sha, state_sha, mem_bytes.len() as u64));
+
+    let mut settings = snapshot_settings(Some(&format!("sha256:{}", "d".repeat(64))));
+    settings.workspace_block_device = Some(block_dev);
+
+    // 1. With one-shot upload grant -> uploads encrypted RAM blob, consumes grant,
+    //    and emits `captured` with `verified_clean: true`.
+    let grant_path = run_dir.join(super::super::ram_blob::RAM_BLOB_SNAPSHOT_UPLOAD_GRANT_FILE_NAME);
+    let dek_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    std::fs::write(
+        &grant_path,
+        serde_json::json!({
+            "presigned_put_url": format!("{}/snap-put?X-Amz-Signature=ok", server.uri()),
+            "dek_b64": dek_b64,
+            "wrapped_dek": "vault:v1:raw-snap-dek",
+            "org_id": "org-1",
+            "env_id": "env-1",
+            "checkpoint_id": uuid::Uuid::new_v4(),
+            "operation_generation": 1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let emitted_sink = Arc::clone(&emitted);
+    let digest = settings.runtime_image_digest.clone().unwrap();
+    let suspender =
+        suspender(&vm, &current, &records).with_snapshot_capture(SnapshotCaptureContext {
+            engine_root: engine.clone(),
+            run_directory: run_dir.clone(),
+            settings: settings.clone(),
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: digest.clone(),
+            emit_line: Box::new(move |line| emitted_sink.lock().unwrap().push(line.to_owned())),
+        });
+
+    assert_eq!(
+        ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await,
+        b"ok\n"
+    );
+    assert!(
+        !grant_path.exists(),
+        "one-shot upload grant must be consumed"
+    );
+    assert!(
+        !uploaded.lock().unwrap().is_empty(),
+        "encrypted RAM blob must be uploaded to presigned PUT URL"
+    );
+    let lines = emitted.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].contains("\"event\":\"captured\"") && lines[0].contains("\"verified_clean\":true"),
+        "expected verified captured line, got: {}",
+        lines[0]
+    );
+
+    // 2. Without upload grant -> fails closed with `ram-blob-upload-grant-missing`
+    //    and cleans up snapshot artifacts.
+    assert!(suspender.wake().await.unwrap());
+    suspender.wait_for_snapshot_cleanup().await;
+    std::fs::create_dir_all(&ckpt_snap).unwrap();
+    std::fs::set_permissions(&ckpt_snap, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(ckpt_snap.join("config.json"), cfg_bytes).unwrap();
+    std::fs::write(ckpt_snap.join("state.json"), state_bytes).unwrap();
+    std::fs::write(ckpt_snap.join("memory-ranges"), &mem_bytes).unwrap();
+    for name in ["config.json", "state.json", "memory-ranges"] {
+        std::fs::set_permissions(ckpt_snap.join(name), std::fs::Permissions::from_mode(0o400))
+            .unwrap();
+    }
+    assert_eq!(
+        ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await,
+        b"ok\n"
+    );
+    let lines = emitted.lock().unwrap().clone();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[1].contains("\"event\":\"capture-failed\"")
+            && lines[1].contains("ram-blob-upload-grant-missing"),
+        "expected fail-closed capture-failed line, got: {}",
+        lines[1]
+    );
 }
