@@ -317,6 +317,17 @@ async fn a_drained_session_keeps_an_open_quiet_connection() {
     .await
     .unwrap();
     assert!(data.ends_with(b"hello"));
+    // ACK the initial payload so the stack does not retransmit it during drain.
+    let ack_after_hello = server_seq
+        .wrapping_add(1)
+        .wrapping_add(u32::try_from(b"hello".len()).unwrap());
+    write_guest_packet(
+        &mut guest,
+        &mut codec,
+        &tcp_packet(40_000, server, 2, ack_after_hello, 0x10),
+    )
+    .await
+    .unwrap();
 
     drain.send(()).unwrap();
     // Longer than the drain's recheck: the open connection keeps it running.
@@ -326,7 +337,37 @@ async fn a_drained_session_keeps_an_open_quiet_connection() {
             .is_err(),
         "a drained session ended while a connection was open"
     );
-    session.abort();
+    // Data still flows on the active connection while draining.
+    far.write_all(b"still-open").await.unwrap();
+    let more_data = tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let packet = read_guest_packet(&mut guest, &mut codec).await.unwrap();
+            if packet[9] == 6 && packet.ends_with(b"still-open") {
+                return packet;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(more_data.ends_with(b"still-open"));
+
+    // Closing the active connection lets the draining session exit cleanly.
+    let close_ack = ack_after_hello.wrapping_add(u32::try_from(b"still-open".len()).unwrap());
+    write_guest_packet(
+        &mut guest,
+        &mut codec,
+        &tcp_packet(40_000, server, 2, close_ack, 0x14),
+    )
+    .await
+    .unwrap();
+    drop(far);
+    assert_eq!(
+        tokio::time::timeout(HANG_GUARD, &mut session)
+            .await
+            .unwrap()
+            .unwrap(),
+        Ok(())
+    );
 }
 
 #[tokio::test]

@@ -23,7 +23,10 @@ spec:
     # version, and it drains the streams it has (#4000, item 5).
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 1
+      # Every node surges its replacement in parallel (maxUnavailable: 0 keeps
+      # the old Pod until the new one on that node is Ready), so a draining Pod
+      # on one node never serializes rollouts on other nodes.
+      maxSurge: 100%
       maxUnavailable: 0
   template:
     metadata:
@@ -53,9 +56,11 @@ spec:
           operator: Equal
           value: "true"
           effect: NoSchedule
-      # The drain below plus 30 s, so cw-egress cuts the last streams and
-      # flushes their records itself before the kubelet kills it.
-      terminationGracePeriodSeconds: 1830
+      # The preStop delay (10 s) plus the drain below (300 s) plus 30 s, so
+      # EndpointSlice/Cilium removes this Pod before SIGTERM closes :8089, and
+      # cw-egress cuts the last streams and flushes their records itself before
+      # the kubelet kills it.
+      terminationGracePeriodSeconds: 340
       # The image names no user, so the Pod runs as 65532, and the projected
       # token (0440) is readable through this group. cw-egress needs no root:
       # it holds no capability, its ports are above 1024 and it writes no
@@ -81,7 +86,7 @@ spec:
             # connections before it resets them once; a sandbox with none
             # open moves at once (#4000, item 5).
             - name: CODEWIRE_EGRESS_DRAIN_SECONDS
-              value: "1800"
+              value: "300"
             - name: CODEWIRE_EGRESS_NODE_TOKEN_PATH
               value: /var/run/secrets/codewire/egress-node/token
             # Orchestration's internal listener (8088), verified against its
@@ -110,6 +115,13 @@ spec:
           readinessProbe:
             tcpSocket:
               port: stream
+          # Keep accepting streams while EndpointSlice/Cilium drops this Pod
+          # from the node-local Service, so SIGTERM never races in-flight dials
+          # with ECONNREFUSED. A native sleep needs no binary in the image.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
           resources:
             requests:
               cpu: 100m

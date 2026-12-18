@@ -113,8 +113,8 @@ def daemonset_failures(document: str, label: str = DAEMONSET) -> list[str]:
     strategy = nested(document, "updateStrategy")
     if only(strategy, "type", f"{label} updateStrategy", failures) not in (None, "RollingUpdate"):
         failures.append(f"{label}: updateStrategy.type must be RollingUpdate")
-    if only(strategy, "maxSurge", f"{label} updateStrategy", failures) not in (None, "1"):
-        failures.append(f"{label}: maxSurge must be 1, so the new Pod starts beside the old one")
+    if only(strategy, "maxSurge", f"{label} updateStrategy", failures) not in (None, "100%"):
+        failures.append(f"{label}: maxSurge must be 100%, so every node surges in parallel without serializing behind draining Pods")
     if only(strategy, "maxUnavailable", f"{label} updateStrategy", failures) not in (None, "0"):
         failures.append(f"{label}: maxUnavailable must be 0, so the old Pod stops only once the new one is Ready")
     for key, wanted in UNPRIVILEGED:
@@ -135,17 +135,29 @@ def daemonset_failures(document: str, label: str = DAEMONSET) -> list[str]:
         unserved = [port for port in values(nested(document, probe), "port") if port not in SERVED_PORTS]
         if unserved:
             failures.append(f"{label}: {probe} targets {unserved}, which cw-egress doesn't serve")
+    pre_stop = nested(nested(nested(document, "lifecycle"), "preStop"), "sleep")
+    pre_stop_seconds = values(pre_stop, "seconds")
+    if len(pre_stop_seconds) != 1 or not pre_stop_seconds[0].isdigit() or int(pre_stop_seconds[0]) == 0:
+        failures.append(
+            f"{label}: lifecycle.preStop.sleep.seconds must be a positive number of seconds, "
+            "so EndpointSlice/Cilium drops this Pod before SIGTERM closes the stream listener"
+        )
+        pre_stop_val: int | None = None
+    else:
+        pre_stop_val = int(pre_stop_seconds[0])
     grace = only(document, "terminationGracePeriodSeconds", label, failures)
     drains = env_values(document, DRAIN_SETTING)
     if len(drains) != 1:
         failures.append(f"{label}: expected exactly one {DRAIN_SETTING}, found {len(drains)}")
     elif not drains[0].isdigit() or int(drains[0]) == 0:
         failures.append(f"{label}: {DRAIN_SETTING} must be a positive number of seconds, not {drains[0]!r}")
-    elif grace is not None and grace != str(int(drains[0]) + EXIT_MARGIN_SECONDS):
-        failures.append(
-            f"{label}: terminationGracePeriodSeconds is {grace}; it must be {DRAIN_SETTING} "
-            f"({drains[0]}) plus {EXIT_MARGIN_SECONDS}"
-        )
+    elif grace is not None and pre_stop_val is not None:
+        expected_grace = pre_stop_val + int(drains[0]) + EXIT_MARGIN_SECONDS
+        if grace != str(expected_grace):
+            failures.append(
+                f"{label}: terminationGracePeriodSeconds is {grace}; it must be preStop ({pre_stop_val}) "
+                f"plus {DRAIN_SETTING} ({drains[0]}) plus {EXIT_MARGIN_SECONDS} ({expected_grace})"
+            )
     return failures
 
 
@@ -264,11 +276,11 @@ spec:
     # maxSurge: 3 in a comment is not a setting
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 1
+      maxSurge: 100%
       maxUnavailable: 0
   template:
     spec:
-      terminationGracePeriodSeconds: 1830
+      terminationGracePeriodSeconds: 340
       securityContext:
         fsGroup: 65532
         fsGroupChangePolicy: OnRootMismatch
@@ -279,10 +291,14 @@ spec:
               name: stream
           env:
             - name: CODEWIRE_EGRESS_DRAIN_SECONDS
-              value: "1800"
+              value: "300"
           readinessProbe:
             tcpSocket:
               port: stream
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532
@@ -395,18 +411,22 @@ def self_test() -> list[str]:
     if service_failures(GOOD_SERVICE, "fixture"):
         failures.append("egress manifests self-test: the good Service was refused")
     refused_daemonsets = {
-        "no surge": ("      maxSurge: 1\n", ""),
-        "a surge of two": ("maxSurge: 1", "maxSurge: 2"),
-        "a surge as a share": ("maxSurge: 1", 'maxSurge: "25%"'),
+        "no surge": ("      maxSurge: 100%\n", ""),
+        "a surge of one": ("maxSurge: 100%", "maxSurge: 1"),
+        "a surge of two": ("maxSurge: 100%", "maxSurge: 2"),
+        "a surge as a partial share": ("maxSurge: 100%", 'maxSurge: "25%"'),
         "an unavailable Pod": ("maxUnavailable: 0", "maxUnavailable: 1"),
         "OnDelete": ("type: RollingUpdate", "type: OnDelete"),
-        "a grace period equal to the drain": ("terminationGracePeriodSeconds: 1830", "terminationGracePeriodSeconds: 1800"),
-        "a grace period shorter than the drain": ("terminationGracePeriodSeconds: 1830", "terminationGracePeriodSeconds: 15"),
-        "no grace period": ("      terminationGracePeriodSeconds: 1830\n", ""),
+        "no preStop": ("          lifecycle:\n            preStop:\n              sleep:\n                seconds: 10\n", ""),
+        "a preStop of zero": ("seconds: 10", "seconds: 0"),
+        "a grace period equal to the drain": ("terminationGracePeriodSeconds: 340", "terminationGracePeriodSeconds: 300"),
+        "a grace period missing preStop": ("terminationGracePeriodSeconds: 340", "terminationGracePeriodSeconds: 330"),
+        "a grace period shorter than the drain": ("terminationGracePeriodSeconds: 340", "terminationGracePeriodSeconds: 15"),
+        "no grace period": ("      terminationGracePeriodSeconds: 340\n", ""),
         "the shared ConfigMap": ("          env:\n", "          envFrom:\n            - configMapRef:\n                name: codewire-config\n          env:\n"),
-        "no drain setting": ('            - name: CODEWIRE_EGRESS_DRAIN_SECONDS\n              value: "1800"\n', ""),
-        "a drain of zero": ('value: "1800"', 'value: "0"'),
-        "a drain that is not a number": ('value: "1800"', 'value: "30m"'),
+        "no drain setting": ('            - name: CODEWIRE_EGRESS_DRAIN_SECONDS\n              value: "300"\n', ""),
+        "a drain of zero": ('value: "300"', 'value: "0"'),
+        "a drain that is not a number": ('value: "300"', 'value: "30m"'),
         "the host network": ("    spec:\n", "    spec:\n      hostNetwork: true\n"),
         "a host port": ("          env:\n", "          ports:\n            - containerPort: 8089\n              hostPort: 8089\n          env:\n"),
         "a host path": ("      containers:\n", "      volumes:\n        - name: lock\n          hostPath:\n            path: /run/cw-egress\n      containers:\n"),

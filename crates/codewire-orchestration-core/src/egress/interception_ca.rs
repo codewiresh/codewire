@@ -19,6 +19,15 @@ use crate::credential_relay_client::read_relay_token;
 
 /// The longest the credential service may take; an admission waits for it.
 const ENSURE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Base delays between bounded retries on transient connect/transport failures
+/// (e.g. rolling restarts while EndpointSlice/Cilium drains the old Pod).
+const ENSURE_RETRY_BASE_DELAYS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_millis(700),
+];
+/// Maximum positive jitter added to each retry backoff delay.
+const ENSURE_RETRY_JITTER_MAX_MS: u64 = 50;
 /// The largest certificate the trust frame carries
 /// (`codewire_network_session::protocol`'s bound).
 pub const MAX_CA_CERTIFICATE_BYTES: usize = 4096;
@@ -49,8 +58,9 @@ pub enum CaUnavailable {
 /// private TLS endpoint with orchestration's relay token and nothing else.
 ///
 /// Reuses a single HTTP/2 TLS channel across concurrent admissions (with
-/// reconnect-once on transport failure) so 100-way burst wakes multiplex over
-/// one connection instead of opening a fresh TLS handshake per admission.
+/// bounded jittered reconnect retries on transport/connect failure) so 100-way
+/// burst wakes multiplex over one connection instead of opening a fresh TLS
+/// handshake per admission.
 pub struct RelayInterceptionCas {
     pub broker: ClientTlsEndpoint,
     pub relay_token: PathBuf,
@@ -126,6 +136,66 @@ fn is_transport_retryable(status: &tonic::Status) -> bool {
     )
 }
 
+fn jittered_retry_delay(base: Duration, attempt: usize) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
+    let attempt_u64 = u64::try_from(attempt).unwrap_or(u64::MAX);
+    let jitter_ms =
+        nanos.wrapping_add(attempt_u64.wrapping_mul(17)) % (ENSURE_RETRY_JITTER_MAX_MS + 1);
+    base + Duration::from_millis(jitter_ms)
+}
+
+enum EnsureAttemptError {
+    Connect,
+    RetryableStatus { generation: u64 },
+    Refused,
+}
+
+async fn retry_ensure_with<F, Fut, R, RFut>(
+    base_delays: &[Duration],
+    mut attempt_op: F,
+    mut reset_channel: R,
+) -> Result<Vec<u8>, CaUnavailable>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, EnsureAttemptError>>,
+    R: FnMut(u64) -> RFut,
+    RFut: std::future::Future<Output = ()>,
+{
+    let mut attempt = 0;
+    loop {
+        match attempt_op().await {
+            Ok(der) => return Ok(der),
+            Err(EnsureAttemptError::Refused) => return Err(CaUnavailable::Refused),
+            Err(EnsureAttemptError::Connect) => {
+                if attempt >= base_delays.len() {
+                    return Err(CaUnavailable::Connect);
+                }
+                let delay = jittered_retry_delay(base_delays[attempt], attempt);
+                attempt += 1;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            Err(EnsureAttemptError::RetryableStatus { generation }) => {
+                reset_channel(generation).await;
+                if attempt >= base_delays.len() {
+                    return Err(CaUnavailable::Refused);
+                }
+                let delay = jittered_retry_delay(base_delays[attempt], attempt);
+                attempt += 1;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl InterceptionCaSource for RelayInterceptionCas {
     async fn ensure(&self, pod_uid: &str, pod_name: &str) -> Result<Vec<u8>, CaUnavailable> {
@@ -136,20 +206,26 @@ impl InterceptionCaSource for RelayInterceptionCas {
         let mut bearer =
             MetadataValue::try_from(authorization.as_str()).map_err(|_| CaUnavailable::Token)?;
         bearer.set_sensitive(true);
-        let ask = async {
-            let (generation, channel) = self.channel().await?;
-            match Self::send_ensure(channel, pod_uid, pod_name, bearer.clone()).await {
-                Ok(der) => Ok(der),
-                Err(status) if is_transport_retryable(&status) => {
-                    self.reset_channel_if(generation).await;
-                    let (_, fresh) = self.channel().await?;
-                    Self::send_ensure(fresh, pod_uid, pod_name, bearer)
+        let ask = retry_ensure_with(
+            &ENSURE_RETRY_BASE_DELAYS,
+            || {
+                let bearer = bearer.clone();
+                async move {
+                    let (generation, channel) = self
+                        .channel()
                         .await
-                        .map_err(|_| CaUnavailable::Refused)
+                        .map_err(|_| EnsureAttemptError::Connect)?;
+                    match Self::send_ensure(channel, pod_uid, pod_name, bearer).await {
+                        Ok(der) => Ok(der),
+                        Err(status) if is_transport_retryable(&status) => {
+                            Err(EnsureAttemptError::RetryableStatus { generation })
+                        }
+                        Err(_) => Err(EnsureAttemptError::Refused),
+                    }
                 }
-                Err(_) => Err(CaUnavailable::Refused),
-            }
-        };
+            },
+            |generation| self.reset_channel_if(generation),
+        );
         let der = tokio::time::timeout(ENSURE_TIMEOUT, ask)
             .await
             .map_err(|_| CaUnavailable::Connect)??;
@@ -167,6 +243,9 @@ pub fn checked(certificate: Vec<u8>) -> Result<Vec<u8>, CaUnavailable> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -179,6 +258,156 @@ mod tests {
         assert_eq!(
             checked(vec![1; MAX_CA_CERTIFICATE_BYTES]).map(|certificate| certificate.len()),
             Ok(MAX_CA_CERTIFICATE_BYTES)
+        );
+    }
+
+    #[test]
+    fn jittered_retry_delay_stays_within_bounds() {
+        assert_eq!(jittered_retry_delay(Duration::ZERO, 0), Duration::ZERO);
+        for (attempt, base) in ENSURE_RETRY_BASE_DELAYS.iter().copied().enumerate() {
+            let delay = jittered_retry_delay(base, attempt);
+            assert!(delay >= base, "delay {delay:?} must be >= base {base:?}");
+            assert!(
+                delay <= base + Duration::from_millis(ENSURE_RETRY_JITTER_MAX_MS),
+                "delay {delay:?} exceeded max jitter bound for {base:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_failures_retry_with_backoff_and_channel_reset_until_success() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let resets = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let started = tokio::time::Instant::now();
+
+        let result = retry_ensure_with(
+            &ENSURE_RETRY_BASE_DELAYS,
+            {
+                let attempts = Arc::clone(&attempts);
+                move || {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        match n {
+                            0 => Err(EnsureAttemptError::RetryableStatus { generation: 1 }),
+                            1 => Err(EnsureAttemptError::Connect),
+                            2 => Err(EnsureAttemptError::RetryableStatus { generation: 2 }),
+                            _ => Ok(vec![0x30, 0x82]),
+                        }
+                    }
+                }
+            },
+            {
+                let resets = Arc::clone(&resets);
+                move |generation| {
+                    let resets = Arc::clone(&resets);
+                    async move {
+                        resets.lock().await.push(generation);
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Ok(vec![0x30, 0x82]));
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        assert_eq!(*resets.lock().await, vec![1, 2]);
+        let min_total: Duration = ENSURE_RETRY_BASE_DELAYS.iter().copied().sum();
+        let max_total = min_total
+            + Duration::from_millis(
+                ENSURE_RETRY_JITTER_MAX_MS
+                    * u64::try_from(ENSURE_RETRY_BASE_DELAYS.len()).unwrap_or(0),
+            );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= min_total && elapsed <= max_total,
+            "elapsed {elapsed:?} outside [{min_total:?}, {max_total:?}]"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_retryable_refusal_fails_immediately_without_retry_or_reset() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+
+        let result = retry_ensure_with(
+            &ENSURE_RETRY_BASE_DELAYS,
+            {
+                let attempts = Arc::clone(&attempts);
+                move || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    async { Err(EnsureAttemptError::Refused) }
+                }
+            },
+            {
+                let resets = Arc::clone(&resets);
+                move |_| {
+                    resets.fetch_add(1, Ordering::SeqCst);
+                    async {}
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Err(CaUnavailable::Refused));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_retries_return_final_error_after_bounded_attempts() {
+        let connect_attempts = Arc::new(AtomicUsize::new(0));
+        let connect_result = retry_ensure_with(
+            &ENSURE_RETRY_BASE_DELAYS,
+            {
+                let connect_attempts = Arc::clone(&connect_attempts);
+                move || {
+                    connect_attempts.fetch_add(1, Ordering::SeqCst);
+                    async { Err(EnsureAttemptError::Connect) }
+                }
+            },
+            |_| async {},
+        )
+        .await;
+        assert_eq!(connect_result, Err(CaUnavailable::Connect));
+        assert_eq!(
+            connect_attempts.load(Ordering::SeqCst),
+            1 + ENSURE_RETRY_BASE_DELAYS.len()
+        );
+
+        let status_attempts = Arc::new(AtomicUsize::new(0));
+        let status_resets = Arc::new(AtomicUsize::new(0));
+        let status_result = retry_ensure_with(
+            &ENSURE_RETRY_BASE_DELAYS,
+            {
+                let status_attempts = Arc::clone(&status_attempts);
+                move || {
+                    let n = status_attempts.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        Err(EnsureAttemptError::RetryableStatus {
+                            generation: u64::try_from(n + 1).unwrap_or(1),
+                        })
+                    }
+                }
+            },
+            {
+                let status_resets = Arc::clone(&status_resets);
+                move |_| {
+                    status_resets.fetch_add(1, Ordering::SeqCst);
+                    async {}
+                }
+            },
+        )
+        .await;
+        assert_eq!(status_result, Err(CaUnavailable::Refused));
+        assert_eq!(
+            status_attempts.load(Ordering::SeqCst),
+            1 + ENSURE_RETRY_BASE_DELAYS.len()
+        );
+        assert_eq!(
+            status_resets.load(Ordering::SeqCst),
+            1 + ENSURE_RETRY_BASE_DELAYS.len()
         );
     }
 }

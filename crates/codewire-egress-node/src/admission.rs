@@ -87,6 +87,7 @@ pub async fn serve<A: Admits>(
     let limiter = Arc::new(Mutex::new(StartLimiter::default()));
     loop {
         tokio::select! {
+            biased;
             () = stop.cancelled() => return,
             accepted = listener.accept() => {
                 let (stream, peer) = match accepted {

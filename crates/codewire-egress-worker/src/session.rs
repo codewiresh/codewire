@@ -713,6 +713,7 @@ async fn dispatch_packets<B: EgressBroker>(
             return Ok(());
         }
         let packet = tokio::select! {
+            biased;
             requested = async {
                 match drain.as_mut() {
                     Some(request) => request.await,
@@ -721,7 +722,12 @@ async fn dispatch_packets<B: EgressBroker>(
             }, if drain.is_some() => {
                 drain = None;
                 // A request whose sender is gone asks for nothing.
-                draining |= requested.is_ok();
+                if requested.is_ok() {
+                    draining = true;
+                    // Stop accepting new inbound host-port bridges while
+                    // draining; existing active bridges finish cleanly.
+                    inbound = None;
+                }
                 continue;
             }
             _ = recheck.tick(), if draining => continue,

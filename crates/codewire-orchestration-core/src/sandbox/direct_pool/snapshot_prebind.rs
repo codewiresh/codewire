@@ -100,7 +100,8 @@ pub fn set_pod_storage_node_affinity(pod: &mut Pod, node_name: &str) {
 /// `spec.nodeAffinity.required`, checking LINSTOR and standard Kubernetes
 /// hostname topology keys.
 pub fn extract_pv_storage_node(pv: &PersistentVolume) -> Option<String> {
-    const TOPOLOGY_KEYS: [&str; 3] = [
+    const TOPOLOGY_KEYS: [&str; 4] = [
+        "linbit.com/hostname",
         "topology.linstor.csi.linbit.com/node",
         "kubernetes.io/hostname",
         "topology.kubernetes.io/hostname",
@@ -589,6 +590,14 @@ mod tests {
         };
 
         assert_eq!(
+            extract_pv_storage_node(&make_pv("linbit.com/hostname", vec!["w0"])),
+            Some("w0".to_owned())
+        );
+        assert_eq!(
+            extract_pv_storage_node(&make_pv("linbit.com/hostname", vec!["w0", "w1"])),
+            None
+        );
+        assert_eq!(
             extract_pv_storage_node(&make_pv("topology.linstor.csi.linbit.com/node", vec!["w1"])),
             Some("w1".to_owned())
         );
@@ -599,6 +608,36 @@ mod tests {
         assert_eq!(
             extract_pv_storage_node(&make_pv("kubernetes.io/hostname", vec!["w1", "w2"])),
             None
+        );
+
+        let pv_with_both = PersistentVolume {
+            spec: Some(PersistentVolumeSpec {
+                node_affinity: Some(VolumeNodeAffinity {
+                    required: Some(NodeSelector {
+                        node_selector_terms: vec![NodeSelectorTerm {
+                            match_expressions: Some(vec![
+                                NodeSelectorRequirement {
+                                    key: "kubernetes.io/hostname".to_owned(),
+                                    operator: "In".to_owned(),
+                                    values: Some(vec!["stale-node".to_owned()]),
+                                },
+                                NodeSelectorRequirement {
+                                    key: "linbit.com/hostname".to_owned(),
+                                    operator: "In".to_owned(),
+                                    values: Some(vec!["actual-linstor-node".to_owned()]),
+                                },
+                            ]),
+                            match_fields: None,
+                        }],
+                    }),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_pv_storage_node(&pv_with_both),
+            Some("actual-linstor-node".to_owned())
         );
     }
 }
