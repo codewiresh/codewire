@@ -263,7 +263,7 @@ pub async fn list_reconciler_standby_pvcs(
                   s.slot_name, s.pool_name, s.pool_revision, s.storage_node,
                   s.size_gib, s.state, s.leased_environment_id, s.created_at,
                   s.updated_at, s.expires_at,
-                  COALESCE(h.state = 'ready', FALSE) AS snapshot_ready
+                  COALESCE(h.state IN ('capturing', 'ready'), FALSE) AS snapshot_ready
              FROM snapshot_standby_pvcs s
              LEFT JOIN hosted_snapshots h ON h.id = s.snapshot_id
             WHERE s.namespace = $1

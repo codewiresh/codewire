@@ -726,6 +726,29 @@ async fn create_fresh_direct_cold_slot(
     })
 }
 
+/// Maximum number of standby PVC rows [`try_lease_live_standby_pvc`] will
+/// inspect before falling back to a fresh PVC. Prevents a single stale/deleted
+/// standby row from forcing a duplicate PVC when healthy standbys remain.
+const MAX_STANDBY_LEASE_ATTEMPTS: usize = 3;
+
+/// Whether a live Kubernetes PVC matches the leased standby row's identity and
+/// expected phase (`Bound` when leased `'ready'`; `Bound`, `Pending`, or unset
+/// when adopting an in-flight `'warming'` clone).
+fn standby_pvc_live_check_ok(
+    pvc: &PersistentVolumeClaim,
+    leased: &LeasedSnapshotStandbyPvc,
+) -> bool {
+    let uid_ok = pvc.metadata.uid.as_deref() == Some(leased.pvc_uid.as_str());
+    let alive = pvc.metadata.deletion_timestamp.is_none();
+    let phase = pvc.status.as_ref().and_then(|s| s.phase.as_deref());
+    let phase_ok = if leased.was_ready {
+        phase == Some("Bound")
+    } else {
+        matches!(phase, Some("Bound" | "Pending") | None)
+    };
+    uid_ok && alive && phase_ok
+}
+
 /// Atomically lease and live-verify a zero-RAM standby CoW snapshot PVC
 /// matching `(namespace, org_id, snapshot_id, pool_name, pool_revision)`.
 #[allow(clippy::too_many_arguments)]
@@ -739,56 +762,59 @@ async fn try_lease_live_standby_pvc(
     pool_revision: &str,
     env_id: &str,
 ) -> Option<LeasedSnapshotStandbyPvc> {
-    let leased = match lease_standby_pvc(
-        pool,
-        namespace,
-        org_id,
-        snapshot_id,
-        pool_name,
-        pool_revision,
-        env_id,
-    )
-    .await
-    {
-        Ok(Some(leased)) => leased,
-        Ok(None) => return None,
-        Err(err) => {
-            tracing::warn!(
-                env = env_id,
-                snapshot_id,
-                error = %err,
-                "create: standby snapshot PVC lease failed; falling back to fresh PVC"
-            );
-            return None;
-        }
-    };
-    let live_ok = pvcs_api
-        .get_opt(&leased.pvc_name)
+    for _ in 0..MAX_STANDBY_LEASE_ATTEMPTS {
+        let leased = match lease_standby_pvc(
+            pool,
+            namespace,
+            org_id,
+            snapshot_id,
+            pool_name,
+            pool_revision,
+            env_id,
+        )
         .await
-        .ok()
-        .flatten()
-        .is_some_and(|pvc| {
-            let uid_ok = pvc.metadata.uid.as_deref() == Some(leased.pvc_uid.as_str());
-            let alive = pvc.metadata.deletion_timestamp.is_none();
-            let phase = pvc.status.as_ref().and_then(|s| s.phase.as_deref());
-            let phase_ok = if leased.was_ready {
-                phase == Some("Bound")
-            } else {
-                matches!(phase, Some("Bound" | "Pending") | None)
-            };
-            uid_ok && alive && phase_ok
-        });
-    if live_ok {
-        return Some(leased);
+        {
+            Ok(Some(leased)) => leased,
+            Ok(None) => return None,
+            Err(err) => {
+                tracing::warn!(
+                    env = env_id,
+                    snapshot_id,
+                    error = %err,
+                    "create: standby snapshot PVC lease failed; falling back to fresh PVC"
+                );
+                return None;
+            }
+        };
+        match pvcs_api.get_opt(&leased.pvc_name).await {
+            Ok(Some(pvc)) if standby_pvc_live_check_ok(&pvc, &leased) => {
+                return Some(leased);
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    env = env_id,
+                    snapshot_id,
+                    pvc = %leased.pvc_name,
+                    was_ready = leased.was_ready,
+                    "create: leased standby snapshot PVC failed live check; deleting and trying next"
+                );
+                let _ = delete_with_uid(pvcs_api, &leased.pvc_name, &leased.pvc_uid).await;
+                let _ = delete_standby_pvc_row(pool, &leased.pvc_uid).await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    env = env_id,
+                    snapshot_id,
+                    pvc = %leased.pvc_name,
+                    error = %err,
+                    "create: standby snapshot PVC live check errored; cleaning up leased row and falling back"
+                );
+                let _ = delete_with_uid(pvcs_api, &leased.pvc_name, &leased.pvc_uid).await;
+                let _ = delete_standby_pvc_row(pool, &leased.pvc_uid).await;
+                return None;
+            }
+        }
     }
-    tracing::warn!(
-        env = env_id,
-        snapshot_id,
-        pvc = %leased.pvc_name,
-        "create: leased standby snapshot PVC failed live check; deleting and falling back"
-    );
-    let _ = delete_with_uid(pvcs_api, &leased.pvc_name, &leased.pvc_uid).await;
-    let _ = delete_standby_pvc_row(pool, &leased.pvc_uid).await;
     None
 }
 
@@ -2063,5 +2089,73 @@ mod tests {
             workspace_pvc_uid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
         };
         assert!(!has_resumable_direct_cold_slot(&prebinding_only));
+    }
+
+    #[test]
+    fn standby_pvc_live_check_accepts_warming_pending_and_bound_rejects_stale() {
+        use k8s_openapi::api::core::v1::PersistentVolumeClaimStatus;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+
+        let make_leased = |was_ready: bool| LeasedSnapshotStandbyPvc {
+            pvc_uid: "uid-standby-1".to_owned(),
+            pvc_name: "cw-dpool-2000m-8192mi-120gi-aabbccdd-11223344-workspace".to_owned(),
+            slot_name: "cw-dpool-2000m-8192mi-120gi-aabbccdd-11223344".to_owned(),
+            storage_node: "node-alpha".to_owned(),
+            was_ready,
+        };
+        let make_pvc = |uid: &str, phase: Option<&str>, deleting: bool| PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                name: Some("cw-dpool-2000m-8192mi-120gi-aabbccdd-11223344-workspace".to_owned()),
+                uid: Some(uid.to_owned()),
+                deletion_timestamp: deleting
+                    .then_some(Time(k8s_openapi::jiff::Timestamp::UNIX_EPOCH)),
+                ..Default::default()
+            },
+            status: phase.map(|p| PersistentVolumeClaimStatus {
+                phase: Some(p.to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let warming = make_leased(false);
+        assert!(standby_pvc_live_check_ok(
+            &make_pvc("uid-standby-1", None, false),
+            &warming
+        ));
+        assert!(standby_pvc_live_check_ok(
+            &make_pvc("uid-standby-1", Some("Pending"), false),
+            &warming
+        ));
+        assert!(standby_pvc_live_check_ok(
+            &make_pvc("uid-standby-1", Some("Bound"), false),
+            &warming
+        ));
+        assert!(!standby_pvc_live_check_ok(
+            &make_pvc("uid-standby-1", Some("Lost"), false),
+            &warming
+        ));
+        assert!(!standby_pvc_live_check_ok(
+            &make_pvc("uid-other", Some("Pending"), false),
+            &warming
+        ));
+        assert!(!standby_pvc_live_check_ok(
+            &make_pvc("uid-standby-1", Some("Pending"), true),
+            &warming
+        ));
+
+        let ready = make_leased(true);
+        assert!(standby_pvc_live_check_ok(
+            &make_pvc("uid-standby-1", Some("Bound"), false),
+            &ready
+        ));
+        assert!(!standby_pvc_live_check_ok(
+            &make_pvc("uid-standby-1", Some("Pending"), false),
+            &ready
+        ));
+        assert!(!standby_pvc_live_check_ok(
+            &make_pvc("uid-standby-1", None, false),
+            &ready
+        ));
     }
 }

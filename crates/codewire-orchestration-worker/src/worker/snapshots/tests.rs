@@ -3900,3 +3900,102 @@ async fn db_snapshot_standby_pvc_store_enforces_scoping_order_and_trigger() -> a
     .await;
     db.finish(res).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_snapshot_standby_pvc_concurrent_warming_fanout_leases_without_duplicates()
+-> anyhow::Result<()> {
+    use std::collections::BTreeSet;
+
+    use anyhow::ensure;
+    use codewire_orchestration_core::sandbox::direct_pool::snapshot_standby_store::{
+        NewSnapshotStandbyPvc, insert_warming_standby_pvc, lease_standby_pvc,
+        list_reconciler_standby_pvcs,
+    };
+
+    use crate::test_database_support::TestDatabase;
+
+    let db = TestDatabase::create().await?;
+    let res = async {
+        db.user("u-fanout-1").await?;
+        db.organization("org-fanout-1").await?;
+        let pool = &db.pool;
+
+        // Pre-ready staging runs while hosted_snapshots.state is still 'capturing'.
+        sqlx::query(
+            "INSERT INTO hosted_snapshots
+                (id, org_id, created_by, source_environment_id, name, state, storage_node)
+             VALUES ('snap-fanout-1', 'org-fanout-1', 'u-fanout-1', 'env-src-1', 'sf1', 'capturing', 'node-alpha')",
+        )
+        .execute(pool)
+        .await?;
+
+        let rev = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pool_name = "cw-pool-2000m-8192mi-120gi-01234567";
+        for i in 0..5 {
+            let uid = format!("uid-fanout-{i}");
+            let slot_name = format!("cw-dpool-2000m-8192mi-120gi-01234567-aaaa000{i}");
+            let pvc_name = format!("{slot_name}-workspace");
+            insert_warming_standby_pvc(
+                pool,
+                &NewSnapshotStandbyPvc {
+                    pvc_uid: &uid,
+                    namespace: "sandboxes",
+                    org_id: "org-fanout-1",
+                    snapshot_id: "snap-fanout-1",
+                    pvc_name: &pvc_name,
+                    slot_name: &slot_name,
+                    pool_name,
+                    pool_revision: rev,
+                    storage_node: "node-alpha",
+                    size_gib: 120,
+                    ttl_seconds: 600,
+                },
+            )
+            .await?;
+        }
+
+        // Reconciler must treat 'capturing' snapshots as active so pre-ready
+        // warming standbys are never drained before state = 'ready' commits.
+        let capturing_rows = list_reconciler_standby_pvcs(pool, "sandboxes").await?;
+        ensure!(capturing_rows.len() == 5);
+        ensure!(capturing_rows.iter().all(|r| r.snapshot_ready));
+
+        sqlx::query("UPDATE hosted_snapshots SET state = 'ready' WHERE id = 'snap-fanout-1'")
+            .execute(pool)
+            .await?;
+
+        // Fire 8 concurrent fanout restore leases against the 5 warming standbys.
+        let lease_futs = (0..8).map(|i| {
+            let env_id = format!("env-fanout-{i}");
+            async move {
+                lease_standby_pvc(
+                    pool,
+                    "sandboxes",
+                    "org-fanout-1",
+                    "snap-fanout-1",
+                    pool_name,
+                    rev,
+                    &env_id,
+                )
+                .await
+            }
+        });
+        let outcomes = futures::future::try_join_all(lease_futs).await?;
+        let leased: Vec<_> = outcomes.into_iter().flatten().collect();
+        ensure!(
+            leased.len() == 5,
+            "expected exactly 5 warming standby leases, got {}",
+            leased.len()
+        );
+        ensure!(leased.iter().all(|l| !l.was_ready));
+        let unique_uids: BTreeSet<&str> = leased.iter().map(|l| l.pvc_uid.as_str()).collect();
+        ensure!(
+            unique_uids.len() == 5,
+            "concurrent fanout produced duplicate standby claims: {unique_uids:?}"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(res).await
+}

@@ -657,6 +657,38 @@ async fn capture_raw_locked(
             }
             None => None,
         };
+        // Stage zero-RAM CoW standby PVCs before committing `state = 'ready'`
+        // so immediate concurrent fanout restores lease these in-flight
+        // `'warming'` PVCs instead of missing them and creating duplicate
+        // LINSTOR volumes on the same storage node (#8009). Staging only posts
+        // the PVC manifests and records `'warming'` rows (without waiting for
+        // CSI bind), and is bounded so a slow API server never blocks capture.
+        if let (Some((kube, worker_cfg)), Some(storage_node_ref)) =
+            (standby_ctx.as_ref(), storage_node.as_deref())
+        {
+            let stage_fut = stage_standby_pvcs_after_direct_keep(
+                kube.clone(),
+                pool.clone(),
+                worker_cfg.clone(),
+                opts.placement.namespace.clone(),
+                opts.snapshot_id.to_owned(),
+                environment_id.to_owned(),
+                storage_node_ref.to_owned(),
+                quantity_bytes(&restore_size),
+                live_json.clone(),
+            );
+            if tokio::time::timeout(STAGE_STANDBY_BEFORE_READY_TIMEOUT, stage_fut)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    snapshot_id = opts.snapshot_id,
+                    environment_id,
+                    timeout_ms = STAGE_STANDBY_BEFORE_READY_TIMEOUT.as_millis() as u64,
+                    "snapshot standby PVC: pre-ready staging timed out; continuing snapshot commit"
+                );
+            }
+        }
         let sizing = SourceDiskSizingRow {
             runtime_profile: row.runtime_profile.clone(),
             disk_gb: row.disk_gb,
@@ -684,27 +716,6 @@ async fn capture_raw_locked(
             storage_node = ?storage_node,
             "hosted snapshot: direct-kept host-verified live checkpoint without clearing Pod"
         );
-        if let (Some((kube, worker_cfg)), Some(storage_node)) = (standby_ctx, storage_node) {
-            let pool = pool.clone();
-            let namespace = opts.placement.namespace.clone();
-            let snapshot_id = opts.snapshot_id.to_owned();
-            let environment_id = environment_id.to_owned();
-            let restore_bytes = quantity_bytes(&restore_size);
-            tokio::spawn(async move {
-                stage_standby_pvcs_after_direct_keep(
-                    kube,
-                    pool,
-                    worker_cfg,
-                    namespace,
-                    snapshot_id,
-                    environment_id,
-                    storage_node,
-                    restore_bytes,
-                    live_json,
-                )
-                .await;
-            });
-        }
         return Ok(None);
     }
     // A confidential source never reaches here (`classify_capture_source`),
@@ -765,8 +776,14 @@ async fn capture_raw_locked(
     Ok(None)
 }
 
-/// Best-effort background staging of zero-RAM CoW standby PVCs right after a
-/// direct-kept live `standard` snapshot commits `'ready'` (#7140).
+/// Upper bound for inline standby PVC staging before committing a direct-kept
+/// snapshot as `'ready'`. Staging only creates the K8s PVC manifests and
+/// `'warming'` rows (no CSI bind wait), so it normally finishes in tens of
+/// milliseconds.
+const STAGE_STANDBY_BEFORE_READY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Best-effort staging of zero-RAM CoW standby PVCs right before a direct-kept
+/// live `standard` snapshot commits `'ready'` (#7140, #8009).
 #[allow(clippy::too_many_arguments)]
 async fn stage_standby_pvcs_after_direct_keep(
     kube: kube::Client,
