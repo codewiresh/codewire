@@ -256,8 +256,8 @@ message NetworkPolicySelector {
   }
 }
 
-// One allow rule: an exact name, a `*.` descendant pattern or a public CIDR,
-// and the TCP ports it may be dialed on.
+// One allow or deny rule: an exact name, a `*.` descendant pattern or a public
+// CIDR, and the TCP ports it applies to.
 message NetworkPolicyRule {
   string target = 1;
   repeated uint32 ports = 2;
@@ -269,7 +269,7 @@ message NetworkPolicy {
   // The revision this message describes.
   uint32 revision = 3;
   uint32 current_revision = 4;
-  // In canonical order.
+  // Allow rules, in canonical order.
   repeated NetworkPolicyRule rules = 5;
   // Lowercase hex SHA-256 of the canonical document the brokers enforce.
   string digest = 6;
@@ -279,6 +279,8 @@ message NetworkPolicy {
   // could not take it and which take it at their next start.
   repeated string enforced_in = 8;
   repeated string restart_required_in = 9;
+  // Deny rules, in canonical order (#5456).
+  repeated NetworkPolicyRule deny_rules = 10;
 }
 
 message CreateNetworkPolicyRequest {
@@ -304,8 +306,10 @@ message GetNetworkPolicyRequest {
 message UpdateNetworkPolicyRequest {
   NetworkPolicySelector policy = 1;
   repeated NetworkPolicyRule allow = 2;
-  // Targets whose rules the new revision drops.
+  // Targets whose rules (allow and deny) the new revision drops.
   repeated string remove = 3;
+  // Deny rules to add or merge (#5456).
+  repeated NetworkPolicyRule deny = 4;
 }
 
 message SshStreamFrame {

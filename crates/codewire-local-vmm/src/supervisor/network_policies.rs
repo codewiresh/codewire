@@ -4,7 +4,7 @@
 //! what to change.
 
 use codewire_egress_policy::reference::{PolicyId, PolicyName, PolicyReferenceError};
-use codewire_egress_policy::typed::{AllowRule, AllowTarget};
+use codewire_egress_policy::typed::{AllowRule, AllowTarget, DenyRule};
 use tonic::Status;
 
 use codewire_egress_policy::BuiltinPolicy;
@@ -189,6 +189,7 @@ pub(super) fn update(
 ) -> Result<v1::NetworkPolicy, Status> {
     let selector = selector_from(request.policy)?;
     let add = rules_from(&request.allow)?;
+    let deny = deny_rules_from(&request.deny)?;
     if request.remove.len() > MAX_REQUEST_RULES {
         return Err(Status::invalid_argument(format!(
             "at most {MAX_REQUEST_RULES} targets can be removed at once"
@@ -199,13 +200,13 @@ pub(super) fn update(
         .iter()
         .map(|target| target_from(target))
         .collect::<Result<Vec<_>, _>>()?;
-    if add.is_empty() && remove.is_empty() {
+    if add.is_empty() && deny.is_empty() && remove.is_empty() {
         return Err(Status::invalid_argument(
-            "name at least one target to allow or remove",
+            "name at least one target to allow, deny or remove",
         ));
     }
     store
-        .update(&selector, add, &remove)
+        .update_with_denies(&selector, add, deny, &remove)
         .map(|stored| policy_proto(&stored))
         .map_err(status)
 }
@@ -276,6 +277,29 @@ fn rules_from(rules: &[v1::NetworkPolicyRule]) -> Result<Vec<AllowRule>, Status>
         .collect()
 }
 
+fn deny_rules_from(rules: &[v1::NetworkPolicyRule]) -> Result<Vec<DenyRule>, Status> {
+    if rules.len() > MAX_REQUEST_RULES {
+        return Err(Status::invalid_argument(format!(
+            "at most {MAX_REQUEST_RULES} rules can be added at once"
+        )));
+    }
+    rules
+        .iter()
+        .map(|rule| {
+            let ports = rule
+                .ports
+                .iter()
+                .map(|port| {
+                    u16::try_from(*port)
+                        .map_err(|_| Status::invalid_argument(format!("{port} is not a TCP port")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            DenyRule::new(target_from(&rule.target)?, ports)
+                .map_err(|error| Status::invalid_argument(error.to_string()))
+        })
+        .collect()
+}
+
 pub(super) fn policy_proto(stored: &StoredPolicy) -> v1::NetworkPolicy {
     v1::NetworkPolicy {
         id: stored.id.to_string(),
@@ -285,6 +309,15 @@ pub(super) fn policy_proto(stored: &StoredPolicy) -> v1::NetworkPolicy {
         rules: stored
             .policy
             .rules()
+            .iter()
+            .map(|rule| v1::NetworkPolicyRule {
+                target: rule.target().to_string(),
+                ports: rule.ports().iter().map(|port| u32::from(*port)).collect(),
+            })
+            .collect(),
+        deny_rules: stored
+            .policy
+            .deny_rules()
             .iter()
             .map(|rule| v1::NetworkPolicyRule {
                 target: rule.target().to_string(),
@@ -395,6 +428,7 @@ mod tests {
                     policy: by_name("work"),
                     allow: vec![rule(target, &ports)],
                     remove: vec![],
+                    deny: vec![],
                 },
             )
             .unwrap_err();
@@ -410,6 +444,7 @@ mod tests {
                 policy: by_name("work"),
                 allow: vec![],
                 remove: vec!["pypi.org".to_owned()],
+                deny: vec![],
             },
         )
         .unwrap_err();
@@ -510,6 +545,7 @@ mod tests {
                 policy: by_name("work"),
                 allow: vec![rule("pypi.org", &[443])],
                 remove: vec![],
+                deny: vec![],
             },
         )
         .unwrap();
@@ -562,5 +598,59 @@ mod tests {
             "work"
         );
         assert!(list(&store).unwrap().policies.is_empty());
+    }
+
+    #[test]
+    fn deny_rules_add_a_revision_reject_noops_and_remove_by_target() {
+        let store = NetworkPolicyStore::in_memory().unwrap();
+        create(
+            &store,
+            v1::CreateNetworkPolicyRequest {
+                name: "no-claude".to_owned(),
+                from: None,
+                allow: vec![],
+            },
+        )
+        .unwrap();
+
+        let denied = update(
+            &store,
+            v1::UpdateNetworkPolicyRequest {
+                policy: by_name("no-claude"),
+                allow: vec![],
+                remove: vec![],
+                deny: vec![rule("API.Anthropic.com", &[443])],
+            },
+        )
+        .unwrap();
+        assert_eq!(denied.revision, 2);
+        assert!(denied.rules.is_empty());
+        assert_eq!(denied.deny_rules, [rule("api.anthropic.com", &[443])]);
+
+        let unchanged = update(
+            &store,
+            v1::UpdateNetworkPolicyRequest {
+                policy: by_name("no-claude"),
+                allow: vec![],
+                remove: vec![],
+                deny: vec![rule("api.anthropic.com", &[443])],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(unchanged.code(), tonic::Code::FailedPrecondition);
+        assert!(unchanged.message().contains("already denies"));
+
+        let removed = update(
+            &store,
+            v1::UpdateNetworkPolicyRequest {
+                policy: by_name("no-claude"),
+                allow: vec![],
+                remove: vec!["api.anthropic.com".to_owned()],
+                deny: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(removed.revision, 3);
+        assert!(removed.deny_rules.is_empty());
     }
 }

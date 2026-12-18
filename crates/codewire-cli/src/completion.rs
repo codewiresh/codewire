@@ -108,7 +108,7 @@ fn completer_for(path: &[&str], argument: &Arg) -> Option<ArgValueCompleter> {
     if path == ["policy", "create"] && id == "from" {
         return Some(ArgValueCompleter::new(account_names::policies_from));
     }
-    if matches!(path, ["policy", "allow" | "rm" | "delete"]) && id == "name" {
+    if matches!(path, ["policy", "allow" | "deny" | "rm" | "delete"]) && id == "name" {
         return Some(ArgValueCompleter::new(account_names::policies_stored));
     }
     if (path == ["policy", "check"] && id == "name") || named("POLICY") || id == "policy" {

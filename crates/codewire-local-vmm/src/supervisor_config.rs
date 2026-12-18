@@ -15,7 +15,7 @@ use crate::control::v1;
 // Bump for every detached-supervisor behavior change, even if the protobuf
 // message layout itself remains wire-compatible. Linux and Darwin serve the
 // same shared supervisor; Darwin's former stopped-state dispatcher was 8.
-pub const NATIVE_SUPERVISOR_PROTOCOL_VERSION: u32 = 35;
+pub const NATIVE_SUPERVISOR_PROTOCOL_VERSION: u32 = 36;
 /// The oldest supervisor protocol this cw works with: v0.3.388's (#2826). After a cw
 /// update, a supervisor in [minimum, current] keeps serving its VMs; only an
 /// idle older one is replaced (`supervisor_upgrade`).
@@ -125,6 +125,10 @@ pub const SUPERVISOR_PROTOCOL_CHANGES: &[(u32, &str)] = &[
         35,
         "local VM Mesh peer bridge and network_access (#7478): MeshAttachment.network_access, in-sandbox ListSelfSessions and ReadSelfInbox, and host-side MeshPeerService peer bridge for Mesh-attached local VMs; an older supervisor serves self-read only and ignores network_access",
     ),
+    (
+        36,
+        "network policy deny rules (#5456): UpdateNetworkPolicyRequest.deny and NetworkPolicy.deny_rules store and enforce explicit deny rules on local network policies, including intercepted hosts; an older supervisor ignores deny rules",
+    ),
 ];
 
 /// A supervisor capability newer than the minimum protocol.
@@ -176,10 +180,13 @@ pub enum SupervisorFeature {
     /// Host-side `MeshPeerService` bridge, self-session/inbox RPCs, and
     /// `MeshAttachment.network_access` for local VMs (#7478).
     LocalMeshPeerBridge,
+    /// Network policy deny rules (`UpdateNetworkPolicyRequest.deny` and
+    /// `NetworkPolicy.deny_rules`, #5456).
+    NetworkPolicyDeny,
 }
 
 impl SupervisorFeature {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Retire,
         Self::Ssh,
         Self::NetworkPolicies,
@@ -200,6 +207,7 @@ impl SupervisorFeature {
         Self::Labels,
         Self::HostCredentialBridge,
         Self::LocalMeshPeerBridge,
+        Self::NetworkPolicyDeny,
     ];
 
     /// The protocol that introduced it.
@@ -225,6 +233,7 @@ impl SupervisorFeature {
             Self::Labels => 33,
             Self::HostCredentialBridge => 34,
             Self::LocalMeshPeerBridge => 35,
+            Self::NetworkPolicyDeny => 36,
         }
     }
 }
@@ -532,7 +541,7 @@ mod tests {
     fn compatibility_requires_the_expected_configuration_but_not_host_effects() {
         let config = test_config();
         let info = supervisor_info(&config);
-        assert_eq!(info.protocol_version, 35);
+        assert_eq!(info.protocol_version, 36);
         assert!(admit_supervisor_info(&info, None).is_ok());
         assert!(admit_supervisor_info(&info, Some(&config.configuration_digest())).is_ok());
         assert!(matches!(

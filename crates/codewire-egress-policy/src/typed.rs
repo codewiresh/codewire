@@ -1,16 +1,20 @@
-//! The typed rule subset a user policy may contain (#2537).
+//! The typed rule subset a user policy may contain (#2537, #5456).
 //!
-//! A user policy is default deny plus allow rules. Each rule selects one
-//! exact DNS name, one descendant-domain pattern (every descendant, never the
-//! apex) or one public CIDR, plus a finite set of TCP ports. Its content is
-//! still one version 1 document, in a canonical form this module writes and
-//! reads, so the brokers evaluate it with the same [`CompiledPolicy`] as any
-//! other document and its digest does not depend on rule order.
+//! A user policy is default deny plus allow rules and deny rules. Each rule
+//! selects one exact DNS name, one descendant-domain pattern (every
+//! descendant, never the apex) or one public CIDR, plus a finite set of TCP
+//! ports. Its content is still one version 1 document, in a canonical form
+//! this module writes and reads, so the brokers evaluate it with the same
+//! [`CompiledPolicy`] as any other document and its digest does not depend on
+//! rule order.
 //!
-//! In that form a name rule is two version 1 rules: `<id>.dns` lets the name
-//! resolve and `<id>.tcp` lets its leased addresses be dialed on the rule's
-//! ports. A CIDR rule is `<id>.tcp` alone. The id is derived from the target.
-//! `locked` is the empty set; `open` is outside the subset.
+//! In that form an allow name rule is two version 1 rules: `<id>.dns` lets the
+//! name resolve and `<id>.tcp` lets its leased addresses be dialed on the
+//! rule's ports. An allow CIDR rule is `<id>.tcp` alone. A deny rule is
+//! `deny-<hash>.tcp` alone, which refuses dials on its ports even on an
+//! intercepted host (SPEC, the interception paragraph). The id is derived from
+//! the target and action. `locked` is the empty set; `open` is outside the
+//! subset.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -32,6 +36,9 @@ pub const MAX_ALLOW_RULES: usize = 64;
 pub const MAX_ALLOW_RULE_PORTS: usize = 32;
 
 const RULE_ID_DOMAIN: &[u8] = b"codewire.egress-policy/allow-rule/v1\0";
+const DENY_RULE_ID_DOMAIN: &[u8] = b"codewire.egress-policy/deny-rule/v1\0";
+const ALLOW_ID_PREFIX: &str = "allow-";
+const DENY_ID_PREFIX: &str = "deny-";
 const DNS_SUFFIX: &str = ".dns";
 const TCP_SUFFIX: &str = ".tcp";
 const DNS_PORT: u16 = 53;
@@ -128,18 +135,27 @@ impl AllowTarget {
 
     /// The version 1 rule id prefix for this target.
     fn rule_id(&self) -> String {
+        self.rule_id_with(RULE_ID_DOMAIN, ALLOW_ID_PREFIX)
+    }
+
+    /// The version 1 deny rule id prefix for this target.
+    fn deny_rule_id(&self) -> String {
+        self.rule_id_with(DENY_RULE_ID_DOMAIN, DENY_ID_PREFIX)
+    }
+
+    fn rule_id_with(&self, domain: &[u8], prefix: &str) -> String {
         let (tag, value): (&[u8], String) = match &self.0 {
             Target::Name(name) => (b"name", name.clone()),
             Target::Descendants(suffix) => (b"descendants", suffix.clone()),
             Target::Cidr(network) => (b"cidr", network.to_string()),
         };
         let mut hasher = Sha256::new();
-        hasher.update(RULE_ID_DOMAIN);
+        hasher.update(domain);
         hasher.update(tag);
         hasher.update(b"\0");
         hasher.update(value.as_bytes());
         let digest = hasher.finalize();
-        let mut id = String::from("allow-");
+        let mut id = String::from(prefix);
         for byte in &digest[..8] {
             id.push_str(&format!("{byte:02x}"));
         }
@@ -247,24 +263,93 @@ impl AllowRule {
     }
 }
 
-/// A user policy in the supported subset: default deny plus allow rules,
-/// each target at most once, at most [`MAX_ALLOW_RULES`] rules.
+/// One deny rule: a target and the TCP ports it is explicitly refused on,
+/// even when the host is intercepted or matched by an allow rule (#5456).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DenyRule {
+    target: AllowTarget,
+    ports: Vec<u16>,
+}
+
+impl DenyRule {
+    /// Ports must be non-zero and distinct, at least one and at most
+    /// [`MAX_ALLOW_RULE_PORTS`].
+    pub fn new(
+        target: AllowTarget,
+        ports: impl IntoIterator<Item = u16>,
+    ) -> Result<Self, TypedPolicyError> {
+        let rule = AllowRule::new(target, ports)?;
+        Ok(Self {
+            target: rule.target,
+            ports: rule.ports,
+        })
+    }
+
+    pub fn target(&self) -> &AllowTarget {
+        &self.target
+    }
+
+    /// Ascending and distinct.
+    pub fn ports(&self) -> &[u16] {
+        &self.ports
+    }
+
+    fn rule(&self) -> PolicyRule {
+        let id = self.target.deny_rule_id();
+        let (cidrs, destinations) = match &self.target.0 {
+            Target::Cidr(network) => (vec![network.to_string()], Vec::new()),
+            Target::Name(_) | Target::Descendants(_) => (Vec::new(), vec![self.target.to_string()]),
+        };
+        PolicyRule {
+            id: format!("{id}{TCP_SUFFIX}"),
+            action: PolicyAction::Deny,
+            protocols: vec![EgressProtocol::Tcp],
+            ports: self.ports.clone(),
+            cidrs,
+            destinations,
+            route_classes: vec![RouteClass::General],
+        }
+    }
+}
+
+/// A user policy in the supported subset: default deny plus allow rules and
+/// deny rules, each target at most once per action, at most
+/// [`MAX_ALLOW_RULES`] rules in total.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TypedPolicy {
     rules: Vec<AllowRule>,
+    deny_rules: Vec<DenyRule>,
 }
 
 impl TypedPolicy {
     pub fn new(rules: impl IntoIterator<Item = AllowRule>) -> Result<Self, TypedPolicyError> {
+        Self::new_with_denies(rules, std::iter::empty())
+    }
+
+    pub fn new_with_denies(
+        rules: impl IntoIterator<Item = AllowRule>,
+        deny_rules: impl IntoIterator<Item = DenyRule>,
+    ) -> Result<Self, TypedPolicyError> {
         let mut rules: Vec<AllowRule> = rules.into_iter().collect();
-        if rules.len() > MAX_ALLOW_RULES {
+        let mut deny_rules: Vec<DenyRule> = deny_rules.into_iter().collect();
+        let total = rules.len() + deny_rules.len();
+        if total > MAX_ALLOW_RULES {
             return Err(TypedPolicyError::TooManyRules {
-                actual: rules.len(),
+                actual: total,
                 maximum: MAX_ALLOW_RULES,
             });
         }
         rules.sort();
         if let Some(pair) = rules
+            .windows(2)
+            .find(|pair| pair[0].target == pair[1].target)
+        {
+            return Err(TypedPolicyError::DuplicateTarget(
+                pair[0].target.to_string(),
+            ));
+        }
+        deny_rules.sort();
+        if let Some(pair) = deny_rules
             .windows(2)
             .find(|pair| pair[0].target == pair[1].target)
         {
@@ -279,7 +364,16 @@ impl TypedPolicy {
                 detail: "its rule id collides with another rule's",
             });
         }
-        Ok(Self { rules })
+        if let Some(rule) = deny_rules
+            .iter()
+            .find(|rule| !ids.insert(rule.target.deny_rule_id()))
+        {
+            return Err(TypedPolicyError::InvalidRule {
+                target: rule.target.to_string(),
+                detail: "its rule id collides with another rule's",
+            });
+        }
+        Ok(Self { rules, deny_rules })
     }
 
     /// Read a version 1 document that is in the subset's canonical form.
@@ -288,6 +382,7 @@ impl TypedPolicy {
         let compiled = CompiledPolicy::compile(document.clone())?;
         let canonical = compiled.canonical_document();
         let mut rules = Vec::new();
+        let mut deny_rules = Vec::new();
         for rule in &canonical.rules {
             if rule.id.ends_with(DNS_SUFFIX) {
                 continue;
@@ -298,9 +393,6 @@ impl TypedPolicy {
             };
             if !rule.id.ends_with(TCP_SUFFIX) {
                 return Err(unsupported("its id is not a .dns or .tcp allow rule id"));
-            }
-            if rule.action != PolicyAction::Allow {
-                return Err(unsupported("only allow rules are supported"));
             }
             if rule.protocols != [EgressProtocol::Tcp] {
                 return Err(unsupported("a .tcp rule allows TCP only"));
@@ -321,16 +413,31 @@ impl TypedPolicy {
                 rule_id: rule.id.clone(),
                 detail: error.detail(),
             })?;
-            rules.push(
-                AllowRule::new(target, rule.ports.iter().copied()).map_err(|error| {
-                    TypedPolicyError::UnsupportedRule {
-                        rule_id: rule.id.clone(),
-                        detail: error.detail(),
+            match rule.action {
+                PolicyAction::Allow => {
+                    rules.push(AllowRule::new(target, rule.ports.iter().copied()).map_err(
+                        |error| TypedPolicyError::UnsupportedRule {
+                            rule_id: rule.id.clone(),
+                            detail: error.detail(),
+                        },
+                    )?);
+                }
+                PolicyAction::Deny => {
+                    if !rule.id.starts_with(DENY_ID_PREFIX) {
+                        return Err(unsupported(
+                            "it is not in the canonical form of its allow rule",
+                        ));
                     }
-                })?,
-            );
+                    deny_rules.push(DenyRule::new(target, rule.ports.iter().copied()).map_err(
+                        |error| TypedPolicyError::UnsupportedRule {
+                            rule_id: rule.id.clone(),
+                            detail: error.detail(),
+                        },
+                    )?);
+                }
+            }
         }
-        let typed = Self::new(rules)?;
+        let typed = Self::new_with_denies(rules, deny_rules)?;
         let expected = typed.to_document().rules;
         let mut expected_rules = expected.iter();
         for rule in &canonical.rules {
@@ -350,9 +457,14 @@ impl TypedPolicy {
         Ok(typed)
     }
 
-    /// Ascending by target.
+    /// Allow rules, ascending by target.
     pub fn rules(&self) -> &[AllowRule] {
         &self.rules
+    }
+
+    /// Deny rules, ascending by target.
+    pub fn deny_rules(&self) -> &[DenyRule] {
+        &self.deny_rules
     }
 
     /// The allow rule a version 1 rule id from a decision belongs to.
@@ -365,9 +477,22 @@ impl TypedPolicy {
             .find(|rule| rule.target.rule_id() == prefix)
     }
 
+    /// The deny rule a version 1 rule id from a decision belongs to.
+    pub fn deny_rule_for_id(&self, rule_id: &str) -> Option<&DenyRule> {
+        let prefix = rule_id.strip_suffix(TCP_SUFFIX)?;
+        self.deny_rules
+            .iter()
+            .find(|rule| rule.target.deny_rule_id() == prefix)
+    }
+
     /// The canonical version 1 document, rules ascending by id.
     pub fn to_document(&self) -> PolicyDocument {
-        let mut rules: Vec<PolicyRule> = self.rules.iter().flat_map(AllowRule::rules).collect();
+        let mut rules: Vec<PolicyRule> = self
+            .rules
+            .iter()
+            .flat_map(AllowRule::rules)
+            .chain(self.deny_rules.iter().map(DenyRule::rule))
+            .collect();
         rules.sort_by(|left, right| left.id.cmp(&right.id));
         PolicyDocument {
             version: POLICY_SCHEMA_VERSION,
@@ -406,21 +531,54 @@ impl TypedPolicy {
                 None => merged.push(rule),
             }
         }
-        Self::new(merged)
+        Self::new_with_denies(merged, self.deny_rules.clone())
     }
 
-    /// These rules without the rules for `targets`. Every target must have a
-    /// rule: the first that has none is the error.
+    /// These rules plus `deny_rules`. A target already denied gains the new
+    /// ports.
+    pub fn with_deny_rules(
+        &self,
+        deny_rules: impl IntoIterator<Item = DenyRule>,
+    ) -> Result<Self, TypedPolicyError> {
+        let mut merged: Vec<DenyRule> = self.deny_rules.clone();
+        for rule in deny_rules {
+            match merged
+                .iter_mut()
+                .find(|existing| existing.target == rule.target)
+            {
+                Some(existing) => {
+                    let ports = existing
+                        .ports
+                        .iter()
+                        .chain(rule.ports())
+                        .copied()
+                        .collect::<BTreeSet<_>>();
+                    *existing = DenyRule::new(existing.target.clone(), ports)?;
+                }
+                None => merged.push(rule),
+            }
+        }
+        Self::new_with_denies(self.rules.clone(), merged)
+    }
+
+    /// These rules without the allow or deny rules for `targets`. Every target
+    /// must have at least one rule: the first that has none is the error.
     pub fn without_targets(&self, targets: &[AllowTarget]) -> Result<Self, AllowTarget> {
-        if let Some(missing) = targets
-            .iter()
-            .find(|target| !self.rules.iter().any(|rule| rule.target == **target))
-        {
+        if let Some(missing) = targets.iter().find(|target| {
+            !self.rules.iter().any(|rule| rule.target == **target)
+                && !self.deny_rules.iter().any(|rule| rule.target == **target)
+        }) {
             return Err(missing.clone());
         }
         Ok(Self {
             rules: self
                 .rules
+                .iter()
+                .filter(|rule| !targets.contains(&rule.target))
+                .cloned()
+                .collect(),
+            deny_rules: self
+                .deny_rules
                 .iter()
                 .filter(|rule| !targets.contains(&rule.target))
                 .cloned()
@@ -753,7 +911,7 @@ mod tests {
         };
         assert_eq!(
             mutate(&|document| document.rules[tcp_index].action = PolicyAction::Deny),
-            named("only allow rules are supported")
+            named("it is not in the canonical form of its allow rule")
         );
         assert_eq!(
             mutate(&|document| document.rules[tcp_index]
@@ -828,6 +986,81 @@ mod tests {
                 });
             }),
             "egress policy rule zz.dns is outside the supported subset: it is not in the canonical form of its allow rule"
+        );
+    }
+
+    #[test]
+    fn deny_rules_round_trip_merge_remove_and_beat_allow_rules() {
+        let base = TypedPolicy::default();
+        let with_deny = base
+            .with_deny_rules([
+                DenyRule::new(target("API.Anthropic.com"), [443]).unwrap(),
+                DenyRule::new(target("*.openai.com"), [443]).unwrap(),
+                DenyRule::new(target("185.199.108.0/22"), [443]).unwrap(),
+            ])
+            .unwrap();
+        let document = with_deny.to_document();
+        assert_eq!(document.rules.len(), 3);
+        for rule in &document.rules {
+            assert!(
+                rule.id.starts_with("deny-") && rule.id.ends_with(".tcp") && rule.id.len() == 25,
+                "{}",
+                rule.id
+            );
+            assert_eq!(rule.action, PolicyAction::Deny);
+        }
+        assert_eq!(TypedPolicy::from_document(&document).unwrap(), with_deny);
+
+        // Merging adds ports without duplicating the target.
+        let merged = with_deny
+            .with_deny_rules([DenyRule::new(target("api.anthropic.com"), [80, 443]).unwrap()])
+            .unwrap();
+        let anthropic = merged
+            .deny_rules()
+            .iter()
+            .find(|rule| rule.target().to_string() == "api.anthropic.com")
+            .unwrap();
+        assert_eq!(anthropic.ports(), [80, 443]);
+
+        // A deny rule beats an allow rule for the same or broader target.
+        let mixed = merged
+            .with_rules([rule("*.anthropic.com", &[80, 443])])
+            .unwrap();
+        let compiled = mixed.compile();
+        let ip: IpAddr = "93.184.216.34".parse().unwrap();
+        let denied = compiled.evaluate(
+            &EgressRequest::tcp(ip, 443, Some("api.anthropic.com"), RouteClass::General).unwrap(),
+        );
+        assert_eq!(denied.reason, DecisionReason::RuleDeny);
+        let found = mixed
+            .deny_rule_for_id(denied.rule_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(found.target().to_string(), "api.anthropic.com");
+        assert!(
+            mixed
+                .rule_for_id(denied.rule_id.as_deref().unwrap())
+                .is_none()
+        );
+
+        let allowed = compiled.evaluate(
+            &EgressRequest::tcp(ip, 443, Some("docs.anthropic.com"), RouteClass::General).unwrap(),
+        );
+        assert_eq!(allowed.reason, DecisionReason::RuleAllow);
+
+        // Removing a target drops its deny rule (and fails if absent).
+        let removed = mixed
+            .without_targets(&[target("api.anthropic.com")])
+            .unwrap();
+        assert!(
+            !removed
+                .deny_rules()
+                .iter()
+                .any(|rule| rule.target().to_string() == "api.anthropic.com")
+        );
+        assert!(
+            removed
+                .without_targets(&[target("api.anthropic.com")])
+                .is_err()
         );
     }
 }

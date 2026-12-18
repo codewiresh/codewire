@@ -47,7 +47,7 @@ impl CheckDestination {
 pub struct PolicyCheck {
     /// `None` when allowed; otherwise the refusal's reason.
     pub refusal: Option<RefusalReason>,
-    /// The rule that allows it.
+    /// The rule that allows it, or the deny rule that refuses it.
     pub rule_id: Option<String>,
     /// For a name: networks that allow the dial when the name answers an
     /// address inside one, though the name alone does not.
@@ -63,9 +63,13 @@ impl PolicyCheck {
     }
 
     fn refused(reason: RefusalReason) -> Self {
+        Self::refused_by_rule(reason, None)
+    }
+
+    fn refused_by_rule(reason: RefusalReason, rule_id: Option<String>) -> Self {
         Self {
             refusal: Some(reason),
-            rule_id: None,
+            rule_id,
             allowed_within: Vec::new(),
             refused_within: Vec::new(),
         }
@@ -99,6 +103,12 @@ impl CompiledPolicy {
                 if decision.is_allowed() {
                     return Ok(PolicyCheck::allowed(decision.rule_id));
                 }
+                if decision.reason == DecisionReason::RuleDeny {
+                    return Ok(PolicyCheck::refused_by_rule(
+                        RefusalReason::AddressNotAllowed,
+                        decision.rule_id,
+                    ));
+                }
                 Ok(PolicyCheck::refused(
                     if self.allows_on_another_port(&request) {
                         RefusalReason::PortNotAllowed
@@ -113,12 +123,26 @@ impl CompiledPolicy {
                 }
                 let lookup = self.evaluate(&EgressRequest::dns_query(name, route_class)?);
                 if !lookup.is_allowed() {
-                    return Ok(PolicyCheck::refused(match lookup.reason {
-                        DecisionReason::ProtectedName(_) | DecisionReason::ProtectedAddress(_) => {
-                            RefusalReason::ProtectedAnswersOnly
-                        }
-                        _ => RefusalReason::NameNotAllowed,
-                    }));
+                    if matches!(
+                        lookup.reason,
+                        DecisionReason::ProtectedName(_) | DecisionReason::ProtectedAddress(_)
+                    ) {
+                        return Ok(PolicyCheck::refused(RefusalReason::ProtectedAnswersOnly));
+                    }
+                    if lookup.reason == DecisionReason::RuleDeny {
+                        return Ok(PolicyCheck::refused_by_rule(
+                            RefusalReason::NameNotAllowed,
+                            lookup.rule_id,
+                        ));
+                    }
+                    let dial = self.judge_named_dial(name, port, route_class)?;
+                    if let Some((PolicyAction::Deny, rule_id)) = dial.decided_by {
+                        return Ok(PolicyCheck::refused_by_rule(
+                            RefusalReason::NameNotAllowed,
+                            Some(rule_id),
+                        ));
+                    }
+                    return Ok(PolicyCheck::refused(RefusalReason::NameNotAllowed));
                 }
                 let dial = self.judge_named_dial(name, port, route_class)?;
                 match dial.decided_by {
@@ -126,12 +150,12 @@ impl CompiledPolicy {
                         refused_within: dial.refused_within,
                         ..PolicyCheck::allowed(Some(rule_id))
                     }),
-                    decided_by => Ok(PolicyCheck {
-                        allowed_within: if decided_by.is_some() {
-                            Vec::new()
-                        } else {
-                            dial.allowed_within
-                        },
+                    Some((PolicyAction::Deny, rule_id)) => Ok(PolicyCheck::refused_by_rule(
+                        RefusalReason::NameNotAllowed,
+                        Some(rule_id),
+                    )),
+                    None => Ok(PolicyCheck {
+                        allowed_within: dial.allowed_within,
                         ..PolicyCheck::refused(if dial.allowed_on_another_port {
                             RefusalReason::PortNotAllowed
                         } else {
@@ -436,5 +460,78 @@ mod tests {
             check(&locked, "8.8.8.8", 443),
             Some(RefusalReason::AddressNotAllowed)
         );
+    }
+
+    #[test]
+    fn check_names_the_deny_rule_when_it_refuses() {
+        use crate::typed::DenyRule;
+
+        let target = |value: &str| AllowTarget::parse(value).unwrap();
+        // Starting from locked (no allow rules) with a deny rule.
+        let locked_deny = TypedPolicy::default()
+            .with_deny_rules([
+                DenyRule::new(target("api.anthropic.com"), [443]).unwrap(),
+                DenyRule::new(target("185.199.108.0/22"), [443]).unwrap(),
+            ])
+            .unwrap();
+        let compiled = locked_deny.compile();
+        let refused_name = compiled
+            .check(&CheckDestination::parse("api.anthropic.com").unwrap(), 443)
+            .unwrap();
+        assert_eq!(refused_name.refusal, Some(RefusalReason::NameNotAllowed));
+        let matched = locked_deny
+            .deny_rule_for_id(refused_name.rule_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(matched.target().to_string(), "api.anthropic.com");
+
+        // Another port on the same host has no deny rule.
+        let default_denied = compiled
+            .check(&CheckDestination::parse("api.anthropic.com").unwrap(), 80)
+            .unwrap();
+        assert_eq!(default_denied.refusal, Some(RefusalReason::NameNotAllowed));
+        assert_eq!(default_denied.rule_id, None);
+
+        // A CIDR deny rule names itself for addresses inside it.
+        let refused_addr = compiled
+            .check(&CheckDestination::parse("185.199.108.153").unwrap(), 443)
+            .unwrap();
+        assert_eq!(refused_addr.refusal, Some(RefusalReason::AddressNotAllowed));
+        assert_eq!(
+            locked_deny
+                .deny_rule_for_id(refused_addr.rule_id.as_deref().unwrap())
+                .unwrap()
+                .target()
+                .to_string(),
+            "185.199.108.0/22"
+        );
+
+        // When an allow rule matches, the deny rule still wins and is named.
+        let mixed = locked_deny
+            .with_rules([
+                AllowRule::new(target("*.anthropic.com"), [80, 443]).unwrap(),
+                AllowRule::new(target("185.199.108.0/22"), [80, 443]).unwrap(),
+            ])
+            .unwrap();
+        let mixed_compiled = mixed.compile();
+        let overridden_name = mixed_compiled
+            .check(&CheckDestination::parse("api.anthropic.com").unwrap(), 443)
+            .unwrap();
+        assert_eq!(overridden_name.refusal, Some(RefusalReason::NameNotAllowed));
+        assert_eq!(
+            mixed
+                .deny_rule_for_id(overridden_name.rule_id.as_deref().unwrap())
+                .unwrap()
+                .target()
+                .to_string(),
+            "api.anthropic.com"
+        );
+        let overridden_addr = mixed_compiled
+            .check(&CheckDestination::parse("185.199.108.153").unwrap(), 443)
+            .unwrap();
+        assert_eq!(
+            overridden_addr.refusal,
+            Some(RefusalReason::AddressNotAllowed)
+        );
+        assert!(overridden_addr.rule_id.is_some());
     }
 }

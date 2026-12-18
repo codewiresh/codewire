@@ -1167,3 +1167,98 @@ rules:
     assert_eq!(rows[0].destination, Destination::checked_name(preview));
     assert_eq!(rows[0].count, 1);
 }
+
+/// Adding a typed deny rule for an intercepted provider host ends its open
+/// intercepted flow at once and refuses subsequent intercepted dials (even
+/// placeholder requests); removing the rule restores interception (#5456).
+#[tokio::test]
+async fn typed_policy_deny_rule_refuses_and_resets_intercepted_provider_host() {
+    use codewire_egress_policy::DecisionReason;
+    use codewire_egress_policy::typed::{AllowTarget, DenyRule, TypedPolicy};
+
+    let target = AllowTarget::parse("api.anthropic.com").unwrap();
+    let base = TypedPolicy::default();
+    let denied = base
+        .with_deny_rules([DenyRule::new(target.clone(), [22, 80, 443]).unwrap()])
+        .unwrap();
+    let restored = denied.without_targets(&[target]).unwrap();
+
+    let handoff = Arc::new(FakeHandoff {
+        handed: StdMutex::new(Vec::new()),
+        front_door: StdMutex::new(Vec::new()),
+    });
+    let connector = Arc::new(FakeConnector::new([]));
+    let broker = broker(
+        base.compile(),
+        RouteClass::General,
+        Arc::new(FakeResolver::new([positive(PUBLIC_V4, 60)])),
+        Arc::clone(&connector),
+        Arc::new(FakeClock::default()),
+    )
+    .with_intercept_handoff(Arc::clone(&handoff) as Arc<dyn InterceptHandoff>);
+    broker
+        .replace_intercepts(
+            InterceptSet::new([InterceptBinding::new("api.anthropic.com", HTTPS).unwrap()])
+                .unwrap(),
+        )
+        .await;
+
+    broker
+        .resolve_dns("api.anthropic.com", DnsRecordFamily::Ipv4)
+        .await
+        .unwrap();
+    let destination = SocketAddr::new(PUBLIC_V4, HTTPS);
+    let BrokerConnection::Intercepted {
+        stream: _,
+        interception,
+        revision,
+    } = broker.connect_or_intercept(destination).await.unwrap()
+    else {
+        panic!("expected intercepted connection under locked");
+    };
+    assert_eq!(handoff.handed.lock().unwrap().len(), 1);
+
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    broker
+        .record_intercepted_flow(
+            interception,
+            revision,
+            Box::new(EndedFlow(Arc::clone(&ended))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(broker.passed_flows().await, 1);
+
+    // Live policy edit adding the deny rule resets the open intercepted flow
+    // and refuses new dials before they reach the front door.
+    let replacement = broker.replace_policy(denied.compile()).await;
+    assert_eq!(replacement.refused_flows(), [0]);
+    assert!(ended.load(Ordering::SeqCst));
+    assert_eq!(broker.passed_flows().await, 0);
+
+    let error = broker.connect_or_intercept(destination).await.unwrap_err();
+    match error {
+        BrokerError::Denied(decision) => {
+            assert_eq!(decision.reason, DecisionReason::RuleDeny);
+            assert!(
+                denied
+                    .deny_rule_for_id(decision.rule_id.as_deref().unwrap())
+                    .is_some()
+            );
+        }
+        other => panic!("expected RuleDeny refusal, got {other:?}"),
+    }
+    assert_eq!(
+        handoff.handed.lock().unwrap().len(),
+        1,
+        "denied intercepted dial must never reach the front door"
+    );
+
+    // Removing the deny rule restores interception at once.
+    broker.replace_policy(restored.compile()).await;
+    assert!(matches!(
+        broker.connect_or_intercept(destination).await.unwrap(),
+        BrokerConnection::Intercepted { .. }
+    ));
+    assert_eq!(handoff.handed.lock().unwrap().len(), 2);
+}

@@ -177,6 +177,11 @@ pub(super) async fn handle(globals: &Globals, command: PolicyCommand) -> anyhow:
             say_hosted_enforcement(args.output, Touched::Stored, enforced);
             Ok(())
         }
+        PolicyCommand::Deny(_) => {
+            anyhow::bail!(
+                "network policy deny rules are only supported on local policies; use `cw --local policy deny`"
+            )
+        }
         PolicyCommand::Rm(args) => {
             let remove = args
                 .targets
@@ -209,12 +214,14 @@ pub(super) async fn handle(globals: &Globals, command: PolicyCommand) -> anyhow:
                 .map_err(|error| failed("read the network policy", error))?;
             let enforced = response.hosted_policies_enforced;
             let stored = returned(response.policy.into_option())?;
-            let compiled = typed_from(&stored, "the platform")?.compile();
+            let typed = typed_from(&stored, "the platform")?;
+            let compiled = typed.compile();
             print_check(
                 &args,
                 &stored.name,
                 Some(stored.revision),
                 &compiled,
+                Some(&typed),
                 Some(enforced),
             )?;
             say_hosted_enforcement(args.output, Touched::Read, Some(enforced));

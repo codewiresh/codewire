@@ -1,7 +1,7 @@
 ---
 title: Egress policies
 description: Control which internet hosts and ports an environment can reach with built-in open, web, and locked policies or custom allowlists.
-updated: 2026-12-16
+updated: 2026-12-18
 weight: 5
 aliases: ["/networking/egress"]
 ---
@@ -46,14 +46,20 @@ cw --local policy create web-only \
 cw create --local --name app --policy web-only
 ```
 
-You can also name a policy in `codewire.yaml` via `network: {policy: web-only}` (`--policy` wins over the file). Update rules with `cw --local policy allow` / `rm` / `delete`.
+You can also name a policy in `codewire.yaml` via `network: {policy: web-only}` (`--policy` wins over the file). Update rules with `cw --local policy allow` / `deny` / `rm` / `delete`.
 {% end %}
 
 `cw --local policy` and `cw --cloud policy` are separate stores; omitting the flag targets `--local`.
 
 ## How policies interact with credentials
 
-- **Model providers (selected in your profile):** reachable even under `locked`, because Codewire sends those requests from outside the environment through its broker. To block a provider, revoke its credential with `cw credentials --local revoke NAME`.
+- **Model providers (selected in your profile):** reachable even under `locked`, because Codewire sends those requests from outside the environment through its broker. To block a provider in one local VM without revoking the credential everywhere, add a deny rule to a local policy (which starts from `locked`) and attach it to that VM:
+  ```sh
+  cw --local policy create no-claude
+  cw --local policy deny no-claude api.anthropic.com
+  cw --local update app --policy no-claude
+  ```
+  Remove the deny rule with `cw --local policy rm no-claude api.anthropic.com`. To stop a provider everywhere a credential is used, revoke it with `cw credentials --local revoke NAME`.
 - **GitHub (`git` and `gh`):** follows the network policy. Under `locked` or a custom policy, allow both `github.com` and `api.github.com`:
   ```sh
   cw --local policy allow web-only github.com,api.github.com

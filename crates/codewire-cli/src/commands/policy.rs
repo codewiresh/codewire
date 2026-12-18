@@ -13,7 +13,7 @@ use clap::{Args, Subcommand};
 use codewire_egress_policy::check::{CheckDestination, PolicyCheck};
 use codewire_egress_policy::lease::RefusalReason;
 use codewire_egress_policy::reference::{PolicyReference, PolicyStore};
-use codewire_egress_policy::typed::{AllowRule, AllowTarget, TypedPolicy};
+use codewire_egress_policy::typed::{AllowRule, AllowTarget, DenyRule, TypedPolicy};
 use codewire_egress_policy::{BuiltinPolicy, CompiledPolicy, is_reserved_policy_name};
 
 use super::*;
@@ -105,6 +105,8 @@ pub(crate) enum PolicyCommand {
     List(PolicyListArgs),
     #[command(about = "Allow more destinations: makes a new revision")]
     Allow(PolicyEditArgs),
+    #[command(about = "Deny destinations, even on intercepted hosts: makes a new revision")]
+    Deny(PolicyEditArgs),
     #[command(about = "Remove destinations' rules: makes a new revision")]
     Rm(PolicyEditArgs),
     #[command(about = "Show whether a policy allows a destination, and why")]
@@ -180,7 +182,7 @@ impl PolicyCommand {
         let output = match self {
             Self::Create(args) => args.output,
             Self::List(args) => args.output,
-            Self::Allow(args) | Self::Rm(args) => args.output,
+            Self::Allow(args) | Self::Deny(args) | Self::Rm(args) => args.output,
             Self::Check(args) => args.output,
             Self::Delete(args) => args.output,
             Self::Log(args) => args.output,
@@ -205,7 +207,14 @@ pub(crate) async fn handle_policy_command(
     if let PolicyCommand::Check(check) = &args.command
         && let Some(builtin) = BuiltinPolicy::from_name(&check.name)
     {
-        return print_check(check, &builtin.to_string(), None, &builtin.compile(), None);
+        return print_check(
+            check,
+            &builtin.to_string(),
+            None,
+            &builtin.compile(),
+            None,
+            None,
+        );
     }
     let guided_create = matches!(&args.command, PolicyCommand::Create(args) if args.name.is_none());
     if let PolicyCommand::Create(args) = &mut args.command {
@@ -352,6 +361,20 @@ async fn handle_local_policy_command(
                     policy: Some(stored_selector(&args.name)?),
                     allow: allow.into_iter().map(rule_proto).collect(),
                     remove: Vec::new(),
+                    deny: Vec::new(),
+                })
+                .await
+                .map_err(status("change the network policy"))?;
+            print_policy("Changed", &updated, args.output)
+        }
+        PolicyCommand::Deny(args) => {
+            let deny = deny_rules_from(&args.targets)?;
+            let updated = client
+                .update_network_policy(v1::UpdateNetworkPolicyRequest {
+                    policy: Some(stored_selector(&args.name)?),
+                    allow: Vec::new(),
+                    remove: Vec::new(),
+                    deny: deny.into_iter().map(deny_rule_proto).collect(),
                 })
                 .await
                 .map_err(status("change the network policy"))?;
@@ -368,6 +391,7 @@ async fn handle_local_policy_command(
                     policy: Some(stored_selector(&args.name)?),
                     allow: Vec::new(),
                     remove,
+                    deny: Vec::new(),
                 })
                 .await
                 .map_err(status("change the network policy"))?;
@@ -381,8 +405,16 @@ async fn handle_local_policy_command(
                 })
                 .await
                 .map_err(status("read the network policy"))?;
-            let compiled = typed_from(&stored, "the supervisor")?.compile();
-            print_check(&args, &stored.name, Some(stored.revision), &compiled, None)
+            let typed = typed_from(&stored, "the supervisor")?;
+            let compiled = typed.compile();
+            print_check(
+                &args,
+                &stored.name,
+                Some(stored.revision),
+                &compiled,
+                Some(&typed),
+                None,
+            )
         }
         PolicyCommand::Log(args) => refusal_log::handle(args).await,
         PolicyCommand::Delete(args) => {
@@ -531,6 +563,18 @@ fn rules_from(items: &[String]) -> anyhow::Result<Vec<AllowRule>> {
         .collect()
 }
 
+/// Group `TARGET[:PORT]` items into one deny rule per target. A target given
+/// without any port gets the default ports.
+fn deny_rules_from(items: &[String]) -> anyhow::Result<Vec<DenyRule>> {
+    rules_from(items)?
+        .into_iter()
+        .map(|rule| {
+            DenyRule::new(rule.target().clone(), rule.ports().iter().copied())
+                .map_err(|error| anyhow::anyhow!("{error}"))
+        })
+        .collect()
+}
+
 /// `rm` drops a target's whole rule, so it takes no port.
 fn removal_target(value: &str) -> anyhow::Result<String> {
     let (target, port) = split_port(value)?;
@@ -551,6 +595,14 @@ fn rule_proto(rule: AllowRule) -> codewire_local_vmm::control::v1::NetworkPolicy
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn deny_rule_proto(rule: DenyRule) -> codewire_local_vmm::control::v1::NetworkPolicyRule {
+    codewire_local_vmm::control::v1::NetworkPolicyRule {
+        target: rule.target().to_string(),
+        ports: rule.ports().iter().map(|port| u32::from(*port)).collect(),
+    }
+}
+
 /// What the renderers need from a stored policy, on this host or on the
 /// platform.
 trait ShownPolicy {
@@ -560,6 +612,9 @@ trait ShownPolicy {
     fn revision(&self) -> u32;
     fn digest(&self) -> &str;
     fn rules(&self) -> Vec<(&str, &[u32])>;
+    fn deny_rules(&self) -> Vec<(&str, &[u32])> {
+        Vec::new()
+    }
     fn json(&self) -> serde_json::Value;
     /// Where an edit took effect at once, and where it waits for a restart.
     fn applied(&self) -> Vec<String> {
@@ -592,6 +647,13 @@ impl ShownPolicy for codewire_local_vmm::control::v1::NetworkPolicy {
             .collect()
     }
 
+    fn deny_rules(&self) -> Vec<(&str, &[u32])> {
+        self.deny_rules
+            .iter()
+            .map(|rule| (rule.target.as_str(), rule.ports.as_slice()))
+            .collect()
+    }
+
     fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
@@ -601,6 +663,7 @@ impl ShownPolicy for codewire_local_vmm::control::v1::NetworkPolicy {
             "current_revision": self.current_revision,
             "digest": self.digest,
             "rules": rules_json(self),
+            "deny_rules": deny_rules_json(self),
             "created_unix_ms": self.created_unix_ms,
             "enforced_in": self.enforced_in,
             "restart_required_in": self.restart_required_in,
@@ -627,7 +690,19 @@ fn typed_from(policy: &impl ShownPolicy, source: &str) -> anyhow::Result<TypedPo
         })
         .collect::<anyhow::Result<Vec<_>>>()
         .with_context(|| format!("the network policy from {source} is invalid"))?;
-    let typed = TypedPolicy::new(rules)?;
+    let deny_rules = policy
+        .deny_rules()
+        .into_iter()
+        .map(|(target, ports)| {
+            let ports = ports
+                .iter()
+                .map(|port| u16::try_from(*port))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(DenyRule::new(AllowTarget::parse(target)?, ports)?)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
+        .with_context(|| format!("the network policy from {source} is invalid"))?;
+    let typed = TypedPolicy::new_with_denies(rules, deny_rules)?;
     anyhow::ensure!(
         typed.compile().digest().to_hex() == policy.digest(),
         "the network policy from {source} has rules that do not match its digest"
@@ -643,13 +718,17 @@ fn rules_json(policy: &impl ShownPolicy) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn rules_text(policy: &impl ShownPolicy) -> String {
-    let rules = policy.rules();
-    if rules.is_empty() {
-        return "nothing (like `locked`)".to_owned();
-    }
-    rules
+fn deny_rules_json(policy: &impl ShownPolicy) -> Vec<serde_json::Value> {
+    policy
+        .deny_rules()
         .into_iter()
+        .map(|(target, ports)| serde_json::json!({ "target": target, "ports": ports }))
+        .collect()
+}
+
+fn format_rule_list(rules: &[(&str, &[u32])]) -> String {
+    rules
+        .iter()
         .map(|(target, ports)| {
             let ports = ports
                 .iter()
@@ -662,6 +741,23 @@ fn rules_text(policy: &impl ShownPolicy) -> String {
         .join(", ")
 }
 
+fn allow_rules_text(policy: &impl ShownPolicy) -> String {
+    let rules = policy.rules();
+    if rules.is_empty() {
+        return "nothing (like `locked`)".to_owned();
+    }
+    format_rule_list(&rules)
+}
+
+fn rules_text(policy: &impl ShownPolicy) -> String {
+    let allows = allow_rules_text(policy);
+    let denies = policy.deny_rules();
+    if denies.is_empty() {
+        return allows;
+    }
+    format!("{allows} · denies {}", format_rule_list(&denies))
+}
+
 fn print_policy(verb: &str, policy: &impl ShownPolicy, output: OutputFormat) -> anyhow::Result<()> {
     match output {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&policy.json())?),
@@ -670,8 +766,12 @@ fn print_policy(verb: &str, policy: &impl ShownPolicy, output: OutputFormat) -> 
                 "{verb} network policy {} · rev {}\n  Allows: {}",
                 policy.name(),
                 policy.revision(),
-                rules_text(policy)
+                allow_rules_text(policy)
             );
+            let denies = policy.deny_rules();
+            if !denies.is_empty() {
+                println!("  Denies: {}", format_rule_list(&denies));
+            }
             for line in policy.applied() {
                 println!("  {line}");
             }
@@ -764,6 +864,7 @@ fn print_check(
     name: &str,
     revision: Option<u32>,
     policy: &CompiledPolicy,
+    typed: Option<&TypedPolicy>,
     hosted_enforced: Option<bool>,
 ) -> anyhow::Result<()> {
     let (destination, port) = split_port(&args.destination)?;
@@ -778,48 +879,112 @@ fn print_check(
         CheckDestination::Address(IpAddr::V6(address)) => format!("[{address}]:{port}"),
         CheckDestination::Address(address) => format!("{address}:{port}"),
     };
-    let revision_text = revision
-        .map(|revision| format!(" rev {revision}"))
-        .unwrap_or_default();
     match args.output {
         OutputFormat::Json => {
-            let mut json = serde_json::json!({
-                "policy": name,
-                "revision": revision,
-                "destination": shown,
-                "allowed": check.is_allowed(),
-                "reason": check.refusal.map(RefusalReason::code),
-                "allowed_within": check.allowed_within,
-                "refused_within": check.refusal.is_none().then_some(&check.refused_within),
-            });
-            if let Some(enforced) = hosted_enforced {
-                json["enforced"] = enforced.into();
-                json["enforcement"] = if enforced {
-                    "available"
-                } else {
-                    "not_available"
-                }
-                .into();
-            }
+            let json = format_check_json(name, revision, &shown, &check, typed, hosted_enforced);
             println!("{}", serde_json::to_string_pretty(&json)?);
         }
         OutputFormat::Text => {
-            match check.refusal {
-                None if named => println!(
-                    "Allowed: {shown} by {name}{revision_text}, when the name answers public addresses"
-                ),
-                None => println!("Allowed: {shown} by {name}{revision_text}"),
-                Some(reason) => println!(
-                    "Refused: {shown} by {name}{revision_text} ({})",
-                    reason.description()
-                ),
-            }
-            if let Some(within) = check_networks_text(&check) {
-                println!("  {within}");
-            }
+            print!(
+                "{}",
+                format_check_text(name, revision, &shown, named, &check, typed)
+            );
         }
     }
     Ok(())
+}
+
+fn format_check_json(
+    name: &str,
+    revision: Option<u32>,
+    shown: &str,
+    check: &PolicyCheck,
+    typed: Option<&TypedPolicy>,
+    hosted_enforced: Option<bool>,
+) -> serde_json::Value {
+    let mut json = serde_json::json!({
+        "policy": name,
+        "revision": revision,
+        "destination": shown,
+        "allowed": check.is_allowed(),
+        "reason": check.refusal.map(RefusalReason::code),
+        "allowed_within": check.allowed_within,
+        "refused_within": check.refusal.is_none().then_some(&check.refused_within),
+    });
+    if check.refusal.is_some()
+        && let Some(rule_id) = check.rule_id.as_deref()
+    {
+        json["deny_rule"] = match typed.and_then(|t| t.deny_rule_for_id(rule_id)) {
+            Some(rule) => serde_json::json!({
+                "id": rule_id,
+                "target": rule.target().to_string(),
+                "ports": rule.ports(),
+            }),
+            None => serde_json::json!({ "id": rule_id }),
+        };
+    }
+    if let Some(enforced) = hosted_enforced {
+        json["enforced"] = enforced.into();
+        json["enforcement"] = if enforced {
+            "available"
+        } else {
+            "not_available"
+        }
+        .into();
+    }
+    json
+}
+
+fn format_check_text(
+    name: &str,
+    revision: Option<u32>,
+    shown: &str,
+    named: bool,
+    check: &PolicyCheck,
+    typed: Option<&TypedPolicy>,
+) -> String {
+    let revision_text = revision
+        .map(|revision| format!(" rev {revision}"))
+        .unwrap_or_default();
+    let mut out = match check.refusal {
+        None if named => format!(
+            "Allowed: {shown} by {name}{revision_text}, when the name answers public addresses\n"
+        ),
+        None => format!("Allowed: {shown} by {name}{revision_text}\n"),
+        Some(reason) => {
+            if let Some(deny_rule) = check_deny_rule_text(typed, check) {
+                format!(
+                    "Refused: {shown} by {name}{revision_text} ({}; matched {deny_rule})\n",
+                    reason.description()
+                )
+            } else {
+                format!(
+                    "Refused: {shown} by {name}{revision_text} ({})\n",
+                    reason.description()
+                )
+            }
+        }
+    };
+    if let Some(within) = check_networks_text(check) {
+        out.push_str(&format!("  {within}\n"));
+    }
+    out
+}
+
+fn check_deny_rule_text(typed: Option<&TypedPolicy>, check: &PolicyCheck) -> Option<String> {
+    check.refusal?;
+    let rule_id = check.rule_id.as_deref()?;
+    if let Some(rule) = typed.and_then(|t| t.deny_rule_for_id(rule_id)) {
+        let ports = rule
+            .ports()
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!("deny rule {} ({ports})", rule.target()))
+    } else {
+        Some(format!("deny rule {rule_id}"))
+    }
 }
 
 /// For a name, the networks its answer would change the decision for.
@@ -1013,5 +1178,93 @@ mod tests {
         );
         assert!(stored_selector("local:work").is_ok());
         assert!(stored_selector("work").is_ok());
+    }
+
+    #[test]
+    fn check_text_and_json_name_the_deny_rule_when_it_refuses() {
+        let typed = TypedPolicy::default()
+            .with_deny_rules(
+                deny_rules_from(&[
+                    "api.anthropic.com".to_owned(),
+                    "example.org:8443".to_owned(),
+                ])
+                .unwrap(),
+            )
+            .unwrap();
+        let compiled = typed.compile();
+        let denied = compiled
+            .check(&CheckDestination::parse("api.anthropic.com").unwrap(), 443)
+            .unwrap();
+        let text = format_check_text(
+            "no-claude",
+            Some(2),
+            "api.anthropic.com:443",
+            true,
+            &denied,
+            Some(&typed),
+        );
+        assert_eq!(
+            text,
+            "Refused: api.anthropic.com:443 by no-claude rev 2 (name not allowed; matched deny rule api.anthropic.com (22, 80, 443))\n"
+        );
+        let json = format_check_json(
+            "no-claude",
+            Some(2),
+            "api.anthropic.com:443",
+            &denied,
+            Some(&typed),
+            None,
+        );
+        assert_eq!(json["allowed"], false);
+        assert_eq!(json["deny_rule"]["target"], "api.anthropic.com");
+        assert_eq!(json["deny_rule"]["ports"], serde_json::json!([22, 80, 443]));
+
+        // A destination refused only by default deny has no deny_rule field.
+        let default_denied = compiled
+            .check(&CheckDestination::parse("other.example.com").unwrap(), 443)
+            .unwrap();
+        let default_text = format_check_text(
+            "no-claude",
+            Some(2),
+            "other.example.com:443",
+            true,
+            &default_denied,
+            Some(&typed),
+        );
+        assert_eq!(
+            default_text,
+            "Refused: other.example.com:443 by no-claude rev 2 (name not allowed)\n"
+        );
+        let default_json = format_check_json(
+            "no-claude",
+            Some(2),
+            "other.example.com:443",
+            &default_denied,
+            Some(&typed),
+            None,
+        );
+        assert!(default_json.get("deny_rule").is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn list_text_shows_deny_rules_alongside_allows() {
+        let policy = codewire_local_vmm::control::v1::NetworkPolicy {
+            id: "0b8f6a52-0f6c-4a59-9f43-1b1f0c3a9e01".into(),
+            name: "no-claude".into(),
+            revision: 2,
+            deny_rules: vec![codewire_local_vmm::control::v1::NetworkPolicyRule {
+                target: "api.anthropic.com".into(),
+                ports: vec![22, 80, 443],
+            }],
+            ..Default::default()
+        };
+        let text = policies_text(&[policy], true);
+        assert!(
+            text.contains(
+                "no-claude  rev 2 · nothing (like `locked`) · denies api.anthropic.com (22, 80, 443)\n"
+            ),
+            "{text}"
+        );
     }
 }

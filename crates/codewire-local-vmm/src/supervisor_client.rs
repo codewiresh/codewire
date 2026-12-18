@@ -284,6 +284,11 @@ impl NativeSupervisorClient {
         request: v1::UpdateNetworkPolicyRequest,
     ) -> Result<v1::NetworkPolicy, Status> {
         self.require_network_policies()?;
+        if !request.deny.is_empty() && !self.supports(SupervisorFeature::NetworkPolicyDeny) {
+            return Err(Status::unimplemented(
+                "your local VMs run on an older cw's supervisor, which does not support network policy deny rules; `cw upgrade --vms` moves them to this cw once they are idle",
+            ));
+        }
         Ok(self
             .inner
             .update_network_policy(request)

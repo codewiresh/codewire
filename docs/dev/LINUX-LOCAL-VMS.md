@@ -181,7 +181,8 @@ cw policy --local create work --allow github.com,'*.npmjs.org:443'
 cw policy --local create work-plus --from work --allow extra.example.org:443
 cw policy --local ls
 cw policy --local allow work pypi.org:443     # a new revision
-cw policy --local rm work '*.npmjs.org'       # a new revision
+cw policy --local deny work api.anthropic.com # a new revision; beats interception
+cw policy --local rm work '*.npmjs.org'       # a new revision (removes allow or deny)
 cw policy --local check work github.com:22    # Allowed / Refused, with the reason
 cw policy --local delete work-plus            # refused while an environment selects it
 ```
@@ -204,7 +205,7 @@ cw info team                       # Network policy: locked
 Each start enforces the selected policy's current revision. An edit to a
 policy, or a new selection, also applies at once to every running VM that
 selects it: new lookups and connections follow the new revision, and every
-open connection it refuses is ended. `cw policy allow` and `rm` name the
+open connection it refuses is ended. `cw policy allow`, `deny` and `rm` name the
 running VMs that now enforce the edit. A VM whose network could not take it
 fails closed, keeps reporting the earlier revision in `cw info` (`· enforces
 rev 3 until restarted`) and takes the selection at its next start.
@@ -235,10 +236,20 @@ environment, with the selected credential, on the paths its route serves.
 That holds with interception on and with it off, on the loopback route. Not
 yet proven by a test: that any other request to the provider's host is
 refused like any other destination (#5215). The GitHub connection is not such
-a credential: it follows the policy (#4926). To stop a provider as well,
-revoke its credential with `cw credentials --local revoke NAME`, which stops
-it at once everywhere that credential is used, not only in this VM. A per-VM
-way, `cw policy --local deny HOST`, is #5456.
+a credential: it follows the policy (#4926). To stop a provider in one VM
+without affecting other VMs that use the same credential, add a deny rule to a
+local policy (a new policy starts from `locked`) and apply it to that VM:
+
+```sh
+cw policy --local create no-claude
+cw policy --local deny no-claude api.anthropic.com   # refuses even placeholder requests
+cw update team --policy no-claude                   # applies to the running VM at once
+cw policy --local rm no-claude api.anthropic.com     # removes the deny rule
+```
+
+`cw policy --local check no-claude api.anthropic.com:443` names the deny rule
+when it refuses. To stop a provider everywhere that credential is used, revoke
+its credential with `cw credentials --local revoke NAME`.
 
 A change of policy applies to this at once, as it does to the network: the
 credential broker that served under the earlier answer is stopped before its

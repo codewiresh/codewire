@@ -17,7 +17,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use codewire_egress_policy::reference::{PolicyId, PolicyName};
-use codewire_egress_policy::typed::{AllowRule, AllowTarget, TypedPolicy, TypedPolicyError};
+use codewire_egress_policy::typed::{
+    AllowRule, AllowTarget, DenyRule, TypedPolicy, TypedPolicyError,
+};
 use codewire_egress_policy::{
     BuiltinPolicy, CompiledPolicy, PolicyDigest, PolicyDocument, PolicyError,
 };
@@ -407,21 +409,39 @@ impl NetworkPolicyStore {
         add: Vec<AllowRule>,
         remove: &[AllowTarget],
     ) -> Result<StoredPolicy, NetworkPolicyStoreError> {
+        self.update_with_denies(selector, add, Vec::new(), remove)
+    }
+
+    /// Append a revision to `selector`: its current rules plus `add` allow
+    /// rules and `deny` deny rules, minus the rules for `remove`. An edit that
+    /// changes nothing is refused.
+    pub fn update_with_denies(
+        &self,
+        selector: &PolicySelector,
+        add: Vec<AllowRule>,
+        deny: Vec<DenyRule>,
+        remove: &[AllowTarget],
+    ) -> Result<StoredPolicy, NetworkPolicyStoreError> {
         let mut connection = self.connection.lock().expect("policy store lock");
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = load_current(&transaction, selector)?;
+        let has_add = !add.is_empty();
+        let has_deny = !deny.is_empty();
         let edited = current
             .policy
             .with_rules(add)?
+            .with_deny_rules(deny)?
             .without_targets(remove)
             .map_err(|missing| {
                 NetworkPolicyStoreError::Unchanged(format!("the policy has no rule for {missing}"))
             })?;
         if edited == current.policy {
-            return Err(NetworkPolicyStoreError::Unchanged(format!(
-                "{} already allows exactly that",
-                current.name
-            )));
+            let reason = match (has_add, has_deny) {
+                (false, true) => format!("{} already denies exactly that", current.name),
+                (true, true) => format!("{} already has those rules", current.name),
+                _ => format!("{} already allows exactly that", current.name),
+            };
+            return Err(NetworkPolicyStoreError::Unchanged(reason));
         }
         if current.current_revision >= MAX_REVISIONS {
             return Err(NetworkPolicyStoreError::TooManyRevisions(

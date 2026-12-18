@@ -57,6 +57,7 @@ separately.
 | `agent-hosted` | #4001, #4002 | n/a | n/a | partly observed 2026-11-29 (Dev `5f93780a58`: `platform.claude.com:443` leaf and Claude Code managed refresh, #6197; live profile edit #6736), 2026-12-01 (Dev `609828ede5`: joined front-door 120 s idle end and recovery, #4963), and 2026-12-08 (Dev `77066b9dfb`, `codewire/deploy` `edf9feea`, `cw v0.4.63`: `hosted-interception-gate.sh` pass including post-#7272/#7296 `OPENAI_API_KEY` `cwp1_` placeholder with `OPENAI_BASE_URL` unset and `api.openai.com` TLS front-door swap, `cw exec`/`cw run` parity, user-owned login preservation across stop/start, and in-Sandbox shape scan exit 0; live real-token `claude -p`/`codex exec` turns not yet walked) | no command yet |
 | `hosted-enforcement` | #4000, #6111 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (`cw info` on a selected and a changed revision and on `locked`), 2026-11-24, Dev source d9abce139c (a lockdown not applied fails closed), 2026-12-06, Dev source 0b06869b4d (#5565: `locked` blocks API/dashboard/preview from inside with one-line `cw` refusal and refusal-log counts while outside `cw exec`/`shell` work; custom policy allowing `codewire-dev.sh` restores inside `cw ls`), and 2026-12-16, Dev source `eaee81ed6c` (`codewire/deploy` `eeb2aa3c`, #6111: isolated scratch-Pod `lockdown_not_applied` refusal and recovery in `cw info` and dashboard Sandbox details, plus stopped `UNCONFIRMED`; running `UNCONFIRMED` not forced on shared Dev nodes) | not yet observed |
 | `opt-in-outbound-udp` | #6844 | not yet observed | not yet observed | not yet observed | not yet observed |
+| `policy-deny` | #5456 | not yet observed | not yet observed | n/a | n/a |
 
 #2537's status comment of 2026-10-24 records an earlier host walk of
 `policy-select` (select at create and update, and a live edit across two VMs).
@@ -2453,6 +2454,9 @@ Issues: #3999, #4001.
   - A deny rule on an intercepted host refuses everything to it, the
     placeholder's own requests included. A policy that merely does not
     list the host still serves the placeholder's requests.
+    `policy-deny` (#5456) walks denying `api.anthropic.com` under a policy
+    derived from `locked` so `claude -p` is refused in one VM without revoking
+    the credential.
 - **Observed:**
   - **Linux local VM (2026-11-21, main `e62d4d033`, #5215):** with
     interception on, a private keyring, and one synthetic Anthropic API key
@@ -3451,4 +3455,45 @@ Issue: #6844. Code: `crates/codewire-egress-policy`,
 - **Proof:** non-DNS UDP stays closed on built-in policies; opt-in UDP enforces
   protected addresses, intercepted-host UDP 443 protection, bounded per-Sandbox
   conntrack/rate limits, and audit/refusal logging.
+- **Observed:** not yet observed.
+
+## `policy-deny`: stop a selected credential's provider in one local VM
+
+Issue: #5456. Code: `crates/codewire-egress-policy`,
+`crates/codewire-egress-broker`, `crates/codewire-local-vmm`,
+`crates/codewire-cli`. User docs: `apps/docs/zola/content/secrets/egress.md`,
+`docs/dev/LINUX-LOCAL-VMS.md`.
+
+- **Entry points:** `cw --local policy deny POLICY HOST[:PORT]`;
+  `cw --local policy rm POLICY HOST`; `cw --local policy check POLICY HOST[:PORT]`;
+  `cw --local update ENV --policy POLICY`.
+- **States to exercise:**
+  - a local policy derived from `locked` with a deny rule on `api.anthropic.com`;
+  - `cw --local policy check` against the denied host and port;
+  - a running local VM with a selected Claude credential moved onto the policy,
+    and a live `deny` / `rm` edit while the VM runs;
+  - a second VM using the same credential profile that is not on the deny policy.
+- **Driving it:**
+
+  ```sh
+  cw --local policy create no-claude
+  cw --local policy deny no-claude api.anthropic.com
+  cw --local policy check no-claude api.anthropic.com:443
+  cw --local update egress-walk --policy no-claude
+  cw --local exec --in egress-walk -- claude -p 'Reply with ok.'
+  cw --local policy rm no-claude api.anthropic.com
+  cw --local exec --in egress-walk -- claude -p 'Reply with ok.'
+  ```
+
+- **Proof:**
+  - `cw --local policy deny` appends a new revision, prints `Denies:
+    api.anthropic.com (22, 80, 443)`, and names any running VMs enforcing it;
+  - `cw --local policy check no-claude api.anthropic.com:443` prints
+    `Refused: api.anthropic.com:443 by no-claude rev 2 (name not allowed;
+    matched deny rule api.anthropic.com (22, 80, 443))`;
+  - under `locked` with a deny on `api.anthropic.com`, `claude -p` in the VM
+    is refused immediately (even for placeholder requests on the intercepted
+    host), while another VM with the same credential still reaches Anthropic;
+  - `cw --local policy rm no-claude api.anthropic.com` removes the deny rule in
+    a new revision and `claude -p` works again without restarting the VM.
 - **Observed:** not yet observed.
