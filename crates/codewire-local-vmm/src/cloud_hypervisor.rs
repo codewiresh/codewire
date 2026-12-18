@@ -108,8 +108,10 @@ pub struct CloudHypervisorConfig {
     pub initramfs: PathBuf,
     pub state_disk: PathBuf,
     /// True when `state_disk` is a raw Block PVC device (e.g.
-    /// `/dev/codewire-workspace`) attached directly with `direct=on,sparse=off`
-    /// in unified single-disk layout (#8023).
+    /// `/dev/codewire-workspace`) attached directly with `direct=on,sparse=on`
+    /// in unified single-disk layout (#8023). `sparse=on` keeps
+    /// `VIRTIO_BLK_F_DISCARD` enabled so guest `FITRIM` reclaims underlying
+    /// thin-pool extents.
     pub state_disk_is_block: bool,
     pub docker_disk: Option<PathBuf>,
     /// Separate root generation disk (`CWROOT1` / `root.raw`). Always `Some`
@@ -344,7 +346,7 @@ impl CloudHypervisorConfig {
         Ok(config)
     }
 
-    /// Mark `state_disk` as a raw Block PVC device (`direct=on,sparse=off`),
+    /// Mark `state_disk` as a raw Block PVC device (`direct=on,sparse=on`),
     /// admitted only in unified single-disk layout (#8023).
     pub fn with_state_disk_is_block(
         mut self,
@@ -561,16 +563,20 @@ impl CloudHypervisorConfig {
         if self.uses_free_page_reporting() {
             push_option(&mut arguments, "--balloon", STANDARD_BALLOON_VALUE);
         }
-        let (state_direct, state_sparse) = if self.state_disk_is_block {
-            ("on", "off")
+        // Keep `sparse=on` for both regular files and raw Block PVCs so Cloud
+        // Hypervisor advertises `VIRTIO_BLK_F_DISCARD` and forwards guest
+        // `FITRIM` as `fallocate(FALLOC_FL_PUNCH_HOLE)` / `BLKDISCARD` to
+        // reclaim underlying LVM thin-pool extents.
+        let state_direct = if self.state_disk_is_block {
+            "on"
         } else {
-            ("off", "on")
+            "off"
         };
         push_option(
             &mut arguments,
             "--disk",
             format!(
-                "path={},readonly=off,direct={state_direct},id=cw-state,serial={},image_type=raw,backing_files=off,sparse={state_sparse},lock_granularity=full,{DEFAULT_DISK_RATE_LIMITER_ARGS}",
+                "path={},readonly=off,direct={state_direct},id=cw-state,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full,{DEFAULT_DISK_RATE_LIMITER_ARGS}",
                 display(&self.state_disk)?,
                 STATE_DISK_SERIAL,
             ),
@@ -1705,7 +1711,8 @@ mod tests {
         assert!(
             disks[0].contains(
                 "path=/dev/codewire-workspace,readonly=off,direct=on,id=cw-state,serial=CWSTATE1,"
-            ) && disks[0].contains("sparse=off")
+            ) && disks[0].contains("sparse=on")
+                && !disks[0].contains("sparse=off")
                 && disks[0].contains(DEFAULT_DISK_RATE_LIMITER_ARGS),
             "unexpected state disk arg: {}",
             disks[0]

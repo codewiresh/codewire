@@ -230,8 +230,8 @@ pub struct CreateVmRequest {
     /// (#7265). Must be `false` for all local VMs and legacy 3-disk Pods.
     pub unified_disk: bool,
     /// Optional raw Block PVC device path (e.g. `/dev/codewire-workspace`)
-    /// attached directly as `CWSTATE1` with `direct=on,sparse=off` in unified
-    /// single-disk layout (#8023).
+    /// attached directly as `CWSTATE1` with `direct=on,sparse=on` in unified
+    /// single-disk layout (#8023) so guest `FITRIM` discard passes through.
     pub state_disk_block_device: Option<PathBuf>,
     pub vcpus: u8,
     pub memory_mib: u32,
