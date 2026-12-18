@@ -231,13 +231,15 @@ pub async fn list_reconciler_slots(
 
 /// Fast check whether at least one ready, claimable parked slot exists for the
 /// exact `(shape, runtime_profile, pool_name, pool_revision)` or, during a
-/// routine rollout, a compatible non-empty `rollout_family` (#7979).
+/// routine rollout, a compatible non-empty `rollout_family` or
+/// `previous_rollout_family` (#7979).
 ///
 /// Non-`standard` profiles require a live `BindWorkspace` heartbeat within the
 /// last 45 seconds. `standard` warm-pool VMs intentionally drop `BindWorkspace`
 /// and pause after `WARM_IDLE_PAUSE_GRACE` (#5602), so once `daemon_parked_at`
 /// proves the guest booted and reached `BindWorkspace`, the slot stays
 /// claimable while `state = 'ready'` and is woken on port 7777 at lease time.
+#[allow(clippy::too_many_arguments)]
 pub async fn has_ready_parked_slot(
     pool: &PgPool,
     shape: &str,
@@ -245,6 +247,7 @@ pub async fn has_ready_parked_slot(
     pool_name: &str,
     pool_revision: &str,
     rollout_family: &str,
+    previous_rollout_family: &str,
 ) -> anyhow::Result<bool> {
     let exists: bool = sqlx::query_scalar(
         r#"SELECT EXISTS(
@@ -255,6 +258,7 @@ pub async fn has_ready_parked_slot(
                   AND (
                       (pool_name = $3 AND pool_revision = $4)
                       OR ($5 <> '' AND rollout_family = $5)
+                      OR ($6 <> '' AND rollout_family = $6)
                   )
                   AND state = 'ready'
                   AND (
@@ -268,6 +272,7 @@ pub async fn has_ready_parked_slot(
     .bind(pool_name)
     .bind(pool_revision)
     .bind(rollout_family)
+    .bind(previous_rollout_family)
     .fetch_one(pool)
     .await?;
     Ok(exists)
@@ -275,9 +280,10 @@ pub async fn has_ready_parked_slot(
 
 /// Atomically lease one ready, parked slot inside the caller's fenced create
 /// transaction using `FOR UPDATE SKIP LOCKED`, preferring exact `(pool_name,
-/// pool_revision)` and falling back to a compatible non-empty `rollout_family`
-/// only when zero current-revision slots are ready (#7979). Returns `None` on
-/// pool miss.
+/// pool_revision)`, then current `rollout_family`, and falling back to
+/// `previous_rollout_family` only when zero newer-family slots are ready
+/// (#7979). Returns `None` on pool miss.
+#[allow(clippy::too_many_arguments)]
 pub async fn lease_ready_slot_in_tx(
     tx: &mut PgConnection,
     shape: &str,
@@ -285,6 +291,7 @@ pub async fn lease_ready_slot_in_tx(
     pool_name: &str,
     pool_revision: &str,
     rollout_family: &str,
+    previous_rollout_family: &str,
     env_id: &str,
 ) -> anyhow::Result<Option<WarmPoolSlotRow>> {
     let slot = sqlx::query_as::<_, WarmPoolSlotRow>(
@@ -296,6 +303,7 @@ pub async fn lease_ready_slot_in_tx(
                   AND (
                       (pool_name = $3 AND pool_revision = $4)
                       OR ($5 <> '' AND rollout_family = $5)
+                      OR ($6 <> '' AND rollout_family = $6)
                   )
                   AND state = 'ready'
                   AND (
@@ -303,13 +311,14 @@ pub async fn lease_ready_slot_in_tx(
                       OR (runtime_profile = 'standard' AND daemon_parked_at IS NOT NULL)
                   )
                 ORDER BY (pool_name = $3 AND pool_revision = $4) DESC,
+                         ($5 <> '' AND rollout_family = $5) DESC,
                          daemon_parked_at DESC
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
            )
            UPDATE warm_pool_slots AS s
               SET state = 'leased',
-                  leased_environment_id = $6,
+                  leased_environment_id = $7,
                   updated_at = now()
              FROM candidate
             WHERE s.pod_uid = candidate.pod_uid
@@ -323,6 +332,7 @@ pub async fn lease_ready_slot_in_tx(
     .bind(pool_name)
     .bind(pool_revision)
     .bind(rollout_family)
+    .bind(previous_rollout_family)
     .bind(env_id)
     .fetch_optional(&mut *tx)
     .await?;

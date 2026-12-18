@@ -476,6 +476,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
                 "cw-pool-1000m-4096mi-120gi-test",
                 REV,
                 "",
+                "",
             )
             .await?
         );
@@ -494,6 +495,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
                 "gvisor",
                 "cw-pool-1000m-4096mi-120gi-test",
                 REV,
+                "",
                 "",
             )
             .await?
@@ -519,6 +521,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
                 "cw-pool-1000m-4096mi-120gi-test",
                 REV,
                 "",
+                "",
             )
             .await?
         );
@@ -529,6 +532,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
                 "standard",
                 "cw-pool-1000m-4096mi-120gi-test",
                 REV,
+                "",
                 "",
             )
             .await?
@@ -541,6 +545,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
             "standard",
             "cw-pool-1000m-4096mi-120gi-test",
             REV,
+            "",
             "",
             ENV,
         )
@@ -694,9 +699,10 @@ async fn db_warm_pool_rollout_family_fallback_and_immutability() -> Result<()> {
 
         // 1. First lease for new_rev + family_a MUST prefer the exact new_rev slot.
         let mut tx = pool.begin().await?;
-        let first =
-            lease_ready_slot_in_tx(&mut tx, shape, profile, new_pool, new_rev, family_a, ENV)
-                .await?;
+        let first = lease_ready_slot_in_tx(
+            &mut tx, shape, profile, new_pool, new_rev, family_a, "", ENV,
+        )
+        .await?;
         tx.commit().await?;
         ensure!(
             first.as_ref().map(|s| s.pod_uid.as_str()) == Some(uid_new_exact),
@@ -710,13 +716,14 @@ async fn db_warm_pool_rollout_family_fallback_and_immutability() -> Result<()> {
         // 2. With 0 exact new_rev slots left, has_ready_parked_slot + lease_ready_slot_in_tx
         //    MUST fall back to the compatible N-1 family_a slot.
         ensure!(
-            has_ready_parked_slot(pool, shape, profile, new_pool, new_rev, family_a).await?,
+            has_ready_parked_slot(pool, shape, profile, new_pool, new_rev, family_a, "").await?,
             "compatible N-1 slot must count as ready"
         );
         let mut tx = pool.begin().await?;
-        let second =
-            lease_ready_slot_in_tx(&mut tx, shape, profile, new_pool, new_rev, family_a, env2)
-                .await?;
+        let second = lease_ready_slot_in_tx(
+            &mut tx, shape, profile, new_pool, new_rev, family_a, "", env2,
+        )
+        .await?;
         tx.commit().await?;
         ensure!(
             second.as_ref().map(|s| s.pod_uid.as_str()) == Some(uid_old_compat),
@@ -727,13 +734,19 @@ async fn db_warm_pool_rollout_family_fallback_and_immutability() -> Result<()> {
             "N-1 fallback slot must return its recorded filesystem storage_layout"
         );
 
-        // 3. Remaining old slots (family_b and strict "") must NOT satisfy family_a or strict "".
+        // 3. Remaining old slots (family_b and strict "") must NOT satisfy family_a or strict "",
+        //    but family_b MUST be claimable when passed as previous_rollout_family.
         ensure!(
-            !has_ready_parked_slot(pool, shape, profile, new_pool, new_rev, family_a).await?,
+            !has_ready_parked_slot(pool, shape, profile, new_pool, new_rev, family_a, "").await?,
             "incompatible family_b and strict slots must not match family_a"
         );
         ensure!(
-            !has_ready_parked_slot(pool, shape, profile, new_pool, new_rev, "").await?,
+            has_ready_parked_slot(pool, shape, profile, new_pool, new_rev, family_a, family_b)
+                .await?,
+            "previous_rollout_family slot must remain claimable during family migration"
+        );
+        ensure!(
+            !has_ready_parked_slot(pool, shape, profile, new_pool, new_rev, "", "").await?,
             "empty rollout_family (strict/confidential) must never match across revisions"
         );
         Ok(())
@@ -1011,6 +1024,7 @@ async fn db_list_destroyed_leased_slots_decodes_rollout_family() -> Result<()> {
                 "cw-pool-1000m-4096mi-120gi-rev3",
                 rev,
                 family,
+                "",
                 env_id,
             )
             .await?;

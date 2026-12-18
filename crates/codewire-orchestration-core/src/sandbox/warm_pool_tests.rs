@@ -1382,4 +1382,48 @@ fn pool_rollout_family_matches_rendered_standard_template_across_digest_and_shar
         fam_base,
         pool_rollout_family(&base_pool.template["spec"], RUNTIME_PROFILE_STANDARD, "v2")
     );
+
+    // 4. Routine image tag bumps, new tuning env vars, probe changes, and pod
+    //    annotations MUST preserve pool_rollout_family, while previous_pool_rollout_family
+    //    remains a distinct 64-hex hash for zero-downtime migration from older slots.
+    let mut routine_tweaked = base_pool.template["spec"].clone();
+    routine_tweaked["podTemplate"]["metadata"]["annotations"]["codewire.sh/egress-fence-revision"] =
+        json!("999");
+    routine_tweaked["podTemplate"]["spec"]["containers"][0]["image"] = json!(
+        "registry.example.invalid/codewire/pod-runtime:v0.4.99@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    );
+    routine_tweaked["podTemplate"]["spec"]["containers"][0]["env"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "name": "CODEWIRE_ROUTINE_TUNING_FLAG", "value": "1" }));
+    assert_ne!(
+        pool_revision(&base_pool.template["spec"]),
+        pool_revision(&routine_tweaked)
+    );
+    assert_eq!(
+        fam_base,
+        pool_rollout_family(&routine_tweaked, RUNTIME_PROFILE_STANDARD, "v1"),
+        "image tag bumps, annotations, and routine env vars must preserve rollout_family"
+    );
+
+    let prev_base =
+        previous_pool_rollout_family(&base_pool.template["spec"], RUNTIME_PROFILE_STANDARD, "v1");
+    assert_eq!(prev_base.len(), 64);
+    assert_ne!(prev_base, fam_base);
+    assert_eq!(
+        previous_pool_rollout_family(
+            &base_pool.template["spec"],
+            RUNTIME_PROFILE_STANDARD,
+            "strict"
+        ),
+        ""
+    );
+    assert_eq!(
+        previous_pool_rollout_family(
+            &base_pool.template["spec"],
+            RUNTIME_PROFILE_CONFIDENTIAL,
+            "v1"
+        ),
+        ""
+    );
 }

@@ -49,7 +49,8 @@ use crate::sandbox::template::{
     RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD, StandardStorageLayout, TemplateOpts,
 };
 use crate::sandbox::warm_pool::{
-    ConfiguredShape, configured_rollout_epoch, pool_rollout_family, shape_label,
+    ConfiguredShape, configured_rollout_epoch, pool_rollout_family, previous_pool_rollout_family,
+    shape_label,
 };
 use crate::sandbox::{
     DIRECT_WARM_CLAIMED_NETWORK_POLICY, DIRECT_WARM_POOL_LABEL, DIRECT_WARM_POOL_NETWORK_POLICY,
@@ -116,6 +117,7 @@ impl DirectPoolReconcilerState {
 struct RenderedDirectPool {
     desired: DesiredPool,
     rollout_family: String,
+    previous_rollout_family: String,
     shape: String,
     profile: String,
     opts: TemplateOpts,
@@ -242,21 +244,32 @@ pub async fn reconcile_once(
             )
         })
         .collect();
-    let by_family_key: BTreeMap<(String, String, String), (String, String, String)> = rendered
-        .iter()
-        .zip(allowed_targets.iter().copied())
-        .filter(|(p, target)| *target > 0 && !p.rollout_family.is_empty())
-        .map(|(p, _)| {
-            (
-                (p.shape.clone(), p.profile.clone(), p.rollout_family.clone()),
+    let mut by_family_key: BTreeMap<(String, String, String), (String, String, String)> =
+        BTreeMap::new();
+    for (p, target) in rendered.iter().zip(allowed_targets.iter().copied()) {
+        if target <= 0 || p.rollout_family.is_empty() {
+            continue;
+        }
+        let current_key = (
+            p.shape.clone(),
+            p.profile.clone(),
+            p.desired.objects.name.clone(),
+        );
+        by_family_key.insert(
+            (p.shape.clone(), p.profile.clone(), p.rollout_family.clone()),
+            current_key.clone(),
+        );
+        if !p.previous_rollout_family.is_empty() {
+            by_family_key.insert(
                 (
                     p.shape.clone(),
                     p.profile.clone(),
-                    p.desired.objects.name.clone(),
+                    p.previous_rollout_family.clone(),
                 ),
-            )
-        })
-        .collect();
+                current_key,
+            );
+        }
+    }
 
     let now = Timestamp::now();
     let mut wrote = false;
@@ -537,6 +550,9 @@ pub async fn reconcile_once(
             if mark_slot_draining(pool, &slot.pod_uid).await? {
                 wrote = true;
                 to_teardown.push(slot);
+                *draining_by_current_key
+                    .entry(current_key.clone())
+                    .or_default() += 1;
             }
         }
     }
@@ -623,7 +639,11 @@ pub async fn reconcile_once(
     // 5. Refill deficits behind the image-cache gate (and broker lockdown gate when enabled).
     // Allocate the shared warming budget fairly (lowest active slot count first, then lowest
     // fill ratio) so a large pool (e.g. 100-slot burst pool) cannot starve smaller pools (#7979).
-    let create_budget = refill_create_budget(in_flight_warming);
+    // Count in-flight draining slots of active pools against the surge budget so a completed
+    // wave's terminating Pods finish freeing node capacity before the next surge wave launches.
+    let in_flight_pool_draining: usize = draining_by_current_key.values().sum();
+    let create_budget =
+        refill_create_budget_with_draining(in_flight_warming, in_flight_pool_draining);
     if !wanted.draining && cache_warm && direct_pool_policy_ok && create_budget > 0 {
         let demands: Vec<(usize, usize)> = rendered
             .iter()
@@ -783,10 +803,13 @@ fn render_wanted_pools(
         let desired = warm_pools::render_pool_from(namespace, &opts, entry)?;
         let rollout_family =
             pool_rollout_family(&desired.objects.template["spec"], &profile, &epoch);
+        let previous_rollout_family =
+            previous_pool_rollout_family(&desired.objects.template["spec"], &profile, &epoch);
         let expected_runtime = expected_runtime_facts_from_template(&desired.objects.template);
         out.push(RenderedDirectPool {
             desired,
             rollout_family,
+            previous_rollout_family,
             shape: shape_label(entry.configured.shape),
             profile,
             opts,
@@ -893,10 +916,16 @@ fn render_seeded_oci_warm_pools_from_entries(
             RUNTIME_PROFILE_STANDARD,
             &epoch,
         );
+        let previous_rollout_family = previous_pool_rollout_family(
+            &desired.objects.template["spec"],
+            RUNTIME_PROFILE_STANDARD,
+            &epoch,
+        );
         let expected_runtime = expected_runtime_facts_from_template(&desired.objects.template);
         rendered.push(RenderedDirectPool {
             desired,
             rollout_family,
+            previous_rollout_family,
             shape: shape_label(shape),
             profile: RUNTIME_PROFILE_STANDARD.to_owned(),
             opts,
@@ -1740,9 +1769,12 @@ fn pvc_older_than(pvc: &PersistentVolumeClaim, now: Timestamp, max_age: Duration
     age >= max_age
 }
 
-fn refill_create_budget(in_flight_warming: usize) -> usize {
+fn refill_create_budget_with_draining(
+    in_flight_warming: usize,
+    in_flight_draining: usize,
+) -> usize {
     MAX_CONCURRENT_WARMING
-        .saturating_sub(in_flight_warming)
+        .saturating_sub(in_flight_warming.saturating_add(in_flight_draining))
         .min(MAX_CREATES_PER_PASS)
 }
 
@@ -1935,10 +1967,24 @@ mod tests {
 
     #[test]
     fn refill_create_budget_caps_total_concurrent_warming_slots() {
-        assert_eq!(refill_create_budget(0), MAX_CONCURRENT_WARMING);
-        assert_eq!(refill_create_budget(10), 6);
-        assert_eq!(refill_create_budget(MAX_CONCURRENT_WARMING), 0);
-        assert_eq!(refill_create_budget(MAX_CONCURRENT_WARMING + 9), 0);
+        assert_eq!(
+            refill_create_budget_with_draining(0, 0),
+            MAX_CONCURRENT_WARMING
+        );
+        assert_eq!(refill_create_budget_with_draining(10, 0), 6);
+        assert_eq!(refill_create_budget_with_draining(10, 4), 2);
+        assert_eq!(
+            refill_create_budget_with_draining(0, MAX_CONCURRENT_WARMING),
+            0
+        );
+        assert_eq!(
+            refill_create_budget_with_draining(MAX_CONCURRENT_WARMING, 0),
+            0
+        );
+        assert_eq!(
+            refill_create_budget_with_draining(MAX_CONCURRENT_WARMING + 9, 0),
+            0
+        );
     }
 
     #[test]
@@ -2198,6 +2244,313 @@ mod tests {
 
         // Overlap excess still drains 1-for-1 as new slots become Ready even while slots drain.
         assert_eq!(stale_ready_drain_count(true, 50, 10, 46, 4, 4), 6);
+    }
+
+    #[test]
+    fn prod_198_slot_rollout_family_rotation_keeps_zero_capacity_drop_with_surge_headroom() {
+        // Mirrors Production EU: 4x3 seeded OCI + 6 primary pools = 198 slots,
+        // rotating from previous_rollout_family -> rollout_family with
+        // MAX_CONCURRENT_WARMING = 16 and +16 surge headroom.
+        let targets = [3usize, 3, 3, 3, 2, 32, 50, 1, 1, 100];
+        let total_target: usize = targets.iter().sum();
+        assert_eq!(total_target, 198);
+
+        #[derive(Default)]
+        struct SimPool {
+            target: usize,
+            new_ready: usize,
+            old_ready: usize,
+            // Remaining passes until scheduled warming slots reach Ready (0 = Ready).
+            warming_scheduled: Vec<u8>,
+            warming_unschedulable: usize,
+            // Remaining passes until draining slots finish Pod+PVC teardown.
+            draining: Vec<u8>,
+        }
+
+        let mut pools: Vec<SimPool> = targets
+            .iter()
+            .map(|&t| SimPool {
+                target: t,
+                old_ready: t,
+                ..SimPool::default()
+            })
+            .collect();
+        let max_cluster_pods = total_target + MAX_CONCURRENT_WARMING;
+        let mut passes = 0usize;
+
+        loop {
+            passes += 1;
+            assert!(
+                passes <= 200,
+                "198-slot rollout must converge without deadlock"
+            );
+
+            // 1. Advance scheduled warming slots -> Ready.
+            for p in &mut pools {
+                let mut still_warming = Vec::new();
+                for rem in p.warming_scheduled.drain(..) {
+                    if rem <= 1 {
+                        p.new_ready += 1;
+                    } else {
+                        still_warming.push(rem - 1);
+                    }
+                }
+                p.warming_scheduled = still_warming;
+            }
+
+            // 2. Surge-before-drain per pool (step 2b).
+            for p in &mut pools {
+                let drain = stale_ready_drain_count(
+                    true,
+                    p.target,
+                    p.new_ready,
+                    p.old_ready,
+                    p.warming_unschedulable,
+                    p.draining.len(),
+                );
+                p.old_ready -= drain;
+                for _ in 0..drain {
+                    p.draining.push(2);
+                }
+            }
+
+            // Invariant (i): Ready slots available for lease NEVER drop below target
+            // (both fleet-wide and per-pool).
+            let total_ready: usize = pools.iter().map(|p| p.new_ready + p.old_ready).sum();
+            assert!(
+                total_ready >= total_target,
+                "pass {passes}: total ready {total_ready} dropped below target {total_target}"
+            );
+            for (idx, p) in pools.iter().enumerate() {
+                assert!(
+                    p.new_ready + p.old_ready >= p.target,
+                    "pass {passes}: pool {idx} ready {} dropped below target {}",
+                    p.new_ready + p.old_ready,
+                    p.target
+                );
+            }
+
+            // 3. Advance draining teardowns (capped at MAX_TEARDOWNS_PER_PASS).
+            let mut teardown_budget = MAX_TEARDOWNS_PER_PASS;
+            for p in &mut pools {
+                let mut still_draining = Vec::new();
+                for rem in p.draining.drain(..) {
+                    if teardown_budget > 0 {
+                        teardown_budget -= 1;
+                        if rem > 1 {
+                            still_draining.push(rem - 1);
+                        }
+                    } else {
+                        still_draining.push(rem);
+                    }
+                }
+                p.draining = still_draining;
+            }
+
+            // Schedule any pending unschedulable warming pods that now fit.
+            let mut used_pods: usize = pools
+                .iter()
+                .map(|p| p.new_ready + p.old_ready + p.warming_scheduled.len() + p.draining.len())
+                .sum();
+            for p in &mut pools {
+                while p.warming_unschedulable > 0 && used_pods < max_cluster_pods {
+                    p.warming_unschedulable -= 1;
+                    p.warming_scheduled.push(2);
+                    used_pods += 1;
+                }
+            }
+
+            // 5. Fair refill up to MAX_CONCURRENT_WARMING.
+            let in_flight_warming: usize = pools
+                .iter()
+                .map(|p| p.warming_scheduled.len() + p.warming_unschedulable)
+                .sum();
+            let in_flight_draining: usize = pools.iter().map(|p| p.draining.len()).sum();
+            let create_budget =
+                refill_create_budget_with_draining(in_flight_warming, in_flight_draining);
+            let demands: Vec<(usize, usize)> = pools
+                .iter()
+                .map(|p| {
+                    (
+                        p.new_ready + p.warming_scheduled.len() + p.warming_unschedulable,
+                        p.target,
+                    )
+                })
+                .collect();
+            for idx in plan_fair_refill_indices(&demands, create_budget) {
+                if used_pods < max_cluster_pods {
+                    pools[idx].warming_scheduled.push(2);
+                    used_pods += 1;
+                } else {
+                    pools[idx].warming_unschedulable += 1;
+                }
+            }
+
+            assert!(
+                used_pods <= max_cluster_pods,
+                "pass {passes}: scheduled pods {used_pods} exceeded cluster cap {max_cluster_pods}"
+            );
+
+            // Converged once all 198 slots are new-family Ready with 0 old-family/draining.
+            let all_new_ready: usize = pools.iter().map(|p| p.new_ready).sum();
+            let all_old_ready: usize = pools.iter().map(|p| p.old_ready).sum();
+            let all_draining: usize = pools.iter().map(|p| p.draining.len()).sum();
+            if all_new_ready == total_target && all_old_ready == 0 && all_draining == 0 {
+                break;
+            }
+        }
+
+        // Invariant (ii): old-family slots drained cleanly to 0.
+        assert_eq!(pools.iter().map(|p| p.new_ready).sum::<usize>(), 198);
+        assert_eq!(pools.iter().map(|p| p.old_ready).sum::<usize>(), 0);
+        assert_eq!(pools.iter().map(|p| p.draining.len()).sum::<usize>(), 0);
+    }
+
+    #[test]
+    fn prod_198_slot_rollout_under_tight_headroom_converges_without_deadlock_or_pool_collapse() {
+        // Tight headroom: only +4 surge slots across the 198-slot Prod fleet
+        // (simulating Prod EU at ~90% budget). Proves no deadlock and bounded
+        // ready floor (never drops below target - MAX_CONCURRENT_WARMING).
+        let targets = [3usize, 3, 3, 3, 2, 32, 50, 1, 1, 100];
+        let total_target: usize = targets.iter().sum();
+        let max_cluster_pods = total_target + 4;
+
+        #[derive(Default)]
+        struct SimPool {
+            target: usize,
+            new_ready: usize,
+            old_ready: usize,
+            warming_scheduled: Vec<u8>,
+            warming_unschedulable: usize,
+            draining: Vec<u8>,
+        }
+
+        let mut pools: Vec<SimPool> = targets
+            .iter()
+            .map(|&t| SimPool {
+                target: t,
+                old_ready: t,
+                ..SimPool::default()
+            })
+            .collect();
+
+        let mut min_total_ready = total_target;
+        let mut passes = 0usize;
+
+        loop {
+            passes += 1;
+            assert!(
+                passes <= 400,
+                "tight-headroom 198-slot rollout must converge without deadlock"
+            );
+
+            for p in &mut pools {
+                let mut still_warming = Vec::new();
+                for rem in p.warming_scheduled.drain(..) {
+                    if rem <= 1 {
+                        p.new_ready += 1;
+                    } else {
+                        still_warming.push(rem - 1);
+                    }
+                }
+                p.warming_scheduled = still_warming;
+            }
+
+            for p in &mut pools {
+                let drain = stale_ready_drain_count(
+                    true,
+                    p.target,
+                    p.new_ready,
+                    p.old_ready,
+                    p.warming_unschedulable,
+                    p.draining.len(),
+                );
+                p.old_ready -= drain;
+                for _ in 0..drain {
+                    p.draining.push(2);
+                }
+            }
+
+            let total_ready: usize = pools.iter().map(|p| p.new_ready + p.old_ready).sum();
+            min_total_ready = min_total_ready.min(total_ready);
+            // Every pool retains at least 1 Ready slot throughout the tight rollout.
+            for (idx, p) in pools.iter().enumerate() {
+                assert!(
+                    p.new_ready + p.old_ready >= 1,
+                    "pass {passes}: pool {idx} dropped to 0 Ready slots"
+                );
+            }
+
+            let mut teardown_budget = MAX_TEARDOWNS_PER_PASS;
+            for p in &mut pools {
+                let mut still_draining = Vec::new();
+                for rem in p.draining.drain(..) {
+                    if teardown_budget > 0 {
+                        teardown_budget -= 1;
+                        if rem > 1 {
+                            still_draining.push(rem - 1);
+                        }
+                    } else {
+                        still_draining.push(rem);
+                    }
+                }
+                p.draining = still_draining;
+            }
+
+            let mut used_pods: usize = pools
+                .iter()
+                .map(|p| p.new_ready + p.old_ready + p.warming_scheduled.len() + p.draining.len())
+                .sum();
+            for p in &mut pools {
+                while p.warming_unschedulable > 0 && used_pods < max_cluster_pods {
+                    p.warming_unschedulable -= 1;
+                    p.warming_scheduled.push(2);
+                    used_pods += 1;
+                }
+            }
+
+            let in_flight_warming: usize = pools
+                .iter()
+                .map(|p| p.warming_scheduled.len() + p.warming_unschedulable)
+                .sum();
+            let in_flight_draining: usize = pools.iter().map(|p| p.draining.len()).sum();
+            let create_budget =
+                refill_create_budget_with_draining(in_flight_warming, in_flight_draining);
+            let demands: Vec<(usize, usize)> = pools
+                .iter()
+                .map(|p| {
+                    (
+                        p.new_ready + p.warming_scheduled.len() + p.warming_unschedulable,
+                        p.target,
+                    )
+                })
+                .collect();
+            for idx in plan_fair_refill_indices(&demands, create_budget) {
+                if used_pods < max_cluster_pods {
+                    pools[idx].warming_scheduled.push(2);
+                    used_pods += 1;
+                } else {
+                    pools[idx].warming_unschedulable += 1;
+                }
+            }
+
+            let all_new_ready: usize = pools.iter().map(|p| p.new_ready).sum();
+            let all_old_ready: usize = pools.iter().map(|p| p.old_ready).sum();
+            let all_draining: usize = pools.iter().map(|p| p.draining.len()).sum();
+            if all_new_ready == total_target && all_old_ready == 0 && all_draining == 0 {
+                break;
+            }
+        }
+
+        // Bounded floor: at most MAX_CONCURRENT_WARMING slots are ever trading
+        // headroom for unschedulable warming pods, never a fleet-wide wipe.
+        assert!(
+            min_total_ready >= total_target - MAX_CONCURRENT_WARMING,
+            "tight-headroom min_total_ready={min_total_ready} fell below bounded floor {}",
+            total_target - MAX_CONCURRENT_WARMING
+        );
+        assert_eq!(pools.iter().map(|p| p.new_ready).sum::<usize>(), 198);
+        assert_eq!(pools.iter().map(|p| p.old_ready).sum::<usize>(), 0);
     }
 
     #[test]

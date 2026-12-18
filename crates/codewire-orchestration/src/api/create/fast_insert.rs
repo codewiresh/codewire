@@ -75,6 +75,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                   AND (
                       (pool_name = $32 AND pool_revision = $33)
                       OR ($50 <> '' AND rollout_family = $50)
+                      OR ($53 <> '' AND rollout_family = $53)
                   )
                   AND state = 'ready'
                   AND EXISTS (SELECT 1 FROM name_free)
@@ -83,6 +84,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                       OR (runtime_profile = 'standard' AND daemon_parked_at IS NOT NULL)
                   )
                 ORDER BY (pool_name = $32 AND pool_revision = $33) DESC,
+                         ($50 <> '' AND rollout_family = $50) DESC,
                          daemon_parked_at DESC
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
@@ -263,6 +265,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
         .bind(&prelease.target.rollout_family)
         .bind(p.body.dedicated_cpu)
         .bind(p.runtime.storage_layout.as_str())
+        .bind(&prelease.target.previous_rollout_family)
         .fetch_optional(&mut **transaction)
         .await
         .map_err(insert_refused)?;

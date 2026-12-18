@@ -525,6 +525,7 @@ async fn db_atomic_insert_claim_and_lease_direct_slot_and_fallback_when_empty() 
             pool_name: "cw-dpool-test".into(),
             pool_revision: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             rollout_family: String::new(),
+            previous_rollout_family: String::new(),
         };
 
         let make_row = |env_id: &str| {

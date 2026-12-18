@@ -267,6 +267,7 @@ pub(crate) async fn claim_and_lease_direct_slot_for_target_in_tx(
         &target.pool_name,
         &target.pool_revision,
         &target.rollout_family,
+        &target.previous_rollout_family,
         &row.id,
     )
     .await?

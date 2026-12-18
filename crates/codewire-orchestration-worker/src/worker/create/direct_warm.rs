@@ -53,7 +53,8 @@ use crate::sandbox::direct_pool::{
 use crate::sandbox::host_keys::RecordedHostKeys;
 use crate::sandbox::template::render_sandbox_template;
 use crate::sandbox::warm_pool::{
-    configured_rollout_epoch, pool_revision, pool_rollout_family, shape_label,
+    configured_rollout_epoch, pool_revision, pool_rollout_family, previous_pool_rollout_family,
+    shape_label,
 };
 use crate::start_metrics::StartProfile;
 use crate::start_metrics::{CreateMilestone, StartPath, StartStage};
@@ -119,6 +120,7 @@ pub struct DirectWarmPoolTarget {
     pub pool_name: String,
     pub pool_revision: String,
     pub rollout_family: String,
+    pub previous_rollout_family: String,
 }
 
 /// Match an environment create against the configured direct warm pools
@@ -149,12 +151,18 @@ pub fn match_direct_warm_pool(
             let epoch = configured_rollout_epoch();
             let rollout_family =
                 pool_rollout_family(&desired.objects.template["spec"], &runtime_profile, &epoch);
+            let previous_rollout_family = previous_pool_rollout_family(
+                &desired.objects.template["spec"],
+                &runtime_profile,
+                &epoch,
+            );
             Some(DirectWarmPoolTarget {
                 shape: shape_label(wanted.configured.shape),
                 runtime_profile,
                 pool_name: desired.objects.name,
                 pool_revision: desired.objects.revision,
                 rollout_family,
+                previous_rollout_family,
             })
         }
         Err(pool_route::ColdReason::Image) => {
@@ -237,12 +245,18 @@ fn match_seeded_oci_direct_warm_pool(
         RUNTIME_PROFILE_STANDARD,
         &epoch,
     );
+    let previous_rollout_family = previous_pool_rollout_family(
+        &desired.objects.template["spec"],
+        RUNTIME_PROFILE_STANDARD,
+        &epoch,
+    );
     Some(DirectWarmPoolTarget {
         shape: shape_label(primary_shape),
         runtime_profile: RUNTIME_PROFILE_STANDARD.to_owned(),
         pool_name: desired.objects.name,
         pool_revision: desired.objects.revision,
         rollout_family,
+        previous_rollout_family,
     })
 }
 
@@ -255,6 +269,7 @@ pub async fn has_ready_direct_slot(pool: &sqlx::PgPool, target: &DirectWarmPoolT
         &target.pool_name,
         &target.pool_revision,
         &target.rollout_family,
+        &target.previous_rollout_family,
     )
     .await
     .unwrap_or(false)
@@ -291,12 +306,18 @@ pub fn configured_browser_prewarm_pool(
         crate::sandbox::template::RUNTIME_PROFILE_STANDARD,
         &epoch,
     );
+    let previous_rollout_family = previous_pool_rollout_family(
+        &desired.objects.template["spec"],
+        crate::sandbox::template::RUNTIME_PROFILE_STANDARD,
+        &epoch,
+    );
     let target = DirectWarmPoolTarget {
         shape: shape_label(wanted.configured.shape),
         runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.to_owned(),
         pool_name: desired.objects.name,
         pool_revision: desired.objects.revision,
         rollout_family,
+        previous_rollout_family,
     };
     Some((wanted.configured.shape, target))
 }
@@ -577,6 +598,7 @@ async fn lease_or_resume_direct_slot(
         &target.pool_name,
         &target.pool_revision,
         &target.rollout_family,
+        &target.previous_rollout_family,
         env_id,
     )
     .await?

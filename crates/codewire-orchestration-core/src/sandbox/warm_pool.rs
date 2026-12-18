@@ -340,24 +340,40 @@ pub fn configured_rollout_epoch() -> String {
 }
 
 /// Stable compatibility family hash for a rendered SandboxTemplate spec
-/// (#7979): identical across routine releases that bump only pinned image
-/// digests (`SANDBOX_DAEMON_IMAGE`, `workspace-disk`, `pod-runtime`) and
-/// non-security Kubernetes Pod scheduling/lifecycle metadata
-/// (`priorityClassName`, `preemptionPolicy`, `tolerations`,
-/// `topologySpreadConstraints`, `terminationGracePeriodSeconds`) while
-/// remaining distinct across shapes, runtime profiles, `prewarm_browser`,
-/// seeded OCI images, security contexts, mounts, egress settings, and explicit
-/// security-epoch bumps.
+/// (#7979): hashes only semantic compatibility invariants (`epoch`,
+/// `runtime_profile`, `runtimeClassName`, egress mode, guest CPU/memory/disk
+/// sizing, `prewarm_browser`, DinD presence, and image identity) so routine
+/// releases (image tag/digest bumps, scheduling metadata, probes, annotations,
+/// sharing ratios, storage layout cutover, or new tuning env vars) never rotate
+/// `rollout_family` and always rotate via surge-before-drain.
 ///
 /// Returns `""` (exact `pool_revision` only, no rollout fallback) for
 /// `confidential` profiles or when `epoch` is empty / `"strict"` / `"off"`.
 pub fn pool_rollout_family(template_spec: &Value, runtime_profile: &str, epoch: &str) -> String {
     let epoch = epoch.trim();
-    if runtime_profile == "confidential"
-        || epoch.is_empty()
-        || epoch.eq_ignore_ascii_case("strict")
-        || epoch.eq_ignore_ascii_case("off")
-    {
+    if rollout_family_disabled(runtime_profile, epoch) {
+        return String::new();
+    }
+    let identity = rollout_family_identity(template_spec, runtime_profile, epoch);
+    hex(&Sha256::digest(
+        serde_json::to_vec(&identity).expect("rollout family identity serializes"),
+    ))
+}
+
+/// Previous-generation compatibility family hash (normalized-spec SHA-256)
+/// retained so a cluster upgrading from older `rollout_family` hashes keeps
+/// existing Ready slots leasable and drains them 1-for-1 via surge-before-drain
+/// instead of emptying warm pools on rollout (#7979).
+///
+/// Returns `""` whenever [`pool_rollout_family`] is disabled (`confidential`,
+/// empty, `"strict"`, or `"off"`).
+pub fn previous_pool_rollout_family(
+    template_spec: &Value,
+    runtime_profile: &str,
+    epoch: &str,
+) -> String {
+    let epoch = epoch.trim();
+    if rollout_family_disabled(runtime_profile, epoch) {
         return String::new();
     }
     let normalized = normalize_spec_for_rollout_family(template_spec, runtime_profile);
@@ -370,6 +386,13 @@ pub fn pool_rollout_family(template_spec: &Value, runtime_profile: &str, epoch: 
     ))
 }
 
+fn rollout_family_disabled(runtime_profile: &str, epoch: &str) -> bool {
+    runtime_profile == "confidential"
+        || epoch.is_empty()
+        || epoch.eq_ignore_ascii_case("strict")
+        || epoch.eq_ignore_ascii_case("off")
+}
+
 fn strip_image_digest(image: &str) -> &str {
     match image.split_once("@sha256:") {
         Some((prefix, digest))
@@ -379,6 +402,106 @@ fn strip_image_digest(image: &str) -> &str {
         }
         _ => image,
     }
+}
+
+fn strip_image_tag_and_digest(image: &str) -> &str {
+    let without_digest = strip_image_digest(image);
+    let last_slash = without_digest.rfind('/').unwrap_or(0);
+    match without_digest[last_slash..].find(':') {
+        Some(rel_colon) => &without_digest[..last_slash + rel_colon],
+        None => without_digest,
+    }
+}
+
+fn rollout_family_identity(template_spec: &Value, runtime_profile: &str, epoch: &str) -> Value {
+    let pod_spec = template_spec.pointer("/podTemplate/spec");
+    let runtime_class = pod_spec
+        .and_then(|s| s.get("runtimeClassName"))
+        .and_then(Value::as_str);
+    let egress = template_spec
+        .pointer("/podTemplate/metadata/labels/codewire.sh~1egress")
+        .and_then(Value::as_str);
+    let containers = pod_spec
+        .and_then(|s| s.get("containers"))
+        .and_then(Value::as_array);
+    let workspace = containers.and_then(|list| {
+        list.iter()
+            .find(|c| c.get("name").and_then(Value::as_str) == Some("workspace"))
+    });
+    let has_dind = containers.is_some_and(|list| {
+        list.iter()
+            .any(|c| c.get("name").and_then(Value::as_str) == Some("dind"))
+    });
+    let limits = workspace.and_then(|c| c.pointer("/resources/limits"));
+    let env_val = |name: &str| -> Option<&str> {
+        workspace?
+            .get("env")?
+            .as_array()?
+            .iter()
+            .find(|e| e.get("name").and_then(Value::as_str) == Some(name))?
+            .get("value")?
+            .as_str()
+    };
+
+    let vm_vcpus = env_val("CODEWIRE_VM_VCPUS");
+    let vm_memory_mib = env_val("CODEWIRE_VM_MEMORY_MIB");
+    let vm_state_disk_mib = env_val("CODEWIRE_VM_STATE_DISK_MIB");
+    let vm_root_disk_mib = env_val("CODEWIRE_VM_ROOT_DISK_MIB");
+    let vm_docker_disk_mib = env_val("CODEWIRE_VM_DOCKER_DISK_MIB");
+    let vm_egress_mode = env_val("CODEWIRE_VM_EGRESS_MODE");
+    let has_vm_disk_sizing =
+        vm_state_disk_mib.is_some() || vm_root_disk_mib.is_some() || vm_docker_disk_mib.is_some();
+
+    let workspace_storage = if runtime_profile == RUNTIME_PROFILE_STANDARD && has_vm_disk_sizing {
+        // On `standard`, guest disk sizing is pinned in `CODEWIRE_VM_*_DISK_MIB`
+        // while PVC storage requests vary across Filesystem <-> Block layout.
+        None
+    } else {
+        template_spec
+            .get("volumeClaimTemplates")
+            .and_then(Value::as_array)
+            .and_then(|vcts| {
+                vcts.iter().find(|vct| {
+                    vct.pointer("/metadata/name").and_then(Value::as_str) == Some("workspace")
+                })
+            })
+            .and_then(|vct| vct.pointer("/spec/resources/requests/storage"))
+            .and_then(Value::as_str)
+    };
+
+    let prewarm_browser = env_val("CODEWIRE_PREWARM_BROWSER") == Some("true");
+    let image_source = env_val("CODEWIRE_IMAGE_SOURCE");
+    let workspace_image = if image_source == Some("oci-pull") {
+        env_val(POD_RUNTIME_WORKSPACE_IMAGE_ENV).map(str::to_owned)
+    } else {
+        env_val(POD_RUNTIME_WORKSPACE_IMAGE_ENV)
+            .or_else(|| {
+                workspace
+                    .and_then(|c| c.get("image"))
+                    .and_then(Value::as_str)
+            })
+            .map(|img| strip_image_tag_and_digest(img).to_owned())
+    };
+
+    serde_json::json!({
+        "schema": "v2",
+        "epoch": epoch,
+        "runtime_profile": runtime_profile,
+        "runtime_class": runtime_class,
+        "egress": egress,
+        "limits": limits,
+        "vm_vcpus": vm_vcpus,
+        "vm_memory_mib": vm_memory_mib,
+        "vm_state_disk_mib": vm_state_disk_mib,
+        "vm_root_disk_mib": vm_root_disk_mib,
+        "vm_docker_disk_mib": vm_docker_disk_mib,
+        "vm_egress_mode": vm_egress_mode,
+        "workspace_storage": workspace_storage,
+        "prewarm_browser": prewarm_browser,
+        "has_dind": has_dind,
+        "image_source": image_source,
+        "workspace_image": workspace_image,
+    })
 }
 
 fn normalize_spec_for_rollout_family(template_spec: &Value, runtime_profile: &str) -> Value {
