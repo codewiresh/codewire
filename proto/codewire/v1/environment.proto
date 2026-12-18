@@ -3,6 +3,7 @@ syntax = "proto3";
 package codewire.v1;
 
 import "codewire/v1/common.proto";
+import "codewire/v1/environment_import.proto";
 import "codewire/v1/mesh_peer.proto";
 import "codewire/v1/network_policy.proto";
 import "codewire/v1/tailscale.proto";
@@ -438,6 +439,12 @@ message CreateEnvironmentRequest {
   // Opt into dedicated (1:1) host CPU reservation (Reserved VM). Allowed for
   // all standard cloud creates; starts cold on shared-CPU clusters.
   bool dedicated_cpu = 47;
+  // Optional local-to-cloud archive import specification
+  // (docs/journeys/local-vm-export.md). When set, provisions a `standard`
+  // Sandbox held in IMPORTING mode until the archive is uploaded and hydrated
+  // via EnvironmentImportService. Mutually exclusive with `source_snapshot_id`
+  // and `isolation_tier == ISOLATION_TIER_CONFIDENTIAL`.
+  EnvironmentImportSpec import_spec = 48;
 }
 
 // An environment's placement (#3609, #7668). At most one field is set.

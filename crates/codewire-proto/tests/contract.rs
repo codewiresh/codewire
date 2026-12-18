@@ -1159,3 +1159,96 @@ fn cell_control_contract_never_accepts_caller_cell_id_in_requests() {
         }
     }
 }
+
+#[test]
+fn environment_import_contract_surface_and_idempotency_are_pinned() {
+    use codewire_proto::codewire::v1::{
+        CreateEnvironmentRequest, ENVIRONMENT_IMPORT_SERVICE_SERVICE_NAME, EnvironmentImportSpec,
+        EnvironmentImportState, EnvironmentImportStatus,
+    };
+    use prost::Message as _;
+
+    assert_eq!(
+        ENVIRONMENT_IMPORT_SERVICE_SERVICE_NAME,
+        "codewire.v1.EnvironmentImportService"
+    );
+
+    let request = CreateEnvironmentRequest {
+        org_id: "org_123".into(),
+        name: Some("app-cloud".into()),
+        import_spec: Some(EnvironmentImportSpec {
+            archive_sha256: "a".repeat(64),
+            compressed_bytes: 12_345_678,
+            uncompressed_bytes: 45_678_901,
+            entry_count: 1_234,
+            include_home: true,
+            source_arch: "x86_64".into(),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    let json = serde_json::to_value(&request).expect("proto3 JSON serialization");
+    assert_eq!(json["importSpec"]["archiveSha256"], "a".repeat(64));
+    assert_eq!(json["importSpec"]["compressedBytes"], "12345678");
+    assert_eq!(json["importSpec"]["uncompressedBytes"], "45678901");
+    assert_eq!(json["importSpec"]["entryCount"], 1_234);
+    assert_eq!(json["importSpec"]["includeHome"], true);
+    assert_eq!(json["importSpec"]["sourceArch"], "x86_64");
+
+    let status = EnvironmentImportStatus {
+        environment_id: "env_123".into(),
+        org_id: "org_123".into(),
+        state: EnvironmentImportState::Uploading.into(),
+        archive_sha256: "a".repeat(64),
+        compressed_bytes: 12_345_678,
+        uncompressed_bytes: 45_678_901,
+        received_bytes: 4_194_304,
+        entry_count: 1_234,
+        include_home: true,
+        source_arch: "x86_64".into(),
+        ..Default::default()
+    };
+    let status_json = serde_json::to_value(&status).expect("proto3 JSON serialization");
+    assert_eq!(status_json["state"], "ENVIRONMENT_IMPORT_STATE_UPLOADING");
+    assert_eq!(status_json["receivedBytes"], "4194304");
+
+    let set = prost_types::FileDescriptorSet::decode(codewire_proto::FILE_DESCRIPTOR_SET)
+        .expect("decode descriptor set");
+    let file = set
+        .file
+        .iter()
+        .find(|file| file.name() == "codewire/v1/environment_import.proto")
+        .expect("environment_import.proto in descriptor set");
+    let service = file
+        .service
+        .iter()
+        .find(|svc| svc.name() == "EnvironmentImportService")
+        .expect("EnvironmentImportService in environment_import.proto");
+    assert_eq!(service.method.len(), 4);
+
+    let get_status = service
+        .method
+        .iter()
+        .find(|m| m.name() == "GetImportStatus")
+        .expect("GetImportStatus method");
+    assert_eq!(
+        get_status
+            .options
+            .as_ref()
+            .and_then(|o| o.idempotency_level),
+        Some(prost_types::method_options::IdempotencyLevel::NoSideEffects as i32)
+    );
+    for mutating in ["UploadImportPart", "CompleteImport", "AbortImport"] {
+        let method = service
+            .method
+            .iter()
+            .find(|m| m.name() == mutating)
+            .unwrap_or_else(|| panic!("missing method {mutating}"));
+        assert_ne!(
+            method.options.as_ref().and_then(|o| o.idempotency_level),
+            Some(prost_types::method_options::IdempotencyLevel::NoSideEffects as i32),
+            "{mutating} must not be NO_SIDE_EFFECTS"
+        );
+    }
+}

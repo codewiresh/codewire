@@ -1,4 +1,5 @@
 from codewire.v1 import common_pb2 as _common_pb2
+from codewire.v1 import environment_import_pb2 as _environment_import_pb2
 from codewire.v1 import mesh_peer_pb2 as _mesh_peer_pb2
 from codewire.v1 import network_policy_pb2 as _network_policy_pb2
 from codewire.v1 import tailscale_pb2 as _tailscale_pb2
@@ -401,7 +402,7 @@ class ListEnvironmentsResponse(_message.Message):
     def __init__(self, environments: _Optional[_Iterable[_Union[Environment, _Mapping]]] = ..., next_page_token: _Optional[str] = ..., poll_interval: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class CreateEnvironmentRequest(_message.Message):
-    __slots__ = ("org_id", "preset_id", "name", "ttl_seconds", "isolation_tier", "project_spec", "expected_profile_revision", "confirm_personal_credentials", "confirm_personal_secrets", "omit_application_previews", "network", "source_snapshot_id", "organization", "network_policy", "placement", "request_id", "idle_stop_seconds", "idle_suspend_seconds", "idle_hibernate_seconds", "labels", "tailscale", "visibility", "network_access", "allow_spawn", "spawn_max_depth", "spawn_max_children", "region", "dedicated_cpu")
+    __slots__ = ("org_id", "preset_id", "name", "ttl_seconds", "isolation_tier", "project_spec", "expected_profile_revision", "confirm_personal_credentials", "confirm_personal_secrets", "omit_application_previews", "network", "source_snapshot_id", "organization", "network_policy", "placement", "request_id", "idle_stop_seconds", "idle_suspend_seconds", "idle_hibernate_seconds", "labels", "tailscale", "visibility", "network_access", "allow_spawn", "spawn_max_depth", "spawn_max_children", "region", "dedicated_cpu", "import_spec")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -437,6 +438,7 @@ class CreateEnvironmentRequest(_message.Message):
     SPAWN_MAX_CHILDREN_FIELD_NUMBER: _ClassVar[int]
     REGION_FIELD_NUMBER: _ClassVar[int]
     DEDICATED_CPU_FIELD_NUMBER: _ClassVar[int]
+    IMPORT_SPEC_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     preset_id: str
     name: str
@@ -465,7 +467,8 @@ class CreateEnvironmentRequest(_message.Message):
     spawn_max_children: int
     region: str
     dedicated_cpu: bool
-    def __init__(self, org_id: _Optional[str] = ..., preset_id: _Optional[str] = ..., name: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., isolation_tier: _Optional[_Union[IsolationTier, str]] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., expected_profile_revision: _Optional[int] = ..., confirm_personal_credentials: bool = ..., confirm_personal_secrets: bool = ..., omit_application_previews: bool = ..., network: _Optional[str] = ..., source_snapshot_id: _Optional[str] = ..., organization: _Optional[str] = ..., network_policy: _Optional[str] = ..., placement: _Optional[_Union[EnvironmentPlacement, _Mapping]] = ..., request_id: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_suspend_seconds: _Optional[int] = ..., idle_hibernate_seconds: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., tailscale: _Optional[_Union[_tailscale_pb2.CreateEnvironmentTailscaleSelection, _Mapping]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., network_access: _Optional[_Union[_mesh_peer_pb2.MeshNetworkAccess, str]] = ..., allow_spawn: bool = ..., spawn_max_depth: _Optional[int] = ..., spawn_max_children: _Optional[int] = ..., region: _Optional[str] = ..., dedicated_cpu: bool = ...) -> None: ...
+    import_spec: _environment_import_pb2.EnvironmentImportSpec
+    def __init__(self, org_id: _Optional[str] = ..., preset_id: _Optional[str] = ..., name: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., isolation_tier: _Optional[_Union[IsolationTier, str]] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., expected_profile_revision: _Optional[int] = ..., confirm_personal_credentials: bool = ..., confirm_personal_secrets: bool = ..., omit_application_previews: bool = ..., network: _Optional[str] = ..., source_snapshot_id: _Optional[str] = ..., organization: _Optional[str] = ..., network_policy: _Optional[str] = ..., placement: _Optional[_Union[EnvironmentPlacement, _Mapping]] = ..., request_id: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_suspend_seconds: _Optional[int] = ..., idle_hibernate_seconds: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., tailscale: _Optional[_Union[_tailscale_pb2.CreateEnvironmentTailscaleSelection, _Mapping]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., network_access: _Optional[_Union[_mesh_peer_pb2.MeshNetworkAccess, str]] = ..., allow_spawn: bool = ..., spawn_max_depth: _Optional[int] = ..., spawn_max_children: _Optional[int] = ..., region: _Optional[str] = ..., dedicated_cpu: bool = ..., import_spec: _Optional[_Union[_environment_import_pb2.EnvironmentImportSpec, _Mapping]] = ...) -> None: ...
 
 class EnvironmentPlacement(_message.Message):
     __slots__ = ("host", "region")

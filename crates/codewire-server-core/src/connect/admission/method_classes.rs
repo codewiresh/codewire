@@ -185,6 +185,11 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.EnvironmentService/StreamLogs", EveryKey),
     ("/codewire.v1.EnvironmentService/StreamEnvironmentMetrics", EveryKey),
 
+    ("/codewire.v1.EnvironmentImportService/GetImportStatus", EveryKey),
+    ("/codewire.v1.EnvironmentImportService/UploadImportPart", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentImportService/CompleteImport", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentImportService/AbortImport", Needs(P::WriteEnvironments)),
+
     ("/codewire.v1.EnvironmentSessionService/LaunchSession", EveryKey),
     ("/codewire.v1.EnvironmentSessionService/ListSessions", EveryKey),
     ("/codewire.v1.EnvironmentSessionService/GetSession", EveryKey),

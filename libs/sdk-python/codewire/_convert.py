@@ -70,6 +70,7 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     45: "spawn_max_children",
     46: "region",
     47: "dedicated_cpu",
+    48: "import_spec",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {

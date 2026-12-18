@@ -1,0 +1,138 @@
+syntax = "proto3";
+
+package codewire.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// EnvironmentImportService streams a scrubbed local VM archive into a newly
+// provisioned hosted `standard` Sandbox held in IMPORTING mode
+// (docs/journeys/local-vm-export.md). Only the import's authenticated creator
+// in the target organization may upload parts, inspect status, complete, or
+// abort the import. Untrusted archive bytes are never parsed on the host or in
+// orchestration: extraction and defense-in-depth scrubbing run as UID 1000
+// inside the destination Sandbox VM before the import hold is released.
+service EnvironmentImportService {
+  // Returns the current import state and exact received byte offset for
+  // resumable uploads after a disconnect or API restart.
+  rpc GetImportStatus(GetImportStatusRequest) returns (GetImportStatusResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Uploads one ordered, offset-verified part (<= 32 MiB) of the compressed
+  // tar+zstd archive into the destination Sandbox's import staging area.
+  rpc UploadImportPart(UploadImportPartRequest) returns (UploadImportPartResponse);
+
+  // Verifies the full archive SHA-256, extracts it inside the destination VM
+  // with hard size/entry/path bounds, runs defense-in-depth workspace clearing,
+  // deletes staged bytes, and releases the import hold for normal cold boot.
+  rpc CompleteImport(CompleteImportRequest) returns (CompleteImportResponse);
+
+  // Aborts an in-progress import and tears down the held destination Sandbox
+  // and its volume.
+  rpc AbortImport(AbortImportRequest) returns (AbortImportResponse);
+}
+
+// EnvironmentImportState tracks the lifecycle of one local-to-cloud archive
+// import.
+enum EnvironmentImportState {
+  ENVIRONMENT_IMPORT_STATE_UNSPECIFIED = 0;
+  // Destination Sandbox is provisioning its volume and import-hold daemon.
+  ENVIRONMENT_IMPORT_STATE_PROVISIONING = 1;
+  // Destination Sandbox is held in import mode and accepting ordered parts.
+  ENVIRONMENT_IMPORT_STATE_UPLOADING = 2;
+  // All parts received; destination VM is verifying SHA-256, extracting, and
+  // running defense-in-depth clearing.
+  ENVIRONMENT_IMPORT_STATE_HYDRATING = 3;
+  // Import succeeded and the destination Sandbox transitioned to normal start.
+  ENVIRONMENT_IMPORT_STATE_COMPLETED = 4;
+  // Import failed validation, timed out, or errored; destination was cleaned up.
+  ENVIRONMENT_IMPORT_STATE_FAILED = 5;
+  // Caller aborted the import; destination was cleaned up.
+  ENVIRONMENT_IMPORT_STATE_ABORTED = 6;
+}
+
+// EnvironmentImportSpec attaches to CreateEnvironmentRequest to reserve a new
+// hosted `standard` Sandbox in import-hold mode instead of running repository
+// clone/install setup.
+message EnvironmentImportSpec {
+  // Lowercase hex SHA-256 of the complete compressed tar+zstd archive.
+  string archive_sha256 = 1;
+  // Total byte length of the compressed tar+zstd archive (> 0, bounded by
+  // server max compressed import cap).
+  uint64 compressed_bytes = 2;
+  // Declared uncompressed byte length of the tar stream. Must fit within
+  // floor(destination disk_gb * 0.85) and is enforced strictly during VM-side
+  // decompression.
+  uint64 uncompressed_bytes = 3;
+  // Declared tar entry count (<= 500,000). Enforced strictly during extraction.
+  uint32 entry_count = 4;
+  // Whether the archive includes scrubbed `/home/codewire` state in addition to
+  // `/workspace`.
+  bool include_home = 5;
+  // Source local VM CPU architecture (for example `x86_64` or `aarch64`),
+  // recorded for audit and compatibility notices.
+  string source_arch = 6;
+}
+
+// EnvironmentImportStatus describes one import operation's durable progress.
+message EnvironmentImportStatus {
+  string environment_id = 1;
+  string org_id = 2;
+  EnvironmentImportState state = 3;
+  string archive_sha256 = 4;
+  uint64 compressed_bytes = 5;
+  uint64 uncompressed_bytes = 6;
+  uint64 received_bytes = 7;
+  uint32 entry_count = 8;
+  bool include_home = 9;
+  string source_arch = 10;
+  // Stable machine failure reason when state is FAILED (for example
+  // `sha256_mismatch`, `archive_limit_exceeded`, `unsafe_archive_entry`,
+  // `clearing_failed`, `idle_timeout`).
+  optional string failure_code = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+  google.protobuf.Timestamp expires_at = 14;
+}
+
+message GetImportStatusRequest {
+  string org_id = 1;
+  string environment_id = 2;
+}
+
+message GetImportStatusResponse {
+  EnvironmentImportStatus status = 1;
+}
+
+message UploadImportPartRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  // Exact byte offset where `data` starts; must equal `received_bytes`.
+  uint64 offset = 3;
+  // Lowercase hex SHA-256 of `data`, verified before appending.
+  string part_sha256 = 4;
+  // Compressed archive bytes for this part (non-empty, <= 32 MiB).
+  bytes data = 5;
+}
+
+message UploadImportPartResponse {
+  EnvironmentImportStatus status = 1;
+}
+
+message CompleteImportRequest {
+  string org_id = 1;
+  string environment_id = 2;
+}
+
+message CompleteImportResponse {
+  EnvironmentImportStatus status = 1;
+}
+
+message AbortImportRequest {
+  string org_id = 1;
+  string environment_id = 2;
+}
+
+message AbortImportResponse {
+  EnvironmentImportStatus status = 1;
+}

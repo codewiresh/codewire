@@ -70,6 +70,7 @@
     "tests/e2e/kind/ingress.yaml": "codewire-mesh"
   },
   "pending": {
+    "codewire.v1.EnvironmentImportService": "orchestration (Slice 1 proto contract; RPC handlers land in Slice 3 for local-to-cloud VM export)",
     "codewire.v1.OrgOtelService": "orchestration (Slice 1 proto contract; RPC handlers land in Slice 2 for #7761)"
   },
   "unrouted": {

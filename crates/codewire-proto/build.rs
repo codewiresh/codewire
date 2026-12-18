@@ -41,6 +41,7 @@ fn main() {
         "codewire/v1/environment_browser.proto",
         "codewire/v1/environment_cw_runtime.proto",
         "codewire/v1/environment_desktop.proto",
+        "codewire/v1/environment_import.proto",
         "codewire/v1/environment_session.proto",
         "codewire/v1/exec.proto",
         "codewire/v1/feedback.proto",
