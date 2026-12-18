@@ -28,6 +28,30 @@ pub enum OciCacheState {
     Evicting,
 }
 
+/// Closed lifecycle state of an in-flight blue-green refresh on a `'ready'` row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OciCacheRefreshState {
+    Building,
+    Snapshotting,
+}
+
+impl OciCacheRefreshState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Building => "building",
+            Self::Snapshotting => "snapshotting",
+        }
+    }
+
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw {
+            "building" => Ok(Self::Building),
+            "snapshotting" => Ok(Self::Snapshotting),
+            other => anyhow::bail!("unknown oci_image_cache_entries.refresh_state {other:?}"),
+        }
+    }
+}
+
 impl OciCacheState {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -68,11 +92,24 @@ pub struct OciCacheEntryRow {
     pub failure_count: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub refresh_state: Option<String>,
+    pub refresh_snapshot_name: Option<String>,
+    pub refresh_pod_name: Option<String>,
+    pub refresh_pvc_name: Option<String>,
+    pub refresh_started_at: Option<DateTime<Utc>>,
+    pub retiring_snapshot_name: Option<String>,
 }
 
 impl OciCacheEntryRow {
     pub fn entry_state(&self) -> anyhow::Result<OciCacheState> {
         OciCacheState::parse(&self.state)
+    }
+
+    pub fn refresh_entry_state(&self) -> anyhow::Result<Option<OciCacheRefreshState>> {
+        self.refresh_state
+            .as_deref()
+            .map(OciCacheRefreshState::parse)
+            .transpose()
     }
 
     pub fn is_digest_pinned(&self) -> bool {
@@ -236,6 +273,18 @@ pub fn oci_cache_snapshot_name(cache_key: &str) -> String {
     format!("{OCI_CACHE_PREFIX}{cache_key}")
 }
 
+/// Generate a fresh `cw-ocicache-<16hex>` replacement snapshot name distinct
+/// from `current_snapshot_name` for blue-green cache refreshes.
+pub fn generate_oci_cache_refresh_snapshot_name(current_snapshot_name: &str) -> String {
+    loop {
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..16];
+        let candidate = format!("{OCI_CACHE_PREFIX}{suffix}");
+        if candidate != current_snapshot_name {
+            return candidate;
+        }
+    }
+}
+
 pub fn is_oci_cache_key(key: &str) -> bool {
     key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -349,7 +398,9 @@ pub async fn list_oci_cache_entries(
     let rows = sqlx::query_as(
         r#"SELECT cache_key, namespace, canonical_image, storage_class, size_gib,
                   snapshot_name, builder_pod_name, builder_pvc_name, state,
-                  last_used_at, built_at, failure_count, created_at, updated_at
+                  last_used_at, built_at, failure_count, created_at, updated_at,
+                  refresh_state, refresh_snapshot_name, refresh_pod_name,
+                  refresh_pvc_name, refresh_started_at, retiring_snapshot_name
              FROM oci_image_cache_entries
             WHERE namespace = $1
             ORDER BY last_used_at DESC, created_at ASC"#,
@@ -434,8 +485,131 @@ pub async fn mark_oci_cache_evicting(pool: &PgPool, cache_key: &str) -> anyhow::
         r#"UPDATE oci_image_cache_entries
               SET state = 'evicting',
                   builder_pod_name = NULL,
+                  refresh_state = NULL,
                   updated_at = now()
             WHERE cache_key = $1 AND state <> 'evicting'"#,
+    )
+    .bind(cache_key)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Start a blue-green replacement build on a `'ready'` row while leaving its
+/// active `snapshot_name` and `'ready'` state untouched.
+pub async fn mark_oci_cache_refresh_building(
+    pool: &PgPool,
+    cache_key: &str,
+    refresh_snapshot_name: &str,
+    refresh_pod_name: &str,
+    refresh_pvc_name: &str,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        r#"UPDATE oci_image_cache_entries
+              SET refresh_state = 'building',
+                  refresh_snapshot_name = $2,
+                  refresh_pod_name = $3,
+                  refresh_pvc_name = $4,
+                  refresh_started_at = now(),
+                  updated_at = now()
+            WHERE cache_key = $1
+              AND state = 'ready'
+              AND refresh_state IS NULL
+              AND retiring_snapshot_name IS NULL"#,
+    )
+    .bind(cache_key)
+    .bind(refresh_snapshot_name)
+    .bind(refresh_pod_name)
+    .bind(refresh_pvc_name)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Advance an in-flight blue-green refresh from `'building'` to `'snapshotting'`.
+pub async fn mark_oci_cache_refresh_snapshotting(
+    pool: &PgPool,
+    cache_key: &str,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        r#"UPDATE oci_image_cache_entries
+              SET refresh_state = 'snapshotting',
+                  refresh_pod_name = NULL,
+                  refresh_started_at = now(),
+                  updated_at = now()
+            WHERE cache_key = $1
+              AND state = 'ready'
+              AND refresh_state = 'building'"#,
+    )
+    .bind(cache_key)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Atomically promote a ready blue-green replacement snapshot into
+/// `snapshot_name`, returning the retired snapshot name to delete from K8s.
+pub async fn swap_oci_cache_refresh_ready(
+    pool: &PgPool,
+    cache_key: &str,
+) -> anyhow::Result<Option<String>> {
+    let retired: Option<String> = sqlx::query_scalar(
+        r#"UPDATE oci_image_cache_entries
+              SET retiring_snapshot_name = snapshot_name,
+                  snapshot_name = refresh_snapshot_name,
+                  built_at = now(),
+                  failure_count = 0,
+                  refresh_state = NULL,
+                  refresh_snapshot_name = NULL,
+                  refresh_pod_name = NULL,
+                  refresh_pvc_name = NULL,
+                  refresh_started_at = NULL,
+                  updated_at = now()
+            WHERE cache_key = $1
+              AND state = 'ready'
+              AND refresh_state = 'snapshotting'
+              AND refresh_snapshot_name IS NOT NULL
+           RETURNING retiring_snapshot_name"#,
+    )
+    .bind(cache_key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(retired)
+}
+
+/// Clear a failed or stuck blue-green refresh while preserving the active
+/// `'ready'` snapshot.
+pub async fn abort_oci_cache_refresh(pool: &PgPool, cache_key: &str) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        r#"UPDATE oci_image_cache_entries
+              SET refresh_state = NULL,
+                  refresh_snapshot_name = NULL,
+                  refresh_pod_name = NULL,
+                  refresh_pvc_name = NULL,
+                  refresh_started_at = NULL,
+                  updated_at = now()
+            WHERE cache_key = $1
+              AND state = 'ready'
+              AND refresh_state IS NOT NULL"#,
+    )
+    .bind(cache_key)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Clear `retiring_snapshot_name` once the previous snapshot has been deleted
+/// from Kubernetes.
+pub async fn clear_oci_cache_retiring_snapshot(
+    pool: &PgPool,
+    cache_key: &str,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        r#"UPDATE oci_image_cache_entries
+              SET retiring_snapshot_name = NULL,
+                  updated_at = now()
+            WHERE cache_key = $1
+              AND retiring_snapshot_name IS NOT NULL"#,
     )
     .bind(cache_key)
     .execute(pool)

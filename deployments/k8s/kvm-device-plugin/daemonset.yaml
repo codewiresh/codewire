@@ -28,6 +28,10 @@ spec:
         app.kubernetes.io/name: codewire
         app.kubernetes.io/component: kvm-device-plugin
     spec:
+      # Node-critical runtime dependency: must outrank codewire-sandbox Pods
+      # (priority 100000) so kubelet never evicts or starves the KVM device
+      # plugin before warm-pool or user Sandboxes.
+      priorityClassName: system-node-critical
       automountServiceAccountToken: false
       enableServiceLinks: false
       imagePullSecrets:

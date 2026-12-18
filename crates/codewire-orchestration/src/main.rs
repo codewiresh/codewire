@@ -927,14 +927,22 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     // Leader-gated background loops: the orchestration replicas elect a
     // leader to run the default Rust-owned loops. WORKER_LOOPS remains an
     // explicit override for focused local diagnostics.
-    let leadership = if !loops.is_empty() {
-        worker::loops::start_loops(ctx.clone(), cfg.database_url.clone(), &loops, drain.begun())
+    let (leadership, leader_handle) = if !loops.is_empty() {
+        match worker::loops::start_loops(
+            ctx.clone(),
+            cfg.database_url.clone(),
+            &loops,
+            drain.begun(),
+        ) {
+            Some(started) => (Some(started.leadership), Some(started.leader_handle)),
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
     // Temporal worker (#36): runs the EnvironmentWorkflow + PortDnsWorkflow
     // and their activities on the shared handlers.
-    codewire_orchestration::temporal::spawn_temporal_worker(
+    let temporal_handle = codewire_orchestration::temporal::spawn_temporal_worker(
         ctx.clone(),
         host_port,
         namespace,
@@ -1470,6 +1478,16 @@ async fn serve_orchestration() -> anyhow::Result<()> {
             cell_control_listener
         ),
     );
+    // Ensure background workers observe cancellation even if a listener exited
+    // early with an error, then drain both the Temporal worker thread and
+    // leader_loop within a bounded grace period before exiting.
+    drain.begin(DRAIN_WINDOW);
+    worker::loops::drain_background_workers(
+        Some(temporal_handle),
+        leader_handle,
+        worker::loops::BACKGROUND_SHUTDOWN_GRACE,
+    )
+    .await;
     // Flush queued spans before the process exits.
     tracing_guard.shutdown().await;
     served?;

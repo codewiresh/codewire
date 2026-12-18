@@ -27,11 +27,13 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use super::oci_cache_store::{
-    OciCacheEntryRow, OciCacheState, delete_oci_cache_row, generate_oci_cache_build_pod_name,
-    is_oci_cache_build_pod_name, is_oci_cache_key, list_oci_cache_entries, mark_oci_cache_building,
-    mark_oci_cache_evicting, mark_oci_cache_ready, mark_oci_cache_retry_pending,
-    mark_oci_cache_snapshotting, normalize_public_oci_image, oci_cache_build_pvc_name,
-    record_oci_cache_demand,
+    OciCacheEntryRow, OciCacheRefreshState, OciCacheState, abort_oci_cache_refresh,
+    clear_oci_cache_retiring_snapshot, delete_oci_cache_row, generate_oci_cache_build_pod_name,
+    generate_oci_cache_refresh_snapshot_name, is_oci_cache_build_pod_name, is_oci_cache_key,
+    list_oci_cache_entries, mark_oci_cache_building, mark_oci_cache_evicting, mark_oci_cache_ready,
+    mark_oci_cache_refresh_building, mark_oci_cache_refresh_snapshotting,
+    mark_oci_cache_retry_pending, mark_oci_cache_snapshotting, normalize_public_oci_image,
+    oci_cache_build_pvc_name, record_oci_cache_demand, swap_oci_cache_refresh_ready,
 };
 use super::{
     EGRESS_MODE_LABEL, MANAGED_BY_CODEWIRE, MANAGED_BY_LABEL, attach_workspace_pvc_volume,
@@ -100,17 +102,6 @@ pub fn is_oci_cache_entry_stale(
                 .unwrap_or_default()
                 > oci_cache_refresh_ttl(refresh_hours, &row.cache_key)
         })
-}
-
-/// Choose at most one stale `Ready` entry to evict for refresh when no other
-/// cache entry is already `Building`, `Snapshotting`, or `Evicting`.
-fn can_start_stale_oci_refresh(rows: &[OciCacheEntryRow]) -> bool {
-    !rows.iter().any(|r| {
-        matches!(
-            r.entry_state(),
-            Ok(OciCacheState::Building | OciCacheState::Snapshotting | OciCacheState::Evicting)
-        )
-    })
 }
 
 /// Parse `CODEWIRE_OCI_IMAGE_CACHE_SPEC`. Returns `None` when empty or
@@ -531,6 +522,39 @@ where
     }
 }
 
+/// Pure blue-green refresh decision for an entry whose active snapshot is
+/// `'ready'`. The entry always stays `'ready'` while a replacement builds and
+/// snapshots so seeded OCI warm-pool Pods and cold CoW clones never drain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadyRefreshAction {
+    KeepReady,
+    QueueBlueGreenRefresh,
+    AdvanceRefreshBuilding,
+    AdvanceRefreshSnapshotting,
+}
+
+pub(crate) fn plan_ready_entry_refresh(
+    row: &OciCacheEntryRow,
+    refresh_hours: u64,
+    now: chrono::DateTime<Utc>,
+) -> anyhow::Result<ReadyRefreshAction> {
+    match row.refresh_entry_state()? {
+        Some(OciCacheRefreshState::Building) => Ok(ReadyRefreshAction::AdvanceRefreshBuilding),
+        Some(OciCacheRefreshState::Snapshotting) => {
+            Ok(ReadyRefreshAction::AdvanceRefreshSnapshotting)
+        }
+        None => {
+            if row.retiring_snapshot_name.is_some() {
+                Ok(ReadyRefreshAction::KeepReady)
+            } else if is_oci_cache_entry_stale(row, refresh_hours, now) {
+                Ok(ReadyRefreshAction::QueueBlueGreenRefresh)
+            } else {
+                Ok(ReadyRefreshAction::KeepReady)
+            }
+        }
+    }
+}
+
 /// One leader reconcile pass over `oci_image_cache_entries` in `namespace`.
 /// Returns `Ok(true)` if any Kubernetes or DB mutation occurred.
 pub async fn reconcile_oci_image_cache(
@@ -574,11 +598,9 @@ pub async fn reconcile_oci_image_cache(
     let mut active_builds = 0usize;
     let mut ready_rows: Vec<&OciCacheEntryRow> = Vec::new();
     let mut pending_rows: Vec<&OciCacheEntryRow> = Vec::new();
+    let mut stale_ready_rows: Vec<&OciCacheEntryRow> = Vec::new();
 
     // 2. Advance in-flight builds, snapshots, ready checks, and evictions.
-    // Stagger stale refreshes so at most one tag-only entry is evicted while no
-    // other build/snapshot/eviction is in flight.
-    let mut refresh_in_flight = !can_start_stale_oci_refresh(&rows);
     for row in &rows {
         let Ok(state) = row.entry_state() else {
             continue;
@@ -679,6 +701,11 @@ pub async fn reconcile_oci_image_cache(
                 }
             }
             OciCacheState::Ready => {
+                if let Some(old_snap) = row.retiring_snapshot_name.as_deref() {
+                    delete_if_present(&snaps_api, old_snap).await?;
+                    clear_oci_cache_retiring_snapshot(pool, &row.cache_key).await?;
+                    wrote = true;
+                }
                 let snap_exists = snaps_api.get_opt(&row.snapshot_name).await?.is_some();
                 if !snap_exists {
                     tracing::warn!(
@@ -686,17 +713,138 @@ pub async fn reconcile_oci_image_cache(
                         snapshot = %row.snapshot_name,
                         "oci image cache: VolumeSnapshot missing from cluster; removing row"
                     );
+                    if let Some(pod_name) = row.refresh_pod_name.as_deref() {
+                        delete_if_present(&pods_api, pod_name).await?;
+                    }
+                    if let Some(pvc_name) = row.refresh_pvc_name.as_deref() {
+                        delete_if_present(&pvcs_api, pvc_name).await?;
+                    }
+                    if let Some(snap_name) = row.refresh_snapshot_name.as_deref() {
+                        delete_if_present(&snaps_api, snap_name).await?;
+                    }
                     delete_oci_cache_row(pool, &row.cache_key).await?;
                     wrote = true;
                     continue;
                 }
-                let stale = is_oci_cache_entry_stale(row, cache_cfg.refresh_hours, now);
-                if stale && !refresh_in_flight {
-                    mark_oci_cache_evicting(pool, &row.cache_key).await?;
-                    refresh_in_flight = true;
-                    wrote = true;
-                } else {
-                    ready_rows.push(row);
+                // Always keep ready entries in `ready_rows` during blue-green
+                // refresh so seeded OCI warm-pool Pods never drain to zero.
+                ready_rows.push(row);
+
+                match plan_ready_entry_refresh(row, cache_cfg.refresh_hours, now)? {
+                    ReadyRefreshAction::KeepReady => {}
+                    ReadyRefreshAction::QueueBlueGreenRefresh => {
+                        stale_ready_rows.push(row);
+                    }
+                    ReadyRefreshAction::AdvanceRefreshBuilding => {
+                        active_builds += 1;
+                        let Some(pod_name) = row.refresh_pod_name.as_deref() else {
+                            abort_oci_cache_refresh(pool, &row.cache_key).await?;
+                            wrote = true;
+                            continue;
+                        };
+                        let pod = pods_api.get_opt(pod_name).await?;
+                        let phase = pod
+                            .as_ref()
+                            .and_then(|p| p.status.as_ref())
+                            .and_then(|s| s.phase.as_deref());
+                        let started = row.refresh_started_at.unwrap_or(row.updated_at);
+                        let age = now
+                            .signed_duration_since(started)
+                            .to_std()
+                            .unwrap_or_default();
+                        if phase == Some("Succeeded") {
+                            delete_if_present(&pods_api, pod_name).await?;
+                            if let (Some(pvc_name), Some(refresh_snap_name)) = (
+                                row.refresh_pvc_name.as_deref(),
+                                row.refresh_snapshot_name.as_deref(),
+                            ) {
+                                let snap = render_cache_volume_snapshot(
+                                    namespace,
+                                    refresh_snap_name,
+                                    &row.cache_key,
+                                    pvc_name,
+                                    &cfg.volume_snapshot_class,
+                                )?;
+                                match snaps_api.create(&PostParams::default(), &snap).await {
+                                    Ok(_) => {}
+                                    Err(kube::Error::Api(err)) if err.code == 409 => {}
+                                    Err(err) => return Err(err.into()),
+                                }
+                                mark_oci_cache_refresh_snapshotting(pool, &row.cache_key).await?;
+                                wrote = true;
+                                tracing::info!(
+                                    cache_key = %row.cache_key,
+                                    image = %row.canonical_image,
+                                    active_snapshot = %row.snapshot_name,
+                                    refresh_snapshot = %refresh_snap_name,
+                                    "oci image cache: blue-green refresh builder succeeded; snapshotting replacement"
+                                );
+                            }
+                        } else if phase == Some("Failed")
+                            || pod.is_none()
+                            || age > BUILD_STUCK_TIMEOUT
+                        {
+                            tracing::warn!(
+                                cache_key = %row.cache_key,
+                                image = %row.canonical_image,
+                                phase = ?phase,
+                                age_secs = age.as_secs(),
+                                "oci image cache: blue-green refresh builder failed/stuck; preserving active snapshot"
+                            );
+                            delete_if_present(&pods_api, pod_name).await?;
+                            if let Some(pvc_name) = row.refresh_pvc_name.as_deref() {
+                                delete_if_present(&pvcs_api, pvc_name).await?;
+                            }
+                            abort_oci_cache_refresh(pool, &row.cache_key).await?;
+                            wrote = true;
+                        }
+                    }
+                    ReadyRefreshAction::AdvanceRefreshSnapshotting => {
+                        active_builds += 1;
+                        let Some(refresh_snap_name) = row.refresh_snapshot_name.as_deref() else {
+                            abort_oci_cache_refresh(pool, &row.cache_key).await?;
+                            wrote = true;
+                            continue;
+                        };
+                        let snap = snaps_api.get_opt(refresh_snap_name).await?;
+                        let started = row.refresh_started_at.unwrap_or(row.updated_at);
+                        let age = now
+                            .signed_duration_since(started)
+                            .to_std()
+                            .unwrap_or_default();
+                        if snap.as_ref().is_some_and(snapshot_ready_to_use) {
+                            if let Some(pvc_name) = row.refresh_pvc_name.as_deref() {
+                                delete_if_present(&pvcs_api, pvc_name).await?;
+                            }
+                            if let Some(retired_snap) =
+                                swap_oci_cache_refresh_ready(pool, &row.cache_key).await?
+                            {
+                                delete_if_present(&snaps_api, &retired_snap).await?;
+                                clear_oci_cache_retiring_snapshot(pool, &row.cache_key).await?;
+                                wrote = true;
+                                tracing::info!(
+                                    cache_key = %row.cache_key,
+                                    image = %row.canonical_image,
+                                    new_snapshot = %refresh_snap_name,
+                                    retired_snapshot = %retired_snap,
+                                    "oci image cache: blue-green refresh swapped active snapshot and cleaned up old snapshot"
+                                );
+                            }
+                        } else if snap.is_none() || age > SNAPSHOT_STUCK_TIMEOUT {
+                            tracing::warn!(
+                                cache_key = %row.cache_key,
+                                refresh_snapshot = %refresh_snap_name,
+                                age_secs = age.as_secs(),
+                                "oci image cache: blue-green replacement VolumeSnapshot missing/stuck; preserving active snapshot"
+                            );
+                            delete_if_present(&snaps_api, refresh_snap_name).await?;
+                            if let Some(pvc_name) = row.refresh_pvc_name.as_deref() {
+                                delete_if_present(&pvcs_api, pvc_name).await?;
+                            }
+                            abort_oci_cache_refresh(pool, &row.cache_key).await?;
+                            wrote = true;
+                        }
+                    }
                 }
             }
             OciCacheState::Evicting => {
@@ -705,6 +853,18 @@ pub async fn reconcile_oci_image_cache(
                 }
                 if let Some(pvc_name) = row.builder_pvc_name.as_deref() {
                     delete_if_present(&pvcs_api, pvc_name).await?;
+                }
+                if let Some(pod_name) = row.refresh_pod_name.as_deref() {
+                    delete_if_present(&pods_api, pod_name).await?;
+                }
+                if let Some(pvc_name) = row.refresh_pvc_name.as_deref() {
+                    delete_if_present(&pvcs_api, pvc_name).await?;
+                }
+                if let Some(snap_name) = row.refresh_snapshot_name.as_deref() {
+                    delete_if_present(&snaps_api, snap_name).await?;
+                }
+                if let Some(snap_name) = row.retiring_snapshot_name.as_deref() {
+                    delete_if_present(&snaps_api, snap_name).await?;
                 }
                 delete_if_present(&snaps_api, &row.snapshot_name).await?;
                 delete_oci_cache_row(pool, &row.cache_key).await?;
@@ -781,6 +941,70 @@ pub async fn reconcile_oci_image_cache(
                 pod = %objects.pod_name,
                 pvc = %objects.pvc_name,
                 "oci image cache: started pull-only builder Pod"
+            );
+        }
+
+        // Launch bounded blue-green replacement builds for stale ready entries
+        // while their existing VolumeSnapshots continue serving warm pools.
+        for row in stale_ready_rows {
+            if active_builds >= MAX_CONCURRENT_BUILDS {
+                break;
+            }
+            let pod_name = generate_oci_cache_build_pod_name(&row.cache_key)?;
+            let refresh_snap_name = generate_oci_cache_refresh_snapshot_name(&row.snapshot_name);
+            let objects = render_oci_cache_build_objects(
+                cfg,
+                namespace,
+                &row.cache_key,
+                &row.canonical_image,
+                &row.storage_class,
+                row.size_gib,
+                &pod_name,
+            )?;
+            if !mark_oci_cache_refresh_building(
+                pool,
+                &row.cache_key,
+                &refresh_snap_name,
+                &objects.pod_name,
+                &objects.pvc_name,
+            )
+            .await?
+            {
+                continue;
+            }
+            if let Err(err) = pvcs_api.create(&PostParams::default(), &objects.pvc).await {
+                tracing::warn!(
+                    cache_key = %row.cache_key,
+                    pvc = %objects.pvc_name,
+                    error = %err,
+                    "oci image cache: failed to create blue-green refresh PVC"
+                );
+                abort_oci_cache_refresh(pool, &row.cache_key).await?;
+                wrote = true;
+                continue;
+            }
+            if let Err(err) = pods_api.create(&PostParams::default(), &objects.pod).await {
+                tracing::warn!(
+                    cache_key = %row.cache_key,
+                    pod = %objects.pod_name,
+                    error = %err,
+                    "oci image cache: failed to create blue-green refresh builder Pod"
+                );
+                let _ = delete_if_present(&pvcs_api, &objects.pvc_name).await;
+                abort_oci_cache_refresh(pool, &row.cache_key).await?;
+                wrote = true;
+                continue;
+            }
+            active_builds += 1;
+            wrote = true;
+            tracing::info!(
+                cache_key = %row.cache_key,
+                image = %row.canonical_image,
+                active_snapshot = %row.snapshot_name,
+                refresh_snapshot = %refresh_snap_name,
+                pod = %objects.pod_name,
+                pvc = %objects.pvc_name,
+                "oci image cache: started blue-green replacement builder Pod"
             );
         }
     }
@@ -1185,54 +1409,104 @@ mod tests {
         assert_eq!(ttls.len(), seeds.len());
     }
 
+    fn ready_row_fixture(
+        cache_key: &str,
+        canonical_image: &str,
+        built_at: chrono::DateTime<Utc>,
+    ) -> OciCacheEntryRow {
+        OciCacheEntryRow {
+            cache_key: cache_key.to_owned(),
+            namespace: "prod".to_owned(),
+            canonical_image: canonical_image.to_owned(),
+            storage_class: "linstor-local".to_owned(),
+            size_gib: 20,
+            snapshot_name: format!("cw-ocicache-{cache_key}"),
+            builder_pod_name: None,
+            builder_pvc_name: None,
+            state: OciCacheState::Ready.as_str().to_owned(),
+            last_used_at: built_at,
+            built_at: Some(built_at),
+            failure_count: 0,
+            created_at: built_at,
+            updated_at: built_at,
+            refresh_state: None,
+            refresh_snapshot_name: None,
+            refresh_pod_name: None,
+            refresh_pvc_name: None,
+            refresh_started_at: None,
+            retiring_snapshot_name: None,
+        }
+    }
+
     #[test]
-    fn stale_oci_refresh_respects_jitter_and_blocks_when_refresh_in_flight() {
+    fn blue_green_refresh_plan_keeps_ready_entry_active_across_all_phases() {
         use chrono::TimeDelta;
 
         let now = Utc::now();
-        let make_row = |key: &str, state: &str, built_age_secs: i64| OciCacheEntryRow {
-            cache_key: key.to_owned(),
-            namespace: "prod-sandboxes".to_owned(),
-            canonical_image: "docker.io/library/ubuntu:24.04".to_owned(),
-            size_gib: 20,
-            storage_class: "linstor-thin".to_owned(),
-            snapshot_name: format!("cw-ocicache-{key}"),
-            state: state.to_owned(),
-            builder_pod_name: None,
-            builder_pvc_name: None,
-            failure_count: 0,
-            built_at: Some(now - TimeDelta::seconds(built_age_secs)),
-            last_used_at: now,
-            created_at: now,
-            updated_at: now,
-        };
-
         let cache_key = "0000000000000001";
         let ttl_secs = i64::try_from(oci_cache_refresh_ttl(6, cache_key).as_secs()).unwrap();
-        assert!(!is_oci_cache_entry_stale(
-            &make_row(cache_key, "ready", ttl_secs - 1),
-            6,
-            now
-        ));
-        assert!(is_oci_cache_entry_stale(
-            &make_row(cache_key, "ready", ttl_secs + 1),
-            6,
-            now
-        ));
 
-        // Ready-only fleet allows starting one refresh; any in-flight build/snapshot/eviction blocks another.
-        assert!(can_start_stale_oci_refresh(&[
-            make_row("aaaaaaaaaaaaaaaa", "ready", 25_000),
-            make_row("bbbbbbbbbbbbbbbb", "ready", 25_000),
-        ]));
-        for busy_state in ["building", "snapshotting", "evicting"] {
-            assert!(
-                !can_start_stale_oci_refresh(&[
-                    make_row("aaaaaaaaaaaaaaaa", "ready", 25_000),
-                    make_row("bbbbbbbbbbbbbbbb", busy_state, 0),
-                ]),
-                "state {busy_state} must block concurrent stale refresh eviction"
-            );
-        }
+        let fresh = ready_row_fixture(
+            cache_key,
+            "docker.io/library/ubuntu:24.04",
+            now - TimeDelta::seconds(ttl_secs - 1),
+        );
+        assert!(!is_oci_cache_entry_stale(&fresh, 6, now));
+        assert_eq!(
+            plan_ready_entry_refresh(&fresh, 6, now).unwrap(),
+            ReadyRefreshAction::KeepReady
+        );
+
+        // Stale tag-only entry queues blue-green replacement while remaining ready.
+        let mut stale = ready_row_fixture(
+            cache_key,
+            "docker.io/library/ubuntu:24.04",
+            now - TimeDelta::seconds(ttl_secs + 1),
+        );
+        assert!(is_oci_cache_entry_stale(&stale, 6, now));
+        assert_eq!(
+            plan_ready_entry_refresh(&stale, 6, now).unwrap(),
+            ReadyRefreshAction::QueueBlueGreenRefresh
+        );
+
+        // In-flight building / snapshotting advance without evicting the active snapshot.
+        let replacement = generate_oci_cache_refresh_snapshot_name(&stale.snapshot_name);
+        assert_ne!(replacement, stale.snapshot_name);
+        assert!(super::super::oci_cache_store::is_oci_cache_snapshot_name(
+            &replacement
+        ));
+        stale.refresh_state = Some(OciCacheRefreshState::Building.as_str().to_owned());
+        stale.refresh_snapshot_name = Some(replacement.clone());
+        assert_eq!(
+            plan_ready_entry_refresh(&stale, 6, now).unwrap(),
+            ReadyRefreshAction::AdvanceRefreshBuilding
+        );
+
+        stale.refresh_state = Some(OciCacheRefreshState::Snapshotting.as_str().to_owned());
+        assert_eq!(
+            plan_ready_entry_refresh(&stale, 6, now).unwrap(),
+            ReadyRefreshAction::AdvanceRefreshSnapshotting
+        );
+
+        // Once swapped and retiring old snapshot, do not queue another refresh until retired.
+        stale.refresh_state = None;
+        stale.refresh_snapshot_name = None;
+        stale.retiring_snapshot_name = Some(stale.snapshot_name.clone());
+        stale.snapshot_name = replacement;
+        assert_eq!(
+            plan_ready_entry_refresh(&stale, 6, now).unwrap(),
+            ReadyRefreshAction::KeepReady
+        );
+
+        // Digest-pinned images never refresh even when older than refresh_hours.
+        let digest_pinned = ready_row_fixture(
+            "0000000000000002",
+            &format!("docker.io/library/ubuntu@sha256:{}", "a".repeat(64)),
+            now - chrono::Duration::hours(24),
+        );
+        assert_eq!(
+            plan_ready_entry_refresh(&digest_pinned, 6, now).unwrap(),
+            ReadyRefreshAction::KeepReady
+        );
     }
 }

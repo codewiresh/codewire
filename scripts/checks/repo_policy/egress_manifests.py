@@ -110,6 +110,11 @@ def daemonset_failures(document: str, label: str = DAEMONSET) -> list[str]:
     for key in PER_NODE_KEYS:
         if re.search(rf"^\s*(?:- )?{key}:", document, re.MULTILINE):
             failures.append(f"{label}: {key} is one per node; two cw-egress Pods share a node during a rollout")
+    if only(document, "priorityClassName", label, failures) not in (None, "system-node-critical"):
+        failures.append(
+            f"{label}: priorityClassName must be system-node-critical so kubelet never evicts "
+            "cw-egress before lower-priority sandbox Pods"
+        )
     strategy = nested(document, "updateStrategy")
     if only(strategy, "type", f"{label} updateStrategy", failures) not in (None, "RollingUpdate"):
         failures.append(f"{label}: updateStrategy.type must be RollingUpdate")
@@ -280,6 +285,7 @@ spec:
       maxUnavailable: 0
   template:
     spec:
+      priorityClassName: system-node-critical
       terminationGracePeriodSeconds: 340
       securityContext:
         fsGroup: 65532

@@ -37,9 +37,9 @@ pub fn spawn_temporal_worker(
     namespace: String,
     task_queue: String,
     draining: CancellationToken,
-) {
+) -> std::thread::JoinHandle<()> {
     let cell_role = wctx.cell_role;
-    spawn_temporal_worker_for_role(wctx, host_port, namespace, task_queue, cell_role, draining);
+    spawn_temporal_worker_for_role(wctx, host_port, namespace, task_queue, cell_role, draining)
 }
 
 /// Spawns a Temporal worker scoped to `cell_role`. In [`CellRole::Execution`]
@@ -52,7 +52,7 @@ pub fn spawn_temporal_worker_for_role(
     task_queue: String,
     cell_role: codewire_orchestration_core::cell_control::CellRole,
     draining: CancellationToken,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("temporal-worker".into())
         .stack_size(TEMPORAL_WORKER_STACK_BYTES)
@@ -90,7 +90,7 @@ pub fn spawn_temporal_worker_for_role(
                 }
             });
         })
-        .expect("spawn temporal worker thread");
+        .expect("spawn temporal worker thread")
 }
 
 /// Connects and runs the Temporal worker until failure or `shutdown`, which

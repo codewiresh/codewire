@@ -87,7 +87,7 @@ KVM_DEVICE_PLUGIN_TOLERATIONS = [
 # process namespace or host users would each widen what runs privileged.
 KVM_DEVICE_PLUGIN_POD_KEYS = {
     "automountServiceAccountToken", "containers", "enableServiceLinks", "imagePullSecrets", "nodeSelector",
-    "tolerations", "volumes",
+    "priorityClassName", "tolerations", "volumes",
 }
 KVM_DEVICE_PLUGIN_CONTAINER_KEYS = {
     "name", "image", "imagePullPolicy", "command", "securityContext", "resources", "volumeMounts",
@@ -213,6 +213,8 @@ def kvm_device_plugin_violations(workload: dict[str, Any], render: str) -> list[
         found.append(f"{label}: is not a DaemonSet")
     if pod.get("automountServiceAccountToken") is not False:
         found.append(f"{label}: automountServiceAccountToken is not false")
+    if pod.get("priorityClassName") != "system-node-critical":
+        found.append(f"{label}: priorityClassName is not system-node-critical")
     kind = render.split(" ", 1)[0] in KIND_ENVIRONMENTS
     if pod.get("nodeSelector") != (KVM_DEVICE_PLUGIN_KIND_NODE_SELECTOR if kind else KVM_DEVICE_PLUGIN_NODE_SELECTOR):
         found.append(f"{label}: nodeSelector is not exactly the sandbox runtime nodes")
@@ -418,6 +420,10 @@ class DevicePluginShape(unittest.TestCase):
             (lambda plugin: plugin.update(kind="Deployment"), "is not a DaemonSet"),
             (lambda plugin: pod(plugin).pop("automountServiceAccountToken"),
              "automountServiceAccountToken is not false"),
+            (lambda plugin: pod(plugin).pop("priorityClassName"),
+             "priorityClassName is not system-node-critical"),
+            (lambda plugin: pod(plugin).update(priorityClassName="codewire-sandbox"),
+             "priorityClassName is not system-node-critical"),
             (lambda plugin: pod(plugin).pop("nodeSelector"), "nodeSelector is not exactly"),
             (lambda plugin: pod(plugin).update(nodeSelector={"kubernetes.io/os": "linux"}),
              "nodeSelector is not exactly"),

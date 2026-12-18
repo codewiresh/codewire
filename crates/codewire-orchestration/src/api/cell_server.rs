@@ -320,16 +320,17 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
     }
 
     let requested_loops = parse_execution_loops();
-    let _leadership = worker::loops::start_loops_for_cell(
+    let leader_handle = worker::loops::start_loops_for_cell(
         ctx.clone(),
         pool_db_url,
         cell_config.advisory_lock_id(),
         CellRole::Execution,
         &requested_loops,
         drain.begun(),
-    );
+    )
+    .map(|started| started.leader_handle);
 
-    spawn_temporal_worker_for_role(
+    let temporal_handle = spawn_temporal_worker_for_role(
         ctx,
         temporal_host_port,
         temporal_namespace,
@@ -358,7 +359,7 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
         None => None,
     };
 
-    tokio::try_join!(
+    let served = tokio::try_join!(
         codewire_server_core::serve_with_listener(health_app, public_listener),
         async {
             let Some(listener) = dispatch_listener else {
@@ -366,7 +367,16 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
             };
             listener.serve().await
         },
-    )?;
+    );
+
+    drain.begin(DRAIN_WINDOW);
+    worker::loops::drain_background_workers(
+        Some(temporal_handle),
+        leader_handle,
+        worker::loops::BACKGROUND_SHUTDOWN_GRACE,
+    )
+    .await;
+    served?;
 
     Ok(())
 }

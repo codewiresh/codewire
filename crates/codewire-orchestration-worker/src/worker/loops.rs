@@ -58,13 +58,102 @@ const INCOMPLETE_EXTERNAL_CLEANUP_STATES: [&str; 3] = ["destroying", "destroyed"
 const RECOVERY_JOURNAL_KINDS: [&str; 4] =
     ["transition", "checkpoint", "error", "reconcile_request"];
 
+/// Bounded grace period for draining the Temporal worker thread and
+/// `leader_loop` after HTTP/gRPC listeners close, well inside the 300 s Pod
+/// termination grace period.
+pub const BACKGROUND_SHUTDOWN_GRACE: Duration = Duration::from_secs(90);
+
+/// Handles returned by [`start_loops`] and [`start_loops_for_cell`] so callers
+/// can share [`Leadership`] and await the leader loop's clean step-down on
+/// shutdown.
+pub struct StartedLoops {
+    pub leadership: Arc<Leadership>,
+    pub leader_handle: tokio::task::JoinHandle<()>,
+}
+
+/// Result of [`drain_background_workers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackgroundDrainOutcome {
+    pub leader_drained: bool,
+    pub temporal_drained: bool,
+}
+
+/// Awaits `leader_handle` and `temporal_handle` concurrently up to `grace` so
+/// in-flight Temporal activities and leader advisory-lock step-down finish
+/// cleanly before the orchestration process exits.
+pub async fn drain_background_workers(
+    temporal_handle: Option<std::thread::JoinHandle<()>>,
+    leader_handle: Option<tokio::task::JoinHandle<()>>,
+    grace: Duration,
+) -> BackgroundDrainOutcome {
+    let deadline = tokio::time::Instant::now() + grace;
+
+    let leader_fut = async move {
+        let Some(mut handle) = leader_handle else {
+            return true;
+        };
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(())) => {
+                tracing::info!("leader loop stepped down cleanly");
+                true
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "leader loop task ended with join error during shutdown");
+                true
+            }
+            Err(_) => {
+                tracing::warn!(
+                    grace = ?grace,
+                    "leader loop did not finish within shutdown grace; aborting"
+                );
+                handle.abort();
+                false
+            }
+        }
+    };
+
+    let temporal_fut = async move {
+        let Some(handle) = temporal_handle else {
+            return true;
+        };
+        let join = tokio::task::spawn_blocking(move || handle.join());
+        match tokio::time::timeout_at(deadline, join).await {
+            Ok(Ok(Ok(()))) => {
+                tracing::info!("temporal worker drained cleanly");
+                true
+            }
+            Ok(Ok(Err(_panic))) => {
+                tracing::warn!("temporal worker thread panicked during shutdown");
+                true
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "temporal worker join task failed during shutdown");
+                true
+            }
+            Err(_) => {
+                tracing::warn!(
+                    grace = ?grace,
+                    "temporal worker did not finish within shutdown grace; exiting"
+                );
+                false
+            }
+        }
+    };
+
+    let (leader_drained, temporal_drained) = tokio::join!(leader_fut, temporal_fut);
+    BackgroundDrainOutcome {
+        leader_drained,
+        temporal_drained,
+    }
+}
+
 /// Launches the requested loops for a primary control-plane process.
 pub fn start_loops(
     ctx: Arc<WorkerContext>,
     database_url: String,
     loops: &[String],
     draining: CancellationToken,
-) -> Option<Arc<Leadership>> {
+) -> Option<StartedLoops> {
     start_loops_for_cell(
         ctx,
         database_url,
@@ -89,7 +178,7 @@ pub fn start_loops_for_cell(
     cell_role: codewire_orchestration_core::cell_control::CellRole,
     loops: &[String],
     draining: CancellationToken,
-) -> Option<Arc<Leadership>> {
+) -> Option<StartedLoops> {
     use codewire_orchestration_core::cell_control::{CellRole, EXECUTION_CELL_ALLOWED_LOOPS};
 
     let effective_loops: Vec<String> = match cell_role {
@@ -117,7 +206,7 @@ pub fn start_loops_for_cell(
     let leadership = Arc::new(Leadership::default());
     let leader_notify = Arc::new(Notify::new());
 
-    {
+    let leader_handle = {
         let leadership = leadership.clone();
         let leader_notify = leader_notify.clone();
         tokio::spawn(async move {
@@ -129,8 +218,8 @@ pub fn start_loops_for_cell(
                 draining,
             )
             .await;
-        });
-    }
+        })
+    };
 
     for name in &effective_loops {
         match name.as_str() {
@@ -226,7 +315,10 @@ pub fn start_loops_for_cell(
         cell_id = %ctx.cell_id,
         "worker loops started"
     );
-    Some(leadership)
+    Some(StartedLoops {
+        leadership,
+        leader_handle,
+    })
 }
 
 /// How often finished audit folds and sessions move into the events.
@@ -2253,5 +2345,74 @@ mod tests {
         }
         assert!(!is_terminal_claim_reason("Pending"));
         assert!(!is_terminal_claim_reason(""));
+    }
+
+    #[tokio::test]
+    async fn drain_background_workers_awaits_both_handles_to_completion() {
+        let leader_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let temporal_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let leader_flag = leader_done.clone();
+        let leader_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            leader_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let temporal_flag = temporal_done.clone();
+        let temporal_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            temporal_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let outcome = drain_background_workers(
+            Some(temporal_handle),
+            Some(leader_handle),
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            BackgroundDrainOutcome {
+                leader_drained: true,
+                temporal_drained: true,
+            }
+        );
+        assert!(leader_done.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(temporal_done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn drain_background_workers_bounds_hung_leader_and_temporal_handles() {
+        let hung_leader = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let hung_temporal = std::thread::spawn(move || {
+            let _ = release_rx.recv();
+        });
+
+        let started = std::time::Instant::now();
+        let outcome = drain_background_workers(
+            Some(hung_temporal),
+            Some(hung_leader),
+            Duration::from_millis(80),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        let _ = release_tx.send(());
+
+        assert_eq!(
+            outcome,
+            BackgroundDrainOutcome {
+                leader_drained: false,
+                temporal_drained: false,
+            }
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded grace should return promptly, took {elapsed:?}"
+        );
     }
 }

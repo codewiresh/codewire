@@ -257,7 +257,6 @@ CREATE TABLE IF NOT EXISTS public.oci_image_cache_entries (
     snapshot_name     text NOT NULL UNIQUE
                       CHECK (
                           snapshot_name ~ '^cw-ocicache-[0-9a-f]{16}$'
-                          AND snapshot_name = 'cw-ocicache-' || cache_key
                       ),
     builder_pod_name  text
                       CHECK (
@@ -276,11 +275,47 @@ CREATE TABLE IF NOT EXISTS public.oci_image_cache_entries (
     failure_count     integer NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
     created_at        timestamp with time zone NOT NULL DEFAULT now(),
     updated_at        timestamp with time zone NOT NULL DEFAULT now(),
+    refresh_state     text
+                      CHECK (refresh_state IS NULL OR refresh_state IN ('building', 'snapshotting')),
+    refresh_snapshot_name text UNIQUE
+                      CHECK (refresh_snapshot_name IS NULL OR refresh_snapshot_name ~ '^cw-ocicache-[0-9a-f]{16}$'),
+    refresh_pod_name  text
+                      CHECK (refresh_pod_name IS NULL OR refresh_pod_name ~ '^cw-ocicache-[0-9a-f]{16}-build-[0-9a-f]{8}$'),
+    refresh_pvc_name  text
+                      CHECK (refresh_pvc_name IS NULL OR refresh_pvc_name ~ '^cw-ocicache-[0-9a-f]{16}-build-[0-9a-f]{8}-workspace$'),
+    refresh_started_at timestamp with time zone,
+    retiring_snapshot_name text
+                      CHECK (retiring_snapshot_name IS NULL OR retiring_snapshot_name ~ '^cw-ocicache-[0-9a-f]{16}$'),
     UNIQUE (namespace, storage_class, size_gib, canonical_image),
     CHECK ((state = 'building') OR (builder_pod_name IS NULL)),
     CHECK ((state IN ('building', 'snapshotting', 'evicting')) OR (builder_pvc_name IS NULL)),
-    CHECK ((state <> 'ready') OR (built_at IS NOT NULL))
+    CHECK ((state <> 'ready') OR (built_at IS NOT NULL)),
+    CONSTRAINT oci_image_cache_entries_refresh_ready_check
+        CHECK (refresh_state IS NULL OR state = 'ready'),
+    CONSTRAINT oci_image_cache_entries_refresh_pod_check
+        CHECK ((refresh_state = 'building') OR (state = 'evicting') OR (refresh_pod_name IS NULL)),
+    CONSTRAINT oci_image_cache_entries_refresh_pvc_check
+        CHECK ((refresh_state IN ('building', 'snapshotting')) OR (state = 'evicting') OR (refresh_pvc_name IS NULL)),
+    CONSTRAINT oci_image_cache_entries_refresh_snapshot_check
+        CHECK ((refresh_state IN ('building', 'snapshotting')) OR (state = 'evicting') OR (refresh_snapshot_name IS NULL)),
+    CONSTRAINT oci_image_cache_entries_refresh_distinct_check
+        CHECK (refresh_snapshot_name IS NULL OR refresh_snapshot_name <> snapshot_name),
+    CONSTRAINT oci_image_cache_entries_retiring_distinct_check
+        CHECK (retiring_snapshot_name IS NULL OR retiring_snapshot_name <> snapshot_name)
 );
+
+ALTER TABLE public.oci_image_cache_entries
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_check,
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_snapshot_name_check,
+    ADD CONSTRAINT oci_image_cache_entries_snapshot_name_check CHECK (
+        snapshot_name ~ '^cw-ocicache-[0-9a-f]{16}$'
+    ),
+    ADD COLUMN IF NOT EXISTS refresh_state text,
+    ADD COLUMN IF NOT EXISTS refresh_snapshot_name text,
+    ADD COLUMN IF NOT EXISTS refresh_pod_name text,
+    ADD COLUMN IF NOT EXISTS refresh_pvc_name text,
+    ADD COLUMN IF NOT EXISTS refresh_started_at timestamp with time zone,
+    ADD COLUMN IF NOT EXISTS retiring_snapshot_name text;
 
 CREATE INDEX IF NOT EXISTS idx_oci_image_cache_ready
     ON public.oci_image_cache_entries (namespace, storage_class, canonical_image, size_gib)
@@ -301,7 +336,6 @@ BEGIN
            NEW.canonical_image,
            NEW.storage_class,
            NEW.size_gib,
-           NEW.snapshot_name,
            NEW.created_at
        ) IS DISTINCT FROM ROW(
            OLD.cache_key,
@@ -309,12 +343,18 @@ BEGIN
            OLD.canonical_image,
            OLD.storage_class,
            OLD.size_gib,
-           OLD.snapshot_name,
            OLD.created_at
        ) THEN
         RAISE EXCEPTION USING
             ERRCODE = '23514',
             MESSAGE = 'oci image cache entry identity columns are immutable';
+    END IF;
+
+    IF NEW.snapshot_name IS DISTINCT FROM OLD.snapshot_name
+       AND NOT (OLD.state = 'ready' AND NEW.state = 'ready') THEN
+        RAISE EXCEPTION USING
+            ERRCODE = '23514',
+            MESSAGE = 'oci image cache snapshot_name may only swap while ready';
     END IF;
 
     IF OLD.state = 'evicting' AND NEW.state <> 'evicting' THEN

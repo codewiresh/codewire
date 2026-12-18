@@ -34,6 +34,10 @@ spec:
         app.kubernetes.io/name: codewire
         app.kubernetes.io/component: egress
     spec:
+      # Node-critical runtime dependency: must outrank codewire-sandbox Pods
+      # (priority 100000) so kubelet never evicts or starves egress before
+      # warm-pool or user Sandboxes.
+      priorityClassName: system-node-critical
       serviceAccountName: codewire-egress
       automountServiceAccountToken: false
       # Its Pod reaches no server that answers cluster names: each overlay
