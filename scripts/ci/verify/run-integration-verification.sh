@@ -1866,6 +1866,18 @@ database_lane_orchestration_workers() {
     cargo test --locked -p codewire-orchestration --lib \
       'api::base_projection_database_tests::' \
       -- --ignored --nocapture --test-threads=1
+
+  counted_suite "hibernate plain-stop RAM blob purpose matrix" hibernate-ram-blob-purpose \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration-worker --lib \
+      'worker::lifecycle::hibernate::tests::plain_stop_and_cold_start_discard_only_hibernate_ram_blobs' \
+      -- --ignored --nocapture --test-threads=1
+
+  counted_suite "Phase 1 migration generation fencing matrix" phase1-migration-fencing \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration-worker --lib \
+      'worker::migrate::tests::phase1_migration_fencing_blocks_active_ops_and_never_resurrects_destroyed_sandbox' \
+      -- --ignored --nocapture --test-threads=1
 }
 
 database_lane_broker_sessions() {

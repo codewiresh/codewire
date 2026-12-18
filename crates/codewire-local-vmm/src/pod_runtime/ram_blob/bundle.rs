@@ -1,0 +1,787 @@
+//! Streaming bundle packing, S3 Multipart Upload, and zero-staging-copy
+//! streaming unpack for encrypted raw-Block hibernate and live-snapshot RAM
+//! blobs (#8023, #8177).
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use super::{
+    ChannelReader, ChannelWriter, DEFAULT_CHUNK_BYTES, HIBERNATE_BUNDLE_MAGIC, MAX_MULTIPART_PARTS,
+    MAX_SINGLE_PART_PUT_BYTES, PRESIGNED_TRANSFER_TIMEOUT, RamBlobDownloadGrant, RamBlobError,
+    RamBlobHeader, RamBlobMultipartUploadGrant, RamBlobTransferStats, RamBlobUploadGrant,
+    decrypt_ram_stream, encrypt_ram_stream, encrypted_stream_len, validate_presigned_url,
+};
+use crate::pod_runtime::{hibernate, snapshot_checkpoint};
+
+const BUNDLE_RECORD_ENTRY: &str = "hibernate/record.json";
+const BUNDLE_CONFIG_ENTRY: &str = "checkpoints/in/config.json";
+const BUNDLE_STATE_ENTRY: &str = "checkpoints/in/state.json";
+const BUNDLE_MEMORY_ENTRY: &str = "checkpoints/in/memory-ranges";
+
+const SNAPSHOT_BUNDLE_RECORD_ENTRY: &str = "snapshot-checkpoint/record.json";
+const SNAPSHOT_BUNDLE_CONFIG_ENTRY: &str = "checkpoints/snapshot/config.json";
+const SNAPSHOT_BUNDLE_STATE_ENTRY: &str = "checkpoints/snapshot/state.json";
+const SNAPSHOT_BUNDLE_MEMORY_ENTRY: &str = "checkpoints/snapshot/memory-ranges";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BundleKind {
+    Hibernate,
+    Snapshot,
+}
+
+fn bundle_entries(
+    engine_root: &Path,
+    kind: BundleKind,
+) -> [(&'static str, std::path::PathBuf, u32); 4] {
+    match kind {
+        BundleKind::Hibernate => {
+            let ckpt_in =
+                hibernate::vm_checkpoints_dir(engine_root).join(crate::state::CHECKPOINT_IN);
+            [
+                (
+                    BUNDLE_RECORD_ENTRY,
+                    engine_root
+                        .join(hibernate::HIBERNATE_DIR_NAME)
+                        .join(hibernate::RECORD_FILE_NAME),
+                    0o600,
+                ),
+                (BUNDLE_CONFIG_ENTRY, ckpt_in.join("config.json"), 0o400),
+                (BUNDLE_STATE_ENTRY, ckpt_in.join("state.json"), 0o400),
+                (BUNDLE_MEMORY_ENTRY, ckpt_in.join("memory-ranges"), 0o400),
+            ]
+        }
+        BundleKind::Snapshot => {
+            let ckpt_snap =
+                hibernate::vm_checkpoints_dir(engine_root).join(crate::state::CHECKPOINT_SNAPSHOT);
+            [
+                (
+                    SNAPSHOT_BUNDLE_RECORD_ENTRY,
+                    engine_root
+                        .join(snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+                        .join(hibernate::RECORD_FILE_NAME),
+                    0o600,
+                ),
+                (
+                    SNAPSHOT_BUNDLE_CONFIG_ENTRY,
+                    ckpt_snap.join("config.json"),
+                    0o400,
+                ),
+                (
+                    SNAPSHOT_BUNDLE_STATE_ENTRY,
+                    ckpt_snap.join("state.json"),
+                    0o400,
+                ),
+                (
+                    SNAPSHOT_BUNDLE_MEMORY_ENTRY,
+                    ckpt_snap.join("memory-ranges"),
+                    0o400,
+                ),
+            ]
+        }
+    }
+}
+
+struct BundleReader {
+    header: std::io::Cursor<Vec<u8>>,
+    entries: std::collections::VecDeque<(Vec<u8>, std::fs::File, u64)>,
+    current: Option<(std::io::Cursor<Vec<u8>>, std::fs::File, u64)>,
+    total_len: u64,
+}
+
+impl BundleReader {
+    fn open(engine_root: &Path, kind: BundleKind) -> io::Result<Self> {
+        let mut entries = std::collections::VecDeque::new();
+        let mut total_len: u64 = 12;
+        for (name, path, _) in bundle_entries(engine_root, kind) {
+            let file = std::fs::File::open(&path)?;
+            let len = file.metadata()?.len();
+            let mut prefix = Vec::with_capacity(2 + name.len() + 8);
+            prefix.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            prefix.extend_from_slice(name.as_bytes());
+            prefix.extend_from_slice(&len.to_be_bytes());
+            total_len = total_len
+                .saturating_add(prefix.len() as u64)
+                .saturating_add(len);
+            entries.push_back((prefix, file, len));
+        }
+        let mut header = Vec::with_capacity(12);
+        header.extend_from_slice(&HIBERNATE_BUNDLE_MAGIC);
+        header.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        Ok(Self {
+            header: std::io::Cursor::new(header),
+            entries,
+            current: None,
+            total_len,
+        })
+    }
+
+    fn total_len(&self) -> u64 {
+        self.total_len
+    }
+}
+
+impl Read for BundleReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.header.read(buf)?;
+        if n > 0 {
+            return Ok(n);
+        }
+        loop {
+            if self.current.is_none() {
+                let Some((prefix, file, len)) = self.entries.pop_front() else {
+                    return Ok(0);
+                };
+                self.current = Some((std::io::Cursor::new(prefix), file, len));
+            }
+            let (prefix, file, remaining) = self.current.as_mut().unwrap();
+            let pn = prefix.read(buf)?;
+            if pn > 0 {
+                return Ok(pn);
+            }
+            if *remaining == 0 {
+                self.current = None;
+                continue;
+            }
+            let max_read = usize::try_from((*remaining).min(buf.len() as u64)).unwrap_or(buf.len());
+            let fn_read = file.read(&mut buf[..max_read])?;
+            if fn_read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "hibernate bundle source file truncated during upload",
+                ));
+            }
+            *remaining -= fn_read as u64;
+            return Ok(fn_read);
+        }
+    }
+}
+
+/// Streams the 4 hibernate checkpoint files (`record.json`, `config.json`,
+/// `state.json`, `memory-ranges`) directly through chunked AES-256-GCM into
+/// R2 (via S3 Multipart Upload when `grant.multipart` is present, or a
+/// fixed-`Content-Length` single-object `PUT` when <= 5 GiB).
+pub async fn upload_hibernate_bundle(
+    engine_root: &Path,
+    grant: &RamBlobUploadGrant,
+) -> Result<RamBlobTransferStats, RamBlobError> {
+    upload_bundle(engine_root, grant, BundleKind::Hibernate).await
+}
+
+/// Streams the 4 live-snapshot checkpoint files (`snapshot-checkpoint/record.json`
+/// and `checkpoints/snapshot/{config.json,state.json,memory-ranges}`) directly
+/// through chunked AES-256-GCM into R2 for raw Block PVC live snapshots (#8177).
+pub async fn upload_snapshot_bundle(
+    engine_root: &Path,
+    grant: &RamBlobUploadGrant,
+) -> Result<RamBlobTransferStats, RamBlobError> {
+    upload_bundle(engine_root, grant, BundleKind::Snapshot).await
+}
+
+async fn upload_bundle(
+    engine_root: &Path,
+    grant: &RamBlobUploadGrant,
+    kind: BundleKind,
+) -> Result<RamBlobTransferStats, RamBlobError> {
+    if let Some(mp) = &grant.multipart {
+        return upload_bundle_multipart(engine_root, grant, mp, kind).await;
+    }
+    validate_presigned_url(&grant.presigned_put_url)?;
+    let src = BundleReader::open(engine_root, kind)?;
+    let expected_ciphertext_bytes = encrypted_stream_len(
+        src.total_len(),
+        grant.wrapped_dek.len(),
+        DEFAULT_CHUNK_BYTES,
+    )?;
+    if expected_ciphertext_bytes > MAX_SINGLE_PART_PUT_BYTES {
+        return Err(RamBlobError::HttpTransfer(format!(
+            "encrypted RAM bundle ({expected_ciphertext_bytes} bytes) exceeds 5 GiB single-part PUT limit; multipart upload grant required"
+        )));
+    }
+    let dek_copy = grant.dek.clone();
+    let wrapped_dek = grant.wrapped_dek.clone();
+    let aad = grant.aad.clone();
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, io::Error>>(4);
+    let encrypt_task = tokio::task::spawn_blocking(move || {
+        let mut src = src;
+        let mut sink = ChannelWriter::new(tx);
+        encrypt_ram_stream(
+            &mut src,
+            &mut sink,
+            &dek_copy,
+            &wrapped_dek,
+            &aad,
+            DEFAULT_CHUNK_BYTES,
+        )
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(PRESIGNED_TRANSFER_TIMEOUT)
+        .build()
+        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
+    let body = reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let resp = client
+        .put(grant.presigned_put_url.clone())
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .header(reqwest::header::CONTENT_LENGTH, expected_ciphertext_bytes)
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
+    let stats = encrypt_task
+        .await
+        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))??;
+    if !resp.status().is_success() {
+        return Err(RamBlobError::HttpTransfer(format!(
+            "presigned PUT failed with HTTP {}",
+            resp.status()
+        )));
+    }
+    Ok(stats)
+}
+
+async fn upload_bundle_multipart(
+    engine_root: &Path,
+    grant: &RamBlobUploadGrant,
+    mp: &RamBlobMultipartUploadGrant,
+    kind: BundleKind,
+) -> Result<RamBlobTransferStats, RamBlobError> {
+    let part_size = usize::try_from(mp.part_size_bytes)
+        .map_err(|_| RamBlobError::InvalidPresignedUrl("multipart part_size_bytes overflow"))?;
+    if part_size == 0 || mp.part_urls.is_empty() || mp.part_urls.len() > MAX_MULTIPART_PARTS {
+        return Err(RamBlobError::InvalidPresignedUrl(
+            "invalid multipart upload grant",
+        ));
+    }
+    for u in &mp.part_urls {
+        validate_presigned_url(u)?;
+    }
+    validate_presigned_url(&mp.complete_url)?;
+    if let Some(abort_url) = &mp.abort_url {
+        validate_presigned_url(abort_url)?;
+    }
+
+    let src = BundleReader::open(engine_root, kind)?;
+    let dek_copy = grant.dek.clone();
+    let wrapped_dek = grant.wrapped_dek.clone();
+    let aad = grant.aad.clone();
+
+    // Capacity 1 keeps at most two fixed-size parts in memory at once.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(1);
+    let encrypt_task = tokio::task::spawn_blocking(move || {
+        let mut src = src;
+        let mut sink = PartChannelWriter::new(tx, part_size);
+        let stats = encrypt_ram_stream(
+            &mut src,
+            &mut sink,
+            &dek_copy,
+            &wrapped_dek,
+            &aad,
+            DEFAULT_CHUNK_BYTES,
+        )?;
+        sink.finish()?;
+        Ok::<RamBlobTransferStats, RamBlobError>(stats)
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(PRESIGNED_TRANSFER_TIMEOUT)
+        .build()
+        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
+
+    let upload_res = upload_multipart_parts(&client, &mut rx, &mp.part_urls).await;
+    let completed_parts = match upload_res {
+        Ok(parts) => parts,
+        Err(err) => {
+            drop(rx);
+            abort_multipart_best_effort(&client, mp.abort_url.as_ref()).await;
+            return Err(err);
+        }
+    };
+    let stats = match encrypt_task
+        .await
+        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))
+    {
+        Ok(Ok(stats)) => stats,
+        Ok(Err(err)) | Err(err) => {
+            abort_multipart_best_effort(&client, mp.abort_url.as_ref()).await;
+            return Err(err);
+        }
+    };
+
+    let xml = format_complete_multipart_xml(&completed_parts);
+    let complete_resp = client
+        .post(mp.complete_url.clone())
+        .header(reqwest::header::CONTENT_TYPE, "application/xml")
+        .header(reqwest::header::CONTENT_LENGTH, xml.len())
+        .body(xml)
+        .send()
+        .await
+        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()));
+    match complete_resp {
+        Ok(resp) if resp.status().is_success() => Ok(stats),
+        Ok(resp) => {
+            abort_multipart_best_effort(&client, mp.abort_url.as_ref()).await;
+            Err(RamBlobError::HttpTransfer(format!(
+                "multipart complete POST failed with HTTP {}",
+                resp.status()
+            )))
+        }
+        Err(err) => {
+            abort_multipart_best_effort(&client, mp.abort_url.as_ref()).await;
+            Err(err)
+        }
+    }
+}
+
+async fn upload_multipart_parts(
+    client: &reqwest::Client,
+    rx: &mut tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    part_urls: &[url::Url],
+) -> Result<Vec<(usize, String)>, RamBlobError> {
+    let mut completed_parts = Vec::new();
+    while let Some(part_bytes) = rx.recv().await {
+        let part_idx = completed_parts.len();
+        let Some(part_url) = part_urls.get(part_idx) else {
+            return Err(RamBlobError::HttpTransfer(format!(
+                "multipart upload exceeded presigned part URL count ({})",
+                part_urls.len()
+            )));
+        };
+        let part_len = part_bytes.len();
+        let resp = client
+            .put(part_url.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header(reqwest::header::CONTENT_LENGTH, part_len)
+            .body(part_bytes)
+            .send()
+            .await
+            .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(RamBlobError::HttpTransfer(format!(
+                "multipart part {} PUT failed with HTTP {}",
+                part_idx + 1,
+                resp.status()
+            )));
+        }
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                RamBlobError::HttpTransfer(format!(
+                    "multipart part {} response missing ETag header",
+                    part_idx + 1
+                ))
+            })?
+            .to_owned();
+        completed_parts.push((part_idx + 1, etag));
+    }
+    if completed_parts.is_empty() {
+        return Err(RamBlobError::HttpTransfer(
+            "multipart upload produced zero parts".to_owned(),
+        ));
+    }
+    Ok(completed_parts)
+}
+
+async fn abort_multipart_best_effort(client: &reqwest::Client, abort_url: Option<&url::Url>) {
+    if let Some(url) = abort_url {
+        // Best-effort abort; R2 lifecycle/GC cleans up incomplete multipart uploads.
+        let _ = client.delete(url.clone()).send().await;
+    }
+}
+
+fn format_complete_multipart_xml(parts: &[(usize, String)]) -> String {
+    let mut xml = String::from("<CompleteMultipartUpload>");
+    for (part_number, etag) in parts {
+        let escaped = etag
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;");
+        xml.push_str(&format!(
+            "<Part><PartNumber>{part_number}</PartNumber><ETag>{escaped}</ETag></Part>"
+        ));
+    }
+    xml.push_str("</CompleteMultipartUpload>");
+    xml
+}
+
+struct PartChannelWriter {
+    tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
+    part_size: usize,
+    buf: Vec<u8>,
+}
+
+impl PartChannelWriter {
+    fn new(tx: tokio::sync::mpsc::Sender<bytes::Bytes>, part_size: usize) -> Self {
+        Self {
+            tx,
+            part_size,
+            buf: Vec::with_capacity(part_size.min(4 * 1024 * 1024)),
+        }
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::take(&mut self.buf);
+            self.tx
+                .blocking_send(bytes::Bytes::from(chunk))
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "upload stream closed"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Write for PartChannelWriter {
+    fn write(&mut self, mut src: &[u8]) -> io::Result<usize> {
+        let total = src.len();
+        while !src.is_empty() {
+            let space = self.part_size.saturating_sub(self.buf.len());
+            let take = src.len().min(space);
+            self.buf.extend_from_slice(&src[..take]);
+            src = &src[take..];
+            if self.buf.len() == self.part_size {
+                let full = std::mem::replace(
+                    &mut self.buf,
+                    Vec::with_capacity(self.part_size.min(4 * 1024 * 1024)),
+                );
+                self.tx
+                    .blocking_send(bytes::Bytes::from(full))
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "upload stream closed")
+                    })?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streams, decrypts, and unpacks a hibernate or snapshot bundle directly from
+/// R2 into `engine_root` (`hibernate/record.json`, `hibernate/generation`, and
+/// `vms/<POD_VM_ID>/checkpoints/{in|snapshot}/{config.json,state.json,memory-ranges}`)
+/// without staging a duplicate bundle copy on disk.
+pub async fn download_hibernate_bundle(
+    engine_root: &Path,
+    grant: &RamBlobDownloadGrant,
+) -> Result<(RamBlobHeader, RamBlobTransferStats), RamBlobError> {
+    use futures::StreamExt as _;
+
+    validate_presigned_url(&grant.presigned_get_url)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(PRESIGNED_TRANSFER_TIMEOUT)
+        .build()
+        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
+    let resp = client
+        .get(grant.presigned_get_url.clone())
+        .send()
+        .await
+        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(RamBlobError::HttpTransfer(format!(
+            "presigned GET failed with HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, io::Error>>(4);
+    let engine_root = engine_root.to_owned();
+    let dek_copy = grant.dek.clone();
+    let aad = grant.aad.clone();
+    let decrypt_unpack_task = tokio::task::spawn_blocking(move || {
+        let mut src = ChannelReader::new(rx);
+        let mut unpacker = StreamingBundleUnpacker::new(engine_root.clone());
+        let res = decrypt_ram_stream(&mut src, &mut unpacker, &dek_copy, &aad)
+            .and_then(|(header, stats)| unpacker.finish().map(|()| (header, stats)));
+        if res.is_err() {
+            snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
+        }
+        res
+    });
+
+    let mut stream = resp.bytes_stream();
+    while let Some(item) = stream.next().await {
+        let mapped = item.map_err(|e| io::Error::other(e.to_string()));
+        if tx.send(mapped).await.is_err() {
+            break;
+        }
+    }
+    drop(tx);
+
+    decrypt_unpack_task
+        .await
+        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?
+}
+
+enum UnpackPhase {
+    Header {
+        buf: [u8; 12],
+        filled: usize,
+    },
+    EntryNameLen {
+        buf: [u8; 2],
+        filled: usize,
+    },
+    EntryName {
+        buf: Vec<u8>,
+        target: usize,
+    },
+    EntryLen {
+        name: String,
+        buf: [u8; 8],
+        filled: usize,
+    },
+    EntryBody {
+        file: std::fs::File,
+        remaining: u64,
+    },
+    Done,
+}
+
+struct StreamingBundleUnpacker {
+    engine_root: std::path::PathBuf,
+    phase: UnpackPhase,
+    entries_done: u32,
+    kind: Option<BundleKind>,
+    entries: Option<[(&'static str, std::path::PathBuf, u32); 4]>,
+    seen: [bool; 4],
+    parse_error: Option<RamBlobError>,
+}
+
+impl StreamingBundleUnpacker {
+    fn new(engine_root: std::path::PathBuf) -> Self {
+        Self {
+            engine_root,
+            phase: UnpackPhase::Header {
+                buf: [0u8; 12],
+                filled: 0,
+            },
+            entries_done: 0,
+            kind: None,
+            entries: None,
+            seen: [false; 4],
+            parse_error: None,
+        }
+    }
+
+    fn fail(&mut self, err: RamBlobError) -> io::Error {
+        let msg = err.to_string();
+        self.parse_error = Some(err);
+        io::Error::new(io::ErrorKind::InvalidData, msg)
+    }
+
+    fn open_entry(&mut self, name: &str) -> Result<std::fs::File, io::Error> {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+        let active_entries = match self.entries.as_ref() {
+            Some(existing) => existing,
+            None => {
+                let detected = if name.starts_with("snapshot-checkpoint/")
+                    || name.starts_with("checkpoints/snapshot/")
+                {
+                    BundleKind::Snapshot
+                } else {
+                    BundleKind::Hibernate
+                };
+                self.kind = Some(detected);
+                self.entries
+                    .insert(bundle_entries(&self.engine_root, detected))
+            }
+        };
+        let Some(slot) = active_entries
+            .iter()
+            .position(|(allowed, _, _)| *allowed == name)
+        else {
+            return Err(self.fail(RamBlobError::InvalidHeader(
+                "unexpected hibernate bundle entry",
+            )));
+        };
+        if self.seen[slot] {
+            return Err(self.fail(RamBlobError::InvalidHeader(
+                "duplicate hibernate bundle entry",
+            )));
+        }
+        self.seen[slot] = true;
+        let (_, dst_path, mode) = &active_entries[slot];
+        if let Some(parent) = dst_path.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(*mode)
+            .open(dst_path)
+    }
+
+    fn finish(self) -> Result<(), RamBlobError> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        if let Some(err) = self.parse_error {
+            return Err(err);
+        }
+        if !matches!(self.phase, UnpackPhase::Done) {
+            return Err(RamBlobError::TruncatedStream);
+        }
+        let active_entries = self
+            .entries
+            .as_ref()
+            .ok_or(RamBlobError::InvalidHeader("empty checkpoint bundle"))?;
+        let record_bytes = std::fs::read(&active_entries[0].1)?;
+        let record: hibernate::HibernateRecord = serde_json::from_slice(&record_bytes)
+            .map_err(|_| RamBlobError::InvalidHeader("invalid hibernate record in bundle"))?;
+        let gen_dir = match self.kind.unwrap_or(BundleKind::Hibernate) {
+            BundleKind::Hibernate => hibernate::HIBERNATE_DIR_NAME,
+            BundleKind::Snapshot => snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME,
+        };
+        let gen_path = self
+            .engine_root
+            .join(gen_dir)
+            .join(hibernate::GENERATION_FILE_NAME);
+        let mut gen_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&gen_path)?;
+        gen_file.write_all(format!("{}\n", record.restore_generation).as_bytes())?;
+        gen_file.sync_all()?;
+        Ok(())
+    }
+}
+
+impl Write for StreamingBundleUnpacker {
+    fn write(&mut self, mut input: &[u8]) -> io::Result<usize> {
+        let total = input.len();
+        while !input.is_empty() {
+            match &mut self.phase {
+                UnpackPhase::Header { buf, filled } => {
+                    let take = input.len().min(buf.len() - *filled);
+                    buf[*filled..*filled + take].copy_from_slice(&input[..take]);
+                    *filled += take;
+                    input = &input[take..];
+                    if *filled == buf.len() {
+                        if buf[..8] != HIBERNATE_BUNDLE_MAGIC {
+                            return Err(self.fail(RamBlobError::InvalidHeader(
+                                "hibernate bundle magic mismatch",
+                            )));
+                        }
+                        let count = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                        if count != 4 {
+                            return Err(self.fail(RamBlobError::InvalidHeader(
+                                "unexpected hibernate bundle entry count",
+                            )));
+                        }
+                        self.phase = UnpackPhase::EntryNameLen {
+                            buf: [0u8; 2],
+                            filled: 0,
+                        };
+                    }
+                }
+                UnpackPhase::EntryNameLen { buf, filled } => {
+                    let take = input.len().min(buf.len() - *filled);
+                    buf[*filled..*filled + take].copy_from_slice(&input[..take]);
+                    *filled += take;
+                    input = &input[take..];
+                    if *filled == buf.len() {
+                        let name_len = usize::from(u16::from_be_bytes(*buf));
+                        if name_len == 0 || name_len > 128 {
+                            return Err(self.fail(RamBlobError::InvalidHeader(
+                                "invalid hibernate bundle entry name",
+                            )));
+                        }
+                        self.phase = UnpackPhase::EntryName {
+                            buf: Vec::with_capacity(name_len),
+                            target: name_len,
+                        };
+                    }
+                }
+                UnpackPhase::EntryName { buf, target } => {
+                    let take = input.len().min(*target - buf.len());
+                    buf.extend_from_slice(&input[..take]);
+                    input = &input[take..];
+                    if buf.len() == *target {
+                        let raw = std::mem::take(buf);
+                        let name = String::from_utf8(raw).map_err(|_| {
+                            self.fail(RamBlobError::InvalidHeader(
+                                "non-UTF8 hibernate bundle entry name",
+                            ))
+                        })?;
+                        self.phase = UnpackPhase::EntryLen {
+                            name,
+                            buf: [0u8; 8],
+                            filled: 0,
+                        };
+                    }
+                }
+                UnpackPhase::EntryLen { name, buf, filled } => {
+                    let take = input.len().min(buf.len() - *filled);
+                    buf[*filled..*filled + take].copy_from_slice(&input[..take]);
+                    *filled += take;
+                    input = &input[take..];
+                    if *filled == buf.len() {
+                        let remaining = u64::from_be_bytes(*buf);
+                        let entry_name = std::mem::take(name);
+                        let file = self.open_entry(&entry_name)?;
+                        if remaining == 0 {
+                            file.sync_all()?;
+                            self.entries_done += 1;
+                            self.phase = if self.entries_done == 4 {
+                                UnpackPhase::Done
+                            } else {
+                                UnpackPhase::EntryNameLen {
+                                    buf: [0u8; 2],
+                                    filled: 0,
+                                }
+                            };
+                        } else {
+                            self.phase = UnpackPhase::EntryBody { file, remaining };
+                        }
+                    }
+                }
+                UnpackPhase::EntryBody { file, remaining } => {
+                    let take = usize::try_from((*remaining).min(input.len() as u64))
+                        .unwrap_or(input.len());
+                    file.write_all(&input[..take])?;
+                    *remaining -= take as u64;
+                    input = &input[take..];
+                    if *remaining == 0 {
+                        file.sync_all()?;
+                        self.entries_done += 1;
+                        self.phase = if self.entries_done == 4 {
+                            UnpackPhase::Done
+                        } else {
+                            UnpackPhase::EntryNameLen {
+                                buf: [0u8; 2],
+                                filled: 0,
+                            }
+                        };
+                    }
+                }
+                UnpackPhase::Done => {
+                    return Err(self.fail(RamBlobError::TrailingBytes));
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

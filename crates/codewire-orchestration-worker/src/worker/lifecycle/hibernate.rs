@@ -319,7 +319,7 @@ async fn discard_hibernated_interception_ca(pool: &PgPool, env_id: &str) {
     if let Err(error) = sqlx::query(
         "UPDATE checkpoint_ram_blobs \
          SET state = 'deleting', updated_at = now() \
-         WHERE environment_id = $1 AND state <> 'deleting'",
+         WHERE environment_id = $1 AND purpose = 'hibernate' AND state <> 'deleting'",
     )
     .bind(env_id)
     .execute(pool)
@@ -328,7 +328,7 @@ async fn discard_hibernated_interception_ca(pool: &PgPool, env_id: &str) {
         tracing::warn!(
             environment_id = env_id,
             error = %error,
-            "failed to mark unused checkpoint RAM blobs for deletion"
+            "failed to mark unused hibernate RAM blobs for deletion"
         );
     }
 }
@@ -594,5 +594,67 @@ mod tests {
             scale_down_timeout(Some(&armed), default),
             HIBERNATE_DELETED_TIMEOUT
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TEST_DATABASE_URL"]
+    async fn plain_stop_and_cold_start_discard_only_hibernate_ram_blobs() -> anyhow::Result<()> {
+        let db = crate::test_database_support::TestDatabase::create().await?;
+        let result = async {
+            let pool = &db.pool;
+            sqlx::query("INSERT INTO users (id, email) VALUES ('u-hib', 'u-hib@example.test')")
+                .execute(pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO organizations (id, name, slug, created_by) \
+                 VALUES ('org-hib', 'Org Hib', 'org-hib', 'u-hib')",
+            )
+            .execute(pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO environments (id, org_id, created_by, type, name, project_spec, storage_layout) \
+                 VALUES ('env-hib', 'org-hib', 'u-hib', 'sandbox', 'env-hib', '{}'::jsonb, 'block')",
+            )
+            .execute(pool)
+            .await?;
+
+            for (idx, purpose) in [(1_i64, "hibernate"), (2, "checkpoint"), (3, "snapshot")] {
+                sqlx::query(
+                    "INSERT INTO checkpoint_ram_blobs \
+                     (org_id, environment_id, checkpoint_id, operation_generation, \
+                      object_key, wrapped_dek, state, purpose, expires_at) \
+                     VALUES ('org-hib', 'env-hib', $1::uuid, $2, $3, 'vault:v1:dek', 'ready', $4, \
+                             now() + interval '10 minutes')",
+                )
+                .bind(format!("20000000-0000-4000-8000-00000000000{idx}"))
+                .bind(idx)
+                .bind(format!("ram-blobs/orgs/org-hib/envs/env-hib/checkpoints/{idx}/gen-{idx}.cwram"))
+                .bind(purpose)
+                .execute(pool)
+                .await?;
+            }
+
+            // Plain stop / cold start discards parked hibernate interception CA and
+            // must mark ONLY purpose='hibernate' blobs as 'deleting'.
+            discard_hibernated_interception_ca(pool, "env-hib").await;
+
+            let states: Vec<(String, String)> = sqlx::query_as(
+                "SELECT purpose, state FROM checkpoint_ram_blobs \
+                 WHERE environment_id = 'env-hib' ORDER BY purpose",
+            )
+            .fetch_all(pool)
+            .await?;
+            assert_eq!(
+                states,
+                vec![
+                    ("checkpoint".to_owned(), "ready".to_owned()),
+                    ("hibernate".to_owned(), "deleting".to_owned()),
+                    ("snapshot".to_owned(), "ready".to_owned()),
+                ]
+            );
+            Ok(())
+        }
+        .await;
+        db.finish(result).await
     }
 }

@@ -481,6 +481,7 @@ async fn live_migration_stage3_target_prepare_failure_disables_dual_primary_and_
             "replica_state:runtime-node-2",
             "enable_dual_primary:gen=7:ttl=90s",
             "create_target_receive_pod:runtime-node-2",
+            "delete_target_pod:cw-mig-11111111-2222-3333-4444-555555555555-g7",
             "disable_dual_primary:gen=7",
             "remove_replica:runtime-node-2",
         ]
@@ -569,4 +570,135 @@ async fn live_migration_stage6_cleanup_errors_surface_as_warnings_after_cutover(
     assert!(warning.contains("disable_dual_primary_failed"));
     assert!(warning.contains("source_replica_cleanup_failed"));
     assert_eq!(harness.audits()[0].outcome, MigrationOutcome::Succeeded);
+}
+
+#[tokio::test]
+async fn live_migration_post_cutover_db_failure_never_kills_authoritative_target_pod_or_replica() {
+    let mut harness = MockLiveHarness::happy();
+    harness.cutover_err = Some("transient postgres connection reset".to_owned());
+
+    let err = run_live_migration(&harness, &harness, &valid_params())
+        .await
+        .expect_err("persistent cutover DB error surfaces CutoverFailed");
+    assert!(matches!(err, LiveMigrationWorkflowError::CutoverFailed(_)));
+
+    let steps = harness.steps();
+    let commit_attempts = steps
+        .iter()
+        .filter(|s| s.starts_with("commit_atomic_cutover:"))
+        .count();
+    assert_eq!(
+        commit_attempts, 3,
+        "must retry commit_atomic_cutover 3 times"
+    );
+    assert!(
+        !steps.iter().any(|s| s.starts_with("delete_target_pod:")),
+        "post-cutover failure must NEVER delete the live authoritative target Pod: {steps:?}"
+    );
+    assert!(
+        !steps.iter().any(|s| s == "remove_replica:runtime-node-2"),
+        "post-cutover failure must NEVER drop target node's DRBD replica: {steps:?}"
+    );
+    assert!(
+        !steps.iter().any(|s| s.starts_with("disable_dual_primary:")),
+        "post-cutover failure must not tear down DRBD state while cutover is unreconciled: {steps:?}"
+    );
+    assert_eq!(harness.audits()[0].outcome, MigrationOutcome::Aborted);
+}
+
+#[tokio::test]
+async fn live_migration_post_cutover_transient_db_failure_retries_and_succeeds() {
+    struct TransientCutoverBackend {
+        inner: MockLiveHarness,
+        failures_left: Mutex<u32>,
+    }
+    impl LiveMigrationBackend for TransientCutoverBackend {
+        fn load_live_preflight<'a>(
+            &'a self,
+            environment_id: &'a str,
+            target_node: &'a str,
+        ) -> BoxFuture<
+            'a,
+            Result<
+                (LiveMigrationEnvironmentSnapshot, TargetNodePreflight),
+                LiveMigrationWorkflowError,
+            >,
+        > {
+            self.inner.load_live_preflight(environment_id, target_node)
+        }
+        fn create_target_receive_pod<'a>(
+            &'a self,
+            env: &'a LiveMigrationEnvironmentSnapshot,
+            target_node: &'a str,
+        ) -> BoxFuture<'a, Result<TargetReceivePodReady, String>> {
+            self.inner.create_target_receive_pod(env, target_node)
+        }
+        fn invoke_source_send_migration<'a>(
+            &'a self,
+            env: &'a LiveMigrationEnvironmentSnapshot,
+            target: &'a TargetReceivePodReady,
+        ) -> BoxFuture<'a, Result<SourceSendOutcome, String>> {
+            self.inner.invoke_source_send_migration(env, target)
+        }
+        fn wait_for_target_received_and_rebound<'a>(
+            &'a self,
+            env: &'a LiveMigrationEnvironmentSnapshot,
+            target: &'a TargetReceivePodReady,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            self.inner.wait_for_target_received_and_rebound(env, target)
+        }
+        fn commit_atomic_cutover<'a>(
+            &'a self,
+            _env: &'a LiveMigrationEnvironmentSnapshot,
+            target: &'a TargetReceivePodReady,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            self.inner
+                .record(format!("commit_atomic_cutover:{}", target.pod_name));
+            let mut left = self.failures_left.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                Box::pin(async { Err("transient pg hiccup".to_owned()) })
+            } else {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        fn delete_source_pod<'a>(
+            &'a self,
+            env: &'a LiveMigrationEnvironmentSnapshot,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            self.inner.delete_source_pod(env)
+        }
+        fn delete_target_pod<'a>(
+            &'a self,
+            env: &'a LiveMigrationEnvironmentSnapshot,
+            target_pod_name: &'a str,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            self.inner.delete_target_pod(env, target_pod_name)
+        }
+        fn record_audit<'a>(&'a self, event: &'a SandboxMigratedAuditEvent) -> BoxFuture<'a, ()> {
+            self.inner.record_audit(event)
+        }
+    }
+
+    let backend = TransientCutoverBackend {
+        inner: MockLiveHarness::happy(),
+        failures_left: Mutex::new(2),
+    };
+    let result = run_live_migration(&backend, &backend.inner, &valid_params())
+        .await
+        .expect("3rd attempt succeeds");
+    assert_eq!(result.target_node, "runtime-node-2");
+    let steps = backend.inner.steps();
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|s| s.starts_with("commit_atomic_cutover:"))
+            .count(),
+        3
+    );
+    assert!(!steps.iter().any(|s| s.starts_with("delete_target_pod:")));
+    assert_eq!(
+        backend.inner.audits()[0].outcome,
+        MigrationOutcome::Succeeded
+    );
 }

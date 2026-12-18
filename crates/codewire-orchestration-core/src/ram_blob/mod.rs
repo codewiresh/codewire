@@ -43,6 +43,16 @@ mod tests;
 pub const MAX_PRESIGN_TTL: Duration = Duration::from_secs(15 * 60);
 /// Default presigned URL validity (10 minutes).
 pub const DEFAULT_PRESIGN_TTL: Duration = Duration::from_secs(10 * 60);
+/// Threshold above which orchestration switches from single-part `PutObject`
+/// to S3 Multipart Upload (4 GiB, safely below R2's 5 GiB single-part limit).
+pub const SINGLE_PART_PUT_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Default S3 Multipart Upload part size (64 MiB).
+pub const DEFAULT_MULTIPART_PART_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum part count permitted by S3 / Cloudflare R2 Multipart Upload.
+pub const MAX_MULTIPART_PARTS: u32 = 10_000;
+/// Grace buffer after `expires_at` before sweeping `'uploading'` rows so
+/// in-flight `confirm_hibernate_upload` calls never race with GC.
+pub const UPLOAD_EXPIRY_GC_GRACE_SECS: i64 = 300;
 /// Default OpenBao Transit key name for RAM blob DEK wrapping.
 pub const DEFAULT_RAM_BLOB_TRANSIT_KEY: &str = "sandbox-ram-blob-kek";
 pub const RAM_BLOB_R2_ENDPOINT_ENV: &str = "CODEWIRE_RAM_BLOB_R2_ENDPOINT";
@@ -291,10 +301,144 @@ impl RamBlobPresigner {
         ttl: Duration,
         now: SystemTime,
     ) -> Result<PresignedRamBlobUrl, RamBlobStoreError> {
+        let base_url = self.object_url(key.as_str());
+        self.presign_url_at(method, &base_url, key.as_str(), ttl, now)
+    }
+
+    pub fn presign_upload_part(
+        &self,
+        key: &RamBlobObjectKey,
+        upload_id: &str,
+        part_number: u32,
+        ttl: Duration,
+    ) -> Result<PresignedRamBlobUrl, RamBlobStoreError> {
+        if part_number == 0 || part_number > MAX_MULTIPART_PARTS || upload_id.trim().is_empty() {
+            return Err(RamBlobStoreError::InvalidConfig(
+                "invalid multipart part_number or upload_id",
+            ));
+        }
+        let mut url = Url::parse(&self.object_url(key.as_str()))
+            .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("partNumber", &part_number.to_string())
+            .append_pair("uploadId", upload_id);
+        self.presign_url_at("PUT", url.as_str(), key.as_str(), ttl, SystemTime::now())
+    }
+
+    pub fn presign_complete_multipart_upload(
+        &self,
+        key: &RamBlobObjectKey,
+        upload_id: &str,
+        ttl: Duration,
+    ) -> Result<PresignedRamBlobUrl, RamBlobStoreError> {
+        if upload_id.trim().is_empty() {
+            return Err(RamBlobStoreError::InvalidConfig(
+                "empty multipart upload_id",
+            ));
+        }
+        let mut url = Url::parse(&self.object_url(key.as_str()))
+            .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?;
+        url.query_pairs_mut().append_pair("uploadId", upload_id);
+        self.presign_url_at("POST", url.as_str(), key.as_str(), ttl, SystemTime::now())
+    }
+
+    pub fn presign_abort_multipart_upload(
+        &self,
+        key: &RamBlobObjectKey,
+        upload_id: &str,
+        ttl: Duration,
+    ) -> Result<PresignedRamBlobUrl, RamBlobStoreError> {
+        if upload_id.trim().is_empty() {
+            return Err(RamBlobStoreError::InvalidConfig(
+                "empty multipart upload_id",
+            ));
+        }
+        let mut url = Url::parse(&self.object_url(key.as_str()))
+            .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?;
+        url.query_pairs_mut().append_pair("uploadId", upload_id);
+        self.presign_url_at("DELETE", url.as_str(), key.as_str(), ttl, SystemTime::now())
+    }
+
+    /// Initiates an S3 Multipart Upload (`POST /{bucket}/{key}?uploads`) and
+    /// returns the server-assigned `UploadId`.
+    pub async fn create_multipart_upload(
+        &self,
+        key: &RamBlobObjectKey,
+    ) -> Result<String, RamBlobStoreError> {
+        let url = format!("{}?uploads=", self.object_url(key.as_str()));
+        let headers = self.sign_empty_request_headers("POST", &url)?;
+        let resp = self
+            .client
+            .post(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| RamBlobStoreError::StorageBackend(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(RamBlobStoreError::StorageBackend(format!(
+                "R2 CreateMultipartUpload failed with HTTP {}",
+                resp.status()
+            )));
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| RamBlobStoreError::StorageBackend(e.to_string()))?;
+        parse_xml_upload_id(&body).ok_or_else(|| {
+            RamBlobStoreError::StorageBackend(
+                "R2 CreateMultipartUpload response missing <UploadId>".to_owned(),
+            )
+        })
+    }
+
+    /// Creates a multipart upload and presigns `part_count` part PUT URLs plus
+    /// the Complete and Abort URLs.
+    pub async fn prepare_multipart_upload(
+        &self,
+        key: &RamBlobObjectKey,
+        part_count: u32,
+        part_size_bytes: u64,
+        ttl: Duration,
+    ) -> Result<RamBlobMultipartUploadGrant, RamBlobStoreError> {
+        if part_count == 0 || part_count > MAX_MULTIPART_PARTS || part_size_bytes == 0 {
+            return Err(RamBlobStoreError::InvalidConfig(
+                "invalid multipart upload parameters",
+            ));
+        }
+        let upload_id = self.create_multipart_upload(key).await?;
+        let mut part_urls = Vec::with_capacity(part_count as usize);
+        for part_number in 1..=part_count {
+            part_urls.push(
+                self.presign_upload_part(key, &upload_id, part_number, ttl)?
+                    .url,
+            );
+        }
+        let complete_url = self
+            .presign_complete_multipart_upload(key, &upload_id, ttl)?
+            .url;
+        let abort_url = self
+            .presign_abort_multipart_upload(key, &upload_id, ttl)?
+            .url;
+        Ok(RamBlobMultipartUploadGrant {
+            upload_id,
+            part_size_bytes,
+            part_urls,
+            complete_url,
+            abort_url: Some(abort_url),
+        })
+    }
+
+    fn presign_url_at(
+        &self,
+        method: &str,
+        base_url: &str,
+        object_key: &str,
+        ttl: Duration,
+        now: SystemTime,
+    ) -> Result<PresignedRamBlobUrl, RamBlobStoreError> {
         if ttl.is_zero() || ttl > MAX_PRESIGN_TTL {
             return Err(RamBlobStoreError::InvalidTtl(ttl));
         }
-        let base_url = self.object_url(key.as_str());
         let identity = Credentials::new(
             self.config.access_key_id.clone(),
             self.config.secret_access_key.as_str().to_owned(),
@@ -321,7 +465,7 @@ impl RamBlobPresigner {
 
         let signable = SignableRequest::new(
             method,
-            &base_url,
+            base_url,
             std::iter::empty::<(&str, &str)>(),
             SignableBody::UnsignedPayload,
         )
@@ -332,7 +476,7 @@ impl RamBlobPresigner {
             .into_parts();
 
         let mut url =
-            Url::parse(&base_url).map_err(|e| RamBlobStoreError::Signing(e.to_string()))?;
+            Url::parse(base_url).map_err(|e| RamBlobStoreError::Signing(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
             for (k, v) in instructions.params() {
@@ -341,7 +485,7 @@ impl RamBlobPresigner {
         }
         Ok(PresignedRamBlobUrl {
             url,
-            object_key: key.as_str().to_owned(),
+            object_key: object_key.to_owned(),
             expires_at: now + ttl,
         })
     }
@@ -355,8 +499,9 @@ impl RamBlobPresigner {
         )
     }
 
-    fn sign_delete_headers(
+    fn sign_empty_request_headers(
         &self,
+        method: &str,
         url: &str,
     ) -> Result<reqwest::header::HeaderMap, RamBlobStoreError> {
         let identity = Credentials::new(
@@ -382,7 +527,7 @@ impl RamBlobPresigner {
             .into();
 
         let signable = SignableRequest::new(
-            "DELETE",
+            method,
             url,
             std::iter::empty::<(&str, &str)>(),
             SignableBody::Bytes(b""),
@@ -403,6 +548,20 @@ impl RamBlobPresigner {
         }
         Ok(headers)
     }
+
+    fn sign_delete_headers(
+        &self,
+        url: &str,
+    ) -> Result<reqwest::header::HeaderMap, RamBlobStoreError> {
+        self.sign_empty_request_headers("DELETE", url)
+    }
+}
+
+fn parse_xml_upload_id(xml: &str) -> Option<String> {
+    let start = xml.find("<UploadId>")? + "<UploadId>".len();
+    let end = xml[start..].find("</UploadId>")? + start;
+    let id = xml[start..end].trim();
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 /// Narrow deletion interface used by [`sweep_orphan_ram_blobs`].
@@ -737,6 +896,25 @@ pub struct OrphanSweepSummary {
     pub failed: usize,
 }
 
+/// Lifecycle owner of a `checkpoint_ram_blobs` row so plain stop / cold-start
+/// hibernate cleanup never deletes saved user checkpoints or hosted snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RamBlobPurpose {
+    Hibernate,
+    Checkpoint,
+    Snapshot,
+}
+
+impl RamBlobPurpose {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hibernate => "hibernate",
+            Self::Checkpoint => "checkpoint",
+            Self::Snapshot => "snapshot",
+        }
+    }
+}
+
 /// Registers a newly minted presigned upload in `checkpoint_ram_blobs` so an
 /// aborted or crashed upload is guaranteed to be reclaimed by GC.
 pub async fn register_ram_blob_upload(
@@ -745,12 +923,30 @@ pub async fn register_ram_blob_upload(
     wrapped_dek: &str,
     expires_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<Uuid, RamBlobStoreError> {
+    register_ram_blob_upload_with_purpose(
+        pool,
+        key,
+        RamBlobPurpose::Hibernate,
+        wrapped_dek,
+        expires_at,
+    )
+    .await
+}
+
+/// Registers a newly minted presigned upload with an explicit [`RamBlobPurpose`].
+pub async fn register_ram_blob_upload_with_purpose(
+    pool: &PgPool,
+    key: &RamBlobObjectKey,
+    purpose: RamBlobPurpose,
+    wrapped_dek: &str,
+    expires_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Uuid, RamBlobStoreError> {
     let op_gen = i64::try_from(key.operation_generation)
         .map_err(|_| RamBlobStoreError::InvalidKey("operation_generation exceeds i64"))?;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO checkpoint_ram_blobs \
-         (org_id, environment_id, checkpoint_id, operation_generation, object_key, wrapped_dek, state, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'uploading', $7) \
+         (org_id, environment_id, checkpoint_id, operation_generation, object_key, wrapped_dek, state, purpose, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'uploading', $7, $8) \
          RETURNING id",
     )
     .bind(&key.org_id)
@@ -759,6 +955,7 @@ pub async fn register_ram_blob_upload(
     .bind(op_gen)
     .bind(key.as_str())
     .bind(wrapped_dek)
+    .bind(purpose.as_str())
     .bind(expires_at)
     .fetch_one(pool)
     .await?;
@@ -785,17 +982,27 @@ pub async fn mark_ram_blob_ready(
     Ok(result.rows_affected() == 1)
 }
 
-/// Marks all RAM blobs belonging to `environment_id` for deletion when the
-/// Sandbox is deleted.
+/// Marks non-snapshot RAM blobs belonging to `environment_id` for deletion when
+/// the Sandbox is deleted, preserving blobs referenced by active
+/// `hosted_snapshots` (which outlive their source Sandbox).
 pub async fn mark_environment_ram_blobs_deleting(
     pool: &PgPool,
     org_id: &str,
     environment_id: &str,
 ) -> Result<u64, RamBlobStoreError> {
     let result = sqlx::query(
-        "UPDATE checkpoint_ram_blobs \
+        "UPDATE checkpoint_ram_blobs AS b \
          SET state = 'deleting', updated_at = now() \
-         WHERE org_id = $1 AND environment_id = $2 AND state <> 'deleting'",
+         WHERE b.org_id = $1 \
+           AND b.environment_id = $2 \
+           AND b.state <> 'deleting' \
+           AND NOT ( \
+               b.purpose = 'snapshot' \
+               AND EXISTS ( \
+                   SELECT 1 FROM hosted_snapshots AS s \
+                   WHERE s.id = b.checkpoint_id::text AND s.state <> 'deleting' \
+               ) \
+           )",
     )
     .bind(org_id)
     .bind(environment_id)
@@ -826,6 +1033,12 @@ pub async fn mark_checkpoint_ram_blobs_deleting(
 
 /// Sweeps up to `limit` orphaned or deleting RAM blobs from R2 and removes
 /// their tracking rows only after R2 confirms deletion (or 404).
+///
+/// Safety guards:
+/// - `'uploading'` rows get a 5-minute grace buffer past `expires_at` so
+///   in-flight `confirm_hibernate_upload` calls never race with GC.
+/// - Rows referenced by active `hosted_snapshots` or `environment_checkpoints`
+///   are never swept solely because their source `environments` row was deleted.
 pub async fn sweep_orphan_ram_blobs(
     pool: &PgPool,
     deleter: &dyn RamBlobObjectDeleter,
@@ -835,12 +1048,23 @@ pub async fn sweep_orphan_ram_blobs(
         "SELECT b.id, b.object_key \
          FROM checkpoint_ram_blobs AS b \
          WHERE b.state = 'deleting' \
-            OR (b.state = 'uploading' AND b.expires_at <= now()) \
-            OR NOT EXISTS (SELECT 1 FROM environments AS e WHERE e.id = b.environment_id) \
+            OR (b.state = 'uploading' AND b.expires_at <= now() - make_interval(secs => $2)) \
+            OR ( \
+                NOT EXISTS (SELECT 1 FROM environments AS e WHERE e.id = b.environment_id) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM hosted_snapshots AS s \
+                    WHERE s.id = b.checkpoint_id::text AND s.state <> 'deleting' \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM environment_checkpoints AS c \
+                    WHERE c.id = b.checkpoint_id::text AND c.state <> 'deleting' \
+                ) \
+            ) \
          ORDER BY b.created_at ASC \
          LIMIT $1",
     )
     .bind(limit.max(1))
+    .bind(UPLOAD_EXPIRY_GC_GRACE_SECS as f64)
     .fetch_all(pool)
     .await?;
 
@@ -866,6 +1090,29 @@ pub async fn sweep_orphan_ram_blobs(
     Ok(summary)
 }
 
+/// Presigned S3 Multipart Upload grant minted by orchestration for blobs
+/// exceeding [`SINGLE_PART_PUT_THRESHOLD_BYTES`].
+#[derive(Clone)]
+pub struct RamBlobMultipartUploadGrant {
+    pub upload_id: String,
+    pub part_size_bytes: u64,
+    pub part_urls: Vec<Url>,
+    pub complete_url: Url,
+    pub abort_url: Option<Url>,
+}
+
+impl fmt::Debug for RamBlobMultipartUploadGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RamBlobMultipartUploadGrant")
+            .field("upload_id", &self.upload_id)
+            .field("part_size_bytes", &self.part_size_bytes)
+            .field("part_count", &self.part_urls.len())
+            .field("complete_url", &"<redacted>")
+            .field("abort_url", &self.abort_url.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 /// One-shot single-object presigned upload grant issued by orchestration for a
 /// raw Block PVC hibernate operation (#8023, Guardrail #4).
 #[derive(Clone)]
@@ -876,6 +1123,7 @@ pub struct RamBlobUploadGrant {
     pub dek_b64: Zeroizing<String>,
     pub wrapped_dek: String,
     pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub multipart: Option<RamBlobMultipartUploadGrant>,
 }
 
 impl fmt::Debug for RamBlobUploadGrant {
@@ -887,6 +1135,7 @@ impl fmt::Debug for RamBlobUploadGrant {
             .field("dek_b64", &"<redacted>")
             .field("wrapped_dek", &"<redacted>")
             .field("expires_at", &self.expires_at)
+            .field("multipart", &self.multipart)
             .finish()
     }
 }
@@ -973,6 +1222,21 @@ impl RamBlobRuntimeStore {
         key: &RamBlobObjectKey,
         ttl: Duration,
     ) -> Result<RamBlobUploadGrant, RamBlobStoreError> {
+        self.prepare_upload_with_purpose(pool, key, RamBlobPurpose::Hibernate, ttl, None)
+            .await
+    }
+
+    /// Like [`Self::prepare_hibernate_upload`], with explicit [`RamBlobPurpose`]
+    /// and automatic S3 Multipart Upload negotiation when
+    /// `estimated_plaintext_bytes` exceeds [`SINGLE_PART_PUT_THRESHOLD_BYTES`].
+    pub async fn prepare_upload_with_purpose(
+        &self,
+        pool: &PgPool,
+        key: &RamBlobObjectKey,
+        purpose: RamBlobPurpose,
+        ttl: Duration,
+        estimated_plaintext_bytes: Option<u64>,
+    ) -> Result<RamBlobUploadGrant, RamBlobStoreError> {
         let mut dek = Zeroizing::new([0u8; 32]);
         getrandom::fill(dek.as_mut())
             .map_err(|err| RamBlobStoreError::Transit(format!("CSPRNG failed: {err}")))?;
@@ -981,9 +1245,33 @@ impl RamBlobRuntimeStore {
             .wrap_dek(&dek, &key.transit_context())
             .await?;
         let presigned_put_url = self.presigner.presign_put(key, ttl)?;
+        let multipart = match estimated_plaintext_bytes {
+            Some(bytes) if bytes > SINGLE_PART_PUT_THRESHOLD_BYTES => {
+                // Add 2 extra parts of headroom for AEAD/bundle framing overhead.
+                let needed = bytes
+                    .div_ceil(DEFAULT_MULTIPART_PART_BYTES)
+                    .saturating_add(2);
+                let part_count = u32::try_from(needed).map_err(|_| {
+                    RamBlobStoreError::InvalidConfig("multipart part count overflow")
+                })?;
+                Some(
+                    self.presigner
+                        .prepare_multipart_upload(
+                            key,
+                            part_count,
+                            DEFAULT_MULTIPART_PART_BYTES,
+                            ttl,
+                        )
+                        .await?,
+                )
+            }
+            _ => None,
+        };
         let expires_at = chrono::Utc::now()
             + chrono::Duration::from_std(ttl).map_err(|_| RamBlobStoreError::InvalidTtl(ttl))?;
-        let blob_id = register_ram_blob_upload(pool, key, &wrapped_dek, expires_at).await?;
+        let blob_id =
+            register_ram_blob_upload_with_purpose(pool, key, purpose, &wrapped_dek, expires_at)
+                .await?;
         let dek_b64 =
             Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(dek.as_ref()));
         Ok(RamBlobUploadGrant {
@@ -993,6 +1281,7 @@ impl RamBlobRuntimeStore {
             dek_b64,
             wrapped_dek,
             expires_at,
+            multipart,
         })
     }
 

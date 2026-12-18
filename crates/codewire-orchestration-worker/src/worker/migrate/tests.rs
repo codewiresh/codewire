@@ -597,3 +597,93 @@ async fn stage5_source_cleanup_failure_does_not_roll_back_healthy_target() {
             .is_some_and(|r| r.starts_with("source_replica_cleanup_failed:"))
     );
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn phase1_migration_fencing_blocks_active_ops_and_never_resurrects_destroyed_sandbox()
+-> anyhow::Result<()> {
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        sqlx::query("INSERT INTO users (id, email) VALUES ('u-mig', 'u-mig@example.test')")
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by) \
+             VALUES ('org-mig', 'Org Mig', 'org-mig', 'u-mig')",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environments (id, org_id, created_by, type, name, project_spec, state, desired_state, environment_operation_generation) \
+             VALUES ('env-mig', 'org-mig', 'u-mig', 'sandbox', 'env-mig', '{}'::jsonb, 'running', 'started', 5)",
+        )
+        .execute(pool)
+        .await?;
+
+        // 1. No active lifecycle op initially; capturing checkpoint sets active_lifecycle_op = true.
+        assert!(!super::has_active_lifecycle_op(pool, "env-mig").await?);
+        sqlx::query(
+            "INSERT INTO environment_checkpoints (id, org_id, environment_id, created_by, name, state) \
+             VALUES ('ckpt-mig-1', 'org-mig', 'env-mig', 'u-mig', 'cp1', 'capturing')",
+        )
+        .execute(pool)
+        .await?;
+        assert!(super::has_active_lifecycle_op(pool, "env-mig").await?);
+        sqlx::query("UPDATE environment_checkpoints SET state = 'ready' WHERE id = 'ckpt-mig-1'")
+            .execute(pool)
+            .await?;
+        assert!(!super::has_active_lifecycle_op(pool, "env-mig").await?);
+
+        // 2. Hibernate transition bumps operation_generation with CAS fencing.
+        assert!(
+            super::fence_hibernate_transition(pool, "env-mig", "running", 4)
+                .await
+                .is_err(),
+            "stale operation_generation must be rejected"
+        );
+        let gen_after_hib = super::fence_hibernate_transition(pool, "env-mig", "running", 5)
+            .await
+            .expect("exact generation fences hibernate");
+        assert_eq!(gen_after_hib, 6);
+
+        // 3. Simulate concurrent destroy moving the environment to 'destroying' / 'destroyed'.
+        sqlx::query(
+            "UPDATE environments SET state = 'destroyed', desired_state = 'destroyed', \
+             deletion_requested_at = NOW() WHERE id = 'env-mig'",
+        )
+        .execute(pool)
+        .await?;
+        assert!(
+            super::fence_restore_transition(pool, "env-mig", &["stopped", "suspended"], gen_after_hib)
+                .await
+                .is_err(),
+            "destroyed sandbox must NEVER be resurrected by Phase 1 restore"
+        );
+        let state_after: String =
+            sqlx::query_scalar("SELECT state FROM environments WHERE id = 'env-mig'")
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(state_after, "destroyed");
+
+        // 4. A legitimately stopped sandbox with matching generation transitions cleanly.
+        sqlx::query(
+            "UPDATE environments SET state = 'stopped', desired_state = 'stopped', \
+             deletion_requested_at = NULL WHERE id = 'env-mig'",
+        )
+        .execute(pool)
+        .await?;
+        let gen_after_restore = super::fence_restore_transition(
+            pool,
+            "env-mig",
+            &["stopped", "suspended"],
+            gen_after_hib,
+        )
+        .await
+        .expect("stopped sandbox with matching generation restores");
+        assert_eq!(gen_after_restore, 7);
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

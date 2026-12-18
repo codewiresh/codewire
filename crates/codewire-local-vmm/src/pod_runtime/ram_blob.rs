@@ -59,6 +59,13 @@ pub const BASE_NONCE_BYTES: usize = 8;
 pub const MAX_WRAPPED_DEK_BYTES: usize = 4_096;
 /// Bounded HTTP timeout for single-object presigned R2 transfers.
 const PRESIGNED_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+/// Cloudflare R2 / S3 maximum single-part `PutObject` payload size (5 GiB).
+pub const MAX_SINGLE_PART_PUT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Default S3 Multipart Upload part size (64 MiB), well above S3's 5 MiB
+/// minimum and small enough to keep per-part memory bounded.
+pub const DEFAULT_MULTIPART_PART_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum number of parts permitted by S3 / Cloudflare R2 Multipart Upload.
+pub const MAX_MULTIPART_PARTS: usize = 10_000;
 
 const CHUNK_FLAG_NON_FINAL: u8 = 0x00;
 const CHUNK_FLAG_FINAL: u8 = 0x01;
@@ -255,6 +262,38 @@ pub struct RamBlobTransferStats {
     pub plaintext_bytes: u64,
     pub ciphertext_bytes: u64,
     pub chunk_count: u32,
+}
+
+/// Computes the exact ciphertext byte length that [`encrypt_ram_stream`] will
+/// produce for `plaintext_bytes`, `wrapped_dek_len`, and `chunk_size`.
+pub fn encrypted_stream_len(
+    plaintext_bytes: u64,
+    wrapped_dek_len: usize,
+    chunk_size: u32,
+) -> Result<u64, RamBlobError> {
+    validate_chunk_size(chunk_size)?;
+    if wrapped_dek_len == 0 || wrapped_dek_len > MAX_WRAPPED_DEK_BYTES {
+        return Err(RamBlobError::InvalidHeader(
+            "wrapped DEK missing or exceeds maximum length",
+        ));
+    }
+    let header_len = (RAM_BLOB_MAGIC.len() + 4 + BASE_NONCE_BYTES + 2 + wrapped_dek_len) as u64;
+    let chunk_count = if plaintext_bytes == 0 {
+        1
+    } else {
+        plaintext_bytes.div_ceil(u64::from(chunk_size))
+    };
+    if chunk_count > u64::from(u32::MAX) {
+        return Err(RamBlobError::TooManyChunks);
+    }
+    let framing_per_chunk = 5_u64 + AEAD_TAG_BYTES as u64;
+    let overhead = chunk_count
+        .checked_mul(framing_per_chunk)
+        .ok_or(RamBlobError::TooManyChunks)?;
+    header_len
+        .checked_add(plaintext_bytes)
+        .and_then(|n| n.checked_add(overhead))
+        .ok_or(RamBlobError::TooManyChunks)
 }
 
 /// Generates a fresh 256-bit DEK from the OS CSPRNG, zeroized on drop.
@@ -459,6 +498,14 @@ pub async fn upload_encrypted_ram_file(
     aad: &RamBlobAadBinding,
 ) -> Result<RamBlobTransferStats, RamBlobError> {
     validate_presigned_url(presigned_put_url)?;
+    let plaintext_len = std::fs::metadata(plaintext_path)?.len();
+    let expected_ciphertext_bytes =
+        encrypted_stream_len(plaintext_len, wrapped_dek.len(), DEFAULT_CHUNK_BYTES)?;
+    if expected_ciphertext_bytes > MAX_SINGLE_PART_PUT_BYTES {
+        return Err(RamBlobError::HttpTransfer(format!(
+            "encrypted RAM blob ({expected_ciphertext_bytes} bytes) exceeds 5 GiB single-part PUT limit; multipart upload grant required"
+        )));
+    }
     let plaintext_path = plaintext_path.to_owned();
     let dek_copy = dek.clone();
     let wrapped_dek = wrapped_dek.to_owned();
@@ -487,6 +534,7 @@ pub async fn upload_encrypted_ram_file(
     let resp = client
         .put(presigned_put_url.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .header(reqwest::header::CONTENT_LENGTH, expected_ciphertext_bytes)
         .body(body)
         .send()
         .await
@@ -566,6 +614,27 @@ pub async fn download_and_decrypt_ram_file(
         .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?
 }
 
+/// Presigned S3 Multipart Upload grant for encrypted RAM blobs larger than R2's
+/// 5 GiB single-part `PutObject` limit (or whenever multipart is preferred).
+#[derive(Clone)]
+pub struct RamBlobMultipartUploadGrant {
+    pub part_size_bytes: u64,
+    pub part_urls: Vec<url::Url>,
+    pub complete_url: url::Url,
+    pub abort_url: Option<url::Url>,
+}
+
+impl std::fmt::Debug for RamBlobMultipartUploadGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RamBlobMultipartUploadGrant")
+            .field("part_size_bytes", &self.part_size_bytes)
+            .field("part_count", &self.part_urls.len())
+            .field("complete_url", &"<redacted>")
+            .field("abort_url", &self.abort_url.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 /// Host-only one-shot upload grant for streaming a raw Block PVC hibernate
 /// checkpoint to encrypted Cloudflare R2 (#8023, Guardrail #4).
 #[derive(Clone)]
@@ -574,6 +643,7 @@ pub struct RamBlobUploadGrant {
     pub dek: Zeroizing<[u8; AES_256_KEY_BYTES]>,
     pub wrapped_dek: String,
     pub aad: RamBlobAadBinding,
+    pub multipart: Option<RamBlobMultipartUploadGrant>,
 }
 
 impl std::fmt::Debug for RamBlobUploadGrant {
@@ -583,8 +653,18 @@ impl std::fmt::Debug for RamBlobUploadGrant {
             .field("dek", &"<redacted>")
             .field("wrapped_dek", &"<redacted>")
             .field("aad", &self.aad)
+            .field("multipart", &self.multipart)
             .finish()
     }
+}
+
+#[derive(Deserialize)]
+struct RawMultipartUploadGrant {
+    part_size_bytes: u64,
+    part_urls: Vec<String>,
+    complete_url: String,
+    #[serde(default)]
+    abort_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -596,6 +676,8 @@ struct RawUploadGrantFile {
     env_id: String,
     checkpoint_id: uuid::Uuid,
     operation_generation: u64,
+    #[serde(default)]
+    multipart: Option<RawMultipartUploadGrant>,
 }
 
 fn decode_dek_b64(raw: &str) -> Result<Zeroizing<[u8; AES_256_KEY_BYTES]>, RamBlobError> {
@@ -655,11 +737,53 @@ impl RamBlobUploadGrant {
             parsed.checkpoint_id,
             parsed.operation_generation,
         )?;
+        let multipart = match parsed.multipart {
+            Some(raw_mp) => {
+                if raw_mp.part_size_bytes == 0
+                    || raw_mp.part_urls.is_empty()
+                    || raw_mp.part_urls.len() > MAX_MULTIPART_PARTS
+                {
+                    return Err(RamBlobError::InvalidPresignedUrl(
+                        "invalid multipart upload grant",
+                    ));
+                }
+                let mut part_urls = Vec::with_capacity(raw_mp.part_urls.len());
+                for raw_part in raw_mp.part_urls {
+                    let u = url::Url::parse(raw_part.trim()).map_err(|_| {
+                        RamBlobError::InvalidPresignedUrl("invalid multipart part URL")
+                    })?;
+                    validate_presigned_url(&u)?;
+                    part_urls.push(u);
+                }
+                let complete_url = url::Url::parse(raw_mp.complete_url.trim()).map_err(|_| {
+                    RamBlobError::InvalidPresignedUrl("invalid multipart complete URL")
+                })?;
+                validate_presigned_url(&complete_url)?;
+                let abort_url = match raw_mp.abort_url {
+                    Some(raw_abort) => {
+                        let u = url::Url::parse(raw_abort.trim()).map_err(|_| {
+                            RamBlobError::InvalidPresignedUrl("invalid multipart abort URL")
+                        })?;
+                        validate_presigned_url(&u)?;
+                        Some(u)
+                    }
+                    None => None,
+                };
+                Some(RamBlobMultipartUploadGrant {
+                    part_size_bytes: raw_mp.part_size_bytes,
+                    part_urls,
+                    complete_url,
+                    abort_url,
+                })
+            }
+            None => None,
+        };
         Ok(Self {
             presigned_put_url,
             dek,
             wrapped_dek: parsed.wrapped_dek,
             aad,
+            multipart,
         })
     }
 }
@@ -730,364 +854,8 @@ impl RamBlobDownloadGrant {
     }
 }
 
-const BUNDLE_RECORD_ENTRY: &str = "hibernate/record.json";
-const BUNDLE_CONFIG_ENTRY: &str = "checkpoints/in/config.json";
-const BUNDLE_STATE_ENTRY: &str = "checkpoints/in/state.json";
-const BUNDLE_MEMORY_ENTRY: &str = "checkpoints/in/memory-ranges";
-
-const SNAPSHOT_BUNDLE_RECORD_ENTRY: &str = "snapshot-checkpoint/record.json";
-const SNAPSHOT_BUNDLE_CONFIG_ENTRY: &str = "checkpoints/snapshot/config.json";
-const SNAPSHOT_BUNDLE_STATE_ENTRY: &str = "checkpoints/snapshot/state.json";
-const SNAPSHOT_BUNDLE_MEMORY_ENTRY: &str = "checkpoints/snapshot/memory-ranges";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BundleKind {
-    Hibernate,
-    Snapshot,
-}
-
-fn bundle_entries(
-    engine_root: &Path,
-    kind: BundleKind,
-) -> [(&'static str, std::path::PathBuf, u32); 4] {
-    match kind {
-        BundleKind::Hibernate => {
-            let ckpt_in =
-                super::hibernate::vm_checkpoints_dir(engine_root).join(crate::state::CHECKPOINT_IN);
-            [
-                (
-                    BUNDLE_RECORD_ENTRY,
-                    engine_root
-                        .join(super::hibernate::HIBERNATE_DIR_NAME)
-                        .join(super::hibernate::RECORD_FILE_NAME),
-                    0o600,
-                ),
-                (BUNDLE_CONFIG_ENTRY, ckpt_in.join("config.json"), 0o400),
-                (BUNDLE_STATE_ENTRY, ckpt_in.join("state.json"), 0o400),
-                (BUNDLE_MEMORY_ENTRY, ckpt_in.join("memory-ranges"), 0o400),
-            ]
-        }
-        BundleKind::Snapshot => {
-            let ckpt_snap = super::hibernate::vm_checkpoints_dir(engine_root)
-                .join(crate::state::CHECKPOINT_SNAPSHOT);
-            [
-                (
-                    SNAPSHOT_BUNDLE_RECORD_ENTRY,
-                    engine_root
-                        .join(super::snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
-                        .join(super::hibernate::RECORD_FILE_NAME),
-                    0o600,
-                ),
-                (
-                    SNAPSHOT_BUNDLE_CONFIG_ENTRY,
-                    ckpt_snap.join("config.json"),
-                    0o400,
-                ),
-                (
-                    SNAPSHOT_BUNDLE_STATE_ENTRY,
-                    ckpt_snap.join("state.json"),
-                    0o400,
-                ),
-                (
-                    SNAPSHOT_BUNDLE_MEMORY_ENTRY,
-                    ckpt_snap.join("memory-ranges"),
-                    0o400,
-                ),
-            ]
-        }
-    }
-}
-
-struct BundleReader {
-    header: std::io::Cursor<Vec<u8>>,
-    entries: std::collections::VecDeque<(Vec<u8>, std::fs::File, u64)>,
-    current: Option<(std::io::Cursor<Vec<u8>>, std::fs::File, u64)>,
-}
-
-impl BundleReader {
-    fn open(engine_root: &Path, kind: BundleKind) -> io::Result<Self> {
-        let mut entries = std::collections::VecDeque::new();
-        for (name, path, _) in bundle_entries(engine_root, kind) {
-            let file = std::fs::File::open(&path)?;
-            let len = file.metadata()?.len();
-            let mut prefix = Vec::with_capacity(2 + name.len() + 8);
-            prefix.extend_from_slice(&(name.len() as u16).to_be_bytes());
-            prefix.extend_from_slice(name.as_bytes());
-            prefix.extend_from_slice(&len.to_be_bytes());
-            entries.push_back((prefix, file, len));
-        }
-        let mut header = Vec::with_capacity(12);
-        header.extend_from_slice(&HIBERNATE_BUNDLE_MAGIC);
-        header.extend_from_slice(&(entries.len() as u32).to_be_bytes());
-        Ok(Self {
-            header: std::io::Cursor::new(header),
-            entries,
-            current: None,
-        })
-    }
-}
-
-impl Read for BundleReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let n = self.header.read(buf)?;
-        if n > 0 {
-            return Ok(n);
-        }
-        loop {
-            if self.current.is_none() {
-                let Some((prefix, file, len)) = self.entries.pop_front() else {
-                    return Ok(0);
-                };
-                self.current = Some((std::io::Cursor::new(prefix), file, len));
-            }
-            let (prefix, file, remaining) = self.current.as_mut().unwrap();
-            let pn = prefix.read(buf)?;
-            if pn > 0 {
-                return Ok(pn);
-            }
-            if *remaining == 0 {
-                self.current = None;
-                continue;
-            }
-            let max_read = usize::try_from((*remaining).min(buf.len() as u64)).unwrap_or(buf.len());
-            let fn_read = file.read(&mut buf[..max_read])?;
-            if fn_read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "hibernate bundle source file truncated during upload",
-                ));
-            }
-            *remaining -= fn_read as u64;
-            return Ok(fn_read);
-        }
-    }
-}
-
-/// Streams the 4 hibernate checkpoint files (`record.json`, `config.json`,
-/// `state.json`, `memory-ranges`) directly through chunked AES-256-GCM into
-/// the single-object presigned R2 `PUT` URL with bounded memory overhead.
-pub async fn upload_hibernate_bundle(
-    engine_root: &Path,
-    grant: &RamBlobUploadGrant,
-) -> Result<RamBlobTransferStats, RamBlobError> {
-    upload_bundle(engine_root, grant, BundleKind::Hibernate).await
-}
-
-/// Streams the 4 live-snapshot checkpoint files (`snapshot-checkpoint/record.json`
-/// and `checkpoints/snapshot/{config.json,state.json,memory-ranges}`) directly
-/// through chunked AES-256-GCM into the single-object presigned R2 `PUT` URL
-/// for raw Block PVC live snapshots (#8177).
-pub async fn upload_snapshot_bundle(
-    engine_root: &Path,
-    grant: &RamBlobUploadGrant,
-) -> Result<RamBlobTransferStats, RamBlobError> {
-    upload_bundle(engine_root, grant, BundleKind::Snapshot).await
-}
-
-async fn upload_bundle(
-    engine_root: &Path,
-    grant: &RamBlobUploadGrant,
-    kind: BundleKind,
-) -> Result<RamBlobTransferStats, RamBlobError> {
-    validate_presigned_url(&grant.presigned_put_url)?;
-    let engine_root = engine_root.to_owned();
-    let dek_copy = grant.dek.clone();
-    let wrapped_dek = grant.wrapped_dek.clone();
-    let aad = grant.aad.clone();
-
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, io::Error>>(4);
-    let encrypt_task = tokio::task::spawn_blocking(move || {
-        let mut src = BundleReader::open(&engine_root, kind)?;
-        let mut sink = ChannelWriter::new(tx);
-        encrypt_ram_stream(
-            &mut src,
-            &mut sink,
-            &dek_copy,
-            &wrapped_dek,
-            &aad,
-            DEFAULT_CHUNK_BYTES,
-        )
-    });
-
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(PRESIGNED_TRANSFER_TIMEOUT)
-        .build()
-        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
-    let body = reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
-    let resp = client
-        .put(grant.presigned_put_url.clone())
-        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
-    let stats = encrypt_task
-        .await
-        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))??;
-    if !resp.status().is_success() {
-        return Err(RamBlobError::HttpTransfer(format!(
-            "presigned PUT failed with HTTP {}",
-            resp.status()
-        )));
-    }
-    Ok(stats)
-}
-
-/// Downloads and decrypts a single-object hibernate bundle from R2 into
-/// `engine_root` (`hibernate/record.json`, `hibernate/generation`, and
-/// `vms/<POD_VM_ID>/checkpoints/in/{config.json,state.json,memory-ranges}`).
-pub async fn download_hibernate_bundle(
-    engine_root: &Path,
-    grant: &RamBlobDownloadGrant,
-) -> Result<(RamBlobHeader, RamBlobTransferStats), RamBlobError> {
-    let staging_path = engine_root.join(".ram-blob-bundle.tmp");
-    let (header, stats) = download_and_decrypt_ram_file(
-        &grant.presigned_get_url,
-        &staging_path,
-        &grant.dek,
-        &grant.aad,
-    )
-    .await?;
-    let engine_root = engine_root.to_owned();
-    let unpack_result = tokio::task::spawn_blocking(move || {
-        let res = unpack_hibernate_bundle_file(&engine_root, &staging_path);
-        let _ = std::fs::remove_file(&staging_path);
-        res
-    })
-    .await
-    .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
-    unpack_result?;
-    Ok((header, stats))
-}
-
-fn unpack_hibernate_bundle_file(
-    engine_root: &Path,
-    bundle_path: &Path,
-) -> Result<(), RamBlobError> {
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-
-    let mut file = std::fs::File::open(bundle_path)?;
-    let mut header_buf = [0u8; 12];
-    file.read_exact(&mut header_buf)
-        .map_err(|_| RamBlobError::InvalidHeader("truncated hibernate bundle header"))?;
-    if header_buf[..8] != HIBERNATE_BUNDLE_MAGIC {
-        return Err(RamBlobError::InvalidHeader(
-            "hibernate bundle magic mismatch",
-        ));
-    }
-    let count = u32::from_be_bytes([header_buf[8], header_buf[9], header_buf[10], header_buf[11]]);
-    if count != 4 {
-        return Err(RamBlobError::InvalidHeader(
-            "unexpected hibernate bundle entry count",
-        ));
-    }
-
-    let mut kind: Option<BundleKind> = None;
-    let mut entries: Option<[(&'static str, std::path::PathBuf, u32); 4]> = None;
-    let mut seen = [false; 4];
-    let mut copy_buf = vec![0u8; 64 * 1024];
-
-    for _ in 0..count {
-        let mut name_len_buf = [0u8; 2];
-        file.read_exact(&mut name_len_buf)
-            .map_err(|_| RamBlobError::TruncatedStream)?;
-        let name_len = usize::from(u16::from_be_bytes(name_len_buf));
-        if name_len == 0 || name_len > 128 {
-            return Err(RamBlobError::InvalidHeader(
-                "invalid hibernate bundle entry name",
-            ));
-        }
-        let mut name_bytes = vec![0u8; name_len];
-        file.read_exact(&mut name_bytes)
-            .map_err(|_| RamBlobError::TruncatedStream)?;
-        let name = std::str::from_utf8(&name_bytes)
-            .map_err(|_| RamBlobError::InvalidHeader("non-UTF8 hibernate bundle entry name"))?;
-        let mut len_buf = [0u8; 8];
-        file.read_exact(&mut len_buf)
-            .map_err(|_| RamBlobError::TruncatedStream)?;
-        let mut remaining = u64::from_be_bytes(len_buf);
-
-        let active_entries = match entries.as_ref() {
-            Some(existing) => existing,
-            None => {
-                let detected = if name.starts_with("snapshot-checkpoint/")
-                    || name.starts_with("checkpoints/snapshot/")
-                {
-                    BundleKind::Snapshot
-                } else {
-                    BundleKind::Hibernate
-                };
-                kind = Some(detected);
-                entries.insert(bundle_entries(engine_root, detected))
-            }
-        };
-
-        let Some(slot) = active_entries
-            .iter()
-            .position(|(allowed, _, _)| *allowed == name)
-        else {
-            return Err(RamBlobError::InvalidHeader(
-                "unexpected hibernate bundle entry",
-            ));
-        };
-        if seen[slot] {
-            return Err(RamBlobError::InvalidHeader(
-                "duplicate hibernate bundle entry",
-            ));
-        }
-        seen[slot] = true;
-
-        let (_, dst_path, mode) = &active_entries[slot];
-        if let Some(parent) = dst_path.parent() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-        }
-        let mut dst = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(*mode)
-            .open(dst_path)?;
-        while remaining > 0 {
-            let chunk =
-                usize::try_from(remaining.min(copy_buf.len() as u64)).unwrap_or(copy_buf.len());
-            file.read_exact(&mut copy_buf[..chunk])
-                .map_err(|_| RamBlobError::TruncatedStream)?;
-            dst.write_all(&copy_buf[..chunk])?;
-            remaining -= chunk as u64;
-        }
-        dst.sync_all()?;
-    }
-
-    let active_entries = entries
-        .as_ref()
-        .ok_or(RamBlobError::InvalidHeader("empty checkpoint bundle"))?;
-    let record_bytes = std::fs::read(&active_entries[0].1)?;
-    let record: super::hibernate::HibernateRecord = serde_json::from_slice(&record_bytes)
-        .map_err(|_| RamBlobError::InvalidHeader("invalid hibernate record in bundle"))?;
-    let gen_dir = match kind.unwrap_or(BundleKind::Hibernate) {
-        BundleKind::Hibernate => super::hibernate::HIBERNATE_DIR_NAME,
-        BundleKind::Snapshot => super::snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME,
-    };
-    let gen_path = engine_root
-        .join(gen_dir)
-        .join(super::hibernate::GENERATION_FILE_NAME);
-    let mut gen_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&gen_path)?;
-    gen_file.write_all(format!("{}\n", record.restore_generation).as_bytes())?;
-    gen_file.sync_all()?;
-    Ok(())
-}
+mod bundle;
+pub use bundle::{download_hibernate_bundle, upload_hibernate_bundle, upload_snapshot_bundle};
 
 struct ChannelWriter {
     tx: tokio::sync::mpsc::Sender<Result<bytes::Bytes, io::Error>>,
@@ -1506,6 +1274,7 @@ mod tests {
             dek: dek.clone(),
             wrapped_dek: "vault:v1:bundle-dek".to_owned(),
             aad: aad.clone(),
+            multipart: None,
         };
         let put_stats = upload_hibernate_bundle(src_dir.path(), &upload_grant)
             .await
@@ -1623,6 +1392,7 @@ mod tests {
             dek: dek.clone(),
             wrapped_dek: "vault:v1:snap-bundle-dek".to_owned(),
             aad: aad.clone(),
+            multipart: None,
         };
         let put_stats = upload_snapshot_bundle(src_dir.path(), &upload_grant)
             .await
@@ -1676,6 +1446,281 @@ mod tests {
                 .join(super::super::hibernate::HIBERNATE_DIR_NAME)
                 .exists(),
             "snapshot bundle must unpack into snapshot-checkpoint/, not hibernate/"
+        );
+    }
+
+    #[test]
+    fn encrypted_stream_len_matches_actual_ciphertext_for_edge_sizes() {
+        let dek = generate_ephemeral_dek();
+        let aad = sample_aad();
+        let wrapped = "vault:v1:exact-len-dek";
+        let chunk_size = MIN_CHUNK_BYTES;
+        for size in [
+            0usize,
+            1,
+            chunk_size as usize - 1,
+            chunk_size as usize,
+            chunk_size as usize + 1,
+            chunk_size as usize * 3 + 17,
+        ] {
+            let input = vec![0xab_u8; size];
+            let mut out = Vec::new();
+            let stats = encrypt_ram_stream(
+                &mut std::io::Cursor::new(&input),
+                &mut out,
+                &dek,
+                wrapped,
+                &aad,
+                chunk_size,
+            )
+            .expect("encrypt");
+            let predicted =
+                encrypted_stream_len(size as u64, wrapped.len(), chunk_size).expect("predict");
+            assert_eq!(predicted, stats.ciphertext_bytes, "size={size}");
+            assert_eq!(predicted, out.len() as u64, "size={size}");
+        }
+    }
+
+    #[tokio::test]
+    async fn single_part_bundle_put_sets_exact_content_length_without_chunked_encoding() {
+        use std::sync::{Arc, Mutex};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let seen_content_length = Arc::new(Mutex::new(None::<u64>));
+        let seen_transfer_encoding = Arc::new(Mutex::new(None::<String>));
+        let cl_ref = Arc::clone(&seen_content_length);
+        let te_ref = Arc::clone(&seen_transfer_encoding);
+        Mock::given(method("PUT"))
+            .and(path("/exact-cl"))
+            .respond_with(move |req: &Request| {
+                let cl = req
+                    .headers
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+                *cl_ref.lock().unwrap() = cl;
+                let te = req
+                    .headers
+                    .get("transfer-encoding")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                *te_ref.lock().unwrap() = te;
+                ResponseTemplate::new(200)
+            })
+            .mount(&server)
+            .await;
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let hib_dir = src_dir
+            .path()
+            .join(super::super::hibernate::HIBERNATE_DIR_NAME);
+        let ckpt_in = super::super::hibernate::vm_checkpoints_dir(src_dir.path())
+            .join(crate::state::CHECKPOINT_IN);
+        std::fs::create_dir_all(&hib_dir).unwrap();
+        std::fs::create_dir_all(&ckpt_in).unwrap();
+        let record = super::super::hibernate::HibernateRecord {
+            schema_version: 1,
+            restore_generation: 3,
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_generation: 1,
+            config_sha256: "a".repeat(64),
+            state_sha256: "b".repeat(64),
+            setup_disk_bytes: None,
+            cw_runtime_catalog_generation: None,
+            daemon_vsock_port: 7777,
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: "sha256:1234".to_owned(),
+            workspace_image: "ghcr.io/codewiresh/workspace:1".to_owned(),
+            image_disk_id: "img-1".to_owned(),
+            build_id: "build-1".to_owned(),
+            vcpus: 2,
+            memory_mib: 2048,
+            egress_mode: "broker".to_owned(),
+            docker: false,
+            unified_disk: true,
+            memory_bytes: 1024,
+        };
+        std::fs::write(
+            hib_dir.join(super::super::hibernate::RECORD_FILE_NAME),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(ckpt_in.join("config.json"), b"{}").unwrap();
+        std::fs::write(ckpt_in.join("state.json"), b"{}").unwrap();
+        std::fs::write(ckpt_in.join("memory-ranges"), vec![0x33_u8; 1024]).unwrap();
+
+        let upload_grant = RamBlobUploadGrant {
+            presigned_put_url: url::Url::parse(&format!(
+                "{}/exact-cl?X-Amz-Signature=put",
+                server.uri()
+            ))
+            .unwrap(),
+            dek: generate_ephemeral_dek(),
+            wrapped_dek: "vault:v1:exact-cl-dek".to_owned(),
+            aad: sample_aad(),
+            multipart: None,
+        };
+        let stats = upload_hibernate_bundle(src_dir.path(), &upload_grant)
+            .await
+            .expect("single-part upload");
+        assert_eq!(
+            *seen_content_length.lock().unwrap(),
+            Some(stats.ciphertext_bytes)
+        );
+        assert_eq!(*seen_transfer_encoding.lock().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn multipart_bundle_upload_and_streaming_unpack_round_trips_without_staging_copy() {
+        use std::sync::{Arc, Mutex};
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        type UploadedParts = Arc<Mutex<Vec<(usize, Vec<u8>)>>>;
+        let parts: UploadedParts = Arc::new(Mutex::new(Vec::new()));
+        let complete_xml: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+
+        for part_num in 1..=4usize {
+            let parts_ref = Arc::clone(&parts);
+            Mock::given(method("PUT"))
+                .and(path("/mp-bundle"))
+                .and(query_param("partNumber", part_num.to_string()))
+                .respond_with(move |req: &Request| {
+                    assert!(
+                        req.headers.get("content-length").is_some(),
+                        "part {part_num} must include exact Content-Length"
+                    );
+                    parts_ref.lock().unwrap().push((part_num, req.body.clone()));
+                    ResponseTemplate::new(200).insert_header("ETag", format!("\"etag-{part_num}\""))
+                })
+                .mount(&server)
+                .await;
+        }
+        let xml_ref = Arc::clone(&complete_xml);
+        Mock::given(method("POST"))
+            .and(path("/mp-bundle"))
+            .and(query_param("uploadId", "u-1"))
+            .respond_with(move |req: &Request| {
+                *xml_ref.lock().unwrap() = String::from_utf8_lossy(&req.body).into_owned();
+                ResponseTemplate::new(200)
+            })
+            .mount(&server)
+            .await;
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let hib_dir = src_dir
+            .path()
+            .join(super::super::hibernate::HIBERNATE_DIR_NAME);
+        let ckpt_in = super::super::hibernate::vm_checkpoints_dir(src_dir.path())
+            .join(crate::state::CHECKPOINT_IN);
+        std::fs::create_dir_all(&hib_dir).unwrap();
+        std::fs::create_dir_all(&ckpt_in).unwrap();
+        let record = super::super::hibernate::HibernateRecord {
+            schema_version: 1,
+            restore_generation: 14,
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_generation: 2,
+            config_sha256: "a".repeat(64),
+            state_sha256: "b".repeat(64),
+            setup_disk_bytes: None,
+            cw_runtime_catalog_generation: None,
+            daemon_vsock_port: 7777,
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: "sha256:mp".to_owned(),
+            workspace_image: "ghcr.io/codewiresh/workspace:1".to_owned(),
+            image_disk_id: "img-1".to_owned(),
+            build_id: "build-1".to_owned(),
+            vcpus: 2,
+            memory_mib: 2048,
+            egress_mode: "broker".to_owned(),
+            docker: false,
+            unified_disk: true,
+            memory_bytes: 5000,
+        };
+        std::fs::write(
+            hib_dir.join(super::super::hibernate::RECORD_FILE_NAME),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(ckpt_in.join("config.json"), b"{\"vcpus\":2}").unwrap();
+        std::fs::write(ckpt_in.join("state.json"), b"{\"state\":\"mp\"}").unwrap();
+        std::fs::write(ckpt_in.join("memory-ranges"), vec![0x9e_u8; 5000]).unwrap();
+
+        let dek = generate_ephemeral_dek();
+        let aad = sample_aad();
+        let part_urls = (1..=4)
+            .map(|n| {
+                url::Url::parse(&format!(
+                    "{}/mp-bundle?partNumber={n}&uploadId=u-1",
+                    server.uri()
+                ))
+                .unwrap()
+            })
+            .collect();
+        let upload_grant = RamBlobUploadGrant {
+            presigned_put_url: url::Url::parse(&format!("{}/mp-bundle", server.uri())).unwrap(),
+            dek: dek.clone(),
+            wrapped_dek: "vault:v1:mp-dek".to_owned(),
+            aad: aad.clone(),
+            multipart: Some(RamBlobMultipartUploadGrant {
+                part_size_bytes: 2048,
+                part_urls,
+                complete_url: url::Url::parse(&format!("{}/mp-bundle?uploadId=u-1", server.uri()))
+                    .unwrap(),
+                abort_url: None,
+            }),
+        };
+        let stats = upload_hibernate_bundle(src_dir.path(), &upload_grant)
+            .await
+            .expect("multipart upload");
+        let mut uploaded = parts.lock().unwrap().clone();
+        uploaded.sort_by_key(|(n, _)| *n);
+        assert!(
+            uploaded.len() >= 3,
+            "expected >= 3 multipart parts, got {}",
+            uploaded.len()
+        );
+        let xml = complete_xml.lock().unwrap().clone();
+        assert!(xml.contains("<PartNumber>1</PartNumber><ETag>&quot;etag-1&quot;</ETag>"));
+        assert!(xml.contains("<PartNumber>2</PartNumber><ETag>&quot;etag-2&quot;</ETag>"));
+
+        let mut combined = Vec::new();
+        for (_, chunk) in uploaded {
+            combined.extend_from_slice(&chunk);
+        }
+        assert_eq!(combined.len() as u64, stats.ciphertext_bytes);
+
+        Mock::given(method("GET"))
+            .and(path("/mp-bundle"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(combined))
+            .mount(&server)
+            .await;
+
+        let dst_dir = tempfile::tempdir().unwrap();
+        let download_grant = RamBlobDownloadGrant {
+            presigned_get_url: url::Url::parse(&format!("{}/mp-bundle", server.uri())).unwrap(),
+            dek,
+            aad,
+        };
+        let (header, _) = download_hibernate_bundle(dst_dir.path(), &download_grant)
+            .await
+            .expect("streaming bundle download");
+        assert_eq!(header.wrapped_dek, "vault:v1:mp-dek");
+        assert!(
+            !dst_dir.path().join(".ram-blob-bundle.tmp").exists(),
+            "streaming restore must not leave or require .ram-blob-bundle.tmp"
+        );
+        assert_eq!(
+            std::fs::read(
+                super::super::hibernate::vm_checkpoints_dir(dst_dir.path())
+                    .join(crate::state::CHECKPOINT_IN)
+                    .join("memory-ranges")
+            )
+            .unwrap(),
+            vec![0x9e_u8; 5000]
         );
     }
 }

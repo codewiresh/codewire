@@ -881,30 +881,6 @@ async fn serve_orchestration() -> anyhow::Result<()> {
             kube.clone(),
         )?,
     });
-    if let Some(store) = ctx.ram_blob_store.clone() {
-        let pool = ctx.pool.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                match store.sweep_orphans(&pool, 50).await {
-                    Ok(summary) if summary.inspected > 0 => {
-                        tracing::info!(
-                            inspected = summary.inspected,
-                            deleted = summary.deleted,
-                            failed = summary.failed,
-                            "ram_blob orphan-blob GC sweep completed"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "ram_blob orphan-blob GC sweep failed");
-                    }
-                }
-            }
-        });
-    }
     // Before its egress service decides any lockdown, this process applies
     // every bound broker Sandbox's policy again as it now renders it, so a
     // release that changed the rendering refuses no running Sandbox (#6070).
@@ -942,6 +918,41 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     } else {
         (None, None)
     };
+    // Leader-gated R2 orphan-blob GC: only the elected leader sweeps expired or
+    // deleting RAM blobs so concurrent replicas never race R2 deletes or DB
+    // rows, and draining waits for any active pass via `LeaderPass`.
+    if let (Some(store), Some(leadership)) = (ctx.ram_blob_store.clone(), leadership.clone()) {
+        let pool = ctx.pool.clone();
+        let drain_token = drain.begun();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = drain_token.cancelled() => break,
+                    _ = interval.tick() => {
+                        let Some(_pass) = leadership.pass() else {
+                            continue;
+                        };
+                        match store.sweep_orphans(&pool, 50).await {
+                            Ok(summary) if summary.inspected > 0 => {
+                                tracing::info!(
+                                    inspected = summary.inspected,
+                                    deleted = summary.deleted,
+                                    failed = summary.failed,
+                                    "ram_blob orphan-blob GC sweep completed"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::warn!(%error, "ram_blob orphan-blob GC sweep failed");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
     // Temporal worker (#36): runs the EnvironmentWorkflow + PortDnsWorkflow
     // and their activities on the shared handlers.
     let temporal_handle = codewire_orchestration::temporal::spawn_temporal_worker(

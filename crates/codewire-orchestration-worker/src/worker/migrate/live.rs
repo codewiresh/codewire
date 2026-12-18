@@ -287,6 +287,13 @@ pub trait LiveMigrationBackend: Send + Sync {
         Result<(LiveMigrationEnvironmentSnapshot, TargetNodePreflight), LiveMigrationWorkflowError>,
     >;
 
+    /// Stage 3: Deterministic target receive-migration Pod name planned before
+    /// Pod creation so a Stage 3 timeout or failure can always clean up a
+    /// partially created target Pod before disabling dual-primary.
+    fn planned_target_pod_name(&self, env: &LiveMigrationEnvironmentSnapshot) -> String {
+        deterministic_target_pod_name(&env.base.environment_id, env.operation_generation)
+    }
+
     /// Stage 3: Create the VAP-admitted raw Block `receive-migration` target
     /// Pod on `target_node` (via `nodeAffinity`, never `pod.spec.nodeName`)
     /// and wait for host-observed `vm-migrate-record {"event":"listening"}`.
@@ -382,6 +389,39 @@ async fn cleanup_pre_cutover_failure(
         );
     }
 }
+
+/// Deterministic Kubernetes Pod name for a Stage 3 receive-migration target
+/// Pod so Stage 3 failure cleanup never loses track of a partially created Pod.
+pub fn deterministic_target_pod_name(environment_id: &str, operation_generation: u64) -> String {
+    let sanitized: String = environment_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let suffix = format!("-g{operation_generation}");
+    let max_prefix = 63_usize.saturating_sub("cw-mig-".len() + suffix.len());
+    let prefix = sanitized
+        .trim_matches('-')
+        .chars()
+        .take(max_prefix)
+        .collect::<String>();
+    let prefix = prefix.trim_end_matches('-');
+    if prefix.is_empty() {
+        format!("cw-mig-env{suffix}")
+    } else {
+        format!("cw-mig-{prefix}{suffix}")
+    }
+}
+
+/// Bounded retry schedule for Stage 5b `commit_atomic_cutover` after the
+/// target VM has already resumed execution and become authoritative.
+const COMMIT_CUTOVER_MAX_ATTEMPTS: u32 = 3;
+const COMMIT_CUTOVER_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Execute the full 6-stage Phase 2 Cloud Hypervisor live-migration workflow
 /// with fail-closed rollback, split-brain safety, and guaranteed
@@ -527,7 +567,10 @@ pub async fn run_live_migration(
         return Err(err);
     }
 
-    // Stage 3: Create target Pod (`receive-migration`) and wait for mTLS listener ready.
+    // Stage 3: Compute deterministic target Pod name before creating the
+    // target Pod (`receive-migration`) so a Stage 3 timeout or failure never
+    // leaks the target Pod or strands DRBD in dual-primary.
+    let planned_target_pod_name = backend.planned_target_pod_name(&env);
     let target_pod = match backend
         .create_target_receive_pod(&env, &params.target_node)
         .await
@@ -539,7 +582,7 @@ pub async fn run_live_migration(
                 storage_sync,
                 &env,
                 &params.target_node,
-                None,
+                Some(&planned_target_pod_name),
                 true,
             )
             .await;
@@ -648,17 +691,45 @@ pub async fn run_live_migration(
         return Err(err);
     }
 
-    if let Err(detail) = backend.commit_atomic_cutover(&env, &target_pod).await {
+    // Stage 5b: Point of no return has been crossed — the target VM has resumed
+    // and is actively writing to DRBD on `target_node` while the source VMM has
+    // exited. Retry `commit_atomic_cutover` on transient DB errors, and NEVER
+    // call `cleanup_pre_cutover_failure` (which would kill the live authoritative
+    // target Pod and drop its DRBD replica).
+    let mut cutover_err = None;
+    for attempt in 1..=COMMIT_CUTOVER_MAX_ATTEMPTS {
+        match backend.commit_atomic_cutover(&env, &target_pod).await {
+            Ok(()) => {
+                cutover_err = None;
+                break;
+            }
+            Err(detail) => {
+                tracing::warn!(
+                    environment_id = %env.base.environment_id,
+                    target_node = %params.target_node,
+                    target_pod = %target_pod.pod_name,
+                    attempt,
+                    max_attempts = COMMIT_CUTOVER_MAX_ATTEMPTS,
+                    error = %detail,
+                    "post-cutover commit_atomic_cutover failed; retrying without disturbing live target VM"
+                );
+                cutover_err = Some(detail);
+                if attempt < COMMIT_CUTOVER_MAX_ATTEMPTS {
+                    tokio::time::sleep(COMMIT_CUTOVER_RETRY_BACKOFF * attempt).await;
+                }
+            }
+        }
+    }
+    if let Some(detail) = cutover_err {
         let pause_ms = u64::try_from(pause_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        cleanup_pre_cutover_failure(
-            backend,
-            storage_sync,
-            &env,
-            &params.target_node,
-            Some(&target_pod.pod_name),
-            true,
-        )
-        .await;
+        tracing::error!(
+            environment_id = %env.base.environment_id,
+            source_node = %env.base.source_node,
+            target_node = %params.target_node,
+            target_pod = %target_pod.pod_name,
+            error = %detail,
+            "commit_atomic_cutover failed after target VM became authoritative; leaving live target Pod and DRBD replica intact for fail-closed recovery"
+        );
         let err = LiveMigrationWorkflowError::CutoverFailed(detail);
         backend
             .record_audit(&SandboxMigratedAuditEvent {
@@ -666,7 +737,7 @@ pub async fn run_live_migration(
                 source_node: env.base.source_node.clone(),
                 target_node: params.target_node.clone(),
                 pause_duration_ms: pause_ms,
-                outcome: MigrationOutcome::RolledBack,
+                outcome: MigrationOutcome::Aborted,
                 fallback_reason: Some(err.audit_reason()),
                 actor_user_id: params.actor_user_id.clone(),
             })

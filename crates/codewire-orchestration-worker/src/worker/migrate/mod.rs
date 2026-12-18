@@ -72,6 +72,7 @@ struct PreflightEnvRow {
     deletion_requested_at: Option<chrono::DateTime<Utc>>,
     cpu_millicores: i32,
     memory_mb: i32,
+    operation_generation: i64,
 }
 
 /// Execute Phase 1 cross-node migration against live Kubernetes, PostgreSQL,
@@ -80,7 +81,10 @@ pub async fn execute_phase1_migration(
     ctx: &WorkerContext,
     params: &Phase1MigrationParams,
 ) -> Result<MigrationResult, MigrationError> {
-    let backend = Phase1MigrationBackend { ctx };
+    let backend = Phase1MigrationBackend {
+        ctx,
+        fenced_generation: std::sync::atomic::AtomicI64::new(0),
+    };
     let unconfigured = UnconfiguredStorageReplicaSyncClient;
     let storage_sync: &dyn StorageReplicaSyncClient = match ctx.storage_replica_sync.as_deref() {
         Some(client) => client,
@@ -91,6 +95,111 @@ pub async fn execute_phase1_migration(
 
 struct Phase1MigrationBackend<'a> {
     ctx: &'a WorkerContext,
+    fenced_generation: std::sync::atomic::AtomicI64,
+}
+
+pub(crate) async fn has_active_lifecycle_op(
+    pool: &sqlx::PgPool,
+    environment_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"SELECT EXISTS(
+               SELECT 1 FROM environment_restore_operations
+                WHERE environment_id = $1
+                  AND state IN ('pending', 'stopping', 'staging', 'restoring')
+           )
+           OR EXISTS(
+               SELECT 1 FROM environment_checkpoints
+                WHERE environment_id = $1
+                  AND state IN ('capturing', 'deleting')
+           )
+           OR EXISTS(
+               SELECT 1 FROM hosted_snapshots
+                WHERE source_environment_id = $1
+                  AND state = 'capturing'
+           )"#,
+    )
+    .bind(environment_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub(crate) async fn fence_hibernate_transition(
+    pool: &sqlx::PgPool,
+    env_id: &str,
+    expected_state: &str,
+    expected_generation: i64,
+) -> Result<i64, String> {
+    let next_gen: Option<i64> = if expected_state == "suspended" {
+        sqlx::query_scalar(
+            r#"UPDATE environments
+                  SET environment_operation_generation = environment_operation_generation + 1
+                WHERE id = $1
+                  AND state = 'suspended'
+                  AND deletion_requested_at IS NULL
+                  AND environment_operation_generation = $2
+            RETURNING environment_operation_generation"#,
+        )
+        .bind(env_id)
+        .bind(expected_generation)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("fence suspended migration generation: {e}"))?
+    } else {
+        sqlx::query_scalar(
+            r#"UPDATE environments
+                  SET state = 'stopping',
+                      desired_state = 'stopped',
+                      stop_reason = $2,
+                      environment_operation_generation = environment_operation_generation + 1
+                WHERE id = $1
+                  AND state = 'running'
+                  AND deletion_requested_at IS NULL
+                  AND environment_operation_generation = $3
+            RETURNING environment_operation_generation"#,
+        )
+        .bind(env_id)
+        .bind(STOP_REASON_HIBERNATE_MIGRATE)
+        .bind(expected_generation)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("mark environment stopping for migrate hibernate: {e}"))?
+    };
+    next_gen.ok_or_else(|| {
+        format!(
+            "environment {env_id} state or generation changed concurrently (expected state={expected_state}, gen={expected_generation}); aborting migration"
+        )
+    })
+}
+
+pub(crate) async fn fence_restore_transition(
+    pool: &sqlx::PgPool,
+    env_id: &str,
+    allowed_states: &[&str],
+    expected_generation: i64,
+) -> Result<i64, String> {
+    let next_gen: Option<i64> = sqlx::query_scalar(
+        r#"UPDATE environments
+              SET state = 'starting',
+                  desired_state = 'started',
+                  environment_operation_generation = environment_operation_generation + 1
+            WHERE id = $1
+              AND state = ANY($2)
+              AND deletion_requested_at IS NULL
+              AND environment_operation_generation = $3
+        RETURNING environment_operation_generation"#,
+    )
+    .bind(env_id)
+    .bind(allowed_states)
+    .bind(expected_generation)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("mark environment starting for migrate restore: {e}"))?;
+    next_gen.ok_or_else(|| {
+        format!(
+            "environment {env_id} is no longer restorable (state/generation changed or deletion requested; expected gen={expected_generation}); refusing to resurrect"
+        )
+    })
 }
 
 fn node_region(node: &Node) -> Option<String> {
@@ -153,7 +262,8 @@ impl<'a> Phase1MigrationBackend<'a> {
     ) -> Result<(MigrationEnvironmentSnapshot, TargetNodePreflight), MigrationError> {
         let env_row: Option<PreflightEnvRow> = sqlx::query_as(
             r#"SELECT id, runtime_profile, isolation_tier, state, desired_state,
-                      deletion_requested_at, cpu_millicores, memory_mb
+                      deletion_requested_at, cpu_millicores, memory_mb,
+                      environment_operation_generation AS operation_generation
                  FROM environments
                 WHERE id = $1"#,
         )
@@ -249,6 +359,16 @@ impl<'a> Phase1MigrationBackend<'a> {
         let available_cpu_millicores = parse_allocatable_cpu_millicores(&target_node_obj);
         let available_memory_mib = parse_allocatable_mib(&target_node_obj);
 
+        let active_lifecycle_op = has_active_lifecycle_op(&self.ctx.pool, environment_id)
+            .await
+            .map_err(|e| {
+                MigrationError::PreflightInternal(format!("check active lifecycle ops: {e}"))
+            })?;
+        self.fenced_generation.store(
+            env_row.operation_generation,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+
         let env_snapshot = MigrationEnvironmentSnapshot {
             environment_id: env_row.id,
             runtime_profile: env_row.runtime_profile,
@@ -256,7 +376,7 @@ impl<'a> Phase1MigrationBackend<'a> {
             state: env_row.state,
             desired_state: env_row.desired_state,
             deletion_requested: env_row.deletion_requested_at.is_some(),
-            active_lifecycle_op: false,
+            active_lifecycle_op,
             source_node,
             source_region,
             namespace: backend.namespace.clone(),
@@ -280,6 +400,15 @@ impl<'a> Phase1MigrationBackend<'a> {
         env_snap: &MigrationEnvironmentSnapshot,
     ) -> Result<HibernateStageOutcome, String> {
         let env_id = env_snap.environment_id.as_str();
+        let expected_gen = self
+            .fenced_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let next_gen =
+            fence_hibernate_transition(&self.ctx.pool, env_id, &env_snap.state, expected_gen)
+                .await?;
+        self.fenced_generation
+            .store(next_gen, std::sync::atomic::Ordering::SeqCst);
+
         if env_snap.state == "suspended" {
             let stored = hibernate::load_hibernate_state(&self.ctx.pool, env_id)
                 .await
@@ -304,23 +433,6 @@ impl<'a> Phase1MigrationBackend<'a> {
                 vm_restore_generation,
             });
         }
-
-        // Transition running -> stopping with stop_reason = 'hibernate_migrate'
-        // so `direct::stop_direct_environment` arms hibernate with
-        // `hibernate_reason = 'migrate'` and preserves parked interception CA (#7009).
-        sqlx::query(
-            r#"UPDATE environments
-                  SET state = 'stopping',
-                      desired_state = 'stopped',
-                      stop_reason = $2,
-                      updated_at = NOW()
-                WHERE id = $1 AND state = 'running'"#,
-        )
-        .bind(env_id)
-        .bind(STOP_REASON_HIBERNATE_MIGRATE)
-        .execute(&self.ctx.pool)
-        .await
-        .map_err(|e| format!("mark environment stopping for migrate hibernate: {e}"))?;
 
         let env = load_environment(&self.ctx.pool, env_id)
             .await
@@ -357,12 +469,48 @@ impl<'a> Phase1MigrationBackend<'a> {
                     vm_restore_generation: Some(restore_generation),
                 })
             }
-            hibernate::StartRestorePlan::ExpiredFallback { reason } => Err(format!(
-                "source hibernate fell back ({reason}); aborting cross-node migration"
-            )),
-            hibernate::StartRestorePlan::ColdStart => Err(
-                "source Pod stopped without host-observed vm-hibernate-record; aborting cross-node migration".to_owned(),
-            ),
+            hibernate::StartRestorePlan::ExpiredFallback { reason } => {
+                if let Err(restart_err) = self
+                    .restore_on_node_inner(
+                        env_snap,
+                        &env_snap.source_node,
+                        None,
+                        &["stopped", "suspended"],
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        environment_id = env_id,
+                        source_node = %env_snap.source_node,
+                        error = %restart_err,
+                        "failed to restart source Sandbox after hibernate fallback during migration"
+                    );
+                }
+                Err(format!(
+                    "source hibernate fell back ({reason}); aborting cross-node migration"
+                ))
+            }
+            hibernate::StartRestorePlan::ColdStart => {
+                if let Err(restart_err) = self
+                    .restore_on_node_inner(
+                        env_snap,
+                        &env_snap.source_node,
+                        None,
+                        &["stopped", "suspended"],
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        environment_id = env_id,
+                        source_node = %env_snap.source_node,
+                        error = %restart_err,
+                        "failed to restart source Sandbox after cold-start hibernate fallback during migration"
+                    );
+                }
+                Err(
+                    "source Pod stopped without host-observed vm-hibernate-record; aborting cross-node migration".to_owned(),
+                )
+            }
         }
     }
 
@@ -371,19 +519,16 @@ impl<'a> Phase1MigrationBackend<'a> {
         env_snap: &MigrationEnvironmentSnapshot,
         node_name: &str,
         vm_restore_generation: Option<u64>,
+        allowed_states: &[&str],
     ) -> Result<(), String> {
         let env_id = env_snap.environment_id.as_str();
-        sqlx::query(
-            r#"UPDATE environments
-                  SET state = 'starting',
-                      desired_state = 'running',
-                      updated_at = NOW()
-                WHERE id = $1"#,
-        )
-        .bind(env_id)
-        .execute(&self.ctx.pool)
-        .await
-        .map_err(|e| format!("mark environment starting on {node_name}: {e}"))?;
+        let expected_gen = self
+            .fenced_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let next_gen =
+            fence_restore_transition(&self.ctx.pool, env_id, allowed_states, expected_gen).await?;
+        self.fenced_generation
+            .store(next_gen, std::sync::atomic::Ordering::SeqCst);
 
         let env = load_environment(&self.ctx.pool, env_id)
             .await
@@ -482,8 +627,13 @@ impl<'a> Phase1MigrationBackend<'a> {
         }
 
         // Recover on the untouched UpToDate source replica.
-        self.restore_on_node_inner(env_snap, &env_snap.source_node, vm_restore_generation)
-            .await
+        self.restore_on_node_inner(
+            env_snap,
+            &env_snap.source_node,
+            vm_restore_generation,
+            &["starting", "stopped", "suspended"],
+        )
+        .await
     }
 }
 
@@ -512,7 +662,12 @@ impl MigrationBackend for Phase1MigrationBackend<'_> {
         target_node: &'a str,
         vm_restore_generation: Option<u64>,
     ) -> storage_sync::BoxFuture<'a, Result<(), String>> {
-        Box::pin(self.restore_on_node_inner(env, target_node, vm_restore_generation))
+        Box::pin(self.restore_on_node_inner(
+            env,
+            target_node,
+            vm_restore_generation,
+            &["stopped", "suspended"],
+        ))
     }
 
     fn rollback_failed_target<'a>(
@@ -572,12 +727,15 @@ impl LiveMigrationWorkerBackend<'_> {
         target_node_name: &str,
     ) -> Result<(LiveMigrationEnvironmentSnapshot, TargetNodePreflight), LiveMigrationWorkflowError>
     {
-        let base_backend = Phase1MigrationBackend { ctx: self.ctx };
+        let base_backend = Phase1MigrationBackend {
+            ctx: self.ctx,
+            fenced_generation: std::sync::atomic::AtomicI64::new(0),
+        };
         let (base, target) = base_backend
             .load_preflight_inner(environment_id, target_node_name)
             .await?;
         let extra: LiveLayoutGenRow = sqlx::query_as(
-            r#"SELECT storage_layout, operation_generation
+            r#"SELECT storage_layout, environment_operation_generation AS operation_generation
                  FROM environments
                 WHERE id = $1"#,
         )

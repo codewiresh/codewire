@@ -1242,10 +1242,15 @@ fn standard_block_storage_layout_renders_raw_block_rwx_pvc_and_direct_device() {
     assert!(
         volumes.iter().any(|v| {
             v["name"] == "runtime-state"
-                && v["emptyDir"]["medium"] == "Memory"
-                && v["emptyDir"]["sizeLimit"] == "64Mi"
+                && v["emptyDir"].get("medium").is_none()
+                && v["emptyDir"]["sizeLimit"] == "8704Mi"
         }),
-        "runtime-state memory emptyDir must be declared"
+        "runtime-state disk-backed emptyDir sized to memory_mib + 512Mi must be declared: {volumes:?}"
+    );
+    assert_eq!(
+        ws["resources"]["limits"]["ephemeral-storage"],
+        json!("9728Mi"),
+        "block Pod ephemeral-storage limit must cover disk-backed /state emptyDir"
     );
     let vars = env(&rendered);
     assert_eq!(

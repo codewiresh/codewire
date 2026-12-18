@@ -432,7 +432,21 @@ fn rollout_family_identity(template_spec: &Value, runtime_profile: &str, epoch: 
         list.iter()
             .any(|c| c.get("name").and_then(Value::as_str) == Some("dind"))
     });
-    let limits = workspace.and_then(|c| c.pointer("/resources/limits"));
+    let limits = workspace
+        .and_then(|c| c.pointer("/resources/limits"))
+        .map(|val| {
+            if runtime_profile == RUNTIME_PROFILE_STANDARD
+                && let Some(obj) = val.as_object()
+            {
+                let mut filtered = obj.clone();
+                // On `standard`, Block layout scales `ephemeral-storage` limit
+                // to cover the disk-backed `/state` emptyDir for VM RAM dumps.
+                filtered.remove("ephemeral-storage");
+                Value::Object(filtered)
+            } else {
+                val.clone()
+            }
+        });
     let env_val = |name: &str| -> Option<&str> {
         workspace?
             .get("env")?
@@ -562,6 +576,12 @@ fn normalize_spec_for_rollout_family(template_spec: &Value, runtime_profile: &st
                         requests.remove("memory");
                     }
                     if is_standard {
+                        if let Some(limits) = container
+                            .pointer_mut("/resources/limits")
+                            .and_then(Value::as_object_mut)
+                        {
+                            limits.remove("ephemeral-storage");
+                        }
                         if let Some(mounts) = container
                             .get_mut("volumeMounts")
                             .and_then(Value::as_array_mut)

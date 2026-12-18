@@ -238,10 +238,25 @@ async fn orphan_blob_gc_sweeps_expired_deleting_and_missing_env_blobs() -> anyho
                 .await?;
         assert!(mark_ram_blob_ready(pool, active_id, 2048, 2000).await?);
 
-        // 1. Expired aborted upload
+        // 1. Expired aborted upload past the 5-minute GC grace buffer
         let expired_key = RamBlobObjectKey::new("org-gc", "env-live", Uuid::new_v4(), 2)?;
-        register_ram_blob_upload(pool, &expired_key, "vault:v1:expired", now - chrono::Duration::seconds(5))
-            .await?;
+        register_ram_blob_upload(
+            pool,
+            &expired_key,
+            "vault:v1:expired",
+            now - chrono::Duration::minutes(6),
+        )
+        .await?;
+
+        // 1b. Recently expired upload still inside the 5-minute grace buffer (must NOT be swept)
+        let grace_key = RamBlobObjectKey::new("org-gc", "env-live", Uuid::new_v4(), 5)?;
+        register_ram_blob_upload(
+            pool,
+            &grace_key,
+            "vault:v1:in-grace",
+            now - chrono::Duration::seconds(5),
+        )
+        .await?;
 
         // 2. Explicitly marked deleting checkpoint
         let del_ckpt = Uuid::new_v4();
@@ -252,12 +267,52 @@ async fn orphan_blob_gc_sweeps_expired_deleting_and_missing_env_blobs() -> anyho
         assert!(mark_ram_blob_ready(pool, deleting_id, 4096, 4000).await?);
         assert_eq!(mark_checkpoint_ram_blobs_deleting(pool, "org-gc", "env-live", del_ckpt).await?, 1);
 
-        // 3. Blob whose environment no longer exists
+        // 3. Blob whose environment no longer exists and is not referenced by a snapshot
         let orphan_env_key = RamBlobObjectKey::new("org-gc", "env-gone", Uuid::new_v4(), 1)?;
         let orphan_env_id =
             register_ram_blob_upload(pool, &orphan_env_key, "vault:v1:orphan", now + chrono::Duration::minutes(10))
                 .await?;
         assert!(mark_ram_blob_ready(pool, orphan_env_id, 1024, 1000).await?);
+
+        // 4. Hosted snapshot RAM blob whose source environment was deleted (must NOT be swept)
+        let snap_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO hosted_snapshots (id, org_id, created_by, source_environment_id, name, state) \
+             VALUES ($1, 'org-gc', 'u-gc', 'env-gone', 'kept-snap', 'ready')",
+        )
+        .bind(snap_id.to_string())
+        .execute(pool)
+        .await?;
+        let snap_key = RamBlobObjectKey::new("org-gc", "env-gone", snap_id, 1)?;
+        let snap_blob_id = register_ram_blob_upload_with_purpose(
+            pool,
+            &snap_key,
+            RamBlobPurpose::Snapshot,
+            "vault:v1:snap",
+            now + chrono::Duration::minutes(10),
+        )
+        .await?;
+        assert!(mark_ram_blob_ready(pool, snap_blob_id, 4096, 4000).await?);
+
+        // 5. Hosted snapshot RAM blob on live env (must survive mark_environment_ram_blobs_deleting)
+        let live_snap_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO hosted_snapshots (id, org_id, created_by, source_environment_id, name, state) \
+             VALUES ($1, 'org-gc', 'u-gc', 'env-live', 'live-snap', 'ready')",
+        )
+        .bind(live_snap_id.to_string())
+        .execute(pool)
+        .await?;
+        let live_snap_key = RamBlobObjectKey::new("org-gc", "env-live", live_snap_id, 6)?;
+        let live_snap_blob_id = register_ram_blob_upload_with_purpose(
+            pool,
+            &live_snap_key,
+            RamBlobPurpose::Snapshot,
+            "vault:v1:live-snap",
+            now + chrono::Duration::minutes(10),
+        )
+        .await?;
+        assert!(mark_ram_blob_ready(pool, live_snap_blob_id, 4096, 4000).await?);
 
         let deleter = SpyDeleter::default();
         let summary = sweep_orphan_ram_blobs(pool, &deleter, 50).await?;
@@ -275,20 +330,28 @@ async fn orphan_blob_gc_sweeps_expired_deleting_and_missing_env_blobs() -> anyho
         assert!(deleted_keys.contains(&deleting_key.as_str().to_owned()));
         assert!(deleted_keys.contains(&orphan_env_key.as_str().to_owned()));
         assert!(!deleted_keys.contains(&active_key.as_str().to_owned()));
+        assert!(!deleted_keys.contains(&grace_key.as_str().to_owned()));
+        assert!(!deleted_keys.contains(&snap_key.as_str().to_owned()));
+        assert!(!deleted_keys.contains(&live_snap_key.as_str().to_owned()));
 
-        // Active blob remains intact until environment deletion marks it deleting.
+        // Active hibernate blob, grace-period upload, and both snapshot blobs remain intact.
         let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkpoint_ram_blobs")
             .fetch_one(pool)
             .await?;
-        assert_eq!(remaining, 1);
+        assert_eq!(remaining, 4);
 
-        assert_eq!(mark_environment_ram_blobs_deleting(pool, "org-gc", "env-live").await?, 1);
+        // Deleting env-live marks only its non-snapshot blobs (active + grace = 2),
+        // preserving live_snap_blob_id.
+        assert_eq!(
+            mark_environment_ram_blobs_deleting(pool, "org-gc", "env-live").await?,
+            2
+        );
         let second = sweep_orphan_ram_blobs(pool, &deleter, 50).await?;
-        assert_eq!(second.deleted, 1);
+        assert_eq!(second.deleted, 2);
         let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkpoint_ram_blobs")
             .fetch_one(pool)
             .await?;
-        assert_eq!(remaining, 0);
+        assert_eq!(remaining, 2);
         Ok(())
     }
     .await;
@@ -343,4 +406,60 @@ fn ram_blob_env_configs_allow_unset_refuse_partial_and_accept_valid() {
     .unwrap();
     assert_eq!(transit.key_name, DEFAULT_RAM_BLOB_TRANSIT_KEY);
     assert_eq!(transit.transit_mount, "codewire-tenant-test");
+}
+
+#[tokio::test]
+async fn presigner_prepare_multipart_upload_signs_parts_complete_and_abort_urls() {
+    let app = Router::new().fallback(|req: Request| async move {
+        assert_eq!(req.method(), axum::http::Method::POST);
+        assert!(
+            req.uri().query().unwrap_or_default().contains("uploads"),
+            "CreateMultipartUpload must include ?uploads query"
+        );
+        (
+            axum::http::StatusCode::OK,
+            "<InitiateMultipartUploadResult><UploadId>upload-xyz-123</UploadId></InitiateMultipartUploadResult>",
+        )
+            .into_response()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = RamBlobR2Config {
+        endpoint: format!("http://{addr}"),
+        bucket: "codewire-ram-blobs-test".to_owned(),
+        region: "auto".to_owned(),
+        access_key_id: "AKIAEXAMPLE0000000000".to_owned(),
+        secret_access_key: Zeroizing::new("secret-test-key".to_owned()),
+    };
+    let presigner = RamBlobPresigner::new(cfg).expect("presigner");
+    let key = RamBlobObjectKey::new("org-1", "env-1", Uuid::new_v4(), 7).expect("key");
+    let grant = presigner
+        .prepare_multipart_upload(&key, 3, DEFAULT_MULTIPART_PART_BYTES, DEFAULT_PRESIGN_TTL)
+        .await
+        .expect("multipart grant");
+    assert_eq!(grant.upload_id, "upload-xyz-123");
+    assert_eq!(grant.part_urls.len(), 3);
+    for (idx, u) in grant.part_urls.iter().enumerate() {
+        let q = u.query().unwrap_or_default();
+        assert!(q.contains(&format!("partNumber={}", idx + 1)));
+        assert!(q.contains("uploadId=upload-xyz-123"));
+        assert!(q.contains("X-Amz-Signature="));
+    }
+    let complete_q = grant.complete_url.query().unwrap_or_default();
+    assert!(complete_q.contains("uploadId=upload-xyz-123"));
+    assert!(complete_q.contains("X-Amz-Signature="));
+    let abort_q = grant
+        .abort_url
+        .as_ref()
+        .expect("abort_url")
+        .query()
+        .unwrap_or_default();
+    assert!(abort_q.contains("uploadId=upload-xyz-123"));
+    assert!(abort_q.contains("X-Amz-Signature="));
+
+    server.abort();
 }

@@ -2198,6 +2198,9 @@ if [ "$event_selected" = false ]; then
       crates/codewire-orchestration/src/api/platform_agents/journal.rs|\
       crates/codewire-orchestration/src/connect/mesh_authorization.rs|\
       crates/codewire-orchestration-worker/src/worker/lifecycle.rs|\
+      crates/codewire-orchestration-worker/src/worker/lifecycle/hibernate.rs|\
+      crates/codewire-orchestration-worker/src/worker/migrate/mod.rs|\
+      crates/codewire-orchestration-worker/src/worker/migrate/tests.rs|\
       crates/codewire-orchestration-worker/src/worker/setup/post_start.rs|\
       crates/codewire-orchestration-worker/src/worker/setup/post_start_tests.rs|\
       crates/codewire-orchestration-core/src/workspace_binding/store.rs|\

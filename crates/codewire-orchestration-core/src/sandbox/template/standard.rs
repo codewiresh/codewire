@@ -987,6 +987,17 @@ pub(super) fn validate(opts: &TemplateOpts) -> anyhow::Result<()> {
 /// well below available RAM and `maxPods`. The 8 GiB limit stays intact.
 const STANDARD_EPHEMERAL_STORAGE_REQUEST: &str = "512Mi";
 
+/// Extra headroom above VM RAM for `/state` on raw Block Pods so Cloud
+/// Hypervisor can stage `memory-ranges`, `config.json`, `state.json`, and
+/// runtime metadata on disk without hitting ENOSPC.
+const STANDARD_BLOCK_STATE_OVERHEAD_MIB: i64 = 512;
+
+fn block_state_size_limit_mib(memory_mib: i64) -> i64 {
+    memory_mib
+        .max(0)
+        .saturating_add(STANDARD_BLOCK_STATE_OVERHEAD_MIB)
+}
+
 /// The one container and its Pod. The container's requests are the user's
 /// size, as on the other profiles, because billing reads them; its limits add
 /// the VM process and the runtime beside the guest.
@@ -1004,6 +1015,14 @@ pub(super) fn pod_spec(
     );
     let image_mode = runtime.image_mode(&opts.image);
     let block_layout = opts.standard_storage_layout == StandardStorageLayout::Block;
+    let block_state_limit_mib = block_state_size_limit_mib(opts.memory_mib);
+    let ephemeral_storage_limit = if block_layout {
+        let base_mib = WORKSPACE_EPHEMERAL_STORAGE_GI.saturating_mul(1024);
+        let needed_mib = block_state_limit_mib.saturating_add(1024);
+        format!("{}Mi", base_mib.max(needed_mib))
+    } else {
+        format!("{WORKSPACE_EPHEMERAL_STORAGE_GI}Gi")
+    };
     let state_volume_name = if block_layout {
         STANDARD_RUNTIME_STATE_VOLUME
     } else {
@@ -1036,7 +1055,7 @@ pub(super) fn pod_spec(
             "limits": {
                 "cpu": sizing.cpu_limit,
                 "memory": sizing.memory_limit,
-                "ephemeral-storage": format!("{WORKSPACE_EPHEMERAL_STORAGE_GI}Gi"),
+                "ephemeral-storage": ephemeral_storage_limit,
                 KVM_DEVICE_RESOURCE: "1",
             },
         },
@@ -1064,7 +1083,7 @@ pub(super) fn pod_spec(
     if block_layout {
         volumes.push(json!({
             "name": STANDARD_RUNTIME_STATE_VOLUME,
-            "emptyDir": { "medium": "Memory", "sizeLimit": "64Mi" },
+            "emptyDir": { "sizeLimit": format!("{block_state_limit_mib}Mi") },
         }));
     }
     identity::mount_identity(opts, &mut ws, &mut volumes, hosted_egress::mount_identity);
