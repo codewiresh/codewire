@@ -51,10 +51,11 @@ use crate::sandbox::direct_pool::{
     },
 };
 use crate::sandbox::host_keys::RecordedHostKeys;
+use crate::sandbox::runtime_config::WARM_POOL_PRELOAD_BROWSER;
 use crate::sandbox::template::render_sandbox_template;
 use crate::sandbox::warm_pool::{
-    configured_rollout_epoch, pool_revision, pool_rollout_family, previous_pool_rollout_family,
-    shape_label,
+    RolloutFamilyKey, configured_rollout_epoch, pool_revision, pool_rollout_family,
+    previous_pool_rollout_family, shape_label,
 };
 use crate::start_metrics::StartProfile;
 use crate::start_metrics::{CreateMilestone, StartPath, StartStage};
@@ -149,8 +150,13 @@ pub fn match_direct_warm_pool(
             }
             let runtime_profile = own_opts.runtime_profile_spec().profile;
             let epoch = configured_rollout_epoch();
-            let rollout_family =
-                pool_rollout_family(&desired.objects.template["spec"], &runtime_profile, &epoch);
+            let rollout_family = pool_rollout_family(&RolloutFamilyKey {
+                shape: wanted.configured.shape,
+                runtime_profile: &runtime_profile,
+                preload: wanted.prewarm_browser.then_some(WARM_POOL_PRELOAD_BROWSER),
+                seeded_image_ref: None,
+                security_epoch: &epoch,
+            });
             let previous_rollout_family = previous_pool_rollout_family(
                 &desired.objects.template["spec"],
                 &runtime_profile,
@@ -240,11 +246,13 @@ fn match_seeded_oci_direct_warm_pool(
         return None;
     }
     let epoch = configured_rollout_epoch();
-    let rollout_family = pool_rollout_family(
-        &desired.objects.template["spec"],
-        RUNTIME_PROFILE_STANDARD,
-        &epoch,
-    );
+    let rollout_family = pool_rollout_family(&RolloutFamilyKey {
+        shape: primary_shape,
+        runtime_profile: RUNTIME_PROFILE_STANDARD,
+        preload: None,
+        seeded_image_ref: Some(canonical.as_str()),
+        security_epoch: &epoch,
+    });
     let previous_rollout_family = previous_pool_rollout_family(
         &desired.objects.template["spec"],
         RUNTIME_PROFILE_STANDARD,
@@ -301,11 +309,13 @@ pub fn configured_browser_prewarm_pool(
     let render_cfg = KubernetesRenderConfig::from(cfg);
     let desired = warm_pools::render_pool(&render_cfg, namespace, &wanted).ok()?;
     let epoch = configured_rollout_epoch();
-    let rollout_family = pool_rollout_family(
-        &desired.objects.template["spec"],
-        crate::sandbox::template::RUNTIME_PROFILE_STANDARD,
-        &epoch,
-    );
+    let rollout_family = pool_rollout_family(&RolloutFamilyKey {
+        shape: wanted.configured.shape,
+        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD,
+        preload: Some(WARM_POOL_PRELOAD_BROWSER),
+        seeded_image_ref: None,
+        security_epoch: &epoch,
+    });
     let previous_rollout_family = previous_pool_rollout_family(
         &desired.objects.template["spec"],
         crate::sandbox::template::RUNTIME_PROFILE_STANDARD,

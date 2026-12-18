@@ -42,7 +42,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::template::{
-    RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_STANDARD, TemplateOpts, render_sandbox_template,
+    RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_STANDARD, TemplateOpts,
+    WORKSPACE_EPHEMERAL_STORAGE_GI, render_sandbox_template,
 };
 use super::{EXTENSIONS_API_VERSION, LABEL_TYPE};
 
@@ -339,31 +340,60 @@ pub fn configured_rollout_epoch() -> String {
         .unwrap_or_else(|| DEFAULT_WARM_POOL_ROLLOUT_EPOCH.to_owned())
 }
 
-/// Stable compatibility family hash for a rendered SandboxTemplate spec
-/// (#7979): hashes only semantic compatibility invariants (`epoch`,
-/// `runtime_profile`, `runtimeClassName`, egress mode, guest CPU/memory/disk
-/// sizing, `prewarm_browser`, DinD presence, and image identity) so routine
-/// releases (image tag/digest bumps, scheduling metadata, probes, annotations,
-/// sharing ratios, storage layout cutover, or new tuning env vars) never rotate
-/// `rollout_family` and always rotate via surge-before-drain.
+/// Domain separation for [`pool_rollout_family`]'s explicit compatibility key.
+const ROLLOUT_FAMILY_EXPLICIT_SCHEMA: &str = "codewire.sh/warm-pool/rollout-family/explicit-v1";
+
+/// Explicit compatibility key for warm-pool N-1 surge-before-drain rollouts
+/// (#7979).
+///
+/// Keyed solely on explicit compatibility-defining inputs instead of hashing
+/// the rendered Pod spec, so non-breaking Pod spec edits (image tags/digests,
+/// scheduling metadata, annotations, probes, storage layout cutover, or tuning
+/// env vars) never rotate `rollout_family`. Bump `security_epoch` only for
+/// isolation- or security-breaking changes that must force replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RolloutFamilyKey<'a> {
+    pub shape: WorkspaceShape,
+    pub runtime_profile: &'a str,
+    pub preload: Option<&'a str>,
+    pub seeded_image_ref: Option<&'a str>,
+    pub security_epoch: &'a str,
+}
+
+/// Stable compatibility family hash for a warm pool (#7979): SHA-256 of the
+/// explicit [`RolloutFamilyKey`] tuple `(shape, runtime_profile, preload,
+/// seeded_image_ref, security_epoch)`.
 ///
 /// Returns `""` (exact `pool_revision` only, no rollout fallback) for
-/// `confidential` profiles or when `epoch` is empty / `"strict"` / `"off"`.
-pub fn pool_rollout_family(template_spec: &Value, runtime_profile: &str, epoch: &str) -> String {
-    let epoch = epoch.trim();
-    if rollout_family_disabled(runtime_profile, epoch) {
+/// `confidential` profiles or when `security_epoch` is empty / `"strict"` /
+/// `"off"`.
+pub fn pool_rollout_family(key: &RolloutFamilyKey<'_>) -> String {
+    let security_epoch = key.security_epoch.trim();
+    if rollout_family_disabled(key.runtime_profile, security_epoch) {
         return String::new();
     }
-    let identity = rollout_family_identity(template_spec, runtime_profile, epoch);
+    let preload = key.preload.map(str::trim).filter(|v| !v.is_empty());
+    let seeded_image_ref = key
+        .seeded_image_ref
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let payload = serde_json::json!({
+        "schema": ROLLOUT_FAMILY_EXPLICIT_SCHEMA,
+        "shape": shape_label(key.shape),
+        "runtime_profile": key.runtime_profile,
+        "preload": preload,
+        "seeded_image_ref": seeded_image_ref,
+        "security_epoch": security_epoch,
+    });
     hex(&Sha256::digest(
-        serde_json::to_vec(&identity).expect("rollout family identity serializes"),
+        serde_json::to_vec(&payload).expect("explicit rollout family key serializes"),
     ))
 }
 
-/// Previous-generation compatibility family hash (normalized-spec SHA-256)
-/// retained so a cluster upgrading from older `rollout_family` hashes keeps
-/// existing Ready slots leasable and drains them 1-for-1 via surge-before-drain
-/// instead of emptying warm pools on rollout (#7979).
+/// Legacy `v0.4.98` normalized-spec compatibility family hash retained for the
+/// transition release so existing Ready slots written before explicit
+/// [`RolloutFamilyKey`] remain claimable and rotate 1-for-1 via
+/// surge-before-drain instead of draining warm pools to zero on rollout (#7979).
 ///
 /// Returns `""` whenever [`pool_rollout_family`] is disabled (`confidential`,
 /// empty, `"strict"`, or `"off"`).
@@ -376,7 +406,7 @@ pub fn previous_pool_rollout_family(
     if rollout_family_disabled(runtime_profile, epoch) {
         return String::new();
     }
-    let normalized = normalize_spec_for_rollout_family(template_spec, runtime_profile);
+    let normalized = normalize_spec_for_v0498_rollout_family(template_spec, runtime_profile);
     let payload = serde_json::json!({
         "epoch": epoch,
         "spec": normalized,
@@ -387,7 +417,7 @@ pub fn previous_pool_rollout_family(
 }
 
 fn rollout_family_disabled(runtime_profile: &str, epoch: &str) -> bool {
-    runtime_profile == "confidential"
+    runtime_profile == RUNTIME_PROFILE_CONFIDENTIAL
         || epoch.is_empty()
         || epoch.eq_ignore_ascii_case("strict")
         || epoch.eq_ignore_ascii_case("off")
@@ -404,121 +434,11 @@ fn strip_image_digest(image: &str) -> &str {
     }
 }
 
-fn strip_image_tag_and_digest(image: &str) -> &str {
-    let without_digest = strip_image_digest(image);
-    let last_slash = without_digest.rfind('/').unwrap_or(0);
-    match without_digest[last_slash..].find(':') {
-        Some(rel_colon) => &without_digest[..last_slash + rel_colon],
-        None => without_digest,
-    }
-}
-
-fn rollout_family_identity(template_spec: &Value, runtime_profile: &str, epoch: &str) -> Value {
-    let pod_spec = template_spec.pointer("/podTemplate/spec");
-    let runtime_class = pod_spec
-        .and_then(|s| s.get("runtimeClassName"))
-        .and_then(Value::as_str);
-    let egress = template_spec
-        .pointer("/podTemplate/metadata/labels/codewire.sh~1egress")
-        .and_then(Value::as_str);
-    let containers = pod_spec
-        .and_then(|s| s.get("containers"))
-        .and_then(Value::as_array);
-    let workspace = containers.and_then(|list| {
-        list.iter()
-            .find(|c| c.get("name").and_then(Value::as_str) == Some("workspace"))
-    });
-    let has_dind = containers.is_some_and(|list| {
-        list.iter()
-            .any(|c| c.get("name").and_then(Value::as_str) == Some("dind"))
-    });
-    let limits = workspace
-        .and_then(|c| c.pointer("/resources/limits"))
-        .map(|val| {
-            if runtime_profile == RUNTIME_PROFILE_STANDARD
-                && let Some(obj) = val.as_object()
-            {
-                let mut filtered = obj.clone();
-                // On `standard`, Block layout scales `ephemeral-storage` limit
-                // to cover the disk-backed `/state` emptyDir for VM RAM dumps.
-                filtered.remove("ephemeral-storage");
-                Value::Object(filtered)
-            } else {
-                val.clone()
-            }
-        });
-    let env_val = |name: &str| -> Option<&str> {
-        workspace?
-            .get("env")?
-            .as_array()?
-            .iter()
-            .find(|e| e.get("name").and_then(Value::as_str) == Some(name))?
-            .get("value")?
-            .as_str()
-    };
-
-    let vm_vcpus = env_val("CODEWIRE_VM_VCPUS");
-    let vm_memory_mib = env_val("CODEWIRE_VM_MEMORY_MIB");
-    let vm_state_disk_mib = env_val("CODEWIRE_VM_STATE_DISK_MIB");
-    let vm_root_disk_mib = env_val("CODEWIRE_VM_ROOT_DISK_MIB");
-    let vm_docker_disk_mib = env_val("CODEWIRE_VM_DOCKER_DISK_MIB");
-    let vm_egress_mode = env_val("CODEWIRE_VM_EGRESS_MODE");
-    let has_vm_disk_sizing =
-        vm_state_disk_mib.is_some() || vm_root_disk_mib.is_some() || vm_docker_disk_mib.is_some();
-
-    let workspace_storage = if runtime_profile == RUNTIME_PROFILE_STANDARD && has_vm_disk_sizing {
-        // On `standard`, guest disk sizing is pinned in `CODEWIRE_VM_*_DISK_MIB`
-        // while PVC storage requests vary across Filesystem <-> Block layout.
-        None
-    } else {
-        template_spec
-            .get("volumeClaimTemplates")
-            .and_then(Value::as_array)
-            .and_then(|vcts| {
-                vcts.iter().find(|vct| {
-                    vct.pointer("/metadata/name").and_then(Value::as_str) == Some("workspace")
-                })
-            })
-            .and_then(|vct| vct.pointer("/spec/resources/requests/storage"))
-            .and_then(Value::as_str)
-    };
-
-    let prewarm_browser = env_val("CODEWIRE_PREWARM_BROWSER") == Some("true");
-    let image_source = env_val("CODEWIRE_IMAGE_SOURCE");
-    let workspace_image = if image_source == Some("oci-pull") {
-        env_val(POD_RUNTIME_WORKSPACE_IMAGE_ENV).map(str::to_owned)
-    } else {
-        env_val(POD_RUNTIME_WORKSPACE_IMAGE_ENV)
-            .or_else(|| {
-                workspace
-                    .and_then(|c| c.get("image"))
-                    .and_then(Value::as_str)
-            })
-            .map(|img| strip_image_tag_and_digest(img).to_owned())
-    };
-
-    serde_json::json!({
-        "schema": "v2",
-        "epoch": epoch,
-        "runtime_profile": runtime_profile,
-        "runtime_class": runtime_class,
-        "egress": egress,
-        "limits": limits,
-        "vm_vcpus": vm_vcpus,
-        "vm_memory_mib": vm_memory_mib,
-        "vm_state_disk_mib": vm_state_disk_mib,
-        "vm_root_disk_mib": vm_root_disk_mib,
-        "vm_docker_disk_mib": vm_docker_disk_mib,
-        "vm_egress_mode": vm_egress_mode,
-        "workspace_storage": workspace_storage,
-        "prewarm_browser": prewarm_browser,
-        "has_dind": has_dind,
-        "image_source": image_source,
-        "workspace_image": workspace_image,
-    })
-}
-
-fn normalize_spec_for_rollout_family(template_spec: &Value, runtime_profile: &str) -> Value {
+/// Produces the exact normalized Pod spec hashed by `v0.4.98`'s
+/// `pool_rollout_family` so live `v0.4.98` Ready slots match
+/// `previous_pool_rollout_family` during the transition release, including
+/// across a `Filesystem` -> `Block` cutover.
+fn normalize_spec_for_v0498_rollout_family(template_spec: &Value, runtime_profile: &str) -> Value {
     let mut spec = without_revision_marker(template_spec);
     let is_standard = runtime_profile == RUNTIME_PROFILE_STANDARD;
 
@@ -576,11 +496,18 @@ fn normalize_spec_for_rollout_family(template_spec: &Value, runtime_profile: &st
                         requests.remove("memory");
                     }
                     if is_standard {
+                        // v0.4.98 always rendered `ephemeral-storage: "8Gi"` on
+                        // `standard` Pods and retained it in the legacy hash;
+                        // canonicalize Block-scaled limits back to `"8Gi"`.
                         if let Some(limits) = container
                             .pointer_mut("/resources/limits")
                             .and_then(Value::as_object_mut)
+                            && limits.contains_key("ephemeral-storage")
                         {
-                            limits.remove("ephemeral-storage");
+                            limits.insert(
+                                "ephemeral-storage".to_owned(),
+                                Value::String(format!("{WORKSPACE_EPHEMERAL_STORAGE_GI}Gi")),
+                            );
                         }
                         if let Some(mounts) = container
                             .get_mut("volumeMounts")
@@ -661,13 +588,13 @@ fn normalize_spec_for_rollout_family(template_spec: &Value, runtime_profile: &st
     // or tuning e.g. `priorityClassName` rotates slots via #7979 surge-before-drain
     // instead of draining every warm pool at once.
     if let Some(pod_obj) = pod_spec.as_object_mut() {
-        // Filesystem-layout standard Pods set `hostUsers: false` while raw
-        // Block standard Pods omit `hostUsers` (Kubernetes forbids
-        // `volumeDevices` under `hostUsers: false`, #8023). Normalize only the
-        // `false` value so Filesystem <-> Block cutovers keep the same
-        // `rollout_family` for surge-before-drain.
-        if is_standard && pod_obj.get("hostUsers") == Some(&Value::Bool(false)) {
-            pod_obj.remove("hostUsers");
+        // v0.4.98 always rendered `hostUsers: false` on `standard` Pods and
+        // retained it in the legacy hash; restore `false` when omitted on raw
+        // Block Pods (#8023) so v0.4.98 Ready slots still match across cutover.
+        if is_standard {
+            pod_obj
+                .entry("hostUsers".to_owned())
+                .or_insert(Value::Bool(false));
         }
         for field in [
             "priorityClassName",

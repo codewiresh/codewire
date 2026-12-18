@@ -1059,167 +1059,271 @@ fn the_admission_policy_admits_every_rendered_egress_rule() {
     }
 }
 
+/// Verbatim `v0.4.98` normalized-spec `pool_rollout_family` hash, frozen here
+/// to prove that `previous_pool_rollout_family` produces the exact SHA-256
+/// stored in live `v0.4.98` Production `warm_pool_slots.rollout_family` rows.
+fn v0498_pool_rollout_family(template_spec: &Value, runtime_profile: &str, epoch: &str) -> String {
+    let mut spec = without_revision_marker(template_spec);
+    let is_standard = runtime_profile == RUNTIME_PROFILE_STANDARD;
+
+    if is_standard
+        && let Some(vcts) = spec
+            .get_mut("volumeClaimTemplates")
+            .and_then(Value::as_array_mut)
+    {
+        for vct in vcts {
+            if vct.pointer("/metadata/name").and_then(Value::as_str) == Some("workspace")
+                && let Some(vct_spec) = vct.get_mut("spec").and_then(Value::as_object_mut)
+            {
+                vct_spec.remove("accessModes");
+                vct_spec.remove("volumeMode");
+                vct_spec.remove("storageClassName");
+                if let Some(requests) = vct_spec
+                    .get_mut("resources")
+                    .and_then(|r| r.get_mut("requests"))
+                    .and_then(Value::as_object_mut)
+                {
+                    requests.remove("storage");
+                }
+            }
+        }
+    }
+
+    if let Some(pod_spec) = spec.pointer_mut("/podTemplate/spec") {
+        for field in ["containers", "initContainers"] {
+            if let Some(containers) = pod_spec.get_mut(field).and_then(Value::as_array_mut) {
+                for container in containers {
+                    if let Some(img) = container.get("image").and_then(Value::as_str) {
+                        container["image"] = Value::String(strip_image_digest(img).to_owned());
+                    }
+                    if container.get("name").and_then(Value::as_str) == Some("workspace") {
+                        if let Some(requests) = container
+                            .pointer_mut("/resources/requests")
+                            .and_then(Value::as_object_mut)
+                        {
+                            requests.remove("cpu");
+                            requests.remove("memory");
+                        }
+                        if is_standard {
+                            if let Some(mounts) = container
+                                .get_mut("volumeMounts")
+                                .and_then(Value::as_array_mut)
+                            {
+                                for mount in mounts {
+                                    if mount.get("name").and_then(Value::as_str)
+                                        == Some("runtime-state")
+                                        && mount.get("mountPath").and_then(Value::as_str)
+                                            == Some(POD_RUNTIME_STATE_MOUNT_PATH)
+                                    {
+                                        mount["name"] = Value::String("workspace".to_owned());
+                                    }
+                                }
+                            }
+                            let is_standard_block_device = container
+                                .get("volumeDevices")
+                                .and_then(Value::as_array)
+                                .is_some_and(|devices| {
+                                    devices.len() == 1
+                                        && devices[0].get("name").and_then(Value::as_str)
+                                            == Some("workspace")
+                                        && devices[0].get("devicePath").and_then(Value::as_str)
+                                            == Some(POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_PATH)
+                                });
+                            if is_standard_block_device && let Some(obj) = container.as_object_mut()
+                            {
+                                obj.remove("volumeDevices");
+                            }
+                        }
+                        if let Some(env) = container.get_mut("env").and_then(Value::as_array_mut) {
+                            let is_image_disk = env
+                                .iter()
+                                .any(|entry| entry["name"] == POD_RUNTIME_IMAGE_DISK_ID_ENV);
+                            env.retain(|entry| {
+                                !matches!(
+                                    entry["name"].as_str(),
+                                    Some(name)
+                                        if name == POD_RUNTIME_IMAGE_DISK_ID_ENV
+                                            || name == POD_RUNTIME_IMAGE_DISK_BUILD_ID_ENV
+                                            || name == POD_RUNTIME_IMAGE_DIGEST_ENV
+                                            || (is_standard
+                                                && name == POD_RUNTIME_WORKSPACE_BLOCK_DEVICE_ENV)
+                                )
+                            });
+                            if is_image_disk {
+                                for entry in env.iter_mut() {
+                                    if entry["name"] == POD_RUNTIME_WORKSPACE_IMAGE_ENV
+                                        && let Some(val) =
+                                            entry.get("value").and_then(Value::as_str)
+                                    {
+                                        entry["value"] =
+                                            Value::String(strip_image_digest(val).to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(volumes) = pod_spec.get_mut("volumes").and_then(Value::as_array_mut) {
+            if is_standard {
+                volumes.retain(|v| v.get("name").and_then(Value::as_str) != Some("runtime-state"));
+            }
+            for volume in volumes {
+                if volume.get("name").and_then(Value::as_str) == Some("image-disk")
+                    && let Some(reference) =
+                        volume.pointer("/image/reference").and_then(Value::as_str)
+                {
+                    volume["image"]["reference"] =
+                        Value::String(strip_image_digest(reference).to_owned());
+                }
+            }
+        }
+        if let Some(pod_obj) = pod_spec.as_object_mut() {
+            for field in [
+                "priorityClassName",
+                "preemptionPolicy",
+                "tolerations",
+                "topologySpreadConstraints",
+                "terminationGracePeriodSeconds",
+            ] {
+                pod_obj.remove(field);
+            }
+        }
+    }
+
+    let payload = json!({
+        "epoch": epoch,
+        "spec": spec,
+    });
+    hex(&Sha256::digest(
+        serde_json::to_vec(&payload).expect("v0.4.98 payload serializes"),
+    ))
+}
+
 #[test]
-fn pool_rollout_family_matches_across_routine_image_digests_only() {
-    let base_spec = json!({
-        "podTemplate": {
-            "spec": {
-                "runtimeClassName": "standard",
-                "containers": [{
-                    "name": "workspace",
-                    "image": "registry.example.invalid/codewire/pod-runtime@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "resources": { "limits": { "cpu": "2", "memory": "8Gi" } },
-                    "env": [
-                        { "name": "CODEWIRE_WORKSPACE_POOL_REVISION", "value": "rev-a" },
-                        { "name": "CODEWIRE_IMAGE_SOURCE", "value": "image-disk" },
-                        { "name": "CODEWIRE_WORKSPACE_IMAGE", "value": "registry.example.invalid/codewire/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111" },
-                        { "name": "CODEWIRE_IMAGE_DISK_ID", "value": "disk-id-a" },
-                        { "name": "CODEWIRE_IMAGE_DISK_BUILD_ID", "value": "build-id-a" },
-                        { "name": POD_RUNTIME_IMAGE_DIGEST_ENV, "value": "sha256:aaaa" }
-                    ]
-                }],
-                "initContainers": [{
-                    "name": "codewire-daemon-init",
-                    "image": "registry.example.invalid/codewire/daemon@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                }],
-                "volumes": [{
-                    "name": "image-disk",
-                    "image": {
-                        "reference": "registry.example.invalid/codewire/workspace-disk@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-                    }
-                }]
-            }
-        }
-    });
+fn pool_rollout_family_uses_explicit_deterministic_key() {
+    let base_key = RolloutFamilyKey {
+        shape: shape(2000, 8192, 120),
+        runtime_profile: RUNTIME_PROFILE_STANDARD,
+        preload: None,
+        seeded_image_ref: None,
+        security_epoch: "v1",
+    };
+    let fam_base = pool_rollout_family(&base_key);
+    assert_eq!(fam_base.len(), 64);
+    assert!(fam_base.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(fam_base, pool_rollout_family(&base_key));
 
-    // Routine release bumping daemon, pod-runtime, and workspace-disk digests:
-    // pool_revision MUST differ, rollout_family MUST match.
-    let next_release = json!({
-        "podTemplate": {
-            "spec": {
-                "runtimeClassName": "standard",
-                "containers": [{
-                    "name": "workspace",
-                    "image": "registry.example.invalid/codewire/pod-runtime@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-                    "resources": { "limits": { "cpu": "2", "memory": "8Gi" } },
-                    "env": [
-                        { "name": "CODEWIRE_WORKSPACE_POOL_REVISION", "value": "rev-b" },
-                        { "name": "CODEWIRE_IMAGE_SOURCE", "value": "image-disk" },
-                        { "name": "CODEWIRE_WORKSPACE_IMAGE", "value": "registry.example.invalid/codewire/workspace@sha256:2222222222222222222222222222222222222222222222222222222222222222" },
-                        { "name": "CODEWIRE_IMAGE_DISK_ID", "value": "disk-id-b" },
-                        { "name": "CODEWIRE_IMAGE_DISK_BUILD_ID", "value": "build-id-b" },
-                        { "name": POD_RUNTIME_IMAGE_DIGEST_ENV, "value": "sha256:dddd" }
-                    ]
-                }],
-                "initContainers": [{
-                    "name": "codewire-daemon-init",
-                    "image": "registry.example.invalid/codewire/daemon@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-                }],
-                "volumes": [{
-                    "name": "image-disk",
-                    "image": {
-                        "reference": "registry.example.invalid/codewire/workspace-disk@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                    }
-                }]
-            }
-        }
-    });
+    // Whitespace around optional fields or epoch normalizes identically.
+    assert_eq!(
+        fam_base,
+        pool_rollout_family(&RolloutFamilyKey {
+            preload: Some("   "),
+            seeded_image_ref: Some(""),
+            security_epoch: " v1 ",
+            ..base_key
+        })
+    );
 
-    assert_ne!(pool_revision(&base_spec), pool_revision(&next_release));
-    let fam_a = pool_rollout_family(&base_spec, "standard", "v1");
-    let fam_b = pool_rollout_family(&next_release, "standard", "v1");
-    assert_eq!(fam_a.len(), 64);
-    assert_eq!(fam_a, fam_b);
-
-    // Bumping security epoch forces immediate hard cutover.
-    assert_ne!(fam_a, pool_rollout_family(&base_spec, "standard", "v2"));
-    // "strict" / "off" / confidential disable rollout fallback completely.
-    assert_eq!(pool_rollout_family(&base_spec, "standard", "strict"), "");
-    assert_eq!(pool_rollout_family(&base_spec, "standard", "off"), "");
-    assert_eq!(pool_rollout_family(&base_spec, "confidential", "v1"), "");
-
-    // Adding prewarm_browser MUST yield a distinct rollout_family.
-    let mut browser = base_spec.clone();
-    browser["podTemplate"]["spec"]["containers"][0]["env"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({ "name": "CODEWIRE_PREWARM_BROWSER", "value": "true" }));
-    assert_ne!(fam_a, pool_rollout_family(&browser, "standard", "v1"));
-
-    // Changing resource limits MUST yield a distinct rollout_family.
-    let mut bigger = base_spec.clone();
-    bigger["podTemplate"]["spec"]["containers"][0]["resources"]["limits"]["cpu"] = json!("4");
-    assert_ne!(fam_a, pool_rollout_family(&bigger, "standard", "v1"));
-
-    // Adding or tuning Kubernetes Pod scheduling/lifecycle metadata (such as
-    // `priorityClassName` from #8141) MUST rotate `pool_revision` while keeping
-    // `pool_rollout_family` identical so #7979 surge-before-drain keeps warm
-    // slots serving during rollout.
-    let mut scheduled = base_spec.clone();
-    scheduled["podTemplate"]["spec"]["priorityClassName"] = json!("codewire-sandbox");
-    scheduled["podTemplate"]["spec"]["preemptionPolicy"] = json!("PreemptLowerPriority");
-    scheduled["podTemplate"]["spec"]["terminationGracePeriodSeconds"] = json!(30);
-    scheduled["podTemplate"]["spec"]["tolerations"] = json!([{
-        "key": "codewire.sh/sandbox",
-        "operator": "Exists",
-        "effect": "NoSchedule"
-    }]);
-    scheduled["podTemplate"]["spec"]["topologySpreadConstraints"] = json!([{
-        "maxSkew": 1,
-        "topologyKey": "kubernetes.io/hostname",
-        "whenUnsatisfiable": "ScheduleAnyway"
-    }]);
-    assert_ne!(pool_revision(&base_spec), pool_revision(&scheduled));
-    assert_eq!(fam_a, pool_rollout_family(&scheduled, "standard", "v1"));
-
-    // Changing runtimeClassName MUST still yield a distinct rollout_family.
-    let mut gvisor = base_spec.clone();
-    gvisor["podTemplate"]["spec"]["runtimeClassName"] = json!("gvisor");
-    assert_ne!(fam_a, pool_rollout_family(&gvisor, "standard", "v1"));
-
-    // OciPull custom images MUST keep CODEWIRE_WORKSPACE_IMAGE exact (never mix ubuntu & alpine).
-    let oci_ubuntu = json!({
-        "podTemplate": {
-            "spec": {
-                "runtimeClassName": "standard",
-                "containers": [{
-                    "name": "workspace",
-                    "image": "registry.example.invalid/codewire/pod-runtime@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "env": [
-                        { "name": "CODEWIRE_IMAGE_SOURCE", "value": "oci-pull" },
-                        { "name": "CODEWIRE_WORKSPACE_IMAGE", "value": "docker.io/library/ubuntu:24.04" }
-                    ]
-                }]
-            }
-        }
-    });
-    let oci_alpine = json!({
-        "podTemplate": {
-            "spec": {
-                "runtimeClassName": "standard",
-                "containers": [{
-                    "name": "workspace",
-                    "image": "registry.example.invalid/codewire/pod-runtime@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "env": [
-                        { "name": "CODEWIRE_IMAGE_SOURCE", "value": "oci-pull" },
-                        { "name": "CODEWIRE_WORKSPACE_IMAGE", "value": "docker.io/library/alpine:3.21" }
-                    ]
-                }]
-            }
-        }
-    });
+    // Every compatibility-defining dimension produces a distinct family.
     assert_ne!(
-        pool_rollout_family(&oci_ubuntu, "standard", "v1"),
-        pool_rollout_family(&oci_alpine, "standard", "v1")
+        fam_base,
+        pool_rollout_family(&RolloutFamilyKey {
+            shape: shape(4000, 8192, 120),
+            ..base_key
+        })
+    );
+    assert_ne!(
+        fam_base,
+        pool_rollout_family(&RolloutFamilyKey {
+            shape: shape(2000, 4096, 120),
+            ..base_key
+        })
+    );
+    assert_ne!(
+        fam_base,
+        pool_rollout_family(&RolloutFamilyKey {
+            shape: shape(2000, 8192, 200),
+            ..base_key
+        })
+    );
+    assert_ne!(
+        fam_base,
+        pool_rollout_family(&RolloutFamilyKey {
+            runtime_profile: "gvisor",
+            ..base_key
+        })
+    );
+    assert_ne!(
+        fam_base,
+        pool_rollout_family(&RolloutFamilyKey {
+            preload: Some(crate::sandbox::runtime_config::WARM_POOL_PRELOAD_BROWSER),
+            ..base_key
+        })
+    );
+    let oci_ubuntu = pool_rollout_family(&RolloutFamilyKey {
+        seeded_image_ref: Some("docker.io/library/ubuntu:24.04"),
+        ..base_key
+    });
+    let oci_alpine = pool_rollout_family(&RolloutFamilyKey {
+        seeded_image_ref: Some("docker.io/library/alpine:3.21"),
+        ..base_key
+    });
+    assert_ne!(fam_base, oci_ubuntu);
+    assert_ne!(oci_ubuntu, oci_alpine);
+
+    // Bumping security_epoch separates families for isolation/security cutover.
+    assert_ne!(
+        fam_base,
+        pool_rollout_family(&RolloutFamilyKey {
+            security_epoch: "v2",
+            ..base_key
+        })
+    );
+
+    // "strict" / "off" / empty / confidential disable rollout fallback completely.
+    assert_eq!(
+        pool_rollout_family(&RolloutFamilyKey {
+            security_epoch: "strict",
+            ..base_key
+        }),
+        ""
+    );
+    assert_eq!(
+        pool_rollout_family(&RolloutFamilyKey {
+            security_epoch: "off",
+            ..base_key
+        }),
+        ""
+    );
+    assert_eq!(
+        pool_rollout_family(&RolloutFamilyKey {
+            security_epoch: "",
+            ..base_key
+        }),
+        ""
+    );
+    assert_eq!(
+        pool_rollout_family(&RolloutFamilyKey {
+            runtime_profile: RUNTIME_PROFILE_CONFIDENTIAL,
+            ..base_key
+        }),
+        ""
     );
 }
 
-/// Regression test (#8068): render real `standard` warm-pool templates (not
-/// hand-written JSON stubs) so any env-var rename or template-spec change in
-/// `standard.rs` cannot silently break `pool_rollout_family` during routine
-/// `pod-runtime` / `workspace-disk` digest bumps or host sharing-ratio tuning.
+/// Regression test (#7979 / #8068): render real `standard` warm-pool templates
+/// and verify that:
+/// (a) non-breaking Pod spec edits (digests, sharing ratios, Filesystem -> Block
+///     cutover, annotations, env vars, scheduling metadata) change `pool_revision`
+///     while keeping the explicit `pool_rollout_family` identical;
+/// (b) `previous_pool_rollout_family` matches live `v0.4.98` legacy-hashed Ready
+///     slots byte-for-byte on both Filesystem and Block `v0.4.99` templates; and
+/// (c) bumping `security_epoch` rotates both `pool_rollout_family` and
+///     `previous_pool_rollout_family`.
 #[test]
-fn pool_rollout_family_matches_rendered_standard_template_across_digest_and_sharing_rollout() {
+fn pool_rollout_family_matches_rendered_standard_template_and_v0498_transition() {
     crate::egress::gateway_check::assume_verified();
     let egress = HostedEgressTemplate {
         stream_addr: "10.44.0.89:8089".into(),
@@ -1277,139 +1381,86 @@ fn pool_rollout_family_matches_rendered_standard_template_across_digest_and_shar
         ..base_opts.clone()
     };
 
-    // 2. Host cpu_sharing / memory_sharing ratio tuning (keeps limits + guest VM sizing identical).
+    // 2. Host cpu_sharing / memory_sharing ratio tuning.
     let sharing_tuned_opts = TemplateOpts {
         cpu_sharing: CpuSharingRatio::parse(Some("2")).unwrap(),
         memory_sharing: MemorySharingRatio::parse(Some("2")).unwrap(),
         ..digest_bumped_opts.clone()
     };
 
+    // 3. Filesystem -> Block cutover (`hostUsers` omitted, `ephemeral-storage` scaled to Mi).
+    let block_opts = TemplateOpts {
+        standard_storage_layout: crate::sandbox::template::StandardStorageLayout::Block,
+        workspace_storage_class: "linstor-standard-block".into(),
+        ..sharing_tuned_opts.clone()
+    };
+
     let base_pool = render(&base_opts);
     let digest_pool = render(&digest_bumped_opts);
     let sharing_pool = render(&sharing_tuned_opts);
-
-    // Sanity check: the rendered template actually emits POD_RUNTIME_IMAGE_DIGEST_ENV.
-    let base_env = base_pool.template["spec"]["podTemplate"]["spec"]["containers"][0]["env"]
-        .as_array()
-        .expect("workspace env");
-    assert!(
-        base_env
-            .iter()
-            .any(|e| e["name"] == POD_RUNTIME_IMAGE_DIGEST_ENV),
-        "rendered standard warm-pool template must emit {POD_RUNTIME_IMAGE_DIGEST_ENV}"
-    );
+    let block_pool = render(&block_opts);
 
     assert_ne!(base_pool.revision, digest_pool.revision);
     assert_ne!(digest_pool.revision, sharing_pool.revision);
+    assert_ne!(sharing_pool.revision, block_pool.revision);
 
-    let fam_base = pool_rollout_family(&base_pool.template["spec"], RUNTIME_PROFILE_STANDARD, "v1");
-    let fam_digest = pool_rollout_family(
-        &digest_pool.template["spec"],
-        RUNTIME_PROFILE_STANDARD,
-        "v1",
-    );
-    let fam_sharing = pool_rollout_family(
-        &sharing_pool.template["spec"],
-        RUNTIME_PROFILE_STANDARD,
-        "v1",
-    );
-    assert_eq!(fam_base.len(), 64);
-    assert_eq!(
-        fam_base, fam_digest,
-        "pod-runtime / workspace-disk / daemon digest bump must preserve rollout_family"
-    );
-    assert_eq!(
-        fam_base, fam_sharing,
-        "cpu_sharing / memory_sharing ratio tuning must preserve rollout_family"
-    );
+    // The explicit rollout_family key is completely invariant to every Pod spec edit above.
+    let explicit_family = |opts: &TemplateOpts, epoch: &str| {
+        pool_rollout_family(&RolloutFamilyKey {
+            shape: WorkspaceShape::of(opts),
+            runtime_profile: RUNTIME_PROFILE_STANDARD,
+            preload: opts
+                .prewarm_browser
+                .then_some(crate::sandbox::runtime_config::WARM_POOL_PRELOAD_BROWSER),
+            seeded_image_ref: None,
+            security_epoch: epoch,
+        })
+    };
+    let fam_base = explicit_family(&base_opts, "v1");
+    assert_eq!(fam_base, explicit_family(&digest_bumped_opts, "v1"));
+    assert_eq!(fam_base, explicit_family(&sharing_tuned_opts, "v1"));
+    assert_eq!(fam_base, explicit_family(&block_opts, "v1"));
 
-    // 2b. Flipping Filesystem -> Block (linstor-local -> linstor-standard-block)
-    // changes pool_revision while preserving rollout_family so #7979
-    // surge-before-drain avoids a warm-pool blackout (#8177).
-    let block_pool = render(&TemplateOpts {
-        standard_storage_layout: crate::sandbox::template::StandardStorageLayout::Block,
-        workspace_storage_class: "linstor-standard-block".into(),
-        ..base_opts.clone()
-    });
-    assert_ne!(base_pool.revision, block_pool.revision);
-    assert_eq!(
-        fam_base,
-        pool_rollout_family(&block_pool.template["spec"], RUNTIME_PROFILE_STANDARD, "v1"),
-        "Filesystem -> Block cutover must preserve rollout_family for surge-before-drain"
-    );
-    let bigger_disk_block = render(&TemplateOpts {
-        disk_gib: 200,
-        standard_storage_layout: crate::sandbox::template::StandardStorageLayout::Block,
-        workspace_storage_class: "linstor-standard-block".into(),
-        ..base_opts.clone()
-    });
+    // Exact v0.4.98 legacy hash of the Filesystem template matches
+    // `previous_pool_rollout_family` on BOTH Filesystem and Block v0.4.99 templates.
+    let v0498_live_hash =
+        v0498_pool_rollout_family(&base_pool.template["spec"], RUNTIME_PROFILE_STANDARD, "v1");
+    assert_eq!(v0498_live_hash.len(), 64);
     assert_ne!(
-        fam_base,
-        pool_rollout_family(
-            &bigger_disk_block.template["spec"],
+        v0498_live_hash, fam_base,
+        "explicit key must be domain-separated from the legacy v0.4.98 spec hash"
+    );
+    assert_eq!(
+        previous_pool_rollout_family(
+            &digest_pool.template["spec"],
             RUNTIME_PROFILE_STANDARD,
             "v1"
         ),
-        "distinct disk_gib must remain distinct rollout_family even on Block layout"
-    );
-
-    // 3. Shape change, prewarm_browser change, and epoch bump MUST still separate families.
-    let smaller_shape = render(&TemplateOpts {
-        memory_mib: 4096,
-        ..base_opts.clone()
-    });
-    assert_ne!(
-        fam_base,
-        pool_rollout_family(
-            &smaller_shape.template["spec"],
-            RUNTIME_PROFILE_STANDARD,
-            "v1"
-        )
-    );
-    let browser_pool = render(&TemplateOpts {
-        prewarm_browser: true,
-        ..base_opts.clone()
-    });
-    assert_ne!(
-        fam_base,
-        pool_rollout_family(
-            &browser_pool.template["spec"],
-            RUNTIME_PROFILE_STANDARD,
-            "v1"
-        )
-    );
-    assert_ne!(
-        fam_base,
-        pool_rollout_family(&base_pool.template["spec"], RUNTIME_PROFILE_STANDARD, "v2")
-    );
-
-    // 4. Routine image tag bumps, new tuning env vars, probe changes, and pod
-    //    annotations MUST preserve pool_rollout_family, while previous_pool_rollout_family
-    //    remains a distinct 64-hex hash for zero-downtime migration from older slots.
-    let mut routine_tweaked = base_pool.template["spec"].clone();
-    routine_tweaked["podTemplate"]["metadata"]["annotations"]["codewire.sh/egress-fence-revision"] =
-        json!("999");
-    routine_tweaked["podTemplate"]["spec"]["containers"][0]["image"] = json!(
-        "registry.example.invalid/codewire/pod-runtime:v0.4.99@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-    );
-    routine_tweaked["podTemplate"]["spec"]["containers"][0]["env"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({ "name": "CODEWIRE_ROUTINE_TUNING_FLAG", "value": "1" }));
-    assert_ne!(
-        pool_revision(&base_pool.template["spec"]),
-        pool_revision(&routine_tweaked)
+        v0498_live_hash,
+        "v0.4.99 Filesystem previous_pool_rollout_family must match live v0.4.98 slots"
     );
     assert_eq!(
-        fam_base,
-        pool_rollout_family(&routine_tweaked, RUNTIME_PROFILE_STANDARD, "v1"),
-        "image tag bumps, annotations, and routine env vars must preserve rollout_family"
+        previous_pool_rollout_family(
+            &sharing_pool.template["spec"],
+            RUNTIME_PROFILE_STANDARD,
+            "v1"
+        ),
+        v0498_live_hash,
+        "v0.4.99 sharing-tuned previous_pool_rollout_family must match live v0.4.98 slots"
+    );
+    assert_eq!(
+        previous_pool_rollout_family(&block_pool.template["spec"], RUNTIME_PROFILE_STANDARD, "v1"),
+        v0498_live_hash,
+        "v0.4.99 Block cutover previous_pool_rollout_family must match live v0.4.98 Filesystem slots"
     );
 
-    let prev_base =
-        previous_pool_rollout_family(&base_pool.template["spec"], RUNTIME_PROFILE_STANDARD, "v1");
-    assert_eq!(prev_base.len(), 64);
-    assert_ne!(prev_base, fam_base);
+    // Bumping security_epoch rotates BOTH explicit and legacy previous hashes so
+    // v0.4.98 v1 slots cannot be leased across a security epoch bump.
+    assert_ne!(fam_base, explicit_family(&base_opts, "v2"));
+    assert_ne!(
+        v0498_live_hash,
+        previous_pool_rollout_family(&block_pool.template["spec"], RUNTIME_PROFILE_STANDARD, "v2")
+    );
     assert_eq!(
         previous_pool_rollout_family(
             &base_pool.template["spec"],

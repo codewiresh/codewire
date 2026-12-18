@@ -201,7 +201,7 @@ pub const WORKSPACE_STORAGE_CLASS_ENV: &str = "SANDBOX_WORKSPACE_STORAGE_CLASS";
 /// refused without one (see [`confidential_workspace_storage_class`]).
 pub const CONFIDENTIAL_WORKSPACE_STORAGE_CLASS_ENV: &str =
     "SANDBOX_CONFIDENTIAL_WORKSPACE_STORAGE_CLASS";
-const WORKSPACE_EPHEMERAL_STORAGE_GI: i64 = 8;
+pub(super) const WORKSPACE_EPHEMERAL_STORAGE_GI: i64 = 8;
 const HOME_ROOT: &str = "/home/codewire";
 const WORKSPACE_ANNOTATION_KEY: &str = "codewire.sh/workspace";
 pub(crate) const WORKSPACE_DISK_GIB_ANNOTATION_KEY: &str = "codewire.sh/disk-gib";

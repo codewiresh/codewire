@@ -45,12 +45,13 @@ use crate::runtime::kubernetes::warm_pools::{
 use crate::runtime::{
     Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts, WantedPool, WantedPools,
 };
+use crate::sandbox::runtime_config::WARM_POOL_PRELOAD_BROWSER;
 use crate::sandbox::template::{
     RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD, StandardStorageLayout, TemplateOpts,
 };
 use crate::sandbox::warm_pool::{
-    ConfiguredShape, configured_rollout_epoch, pool_rollout_family, previous_pool_rollout_family,
-    shape_label,
+    ConfiguredShape, RolloutFamilyKey, configured_rollout_epoch, pool_rollout_family,
+    previous_pool_rollout_family, shape_label,
 };
 use crate::sandbox::{
     DIRECT_WARM_CLAIMED_NETWORK_POLICY, DIRECT_WARM_POOL_LABEL, DIRECT_WARM_POOL_NETWORK_POLICY,
@@ -244,32 +245,7 @@ pub async fn reconcile_once(
             )
         })
         .collect();
-    let mut by_family_key: BTreeMap<(String, String, String), (String, String, String)> =
-        BTreeMap::new();
-    for (p, target) in rendered.iter().zip(allowed_targets.iter().copied()) {
-        if target <= 0 || p.rollout_family.is_empty() {
-            continue;
-        }
-        let current_key = (
-            p.shape.clone(),
-            p.profile.clone(),
-            p.desired.objects.name.clone(),
-        );
-        by_family_key.insert(
-            (p.shape.clone(), p.profile.clone(), p.rollout_family.clone()),
-            current_key.clone(),
-        );
-        if !p.previous_rollout_family.is_empty() {
-            by_family_key.insert(
-                (
-                    p.shape.clone(),
-                    p.profile.clone(),
-                    p.previous_rollout_family.clone(),
-                ),
-                current_key,
-            );
-        }
-    }
+    let by_family_key = build_family_lookup(&rendered, &allowed_targets);
 
     let now = Timestamp::now();
     let mut wrote = false;
@@ -801,8 +777,13 @@ fn render_wanted_pools(
         )?;
         let profile = opts.runtime_profile_spec().profile;
         let desired = warm_pools::render_pool_from(namespace, &opts, entry)?;
-        let rollout_family =
-            pool_rollout_family(&desired.objects.template["spec"], &profile, &epoch);
+        let rollout_family = pool_rollout_family(&RolloutFamilyKey {
+            shape: entry.configured.shape,
+            runtime_profile: &profile,
+            preload: entry.prewarm_browser.then_some(WARM_POOL_PRELOAD_BROWSER),
+            seeded_image_ref: None,
+            security_epoch: &epoch,
+        });
         let previous_rollout_family =
             previous_pool_rollout_family(&desired.objects.template["spec"], &profile, &epoch);
         let expected_runtime = expected_runtime_facts_from_template(&desired.objects.template);
@@ -911,11 +892,13 @@ fn render_seeded_oci_warm_pools_from_entries(
                 continue;
             }
         };
-        let rollout_family = pool_rollout_family(
-            &desired.objects.template["spec"],
-            RUNTIME_PROFILE_STANDARD,
-            &epoch,
-        );
+        let rollout_family = pool_rollout_family(&RolloutFamilyKey {
+            shape,
+            runtime_profile: RUNTIME_PROFILE_STANDARD,
+            preload: None,
+            seeded_image_ref: Some(seed_image.as_str()),
+            security_epoch: &epoch,
+        });
         let previous_rollout_family = previous_pool_rollout_family(
             &desired.objects.template["spec"],
             RUNTIME_PROFILE_STANDARD,
@@ -1830,6 +1813,38 @@ fn pod_is_unschedulable(pod: &Pod) -> bool {
                 && c.status == "False"
                 && c.reason.as_deref() == Some("Unschedulable")
         })
+}
+
+fn build_family_lookup(
+    rendered: &[RenderedDirectPool],
+    allowed_targets: &[i32],
+) -> BTreeMap<(String, String, String), (String, String, String)> {
+    let mut by_family_key = BTreeMap::new();
+    for (p, target) in rendered.iter().zip(allowed_targets.iter().copied()) {
+        if target <= 0 || p.rollout_family.is_empty() {
+            continue;
+        }
+        let current_key = (
+            p.shape.clone(),
+            p.profile.clone(),
+            p.desired.objects.name.clone(),
+        );
+        by_family_key.insert(
+            (p.shape.clone(), p.profile.clone(), p.rollout_family.clone()),
+            current_key.clone(),
+        );
+        if !p.previous_rollout_family.is_empty() {
+            by_family_key.insert(
+                (
+                    p.shape.clone(),
+                    p.profile.clone(),
+                    p.previous_rollout_family.clone(),
+                ),
+                current_key,
+            );
+        }
+    }
+    by_family_key
 }
 
 fn resolve_current_pool_key(
@@ -2848,6 +2863,174 @@ mod tests {
         assert_eq!(
             fallback_rendered[0].rollout_family, block_rendered[0].rollout_family,
             "fallback Filesystem and target Block seeded OCI pools must share rollout_family"
+        );
+    }
+
+    #[test]
+    fn family_lookup_dual_matches_explicit_and_v0498_legacy_slots_and_separates_security_epoch() {
+        use crate::egress::own_mode::HostedEgress;
+        use crate::runtime::WantedPool;
+        use crate::sandbox::canonical_workspace_runtime_image;
+        use crate::sandbox::template::{GatewayPeer, HostedEgressTemplate, StandardRuntime};
+        use crate::sandbox::warm_pool::WorkspaceShape;
+
+        crate::egress::gateway_check::assume_verified();
+        let canonical = canonical_workspace_runtime_image();
+        let make_render_cfg = |pod_runtime_hex: char, block_layout: bool| {
+            let pod_digest = pod_runtime_hex.to_string().repeat(64);
+            let standard_runtime = StandardRuntime::parse(
+                &format!("registry.example.invalid/codewire/pod-runtime@sha256:{pod_digest}"),
+                &format!(
+                    "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+                     3333333333333333333333333333333333333333333333333333333333333333 \
+                     44444444444444444444444444444444 \
+                     {canonical}"
+                ),
+            )
+            .unwrap();
+            let hosted_egress = HostedEgress::on(HostedEgressTemplate {
+                stream_addr: "10.44.0.89:8089".into(),
+                binding_addr: "10.44.0.87:8087".into(),
+                fence_revision: "4".into(),
+                gateway: GatewayPeer {
+                    namespace: "gateway-proxies".into(),
+                    gateway_name: "public".into(),
+                    gateway_namespace: "gateway".into(),
+                    port: 10443,
+                },
+                derp_tls_port: 8443,
+                gateway_addr: "10.44.0.43:443".into(),
+                derp_addr: "derp.example.invalid=10.44.0.84:8443".into(),
+                cluster_dns_ip: "10.44.0.10".into(),
+                udp_relay_peers: Vec::new(),
+                oci_mirror_addr: None,
+            });
+            KubernetesRenderConfig {
+                runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+                server_namespace: "dev".into(),
+                workspace_binding_url: "https://binding.dev.svc.cluster.local:8443".into(),
+                workspace_storage_class: "linstor-local".into(),
+                standard_block_storage_class: if block_layout {
+                    "linstor-standard-block".into()
+                } else {
+                    String::new()
+                },
+                standard_storage_layout: if block_layout {
+                    StandardStorageLayout::Block
+                } else {
+                    StandardStorageLayout::Filesystem
+                },
+                hosted_egress,
+                standard_runtime,
+                ..Default::default()
+            }
+        };
+
+        let shape = WorkspaceShape {
+            cpu_millicores: 2000,
+            memory_mib: 8192,
+            disk_gib: 120,
+        };
+        let wanted = WantedPools {
+            max_host_percent: 84,
+            image_cache_namespace: None,
+            draining: false,
+            pools: vec![
+                WantedPool {
+                    configured: ConfiguredShape { shape, members: 10 },
+                    profile: Some(RUNTIME_PROFILE_STANDARD.to_owned()),
+                    prewarm_browser: false,
+                    allow_unpinned_images: true,
+                },
+                WantedPool {
+                    configured: ConfiguredShape { shape, members: 2 },
+                    profile: Some(RUNTIME_PROFILE_STANDARD.to_owned()),
+                    prewarm_browser: true,
+                    allow_unpinned_images: true,
+                },
+            ],
+        };
+
+        // Release A (v0.4.98 Filesystem) -> Release B (v0.4.99 Block + new digest).
+        let render_cfg_a = make_render_cfg('1', false);
+        let render_cfg_b = make_render_cfg('a', true);
+        let rendered_a =
+            render_wanted_pools(&render_cfg_a, "sandboxes", &wanted).expect("render release A");
+        let rendered_b =
+            render_wanted_pools(&render_cfg_b, "sandboxes", &wanted).expect("render release B");
+        let allowed_targets = vec![10, 2];
+        let by_family_b = build_family_lookup(&rendered_b, &allowed_targets);
+
+        let expected_shared_key = (
+            rendered_b[0].shape.clone(),
+            rendered_b[0].profile.clone(),
+            rendered_b[0].desired.objects.name.clone(),
+        );
+        let expected_browser_key = (
+            rendered_b[1].shape.clone(),
+            rendered_b[1].profile.clone(),
+            rendered_b[1].desired.objects.name.clone(),
+        );
+        assert_ne!(
+            rendered_a[0].desired.objects.revision,
+            rendered_b[0].desired.objects.revision
+        );
+
+        // (a) Non-breaking Pod spec edits keep explicit rollout_family identical ->
+        //     Release A explicit-key Ready slot resolves to Release B current_key
+        //     for surge-before-drain (0 drained while new slots warm).
+        assert_eq!(rendered_a[0].rollout_family, rendered_b[0].rollout_family);
+        assert_eq!(
+            by_family_b.get(&(
+                rendered_a[0].shape.clone(),
+                rendered_a[0].profile.clone(),
+                rendered_a[0].rollout_family.clone(),
+            )),
+            Some(&expected_shared_key)
+        );
+        assert_eq!(stale_ready_drain_count(true, 10, 0, 10, 0, 0), 0);
+
+        // (c) Existing v0.4.98 legacy-hashed Ready slots (previous_rollout_family)
+        //     also resolve to the exact matching Release B pool (shared vs browser
+        //     never cross-match) and do not drain during the transition release.
+        assert_eq!(
+            rendered_a[0].previous_rollout_family,
+            rendered_b[0].previous_rollout_family
+        );
+        assert_eq!(
+            by_family_b.get(&(
+                rendered_a[0].shape.clone(),
+                rendered_a[0].profile.clone(),
+                rendered_a[0].previous_rollout_family.clone(),
+            )),
+            Some(&expected_shared_key)
+        );
+        assert_eq!(
+            by_family_b.get(&(
+                rendered_a[1].shape.clone(),
+                rendered_a[1].profile.clone(),
+                rendered_a[1].previous_rollout_family.clone(),
+            )),
+            Some(&expected_browser_key)
+        );
+
+        // (b) Bumping security_epoch produces a distinct rollout_family that does
+        //     not match v1 slots in by_family_key.
+        let v2_family = pool_rollout_family(&RolloutFamilyKey {
+            shape,
+            runtime_profile: RUNTIME_PROFILE_STANDARD,
+            preload: None,
+            seeded_image_ref: None,
+            security_epoch: "v2",
+        });
+        assert_ne!(v2_family, rendered_b[0].rollout_family);
+        assert_eq!(
+            by_family_b.get(&(
+                rendered_b[0].shape.clone(),
+                rendered_b[0].profile.clone(),
+                v2_family,
+            )),
+            None
         );
     }
 
