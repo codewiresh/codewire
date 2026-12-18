@@ -446,24 +446,26 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
       ["no-unset", () => noUnsetValues(page)],
     ]);
   });
-  await stage(`credentials-chooser-${width}`, async () => {
-    await add.click();
-    await expect(chooser.locator(".cw-credential-add-grid > li")).toHaveCount(10);
-    await expect(chooser.locator(".cw-dialog-header [data-dialog-close]")).toHaveCount(1);
-    await fits(page, chooser);
-  });
-  for (const [key, dialogId, title] of [
+  const credentialDialogs = [
     ["github", "connect-github", "Connect GitHub"],
     ["codex", "connect-codex", "Connect Codex"],
     ["antigravity", "add-antigravity-sign-in", "Connect Antigravity"],
     ["claude", "add-claude-subscription-token", "Connect Claude (token)"],
     ["gemini", "add-gemini-api-key", "Add Gemini API key"],
+    ["amp", "add-amp-api-key", "Add Amp API key"],
     ["openai", "add-openai-api-key", "Add OpenAI API key"],
     ["anthropic", "add-anthropic-api-key", "Add Anthropic API key"],
     ["ssh", "add-ssh", "Add SSH key"],
     ["registry", "add-registry", "Add container registry"],
     ["bound", "add-bound", "Add proxy-injected token"],
-  ]) {
+  ] as const;
+  await stage(`credentials-chooser-${width}`, async () => {
+    await add.click();
+    await expect(chooser.locator(".cw-credential-add-grid > li")).toHaveCount(credentialDialogs.length);
+    await expect(chooser.locator(".cw-dialog-header [data-dialog-close]")).toHaveCount(1);
+    await fits(page, chooser);
+  });
+  for (const [key, dialogId, title] of credentialDialogs) {
     await stage(`credentials-${key}-${width}`, async () => {
       const trigger = chooser.locator(`button[data-dialog-open="${dialogId}"]`);
       const githubConnected = key === "github" && await trigger.getByText(/^Connected as @/).count() > 0;
@@ -502,7 +504,7 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
     await button(page, "Create profile").click();
     const profile = dialog(page, "Create profile");
     await expect(profile.getByLabel("Profile name", { exact: true })).toBeFocused();
-    for (const provider of ["Codex", "OpenAI API", "Anthropic", "Antigravity", "Gemini", "SSH"]) {
+    for (const provider of ["Codex", "OpenAI API", "Anthropic", "Antigravity", "Gemini", "Amp", "SSH"]) {
       await expect(profile.getByLabel(provider, { exact: true })).toBeVisible();
     }
     // GitHub is one account-level connection included in every profile, not a
