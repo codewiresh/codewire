@@ -185,7 +185,7 @@ async fn handle_publish(globals: &Globals, args: PublishArtifactArgs) -> Result<
     let sha256 = hex_sha256(&bytes);
 
     let (platform, in_sandbox) = resolve_publish_platform(globals, &env).await?;
-    let client = build_client(&platform)?.artifacts_client()?;
+    let client = build_client(&platform)?;
 
     let session_id = if in_sandbox {
         env.var("CODEWIRE_SESSION_ID").unwrap_or_default()
@@ -207,7 +207,9 @@ async fn handle_publish(globals: &Globals, args: PublishArtifactArgs) -> Result<
             org_id: if in_sandbox {
                 String::new()
             } else {
-                args.org.unwrap_or_default()
+                args.org
+                    .or_else(|| platform.default_org.clone().filter(|v| !v.is_empty()))
+                    .unwrap_or_default()
             },
             artifact_id: args.artifact.unwrap_or_default(),
             filename: filename.clone(),
@@ -219,8 +221,7 @@ async fn handle_publish(globals: &Globals, args: PublishArtifactArgs) -> Result<
             ..Default::default()
         })
         .await
-        .context("begin artifact upload")?
-        .into_owned();
+        .context("begin artifact upload")?;
 
     let chunk_size = if begin.max_chunk_bytes > 0 {
         begin.max_chunk_bytes as usize
@@ -258,7 +259,7 @@ async fn handle_publish(globals: &Globals, args: PublishArtifactArgs) -> Result<
         })
         .await
     {
-        Ok(resp) => resp.into_owned(),
+        Ok(resp) => resp,
         Err(err) => {
             let _ = client
                 .abort_artifact_upload(AbortArtifactUploadRequest {
@@ -301,17 +302,19 @@ async fn handle_publish(globals: &Globals, args: PublishArtifactArgs) -> Result<
 async fn handle_list(globals: &Globals, args: ListArtifactsArgs) -> Result<()> {
     let env = OsEnv;
     let platform = resolve_user_platform(globals, &env)?;
-    let client = build_client(&platform)?.artifacts_client()?;
+    let client = build_client(&platform)?;
     let response = client
         .list_artifacts(ListArtifactsRequest {
-            org_id: args.org.unwrap_or_default(),
+            org_id: args
+                .org
+                .or_else(|| platform.default_org.clone().filter(|v| !v.is_empty()))
+                .unwrap_or_default(),
             source_environment_id: args.environment.unwrap_or_default(),
             limit: args.limit,
             ..Default::default()
         })
         .await
-        .context("list artifacts")?
-        .into_owned();
+        .context("list artifacts")?;
 
     if args.json {
         let rows: Vec<_> = response
@@ -353,7 +356,7 @@ async fn handle_list(globals: &Globals, args: ListArtifactsArgs) -> Result<()> {
 async fn handle_download(globals: &Globals, args: DownloadArtifactArgs) -> Result<()> {
     let env = OsEnv;
     let platform = resolve_user_platform(globals, &env)?;
-    let client = build_client(&platform)?.artifacts_client()?;
+    let client = build_client(&platform)?;
     let mut stream = client
         .download_artifact_version(DownloadArtifactVersionRequest {
             artifact_id: args.artifact_id.clone(),
@@ -425,7 +428,7 @@ async fn handle_download(globals: &Globals, args: DownloadArtifactArgs) -> Resul
 async fn handle_share(globals: &Globals, args: ShareArtifactArgs) -> Result<()> {
     let env = OsEnv;
     let platform = resolve_user_platform(globals, &env)?;
-    let client = build_client(&platform)?.artifacts_client()?;
+    let client = build_client(&platform)?;
     let visibility = match args.access {
         ShareAccessArg::Private => ArtifactVisibility::ARTIFACT_VISIBILITY_PRIVATE,
         ShareAccessArg::Org => ArtifactVisibility::ARTIFACT_VISIBILITY_ORG_MEMBERS,
@@ -437,8 +440,7 @@ async fn handle_share(globals: &Globals, args: ShareArtifactArgs) -> Result<()> 
             ..Default::default()
         })
         .await
-        .context("update artifact visibility")?
-        .into_owned();
+        .context("update artifact visibility")?;
 
     let access_label = match args.access {
         ShareAccessArg::Private => "private",

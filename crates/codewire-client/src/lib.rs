@@ -52,30 +52,35 @@ pub use codewire_proto::codewire::console::v1::{
     UsageSummary,
 };
 pub use codewire_proto::codewire::v1::{
-    AckSelfInboxRequest, AckSelfInboxResponse, CacheOidcRule, CacheOrgConfig,
+    AbortArtifactUploadRequest, AbortArtifactUploadResponse, AckSelfInboxRequest,
+    AckSelfInboxResponse, BeginArtifactUploadRequest, BeginArtifactUploadResponse, CacheOidcRule,
+    CacheOrgConfig, CompleteArtifactUploadRequest, CompleteArtifactUploadResponse,
     CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse,
     CreateCacheOidcRuleRequest, CreateCacheOidcRuleResponse, DeleteCacheOidcRuleRequest,
-    DeleteCacheOidcRuleResponse, EnvironmentBoundSecretsRequest, EnvironmentBoundSecretsResponse,
+    DeleteCacheOidcRuleResponse, DownloadArtifactVersionRequest, DownloadArtifactVersionResponse,
+    EnvironmentBoundSecretsRequest, EnvironmentBoundSecretsResponse,
     EnvironmentCredentialPlaceholder, EnvironmentCredentialPlaceholdersRequest,
     EnvironmentCredentialPlaceholdersResponse, ExecMeshPeerCommandRequest,
     ExecMeshPeerCommandResponse, GetCacheConfigRequest, GetCacheConfigResponse,
     GetMeshMessageRequest, GetMeshMessageResponse, GetMeshNetworkPolicyRequest,
     GetMeshNetworkPolicyResponse, HeartbeatLocalMeshPeerRequest, HeartbeatLocalMeshPeerResponse,
-    LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse, ListCacheOidcRulesRequest,
-    ListCacheOidcRulesResponse, ListMeshPeersRequest, ListMeshPeersResponse,
-    ListSelfSessionsRequest, ListSelfSessionsResponse, LocalBootBinding, LocalBootBoundSecret,
-    LocalBootBoundSecrets, LocalMeshDeliverMailboxResult, LocalMeshDeliverMailboxTask,
-    LocalMeshDeliverManagedResult, LocalMeshDeliverManagedTask, LocalMeshDeliverReplyResult,
-    LocalMeshDeliverReplyTask, LocalMeshExecCommandTask, LocalMeshLaunchSessionTask,
-    LocalMeshPeerTask, LocalMeshReadMailboxResult, LocalMeshReadMailboxTask,
-    LocalMeshReadManagedRecordResult, LocalMeshReadManagedRecordTask, LocalMeshSendTerminalResult,
-    LocalMeshSendTerminalTask, MeshInboxEntry, MeshMessageState, MeshNetworkAccess, MeshPeer,
-    MeshPeerMessage, MeshPeerPlacement, MeshPeerSession, MeshReportStatus,
-    PollLocalMeshPeerTaskRequest, PollLocalMeshPeerTaskResponse, PurgeCacheScopeRequest,
-    PurgeCacheScopeResponse, ReadSelfInboxRequest, ReadSelfInboxResponse, SendMeshMessageRequest,
-    SendMeshMessageResponse, UpdateCacheConfigRequest, UpdateCacheConfigResponse,
-    UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse, WaitMeshEventsRequest,
-    WaitMeshEventsResponse, complete_local_mesh_peer_task_request, local_mesh_peer_task,
+    LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse, ListArtifactsRequest,
+    ListArtifactsResponse, ListCacheOidcRulesRequest, ListCacheOidcRulesResponse,
+    ListMeshPeersRequest, ListMeshPeersResponse, ListSelfSessionsRequest, ListSelfSessionsResponse,
+    LocalBootBinding, LocalBootBoundSecret, LocalBootBoundSecrets, LocalMeshDeliverMailboxResult,
+    LocalMeshDeliverMailboxTask, LocalMeshDeliverManagedResult, LocalMeshDeliverManagedTask,
+    LocalMeshDeliverReplyResult, LocalMeshDeliverReplyTask, LocalMeshExecCommandTask,
+    LocalMeshLaunchSessionTask, LocalMeshPeerTask, LocalMeshReadMailboxResult,
+    LocalMeshReadMailboxTask, LocalMeshReadManagedRecordResult, LocalMeshReadManagedRecordTask,
+    LocalMeshSendTerminalResult, LocalMeshSendTerminalTask, MeshInboxEntry, MeshMessageState,
+    MeshNetworkAccess, MeshPeer, MeshPeerMessage, MeshPeerPlacement, MeshPeerSession,
+    MeshReportStatus, PollLocalMeshPeerTaskRequest, PollLocalMeshPeerTaskResponse,
+    PurgeCacheScopeRequest, PurgeCacheScopeResponse, ReadSelfInboxRequest, ReadSelfInboxResponse,
+    SendMeshMessageRequest, SendMeshMessageResponse, UpdateArtifactVisibilityRequest,
+    UpdateArtifactVisibilityResponse, UpdateCacheConfigRequest, UpdateCacheConfigResponse,
+    UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse, UploadArtifactChunkRequest,
+    UploadArtifactChunkResponse, WaitMeshEventsRequest, WaitMeshEventsResponse,
+    complete_local_mesh_peer_task_request, local_mesh_peer_task,
 };
 pub use coordinator::{
     COORDINATOR_SETUP_TIMEOUT, CoordinatorPeerSession, Error as CoordinatorError,
@@ -361,6 +366,88 @@ impl CodewireClient {
             .map(|response| response.into_owned())
             .map_err(ClientError::from)
     }
+
+    pub async fn begin_artifact_upload(
+        &self,
+        request: BeginArtifactUploadRequest,
+    ) -> Result<BeginArtifactUploadResponse, ClientError> {
+        self.artifacts_client()?
+            .begin_artifact_upload_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn upload_artifact_chunk(
+        &self,
+        request: UploadArtifactChunkRequest,
+    ) -> Result<UploadArtifactChunkResponse, ClientError> {
+        self.artifacts_client()?
+            .upload_artifact_chunk_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn complete_artifact_upload(
+        &self,
+        request: CompleteArtifactUploadRequest,
+    ) -> Result<CompleteArtifactUploadResponse, ClientError> {
+        self.artifacts_client()?
+            .complete_artifact_upload_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn abort_artifact_upload(
+        &self,
+        request: AbortArtifactUploadRequest,
+    ) -> Result<AbortArtifactUploadResponse, ClientError> {
+        self.artifacts_client()?
+            .abort_artifact_upload_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn list_artifacts(
+        &self,
+        request: ListArtifactsRequest,
+    ) -> Result<ListArtifactsResponse, ClientError> {
+        self.artifacts_client()?
+            .list_artifacts_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn download_artifact_version(
+        &self,
+        request: DownloadArtifactVersionRequest,
+    ) -> Result<
+        connectrpc::client::ServerStream<
+            <ReqwestConnectTransport as connectrpc::client::ClientTransport>::ResponseBody,
+            codewire_proto::codewire::v1::DownloadArtifactVersionResponseView<'static>,
+        >,
+        ClientError,
+    > {
+        self.artifacts_client()?
+            .download_artifact_version_with_options(request, self.auth_options().await?)
+            .await
+            .map_err(ClientError::from)
+    }
+
+    pub async fn update_artifact_visibility(
+        &self,
+        request: UpdateArtifactVisibilityRequest,
+    ) -> Result<UpdateArtifactVisibilityResponse, ClientError> {
+        self.artifacts_client()?
+            .update_artifact_visibility_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
 }
 
 #[cfg(test)]
@@ -484,5 +571,63 @@ mod tests {
         let exit: &CommandExitError = err.as_command_exit().expect("command exit details");
         assert_eq!(exit.exit_code, 42);
         assert_eq!(exit.command, ["exit-bad", ""]);
+    }
+
+    #[tokio::test]
+    async fn artifact_service_methods_attach_bearer_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.ArtifactService/BeginArtifactUpload"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/proto")
+                    .set_body_bytes(
+                        BeginArtifactUploadResponse {
+                            upload_id: "up_1".into(),
+                            artifact_id: "art_1".into(),
+                            version_number: 1,
+                            max_chunk_bytes: 1024,
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.ArtifactService/ListArtifacts"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/proto")
+                    .set_body_bytes(ListArtifactsResponse::default().encode_to_vec()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server).await;
+        let begin = client
+            .begin_artifact_upload(BeginArtifactUploadRequest {
+                org_id: "org_123".into(),
+                filename: "demo.mp4".into(),
+                expected_size_bytes: 12,
+                ..Default::default()
+            })
+            .await
+            .expect("begin artifact upload");
+        assert_eq!(begin.artifact_id, "art_1");
+
+        let list = client
+            .list_artifacts(ListArtifactsRequest {
+                org_id: "org_123".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("list artifacts");
+        assert!(list.artifacts.is_empty());
     }
 }
