@@ -213,7 +213,7 @@ export class SharedHttp2Pool {
   transportFor(
     baseUrl: string,
     bearer: string,
-    defaultTimeoutMs: number,
+    defaultTimeoutMs: number | undefined,
     useBinaryFormat: boolean,
   ): Transport {
     const pool = this;
@@ -393,11 +393,13 @@ export function createCodewireClients(
 
   // FileService transfers raw file bytes; binary protobuf framing avoids
   // base64 expansion and JSON serialization on every download/write chunk.
+  // Omit defaultTimeoutMs so streaming downloads and large writes are not
+  // cut off by the default unary RPC timeout; per-call AbortSignal and
+  // timeoutMs still govern cancellation.
   const fileTransport: Transport = useSharedHttp2
-    ? defaultSharedHttp2Pool.transportFor(options.baseUrl, options.bearer, defaultTimeoutMs, true)
+    ? defaultSharedHttp2Pool.transportFor(options.baseUrl, options.bearer, undefined, true)
     : createWebConnectTransport({
         baseUrl: options.baseUrl,
-        defaultTimeoutMs,
         fetch: options.fetch,
         interceptors: [bearerInterceptor],
         useBinaryFormat: true,
@@ -405,11 +407,12 @@ export function createCodewireClients(
 
   // Fetch cannot express Connect client-streaming requests. Keep the public
   // fetch override on every fetch-capable call and use the official Node
-  // transport solely for FileService.UploadFile's typed stream.
+  // transport solely for FileService.UploadFile's typed stream. Omit
+  // defaultTimeoutMs so large uploads are not cut off by the default unary
+  // RPC timeout; per-call AbortSignal and timeoutMs still govern cancellation.
   const uploadTransport = createNodeConnectTransport({
     baseUrl: options.baseUrl,
     httpVersion: "1.1",
-    defaultTimeoutMs: options.timeout ?? 30_000,
     interceptors: [bearerInterceptor],
     useBinaryFormat: true,
   });

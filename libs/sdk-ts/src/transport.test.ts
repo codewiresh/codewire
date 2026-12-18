@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
-import type { Transport } from "@connectrpc/connect";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Code, ConnectError, type Transport } from "@connectrpc/connect";
+import { connectNodeAdapter } from "@connectrpc/connect-node";
+import { ApiKeyService } from "@codewire/proto-ts/gen/codewire/v1/api_key_pb";
+import { FileService } from "@codewire/proto-ts/gen/codewire/v1/file_pb";
 import {
   SharedHttp2Pool,
+  createCodewireClients,
   isRefusedStreamError,
   shouldUseGrpcForSessionAttach,
   shouldUseSharedHttp2,
@@ -259,6 +265,304 @@ export async function runTransportTests(): Promise<void> {
   assert.equal(shouldUseGrpcForSessionAttach("https://codewire.sh"), true);
   assert.equal(shouldUseGrpcForSessionAttach("HTTPS://codewire-dev.sh"), true);
   assert.equal(shouldUseGrpcForSessionAttach("http://127.0.0.1:8080"), false);
+
+  // 6. SharedHttp2Pool.transportFor with defaultTimeoutMs=undefined (used by
+  //    HTTPS FileService) omits implicit whole-call deadlines while preserving
+  //    per-call timeoutMs and AbortSignal.
+  const recordedTimeouts: Array<{ kind: "unary" | "stream"; timeoutMs: number | undefined; signal: AbortSignal | undefined }> = [];
+  const noDefaultTimeoutPool = new SharedHttp2Pool({
+    createSlot: () => {
+      const fakeTransport: Transport = {
+        async unary(_method, signal, timeoutMs) {
+          recordedTimeouts.push({ kind: "unary", timeoutMs, signal });
+          return {
+            stream: false,
+            service: {} as never,
+            method: {} as never,
+            header: new Headers(),
+            trailer: new Headers(),
+            message: {} as never,
+          };
+        },
+        async stream(_method, signal, timeoutMs) {
+          recordedTimeouts.push({ kind: "stream", timeoutMs, signal });
+          return {
+            stream: true,
+            service: {} as never,
+            method: {} as never,
+            header: new Headers(),
+            trailer: new Headers(),
+            message: (async function* () {})(),
+          };
+        },
+      };
+      return {
+        manager: { state: () => "open" } as never,
+        jsonTransport: fakeTransport,
+        binaryTransport: fakeTransport,
+        inFlight: 0,
+      };
+    },
+  });
+  const tFileH2 = noDefaultTimeoutPool.transportFor("https://codewire.sh", "tok", undefined, true);
+  const callerSignal = new AbortController().signal;
+  await tFileH2.unary({} as never, undefined, undefined, undefined, {} as never);
+  await tFileH2.unary({} as never, callerSignal, 4_321, undefined, {} as never);
+  const s1 = await tFileH2.stream({} as never, undefined, undefined, undefined, (async function* () {})());
+  for await (const _chunk of s1.message) { /* drain */ }
+  const s2 = await tFileH2.stream({} as never, callerSignal, 7_654, undefined, (async function* () {})());
+  for await (const _chunk of s2.message) { /* drain */ }
+  assert.deepEqual(recordedTimeouts, [
+    { kind: "unary", timeoutMs: undefined, signal: undefined },
+    { kind: "unary", timeoutMs: 4_321, signal: callerSignal },
+    { kind: "stream", timeoutMs: undefined, signal: undefined },
+    { kind: "stream", timeoutMs: 7_654, signal: callerSignal },
+  ]);
+
+  // 7. FileService transports omit defaultTimeoutMs so large transfers are not
+  //    killed by the short default RPC timeout, while non-file RPCs still apply
+  //    it and per-call timeoutMs / AbortSignal remain enforced on FileService.
+  const delay = (ms: number, signal?: AbortSignal) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason ?? new Error("aborted"));
+        return;
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal?.reason ?? new Error("aborted"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+
+  const slowTransferMs = 150;
+  const server = createServer(
+    connectNodeAdapter({
+      routes: (router) => {
+        router.service(ApiKeyService, {
+          async listApiKeys(_req, context) {
+            await delay(slowTransferMs, context.signal);
+            return { apiKeys: [] };
+          },
+        });
+        router.service(FileService, {
+          async writeFiles(req, context) {
+            await delay(slowTransferMs, context.signal);
+            return {
+              files: req.files.map((f) => ({
+                path: f.path,
+                size: BigInt(f.content.byteLength),
+              })),
+            };
+          },
+          async *downloadFile(_req, context) {
+            yield {
+              payload: {
+                case: "chunk" as const,
+                value: new TextEncoder().encode("part-1-"),
+              },
+            };
+            await delay(slowTransferMs, context.signal);
+            yield {
+              payload: {
+                case: "chunk" as const,
+                value: new TextEncoder().encode("part-2"),
+              },
+            };
+          },
+          async uploadFile(requests, context) {
+            let total = 0;
+            for await (const msg of requests) {
+              if (msg.payload.case === "chunk") {
+                total += msg.payload.value.byteLength;
+              }
+            }
+            await delay(slowTransferMs, context.signal);
+            return { path: "/workspace/large.bin", size: BigInt(total) };
+          },
+          async uploadFilePart(requests, context) {
+            let total = 0;
+            let finish = false;
+            for await (const msg of requests) {
+              if (msg.payload.case === "header") {
+                finish = msg.payload.value.finish;
+              } else if (msg.payload.case === "chunk") {
+                total += msg.payload.value.byteLength;
+              }
+            }
+            await delay(slowTransferMs, context.signal);
+            return { path: "/workspace/large.bin", size: BigInt(total), finished: finish };
+          },
+        });
+      },
+    }),
+  );
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const clients = createCodewireClients({
+    bearer: "test-token",
+    baseUrl: `http://127.0.0.1:${port}`,
+    timeout: 50,
+  });
+
+  try {
+    // Non-file unary RPC still enforces options.timeout (50ms < 150ms).
+    await assert.rejects(
+      clients.apiKeys.listApiKeys({}),
+      (err: unknown) => err instanceof ConnectError && err.code === Code.DeadlineExceeded,
+      "non-file RPC should still time out under options.timeout",
+    );
+
+    // Slow FileService uploadFile, uploadFilePart, downloadFile, and writeFiles
+    // outlive the 50ms client default timeout without error.
+    const uploadRes = await clients.fileUploads.uploadFile(
+      (async function* () {
+        yield {
+          payload: {
+            case: "header" as const,
+            value: { orgId: "org_1", environmentId: "env_1", path: "/workspace/large.bin" },
+          },
+        };
+        yield {
+          payload: {
+            case: "chunk" as const,
+            value: new Uint8Array(1024),
+          },
+        };
+      })(),
+    );
+    assert.equal(uploadRes.size, 1024n, "uploadFile should not be killed by defaultTimeoutMs");
+
+    const uploadPartRes = await clients.fileUploads.uploadFilePart(
+      (async function* () {
+        yield {
+          payload: {
+            case: "header" as const,
+            value: {
+              orgId: "org_1",
+              environmentId: "env_1",
+              path: "/workspace/large.bin",
+              uploadId: "u1",
+              offset: 0n,
+              finish: true,
+            },
+          },
+        };
+        yield {
+          payload: {
+            case: "chunk" as const,
+            value: new Uint8Array(2048),
+          },
+        };
+      })(),
+    );
+    assert.equal(uploadPartRes.size, 2048n, "uploadFilePart should not be killed by defaultTimeoutMs");
+    assert.equal(uploadPartRes.finished, true);
+
+    const downloadedParts: string[] = [];
+    for await (const resp of clients.files.downloadFile({
+      orgId: "org_1",
+      environmentId: "env_1",
+      path: "/workspace/large.bin",
+    })) {
+      if (resp.payload.case === "chunk") {
+        downloadedParts.push(new TextDecoder().decode(resp.payload.value));
+      }
+    }
+    assert.equal(downloadedParts.join(""), "part-1-part-2", "downloadFile should not be killed by defaultTimeoutMs");
+
+    const writeRes = await clients.files.writeFiles({
+      orgId: "org_1",
+      environmentId: "env_1",
+      files: [{ path: "/workspace/w.bin", content: new Uint8Array(512) }],
+    });
+    assert.equal(writeRes.files[0]?.size, 512n, "writeFiles should not be killed by defaultTimeoutMs");
+
+    // Per-call timeoutMs is still enforced on FileService uploads and downloads.
+    await assert.rejects(
+      clients.fileUploads.uploadFile(
+        (async function* () {
+          yield {
+            payload: {
+              case: "header" as const,
+              value: { orgId: "org_1", environmentId: "env_1", path: "/workspace/large.bin" },
+            },
+          };
+          yield {
+            payload: {
+              case: "chunk" as const,
+              value: new Uint8Array(64),
+            },
+          };
+        })(),
+        { timeoutMs: 30 },
+      ),
+      (err: unknown) => err instanceof ConnectError && err.code === Code.DeadlineExceeded,
+      "caller-supplied timeoutMs must still cancel uploadFile",
+    );
+
+    await assert.rejects(
+      (async () => {
+        for await (const _resp of clients.files.downloadFile(
+          { orgId: "org_1", environmentId: "env_1", path: "/workspace/large.bin" },
+          { timeoutMs: 30 },
+        )) {
+          // drain
+        }
+      })(),
+      (err: unknown) => err instanceof ConnectError && err.code === Code.DeadlineExceeded,
+      "caller-supplied timeoutMs must still cancel downloadFile",
+    );
+
+    // Per-call AbortSignal is still enforced on FileService uploads and downloads.
+    const uploadAbort = new AbortController();
+    setTimeout(() => uploadAbort.abort(), 30);
+    await assert.rejects(
+      clients.fileUploads.uploadFile(
+        (async function* () {
+          yield {
+            payload: {
+              case: "header" as const,
+              value: { orgId: "org_1", environmentId: "env_1", path: "/workspace/large.bin" },
+            },
+          };
+          yield {
+            payload: {
+              case: "chunk" as const,
+              value: new Uint8Array(64),
+            },
+          };
+        })(),
+        { signal: uploadAbort.signal },
+      ),
+      (err: unknown) => err instanceof ConnectError && err.code === Code.Canceled,
+      "caller-supplied AbortSignal must still cancel uploadFile",
+    );
+
+    const downloadAbort = new AbortController();
+    setTimeout(() => downloadAbort.abort(), 30);
+    await assert.rejects(
+      (async () => {
+        for await (const _resp of clients.files.downloadFile(
+          { orgId: "org_1", environmentId: "env_1", path: "/workspace/large.bin" },
+          { signal: downloadAbort.signal },
+        )) {
+          // drain
+        }
+      })(),
+      (err: unknown) => err instanceof ConnectError && err.code === Code.Canceled,
+      "caller-supplied AbortSignal must still cancel downloadFile",
+    );
+  } finally {
+    clients.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 
   console.log("transport tests passed");
 }
