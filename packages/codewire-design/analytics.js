@@ -61,7 +61,51 @@
     return payload;
   };
 
+  const AD_CLICK_EVENTS = {
+    'cta-book-demo': 'book_demo',
+    'cta-copy-install-prompt': 'copy_install_prompt',
+  };
+
+  const readAdClickCookie = () => {
+    if (typeof document === 'undefined' || typeof document.cookie !== 'string') return null;
+    for (const part of document.cookie.split(';')) {
+      const trimmed = part.trim();
+      if (trimmed.startsWith('cw_ad_click=')) {
+        const value = trimmed.slice('cw_ad_click='.length).trim();
+        return value.length > 0 ? value : null;
+      }
+    }
+    return null;
+  };
+
+  const reportAdConversion = (eventName) => {
+    const click = readAdClickCookie();
+    if (!click) return;
+    const dedupeKey = `cw_ad_conv:${eventName}:${click}`;
+    try {
+      if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(dedupeKey)) return;
+      if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(dedupeKey, '1');
+    } catch (e) {}
+    if (typeof fetch !== 'function') return;
+    fetch('/_analytics/ad-conversion', {
+      method: 'POST',
+      credentials: 'same-origin',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: eventName }),
+    }).catch(() => {});
+  };
+
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('click', (event) => {
+      const target = event && event.target && typeof event.target.closest === 'function'
+        ? event.target.closest('[data-umami-event]')
+        : null;
+      if (!target) return;
+      const umamiEvent = target.getAttribute('data-umami-event');
+      const adEvent = umamiEvent ? AD_CLICK_EVENTS[umamiEvent] : null;
+      if (adEvent) reportAdConversion(adEvent);
+    });
     if (document.readyState === 'complete') {
       identify();
     } else {

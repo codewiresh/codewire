@@ -81,6 +81,48 @@ spec:
                   name: codewire-dashboard-public-config
                   key: CODEWIRE_ANALYTICS_WEBSITE_ID
                   optional: true
+            - name: CODEWIRE_GOOGLE_ADS_CUSTOMER_ID
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_CUSTOMER_ID
+                  optional: true
+            - name: CODEWIRE_GOOGLE_ADS_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_CLIENT_ID
+                  optional: true
+            - name: CODEWIRE_GOOGLE_ADS_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_CLIENT_SECRET
+                  optional: true
+            - name: CODEWIRE_GOOGLE_ADS_REFRESH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_REFRESH_TOKEN
+                  optional: true
+            - name: CODEWIRE_GOOGLE_ADS_BOOK_DEMO_ACTION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_BOOK_DEMO_ACTION_ID
+                  optional: true
+            - name: CODEWIRE_GOOGLE_ADS_SIGNUP_ACTION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_SIGNUP_ACTION_ID
+                  optional: true
+            - name: CODEWIRE_GOOGLE_ADS_COPY_INSTALL_PROMPT_ACTION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_COPY_INSTALL_PROMPT_ACTION_ID
+                  optional: true
             - name: SANDBOX_CONFIDENTIAL_STORAGE_ENABLED
               valueFrom:
                 configMapKeyRef:

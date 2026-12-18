@@ -130,6 +130,8 @@ impl Config {
             optional_env("CODEWIRE_ANALYTICS_WEBSITE_ID")?,
             &public_origin,
         )?;
+        // Fail fast on partial or malformed Google Ads conversion settings.
+        let _ = crate::google_ads::DashboardGoogleAdsClient::from_env()?;
 
         Ok(Self {
             listen_addr,

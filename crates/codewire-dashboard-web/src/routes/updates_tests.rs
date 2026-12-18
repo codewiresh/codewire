@@ -380,8 +380,9 @@ async fn each_read_records_its_outcome_on_an_exported_span_and_a_failure_in_the_
                 tracing::Level::WARN
             ),
             ("codewire_dashboard_web::config", tracing::Level::WARN),
+            ("codewire_dashboard_web::google_ads", tracing::Level::INFO),
         ],
-        "the dashboard logs its Updates reader and startup config warnings and nothing else"
+        "the dashboard logs its Updates reader, startup config warnings, and Google Ads conversion outcomes and nothing else"
     );
     assert_eq!(
         *spans.logged.lock().unwrap(),

@@ -379,6 +379,12 @@ async fn record_and_upload(
             .execute(pool)
             .await
             .context("mark google_ads_conversions row sent")?;
+            tracing::info!(
+                invoice_id = %purchase.stripe_invoice_id,
+                organization_id = %purchase.organization_id,
+                click_kind = click.kind.as_str(),
+                "Google Ads purchase conversion uploaded"
+            );
             Ok(())
         }
         Err(error) => {

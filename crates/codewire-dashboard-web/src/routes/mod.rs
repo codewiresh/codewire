@@ -5,6 +5,7 @@
 //! server-sent event streams below `/_events/`. Public page URLs stay clean,
 //! and later lanes add their route constants here only when integrating.
 
+mod ad_conversions;
 mod admin;
 mod admin_credit;
 mod agent_attachments;
@@ -86,6 +87,7 @@ pub(crate) use organization_context::remember_organization;
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .merge(public_routes())
+        .merge(ad_conversions::router())
         .merge(preferences::router())
         .merge(account_routes())
         .merge(onboarding_routes())

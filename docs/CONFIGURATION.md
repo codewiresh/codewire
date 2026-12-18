@@ -646,7 +646,10 @@ When a visitor arrives on a public or docs page with `?gclid=`, `?gbraid=`, or `
 | Variable | Required | Meaning | Example |
 |---|---|---|---|
 | `CODEWIRE_GOOGLE_ADS_CUSTOMER_ID` | No | Google Ads customer ID (digits, optional dashes). Set with the other four required variables below from the `codewire-billing-google-ads` Secret. | `1234567890` |
-| `CODEWIRE_GOOGLE_ADS_CONVERSION_ACTION_ID` | No | Numeric Google Ads conversion action ID for Purchases. | `987654321` |
+| `CODEWIRE_GOOGLE_ADS_CONVERSION_ACTION_ID` | No | Numeric Google Ads conversion action ID for Purchases (`codewire-billing`). | `987654321` |
+| `CODEWIRE_GOOGLE_ADS_BOOK_DEMO_ACTION_ID` | No | Optional numeric Google Ads conversion action ID for Book a demo CTA clicks (`codewire-dashboard-web`). | `111222333` |
+| `CODEWIRE_GOOGLE_ADS_SIGNUP_ACTION_ID` | No | Optional numeric Google Ads conversion action ID for account sign-ups (`codewire-dashboard-web`). | `444555666` |
+| `CODEWIRE_GOOGLE_ADS_COPY_INSTALL_PROMPT_ACTION_ID` | No | Optional numeric Google Ads conversion action ID for Copy install prompt clicks (`codewire-dashboard-web`). | `777888999` |
 | `CODEWIRE_GOOGLE_ADS_CLIENT_ID` | No | Google OAuth2 client ID for Google Ads API token refresh. | *(secret)* |
 | `CODEWIRE_GOOGLE_ADS_CLIENT_SECRET` | No | Google OAuth2 client secret. | *(secret)* |
 | `CODEWIRE_GOOGLE_ADS_REFRESH_TOKEN` | No | Google OAuth2 refresh token scoped to `https://www.googleapis.com/auth/adwords`. | *(secret)* |

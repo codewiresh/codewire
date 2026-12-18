@@ -55,6 +55,9 @@ pub(crate) struct AppState {
     pub(crate) updates: Option<std::sync::Arc<crate::updates_connect::Updates>>,
     /// The public pages' analytics tag; `None` leaves them untagged.
     pub(crate) analytics: Option<crate::analytics::Analytics>,
+    /// Optional server-side Google Ads conversion uploader (`book_demo`,
+    /// `create_account`, `copy_install_prompt`).
+    pub(crate) google_ads: Option<crate::google_ads::DashboardGoogleAdsClient>,
 }
 
 impl AppState {
@@ -132,6 +135,9 @@ impl AppState {
                 .updates_site
                 .map(|site| std::sync::Arc::new(crate::updates_connect::Updates::new(site))),
             analytics: config.analytics,
+            google_ads: crate::google_ads::DashboardGoogleAdsClient::from_env()
+                .ok()
+                .flatten(),
         }
     }
 }

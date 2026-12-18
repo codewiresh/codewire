@@ -124,6 +124,19 @@ pub(in crate::routes) async fn signup_action(
         )
         .await;
     }
+    if let Some(google_ads) = state.google_ads.as_ref()
+        && let Some(click) = cookie_value(
+            &headers,
+            codewire_server_core::ad_click::AD_CLICK_COOKIE_NAME,
+        )
+        .and_then(codewire_server_core::ad_click::parse_ad_click)
+    {
+        google_ads.notify(
+            crate::google_ads::ConversionEvent::CreateAccount,
+            click,
+            None,
+        );
+    }
     if identity
         .body
         .as_ref()
@@ -241,6 +254,20 @@ pub(in crate::routes) async fn signup_complete_action(
         }
     };
     let clear = clear_scoped_cookie(&state.public_origin, OAUTH_SIGNUP_COOKIE, OAUTH_SIGNUP_PATH);
+    if identity.status.is_success()
+        && let Some(google_ads) = state.google_ads.as_ref()
+        && let Some(click) = cookie_value(
+            &headers,
+            codewire_server_core::ad_click::AD_CLICK_COOKIE_NAME,
+        )
+        .and_then(codewire_server_core::ad_click::parse_ad_click)
+    {
+        google_ads.notify(
+            crate::google_ads::ConversionEvent::CreateAccount,
+            click,
+            None,
+        );
+    }
     match (identity.status, identity.body.as_ref()) {
         (status, Some(body)) if status.is_success() && body.access_pending => with_response_cookie(
             render_page(AuthStatusTemplate {

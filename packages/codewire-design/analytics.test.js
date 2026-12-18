@@ -202,3 +202,73 @@ test('a signed-in page calls umami.identify with the account user id and no data
     env.restore();
   }
 });
+
+test('book-a-demo and copy-install-prompt clicks post to /_analytics/ad-conversion only when cw_ad_click cookie is set and deduplicate per session', async () => {
+  const fetchCalls = [];
+  const storage = new Map();
+  let currentCookie = '';
+  const docListeners = new Map();
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocation = globalThis.location;
+  const prevFetch = globalThis.fetch;
+  const prevSessionStorage = globalThis.sessionStorage;
+
+  globalThis.window = {
+    addEventListener: () => {},
+  };
+  globalThis.location = new URL('https://codewire.sh/');
+  globalThis.document = {
+    readyState: 'complete',
+    get cookie() {
+      return currentCookie;
+    },
+    querySelector: () => null,
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url, init });
+    return { ok: true };
+  };
+  globalThis.sessionStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+  };
+
+  try {
+    await import(`./analytics.js?adconv=${++instanceId}`);
+    const click = (umamiEvent) => {
+      const el = {
+        closest: (sel) => (sel === '[data-umami-event]' ? el : null),
+        getAttribute: (name) => (name === 'data-umami-event' ? umamiEvent : null),
+      };
+      for (const fn of docListeners.get('click') ?? []) fn({ target: el });
+    };
+
+    // Without cw_ad_click cookie, clicking sends nothing.
+    click('cta-book-demo');
+    click('cta-copy-install-prompt');
+    expect(fetchCalls.length).toBe(0);
+
+    // With cw_ad_click cookie, each conversion event posts once per session.
+    currentCookie = 'cw_ad_click=gclid:CjwKCAiA_test_click';
+    click('cta-book-demo');
+    click('cta-book-demo');
+    click('cta-copy-install-prompt');
+    click('cta-signup'); // unrelated event should not post
+    expect(fetchCalls.length).toBe(2);
+    expect(fetchCalls[0].url).toBe('/_analytics/ad-conversion');
+    expect(JSON.parse(fetchCalls[0].init.body)).toEqual({ event: 'book_demo' });
+    expect(JSON.parse(fetchCalls[1].init.body)).toEqual({ event: 'copy_install_prompt' });
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.location = prevLocation;
+    globalThis.fetch = prevFetch;
+    globalThis.sessionStorage = prevSessionStorage;
+  }
+});
