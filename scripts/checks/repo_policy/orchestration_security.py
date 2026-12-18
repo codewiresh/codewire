@@ -598,7 +598,7 @@ SNAPSHOT_CLEARING = (
     "has(object.spec.networkPolicy.ingress) && size(object.spec.networkPolicy.ingress) == 0 && "
     "has(object.spec.networkPolicy.egress) && size(object.spec.networkPolicy.egress) == 0 name: clearing"
 )
-SNAPSHOT_CLEARING_USES = 8
+SNAPSHOT_CLEARING_USES = 9
 # The daemon's run directory is bounded memory on every template but the
 # clearing one (docs/dev/SANDBOX-IDENTITY.md, "Memory only"); an update that
 # keeps the stored template's run directory unchanged is admitted, so a
@@ -933,6 +933,7 @@ def assert_warm_pool(resources: list[str], target: dict[str, str], label: str, o
             "(!has(variables.pod.hostPID) || !variables.pod.hostPID)",
             "(!has(variables.pod.hostIPC) || !variables.pod.hostIPC)",
             "!has(variables.pod.hostAliases) && !has(variables.pod.nodeName)",
+            "variables.clearing ? !has(variables.pod.priorityClassName) : (!has(variables.pod.priorityClassName) || variables.pod.priorityClassName == 'codewire-sandbox')",
             "variables.pod.runtimeClassName != 'confidential'",
             "'io.katacontainers.config.hypervisor.kernel_params' in object.spec.podTemplate.metadata.annotations",
             # A Block claim is commodity's (codewire#3718); the confidential
@@ -2211,6 +2212,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "!variables.pod.hostIPC",
                 "!variables.pod.shareProcessNamespace",
                 "!has(variables.pod.nodeName)",
+                "(variables.isClearing || variables.isOciCacheBuild) ? !has(variables.pod.priorityClassName) : (!has(variables.pod.priorityClassName) || variables.pod.priorityClassName == 'codewire-sandbox')",
                 "variables.isStartMode && !variables.confidentialPod && !variables.isClearing && !variables.isOciCacheBuild && dyn(variables.pod.affinity).all(k, k == 'nodeAffinity')",
                 "has(e.key) && e.key == 'kubernetes.io/hostname' && has(e.operator) && e.operator == 'In' && has(e.values) && size(e.values) == 1",
                 "variables.volumes.all(v, !has(v.hostPath))",

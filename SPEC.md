@@ -659,6 +659,26 @@ detail; this section states the contract.
   email, and repeated restarts of the same Sandbox deduplicated in the summary).
   The journey is
   [`sandbox-unplanned-restart`](docs/journeys/cloud-sandbox.md#sandbox-unplanned-restart-a-restart-nobody-asked-for-is-shown-and-the-owners-are-emailed).
+- **Sandbox Pod disruption and priority policy** (#6097): claimed Sandbox Pods
+  (`codewire.sh/type=workspace` with `codewire.sh/environment-id` set) are
+  protected from voluntary eviction (`kubectl drain` / the Eviction API) by a
+  sandbox-namespace `PodDisruptionBudget` (`cw-sandbox-workspaces`,
+  `maxUnavailable: 0`). Planned node drains go through the product
+  node-maintenance flow (`AdminService.PrepareNodeMaintenance`,
+  `docs/dev/SANDBOX-SLEEP.md`), which notifies affected owners ahead of time
+  and evacuates or cleanly hibernates disk-backed Sandboxes before the node is
+  drained; unclaimed warm-pool Pods do not carry `codewire.sh/environment-id`
+  and remain freely evictable. Every Sandbox Pod renders with
+  `priorityClassName: codewire-sandbox`, backed by the cluster-scoped
+  `PriorityClass` `codewire-sandbox` (`value: 100000`, `globalDefault: false`,
+  `preemptionPolicy: Never`), placing running Sandboxes above default-priority
+  helper workloads (`cw-image-cache`, `cw-snapshot-clearing`,
+  `cw-oci-image-cache-build`) under kubelet node-pressure eviction and
+  preventing lower-priority preemption without allowing pending Sandboxes to
+  preempt other workloads. Admission policies restrict `priorityClassName` to
+  unset or `codewire-sandbox` on workspace templates and Pods, and forbid it on
+  helper Pods. The journey is
+  [`reboot-sandbox-policy`](docs/journeys/node-reboot.md#reboot-sandbox-policy-sandbox-pods-carry-a-disruption-budget-and-priority-class-and-planned-drains-use-node-maintenance).
 - **Account-suspension stops** (#6107): when an administrator suspends an
   account (`SuspendAccount`), orchestration stops every running Sandbox in
   organizations the account alone owns and any Sandbox the account created in

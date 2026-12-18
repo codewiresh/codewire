@@ -3,13 +3,13 @@
   "kind": "SandboxTemplate",
   "metadata": {
     "annotations": {
-      "codewire.sh/pool-revision": "34c6a4323b74ea9ef19d38e31e4f2bf1598128d875206f326091cfb2fa192a92"
+      "codewire.sh/pool-revision": "34d8d765cad73d74e430684c8402528b77a459a06109a1b5823ed306416fad31"
     },
     "labels": {
       "app.kubernetes.io/managed-by": "codewire",
       "codewire.sh/type": "workspace-pool"
     },
-    "name": "cw-pool-1000m-4096mi-10gi-26a5a359",
+    "name": "cw-pool-1000m-4096mi-10gi-db429345",
     "namespace": "dev-sandboxes"
   },
   "spec": {
@@ -215,7 +215,7 @@
               },
               {
                 "name": "CODEWIRE_WORKSPACE_POOL_REVISION",
-                "value": "34c6a4323b74ea9ef19d38e31e4f2bf1598128d875206f326091cfb2fa192a92"
+                "value": "34d8d765cad73d74e430684c8402528b77a459a06109a1b5823ed306416fad31"
               }
             ],
             "image": "registry.example.invalid/codewire/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111",
@@ -542,6 +542,7 @@
             ]
           }
         ],
+        "priorityClassName": "codewire-sandbox",
         "restartPolicy": "Never",
         "runtimeClassName": "commodity",
         "securityContext": {

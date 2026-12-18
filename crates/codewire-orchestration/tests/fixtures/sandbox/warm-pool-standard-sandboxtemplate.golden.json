@@ -369,6 +369,7 @@
         "dnsPolicy": "None",
         "enableServiceLinks": false,
         "hostUsers": false,
+        "priorityClassName": "codewire-sandbox",
         "restartPolicy": "Never",
         "runtimeClassName": "standard",
         "securityContext": {

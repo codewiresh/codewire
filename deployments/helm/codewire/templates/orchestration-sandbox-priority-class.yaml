@@ -1,0 +1,21 @@
+{{- if .Values.orchestration.enabled }}
+# Priority class for Codewire Sandbox Pods (#6097).
+# Ranks running Sandboxes above default-priority helper workloads under
+# kubelet node-pressure eviction and blocks lower-priority preemption without
+# preempting other pods.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: codewire-sandbox
+  labels:
+    app.kubernetes.io/component: orchestration
+    app.kubernetes.io/name: codewire
+    app.kubernetes.io/part-of: codewire
+value: 100000
+globalDefault: false
+preemptionPolicy: Never
+description: >-
+  Priority class for Codewire Sandbox Pods. Ranks running Sandboxes above
+  default-priority helper workloads under node-pressure eviction and blocks
+  lower-priority preemption without preempting other pods.
+{{- end }}

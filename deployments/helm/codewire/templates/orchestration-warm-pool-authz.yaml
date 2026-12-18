@@ -774,6 +774,13 @@ spec:
         (!has(variables.pod.hostIPC) || !variables.pod.hostIPC) &&
         !has(variables.pod.hostAliases) && !has(variables.pod.nodeName)
       message: warm-pool members share no host namespace, carry no host alias and are never pinned to a node
+    # Sandbox priority policy (#6097): workspace templates may only use unset or
+    # codewire-sandbox; snapshot-clearing templates must omit priorityClassName.
+    - expression: >-
+        variables.clearing
+        ? !has(variables.pod.priorityClassName)
+        : (!has(variables.pod.priorityClassName) || variables.pod.priorityClassName == 'codewire-sandbox')
+      message: workspace templates may only use priorityClassName codewire-sandbox (and snapshot-clearing templates must omit priorityClassName)
     - expression: >-
         variables.environmentTemplate ||
         (!has(variables.pod.runtimeClassName) || variables.pod.runtimeClassName != 'confidential') &&

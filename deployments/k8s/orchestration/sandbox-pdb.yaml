@@ -1,0 +1,19 @@
+# Disruption budget for claimed user Sandbox Pods in the sandbox namespace (#6097).
+# Blocks voluntary eviction (kubectl drain / Eviction API) so planned drains
+# go through AdminService.PrepareNodeMaintenance first; unclaimed warm-pool
+# Pods do not carry codewire.sh/environment-id and remain freely evictable.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: cw-sandbox-workspaces
+  namespace: prod
+  labels:
+    app.kubernetes.io/component: orchestration
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      codewire.sh/type: workspace
+    matchExpressions:
+      - key: codewire.sh/environment-id
+        operator: Exists

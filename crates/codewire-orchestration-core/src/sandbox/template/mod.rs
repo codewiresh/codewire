@@ -185,6 +185,9 @@ pub const DEFAULT_DIND_IMAGE: &str = "docker.io/library/docker:29.9.2-dind@sha25
 pub const WORKSPACE_DAEMON_PORT: i64 = codewire_daemon_proto::WORKSPACE_DAEMON_PORT as i64;
 pub const WORKSPACE_DAEMON_LISTEN_ADDR: &str = "0.0.0.0:7777";
 pub const SANDBOX_SERVICE_ACCOUNT: &str = codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT;
+/// PriorityClass assigned to every Sandbox Pod (and warm-pool member Pod).
+/// Matches the cluster-scoped `PriorityClass/codewire-sandbox` manifest.
+pub const SANDBOX_PRIORITY_CLASS_NAME: &str = "codewire-sandbox";
 pub const DIND_SOCKET_PATH: &str = "/var/run/docker/docker.sock";
 pub const KATA_COCO_INIT_DATA_ANNOTATION_KEY: &str =
     "io.katacontainers.config.hypervisor.cc_init_data";

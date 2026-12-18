@@ -27,6 +27,7 @@ Updated 2026-12-16.
 | `reboot-stun-relay` | STUN and the UDP peer relay | not yet observed (#4461) | not yet observed |
 | `reboot-mesh` | the Mesh API and its members' sessions | not yet observed (#3542 step 5) | not yet observed |
 | `reboot-restart-notice` | the sandbox on the lost node comes back and says why (and on `node_lost`, that its workspace disk was lost) | not yet observed; Pod deletion (`runtime_replaced`), CLI `Notice:`/`Restarted:`, dashboard banner & list, and stop/start clearing observed on Dev 2026-12-16 (#6104) | not yet observed |
+| `reboot-sandbox-policy` | Sandbox Pods carry `priorityClassName: codewire-sandbox`, `PodDisruptionBudget/cw-sandbox-workspaces` blocks raw voluntary eviction of claimed Sandboxes, and planned drains go through `PrepareNodeMaintenance` | not yet observed (#6097) | not yet observed |
 
 ## Before any of these
 
@@ -272,3 +273,35 @@ Updated 2026-12-16.
       via a real cluster node reboot on Dev).
   - Production: not yet observed. The drains of 2026-11-13 did not record
     what a sandbox on the drained node showed.
+
+## `reboot-sandbox-policy`: Sandbox Pods carry a disruption budget and priority class, and planned drains use node maintenance
+
+- **Entry points:** `kubectl get priorityclass codewire-sandbox`,
+  `kubectl -n <sandbox-ns> get pdb cw-sandbox-workspaces`,
+  `kubectl -n <sandbox-ns> get pod <sandbox-pod> -o jsonpath='{.spec.priorityClassName}'`,
+  and a planned node drain through `upgrade-node` / `AdminService.PrepareNodeMaintenance` (#6097).
+- **States to exercise:** a running claimed Sandbox Pod on a runtime node, an
+  unclaimed warm-pool Pod, a dry-run or raw eviction attempt against the
+  claimed Sandbox Pod, and a planned node drain through `PrepareNodeMaintenance`
+  with advance owner notice and clean evacuation/hibernation of disk-backed
+  Sandboxes.
+- **Driving it:**
+  - Verify `PriorityClass/codewire-sandbox` (`value: 100000`,
+    `preemptionPolicy: Never`, `globalDefault: false`) and
+    `PodDisruptionBudget/cw-sandbox-workspaces` (`maxUnavailable: 0`, selecting
+    `codewire.sh/type=workspace` with `codewire.sh/environment-id` `Exists`)
+    exist in the cluster.
+  - Verify a running Sandbox Pod renders `spec.priorityClassName: codewire-sandbox`
+    and that `cw-sandbox-workspaces` matches it while excluding unclaimed
+    warm-pool Pods.
+  - Run a planned drain on Dev through the node-maintenance flow: affected
+    owners receive advance notice before the drain starts, disk-backed
+    Sandboxes are evacuated or cleanly hibernated instead of evicted, and the
+    subsequent drain completes cleanly.
+- **Proof:** claimed Sandbox Pods are protected by `cw-sandbox-workspaces` and
+  `codewire-sandbox`, raw voluntary eviction is blocked by the PDB, and a
+  planned drain via `PrepareNodeMaintenance` notifies affected users ahead of
+  time and stops/evacuates disk-backed Sandboxes cleanly.
+- **Observed:**
+  - Dev: not yet observed (#6097).
+  - Production: not yet observed (#6097).

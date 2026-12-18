@@ -348,6 +348,7 @@
             ]
           }
         ],
+        "priorityClassName": "codewire-sandbox",
         "restartPolicy": "Never",
         "runtimeClassName": "runc",
         "securityContext": {

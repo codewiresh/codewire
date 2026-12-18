@@ -3359,6 +3359,104 @@ mod tests {
         assert!(rendered["spec"]["networkPolicy"].get("ingress").is_none());
     }
 
+    /// Every Sandbox Pod profile renders with `priorityClassName: codewire-sandbox`
+    /// while helper Pods (`snapshot-clearing`) omit `priorityClassName` (#6097).
+    #[test]
+    fn sandbox_pod_templates_render_with_sandbox_priority_class() {
+        let commodity = render_sandbox_template("dev-sandboxes", &commodity_opts());
+        assert_eq!(
+            commodity["spec"]["podTemplate"]["spec"]["priorityClassName"].as_str(),
+            Some(SANDBOX_PRIORITY_CLASS_NAME),
+            "commodity template must set priorityClassName"
+        );
+
+        let confidential = render_sandbox_template("dev-sandboxes", &confidential_golden_opts());
+        assert_eq!(
+            confidential["spec"]["podTemplate"]["spec"]["priorityClassName"].as_str(),
+            Some(SANDBOX_PRIORITY_CLASS_NAME),
+            "confidential template must set priorityClassName"
+        );
+
+        let egress = HostedEgressTemplate {
+            stream_addr: "10.96.15.5:8089".into(),
+            binding_addr: "10.96.3.129:8087".into(),
+            fence_revision: "rev-1".into(),
+            gateway: GatewayPeer {
+                namespace: "envoy-gateway-system".into(),
+                gateway_name: "codewire-gateway".into(),
+                gateway_namespace: "prod".into(),
+                port: 8443,
+            },
+            derp_tls_port: 8443,
+            gateway_addr: "10.96.1.20:443".into(),
+            derp_addr: "derp.example.invalid=10.96.4.10:8443".into(),
+            cluster_dns_ip: "10.96.0.10".into(),
+            udp_relay_peers: Vec::new(),
+            oci_mirror_addr: None,
+        };
+        let workspace_image = "registry.example.invalid/codewire/workspace@sha256:5555555555555555555555555555555555555555555555555555555555555555";
+        let standard_runtime = StandardRuntime::parse(
+            "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            &format!(
+                "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 {} {} {}",
+                "3a".repeat(32),
+                "4b".repeat(16),
+                workspace_image
+            ),
+        )
+        .unwrap()
+        .unwrap();
+
+        let standard = render_sandbox_template(
+            "dev-sandboxes",
+            &TemplateOpts {
+                runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+                image: workspace_image.into(),
+                standard_runtime: Some(standard_runtime),
+                hosted_egress: Some(egress.clone()),
+                ..commodity_opts()
+            },
+        );
+        assert_eq!(
+            standard["spec"]["podTemplate"]["spec"]["priorityClassName"].as_str(),
+            Some(SANDBOX_PRIORITY_CLASS_NAME),
+            "standard template must set priorityClassName"
+        );
+
+        let gvisor = render_sandbox_template(
+            "dev-sandboxes",
+            &TemplateOpts {
+                runtime_profile: RUNTIME_PROFILE_GVISOR.into(),
+                hosted_egress: Some(egress),
+                ..commodity_opts()
+            },
+        );
+        assert_eq!(
+            gvisor["spec"]["podTemplate"]["spec"]["priorityClassName"].as_str(),
+            Some(SANDBOX_PRIORITY_CLASS_NAME),
+            "gvisor template must set priorityClassName"
+        );
+
+        let clearing = crate::sandbox::snapshots::render_clearing_template(
+            "dev-sandboxes",
+            &crate::sandbox::snapshots::ClearingOpts {
+                kind: crate::sandbox::snapshots::CaptureKind::Snapshot,
+                snapshot_id: "00000000-0000-0000-0000-000000000001",
+                support_image: TEST_SUPPORT_IMAGE,
+                runtime_class: "commodity",
+                storage_class: "example-workspace-class",
+                restore_size: "20Gi",
+                volume_mode: crate::sandbox::snapshots::VolumeMode::Filesystem,
+            },
+        );
+        assert!(
+            clearing["spec"]["podTemplate"]["spec"]
+                .get("priorityClassName")
+                .is_none(),
+            "snapshot-clearing template must omit priorityClassName"
+        );
+    }
+
     /// The pool rule is in addition to the per-environment policies, which
     /// keep previews and the tailnet's world UDP (codewire#3626 condition 6).
     #[test]

@@ -79,6 +79,8 @@ _SERVICES = {
     ("NetworkPolicy", "cw-live-migration"),
     ("NetworkPolicy", "cw-oci-image-cache-build"),
     ("NetworkPolicy", "cw-snapshot-clearing"),
+    ("PodDisruptionBudget", "cw-sandbox-workspaces"),
+    ("PriorityClass", "codewire-sandbox"),
     ("Role", "codewire-orchestration-image-cache"),
     ("Role", "codewire-orchestration-internal-roots"),
     ("Role", "codewire-orchestration-release-revision"),
@@ -1241,6 +1243,36 @@ class ChartEquivalence(unittest.TestCase):
         self.assertIs(sc["readOnlyRootFilesystem"], True)
         self.assertIn("ALL", sc["capabilities"]["drop"])
         self.assertNotIn("SYS_MODULE", sc["capabilities"]["add"])
+
+    def test_sandbox_pdb_and_priority_class_render(self) -> None:
+        """Sandbox Pods render with a disruption budget and a priority class (#6097)."""
+        rendered = objects(helm("prod", [SOURCE_VALUES]))
+        by_key = {key(document): document for document in rendered}
+
+        pdb = by_key.get(("PodDisruptionBudget", "cw-sandbox-workspaces"))
+        self.assertIsNotNone(pdb, "PodDisruptionBudget/cw-sandbox-workspaces missing from chart render")
+        assert pdb is not None
+        self.assertEqual(pdb["apiVersion"], "policy/v1")
+        self.assertEqual(pdb["metadata"]["namespace"], "prod-sandboxes")
+        self.assertEqual(pdb["spec"]["maxUnavailable"], 0)
+        self.assertEqual(
+            pdb["spec"]["selector"],
+            {
+                "matchLabels": {"codewire.sh/type": "workspace"},
+                "matchExpressions": [
+                    {"key": "codewire.sh/environment-id", "operator": "Exists"},
+                ],
+            },
+        )
+
+        pc = by_key.get(("PriorityClass", "codewire-sandbox"))
+        self.assertIsNotNone(pc, "PriorityClass/codewire-sandbox missing from chart render")
+        assert pc is not None
+        self.assertEqual(pc["apiVersion"], "scheduling.k8s.io/v1")
+        self.assertNotIn("namespace", pc["metadata"])
+        self.assertEqual(pc["value"], 100000)
+        self.assertIs(pc["globalDefault"], False)
+        self.assertEqual(pc["preemptionPolicy"], "Never")
 
 
 if __name__ == "__main__":

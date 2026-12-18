@@ -664,6 +664,15 @@ spec:
         !has(variables.pod.hostAliases) && !has(variables.pod.nodeName) &&
         variables.volumes.all(v, !has(v.hostPath)))
       message: direct warm-pool Pods share no host or process namespace, mount no hostPath, carry no host alias and are never pinned to a node
+    # Sandbox priority policy (#6097): workspace Pods may only use unset or
+    # codewire-sandbox; helper Pods (snapshot-clearing, oci-image-cache-build)
+    # must omit priorityClassName.
+    - expression: >-
+        !variables.isCreate || (
+        (variables.isClearing || variables.isOciCacheBuild)
+        ? !has(variables.pod.priorityClassName)
+        : (!has(variables.pod.priorityClassName) || variables.pod.priorityClassName == 'codewire-sandbox'))
+      message: direct warm-pool Pods may only use priorityClassName codewire-sandbox (and helper Pods must omit priorityClassName)
     # Target-node scheduling affinity: only identity-labeled non-confidential
     # Start Pods may set spec.affinity, and strictly to a single required
     # kubernetes.io/hostname In [node] nodeAffinity term (never pod.spec.nodeName).

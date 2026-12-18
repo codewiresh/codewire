@@ -365,6 +365,7 @@
         },
         "dnsPolicy": "None",
         "enableServiceLinks": false,
+        "priorityClassName": "codewire-sandbox",
         "restartPolicy": "Never",
         "runtimeClassName": "confidential",
         "securityContext": {

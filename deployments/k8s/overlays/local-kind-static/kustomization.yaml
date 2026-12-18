@@ -336,8 +336,8 @@ transformers:
         path: /metadata/namespace
         value: dev-sandboxes
     target:
-      kind: ServiceAccount|NetworkPolicy
-      name: cw-(image-cache|snapshot-clearing)
+      kind: ServiceAccount|NetworkPolicy|PodDisruptionBudget
+      name: cw-(image-cache|snapshot-clearing|sandbox-workspaces)
   - |-
     apiVersion: builtin
     kind: PatchTransformer

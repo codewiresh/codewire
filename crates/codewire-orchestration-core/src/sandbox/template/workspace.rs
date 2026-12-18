@@ -291,7 +291,14 @@ pub(super) fn custom_workspace_supervisor_command(
     )
 }
 
-pub(super) fn build_template_spec(opts: &TemplateOpts, pod_spec: Value) -> Value {
+pub(super) fn build_template_spec(opts: &TemplateOpts, mut pod_spec: Value) -> Value {
+    pod_spec
+        .as_object_mut()
+        .expect("sandbox pod spec object")
+        .insert(
+            "priorityClassName".into(),
+            super::SANDBOX_PRIORITY_CLASS_NAME.into(),
+        );
     let runtime_spec = opts.runtime_profile_spec();
     let mut annotations = Map::new();
     annotations.insert(WORKSPACE_ANNOTATION_KEY.into(), "true".into());

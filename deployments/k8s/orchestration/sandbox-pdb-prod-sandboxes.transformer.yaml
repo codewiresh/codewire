@@ -1,0 +1,13 @@
+apiVersion: builtin
+kind: PatchTransformer
+metadata:
+  name: codewire-sandbox-pdb-prod-sandboxes
+patch: |-
+  - op: replace
+    path: /metadata/namespace
+    value: prod-sandboxes
+target:
+  group: policy
+  version: v1
+  kind: PodDisruptionBudget
+  name: cw-sandbox-workspaces

@@ -397,6 +397,9 @@ fn configure_oci_pull_only_pod_spec(pod_spec: &mut Value) -> anyhow::Result<()> 
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("oci cache build podTemplate.spec must be an object"))?;
     spec_obj.insert("restartPolicy".to_owned(), json!("Never"));
+    // Ephemeral OCI cache build Pods are helper workloads, not user Sandboxes,
+    // so they stay at default priority instead of inheriting codewire-sandbox.
+    spec_obj.remove("priorityClassName");
     let containers = spec_obj
         .get_mut("containers")
         .and_then(Value::as_array_mut)
@@ -832,6 +835,7 @@ mod tests {
         let pod_spec = objects.pod.spec.as_ref().unwrap();
         assert_eq!(pod_spec.restart_policy.as_deref(), Some("Never"));
         assert_eq!(pod_spec.runtime_class_name.as_deref(), Some("standard"));
+        assert_eq!(pod_spec.priority_class_name, None);
         let ws = &pod_spec.containers[0];
         assert_eq!(ws.name, "workspace");
         assert!(ws.readiness_probe.is_none());
@@ -937,6 +941,10 @@ mod tests {
         .unwrap();
 
         let pod_spec = objects.pod.spec.as_ref().unwrap();
+        assert_eq!(
+            pod_spec.priority_class_name.as_deref(),
+            Some(crate::sandbox::template::SANDBOX_PRIORITY_CLASS_NAME)
+        );
         let ws = &pod_spec.containers[0];
         let env = ws.env.as_deref().unwrap();
         let find_env = |name: &str| {

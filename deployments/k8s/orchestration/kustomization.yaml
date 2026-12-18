@@ -24,6 +24,8 @@ resources:
   - network-policy-authz.yaml
   - claim-authz.yaml
   - workspace-binding-network-policy.yaml
+  - sandbox-priority-class.yaml
+  - sandbox-pdb.yaml
 
 configurations:
   - kustomizeconfig.yaml
@@ -35,6 +37,7 @@ transformers:
   - admission-cluster-scope.transformer.yaml
   - image-cache-prod-sandboxes.transformer.yaml
   - direct-warm-pool-prod-sandboxes.transformer.yaml
+  - sandbox-pdb-prod-sandboxes.transformer.yaml
 
 labels:
   - pairs:
