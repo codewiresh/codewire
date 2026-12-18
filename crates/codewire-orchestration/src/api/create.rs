@@ -715,9 +715,15 @@ async fn admit_runtime_create(
     };
     let systemd =
         crate::sandbox::systemd_workspace::admit_create(&state.pool, user, org_id, create);
+    let uses_oci_pull = state
+        .sandbox_cfg
+        .standard_runtime
+        .as_ref()
+        .is_some_and(|sr| sr.uses_oci_pull(image));
     let storage_layout = if profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
         && body.source_snapshot_id.is_none()
         && body.placement_host.is_none()
+        && !uses_oci_pull
     {
         state.sandbox_cfg.standard_storage_layout
     } else {

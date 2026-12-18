@@ -1292,3 +1292,76 @@ fn standard_block_storage_layout_renders_raw_block_rwx_pvc_and_direct_device() {
     );
     assert!(!env(&fs_rendered).contains_key("CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE"));
 }
+
+#[test]
+fn block_runtime_state_matches_direct_warm_pool_vap_in_kustomize_and_helm() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let vap_paths = [
+        repo_root.join("deployments/k8s/orchestration/direct-warm-pool-authz.yaml"),
+        repo_root
+            .join("deployments/helm/codewire/templates/orchestration-direct-warm-pool-authz.yaml"),
+    ];
+    for path in &vap_paths {
+        let content = std::fs::read_to_string(path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        let compact: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            compact.contains(
+                "variables.confidentialPod && has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' && has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '64Mi'"
+            ),
+            "{}: confidentialPod must keep 64Mi Memory runtime-state",
+            path.display()
+        );
+        assert!(
+            compact.contains(
+                "variables.standardBlockPod && (!has(v.emptyDir.medium) || v.emptyDir.medium == '') && has(v.emptyDir.sizeLimit) && isQuantity(string(v.emptyDir.sizeLimit)) && quantity(string(v.emptyDir.sizeLimit)).isGreaterThan(quantity('0')) && !quantity(string(v.emptyDir.sizeLimit)).isGreaterThan(quantity('66Gi'))"
+            ),
+            "{}: standardBlockPod must allow disk-backed bounded (<= 66Gi) runtime-state emptyDir",
+            path.display()
+        );
+        assert!(
+            compact.contains("(!variables.standardBlockPod || ( !variables.standardOciPull &&"),
+            "{}: standardBlockPod must continue forbidding standardOciPull",
+            path.display()
+        );
+    }
+
+    // Rendered Block runtime-state sizeLimit across the full MEMORY_MIB_RANGE
+    // stays disk-backed (no medium) and within the VAP's (0, 66Gi] bound.
+    const VAP_MAX_MIB: i64 = 66 * 1024;
+    for memory_mib in [128_i64, 8_192, 65_536] {
+        let block_opts = TemplateOpts {
+            disk_gib: 30,
+            memory_mib,
+            workspace_storage_class: "linstor-standard-block".into(),
+            standard_storage_layout: super::StandardStorageLayout::Block,
+            ..opts()
+        };
+        super::standard::validate(&block_opts).unwrap();
+        let rendered = render_sandbox_template(NAMESPACE, &block_opts);
+        let volumes = rendered["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .unwrap();
+        let runtime_state = volumes
+            .iter()
+            .find(|v| v["name"] == "runtime-state")
+            .expect("Block standard Pod must declare runtime-state volume");
+        assert!(
+            runtime_state["emptyDir"].get("medium").is_none(),
+            "Block runtime-state must be disk-backed (no medium) for memory_mib={memory_mib}"
+        );
+        let size_limit = runtime_state["emptyDir"]["sizeLimit"]
+            .as_str()
+            .expect("Block runtime-state must set sizeLimit");
+        let mib: i64 = size_limit
+            .strip_suffix("Mi")
+            .expect("Block runtime-state sizeLimit must be in Mi")
+            .parse()
+            .unwrap();
+        assert!(
+            mib > 0 && mib <= VAP_MAX_MIB,
+            "Block runtime-state sizeLimit {size_limit} must stay within (0, {VAP_MAX_MIB}Mi]"
+        );
+    }
+}

@@ -579,18 +579,28 @@ spec:
         e.value.matches('^[1-9][0-9]*$') &&
         e.value == object.metadata.labels['codewire.sh/environment-operation-generation'])))))
       message: a direct standard Pod runs one workspace container with codewire.sh/kvm=1, valid VM state, and either the deployment's digest-pinned workspace disk at /image or identity-labeled oci-pull mode
-    # Confidential SEV-SNP pod-runtime direct Pod shape (#7414): identity-labeled,
-    # broker-only, one workspace container with zero initContainers, codewire.sh/sev-snp=1,
-    # no codewire.sh/kvm, pinned image-disk at /image, downwardAPI init-data at
-    # /etc/codewire/init-data, 64Mi Memory runtime-state at /state, raw Block workspace
-    # at /dev/codewire-workspace, and literal SEV-SNP env vars.
+    # runtime-state emptyDir contract + Confidential SEV-SNP pod-runtime direct
+    # Pod shape (#7414, #8023): runtime-state is 64Mi Memory on confidential
+    # Pods, disk-backed bounded (<= 66Gi) on standard raw-Block Pods for VM
+    # snapshot staging, and forbidden elsewhere. Confidential Pods are
+    # identity-labeled, broker-only, one workspace container with zero
+    # initContainers, codewire.sh/sev-snp=1, no codewire.sh/kvm, pinned
+    # image-disk at /image, downwardAPI init-data at /etc/codewire/init-data,
+    # 64Mi Memory runtime-state at /state, raw Block workspace at
+    # /dev/codewire-workspace, and literal SEV-SNP env vars.
     - expression: >-
         !variables.isCreate || (
         variables.volumes.all(v, v.name != 'runtime-state' ||
-        (variables.confidentialPod || variables.standardBlockPod) && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
+        dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
         dyn(v.emptyDir).all(k, k in ['medium', 'sizeLimit']) &&
+        (variables.confidentialPod &&
         has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' &&
-        has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '64Mi') &&
+        has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '64Mi' ||
+        variables.standardBlockPod &&
+        (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
+        has(v.emptyDir.sizeLimit) && isQuantity(string(v.emptyDir.sizeLimit)) &&
+        quantity(string(v.emptyDir.sizeLimit)).isGreaterThan(quantity('0')) &&
+        !quantity(string(v.emptyDir.sizeLimit)).isGreaterThan(quantity('66Gi')))) &&
         (!variables.confidentialPod || (
         variables.hostedEgress &&
         has(variables.pod.restartPolicy) && variables.pod.restartPolicy == 'Never' &&

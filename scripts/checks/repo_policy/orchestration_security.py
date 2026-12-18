@@ -2225,6 +2225,8 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "e.name == 'CODEWIRE_VM_RESTORE_GENERATION'",
                 "v.emptyDir.medium == 'Memory'",
                 "string(v.emptyDir.sizeLimit) == '16Mi'",
+                "variables.confidentialPod && has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' && has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '64Mi'",
+                "variables.standardBlockPod && (!has(v.emptyDir.medium) || v.emptyDir.medium == '') && has(v.emptyDir.sizeLimit) && isQuantity(string(v.emptyDir.sizeLimit)) && quantity(string(v.emptyDir.sizeLimit)).isGreaterThan(quantity('0')) && !quantity(string(v.emptyDir.sizeLimit)).isGreaterThan(quantity('66Gi'))",
                 "variables.pod.dnsConfig.nameservers == ['192.0.2.1']",
                 "c.command == ['/usr/local/bin/cw', '__hosted-egress-tun', '--owner-uid', '1000']",
                 "c.command == ['/usr/local/bin/cw', '__gvisor-egress-tunnel']",

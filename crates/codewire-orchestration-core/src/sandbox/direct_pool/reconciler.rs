@@ -836,8 +836,9 @@ fn render_seeded_oci_warm_pools_from_entries(
     let Some(sr) = cfg.standard_runtime.as_ref() else {
         return rendered;
     };
-    let storage_class = cfg.effective_standard_storage_class();
-    let block_storage_class = cfg.standard_block_storage_class.trim();
+    // Seeded OCI warm pools run in `oci-pull` mode, which always uses
+    // Filesystem layout on `workspace_storage_class`.
+    let storage_class = cfg.workspace_storage_class.trim();
     let max_size_gib = i32::try_from(shape.disk_gib).unwrap_or(i32::MAX);
     let epoch = configured_rollout_epoch();
     for seed_image in seed_images {
@@ -857,24 +858,8 @@ fn render_seeded_oci_warm_pools_from_entries(
             }
         };
         if entry.storage_class != storage_class {
-            // Keep serving Ready seeded OCI warm-pool Pods on the prior storage
-            // class and matching volume layout until the target storage class
-            // snapshot becomes Ready; once it does, surge-before-drain replaces
-            // them cleanly by rollout_family.
             opts.workspace_storage_class = entry.storage_class.clone();
-            opts.standard_storage_layout =
-                if !block_storage_class.is_empty() && entry.storage_class == block_storage_class {
-                    StandardStorageLayout::Block
-                } else {
-                    StandardStorageLayout::Filesystem
-                };
-            tracing::info!(
-                namespace,
-                image = %seed_image,
-                target_storage_class = %storage_class,
-                fallback_storage_class = %entry.storage_class,
-                "direct warm pool: using fallback Ready OCI cache snapshot while target storage class builds"
-            );
+            opts.standard_storage_layout = StandardStorageLayout::Filesystem;
         }
         let synthetic_wanted = WantedPool {
             configured: ConfiguredShape {
@@ -2782,10 +2767,10 @@ mod tests {
                 retiring_snapshot_name: None,
             };
 
-        // Cutover in progress: linstor-standard-block is still building while
-        // linstor-local is Ready. Must fall back to linstor-local (Filesystem)
-        // instead of emitting 0 pools and draining Ready seeded OCI pods.
-        let cutover_entries = vec![
+        // Even when the cluster defaults standard workspaces to raw Block,
+        // seeded OCI warm pools run in oci-pull mode and stay on Filesystem
+        // (`linstor-local`), never selecting Block layout.
+        let entries = vec![
             make_entry(
                 "1111111111111111",
                 "linstor-local",
@@ -2795,74 +2780,28 @@ mod tests {
             make_entry(
                 "2222222222222222",
                 "linstor-standard-block",
-                "building",
+                "ready",
                 "cw-ocicache-2222222222222222",
             ),
         ];
-        let fallback_rendered = render_seeded_oci_warm_pools_from_entries(
+        let rendered = render_seeded_oci_warm_pools_from_entries(
             &render_cfg,
             &cfg,
             "sandboxes",
             shape,
             std::slice::from_ref(&seed_image),
             2,
-            &cutover_entries,
+            &entries,
         );
-        assert_eq!(fallback_rendered.len(), 1);
+        assert_eq!(rendered.len(), 1);
         assert_eq!(
-            fallback_rendered[0].source_snapshot_name.as_deref(),
+            rendered[0].source_snapshot_name.as_deref(),
             Some("cw-ocicache-1111111111111111")
         );
+        assert_eq!(rendered[0].opts.workspace_storage_class, "linstor-local");
         assert_eq!(
-            fallback_rendered[0].opts.workspace_storage_class,
-            "linstor-local"
-        );
-        assert_eq!(
-            fallback_rendered[0].opts.standard_storage_layout,
+            rendered[0].opts.standard_storage_layout,
             StandardStorageLayout::Filesystem
-        );
-
-        // Once linstor-standard-block becomes Ready, prefer it with Block layout
-        // while keeping the same rollout_family for surge-before-drain.
-        let ready_entries = vec![
-            make_entry(
-                "1111111111111111",
-                "linstor-local",
-                "ready",
-                "cw-ocicache-1111111111111111",
-            ),
-            make_entry(
-                "2222222222222222",
-                "linstor-standard-block",
-                "ready",
-                "cw-ocicache-2222222222222222",
-            ),
-        ];
-        let block_rendered = render_seeded_oci_warm_pools_from_entries(
-            &render_cfg,
-            &cfg,
-            "sandboxes",
-            shape,
-            std::slice::from_ref(&seed_image),
-            2,
-            &ready_entries,
-        );
-        assert_eq!(block_rendered.len(), 1);
-        assert_eq!(
-            block_rendered[0].source_snapshot_name.as_deref(),
-            Some("cw-ocicache-2222222222222222")
-        );
-        assert_eq!(
-            block_rendered[0].opts.workspace_storage_class,
-            "linstor-standard-block"
-        );
-        assert_eq!(
-            block_rendered[0].opts.standard_storage_layout,
-            StandardStorageLayout::Block
-        );
-        assert_eq!(
-            fallback_rendered[0].rollout_family, block_rendered[0].rollout_family,
-            "fallback Filesystem and target Block seeded OCI pools must share rollout_family"
         );
     }
 

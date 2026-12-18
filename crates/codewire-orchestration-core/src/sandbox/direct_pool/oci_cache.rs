@@ -244,6 +244,10 @@ pub fn primary_standard_oci_warm_shape<'a>(
 /// Renders identity-free [`TemplateOpts`] for a seeded public OCI image warm
 /// pool slot on `shape` (keeping `workspace_source_snapshot = None` so its
 /// `pool_revision` matches a plain user create for the same canonical image).
+///
+/// Seeded OCI images run in `oci-pull` mode, which always uses Filesystem
+/// layout on `workspace_storage_class` (both admission VAPs and pod-runtime
+/// forbid raw Block layout on `oci-pull` Pods).
 pub fn render_seeded_oci_warm_pool_opts(
     render_cfg: &KubernetesRenderConfig,
     shape: WorkspaceShape,
@@ -251,6 +255,8 @@ pub fn render_seeded_oci_warm_pool_opts(
 ) -> anyhow::Result<crate::sandbox::template::TemplateOpts> {
     let mut opts = render_cfg.pool_for_profile(shape, Some(RUNTIME_PROFILE_STANDARD))?;
     opts.image = canonical_image.to_owned();
+    opts.standard_storage_layout = StandardStorageLayout::Filesystem;
+    opts.workspace_storage_class = render_cfg.workspace_storage_class.clone();
     opts.workspace_source_snapshot = None;
     opts.workspace_source_snapshot_min_gib = None;
     Ok(opts)
@@ -355,21 +361,17 @@ pub fn render_oci_cache_build_objects(
         memory_mib: 2048,
         disk_gib: i64::from(size_gib),
     };
-    let block_layout = cfg.standard_storage_layout == StandardStorageLayout::Block
-        && !storage_class.trim().is_empty()
-        && storage_class.trim() == cfg.standard_block_storage_class.trim();
+    // OCI image cache builder Pods run in `oci-pull` mode, which always uses
+    // Filesystem layout (both admission VAPs and pod-runtime forbid raw Block
+    // layout on `oci-pull` Pods).
     let mut opts = render_cfg.pool_for_profile(shape, Some(RUNTIME_PROFILE_STANDARD))?;
     opts.image = canonical_image.to_owned();
-    opts.standard_storage_layout = if block_layout {
-        StandardStorageLayout::Block
-    } else {
-        StandardStorageLayout::Filesystem
-    };
+    opts.standard_storage_layout = StandardStorageLayout::Filesystem;
     opts.workspace_storage_class = storage_class.to_owned();
     let template = render_sandbox_template(namespace, &opts);
 
-    let mut pvc_spec = json!({
-        "accessModes": [if block_layout { "ReadWriteMany" } else { "ReadWriteOnce" }],
+    let pvc_spec = json!({
+        "accessModes": ["ReadWriteOnce"],
         "storageClassName": storage_class,
         "resources": {
             "requests": {
@@ -377,9 +379,6 @@ pub fn render_oci_cache_build_objects(
             },
         },
     });
-    if block_layout {
-        pvc_spec["volumeMode"] = json!("Block");
-    }
     let pvc_json = json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
@@ -595,7 +594,10 @@ pub async fn reconcile_oci_image_cache(
     let now = Utc::now();
 
     // 1. Seed configured public images when not draining.
-    let storage_class = cfg.effective_standard_storage_class();
+    // OCI image cache builder Pods run in `oci-pull` mode, which always uses
+    // Filesystem layout on `workspace_storage_class` (never the raw-Block
+    // StorageClass).
+    let storage_class = cfg.workspace_storage_class.trim();
     if !draining && !storage_class.is_empty() {
         for canonical in &cache_cfg.seed_images {
             record_oci_cache_demand(
@@ -886,7 +888,10 @@ pub async fn reconcile_oci_image_cache(
                 wrote = true;
             }
             OciCacheState::Pending => {
-                if row.failure_count >= MAX_FAILURE_COUNT {
+                let block_only_sc = !cfg.standard_block_storage_class.trim().is_empty()
+                    && cfg.standard_block_storage_class.trim() != storage_class
+                    && row.storage_class.trim() == cfg.standard_block_storage_class.trim();
+                if row.failure_count >= MAX_FAILURE_COUNT || block_only_sc {
                     mark_oci_cache_evicting(pool, &row.cache_key).await?;
                     wrote = true;
                 } else {
@@ -1155,7 +1160,7 @@ mod tests {
     }
 
     #[test]
-    fn render_oci_cache_build_objects_is_layout_aware_for_block_and_filesystem() {
+    fn render_oci_cache_build_and_seeded_pool_stay_filesystem_when_cluster_uses_block() {
         let mut cfg = SandboxWorkerCfg {
             pod_namespace: "prod".to_owned(),
             coordinator_url: "https://coord.example.com".to_owned(),
@@ -1205,40 +1210,9 @@ mod tests {
         let key = "0000000000000002";
         let pod_name = "cw-ocicache-0000000000000002-build-cafebabe";
 
-        // Block storage class renders Block + ReadWriteMany PVC matching Pod volumeDevices.
-        let block_objects = render_oci_cache_build_objects(
-            &cfg,
-            "sandboxes",
-            key,
-            "docker.io/library/ubuntu:24.04",
-            "linstor-standard-block",
-            20,
-            pod_name,
-        )
-        .unwrap();
-        let block_pvc_spec = block_objects.pvc.spec.as_ref().unwrap();
-        assert_eq!(block_pvc_spec.volume_mode.as_deref(), Some("Block"));
-        assert_eq!(
-            block_pvc_spec.access_modes.as_deref(),
-            Some(&["ReadWriteMany".to_owned()][..])
-        );
-        assert_eq!(
-            block_pvc_spec.storage_class_name.as_deref(),
-            Some("linstor-standard-block")
-        );
-        let block_ws = &block_objects.pod.spec.as_ref().unwrap().containers[0];
-        assert!(
-            block_ws
-                .volume_devices
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .any(|d| d.name == "workspace" && d.device_path == "/dev/codewire-workspace"),
-            "Block builder Pod must expose workspace via volumeDevices"
-        );
-
-        // Pre-existing Filesystem row on linstor-local still renders matching
-        // Filesystem/ReadWriteOnce PVC + Pod volumeMounts (no kubelet mismatch).
+        // Even when the cluster defaults standard workspaces to raw Block,
+        // oci-pull cache builders stay on Filesystem + ReadWriteOnce without
+        // volumeDevices or CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE.
         let fs_objects = render_oci_cache_build_objects(
             &cfg,
             "sandboxes",
@@ -1255,6 +1229,10 @@ mod tests {
             fs_pvc_spec.access_modes.as_deref(),
             Some(&["ReadWriteOnce".to_owned()][..])
         );
+        assert_eq!(
+            fs_pvc_spec.storage_class_name.as_deref(),
+            Some("linstor-local")
+        );
         let fs_ws = &fs_objects.pod.spec.as_ref().unwrap().containers[0];
         assert!(
             fs_ws
@@ -1262,8 +1240,35 @@ mod tests {
                 .as_deref()
                 .unwrap_or_default()
                 .is_empty(),
-            "Filesystem builder Pod must not declare volumeDevices"
+            "OCI cache builder Pod must not declare volumeDevices"
         );
+        assert!(
+            !fs_ws
+                .env
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.name == "CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE"),
+            "OCI cache builder Pod must not set CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE"
+        );
+
+        // Seeded OCI warm pool opts also stay Filesystem on workspace_storage_class.
+        let render_cfg = KubernetesRenderConfig::from(&cfg);
+        let seeded_opts = render_seeded_oci_warm_pool_opts(
+            &render_cfg,
+            WorkspaceShape {
+                cpu_millicores: 2000,
+                memory_mib: 4096,
+                disk_gib: 120,
+            },
+            "docker.io/library/ubuntu:24.04",
+        )
+        .unwrap();
+        assert_eq!(
+            seeded_opts.standard_storage_layout,
+            StandardStorageLayout::Filesystem
+        );
+        assert_eq!(seeded_opts.workspace_storage_class, "linstor-local");
 
         cfg.standard_storage_layout = StandardStorageLayout::Filesystem;
         assert_eq!(cfg.effective_standard_storage_class(), "linstor-local");
