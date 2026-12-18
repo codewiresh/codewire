@@ -56,6 +56,15 @@ const LINUX_SUN_PATH_BYTES: usize = 108;
 /// cache is reclaimed via `madvise(MADV_DONTNEED)` while keeping KSM off.
 pub const STANDARD_BALLOON_VALUE: &str = "size=0,deflate_on_oom=on,free_page_reporting=on";
 
+/// Default virtio-blk token-bucket rate limiter applied to guest-writable
+/// disks so one noisy sandbox cannot saturate host NVMe queue depth,
+/// `dm-crypt` workers, or `dm-thin` metadata locks for co-located tenants.
+///
+/// Baseline: 150 MiB/s sustained (300 MiB burst) and 3,000 IOPS sustained
+/// (6,000 IOPS burst) over 1,000 ms refill windows (above Cloud Hypervisor's
+/// 100 ms cool-down floor).
+pub const DEFAULT_DISK_RATE_LIMITER_ARGS: &str = "bw_size=157286400,bw_one_time_burst=314572800,bw_refill_time=1000,ops_size=3000,ops_one_time_burst=6000,ops_refill_time=1000";
+
 const FORBIDDEN_FLAGS: &[&str] = &[
     "--device",
     "--firmware",
@@ -561,7 +570,7 @@ impl CloudHypervisorConfig {
             &mut arguments,
             "--disk",
             format!(
-                "path={},readonly=off,direct={state_direct},id=cw-state,serial={},image_type=raw,backing_files=off,sparse={state_sparse},lock_granularity=full",
+                "path={},readonly=off,direct={state_direct},id=cw-state,serial={},image_type=raw,backing_files=off,sparse={state_sparse},lock_granularity=full,{DEFAULT_DISK_RATE_LIMITER_ARGS}",
                 display(&self.state_disk)?,
                 STATE_DISK_SERIAL,
             ),
@@ -571,7 +580,7 @@ impl CloudHypervisorConfig {
                 &mut arguments,
                 "--disk",
                 format!(
-                    "path={},readonly=off,direct=off,id=cw-docker,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full",
+                    "path={},readonly=off,direct=off,id=cw-docker,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full,{DEFAULT_DISK_RATE_LIMITER_ARGS}",
                     display(docker_disk)?,
                     DOCKER_DISK_SERIAL,
                 ),
@@ -582,7 +591,7 @@ impl CloudHypervisorConfig {
                 &mut arguments,
                 "--disk",
                 format!(
-                    "path={},readonly=off,direct=off,id=cw-root,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full",
+                    "path={},readonly=off,direct=off,id=cw-root,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full,{DEFAULT_DISK_RATE_LIMITER_ARGS}",
                     display(root_disk)?,
                     ROOT_DISK_SERIAL,
                 ),
@@ -1696,7 +1705,8 @@ mod tests {
         assert!(
             disks[0].contains(
                 "path=/dev/codewire-workspace,readonly=off,direct=on,id=cw-state,serial=CWSTATE1,"
-            ) && disks[0].contains("sparse=off"),
+            ) && disks[0].contains("sparse=off")
+                && disks[0].contains(DEFAULT_DISK_RATE_LIMITER_ARGS),
             "unexpected state disk arg: {}",
             disks[0]
         );

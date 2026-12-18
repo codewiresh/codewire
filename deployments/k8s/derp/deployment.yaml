@@ -65,6 +65,8 @@ spec:
               value: "8443"
             - name: TLS_HOSTS
               value: codewire-derp.prod.svc.cluster.local,codewire-derp.dev.svc.cluster.local,codewire-derp.default.svc.cluster.local,127.0.0.1,localhost
+            - name: DERP_TRUST_PROXY_HEADERS
+              value: "true"
             - name: DERP_MESH_KEY
               valueFrom:
                 secretKeyRef:

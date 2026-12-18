@@ -135,12 +135,12 @@ impl NetstackLimits {
     /// 65,000, so a 64 KiB buffer windows two segments at most, and the
     /// guest halves its segment size to fit: uploads and downloads stopped at
     /// one 64 KiB window per round trip to the guest. 256 KiB windows four
-    /// full-sized segments. The connection cap keeps a guest that fills every
-    /// buffer of every connection at [`Self::worst_case_connection_bytes`],
-    /// 80 MiB, near the local figure, because every pair on a node shares
-    /// cw-egress's memory.
+    /// full-sized segments. The connection cap of 64 keeps a guest that fills
+    /// every buffer of every connection at [`Self::worst_case_connection_bytes`],
+    /// 40 MiB, so 100+ co-located sandboxes share cw-egress's memory without
+    /// triggering node-wide OOM kills.
     pub const HOSTED: Self = Self {
-        max_connections: 128,
+        max_connections: 64,
         socket_buffer_bytes: 256 * 1024,
         ..Self::LOCAL
     };

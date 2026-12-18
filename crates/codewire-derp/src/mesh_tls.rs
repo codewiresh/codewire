@@ -214,7 +214,7 @@ fn spawn_mesh_tls_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
 ) {
-    let Some(slot) = relay.admit(peer_addr) else {
+    let Some(slot) = relay.admit_global_only(peer_addr) else {
         return;
     };
     // A socket reset before nodelay is set fails at its handshake instead

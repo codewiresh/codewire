@@ -186,9 +186,10 @@ impl ConfidentialSnpVmConfig {
             &mut arguments,
             "--disk",
             format!(
-                "path={},readonly=off,direct=on,id=cw-confidential-workspace,serial={},image_type=raw,backing_files=off,sparse=off,lock_granularity=full",
+                "path={},readonly=off,direct=on,id=cw-confidential-workspace,serial={},image_type=raw,backing_files=off,sparse=off,lock_granularity=full,{}",
                 display(&self.workspace_block_device)?,
                 CONFIDENTIAL_WORKSPACE_DISK_SERIAL,
+                super::DEFAULT_DISK_RATE_LIMITER_ARGS,
             ),
         );
         push_option(

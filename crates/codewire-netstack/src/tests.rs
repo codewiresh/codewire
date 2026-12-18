@@ -1824,7 +1824,7 @@ fn hosted_and_local_limits_are_pinned_with_their_worst_case_memory() {
     assert_eq!(
         NetstackLimits::HOSTED,
         NetstackLimits {
-            max_connections: 128,
+            max_connections: 64,
             socket_buffer_bytes: 256 * 1024,
             ..local
         }
@@ -1836,7 +1836,7 @@ fn hosted_and_local_limits_are_pinned_with_their_worst_case_memory() {
     );
     assert_eq!(
         NetstackLimits::HOSTED.worst_case_connection_bytes(),
-        80 * MIB
+        40 * MIB
     );
 }
 

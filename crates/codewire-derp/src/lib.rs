@@ -115,6 +115,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// closed at once. Every registered peer belongs to a live connection, so
 /// this also bounds the peer table.
 const MAX_CONNECTIONS: usize = 10_000;
+/// Default cap on concurrent connections held by a single client IP so one
+/// host cannot exhaust the relay's global connection limit.
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
+/// Default cap on concurrent unauthenticated pre-handshake connections from a
+/// single client IP so slow/stalled handshakes cannot crowd out other clients.
+pub const DEFAULT_MAX_PRE_AUTH_PER_IP: usize = 16;
 /// Largest HTTP request head the relay reads before the upgrade.
 const MAX_HTTP_HEAD_BYTES: usize = 8_192;
 
@@ -168,9 +174,109 @@ pub struct Relay {
     public: NodePublic,
     mesh_key: Option<MeshKey>,
     mesh_mtls_only: bool,
+    trust_proxy_headers: bool,
     inner: Arc<RelayInner>,
     connections: Arc<Semaphore>,
+    ip_limiter: Arc<IpLimiter>,
     admission: Option<Arc<ClientAdmission>>,
+}
+
+struct IpLimiter {
+    active: std::sync::Mutex<HashMap<IpAddr, usize>>,
+    pre_auth: std::sync::Mutex<HashMap<IpAddr, usize>>,
+    max_connections_per_ip: usize,
+    max_pre_auth_per_ip: usize,
+}
+
+impl IpLimiter {
+    fn new(max_connections_per_ip: usize, max_pre_auth_per_ip: usize) -> Self {
+        Self {
+            active: std::sync::Mutex::new(HashMap::new()),
+            pre_auth: std::sync::Mutex::new(HashMap::new()),
+            max_connections_per_ip,
+            max_pre_auth_per_ip,
+        }
+    }
+
+    fn try_acquire_active(self: &Arc<Self>, ip: IpAddr) -> Option<IpSlotGuard> {
+        let mut counts = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(ip).or_insert(0);
+        if *count >= self.max_connections_per_ip {
+            if *count == 0 {
+                counts.remove(&ip);
+            }
+            return None;
+        }
+        *count += 1;
+        Some(IpSlotGuard {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+
+    fn try_acquire_pre_auth(self: &Arc<Self>, ip: IpAddr) -> Option<PreAuthGuard> {
+        let mut counts = self.pre_auth.lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(ip).or_insert(0);
+        if *count >= self.max_pre_auth_per_ip {
+            if *count == 0 {
+                counts.remove(&ip);
+            }
+            return None;
+        }
+        *count += 1;
+        Some(PreAuthGuard {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+struct IpSlotGuard {
+    limiter: Arc<IpLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for IpSlotGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+struct PreAuthGuard {
+    limiter: Arc<IpLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for PreAuthGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .pre_auth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+pub(crate) struct ConnectionSlot {
+    _global: OwnedSemaphorePermit,
+    _ip: Option<IpSlotGuard>,
+    pre_auth: Option<PreAuthGuard>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,8 +331,13 @@ impl Relay {
             public,
             mesh_key: None,
             mesh_mtls_only: false,
+            trust_proxy_headers: false,
             inner: Arc::new(RelayInner::default()),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            ip_limiter: Arc::new(IpLimiter::new(
+                DEFAULT_MAX_CONNECTIONS_PER_IP,
+                DEFAULT_MAX_PRE_AUTH_PER_IP,
+            )),
             admission: None,
         }
     }
@@ -238,8 +349,13 @@ impl Relay {
             public,
             mesh_key: Some(mesh_key),
             mesh_mtls_only: false,
+            trust_proxy_headers: false,
             inner: Arc::new(RelayInner::default()),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            ip_limiter: Arc::new(IpLimiter::new(
+                DEFAULT_MAX_CONNECTIONS_PER_IP,
+                DEFAULT_MAX_PRE_AUTH_PER_IP,
+            )),
             admission: None,
         }
     }
@@ -248,6 +364,32 @@ impl Relay {
     /// listeners never accept `DERP_MESH_KEY` or bypass client admission.
     pub fn with_mesh_mtls_only(mut self) -> Self {
         self.mesh_mtls_only = true;
+        self
+    }
+
+    /// Sets the per-IP concurrent connection cap (must be >= 1).
+    pub fn with_max_connections_per_ip(mut self, max_connections_per_ip: usize) -> Self {
+        self.ip_limiter = Arc::new(IpLimiter::new(
+            max_connections_per_ip.max(1),
+            self.ip_limiter.max_pre_auth_per_ip,
+        ));
+        self
+    }
+
+    /// Sets the per-IP concurrent pre-authentication handshake cap (must be >= 1).
+    pub fn with_max_pre_auth_per_ip(mut self, max_pre_auth_per_ip: usize) -> Self {
+        self.ip_limiter = Arc::new(IpLimiter::new(
+            self.ip_limiter.max_connections_per_ip,
+            max_pre_auth_per_ip.max(1),
+        ));
+        self
+    }
+
+    /// Trust `X-Envoy-External-Address` / `X-Forwarded-For` on the plain HTTP
+    /// listener when running behind a reverse proxy so per-IP caps key on the
+    /// external client IP instead of the proxy's pod IP.
+    pub fn with_trust_proxy_headers(mut self, trust: bool) -> Self {
+        self.trust_proxy_headers = trust;
         self
     }
 
@@ -262,24 +404,85 @@ impl Relay {
         &self.public
     }
 
-    /// A connection slot, or `None` when the relay already serves
-    /// [`MAX_CONNECTIONS`]. The connection keeps the slot until it drops.
-    fn admit(&self, peer_addr: SocketAddr) -> Option<OwnedSemaphorePermit> {
-        let slot = self.connections.clone().try_acquire_owned().ok();
-        if slot.is_none() {
-            tracing::warn!(%peer_addr, "derp connection refused: relay at capacity");
-        }
-        slot
+    /// A connection slot enforcing global, per-IP active, and per-IP pre-auth
+    /// caps. The global and per-IP active slots stay held until the connection
+    /// closes; the pre-auth slot is released once handshake + admission pass.
+    fn admit(&self, peer_addr: SocketAddr) -> Option<ConnectionSlot> {
+        let global = match self.connections.clone().try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(_) => {
+                tracing::warn!(%peer_addr, "derp connection refused: relay at capacity");
+                return None;
+            }
+        };
+        let ip = peer_addr.ip();
+        let Some(ip_slot) = self.ip_limiter.try_acquire_active(ip) else {
+            tracing::warn!(%peer_addr, limit = self.ip_limiter.max_connections_per_ip, "derp connection refused: per-IP connection limit reached");
+            return None;
+        };
+        let Some(pre_auth) = self.ip_limiter.try_acquire_pre_auth(ip) else {
+            tracing::warn!(%peer_addr, limit = self.ip_limiter.max_pre_auth_per_ip, "derp connection refused: per-IP pre-auth handshake limit reached");
+            return None;
+        };
+        Some(ConnectionSlot {
+            _global: global,
+            _ip: Some(ip_slot),
+            pre_auth: Some(pre_auth),
+        })
+    }
+
+    /// A global-only connection slot for trusted mTLS mesh peers or proxied
+    /// plain-HTTP connections whose client IP is enforced after reading the
+    /// HTTP head.
+    pub(crate) fn admit_global_only(&self, peer_addr: SocketAddr) -> Option<ConnectionSlot> {
+        let global = match self.connections.clone().try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(_) => {
+                tracing::warn!(%peer_addr, "derp connection refused: relay at capacity");
+                return None;
+            }
+        };
+        Some(ConnectionSlot {
+            _global: global,
+            _ip: None,
+            pre_auth: None,
+        })
+    }
+
+    fn admit_ip(&self, client_ip: IpAddr) -> Option<(IpSlotGuard, PreAuthGuard)> {
+        let Some(ip_slot) = self.ip_limiter.try_acquire_active(client_ip) else {
+            tracing::warn!(%client_ip, limit = self.ip_limiter.max_connections_per_ip, "derp connection refused: per-IP connection limit reached");
+            return None;
+        };
+        let Some(pre_auth) = self.ip_limiter.try_acquire_pre_auth(client_ip) else {
+            tracing::warn!(%client_ip, limit = self.ip_limiter.max_pre_auth_per_ip, "derp connection refused: per-IP pre-auth handshake limit reached");
+            return None;
+        };
+        Some((ip_slot, pre_auth))
     }
 
     pub async fn accept<S>(&self, stream: S) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.accept_with_policy(stream, MeshPolicy::Default).await
+        self.accept_with_policy_and_pre_auth(stream, MeshPolicy::Default, None)
+            .await
     }
 
-    async fn accept_with_policy<S>(&self, mut stream: S, policy: MeshPolicy) -> Result<()>
+    async fn accept_with_policy<S>(&self, stream: S, policy: MeshPolicy) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.accept_with_policy_and_pre_auth(stream, policy, None)
+            .await
+    }
+
+    async fn accept_with_policy_and_pre_auth<S>(
+        &self,
+        mut stream: S,
+        policy: MeshPolicy,
+        pre_auth: Option<PreAuthGuard>,
+    ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -301,6 +504,9 @@ impl Relay {
                 .await
                 .map_err(Error::Refused)?;
         }
+        // Handshake and admission succeeded: release the pre-auth handshake
+        // slot while keeping the global and per-IP active connection slots.
+        drop(pre_auth);
         let peer = handshake.peer;
         let registered = !handshake.is_mesh;
         let (tx, rx) = mpsc::channel(64);
@@ -549,7 +755,11 @@ impl Relay {
 pub async fn serve_plain(listener: TcpListener, relay: Relay) -> Result<()> {
     loop {
         let (stream, peer_addr) = listener.accept().await?;
-        let Some(slot) = relay.admit(peer_addr) else {
+        let Some(mut slot) = (if relay.trust_proxy_headers {
+            relay.admit_global_only(peer_addr)
+        } else {
+            relay.admit(peer_addr)
+        }) else {
             continue;
         };
         // A socket reset before nodelay is set fails at its handshake instead of
@@ -557,8 +767,9 @@ pub async fn serve_plain(listener: TcpListener, relay: Relay) -> Result<()> {
         let _ = stream.set_nodelay(true);
         let relay = relay.clone();
         tokio::spawn(async move {
+            let pre_auth = slot.pre_auth.take();
             let _slot = slot;
-            if let Err(err) = accept_http_io(relay, stream, peer_addr).await {
+            if let Err(err) = accept_http_io(relay, stream, peer_addr, pre_auth, true).await {
                 log_connection_error(&err, peer_addr, "derp connection failed");
             }
         });
@@ -569,7 +780,7 @@ pub async fn serve_tls(listener: TcpListener, relay: Relay, config: ServerConfig
     let acceptor = TlsAcceptor::from(Arc::new(config));
     loop {
         let (stream, peer_addr) = listener.accept().await?;
-        let Some(slot) = relay.admit(peer_addr) else {
+        let Some(mut slot) = relay.admit(peer_addr) else {
             continue;
         };
         // A socket reset before nodelay is set fails at its handshake instead of
@@ -578,13 +789,14 @@ pub async fn serve_tls(listener: TcpListener, relay: Relay, config: ServerConfig
         let relay = relay.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
+            let pre_auth = slot.pre_auth.take();
             let _slot = slot;
             let result = async {
                 let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
                     .await
                     .map_err(|_| Error::Limit("tls handshake timed out"))?
                     .map_err(|err| Error::Tls(err.to_string()))?;
-                accept_http_io(relay, stream, peer_addr).await
+                accept_http_io(relay, stream, peer_addr, pre_auth, false).await
             }
             .await;
             if let Err(err) = result {
@@ -825,7 +1037,29 @@ fn stun_fingerprint(packet_without_fingerprint: &[u8]) -> u32 {
     hasher.finalize() ^ STUN_FINGERPRINT_XOR
 }
 
-async fn accept_http_io<S>(relay: Relay, mut stream: S, peer_addr: SocketAddr) -> Result<()>
+fn extract_proxy_client_ip(head: &HttpHead, fallback: IpAddr) -> IpAddr {
+    if let Some(raw) = head.header("x-envoy-external-address")
+        && let Ok(ip) = raw.trim().parse::<IpAddr>()
+    {
+        return ip;
+    }
+    if let Some(raw) = head.header("x-forwarded-for") {
+        for part in raw.rsplit(',') {
+            if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                return ip;
+            }
+        }
+    }
+    fallback
+}
+
+async fn accept_http_io<S>(
+    relay: Relay,
+    mut stream: S,
+    peer_addr: SocketAddr,
+    mut pre_auth: Option<PreAuthGuard>,
+    allow_proxy_headers: bool,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -840,37 +1074,58 @@ where
             write_http_response(&mut stream, 200, "OK").await?;
             Ok(())
         }
-        "/derp" if head.is_websocket_derp() => {
-            let key = head
-                .header("sec-websocket-key")
-                .ok_or(Error::Http("missing websocket key"))?;
-            let accept = derive_accept_key(key.as_bytes());
-            let response = format!(
-                "HTTP/1.1 101 Switching Protocols\r\n\
-                 Connection: Upgrade\r\n\
-                 Upgrade: websocket\r\n\
-                 Sec-WebSocket-Accept: {accept}\r\n\
-                 Sec-WebSocket-Protocol: derp\r\n\
-                 \r\n"
-            );
-            stream.write_all(response.as_bytes()).await?;
-            stream.flush().await?;
-            tracing::debug!(%peer_addr, "accepted derp websocket upgrade");
-            let ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
-            relay.accept(WebSocketIo::new(ws)).await
-        }
-        "/derp" if head.is_derp_upgrade() => {
-            stream
-                .write_all(
-                    b"HTTP/1.1 101 Switching Protocols\r\n\
-                      Connection: Upgrade\r\n\
-                      Upgrade: DERP\r\n\
-                      \r\n",
-                )
-                .await?;
-            stream.flush().await?;
-            tracing::debug!(%peer_addr, "accepted derp http upgrade");
-            relay.accept(stream).await
+        "/derp" if head.is_websocket_derp() || head.is_derp_upgrade() => {
+            let _proxy_ip_slot = if allow_proxy_headers && relay.trust_proxy_headers {
+                let client_ip = extract_proxy_client_ip(&head, peer_addr.ip());
+                let Some((ip_slot, ip_pre_auth)) = relay.admit_ip(client_ip) else {
+                    write_http_response(&mut stream, 429, "Too Many Requests").await?;
+                    return Ok(());
+                };
+                pre_auth = Some(ip_pre_auth);
+                Some(ip_slot)
+            } else {
+                None
+            };
+
+            if head.is_websocket_derp() {
+                let key = head
+                    .header("sec-websocket-key")
+                    .ok_or(Error::Http("missing websocket key"))?;
+                let accept = derive_accept_key(key.as_bytes());
+                let response = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\n\
+                     Connection: Upgrade\r\n\
+                     Upgrade: websocket\r\n\
+                     Sec-WebSocket-Accept: {accept}\r\n\
+                     Sec-WebSocket-Protocol: derp\r\n\
+                     \r\n"
+                );
+                stream.write_all(response.as_bytes()).await?;
+                stream.flush().await?;
+                tracing::debug!(%peer_addr, "accepted derp websocket upgrade");
+                let ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+                relay
+                    .accept_with_policy_and_pre_auth(
+                        WebSocketIo::new(ws),
+                        MeshPolicy::Default,
+                        pre_auth,
+                    )
+                    .await
+            } else {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\n\
+                          Connection: Upgrade\r\n\
+                          Upgrade: DERP\r\n\
+                          \r\n",
+                    )
+                    .await?;
+                stream.flush().await?;
+                tracing::debug!(%peer_addr, "accepted derp http upgrade");
+                relay
+                    .accept_with_policy_and_pre_auth(stream, MeshPolicy::Default, pre_auth)
+                    .await
+            }
         }
         "/derp" => {
             write_http_response(&mut stream, 426, "Upgrade Required").await?;
@@ -2176,6 +2431,159 @@ mod tests {
         assert_eq!(verifier.verify(&broken).await, Verdict::Unavailable);
         let down = HttpKeyVerifier::parse(&format!("http://{closed}")).unwrap();
         assert_eq!(down.verify(&known).await, Verdict::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn per_ip_connection_cap_refuses_excess_and_recovers_on_close() {
+        let relay = Relay::new(NodePrivate::generate(&mut OsRng))
+            .with_max_connections_per_ip(2)
+            .with_max_pre_auth_per_ip(2);
+        let (addr, _task) = spawn_plain_relay(relay.clone()).await;
+
+        let hold1 = TcpStream::connect(addr).await.expect("connect 1");
+        let hold2 = TcpStream::connect(addr).await.expect("connect 2");
+        wait_for_slots(&relay, 2).await;
+
+        let mut refused = TcpStream::connect(addr).await.expect("connect 3");
+        assert!(
+            read_until_closed(&mut refused).await.is_empty(),
+            "connection past per-IP cap must be closed immediately"
+        );
+
+        drop(hold1);
+        wait_for_slots(&relay, 1).await;
+
+        let mut admitted = TcpStream::connect(addr).await.expect("connect 4");
+        admitted
+            .write_all(b"GET /derp HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .expect("request");
+        let response = read_until_closed(&mut admitted).await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 426 "),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        drop(hold2);
+        wait_for_free_slots(&relay).await;
+    }
+
+    #[tokio::test]
+    async fn per_ip_pre_auth_cap_limits_stalled_handshakes_and_frees_after_auth() {
+        let relay = Relay::new(NodePrivate::generate(&mut OsRng))
+            .with_max_connections_per_ip(4)
+            .with_max_pre_auth_per_ip(1);
+        let (addr, _task) = spawn_plain_relay(relay.clone()).await;
+
+        // First client completes full HTTP upgrade + DERP handshake, releasing its pre-auth slot.
+        let mut authed = TcpStream::connect(addr).await.expect("connect authed");
+        authed
+            .write_all(
+                b"GET /derp HTTP/1.1\r\nHost: x\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .expect("upgrade request");
+        let mut head_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head_buf.ends_with(b"\r\n\r\n") {
+            authed.read_exact(&mut byte).await.expect("upgrade header");
+            head_buf.push(byte[0]);
+        }
+        assert!(head_buf.starts_with(b"HTTP/1.1 101 "));
+
+        let (typ, body) = read_frame(&mut authed).await.expect("server key");
+        assert_eq!(typ, FrameType::ServerKey);
+        let server_pub = NodePublic::from_slice(&body[MAGIC.len()..]).expect("server pub");
+        let client_priv = NodePrivate::generate(&mut OsRng);
+        let info = serde_json::to_vec(&ClientInfo {
+            version: 2,
+            _can_ack_pings: false,
+            mesh_key: None,
+        })
+        .unwrap();
+        let sealed = client_priv
+            .seal_to(&server_pub, &info, &mut OsRng)
+            .expect("seal client info");
+        let mut client_info = Vec::with_capacity(KEY_LEN + sealed.len());
+        client_info.extend_from_slice(client_priv.public().as_bytes());
+        client_info.extend_from_slice(&sealed);
+        write_frame(&mut authed, FrameType::ClientInfo, &client_info)
+            .await
+            .expect("client info");
+        let (typ, _) = read_frame(&mut authed).await.expect("server info");
+        assert_eq!(typ, FrameType::ServerInfo);
+
+        // Now one stalled pre-auth connection is admitted (using the 1 pre-auth slot),
+        // while a second stalled pre-auth connection from the same IP is refused.
+        let stalled = TcpStream::connect(addr).await.expect("connect stalled");
+        wait_for_slots(&relay, 2).await;
+
+        let mut refused = TcpStream::connect(addr).await.expect("connect excess");
+        assert!(
+            read_until_closed(&mut refused).await.is_empty(),
+            "second concurrent pre-auth connection from same IP must be refused"
+        );
+
+        drop((stalled, authed));
+        wait_for_free_slots(&relay).await;
+    }
+
+    #[tokio::test]
+    async fn proxy_header_mode_caps_by_external_client_ip_without_throttling_other_ips() {
+        let relay = Relay::new(NodePrivate::generate(&mut OsRng))
+            .with_max_connections_per_ip(1)
+            .with_max_pre_auth_per_ip(1)
+            .with_trust_proxy_headers(true);
+        let (addr, _task) = spawn_plain_relay(relay.clone()).await;
+
+        // Client IP A opens an upgraded DERP connection through the proxy socket.
+        let mut client_a1 = TcpStream::connect(addr).await.expect("connect a1");
+        client_a1
+            .write_all(
+                b"GET /derp HTTP/1.1\r\nHost: x\r\nUpgrade: DERP\r\nConnection: Upgrade\r\nX-Envoy-External-Address: 203.0.113.10\r\n\r\n",
+            )
+            .await
+            .expect("a1 request");
+        let mut head_a1 = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head_a1.ends_with(b"\r\n\r\n") {
+            client_a1.read_exact(&mut byte).await.expect("a1 head");
+            head_a1.push(byte[0]);
+        }
+        assert!(head_a1.starts_with(b"HTTP/1.1 101 "));
+
+        // Second connection from Client IP A is rejected with 429 Too Many Requests.
+        let mut client_a2 = TcpStream::connect(addr).await.expect("connect a2");
+        client_a2
+            .write_all(
+                b"GET /derp HTTP/1.1\r\nHost: x\r\nUpgrade: DERP\r\nConnection: Upgrade\r\nX-Forwarded-For: 198.51.100.1, 203.0.113.10\r\n\r\n",
+            )
+            .await
+            .expect("a2 request");
+        let response_a2 = read_until_closed(&mut client_a2).await;
+        assert!(
+            response_a2.starts_with(b"HTTP/1.1 429 "),
+            "expected 429 for second connection from same external IP, got: {}",
+            String::from_utf8_lossy(&response_a2)
+        );
+
+        // Client IP B behind the same proxy socket is still admitted cleanly.
+        let mut client_b = TcpStream::connect(addr).await.expect("connect b");
+        client_b
+            .write_all(
+                b"GET /derp HTTP/1.1\r\nHost: x\r\nUpgrade: DERP\r\nConnection: Upgrade\r\nX-Envoy-External-Address: 203.0.113.20\r\n\r\n",
+            )
+            .await
+            .expect("b request");
+        let mut head_b = Vec::new();
+        while !head_b.ends_with(b"\r\n\r\n") {
+            client_b.read_exact(&mut byte).await.expect("b head");
+            head_b.push(byte[0]);
+        }
+        assert!(head_b.starts_with(b"HTTP/1.1 101 "));
+
+        drop((client_a1, client_b));
+        wait_for_free_slots(&relay).await;
     }
 
     async fn wait_for_slots(relay: &Relay, held: usize) {

@@ -93,6 +93,8 @@ spec:
               value: "8443"
             - name: TLS_HOSTS
               value: {{ .tlsHosts | quote }}
+            - name: DERP_TRUST_PROXY_HEADERS
+              value: "true"
             - name: DERP_MESH_KEY
               valueFrom:
                 secretKeyRef:

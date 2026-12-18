@@ -55,6 +55,15 @@ pub async fn run_from_env() -> Result<(), Box<dyn std::error::Error + Send + Syn
         }
         None => relay,
     };
+    let relay = relay.with_trust_proxy_headers(trust_proxy_headers());
+    let relay = match optional_positive_usize("DERP_MAX_CONNECTIONS_PER_IP")? {
+        Some(limit) => relay.with_max_connections_per_ip(limit),
+        None => relay,
+    };
+    let relay = match optional_positive_usize("DERP_MAX_PRE_AUTH_PER_IP")? {
+        Some(limit) => relay.with_max_pre_auth_per_ip(limit),
+        None => relay,
+    };
     let mut tasks = tokio::task::JoinSet::new();
 
     if let Some(addr) = mesh_tls_addr {
@@ -234,6 +243,35 @@ fn log_reload(certificates: &Certificates, outcome: Reload) {
         }
         Reload::NotConfigured | Reload::Unchanged => {}
     }
+}
+
+fn trust_proxy_headers() -> bool {
+    matches!(
+        env::var("DERP_TRUST_PROXY_HEADERS")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+fn optional_positive_usize(
+    name: &str,
+) -> Result<Option<usize>, Box<dyn std::error::Error + Send + Sync>> {
+    let Ok(raw) = env::var(name) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value: usize = trimmed
+        .parse()
+        .map_err(|err| format!("{name} must be a positive integer: {err}"))?;
+    if value == 0 {
+        return Err(format!("{name} must be greater than zero").into());
+    }
+    Ok(Some(value))
 }
 
 fn tls_hosts() -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {

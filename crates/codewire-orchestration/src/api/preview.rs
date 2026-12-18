@@ -19,10 +19,13 @@ use crate::sandbox::template::{WORKSPACE_DAEMON_PORT, workspace_daemon_service_n
 const PREVIEW_SERVICE_HEADER: &str = "x-codewire-service";
 const PREVIEW_SERVICE_NAME: &str = "codewire-orchestration";
 const SUSPEND_WAKE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const PREVIEW_UPSTREAM_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const PREVIEW_UPSTREAM_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(crate) mod authorization;
 mod browser;
 mod error_page;
+mod guard;
 mod headers;
 mod upstream;
 
@@ -35,6 +38,8 @@ pub use upstream::PreviewUpstream;
 pub fn http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(PREVIEW_UPSTREAM_CONNECT_TIMEOUT)
+        .read_timeout(PREVIEW_UPSTREAM_READ_TIMEOUT)
         .build()
 }
 
@@ -110,6 +115,17 @@ async fn preview_proxy_middleware(
         return preview_error(StatusCode::NOT_FOUND, "preview endpoint not found");
     }
 
+    let Some(_preview_slot) = state.preview_upstream.try_acquire_preview_slot(&host) else {
+        let mut response = preview_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "preview concurrency limit exceeded; retry shortly",
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return response;
+    };
+
     let method = request.method().clone();
     let uri = request.uri().clone();
     let headers = request.headers().clone();
@@ -137,7 +153,15 @@ async fn preview_proxy_middleware(
         }
     };
 
-    let target = match resolve_preview_target(&state.pool, &host_match).await {
+    let target_result = match state.preview_upstream.cached_target(&host_match) {
+        Some(cached) => cached,
+        None => {
+            let fresh = resolve_preview_target(&state.pool, &host_match).await;
+            state.preview_upstream.cache_target(&host_match, &fresh);
+            fresh
+        }
+    };
+    let target = match target_result {
         Ok(target) => target,
         Err(err) => return err.into_response(&state, is_browser),
     };

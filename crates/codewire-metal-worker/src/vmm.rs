@@ -36,6 +36,10 @@ pub struct VmmLaunchSpec {
 }
 
 /// Validated Cloud Hypervisor `v55.0` command line.
+/// Default virtio-blk token-bucket rate limiter applied to cold-booted disks so
+/// one noisy sandbox cannot saturate host NVMe IO for co-located tenants.
+pub const DEFAULT_DISK_RATE_LIMITER_ARGS: &str = "bw_size=157286400,bw_one_time_burst=314572800,bw_refill_time=1000,ops_size=3000,ops_one_time_burst=6000,ops_refill_time=1000";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloudHypervisorArgs {
     pub binary: PathBuf,
@@ -73,7 +77,11 @@ impl CloudHypervisorArgs {
                     "--kernel".to_owned(),
                     spec.kernel_path.display().to_string(),
                     "--disk".to_owned(),
-                    format!("path={}", spec.disk_path.display()),
+                    format!(
+                        "path={},{}",
+                        spec.disk_path.display(),
+                        DEFAULT_DISK_RATE_LIMITER_ARGS
+                    ),
                 ]);
             }
             LaunchMode::GoldenSnapshotFork { .. } => {
@@ -496,6 +504,13 @@ mod tests {
         assert!(!built.args.iter().any(|a| a.contains("shared=on")));
         assert!(built.args.iter().any(|a| a == "--seccomp"));
         assert!(built.args.iter().any(|a| a == "--landlock"));
+        assert!(
+            built
+                .args
+                .iter()
+                .any(|a| a.starts_with("path=/dev/vg0/vm-1,")
+                    && a.contains(DEFAULT_DISK_RATE_LIMITER_ARGS))
+        );
     }
 
     #[test]

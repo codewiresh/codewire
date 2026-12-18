@@ -29,6 +29,9 @@ use tonic::Code;
 use crate::api::environment_daemon::{EnvironmentDaemonEndpointOverrides, streaming_daemon_client};
 use crate::runtime::RuntimeDriver;
 
+use super::guard::{PreviewConcurrencyLimiter, PreviewSlotGuard, PreviewTargetCache};
+use super::{PreviewHostMatch, PreviewTarget, PreviewTargetError};
+
 /// The workload loopback addresses a port is tried on, in order.
 const LOOPBACKS: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -112,6 +115,8 @@ pub struct PreviewUpstream {
     client: Client<ForwardConnector, Body>,
     access: DaemonAccess,
     support: Arc<Mutex<HashMap<String, (bool, Instant)>>>,
+    limiter: PreviewConcurrencyLimiter,
+    target_cache: PreviewTargetCache,
 }
 
 impl PreviewUpstream {
@@ -146,7 +151,28 @@ impl PreviewUpstream {
             client,
             access,
             support: Arc::default(),
+            limiter: PreviewConcurrencyLimiter::default(),
+            target_cache: PreviewTargetCache::default(),
         }
+    }
+
+    pub(super) fn try_acquire_preview_slot(&self, host: &str) -> Option<PreviewSlotGuard> {
+        self.limiter.try_acquire(host)
+    }
+
+    pub(super) fn cached_target(
+        &self,
+        host_match: &PreviewHostMatch,
+    ) -> Option<Result<PreviewTarget, PreviewTargetError>> {
+        self.target_cache.get(host_match)
+    }
+
+    pub(super) fn cache_target(
+        &self,
+        host_match: &PreviewHostMatch,
+        outcome: &Result<PreviewTarget, PreviewTargetError>,
+    ) {
+        self.target_cache.insert(host_match, outcome);
     }
 
     /// Whether the environment's daemon offers `ForwardTcp`. Only a daemon's
