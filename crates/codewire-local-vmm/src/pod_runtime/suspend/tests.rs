@@ -1585,3 +1585,100 @@ async fn stop_awake_during_active_snapshot_freeze_waits_and_resumes_cleanly() {
         ]
     );
 }
+
+#[tokio::test]
+async fn first_bound_notification_does_not_stall_immediate_suspend_behind_answer_interval() {
+    let directory = tempfile::tempdir().unwrap();
+    let vsock_socket = directory.path().join("vsock");
+    let (vm, current, records) = parts();
+    let suspender = Arc::new(suspender(&vm, &current, &records));
+    let bound_notify = Arc::new(tokio::sync::Notify::new());
+    let listening = listen(
+        &vsock_socket,
+        Arc::clone(&suspender),
+        Arc::new(HibernateControl::normal()),
+        Some(Arc::clone(&bound_notify)),
+    )
+    .unwrap();
+    let path = super::super::guest_log::host_socket(&vsock_socket, HOSTED_SUSPEND_VSOCK_PORT);
+
+    let mut bound_stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    bound_stream.write_all(HOSTED_BOUND_REQUEST).await.unwrap();
+    let mut bound_reply = Vec::new();
+    tokio::time::timeout(BOUND, bound_stream.read_to_end(&mut bound_reply))
+        .await
+        .expect("bound request hung")
+        .unwrap();
+    assert_eq!(bound_reply, b"ok\n");
+
+    let started = std::time::Instant::now();
+    let mut suspend_stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    suspend_stream
+        .write_all(HOSTED_SUSPEND_REQUEST)
+        .await
+        .unwrap();
+    let mut suspend_reply = Vec::new();
+    tokio::time::timeout(BOUND, suspend_stream.read_to_end(&mut suspend_reply))
+        .await
+        .expect("suspend request hung")
+        .unwrap();
+    let elapsed = started.elapsed();
+    listening.abort();
+
+    assert_eq!(suspend_reply, b"ok\n");
+    assert!(
+        elapsed < ANSWER_INTERVAL / 2,
+        "suspend after first bound\\n stalled for {elapsed:?}"
+    );
+    assert!(suspender.is_paused().await);
+    assert_eq!(vm.calls(), ["pause"]);
+}
+
+#[tokio::test]
+async fn inbound_wake_after_suspend_accept_cancels_stale_pause() {
+    let (vm, current, records) = parts();
+    let suspender = suspender(&vm, &current, &records);
+
+    let seq_at_accept = suspender.inbound_wake_seq();
+    // Simulate an immediate Resume (`GetHealth`) arriving after `suspend\n` was
+    // accepted but before `Suspender::suspend` acquires the state lock.
+    assert_eq!(
+        suspender.wake_inbound().await.unwrap(),
+        WakeOutcome::AlreadyRunning { snapshot_epoch: 0 }
+    );
+
+    let mut answered = None;
+    let paused = suspender
+        .suspend_unless_woken_since(seq_at_accept, |accepted| {
+            answered = Some(accepted);
+            async {}
+        })
+        .await
+        .unwrap();
+    assert_eq!(answered, Some(false));
+    assert!(!paused);
+    assert!(!suspender.is_paused().await);
+    assert!(vm.calls().is_empty());
+
+    // Without an intervening wake, the next suspend pauses durably as normal.
+    let fresh_seq = suspender.inbound_wake_seq();
+    let mut answered = None;
+    let paused = suspender
+        .suspend_unless_woken_since(fresh_seq, |accepted| {
+            answered = Some(accepted);
+            async {}
+        })
+        .await
+        .unwrap();
+    assert_eq!(answered, Some(true));
+    assert!(paused);
+    assert!(suspender.is_paused().await);
+    assert_eq!(vm.calls(), ["pause"]);
+    assert!(matches!(
+        records.lock().unwrap().first(),
+        Some(Record::Pause(PauseRecord {
+            event: PauseEvent::Paused,
+            ..
+        }))
+    ));
+}

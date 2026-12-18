@@ -315,6 +315,10 @@ pub(super) struct Suspender<V> {
     /// mutex while running and refuse inbound wakes immediately while
     /// `suspend_and_snapshot` is capturing.
     phase: AtomicU64,
+    /// Monotonic counter incremented on every wake attempt; lets `serve`
+    /// cancel a queued `suspend\n` if an inbound connection arrived after it
+    /// was accepted.
+    inbound_wake_seq: AtomicU64,
     state: tokio::sync::Mutex<State>,
 }
 
@@ -354,6 +358,7 @@ impl<V: PausableVm> Suspender<V> {
             record,
             snapshot_capture: None,
             phase: AtomicU64::new(pack_phase(0, PausePhase::Running)),
+            inbound_wake_seq: AtomicU64::new(0),
             state: tokio::sync::Mutex::new(State {
                 paused: None,
                 snapshot_artifacts_present: false,
@@ -368,6 +373,10 @@ impl<V: PausableVm> Suspender<V> {
 
     fn load_phase(&self) -> (u64, PausePhase) {
         unpack_phase(self.phase.load(Ordering::Acquire))
+    }
+
+    pub(super) fn inbound_wake_seq(&self) -> u64 {
+        self.inbound_wake_seq.load(Ordering::Acquire)
     }
 
     fn store_phase(&self, epoch: u64, phase: PausePhase) {
@@ -395,8 +404,34 @@ impl<V: PausableVm> Suspender<V> {
     where
         F: Future<Output = ()>,
     {
+        self.suspend_inner(None, answer).await
+    }
+
+    /// Like [`Self::suspend`], but also refuses if an inbound wake arrived
+    /// after `inbound_seq` was sampled (preventing a queued `suspend\n` from
+    /// freezing the VM right after an immediate `Resume` probe succeeded).
+    pub(super) async fn suspend_unless_woken_since<F>(
+        &self,
+        inbound_seq: u64,
+        answer: impl FnOnce(bool) -> F,
+    ) -> Result<bool, PodRuntimeError>
+    where
+        F: Future<Output = ()>,
+    {
+        self.suspend_inner(Some(inbound_seq), answer).await
+    }
+
+    async fn suspend_inner<F>(
+        &self,
+        woken_since: Option<u64>,
+        answer: impl FnOnce(bool) -> F,
+    ) -> Result<bool, PodRuntimeError>
+    where
+        F: Future<Output = ()>,
+    {
         let mut state = self.state.lock().await;
-        let accepted = state.paused.is_none();
+        let accepted =
+            state.paused.is_none() && woken_since.is_none_or(|seq| self.inbound_wake_seq() == seq);
         let (epoch, _) = self.load_phase();
         // Mark before answering so a wake arriving between the answer and the
         // pause serializes on `state` rather than taking the unlocked fast path.
@@ -553,6 +588,7 @@ impl<V: PausableVm> Suspender<V> {
     /// tokens while the workload is still frozen, thaws it, and schedules
     /// background removal of any temporary live-snapshot checkpoint files.
     pub(super) async fn wake(&self) -> Result<bool, PodRuntimeError> {
+        self.inbound_wake_seq.fetch_add(1, Ordering::AcqRel);
         let (_, phase) = self.load_phase();
         if phase == PausePhase::Running {
             return Ok(false);
@@ -579,6 +615,7 @@ impl<V: PausableVm> Suspender<V> {
     /// that arrived before `suspend_and_snapshot` finished emitting
     /// `vm-pause-record paused`, leaving the VM paused for orchestration.
     pub(super) async fn wake_inbound(&self) -> Result<WakeOutcome, PodRuntimeError> {
+        self.inbound_wake_seq.fetch_add(1, Ordering::AcqRel);
         let (seen_epoch, seen_phase) = self.load_phase();
         match seen_phase {
             PausePhase::Running => {
@@ -630,6 +667,7 @@ impl<V: PausableVm> Suspender<V> {
         &self,
         opened_epoch: u64,
     ) -> Result<WakeOutcome, PodRuntimeError> {
+        self.inbound_wake_seq.fetch_add(1, Ordering::AcqRel);
         let (seen_epoch, seen_phase) = self.load_phase();
         match seen_phase {
             PausePhase::Running => {
@@ -901,8 +939,18 @@ pub(super) fn listen<V: PausableVm>(
     )))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlPace {
+    Paced,
+    /// First `bound\n` notification on a boot: skip `ANSWER_INTERVAL` once so
+    /// an immediate `suspend\n` after sandbox bind is not stalled for 1 s.
+    UnpacedBound,
+    /// Accepted one-shot `rebind-ok\n` notification.
+    UnpacedRebind,
+}
+
 /// One request at a time, each at least [`ANSWER_INTERVAL`] after the last
-/// one ended: a second waits.
+/// paced request ended: a second waits.
 async fn serve<V: PausableVm>(
     listener: UnixListener,
     suspender: Arc<Suspender<V>>,
@@ -910,19 +958,39 @@ async fn serve<V: PausableVm>(
     bound_notify: Option<Arc<tokio::sync::Notify>>,
 ) {
     let mut next = tokio::time::Instant::now();
+    let mut unpaced_bound_used = false;
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             // An accept error such as EMFILE would otherwise spin.
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
+        let inbound_seq = suspender.inbound_wake_seq();
         tokio::time::sleep_until(next).await;
-        if let Err(error) =
-            answer_with_hibernate(stream, &suspender, &hibernate, bound_notify.as_deref()).await
+        let pace = match answer_control(
+            stream,
+            &suspender,
+            &hibernate,
+            bound_notify.as_deref(),
+            Some(inbound_seq),
+        )
+        .await
         {
-            eprintln!("standard runtime: the guest's sleep control request failed: {error}");
+            Ok(pace) => pace,
+            Err(error) => {
+                eprintln!("standard runtime: the guest's sleep control request failed: {error}");
+                ControlPace::Paced
+            }
+        };
+        match pace {
+            ControlPace::UnpacedBound if !unpaced_bound_used => {
+                unpaced_bound_used = true;
+            }
+            ControlPace::UnpacedRebind => {}
+            ControlPace::Paced | ControlPace::UnpacedBound => {
+                next = tokio::time::Instant::now() + ANSWER_INTERVAL;
+            }
         }
-        next = tokio::time::Instant::now() + ANSWER_INTERVAL;
     }
 }
 
@@ -947,8 +1015,9 @@ where
 ///   so host-terminated tailnet fetches the bound access grant immediately.
 ///
 /// Anything else is closed unanswered.
+#[cfg(test)]
 pub(super) async fn answer_with_hibernate<V, S>(
-    mut stream: S,
+    stream: S,
     suspender: &Suspender<V>,
     hibernate: &HibernateControl,
     bound_notify: Option<&tokio::sync::Notify>,
@@ -957,37 +1026,64 @@ where
     V: PausableVm,
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    answer_control(stream, suspender, hibernate, bound_notify, None)
+        .await
+        .map(drop)
+}
+
+async fn answer_control<V, S>(
+    mut stream: S,
+    suspender: &Suspender<V>,
+    hibernate: &HibernateControl,
+    bound_notify: Option<&tokio::sync::Notify>,
+    woken_since: Option<u64>,
+) -> Result<ControlPace, PodRuntimeError>
+where
+    V: PausableVm,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let Some(line) = read_control_line(&mut stream).await else {
-        return Ok(());
+        return Ok(ControlPace::Paced);
     };
     if line.as_slice() == HOSTED_SUSPEND_REQUEST {
         if hibernate.is_armed() {
             write_control_reply(&mut stream, false).await;
-            return Ok(());
+            return Ok(ControlPace::Paced);
         }
-        return suspender
-            .suspend(|accepted| async move {
-                write_control_reply(&mut stream, accepted).await;
-            })
-            .await
-            .map(drop);
+        let result = match woken_since {
+            Some(seq) => {
+                suspender
+                    .suspend_unless_woken_since(seq, |accepted| async move {
+                        write_control_reply(&mut stream, accepted).await;
+                    })
+                    .await
+            }
+            None => {
+                suspender
+                    .suspend(|accepted| async move {
+                        write_control_reply(&mut stream, accepted).await;
+                    })
+                    .await
+            }
+        };
+        return result.map(|_| ControlPace::Paced);
     }
     if line.as_slice() == HOSTED_SNAPSHOT_PAUSE_REQUEST {
         if hibernate.is_armed() {
             write_control_reply(&mut stream, false).await;
-            return Ok(());
+            return Ok(ControlPace::Paced);
         }
         return suspender
             .suspend_and_snapshot(|accepted| async move {
                 write_control_reply(&mut stream, accepted).await;
             })
             .await
-            .map(drop);
+            .map(|_| ControlPace::Paced);
     }
     if line.as_slice() == HOSTED_HIBERNATE_REQUEST {
         let accepted = hibernate.arm();
         write_control_reply(&mut stream, accepted).await;
-        return Ok(());
+        return Ok(ControlPace::Paced);
     }
     if line.as_slice() == HOSTED_REBIND_COMPLETE_REQUEST {
         let accepted = hibernate.signal_rebind_ok();
@@ -995,16 +1091,25 @@ where
             notify.notify_one();
         }
         write_control_reply(&mut stream, accepted).await;
-        return Ok(());
+        return Ok(if accepted {
+            ControlPace::UnpacedRebind
+        } else {
+            ControlPace::Paced
+        });
     }
     if line.as_slice() == HOSTED_BOUND_REQUEST {
         if let Some(notify) = bound_notify {
             notify.notify_one();
         }
-        write_control_reply(&mut stream, bound_notify.is_some()).await;
-        return Ok(());
+        let accepted = bound_notify.is_some();
+        write_control_reply(&mut stream, accepted).await;
+        return Ok(if accepted {
+            ControlPace::UnpacedBound
+        } else {
+            ControlPace::Paced
+        });
     }
-    Ok(())
+    Ok(ControlPace::Paced)
 }
 
 async fn read_control_line<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Vec<u8>> {

@@ -16,14 +16,15 @@ use crate::sleep_lock::lock_environment_sleep;
 
 const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WAKE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
-const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(50);
-// Re-probe the daemon if `suspended_at` is still set past the daemon's 1 s
-// `ANSWER_LEAD`, covering a Resume clicked right after Suspend before an older
-// guest daemon called `ask_pause`.
-const WAKE_REDIAL_INTERVAL: Duration = Duration::from_millis(1_200);
-// Bounds `ANSWER_LEAD` (1 s) + `pod-runtime`'s `ANSWER_INTERVAL` (1 s) + slack.
-// A `GetHealth` probe succeeding at or after `suspended_at + OLD_DAEMON_PAUSE_SETTLE`
-// proves an older daemon's pause window has passed and the workload is thawed.
+const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(15);
+// Re-probe the daemon if `suspended_at` is still set, covering both a late
+// pause racing `initial_wake` (past `ANSWER_LEAD`) and an older guest daemon
+// that has not yet called `ask_pause`.
+const WAKE_REDIAL_INTERVAL: Duration = Duration::from_millis(250);
+// Bounds an older pre-#7075 daemon's `ANSWER_LEAD` (1 s) + `pod-runtime`'s
+// `ANSWER_INTERVAL` (1 s) + slack. A `GetHealth` probe succeeding at or after
+// `suspended_at + OLD_DAEMON_PAUSE_SETTLE` proves an older daemon's pause
+// window has passed and the workload is thawed.
 const OLD_DAEMON_PAUSE_SETTLE: Duration = Duration::from_millis(2_500);
 // Grace after a post-settle `GetHealth` succeeds for an older daemon's natural
 // `ReportWake` (1 s `SUSPEND_TICK`) before clearing `suspended_at` directly.
@@ -640,6 +641,64 @@ mod tests {
         assert_eq!(status, "resuming");
         assert!(!cleared_fallback.load(Ordering::SeqCst));
         assert!(redials.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn await_wake_confirmation_recovers_fast_when_late_pause_races_initial_wake() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Simulate the rare race where `initial_wake` returns just before the
+        // VM pauses: `suspended_at` stays set until the first redial wakes the
+        // VM and the daemon's `ReportWake` clears it. Recovery must happen on
+        // the short `WAKE_REDIAL_INTERVAL` rather than stalling on
+        // `OLD_DAEMON_PAUSE_SETTLE`.
+        let cleared = Arc::new(AtomicBool::new(false));
+        let cleared_check = Arc::clone(&cleared);
+        let cleared_on_redial = Arc::clone(&cleared);
+        let redials = Arc::new(AtomicUsize::new(0));
+        let redials_cb = Arc::clone(&redials);
+        let cleared_fallback = Arc::new(AtomicBool::new(false));
+        let cleared_fallback_cb = Arc::clone(&cleared_fallback);
+
+        let started = Instant::now();
+        let status = await_wake_confirmation(
+            WakeConfirmConfig {
+                confirm_timeout: WAKE_CONFIRM_TIMEOUT,
+                poll_interval: WAKE_POLL_INTERVAL,
+                redial_interval: WAKE_REDIAL_INTERVAL,
+                remaining_to_settle: OLD_DAEMON_PAUSE_SETTLE,
+                old_daemon_wake_grace: OLD_DAEMON_WAKE_GRACE,
+            },
+            true,
+            move || {
+                let is_done = cleared_check.load(Ordering::SeqCst);
+                async move { Ok(is_done) }
+            },
+            move |_budget| {
+                redials_cb.fetch_add(1, Ordering::SeqCst);
+                let cleared_on_redial = Arc::clone(&cleared_on_redial);
+                async move {
+                    cleared_on_redial.store(true, Ordering::SeqCst);
+                    true
+                }
+            },
+            move || {
+                cleared_fallback_cb.store(true, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status, "resumed");
+        assert_eq!(redials.load(Ordering::SeqCst), 1);
+        assert!(!cleared_fallback.load(Ordering::SeqCst));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "late-pause race recovery took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]

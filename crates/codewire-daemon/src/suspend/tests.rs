@@ -390,8 +390,8 @@ async fn note_awake_during_answer_lead_cancels_pause_and_reports_wake_at_once() 
     assert!(suspend.begin(&bridge).await.unwrap());
     assert_eq!(platform.calls(), ["hold"]);
 
-    // Resume arrives 100 ms after Suspend, well before ANSWER_LEAD (1 s).
-    run_for(Duration::from_millis(100)).await;
+    // Resume arrives before ANSWER_LEAD elapses.
+    run_for(ANSWER_LEAD / 2).await;
     suspend.note_awake();
     run_for(Duration::from_millis(10)).await;
 
@@ -449,7 +449,7 @@ async fn authenticated_get_health_wakes_in_flight_suspend_while_unauthenticated_
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
-    run_for(Duration::from_millis(100)).await;
+    run_for(ANSWER_LEAD / 2).await;
     assert_eq!(platform.calls(), ["hold"]);
 
     // Authenticated health probe wakes/cancels immediately.
@@ -905,4 +905,64 @@ async fn capture_memory_suspend_falls_back_to_plain_suspend_when_runtime_decline
         suspend_platform.calls(),
         ["hold", "ask-snapshot", "ask-pause"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn note_awake_during_in_flight_refused_ask_pause_still_reports_wake() {
+    struct DelayedRefusalPlatform {
+        calls: Mutex<Vec<&'static str>>,
+        ask_started: tokio::sync::Notify,
+        release_ask: tokio::sync::Notify,
+    }
+
+    impl SuspendPlatform for DelayedRefusalPlatform {
+        fn hold(&self) {
+            self.calls.lock().unwrap().push("hold");
+        }
+
+        fn release(&self) {
+            self.calls.lock().unwrap().push("release");
+        }
+
+        fn ask_pause(&self) -> Pending<'_, io::Result<bool>> {
+            self.calls.lock().unwrap().push("ask");
+            self.ask_started.notify_one();
+            Box::pin(async move {
+                self.release_ask.notified().await;
+                Ok(false)
+            })
+        }
+
+        fn report_wake(&self) -> Pending<'_, ()> {
+            self.calls.lock().unwrap().push("report");
+            Box::pin(async {})
+        }
+    }
+
+    let platform = Arc::new(DelayedRefusalPlatform {
+        calls: Mutex::default(),
+        ask_started: tokio::sync::Notify::new(),
+        release_ask: tokio::sync::Notify::new(),
+    });
+    let cgroups = own_cgroups("/workload/workspace");
+    let bridge = CredentialBridge::new(None);
+    let suspend = Suspend::new(Arc::clone(&platform) as Arc<dyn SuspendPlatform>)
+        .with_own_cgroups(cgroups.path())
+        .with_wall_clock(fake_wall_clock);
+
+    assert!(suspend.begin(&bridge).await.unwrap());
+    run_for(ANSWER_LEAD + Duration::from_millis(5)).await;
+    assert_eq!(*platform.calls.lock().unwrap(), ["hold", "ask"]);
+
+    // Resume arrives while ask_pause is in flight and pod-runtime refuses the
+    // stale suspend request; daemon must still release and report wake.
+    suspend.note_awake();
+    platform.release_ask.notify_one();
+    run_for(Duration::from_millis(10)).await;
+
+    assert_eq!(
+        *platform.calls.lock().unwrap(),
+        ["hold", "ask", "release", "report"]
+    );
+    assert!(bridge.owner_for_test().epoch_token().is_some());
 }

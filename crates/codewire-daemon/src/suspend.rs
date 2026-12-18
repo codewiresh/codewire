@@ -26,7 +26,7 @@ use crate::hibernate::{Hibernate, PendingRestore};
 
 /// How long after answering the daemon waits before it asks for the pause,
 /// so the answer reaches the worker before the workload freezes.
-pub const ANSWER_LEAD: Duration = Duration::from_secs(1);
+pub const ANSWER_LEAD: Duration = Duration::from_millis(100);
 /// How often the daemon ticks while it waits for the pause and the wake.
 pub const SUSPEND_TICK: Duration = Duration::from_secs(1);
 /// A tick this much wall-clock time after the one before follows a pause.
@@ -327,9 +327,10 @@ async fn run(ctx: SuspendRun) {
             platform.release();
             bridge.release().await;
             // Orchestration marked `suspended_at` as soon as `Suspend` returned
-            // `accepted`, so a suspend cancelled during `ANSWER_LEAD` must still
-            // report the wake to clear that mark promptly.
-            if paused || cancelled_before_pause {
+            // `accepted`, so a suspend cancelled during `ANSWER_LEAD` or woken
+            // while `ask_pause` was in flight must still report the wake to
+            // clear that mark promptly.
+            if paused || cancelled_before_pause || signal.is_woken() {
                 platform.report_wake().await;
             }
         }
