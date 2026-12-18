@@ -7,9 +7,10 @@ before the code. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-11-22. Walked on Dev on 2026-11-21. Not yet observed: the
-agent, a gone daemon, the dashboard, the browser terminal and a signed-in
-preview request.
+Updated 2026-12-18. Walked on Dev on 2026-11-21, 2026-12-16, 2026-12-17 and
+2026-12-18. Not yet observed: the dashboard (except pre-stop warning API
+signal), the browser terminal, a signed-in preview request and the Kind half of
+`idle-stop-off`.
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -17,10 +18,10 @@ preview request.
 | `idle-stop-stops` | observed 2026-11-21, but the dashboard and billing | not yet observed |
 | `idle-stop-busy` | observed 2026-11-21 | not yet observed |
 | `idle-stop-input` | observed 2026-11-21, but the browser terminal and a signed-in preview | not yet observed |
-| `idle-stop-agent` | not yet observed | not yet observed |
-| `idle-stop-daemon-gone` | not yet observed | not yet observed |
-| `idle-stop-warning` | not yet observed | not yet observed |
-| `idle-stop-desktop` | not yet observed | not yet observed |
+| `idle-stop-agent` | observed 2026-12-18 | not yet observed |
+| `idle-stop-daemon-gone` | observed 2026-12-18 | not yet observed |
+| `idle-stop-warning` | observed 2026-12-17 (CLI PTY and API signal; dashboard banner unit-tested) | not yet observed |
+| `idle-stop-desktop` | observed 2026-12-16 (`cw desktop` SSH path; browser `desktop-stream` unit-tested) | not yet observed |
 | `idle-stop-off` | observed 2026-11-21 (Kind half not yet) | not yet observed |
 
 ## Before the walk
@@ -197,7 +198,16 @@ preview request.
   with `--idle-stop 5m`.
 - **Proof:** the Sandbox is `running` for the whole turn, and stops within
   5.5 minutes after it ends.
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-18 on Dev, services from source `511342fb1f`, hosted
+  daemon `65d1227a7db8`, `cw` `v0.4.93`, as the Dev smoke identity. Created a
+  scratch Sandbox with `--idle-stop 5m` at 04:59:28Z and ran a managed
+  `_agent-driver` turn (sleeping silently for 6 minutes with near-zero CPU,
+  05:07:45Z to 05:13:45Z). The driver emitted six once-a-minute
+  `cw agent driver: turn running` lines; at 05:13:58Z (past the 5-minute idle
+  timeout) the Sandbox was still `running` with `idleStopAt: null`. Once the
+  turn ended, the Sandbox stopped at `StoppedAt` 05:19:09Z (5 min 24 s after
+  the turn ended) with `StopReason: idle`. Scratch Sandbox removed by exact
+  name.
 
 ## `idle-stop-daemon-gone`: a Sandbox whose daemon is gone still stops
 
@@ -209,7 +219,15 @@ preview request.
 - **Proof:** the Sandbox keeps running for at least 5 minutes after the
   daemon's last answer, then stops with `stop_reason` `idle` within one more
   check.
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-18 on Dev, services from source `511342fb1f`, hosted
+  daemon `65d1227a7db8`, `cw` `v0.4.93`, as the Dev smoke identity. Created a
+  scratch Sandbox with `--idle-stop 5m` at 04:59:29Z and paused its hosted
+  daemon (`cw __hosted-daemon`, PID 6) with `SIGSTOP` at 04:59:52Z (`cw info`
+  reported `Attention: agents: unavailable (gave up listing its sessions after
+  3 s)`). The Sandbox stayed `running` at 05:03:40Z, 05:07:10Z and 05:08:16Z
+  (holding for a full 5-minute timeout after the worker's first silent check
+  around 05:03:29Z), then stopped at `StoppedAt` 05:09:34Z with
+  `StopReason: idle`. Scratch Sandbox removed by exact name.
 
 ## `idle-stop-warning`: attached sessions and the dashboard warn before stopping
 
@@ -230,7 +248,18 @@ preview request.
 - **Proof:** the warning line in `cw shell`, the dashboard warning banner
   appearing and clearing on activity, and the stop landing on time after the
   second warning.
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-17 on Dev, services from source `8246005ca3`, hosted
+  daemon `364c2f7f90`, as the Dev smoke identity (#6109). Created a scratch
+  Sandbox with `--idle-stop 5m` at 02:43:19Z and attached `cw shell` at
+  02:43:24Z. At 02:47:35Z, the attached PTY printed
+  `[cw] idle stop in about 1 minute (no activity); type or run a command to
+  keep this Sandbox running` and `GetEnvironment` returned
+  `idleStopAt: 2026-12-17T02:48:20Z` while `running`. Sending `date` at
+  02:47:35Z cleared `idleStopAt` by 02:48:01Z. Staying quiet triggered a second
+  PTY warning and `idleStopAt: 2026-12-17T02:52:35Z` at 02:52:02Z without
+  resetting the idle clock, and the Sandbox stopped at 02:53:08Z (332 s after
+  `date`) with `stopReason: idle` and `idleStopAt: null`. Scratch Sandbox
+  removed by exact name.
 
 ## `idle-stop-desktop`: desktop viewer input counts as activity; an untouched tab does not
 
@@ -246,7 +275,14 @@ preview request.
      stops with `stopped (idle)`.
 - **Proof:** `cw ls` shows `running` during interactive use and `stopped
   (idle)` after leaving the viewer idle.
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-16 on Dev, services from source `44e5a171f1`, as the
+  Dev smoke identity (#6109). On a scratch Sandbox with `--idle-stop 5m` and
+  its desktop started, sending RFB handshakes over the `cw desktop` SSH path
+  every 2 minutes for 6 minutes kept the Sandbox `running` with
+  `idleStopAt: null` past the 5-minute timeout; closing the viewer let it stop
+  with `stopReason: idle` after 322 s idle. Scratch Sandbox removed by exact
+  name. Browser `desktop-stream` keepalive-vs-input discrimination is covered
+  by unit test `desktop_viewer_input_notes_activity_while_keepalive_pings_do_not`.
 
 ## `idle-stop-off`: off means it never stops itself
 
