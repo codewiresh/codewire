@@ -948,6 +948,7 @@ pub(super) async fn carry_sidebar_attachment(
     input_stream: &mut InputStream,
     kind: AttachKind,
     screen: &mut crate::terminal_attach::SessionScreen,
+    raw_mode: &mut Option<crate::terminal_attach::RawModeGuard>,
     bridge: &mut OscSessionBridge,
     tailnet_back: impl std::future::Future<Output = ()>,
     lost_output: &mut u64,
@@ -985,7 +986,8 @@ pub(super) async fn carry_sidebar_attachment(
     );
     bridge.update_other_blocked_count(sidebar.other_blocked_count());
 
-    let _raw = mode.enable_raw_mode().context("enabling raw mode")?;
+    mode.ensure_raw_mode(raw_mode)
+        .context("enabling raw mode")?;
     let stdin = crate::terminal_attach::terminal_input().await;
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();

@@ -132,6 +132,7 @@ pub(super) async fn carry_platform_attachment(
     input_stream: &mut InputStream,
     kind: AttachKind,
     screen: &mut SessionScreen,
+    raw_mode: &mut Option<RawModeGuard>,
     bridge: &mut OscSessionBridge,
     tailnet_back: impl std::future::Future<Output = ()>,
     lost_output: &mut u64,
@@ -163,6 +164,7 @@ pub(super) async fn carry_platform_attachment(
         kind,
         true,
         screen,
+        raw_mode,
         Some(bridge),
         &mut status_bar,
         tailnet_back,
@@ -186,6 +188,7 @@ pub(super) async fn follow_platform_attachment(
     raw_output: bool,
     lost_output: &mut u64,
 ) -> anyhow::Result<AttachExit> {
+    let mut raw_mode = None;
     attach_platform_environment_session(
         attachment,
         start_offset,
@@ -194,6 +197,7 @@ pub(super) async fn follow_platform_attachment(
         AttachKind::Attach,
         raw_output,
         &mut SessionScreen::new(false),
+        &mut raw_mode,
         None,
         std::future::pending(),
         lost_output,
@@ -213,6 +217,7 @@ pub(super) async fn attach_platform_environment_session(
     kind: AttachKind,
     raw_output: bool,
     screen: &mut SessionScreen,
+    raw_mode: &mut Option<RawModeGuard>,
     bridge: Option<&mut OscSessionBridge>,
     tailnet_back: impl std::future::Future<Output = ()>,
     lost_output: &mut u64,
@@ -226,6 +231,7 @@ pub(super) async fn attach_platform_environment_session(
         kind,
         raw_output,
         screen,
+        raw_mode,
         bridge,
         &mut status_bar,
         tailnet_back,
@@ -243,13 +249,15 @@ async fn attach_platform_environment_session_with_bar(
     kind: AttachKind,
     raw_output: bool,
     screen: &mut SessionScreen,
+    raw_mode: &mut Option<RawModeGuard>,
     bridge: Option<&mut OscSessionBridge>,
     status_bar: &mut ScreenStatusBar,
     tailnet_back: impl std::future::Future<Output = ()>,
     lost_output: &mut u64,
 ) -> Result<AttachExit, AttachFailure> {
     let mode = mode.with_tty(std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
-    let _raw = mode.enable_raw_mode().context("enabling raw mode")?;
+    mode.ensure_raw_mode(raw_mode)
+        .context("enabling raw mode")?;
     let stdin = crate::terminal_attach::terminal_input().await;
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();

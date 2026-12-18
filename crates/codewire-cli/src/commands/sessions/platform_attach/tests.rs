@@ -823,6 +823,7 @@ fn non_pty_attach_pty_child_process() {
             .unwrap();
         let mut input_stream = InputStream::default();
         let mut screen = SessionScreen::new(false);
+        let mut raw_mode = None;
         let mut lost = 0;
         let exit = attach_platform_environment_session(
             attachment,
@@ -832,12 +833,14 @@ fn non_pty_attach_pty_child_process() {
             AttachKind::Attach,
             true,
             &mut screen,
+            &mut raw_mode,
             None,
             std::future::pending(),
             &mut lost,
         )
         .await
         .expect("attach should detach cleanly");
+        drop(raw_mode);
         drop(output_tx);
         let mut inputs = Vec::new();
         while let Ok(request) = input_rx.try_recv() {
@@ -952,6 +955,322 @@ fn attach_to_non_pty_session_on_pty_detaches_on_ctrl_b_d_without_caret_echo() {
     assert!(
         !text.contains("^B") && !text.contains("unforwarded-keys"),
         "raw input mode must not echo keys or caret form:\n{text:?}"
+    );
+}
+
+#[cfg(unix)]
+const RECONNECT_NO_ECHO_PTY_CHILD_ENV: &str = "CW_RECONNECT_NO_ECHO_PTY_CHILD";
+
+#[cfg(unix)]
+fn pty_stty_state() -> String {
+    let output = crate::process::command("stty", &[])
+        .arg("-g")
+        .stdin(std::process::Stdio::inherit())
+        .output()
+        .expect("run stty -g");
+    assert!(output.status.success(), "stty -g failed");
+    let state = String::from_utf8(output.stdout).unwrap();
+    let trimmed = state.trim();
+    if !trimmed.starts_with("gfmt1:") {
+        return trimmed.to_owned();
+    }
+    // Mask Darwin's transient PENDIN state bit (#3809).
+    const DARWIN_PENDIN: u64 = 0x2000_0000;
+    trimmed
+        .split(':')
+        .map(|field| match field.strip_prefix("lflag=") {
+            Some(hex) => match u64::from_str_radix(hex, 16) {
+                Ok(flags) => format!("lflag={:x}", flags & !DARWIN_PENDIN),
+                Err(_) => field.to_owned(),
+            },
+            None => field.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+#[cfg(unix)]
+fn extract_stdin_bytes(request: codewire_client::AttachSessionRequest) -> Vec<u8> {
+    match request.input {
+        Some(codewire_client::attach_session_request::Input::Stdin(data)) => data,
+        Some(codewire_client::attach_session_request::Input::StdinAt(chunk)) => chunk.data,
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reconnect_no_echo_pty_child_process() {
+    if std::env::var_os(RECONNECT_NO_ECHO_PTY_CHILD_ENV).is_none() {
+        return;
+    }
+    let stty_before = pty_stty_state();
+    let expected_keys = b"ihello\x1b";
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (stty_during, received) = runtime.block_on(async {
+        let session = live_pty_session();
+        let mode = TerminalMode::for_session(&session, AttachKind::Attach);
+        let mut input_stream = InputStream::default();
+        let mut screen = SessionScreen::new(true);
+        let mut raw_mode = None;
+        let mut lost = 0;
+
+        // First attachment: wait for the initial Resize frame (sent only after
+        // raw mode is enabled), then drop the stream with a retryable error.
+        let (output_tx1, mut input_rx1, attachment1) = test_attachment();
+        let driver1 = tokio::spawn(async move {
+            output_tx1
+                .send(output_event(0, b"READY1\r\n"))
+                .await
+                .unwrap();
+            let mut received = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while let Ok(Some(req)) = tokio::time::timeout_at(deadline, input_rx1.recv()).await {
+                let is_resize = matches!(
+                    req.input,
+                    Some(codewire_client::attach_session_request::Input::Resize(_))
+                );
+                received.extend(extract_stdin_bytes(req));
+                if is_resize {
+                    break;
+                }
+            }
+            output_tx1
+                .send(Err(codewire_client::ClientError::new(
+                    connectrpc::ErrorCode::Unavailable,
+                    "connection dropped",
+                )))
+                .await
+                .unwrap();
+            received
+        });
+        let exit1 = attach_platform_environment_session(
+            attachment1,
+            0,
+            &mut input_stream,
+            mode,
+            AttachKind::Attach,
+            true,
+            &mut screen,
+            &mut raw_mode,
+            None,
+            std::future::pending(),
+            &mut lost,
+        )
+        .await
+        .expect("interrupted attachment returns StreamInterrupted");
+        assert!(
+            exit1.resumes_session(),
+            "expected resumable exit, got {exit1:?}"
+        );
+        let mut received = driver1.await.unwrap();
+
+        // Disconnected gap: raw_mode stays held while reconnect notice prints
+        // and the parent types mouse reports + keys into the PTY.
+        let stty_during = pty_stty_state();
+        crate::terminal_attach::eprint_terminal_notice(
+            "[cw] connection lost; reconnecting to the same session",
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        // Second attachment: reattach with the same raw_mode and input_stream.
+        let (output_tx2, mut input_rx2, attachment2) = test_attachment();
+        let driver2 = tokio::spawn(async move {
+            output_tx2
+                .send(Ok(codewire_client::AttachSessionResponse {
+                    event: Some(codewire_client::attach_session_response::Event::Status(
+                        Box::new(codewire_client::AttachSessionStatus {
+                            session: Some(codewire_client::EnvironmentSession {
+                                session_id: "session-11111111-1111-4111-8111-111111111111".into(),
+                                state: EnvironmentSessionState::Running.into(),
+                                pty: true,
+                                input_end_offset: Some(0),
+                                ..Default::default()
+                            })
+                            .into(),
+                            ..Default::default()
+                        }),
+                    )),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !got.ends_with(expected_keys) {
+                match tokio::time::timeout_at(deadline, input_rx2.recv()).await {
+                    Ok(Some(req)) => got.extend(extract_stdin_bytes(req)),
+                    _ => break,
+                }
+            }
+            // Give a brief window to catch any duplicate delivery, then end the session.
+            let _ = tokio::time::timeout(Duration::from_millis(100), async {
+                while let Some(req) = input_rx2.recv().await {
+                    got.extend(extract_stdin_bytes(req));
+                }
+            })
+            .await;
+            output_tx2
+                .send(Ok(codewire_client::AttachSessionResponse {
+                    event: Some(codewire_client::attach_session_response::Event::Status(
+                        Box::new(codewire_client::AttachSessionStatus {
+                            session: Some(codewire_client::EnvironmentSession {
+                                session_id: "session-11111111-1111-4111-8111-111111111111".into(),
+                                state: EnvironmentSessionState::Exited.into(),
+                                pty: true,
+                                exit_code: Some(0),
+                                ..Default::default()
+                            })
+                            .into(),
+                            ..Default::default()
+                        }),
+                    )),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            got
+        });
+        let exit2 = attach_platform_environment_session(
+            attachment2,
+            8,
+            &mut input_stream,
+            mode,
+            AttachKind::Shell,
+            true,
+            &mut screen,
+            &mut raw_mode,
+            None,
+            std::future::pending(),
+            &mut lost,
+        )
+        .await
+        .expect("reattached session ends cleanly");
+        assert_eq!(exit2, AttachExit::Terminal);
+        received.extend(driver2.await.unwrap());
+
+        screen.release();
+        drop(raw_mode);
+        (stty_during, received)
+    });
+    drop(runtime);
+    let stty_after = pty_stty_state();
+    println!("STTY_STAYED_RAW={}", stty_during != stty_before);
+    println!("STTY_RESTORED={}", stty_after == stty_before);
+    println!(
+        "RECEIVED_HEX={}",
+        received
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+}
+
+/// #5305: keeping raw mode across a reconnect prevents the local terminal from
+/// echoing mouse reports and keystrokes in caret form during a drop while
+/// still delivering every typed byte once after reattach, and restores the
+/// terminal once on exit.
+#[cfg(unix)]
+#[test]
+fn reconnect_on_pty_does_not_echo_disconnected_keys_and_delivers_them_once() {
+    use std::io::{Read as _, Write as _};
+    use std::time::Instant;
+
+    let typed = b"\x1b[MC*#\x1b[MC/%ihello\x1b";
+    let full_hex: String = typed.iter().map(|b| format!("{b:02x}")).collect();
+    // If stdin is polled before the reattached stream's first Status frame,
+    // InputStream intentionally drops held mouse reports (#5090) and keeps
+    // the real keys.
+    let keys_only_hex: String = b"ihello\x1b".iter().map(|b| format!("{b:02x}")).collect();
+
+    let pty = portable_pty::native_pty_system()
+        .openpty(portable_pty::PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open a pseudo-terminal");
+    let mut command = portable_pty::CommandBuilder::new(std::env::current_exe().unwrap());
+    command.args([
+        "--exact",
+        "commands::sessions::platform_attach::tests::reconnect_no_echo_pty_child_process",
+        "--nocapture",
+        "--test-threads=1",
+        "--quiet",
+    ]);
+    command.cwd(std::env::current_dir().unwrap());
+    command.env(RECONNECT_NO_ECHO_PTY_CHILD_ENV, "1");
+    let mut child = pty.slave.spawn_command(command).expect("start the child");
+    drop(pty.slave);
+
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&output);
+    let (disconnected_tx, disconnected_rx) = std::sync::mpsc::channel();
+    let (drained_tx, drained_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0_u8; 4096];
+        let mut notified = false;
+        let marker = b"connection lost; reconnecting";
+        while let Ok(read @ 1..) = reader.read(&mut buffer) {
+            let mut collected = sink.lock().unwrap();
+            collected.extend_from_slice(&buffer[..read]);
+            if !notified && collected.windows(marker.len()).any(|w| w == marker) {
+                notified = true;
+                let _ = disconnected_tx.send(());
+            }
+        }
+        let _ = drained_tx.send(());
+    });
+
+    disconnected_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("child did not enter disconnected state before timeout");
+
+    let mut writer = pty.master.take_writer().unwrap();
+    writer.write_all(typed).unwrap();
+    writer.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let Some(status) = status else {
+        child.kill().unwrap();
+        let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+        panic!("reconnect PTY child did not finish before timeout:\n{text}");
+    };
+    drained_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("PTY output did not drain after child exited");
+    let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+    assert!(status.success(), "{status}:\n{text}");
+    assert!(
+        text.contains("STTY_STAYED_RAW=true"),
+        "terminal must stay in raw mode during reconnect:\n{text:?}"
+    );
+    assert!(
+        text.contains("STTY_RESTORED=true"),
+        "terminal must be restored once on exit:\n{text:?}"
+    );
+    assert!(
+        text.contains(&format!("RECEIVED_HEX={full_hex}"))
+            || text.contains(&format!("RECEIVED_HEX={keys_only_hex}")),
+        "bytes typed while disconnected must reach the session once:\n{text:?}"
+    );
+    assert!(
+        !text.contains("^[[M") && !text.contains("ihello") && !text.contains("^["),
+        "local terminal must not echo disconnected keys or mouse reports:\n{text:?}"
     );
 }
 

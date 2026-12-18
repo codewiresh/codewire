@@ -1262,6 +1262,7 @@ async fn attach_host_environment_session(
     raw_output: bool,
     filter: &mut LogsOutputFilter,
     screen: &mut SessionScreen,
+    raw_mode: &mut Option<RawModeGuard>,
     mut bridge: Option<&mut OscSessionBridge>,
     lost_output: &mut u64,
 ) -> anyhow::Result<AttachExit> {
@@ -1273,7 +1274,7 @@ async fn attach_host_environment_session(
     if mode.has_live_pty() && managed_session(session) {
         anyhow::bail!("use cw msg or cw steer for managed agents; cw logs reads their output");
     }
-    let _raw = mode.enable_raw_mode()?;
+    mode.ensure_raw_mode(raw_mode)?;
     let mut decoder = AttachNavigationDecoder::from_config(plain);
     let mut stdin = crate::terminal_attach::terminal_input().await;
     let mut buf = [0u8; 4096];
@@ -2353,20 +2354,52 @@ fn toggle_active_view(
 /// `kind` says how the attachment ends ([`AttachKind`]).
 async fn attach_session_until_detached(
     globals: &Globals,
+    target: EnvironmentSessionTarget,
+    session: EnvironmentSessionView,
+    bridge: &mut OscSessionBridge,
+    kind: AttachKind,
+    requested_view: Option<crate::commands::osc_bridge::ViewMode>,
+    lost_output: &mut u64,
+) -> anyhow::Result<Option<EnvironmentSessionView>> {
+    // Both survive reconnects so keys typed during a drop are not echoed
+    // locally and the program's screen stays intact until cw leaves (#5305).
+    let mut raw_mode = None;
+    let mut screen = SessionScreen::new(std::io::stdout().is_terminal());
+    let result = tokio::select! {
+        result = attach_session_loop(
+            globals,
+            target,
+            session,
+            bridge,
+            kind,
+            requested_view,
+            &mut screen,
+            &mut raw_mode,
+            lost_output,
+        ) => result,
+        _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("interrupted")),
+    };
+    screen.release();
+    drop(raw_mode);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attach_session_loop(
+    globals: &Globals,
     mut target: EnvironmentSessionTarget,
     mut session: EnvironmentSessionView,
     bridge: &mut OscSessionBridge,
     kind: AttachKind,
     requested_view: Option<crate::commands::osc_bridge::ViewMode>,
+    screen: &mut SessionScreen,
+    raw_mode: &mut Option<RawModeGuard>,
     lost_output: &mut u64,
 ) -> anyhow::Result<Option<EnvironmentSessionView>> {
     let mut active_view = initial_active_view(kind, requested_view);
     let mut output_offset = 0;
     let mut reconnect_budget = AttachmentReconnectBudget::default();
     let mut pacing = super::tailnet_shell::ReconnectPacing::default();
-    // Survives reconnects, which resume the same output, so the program's
-    // screen is given back only when this terminal leaves it.
-    let mut screen = SessionScreen::new(std::io::stdout().is_terminal());
     // One tailnet connection to a hosted environment, kept for every
     // reattachment while it lives (#3827).
     let mut tailnet = None;
@@ -2394,7 +2427,8 @@ async fn attach_session_until_detached(
                     kind.plain(),
                     true,
                     &mut LogsOutputFilter::default(),
-                    &mut screen,
+                    screen,
+                    raw_mode,
                     Some(bridge),
                     lost_output,
                 )
@@ -2413,7 +2447,8 @@ async fn attach_session_until_detached(
                         &mut output_offset,
                         &mut input_stream,
                         kind,
-                        &mut screen,
+                        screen,
+                        raw_mode,
                         bridge,
                         std::future::pending(),
                         lost_output,
@@ -2427,7 +2462,8 @@ async fn attach_session_until_detached(
                         &mut output_offset,
                         &mut input_stream,
                         kind,
-                        &mut screen,
+                        screen,
+                        raw_mode,
                         bridge,
                         std::future::pending(),
                         lost_output,
@@ -2491,7 +2527,8 @@ async fn attach_session_until_detached(
                                     &mut output_offset,
                                     &mut input_stream,
                                     kind,
-                                    &mut screen,
+                                    screen,
+                                    raw_mode,
                                     bridge,
                                     back,
                                     lost_output,
@@ -2505,7 +2542,8 @@ async fn attach_session_until_detached(
                                     &mut output_offset,
                                     &mut input_stream,
                                     kind,
-                                    &mut screen,
+                                    screen,
+                                    raw_mode,
                                     bridge,
                                     back,
                                     lost_output,
@@ -2533,6 +2571,7 @@ async fn attach_session_until_detached(
         };
         if !exit.resumes_session() {
             screen.release();
+            *raw_mode = None;
             path_line = super::tailnet_shell::PathLine::default();
         }
         match exit {
@@ -3205,6 +3244,7 @@ async fn follow_session_output(
                     raw_output,
                     &mut filter,
                     &mut SessionScreen::new(false),
+                    &mut None,
                     None,
                     &mut lost_output,
                 )
@@ -3486,6 +3526,7 @@ mod attach_offset_tests {
             AttachKind::Attach,
             false,
             &mut SessionScreen::new(false),
+            &mut None,
             None,
             tailnet_back,
             &mut 0,
@@ -3525,6 +3566,7 @@ mod attach_offset_tests {
             AttachKind::Attach,
             false,
             &mut SessionScreen::new(false),
+            &mut None,
             None,
             std::future::pending(),
             &mut lost,

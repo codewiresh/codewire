@@ -371,34 +371,60 @@ impl Drop for SessionScreen {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RawModeKind {
+    /// Full raw mode (`raw -echo`).
+    Raw,
+    /// Raw input without local echo while preserving output newline translation
+    /// (`raw -echo opost onlcr`), so bare `\n` from non-PTY sessions renders at column 0.
+    RawInput,
+}
+
+#[cfg(not(windows))]
+impl RawModeKind {
+    fn flags(self) -> &'static [&'static str] {
+        match self {
+            Self::Raw => &["raw", "-echo"],
+            Self::RawInput => &["raw", "-echo", "opost", "onlcr"],
+        }
+    }
+}
+
 #[cfg(not(windows))]
 pub(crate) struct RawModeGuard {
     state: String,
+    kind: RawModeKind,
     restore: fn(&str),
 }
 
 #[cfg(not(windows))]
 impl RawModeGuard {
     pub(crate) fn enable() -> anyhow::Result<Self> {
-        Self::enable_with_flags(&["raw", "-echo"])
+        Self::enable_kind(RawModeKind::Raw)
     }
 
-    /// Raw input without local echo while preserving output newline translation
-    /// (`opost onlcr`), so bare `\n` from non-PTY sessions renders at column 0.
-    pub(crate) fn enable_raw_input() -> anyhow::Result<Self> {
-        Self::enable_with_flags(&["raw", "-echo", "opost", "onlcr"])
-    }
-
-    fn enable_with_flags(flags: &[&str]) -> anyhow::Result<Self> {
+    pub(crate) fn enable_kind(kind: RawModeKind) -> anyhow::Result<Self> {
         if !std::io::stdin().is_terminal() {
             anyhow::bail!("stdin is not a terminal");
         }
         let state = stty_capture(&["-g"])?;
-        stty_status(flags)?;
+        stty_status(kind.flags())?;
         Ok(Self {
             state,
+            kind,
             restore: restore_terminal,
         })
+    }
+
+    /// Switches raw-mode flags in place without restoring cooked mode,
+    /// keeping the original saved state for when the guard drops.
+    pub(crate) fn set_kind(&mut self, kind: RawModeKind) -> anyhow::Result<()> {
+        if self.kind == kind {
+            return Ok(());
+        }
+        stty_status(kind.flags())?;
+        self.kind = kind;
+        Ok(())
     }
 }
 
@@ -425,10 +451,14 @@ impl RawModeGuard {
         })
     }
 
-    /// Windows raw mode keeps `ENABLE_PROCESSED_OUTPUT`, so output newline
-    /// translation is already active.
-    pub(crate) fn enable_raw_input() -> anyhow::Result<Self> {
+    /// Windows raw mode keeps `ENABLE_PROCESSED_OUTPUT`, so both raw kinds use
+    /// the same console mode.
+    pub(crate) fn enable_kind(_kind: RawModeKind) -> anyhow::Result<Self> {
         Self::enable()
+    }
+
+    pub(crate) fn set_kind(&mut self, _kind: RawModeKind) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 

@@ -62,19 +62,33 @@ impl TerminalMode {
         matches!(self, Self::EndedAttach)
     }
 
-    /// Enables raw mode on the local terminal when this mode takes it.
-    pub(super) fn enable_raw_mode(
-        self,
-    ) -> anyhow::Result<Option<crate::terminal_attach::RawModeGuard>> {
+    fn raw_mode_kind(self) -> Option<crate::terminal_attach::RawModeKind> {
         if !self.takes_terminal() {
-            return Ok(None);
-        }
-        let guard = if self.has_live_pty() {
-            crate::terminal_attach::RawModeGuard::enable()?
+            None
+        } else if self.has_live_pty() {
+            Some(crate::terminal_attach::RawModeKind::Raw)
         } else {
-            crate::terminal_attach::RawModeGuard::enable_raw_input()?
+            Some(crate::terminal_attach::RawModeKind::RawInput)
+        }
+    }
+
+    /// Ensures the local terminal matches `self`, reusing any existing
+    /// [`RawModeGuard`] across reattachments so the terminal stays in raw mode
+    /// while reconnecting (#5305).
+    pub(super) fn ensure_raw_mode(
+        self,
+        raw_mode: &mut Option<crate::terminal_attach::RawModeGuard>,
+    ) -> anyhow::Result<()> {
+        let Some(kind) = self.raw_mode_kind() else {
+            *raw_mode = None;
+            return Ok(());
         };
-        Ok(Some(guard))
+        if let Some(guard) = raw_mode.as_mut() {
+            guard.set_kind(kind)
+        } else {
+            *raw_mode = Some(crate::terminal_attach::RawModeGuard::enable_kind(kind)?);
+            Ok(())
+        }
     }
 }
 
@@ -369,6 +383,25 @@ mod tests {
         assert_eq!(
             route_stdin(TerminalMode::EndedAttach, false, None, b"abc".to_vec()),
             StdinOutcome::Continue
+        );
+    }
+
+    #[test]
+    fn raw_mode_kind_matches_terminal_mode() {
+        use crate::terminal_attach::RawModeKind;
+
+        assert_eq!(TerminalMode::OutputOnly.raw_mode_kind(), None);
+        assert_eq!(
+            TerminalMode::LivePty.raw_mode_kind(),
+            Some(RawModeKind::Raw)
+        );
+        assert_eq!(
+            TerminalMode::NonPtyAttach.raw_mode_kind(),
+            Some(RawModeKind::RawInput)
+        );
+        assert_eq!(
+            TerminalMode::EndedAttach.raw_mode_kind(),
+            Some(RawModeKind::RawInput)
         );
     }
 }

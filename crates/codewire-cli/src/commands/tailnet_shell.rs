@@ -171,9 +171,12 @@ pub(crate) async fn run(
         std::io::stdout().is_terminal(),
         std::io::stderr().is_terminal(),
     );
-    let result = hosted_shell::run(client, org_id, environment_id, launch, &mut terminal)
-        .await
-        .map_err(display_hosted_shell_error);
+    let result = tokio::select! {
+        result = hosted_shell::run(client, org_id, environment_id, launch, &mut terminal) => {
+            result.map_err(display_hosted_shell_error)
+        }
+        _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("interrupted")),
+    };
     // Restore alternate screen and terminal modes before returning so any `✗`
     // error rendered by the caller lands on a clean normal-screen line (#6927).
     terminal.release_screen();
@@ -197,6 +200,7 @@ struct ProcessTerminal {
     stderr_is_terminal: bool,
     path_line: PathLine,
     screen: Arc<Mutex<SessionScreen>>,
+    raw: Option<RawModeGuard>,
 }
 
 impl ProcessTerminal {
@@ -208,6 +212,7 @@ impl ProcessTerminal {
             screen: Arc::new(Mutex::new(SessionScreen::new(
                 interactive && stdout_is_terminal,
             ))),
+            raw: None,
         }
     }
 
@@ -216,6 +221,7 @@ impl ProcessTerminal {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .release();
+        self.raw = None;
     }
 
     #[cfg(test)]
@@ -289,11 +295,13 @@ impl ShellTerminal for ProcessTerminal {
     async fn attach(
         &mut self,
     ) -> anyhow::Result<AttachedTerminal<ProcessKeys, WindowSizeWatch, ProcessOutput>> {
-        let raw = self.interactive.then(RawModeGuard::enable).transpose()?;
+        if self.interactive && self.raw.is_none() {
+            self.raw = Some(RawModeGuard::enable()?);
+        }
         let sizes = WindowSizeWatch::new(self.interactive);
         let stdin = terminal_input().await;
         Ok(AttachedTerminal {
-            keys: ProcessKeys { _raw: raw, stdin },
+            keys: ProcessKeys { stdin },
             sizes,
             output: ProcessOutput {
                 stdout: tokio::io::stdout(),
@@ -308,9 +316,8 @@ impl ShellTerminal for ProcessTerminal {
     }
 }
 
-/// Keys from stdin. Dropped first, it takes the terminal out of raw mode.
+/// Keys from stdin, sharing the process-wide reader across reconnects.
 struct ProcessKeys {
-    _raw: Option<RawModeGuard>,
     stdin: tokio::sync::MutexGuard<'static, TerminalInput>,
 }
 
