@@ -25,7 +25,12 @@ use zeroize::Zeroizing;
 
 use crate::openbao_workload_identity::OpenBaoWorkloadIdentity;
 
+mod aws_kms;
 mod transit_hmac;
+pub use aws_kms::{
+    AWS_KMS_ENDPOINT_ENV, AWS_KMS_KEY_ARN_ENV, AwsCredentials, AwsCredentialsProvider,
+    AwsKmsConfig, AwsKmsProvider, DefaultAwsCredentialsProvider, StaticAwsCredentialsProvider,
+};
 #[cfg(any(test, feature = "platform-test-support"))]
 pub use transit_hmac::TestTransitHmac;
 pub use transit_hmac::{OpenBaoTransitHmac, TransitHmac, TransitHmacError};
@@ -354,6 +359,7 @@ fn length_prefixed(domain: &[u8], values: &[&[u8]]) -> Vec<u8> {
 pub enum KekProviderKind {
     OpenBaoTransit,
     LocalKeyring,
+    AwsKms,
 }
 
 impl KekProviderKind {
@@ -361,6 +367,7 @@ impl KekProviderKind {
         match self {
             Self::OpenBaoTransit => "openbao-transit",
             Self::LocalKeyring => "local-keyring",
+            Self::AwsKms => "aws-kms",
         }
     }
 
@@ -368,6 +375,7 @@ impl KekProviderKind {
         match value {
             "openbao-transit" => Some(Self::OpenBaoTransit),
             "local-keyring" => Some(Self::LocalKeyring),
+            "aws-kms" => Some(Self::AwsKms),
             _ => None,
         }
     }

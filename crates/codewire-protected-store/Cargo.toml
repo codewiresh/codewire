@@ -17,6 +17,10 @@ ssh-material = ["dep:ssh-key", "dep:rsa", "dep:rand"]
 platform = [
   "dep:aes-gcm",
   "dep:async-trait",
+  "dep:aws-credential-types",
+  "dep:aws-sigv4",
+  "dep:aws-smithy-runtime-api",
+  "dep:chrono",
   "dep:futures-util",
   "dep:k8s-openapi",
   "dep:kube",
@@ -35,7 +39,11 @@ platform-test-support = ["platform"]
 [dependencies]
 aes-gcm = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
+aws-credential-types = { workspace = true, optional = true }
+aws-sigv4 = { workspace = true, optional = true }
+aws-smithy-runtime-api = { workspace = true, optional = true }
 base64 = { workspace = true }
+chrono = { workspace = true, optional = true }
 futures-util = { version = "0.3", optional = true }
 k8s-openapi = { workspace = true, optional = true }
 kube = { workspace = true, optional = true }
