@@ -372,8 +372,13 @@ start), the billing leader:
    touch that Stripe, asked by the event's id, reports as the sentinel's with
    this touch's probe; billing records an event only after its signature
    verifies, and another customer's update doesn't count (`delivery`);
-4. posts one event signed with a wrong secret to its own webhook route and
-   expects 400 (`forged`).
+4. posts one event signed with a wrong secret — bound by a single-use per-run
+   nonce header — to its own webhook route and expects 400 (`forged`). The
+   webhook handler consumes that nonce, logs the probe refusal at INFO apart
+   from real signature failures, and increments
+   `codewire_billing_stripe_webhook_forged_probe_refusals_total` (exposed at 0
+   from startup). A forged request copying the probe id without the armed
+   nonce is logged at WARN as a real signature failure.
 
 A failed step logs `billing: Stripe webhook delivery check failed` at ERROR,
 naming the sentinel and the step. It sets

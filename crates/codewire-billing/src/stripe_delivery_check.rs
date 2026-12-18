@@ -25,12 +25,12 @@
 //! creating one (infra's checked-in helper does, for Production).
 
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use chrono::NaiveDateTime;
-use prometheus::{IntGauge, register_int_gauge};
+use prometheus::{IntCounter, IntGauge, register_int_counter, register_int_gauge};
 use serde::Serialize;
 use sqlx::PgPool;
 
@@ -46,9 +46,19 @@ pub const FIRST_RUN_AFTER: Duration = Duration::from_secs(10 * 60);
 pub const DELIVERY_WAIT: Duration = Duration::from_secs(10 * 60);
 const POLL: Duration = Duration::from_secs(15);
 /// The id of the forged event step 4 posts. Billing's webhook logs its
-/// refusal apart from other signature failures, so the alert on those counts
-/// only real ones (#4862).
+/// refusal apart from other signature failures only when the request also
+/// carries the single-use per-run nonce armed by [`post_forged_event`], and
+/// counts each recognised probe refusal in [`FORGED_PROBE_REFUSALS_METRIC`]
+/// (#4862, #5348).
 pub const FORGED_EVENT_ID: &str = "evt_codewire_forged_probe";
+/// Header carrying the per-run nonce that binds a forged-probe request to the
+/// delivery check run that issued it (#5348).
+pub const FORGED_PROBE_NONCE_HEADER: &str = "x-codewire-forged-probe-nonce";
+/// Metric counting Stripe webhook signature failures recognised as the
+/// delivery check's forged probe (#5348).
+pub const FORGED_PROBE_REFUSALS_METRIC: &str =
+    "codewire_billing_stripe_webhook_forged_probe_refusals_total";
+const FORGED_PROBE_NONCE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -115,6 +125,108 @@ impl Report {
 }
 
 static LATEST: Mutex<Option<Report>> = Mutex::new(None);
+static PENDING_FORGED_PROBES: Mutex<Vec<PendingForgedProbe>> = Mutex::new(Vec::new());
+
+struct PendingForgedProbe {
+    nonce: String,
+    expires_at: Instant,
+}
+
+/// A per-run forged-probe nonce armed in memory for one delivery check run.
+/// Dropping it disarms the nonce if the webhook handler has not consumed it.
+pub struct ArmedForgedProbeNonce {
+    nonce: String,
+}
+
+impl ArmedForgedProbeNonce {
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+}
+
+impl Drop for ArmedForgedProbeNonce {
+    fn drop(&mut self) {
+        let mut pending = PENDING_FORGED_PROBES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pending.retain(|entry| entry.nonce != self.nonce);
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Arms a fresh single-use nonce for one forged-probe request.
+pub fn arm_forged_probe_nonce() -> ArmedForgedProbeNonce {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let now = Instant::now();
+    let mut pending = PENDING_FORGED_PROBES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    pending.retain(|entry| entry.expires_at > now);
+    pending.push(PendingForgedProbe {
+        nonce: nonce.clone(),
+        expires_at: now + FORGED_PROBE_NONCE_TTL,
+    });
+    ArmedForgedProbeNonce { nonce }
+}
+
+/// Consumes `nonce` if it matches an unexpired armed forged-probe nonce.
+/// Non-matching values leave every armed nonce intact.
+pub fn consume_forged_probe_nonce(nonce: &str) -> bool {
+    if nonce.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    let mut pending = PENDING_FORGED_PROBES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    pending.retain(|entry| entry.expires_at > now);
+    if let Some(index) = pending
+        .iter()
+        .position(|entry| constant_time_eq(entry.nonce.as_bytes(), nonce.as_bytes()))
+    {
+        pending.swap_remove(index);
+        true
+    } else {
+        false
+    }
+}
+
+fn forged_probe_refusals_counter() -> &'static IntCounter {
+    static COUNTER: OnceLock<IntCounter> = OnceLock::new();
+    COUNTER.get_or_init(|| {
+        register_int_counter!(
+            FORGED_PROBE_REFUSALS_METRIC,
+            "Total Stripe webhook signature failures recognised as the delivery check's forged probe"
+        )
+        .expect("register Stripe webhook forged probe refusals counter")
+    })
+}
+
+/// Registers the forged-probe refusal counter at 0 on `/metrics` at startup so
+/// `increase()` alerts see the first refusal after a restart.
+pub fn expose_metrics() {
+    forged_probe_refusals_counter();
+}
+
+/// Records one recognised forged-probe refusal.
+pub fn record_forged_probe_refusal() {
+    forged_probe_refusals_counter().inc();
+}
+
+/// Current value of the forged-probe refusal counter.
+pub fn forged_probe_refusals_count() -> u64 {
+    forged_probe_refusals_counter().get()
+}
 
 fn healthy_gauge() -> &'static IntGauge {
     static HEALTHY: OnceLock<IntGauge> = OnceLock::new();
@@ -174,6 +286,7 @@ pub fn is_this_touch(
 /// the status code. Billing must answer 400 without recording it.
 pub async fn post_forged_event(webhook_url: &str) -> Result<u16, reqwest::Error> {
     let timestamp = chrono::Utc::now().timestamp();
+    let armed = arm_forged_probe_nonce();
     let response = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()?
@@ -183,6 +296,7 @@ pub async fn post_forged_event(webhook_url: &str) -> Result<u16, reqwest::Error>
             "stripe-signature",
             format!("t={timestamp},v1={}", "0".repeat(64)),
         )
+        .header(FORGED_PROBE_NONCE_HEADER, armed.nonce())
         .body(forged_event_body(timestamp))
         .send()
         .await?;

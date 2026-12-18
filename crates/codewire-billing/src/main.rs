@@ -64,12 +64,15 @@ fn parse_loop_list(value: &str) -> Vec<String> {
 async fn main() -> anyhow::Result<()> {
     let cfg = ServiceConfig::from_env("billing")?;
     let tracing_guard = codewire_server_core::obs::init_with_traces(&cfg)?;
-    // The card-testing alert must see the first refusal (#4750).
+    // The card-testing alert must see the first refusal (#4750), and the
+    // forged-probe refusal alert must see the first probe after a restart
+    // (#5348).
     codewire_server_core::rate_limit::expose_limits(&[
         &codewire_server_core::rate_limit::CARD_SETUP_ORGANIZATION,
         &codewire_server_core::rate_limit::CARD_SETUP_USER,
         &codewire_server_core::rate_limit::CARD_SETUP_ADDRESS,
     ]);
+    codewire_billing::stripe_delivery_check::expose_metrics();
 
     codewire_server_core::migrate::ensure_schema_logged(&cfg.database_url).await?;
     let pool = codewire_server_core::db::connect_published(&cfg.database_url, "main").await?;
@@ -199,12 +202,14 @@ mod tests {
     /// nothing else: no Connect API, no health, no webhook (#4901).
     #[tokio::test]
     async fn the_metrics_port_serves_only_metrics() {
-        // Every series billing exposes from startup, the card caps' included.
+        // Every series billing exposes from startup, the card caps' and
+        // forged-probe refusal counter included.
         codewire_server_core::rate_limit::expose_limits(&[
             &codewire_server_core::rate_limit::CARD_SETUP_ORGANIZATION,
             &codewire_server_core::rate_limit::CARD_SETUP_USER,
             &codewire_server_core::rate_limit::CARD_SETUP_ADDRESS,
         ]);
+        codewire_billing::stripe_delivery_check::expose_metrics();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let metrics = codewire_server_core::metrics::router("codewire-billing");
@@ -235,6 +240,12 @@ mod tests {
                 // card or Stripe object: a refusal is labelled by its limit.
                 let body = response.text().await.unwrap();
                 assert!(body.contains("limit=\"card_setup_address\""), "{body}");
+                assert!(
+                    body.contains(
+                        codewire_billing::stripe_delivery_check::FORGED_PROBE_REFUSALS_METRIC
+                    ),
+                    "{body}"
+                );
                 for line in body.lines().filter(|line| !line.starts_with('#')) {
                     let Some((_, labels)) = line.split_once('{') else {
                         continue;

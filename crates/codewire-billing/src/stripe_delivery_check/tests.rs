@@ -6,8 +6,11 @@ use axum::routing::post;
 
 use super::*;
 
-/// Serves `answer` on a local port and keeps the signature header it saw.
-async fn webhook_answering(answer: StatusCode) -> (String, Arc<Mutex<Option<String>>>) {
+/// Serves `answer` on a local port and keeps the signature and probe-nonce
+/// headers it saw.
+async fn webhook_answering(
+    answer: StatusCode,
+) -> (String, Arc<Mutex<Option<(Option<String>, Option<String>)>>>) {
     let seen = Arc::new(Mutex::new(None));
     let kept = seen.clone();
     let app = axum::Router::new().route(
@@ -15,10 +18,15 @@ async fn webhook_answering(answer: StatusCode) -> (String, Arc<Mutex<Option<Stri
         post(move |headers: HeaderMap| {
             let kept = kept.clone();
             async move {
-                *kept.lock().unwrap() = headers
+                let sig = headers
                     .get("stripe-signature")
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
+                let nonce = headers
+                    .get(FORGED_PROBE_NONCE_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                *kept.lock().unwrap() = Some((sig, nonce));
                 answer
             }
         }),
@@ -33,14 +41,41 @@ async fn webhook_answering(answer: StatusCode) -> (String, Arc<Mutex<Option<Stri
 async fn a_forged_event_carries_a_wrong_signature_and_reports_the_answer() {
     let (url, seen) = webhook_answering(StatusCode::BAD_REQUEST).await;
     assert_eq!(post_forged_event(&url).await.unwrap(), 400);
-    let signature = seen.lock().unwrap().clone().unwrap();
+    let (signature, nonce) = seen.lock().unwrap().clone().unwrap();
+    let signature = signature.unwrap();
     let (timestamp, digest) = signature.split_once(",v1=").unwrap();
     assert!(timestamp.starts_with("t=") && timestamp[2..].parse::<i64>().is_ok());
     assert_eq!(digest, "0".repeat(64));
 
+    // Each run sends a per-run nonce and disarms it on return if unconsumed.
+    let nonce = nonce.unwrap();
+    assert!(!nonce.is_empty());
+    assert!(!consume_forged_probe_nonce(&nonce));
+
     // A route that accepts it is reported as it answered.
     let (url, _) = webhook_answering(StatusCode::OK).await;
     assert_eq!(post_forged_event(&url).await.unwrap(), 200);
+}
+
+#[test]
+fn forged_probe_nonce_is_single_use_and_disarmed_on_drop() {
+    let armed = arm_forged_probe_nonce();
+    let nonce = armed.nonce().to_owned();
+
+    // Empty and wrong values fail without disturbing the armed nonce.
+    assert!(!consume_forged_probe_nonce(""));
+    assert!(!consume_forged_probe_nonce("wrong-nonce"));
+    assert!(consume_forged_probe_nonce(&nonce));
+    // Replaying the same nonce fails.
+    assert!(!consume_forged_probe_nonce(&nonce));
+    drop(armed);
+
+    // Dropping an unconsumed guard disarms its nonce.
+    let dropped_nonce = {
+        let guard = arm_forged_probe_nonce();
+        guard.nonce().to_owned()
+    };
+    assert!(!consume_forged_probe_nonce(&dropped_nonce));
 }
 
 #[test]

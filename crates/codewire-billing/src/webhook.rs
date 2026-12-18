@@ -89,7 +89,8 @@ pub async fn stripe_webhook(
             return err_response(StatusCode::BAD_REQUEST, "invalid signature");
         }
         Err(e) => {
-            if is_forged_probe(payload) {
+            if is_forged_probe(payload, &headers) {
+                crate::stripe_delivery_check::record_forged_probe_refusal();
                 tracing::info!("billing: refused the delivery check's forged event, as it must");
             } else {
                 tracing::warn!(error = ?e, "billing: webhook signature verification failed");
@@ -110,17 +111,25 @@ pub async fn stripe_webhook(
 }
 
 /// Whether an unverified body names the delivery check's forged event
-/// ([`crate::stripe_delivery_check::FORGED_EVENT_ID`]). It is refused like any
-/// bad signature, and logged apart, so the signature-failure alert counts only
-/// real failures (#4862). A genuine Stripe delivery never carries that id, and
-/// a forger who copies it is refused all the same.
-fn is_forged_probe(payload: &str) -> bool {
+/// ([`crate::stripe_delivery_check::FORGED_EVENT_ID`]) and carries the
+/// single-use per-run nonce armed by the delivery check. Only a matching
+/// probe consumes its nonce and is logged at INFO; a body carrying the probe
+/// id without a valid nonce falls through to the WARN signature-failure path
+/// (#4862, #5348).
+fn is_forged_probe(payload: &str, headers: &HeaderMap) -> bool {
     #[derive(serde::Deserialize)]
     struct Envelope {
         id: String,
     }
-    serde_json::from_str::<Envelope>(payload)
-        .is_ok_and(|envelope| envelope.id == crate::stripe_delivery_check::FORGED_EVENT_ID)
+    let is_probe_id = serde_json::from_str::<Envelope>(payload)
+        .is_ok_and(|envelope| envelope.id == crate::stripe_delivery_check::FORGED_EVENT_ID);
+    if !is_probe_id {
+        return false;
+    }
+    headers
+        .get(crate::stripe_delivery_check::FORGED_PROBE_NONCE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(crate::stripe_delivery_check::consume_forged_probe_nonce)
 }
 
 fn ok_response() -> Response {
@@ -1328,40 +1337,166 @@ mod tests {
         assert_eq!(body["error"], "invalid signature");
     }
 
-    /// The delivery check's forged event is refused like any bad signature,
-    /// and only it is told apart from a real signature failure (#4862).
-    #[tokio::test]
-    async fn the_delivery_checks_forged_event_is_refused_and_told_apart() {
-        use crate::stripe_delivery_check::{FORGED_EVENT_ID, forged_event_body};
+    /// Captures tracing events emitted during an async webhook call so tests
+    /// can assert the exact level and message without a global subscriber.
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
 
-        let body = forged_event_body(chrono::Utc::now().timestamp());
-        assert!(is_forged_probe(&body));
+    struct MessageVisitor(String);
+
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = value.to_owned();
+            }
+        }
+    }
+
+    impl tracing::Subscriber for CapturedLogs {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = MessageVisitor(String::new());
+            event.record(&mut visitor);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), visitor.0));
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// Serializes tests that assert exact deltas on the process-wide
+    /// forged-probe refusal counter.
+    static PROBE_COUNTER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn deliver_bad_signature(
+        body: &str,
+        probe_nonce: Option<&str>,
+    ) -> (StatusCode, Vec<(tracing::Level, String)>) {
+        use tracing::instrument::WithSubscriber as _;
+
         let mut headers = HeaderMap::new();
         headers.insert(
             "Stripe-Signature",
-            Webhook::generate_test_header(&body, "whsec_wrong", None)
+            Webhook::generate_test_header(body, "whsec_wrong", None)
                 .parse()
                 .unwrap(),
         );
+        if let Some(nonce) = probe_nonce {
+            headers.insert(
+                crate::stripe_delivery_check::FORGED_PROBE_NONCE_HEADER,
+                nonce.parse().unwrap(),
+            );
+        }
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let response = stripe_webhook(
             State(signed_state()),
             headers,
-            axum::body::Bytes::from(body),
+            axum::body::Bytes::from(body.to_owned()),
         )
+        .with_subscriber(CapturedLogs(logs.clone()))
         .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let captured = logs.lock().unwrap().clone();
+        (response.status(), captured)
+    }
 
-        // Any other id, or a body that isn't an event, is a real failure.
-        assert!(!is_forged_probe(&unparsable(
-            "evt_other",
-            "customer.updated"
-        )));
-        assert!(!is_forged_probe(&unparsable(
-            &format!("{FORGED_EVENT_ID}x"),
-            "customer.updated"
-        )));
-        assert!(!is_forged_probe("not json"));
-        assert!(!is_forged_probe(r#"{"object":"event"}"#));
+    /// The delivery check's forged event is refused like any bad signature,
+    /// counted in its own refusal counter, and logged at INFO only when it
+    /// carries the single-use per-run nonce armed by the delivery check.
+    /// Any other body — including one copying `FORGED_EVENT_ID` without the
+    /// armed nonce or replaying a spent nonce — is logged at WARN as a real
+    /// signature failure (#4862, #5348).
+    #[tokio::test]
+    async fn the_delivery_checks_forged_event_is_refused_and_told_apart() {
+        use crate::stripe_delivery_check::{
+            FORGED_EVENT_ID, arm_forged_probe_nonce, forged_event_body,
+            forged_probe_refusals_count, post_forged_event,
+        };
+
+        let _guard = PROBE_COUNTER_TEST_LOCK.lock().await;
+        let body = forged_event_body(chrono::Utc::now().timestamp());
+
+        // Arm a real per-run nonce so we also prove bogus attempts do not
+        // consume or disturb it.
+        let armed = arm_forged_probe_nonce();
+        let before = forged_probe_refusals_count();
+
+        // 1. Probe id without a nonce -> real signature failure (WARN), counter unchanged.
+        let (status, logs) = deliver_bad_signature(&body, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(forged_probe_refusals_count(), before);
+        assert!(logs.iter().any(|(lvl, msg)| {
+            *lvl == tracing::Level::WARN && msg == "billing: webhook signature verification failed"
+        }));
+        assert!(!logs.iter().any(|(lvl, _)| *lvl == tracing::Level::INFO));
+
+        // 2. Probe id with a wrong nonce -> real signature failure (WARN), counter unchanged.
+        let (status, logs) = deliver_bad_signature(&body, Some("wrong-nonce")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(forged_probe_refusals_count(), before);
+        assert!(logs.iter().any(|(lvl, msg)| {
+            *lvl == tracing::Level::WARN && msg == "billing: webhook signature verification failed"
+        }));
+
+        // 3. Other ids or non-JSON carrying the armed nonce -> real failure (WARN),
+        //    armed nonce left intact.
+        for other in [
+            unparsable("evt_other", "customer.updated"),
+            unparsable(&format!("{FORGED_EVENT_ID}x"), "customer.updated"),
+            "not json".to_owned(),
+            r#"{"object":"event"}"#.to_owned(),
+        ] {
+            let (status, logs) = deliver_bad_signature(&other, Some(armed.nonce())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(forged_probe_refusals_count(), before);
+            assert!(logs.iter().any(|(lvl, msg)| {
+                *lvl == tracing::Level::WARN
+                    && msg == "billing: webhook signature verification failed"
+            }));
+        }
+
+        // 4. Legitimate probe carrying the armed nonce -> INFO, counter +1, nonce consumed.
+        let (status, logs) = deliver_bad_signature(&body, Some(armed.nonce())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(forged_probe_refusals_count(), before + 1);
+        assert!(logs.iter().any(|(lvl, msg)| {
+            *lvl == tracing::Level::INFO
+                && msg == "billing: refused the delivery check's forged event, as it must"
+        }));
+        assert!(!logs.iter().any(|(lvl, _)| *lvl == tracing::Level::WARN));
+
+        // 5. Replaying the same body and nonce -> real signature failure (WARN), counter unchanged.
+        let (status, logs) = deliver_bad_signature(&body, Some(armed.nonce())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(forged_probe_refusals_count(), before + 1);
+        assert!(logs.iter().any(|(lvl, msg)| {
+            *lvl == tracing::Level::WARN && msg == "billing: webhook signature verification failed"
+        }));
+        drop(armed);
+
+        // 6. Full loopback round-trip: `post_forged_event` against the real router
+        //    gets 400 and increments the probe refusal counter once.
+        let app = crate::routes::router(signed_state());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://{addr}/api/webhooks/stripe");
+        let before_roundtrip = forged_probe_refusals_count();
+        assert_eq!(post_forged_event(&url).await.unwrap(), 400);
+        assert_eq!(forged_probe_refusals_count(), before_roundtrip + 1);
+        server.abort();
     }
 
     /// A signed `event_type` event whose object the Stripe SDK cannot parse.
