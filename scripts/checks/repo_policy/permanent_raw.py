@@ -337,6 +337,27 @@ def permanent_raw_surface_self_test(
     ):
         raise RuntimeError("permanent raw guard lost the exact user-token-route admission proof")
 
+    # Native sign-in list and revoke (#6180) share the same cookie-only boundary,
+    # admitted by name alongside their audited admin equivalents.
+    sign_in_routes = {
+        "/api/auth/sign-ins",
+        "/api/auth/sign-ins/revoke",
+        "/api/admin/accounts/{user_id}/sign-ins",
+        "/api/admin/accounts/{user_id}/sign-ins/revoke",
+    }
+    prior_policy = dict(policy)
+    prior_policy["allowed_raw_routes"] = [
+        route for route in policy["allowed_raw_routes"] if route not in sign_in_routes
+    ]
+    if not any(
+        failure.startswith("unapproved raw routes:")
+        and all(route in failure for route in sign_in_routes)
+        for failure in permanent_raw_surface_failures(
+            sources, prior_policy, client_sources, _cache=cache
+        )
+    ):
+        raise RuntimeError("permanent raw guard lost the exact native sign-in route admission proof")
+
     # Fresh-proof factor changes are exactly three cookie-only IdP routes. The
     # prior policy must reject them, and a sibling must not ride along.
     factor_routes = {

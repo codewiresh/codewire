@@ -21,6 +21,7 @@ Updated 2026-12-08.
 | `access-tailnet` | partly observed 2026-11-20, source adc886de2 (an API key; a sign-out and a disable on Kind, not on Dev) | not yet observed |
 | `access-key-org-create` | the key half observed 2026-11-22, source ba20ac0df; the signed-in half by its database test | not yet observed |
 | `access-mesh-dial` | observed on Dev 2026-12-08, source `77066b9dfb` (`codewire/deploy` `edf9feea`): 2 Mesh Dial sessions + Peer partner over `https://mesh.codewire-dev.sh`, sub-second drop + `PEER_REMOVE` on API-key disable, `cw logout`, org removal, admin account-disable (Dial B surviving), and org deletion (both Dial A & Dial B dropping `failed_precondition`), plus `codewire_mesh_revocation_relay_connected 1` on both replicas | not yet observed |
+| `access-native-sign-ins` | not yet observed | not yet observed |
 
 ## `access-ticket`: a terminal ticket from a session that has ended
 
@@ -736,5 +737,39 @@ Issue: #3586. The rule: [`docs/dev/AUTH-POLICY.md`](../dev/AUTH-POLICY.md),
     `"organization is being deleted"`, and `peer-del` received `PEER_REMOVE`
     for both peers at `11:14:33.667Z`. Relay outage/retention-gap recovery is
     covered by unit/relay tests; Production not yet observed.
+
+## `access-native-sign-ins`: ending one CLI, desktop or iOS sign-in without holding its token
+
+Issue: #6180. The rules are in
+[`docs/dev/AUTH-POLICY.md`](../dev/AUTH-POLICY.md), "Native sign-in inventory
+and revocation". Not yet observed.
+
+- **Entry points:**
+  - User: `GET /api/auth/sign-ins?account_id=…` and `POST /api/auth/sign-ins/revoke`
+    (and Settings once wired to them).
+  - Operator: `GET /api/admin/accounts/{user_id}/sign-ins` and
+    `POST /api/admin/accounts/{user_id}/sign-ins/revoke`.
+- **States to exercise:**
+  - an account with two distinct `codewire-cli` sign-ins (A and B) and a live
+    stream admitted by A, plus a user token minted from A;
+  - listing the account's native sign-ins returns both A and B with client,
+    created, last-used, and expiry metadata and never a token or digest;
+  - ending sign-in A by `sign_in_id` revokes A's access, refresh and user
+    tokens, ends A's admitted stream within 30 seconds, writes
+    `user.sign_in.revoked` with counts, and leaves sign-in B and browser
+    sessions working;
+  - an administrator listing the user's sign-ins and revoking sign-in B by
+    exact `user_id` and `sign_in_id` returns counts, writes
+    `admin.account.sign_in_revoked` with actor, target, `sign_in_id`, reason
+    and counts (never a token), and refuses subsequent calls with B's tokens;
+  - revoking an already-revoked, expired, unknown, or foreign sign-in returns
+    `404`; a non-admin calling the admin routes receives `403`.
+- **Proof:** response bodies carry counts and no token/digest; `audit_logs`
+  records `user.sign_in.revoked` and `admin.account.sign_in_revoked`;
+  `credential_revocations` receives `oauth_token` (and `user_token` where
+  present) rows for the ended sign-in only; sign-in B continues working until
+  revoked on its own.
+- **Observed:** not yet observed.
+
 
 

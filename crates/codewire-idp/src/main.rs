@@ -252,8 +252,10 @@ async fn serve() -> anyhow::Result<()> {
         pool.clone(),
         cfg.session_secret.clone(),
         idp_cfg.frontend_url.clone(),
-        auth_state,
+        auth_state.clone(),
     );
+    let sign_in_admin =
+        codewire_idp::sign_in_admin::router(pool.clone(), idp_cfg.frontend_url.clone(), auth_state);
     // Fresh-proof authenticator replacement and recovery-code regeneration:
     // cookie-only, exact-Origin account controls.
     // Organization invitation emails that orchestration queued (#3847).
@@ -323,6 +325,7 @@ async fn serve() -> anyhow::Result<()> {
             .merge(access_admin)
             .merge(account_admin_delete)
             .merge(organization_admin_delete)
+            .merge(sign_in_admin)
             .merge(two_factor)
             .merge(two_factor_replacement)
             .merge(password_add),

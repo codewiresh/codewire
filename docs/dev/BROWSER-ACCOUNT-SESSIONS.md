@@ -47,6 +47,31 @@ with ICU collation and60 mixed-case/punctuation IDs across the50-row boundary;
 public/migrated tables are unchanged. Its old query fails byte-order equality,
 and the explicit C-collation query preserves both ordering and cursor progress.
 
+## Native sign-in controls
+
+Two sibling cookie-only IdP routes expose the account's active native OAuth
+sign-ins (`codewire-cli`, `codewire-desktop`, `codewire-ios`, grouped by
+`sign_in_id`) under the same boundary as `/api/auth/sessions` (#6180):
+
+- `GET /api/auth/sign-ins?account_id=<expected-account>&cursor=<optional-id>`
+  returns `account_id`, `sign_ins` (`id`, `client_id`, nullable `client_name`,
+  `created_at`, `last_used_at`, nullable `expires_at`, `active_user_tokens`),
+  and nullable `next_cursor`, at most 50 per page ordered by
+  `sign_in_id COLLATE "C"`.
+- `POST /api/auth/sign-ins/revoke` accepts `account_id` and `sign_in_id` with
+  an exact public `Origin`, deletes that sign-in's access, refresh and user
+  tokens in one transaction, writes `user.sign_in.revoked`, and returns
+  `revoked: true` plus `access_tokens_revoked`, `refresh_tokens_revoked`, and
+  `user_tokens_revoked`. Foreign, expired, and missing sign-ins answer `404`.
+
+Two global-admin routes provide the operator audited equivalent:
+`GET /api/admin/accounts/{user_id}/sign-ins` and
+`POST /api/admin/accounts/{user_id}/sign-ins/revoke` (exact public `Origin`,
+`sign_in_id`, optional `reason`, writing `admin.account.sign_in_revoked` with
+counts and never a token). All four routes are registered individually in the
+permanent raw identity policy, return `Cache-Control: no-store`, and serialize
+no token, digest, user agent, or IP address.
+
 ## Signing in for a native app
 
 A native app that signs in through the browser, the desktop app or the iOS

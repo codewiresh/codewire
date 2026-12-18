@@ -59,6 +59,7 @@ use crate::email_password::{
     VerificationPurpose, create_verification_in_transaction, send_verification_email,
 };
 
+mod native_sign_in_inventory;
 mod password_grant;
 mod session_inventory;
 mod user_token_inventory;
@@ -69,7 +70,7 @@ mod user_token_inventory;
 pub use session_inventory::SessionInventoryBounds;
 pub(crate) use session_inventory::{
     STATEMENT_CEILING, actor as lock_account_actor, bounded_transaction_within, cookie_digest,
-    exact_origin, private, unavailable, valid_id,
+    database_unavailable, exact_origin, private, unavailable, valid_id,
 };
 
 /// Web session lifetime: 8 hours (`auth.SessionDuration`, 28800s).
@@ -1738,6 +1739,7 @@ fn router_with_state(state: SessionAuthState) -> Router {
         .route("/api/auth/preferred-locale", post(set_preferred_locale))
         .route("/api/auth/ad-click", post(record_session_ad_click))
         .merge(session_inventory::router())
+        .merge(native_sign_in_inventory::router())
         .merge(user_token_inventory::router())
         .with_state(state)
 }

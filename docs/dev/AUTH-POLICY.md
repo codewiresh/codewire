@@ -615,11 +615,15 @@ in seven cases:
 - the browser session that admitted it is deleted before it expired: a
   sign-out, signing out one session, a password reset or a 2FA replacement;
 - the OAuth access token that admitted it is deleted before it expired, by
-  revocation or a password reset, or refresh-token reuse revokes its grant
-  (the user and the client). Revoking any token of a sign-in deletes them
-  all: each access and refresh token carries the sign-in it came from, from
+  revocation (RFC 7009 or ending that sign-in by `sign_in_id`), a password
+  reset, or refresh-token reuse revoking its grant
+  (the user and the client). Revoking any token of a sign-in, or ending the
+  sign-in by `sign_in_id` from Settings or the admin route (#6180), deletes
+  all of that sign-in's access, refresh and user tokens in one transaction:
+  each access and refresh token carries the sign-in it came from, from
   the `cw login` (or other code or device exchange) through every refresh, so
-  revoking one ends the sign-in, as `cw logout` means (#5688). A token issued
+  revoking one ends the sign-in without affecting the account's other
+  sign-ins (#5688, #6180). A token issued
   before tokens carried their sign-in ends alone, and its next refresh starts
   one;
 - the API key that admitted it is disabled or deleted;
@@ -985,6 +989,41 @@ refresh rules refreshes within 60 seconds of the `expires_in` it is given,
 so it keeps working with a 1-hour token. A client retries only on
 `BEARER_REFUSED`, so against a server from before the reason it never
 retries, and only refreshes ahead of expiry.
+
+### Native sign-in inventory and revocation
+
+An account can list and end each native sign-in (`codewire-cli`,
+`codewire-desktop`, `codewire-ios`, and any other OAuth sign-in carrying a
+`sign_in_id`) on its own, without holding the local token, and a global
+administrator has an audited equivalent (#6180; journey
+[`docs/journeys/account-access.md`](../journeys/account-access.md)).
+
+- **User routes (cookie-only):** `GET /api/auth/sign-ins?account_id=…&cursor=…`
+  lists the account's active native sign-ins, grouped by `sign_in_id`, with
+  `client_id`, `client_name`, `created_at`, `last_used_at`, nullable
+  `expires_at`, and `active_user_tokens` (at most 50 per page, ordered by
+  `sign_in_id COLLATE "C"`). `POST /api/auth/sign-ins/revoke` takes
+  `account_id` and `sign_in_id`, deletes every access, refresh and user token
+  of that sign-in in one transaction, records `user.sign_in.revoked` in
+  `audit_logs` with token counts, and returns those counts. Both share the
+  browser session controls' boundary: one session cookie, no `Authorization`
+  header, an enabled account past the two-factor boundary, `Cache-Control:
+  no-store`, and an exact public `Origin` on the revoke. Foreign, expired and
+  missing sign-ins all answer `404`.
+- **Operator admin routes (audited):**
+  `GET /api/admin/accounts/{user_id}/sign-ins?cursor=…` lists a target
+  account's active native sign-ins for a global administrator.
+  `POST /api/admin/accounts/{user_id}/sign-ins/revoke` takes `sign_in_id` and
+  optional `reason`, requires a global-admin browser session and exact public
+  `Origin`, deletes that exact user's exact sign-in in one transaction, writes
+  `admin.account.sign_in_revoked` to `audit_logs` naming the actor, target
+  user, `sign_in_id`, `client_id`, optional reason, and deleted counts, and
+  returns those counts.
+- **No capability exposure and stream fencing:** Neither inventory, response,
+  nor audit row ever contains an access token, refresh token, user token, or
+  digest. Deleting live access and user tokens triggers `credential_revocations`
+  (`oauth_token`, `user_token`), ending admitted streams within seconds while
+  leaving the account's other sign-ins and browser sessions intact.
 
 ### CLI multi-server sign-ins
 

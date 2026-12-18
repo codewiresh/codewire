@@ -257,6 +257,7 @@ IDP_SESSION_INGRESSES = {
 # prefix is its inventory, and "<prefix>/revoke" its revoke action.
 IDP_ACCOUNT_ROUTES = (
     ("/api/auth/sessions", "Account sessions"),
+    ("/api/auth/sign-ins", "Account native sign-ins"),
     ("/api/auth/user-tokens", "Account user tokens"),
 )
 

@@ -253,6 +253,13 @@ spec:
                 name: codewire-idp
                 port:
                   name: http
+          - path: /api/auth/sign-ins
+            pathType: Prefix
+            backend:
+              service:
+                name: codewire-idp
+                port:
+                  name: http
           - path: /api/auth/user-tokens
             pathType: Prefix
             backend:
