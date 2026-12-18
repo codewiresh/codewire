@@ -38,6 +38,7 @@ use super::{
     strip_workspace_pool_revision_env,
 };
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
+use crate::runtime::kubernetes::warm_pools::deterministic_jitter;
 use crate::sandbox::LABEL_TYPE;
 use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, render_sandbox_template};
 use crate::sandbox::warm_pool::WorkspaceShape;
@@ -74,6 +75,42 @@ pub struct OciCacheConfig {
     /// ready seeded OCI image on the primary `standard` pool shape (`0` disables
     /// OCI warm-Pod pre-warming while keeping snapshot caching active).
     pub warm_members: i32,
+}
+
+/// Effective refresh TTL for a tag-only cached OCI image, jittered
+/// deterministically by `cache_key` across `[75%, 100%]` of `refresh_hours`
+/// so seeded images do not expire and drain their warm pools simultaneously.
+pub fn oci_cache_refresh_ttl(refresh_hours: u64, cache_key: &str) -> Duration {
+    let base_secs = refresh_hours.saturating_mul(3600);
+    let jitter_window = Duration::from_secs(base_secs / 4);
+    Duration::from_secs(base_secs).saturating_sub(deterministic_jitter(cache_key, jitter_window))
+}
+
+/// Whether a `Ready` OCI cache entry has exceeded its jittered refresh TTL.
+pub fn is_oci_cache_entry_stale(
+    row: &OciCacheEntryRow,
+    refresh_hours: u64,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    !row.is_digest_pinned()
+        && refresh_hours > 0
+        && row.built_at.is_some_and(|built| {
+            now.signed_duration_since(built)
+                .to_std()
+                .unwrap_or_default()
+                > oci_cache_refresh_ttl(refresh_hours, &row.cache_key)
+        })
+}
+
+/// Choose at most one stale `Ready` entry to evict for refresh when no other
+/// cache entry is already `Building`, `Snapshotting`, or `Evicting`.
+fn can_start_stale_oci_refresh(rows: &[OciCacheEntryRow]) -> bool {
+    !rows.iter().any(|r| {
+        matches!(
+            r.entry_state(),
+            Ok(OciCacheState::Building | OciCacheState::Snapshotting | OciCacheState::Evicting)
+        )
+    })
 }
 
 /// Parse `CODEWIRE_OCI_IMAGE_CACHE_SPEC`. Returns `None` when empty or
@@ -539,6 +576,9 @@ pub async fn reconcile_oci_image_cache(
     let mut pending_rows: Vec<&OciCacheEntryRow> = Vec::new();
 
     // 2. Advance in-flight builds, snapshots, ready checks, and evictions.
+    // Stagger stale refreshes so at most one tag-only entry is evicted while no
+    // other build/snapshot/eviction is in flight.
+    let mut refresh_in_flight = !can_start_stale_oci_refresh(&rows);
     for row in &rows {
         let Ok(state) = row.entry_state() else {
             continue;
@@ -650,16 +690,10 @@ pub async fn reconcile_oci_image_cache(
                     wrote = true;
                     continue;
                 }
-                let stale = !row.is_digest_pinned()
-                    && cache_cfg.refresh_hours > 0
-                    && row.built_at.is_some_and(|built| {
-                        now.signed_duration_since(built)
-                            .to_std()
-                            .unwrap_or_default()
-                            > Duration::from_secs(cache_cfg.refresh_hours * 3600)
-                    });
-                if stale {
+                let stale = is_oci_cache_entry_stale(row, cache_cfg.refresh_hours, now);
+                if stale && !refresh_in_flight {
                     mark_oci_cache_evicting(pool, &row.cache_key).await?;
+                    refresh_in_flight = true;
                     wrote = true;
                 } else {
                     ready_rows.push(row);
@@ -1117,5 +1151,88 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn oci_cache_refresh_ttl_jitters_deterministically_across_seed_images() {
+        use std::collections::BTreeSet;
+
+        use super::super::oci_cache_store::oci_cache_key;
+
+        let seeds = [
+            "ubuntu:24.04",
+            "alpine:3.21",
+            "python:3.12-slim",
+            "node:22-slim",
+        ];
+        let min_ttl = Duration::from_secs(6 * 3600 - (6 * 3600) / 4);
+        let max_ttl = Duration::from_secs(6 * 3600);
+        let mut ttls = BTreeSet::new();
+
+        for image in seeds {
+            let canonical = normalize_public_oci_image(image).unwrap();
+            let key = oci_cache_key("prod-sandboxes", "linstor-thin", 20, &canonical);
+            let ttl = oci_cache_refresh_ttl(6, &key);
+            // Deterministic across repeated calls.
+            assert_eq!(ttl, oci_cache_refresh_ttl(6, &key));
+            assert!(
+                ttl >= min_ttl && ttl <= max_ttl,
+                "ttl={ttl:?} out of bounds"
+            );
+            ttls.insert(ttl);
+        }
+        // All 4 seeded images get distinct refresh times so they do not expire in lockstep.
+        assert_eq!(ttls.len(), seeds.len());
+    }
+
+    #[test]
+    fn stale_oci_refresh_respects_jitter_and_blocks_when_refresh_in_flight() {
+        use chrono::TimeDelta;
+
+        let now = Utc::now();
+        let make_row = |key: &str, state: &str, built_age_secs: i64| OciCacheEntryRow {
+            cache_key: key.to_owned(),
+            namespace: "prod-sandboxes".to_owned(),
+            canonical_image: "docker.io/library/ubuntu:24.04".to_owned(),
+            size_gib: 20,
+            storage_class: "linstor-thin".to_owned(),
+            snapshot_name: format!("cw-ocicache-{key}"),
+            state: state.to_owned(),
+            builder_pod_name: None,
+            builder_pvc_name: None,
+            failure_count: 0,
+            built_at: Some(now - TimeDelta::seconds(built_age_secs)),
+            last_used_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let cache_key = "0000000000000001";
+        let ttl_secs = i64::try_from(oci_cache_refresh_ttl(6, cache_key).as_secs()).unwrap();
+        assert!(!is_oci_cache_entry_stale(
+            &make_row(cache_key, "ready", ttl_secs - 1),
+            6,
+            now
+        ));
+        assert!(is_oci_cache_entry_stale(
+            &make_row(cache_key, "ready", ttl_secs + 1),
+            6,
+            now
+        ));
+
+        // Ready-only fleet allows starting one refresh; any in-flight build/snapshot/eviction blocks another.
+        assert!(can_start_stale_oci_refresh(&[
+            make_row("aaaaaaaaaaaaaaaa", "ready", 25_000),
+            make_row("bbbbbbbbbbbbbbbb", "ready", 25_000),
+        ]));
+        for busy_state in ["building", "snapshotting", "evicting"] {
+            assert!(
+                !can_start_stale_oci_refresh(&[
+                    make_row("aaaaaaaaaaaaaaaa", "ready", 25_000),
+                    make_row("bbbbbbbbbbbbbbbb", busy_state, 0),
+                ]),
+                "state {busy_state} must block concurrent stale refresh eviction"
+            );
+        }
     }
 }

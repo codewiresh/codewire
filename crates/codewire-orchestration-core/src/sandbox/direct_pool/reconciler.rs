@@ -36,9 +36,10 @@ use super::{DIRECT_SLOT_PREFIX, generate_slot_name, render_direct_slot_objects};
 use crate::cell_control::{CellControlClient, MAX_EXISTENCE_LOOKUP_IDS};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::kubernetes::warm_pools::{
-    self, Budget, DesiredPool, RenderedPools, Reservation, available_pool_budget_with_host_memory,
-    clamp_members, image_cache_gate, member_reservation, node_budget, node_unfit,
-    plan::MEMBER_MAX_AGE, pod_overhead, runtime_classes, selector_of, settle_budget,
+    self, Budget, DesiredPool, RenderedPools, Reservation, age_rotation_drain_count,
+    available_pool_budget_with_host_memory, clamp_members, image_cache_gate,
+    member_max_age_for_slot, member_reservation, node_budget, node_unfit, pod_overhead,
+    runtime_classes, selector_of, settle_effective_budget,
 };
 use crate::runtime::{
     Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts, WantedPool, WantedPools,
@@ -268,6 +269,7 @@ pub async fn reconcile_once(
         (String, String, String),
         Vec<&WarmPoolSlotRow>,
     > = BTreeMap::new();
+    let mut aged_ready_uids: BTreeSet<&str> = BTreeSet::new();
     let mut to_teardown: Vec<&WarmPoolSlotRow> = Vec::new();
     let mut in_flight_warming: usize = 0;
 
@@ -388,8 +390,10 @@ pub async fn reconcile_once(
                         && pod_is_ready(pod)
                         && !pod_terminally_failed(pod)
                         && !pod_node_unfit(pod, &nodes)
-                        && !pod_older_than(pod, now, MEMBER_MAX_AGE)
                         && !ready_standard_slot_unparked_stuck(slot, pod, now)
+                });
+                let pod_aged_out = live_pods.get(&slot.pod_name).is_some_and(|pod| {
+                    pod_older_than(pod, now, member_max_age_for_slot(&slot.pod_uid))
                 });
                 let pvc_present = live_pvcs.get(&slot.workspace_pvc_name).is_some_and(|pvc| {
                     pvc.metadata.uid.as_deref() == Some(slot.workspace_pvc_uid.as_str())
@@ -403,22 +407,25 @@ pub async fn reconcile_once(
                         to_teardown.push(slot);
                     }
                 } else if wanted_current {
+                    if pod_aged_out {
+                        aged_ready_uids.insert(slot.pod_uid.as_str());
+                    }
                     *current_ready_by_key.entry(key.clone()).or_default() += 1;
                     active_by_key.entry(key).or_default().push(slot);
                 } else {
                     // Compatible N-1 rollout slot: keep ready and leasable during
-                    // surge-before-drain replacement; incompatible slots (removed
-                    // shape, security-epoch bump, confidential, or drain) tear
-                    // down immediately (#7979).
-                    let family_target = (!wanted.draining && !slot.rollout_family.is_empty())
-                        .then(|| {
-                            by_family_key.get(&(
-                                slot.shape.clone(),
-                                slot.runtime_profile.clone(),
-                                slot.rollout_family.clone(),
-                            ))
-                        })
-                        .flatten();
+                    // surge-before-drain replacement; incompatible or aged-out slots
+                    // tear down immediately (#7979).
+                    let family_target =
+                        (!wanted.draining && !pod_aged_out && !slot.rollout_family.is_empty())
+                            .then(|| {
+                                by_family_key.get(&(
+                                    slot.shape.clone(),
+                                    slot.runtime_profile.clone(),
+                                    slot.rollout_family.clone(),
+                                ))
+                            })
+                            .flatten();
                     if let Some(current_key) = family_target {
                         compatible_stale_by_current_key
                             .entry(current_key.clone())
@@ -452,6 +459,52 @@ pub async fn reconcile_once(
         }
     }
 
+    let mut draining_by_current_key: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    for slot in &to_teardown {
+        if let Some(current_key) = resolve_current_pool_key(slot, &by_pool_key, &by_family_key) {
+            *draining_by_current_key.entry(current_key).or_default() += 1;
+        }
+    }
+
+    // 2a. Rate-limited age rotation for healthy current-revision slots past their
+    // jittered MEMBER_MAX_AGE, so a synchronized 24h wave never drains a pool.
+    for (key, (_pool_def, target)) in &by_pool_key {
+        let target = usize::try_from((*target).max(0)).unwrap_or(0);
+        let Some(active) = active_by_key.get_mut(key) else {
+            continue;
+        };
+        let aged_count = active
+            .iter()
+            .filter(|slot| aged_ready_uids.contains(slot.pod_uid.as_str()))
+            .count();
+        let current_ready = current_ready_by_key.get(key).copied().unwrap_or(0);
+        let already_draining = draining_by_current_key.get(key).copied().unwrap_or(0);
+        let drain_count =
+            age_rotation_drain_count(target, current_ready, aged_count, already_draining);
+        if drain_count == 0 {
+            continue;
+        }
+        let mut drained = 0usize;
+        let mut kept = Vec::with_capacity(active.len());
+        for slot in active.drain(..) {
+            if drained < drain_count
+                && aged_ready_uids.contains(slot.pod_uid.as_str())
+                && mark_slot_draining(pool, &slot.pod_uid).await?
+            {
+                wrote = true;
+                to_teardown.push(slot);
+                drained += 1;
+                *draining_by_current_key.entry(key.clone()).or_default() += 1;
+                if let Some(ready) = current_ready_by_key.get_mut(key) {
+                    *ready = ready.saturating_sub(1);
+                }
+                continue;
+            }
+            kept.push(slot);
+        }
+        *active = kept;
+    }
+
     // 2b. Surge-before-drain for compatible N-1 stale-revision Ready slots (#7979):
     // keep stale ready slots serving traffic while !cache_warm and while new-revision
     // slots warm up; drain oldest stale slots 1-for-1 as new-revision slots become
@@ -465,12 +518,17 @@ pub async fn reconcile_once(
             .get(current_key)
             .copied()
             .unwrap_or(0);
+        let already_draining = draining_by_current_key
+            .get(current_key)
+            .copied()
+            .unwrap_or(0);
         let drain_count = stale_ready_drain_count(
             cache_warm,
             target,
             current_ready,
             stale_slots.len(),
             unschedulable,
+            already_draining,
         );
         for slot in stale_slots.drain(..drain_count) {
             if mark_slot_draining(pool, &slot.pod_uid).await? {
@@ -902,11 +960,7 @@ async fn compute_targets(
         .iter()
         .flatten()
         .any(|reservation| reservation.kvm_devices > 0);
-    let (settled_budget, lower) = settle_budget(
-        state.budget,
-        node_budget(&nodes_list, rendered_pools.max_node_percent, kvm),
-    );
-    state.budget = Some((settled_budget, lower));
+    let static_budget = node_budget(&nodes_list, rendered_pools.max_node_percent, kvm);
     let host_memory = super::host_memory::fetch_host_memory_samples(capacity_prometheus_url).await;
     let headroom_budget = available_pool_budget_with_host_memory(
         &nodes_list,
@@ -917,7 +971,9 @@ async fn compute_targets(
         kvm,
         &host_memory,
     );
-    let effective_budget = settled_budget.min_with(headroom_budget);
+    let (effective_budget, lower) =
+        settle_effective_budget(state.budget, static_budget, headroom_budget);
+    state.budget = Some((effective_budget, lower));
     let allowed = clamp_members(&rendered_pools.pools, &reservations, effective_budget);
     for (pool_def, &target) in rendered.iter().zip(&allowed) {
         let key = (
@@ -1650,17 +1706,44 @@ fn pod_is_unschedulable(pod: &Pod) -> bool {
         })
 }
 
+fn resolve_current_pool_key(
+    slot: &WarmPoolSlotRow,
+    by_pool_key: &BTreeMap<(String, String, String), (&RenderedDirectPool, i32)>,
+    by_family_key: &BTreeMap<(String, String, String), (String, String, String)>,
+) -> Option<(String, String, String)> {
+    let direct_key = (
+        slot.shape.clone(),
+        slot.runtime_profile.clone(),
+        slot.pool_name.clone(),
+    );
+    if by_pool_key.contains_key(&direct_key) {
+        return Some(direct_key);
+    }
+    if !slot.rollout_family.is_empty() {
+        return by_family_key
+            .get(&(
+                slot.shape.clone(),
+                slot.runtime_profile.clone(),
+                slot.rollout_family.clone(),
+            ))
+            .cloned();
+    }
+    None
+}
+
 /// Surge-before-drain calculation for compatible N-1 stale-revision Ready slots
 /// (#7979). Keeps stale slots serving creates while `!cache_warm` and while new
 /// revision slots warm up, draining oldest stale slots 1-for-1 as new slots
 /// become Ready (or relieving Unschedulable warming Pods on tight nodes while
-/// keeping at least 1 Ready slot when `current_ready == 0`).
+/// subtracting already-draining slots and keeping at least 1 Ready slot when
+/// `current_ready == 0`).
 fn stale_ready_drain_count(
     cache_warm: bool,
     target: usize,
     current_ready: usize,
     stale_ready: usize,
     unschedulable_current_warming: usize,
+    already_draining: usize,
 ) -> usize {
     if stale_ready == 0 {
         return 0;
@@ -1672,9 +1755,11 @@ fn stale_ready_drain_count(
         return 0;
     }
     let overlap_excess = (current_ready + stale_ready).saturating_sub(target);
-    let unschedulable_relief = if unschedulable_current_warming > 0 {
+    let unschedulable_relief = if unschedulable_current_warming > already_draining {
         let keep_floor = usize::from(current_ready == 0);
-        unschedulable_current_warming.min(stale_ready.saturating_sub(keep_floor))
+        unschedulable_current_warming
+            .saturating_sub(already_draining)
+            .min(stale_ready.saturating_sub(keep_floor))
     } else {
         0
     };
@@ -1975,29 +2060,48 @@ mod tests {
     fn surge_before_drain_keeps_stale_slots_serving_until_new_slots_are_ready() {
         // While image cache is warming (!cache_warm), keep 100% of compatible
         // stale slots alive and serving traffic (#7979).
-        assert_eq!(stale_ready_drain_count(false, 100, 0, 100, 0), 0);
-        assert_eq!(stale_ready_drain_count(false, 100, 0, 100, 16), 0);
+        assert_eq!(stale_ready_drain_count(false, 100, 0, 100, 0, 0), 0);
+        assert_eq!(stale_ready_drain_count(false, 100, 0, 100, 16, 0), 0);
 
         // Once cache_warm flips true and first wave is warming (current_ready=0),
         // drain 0 stale slots while nodes have surge headroom.
-        assert_eq!(stale_ready_drain_count(true, 100, 0, 100, 0), 0);
+        assert_eq!(stale_ready_drain_count(true, 100, 0, 100, 0, 0), 0);
 
         // As 16 new-revision slots become Ready, drain exactly 16 stale slots
         // (1-for-1) so total ready never drops below target=100.
-        assert_eq!(stale_ready_drain_count(true, 100, 16, 100, 0), 16);
-        assert_eq!(stale_ready_drain_count(true, 100, 100, 16, 0), 16);
+        assert_eq!(stale_ready_drain_count(true, 100, 16, 100, 0, 0), 16);
+        assert_eq!(stale_ready_drain_count(true, 100, 100, 16, 0, 0), 16);
 
         // On tight nodes where warming Pods are Unschedulable, relieve just
         // enough stale slots to unblock scheduling while keeping >=1 Ready slot
         // whenever current_ready == 0.
-        assert_eq!(stale_ready_drain_count(true, 2, 0, 2, 2), 1);
-        assert_eq!(stale_ready_drain_count(true, 2, 0, 1, 1), 0);
-        assert_eq!(stale_ready_drain_count(true, 2, 1, 1, 1), 1);
-        assert_eq!(stale_ready_drain_count(true, 10, 0, 10, 4), 4);
+        assert_eq!(stale_ready_drain_count(true, 2, 0, 2, 2, 0), 1);
+        assert_eq!(stale_ready_drain_count(true, 2, 0, 1, 1, 0), 0);
+        assert_eq!(stale_ready_drain_count(true, 2, 1, 1, 1, 0), 1);
+        assert_eq!(stale_ready_drain_count(true, 10, 0, 10, 4, 0), 4);
 
         // Target clamped to 0 drains all remaining stale slots.
-        assert_eq!(stale_ready_drain_count(true, 0, 0, 5, 0), 5);
-        assert_eq!(stale_ready_drain_count(false, 0, 0, 5, 0), 5);
+        assert_eq!(stale_ready_drain_count(true, 0, 0, 5, 0, 0), 5);
+        assert_eq!(stale_ready_drain_count(false, 0, 0, 5, 0, 0), 5);
+    }
+
+    #[test]
+    fn unschedulable_relief_subtracts_already_draining_to_prevent_over_drain_loop() {
+        // Pass 1: 4 unschedulable warming pods with 0 draining -> drain 4 of 50 stale slots.
+        let pass1 = stale_ready_drain_count(true, 50, 0, 50, 4, 0);
+        assert_eq!(pass1, 4);
+
+        // Pass 2..12 (3s later while the 4 draining VMs are still terminating):
+        // the same 4 warming pods are still Unschedulable, but already_draining == 4,
+        // so 0 additional healthy stale slots are drained instead of wiping to 1.
+        assert_eq!(stale_ready_drain_count(true, 50, 0, 46, 4, 4), 0);
+        assert_eq!(stale_ready_drain_count(true, 50, 0, 46, 4, 6), 0);
+
+        // If a 5th warming pod becomes Unschedulable while 4 are draining, relieve only 1 more.
+        assert_eq!(stale_ready_drain_count(true, 50, 0, 46, 5, 4), 1);
+
+        // Overlap excess still drains 1-for-1 as new slots become Ready even while slots drain.
+        assert_eq!(stale_ready_drain_count(true, 50, 10, 46, 4, 4), 6);
     }
 
     #[test]

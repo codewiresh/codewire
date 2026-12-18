@@ -396,7 +396,7 @@ pub async fn list_destroyed_leased_slots(
 ) -> anyhow::Result<Vec<WarmPoolSlotRow>> {
     let rows = sqlx::query_as::<_, WarmPoolSlotRow>(
         r#"SELECT s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.pool_name,
-                  s.pool_revision, s.shape, s.runtime_profile,
+                  s.pool_revision, s.rollout_family, s.shape, s.runtime_profile,
                   s.workspace_pvc_name, s.workspace_pvc_uid, s.state,
                   s.daemon_parked_at, s.leased_environment_id
              FROM warm_pool_slots s

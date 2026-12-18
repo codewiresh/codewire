@@ -8,6 +8,7 @@ use std::time::Duration;
 use k8s_openapi::api::core::v1::{Container, Node, Pod, Taint, Toleration};
 use kube::api::DynamicObject;
 use serde_json::Value;
+use sha2::Digest as _;
 
 use crate::sandbox::client::{parse_quantity_ratio, sandbox_name_hash};
 use crate::sandbox::image_cache::{CacheState, cached_images, is_approved_image, rollout};
@@ -20,8 +21,56 @@ use crate::sandbox::{EXTENSIONS_API_VERSION, image_cache::IMAGE_CACHE_STATE_ANNO
 /// An unclaimed member older than this is replaced, so a member never holds
 /// a day-old image or node state when a claim adopts it.
 pub const MEMBER_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Deterministic jitter window subtracted from [`MEMBER_MAX_AGE`] per slot UID
+/// so a full-fleet rollout does not expire in a synchronized wave 24h later.
+pub const MEMBER_MAX_AGE_JITTER: Duration = Duration::from_secs(4 * 60 * 60);
+/// Maximum healthy aged-out slots a single pool may mark draining per pass.
+pub const MAX_AGE_ROTATIONS_PER_POOL_PER_PASS: usize = 2;
 /// Member deletions per pass while draining leftover legacy `SandboxWarmPool`s.
 pub const MAX_MEMBER_DELETES_PER_PASS: usize = 4;
+
+/// Deterministic jitter in `[0, max_jitter)` derived from `key` via SHA-256.
+pub fn deterministic_jitter(key: &str, max_jitter: Duration) -> Duration {
+    let window_secs = max_jitter.as_secs();
+    if window_secs == 0 {
+        return Duration::ZERO;
+    }
+    let digest = sha2::Sha256::digest(key.as_bytes());
+    let mut prefix = [0u8; 8];
+    prefix.copy_from_slice(&digest[..8]);
+    Duration::from_secs(u64::from_le_bytes(prefix) % window_secs)
+}
+
+/// Effective max age for one warm-pool slot, spread deterministically across
+/// `[MEMBER_MAX_AGE - MEMBER_MAX_AGE_JITTER, MEMBER_MAX_AGE]` by `pod_uid`.
+pub fn member_max_age_for_slot(pod_uid: &str) -> Duration {
+    MEMBER_MAX_AGE.saturating_sub(deterministic_jitter(pod_uid, MEMBER_MAX_AGE_JITTER))
+}
+
+/// Bounded number of aged-out healthy current-revision slots to drain this pass.
+///
+/// Caps rotation to [`MAX_AGE_ROTATIONS_PER_POOL_PER_PASS`] minus in-flight
+/// `already_draining` slots, waits while the pool is already below `target`,
+/// and keeps at least one Ready slot serving traffic whenever `target > 1`.
+pub fn age_rotation_drain_count(
+    target: usize,
+    current_ready: usize,
+    aged_ready: usize,
+    already_draining: usize,
+) -> usize {
+    if aged_ready == 0 || target == 0 || current_ready < target {
+        return 0;
+    }
+    let keep_floor = usize::from(target > 1);
+    let max_concurrent = MAX_AGE_ROTATIONS_PER_POOL_PER_PASS.min(target.saturating_sub(keep_floor));
+    let remaining_cap = max_concurrent.saturating_sub(already_draining);
+    if remaining_cap == 0 {
+        return 0;
+    }
+    aged_ready
+        .min(remaining_cap)
+        .min(current_ready.saturating_sub(keep_floor))
+}
 
 /// What one member reserves on its node: its effective Pod requests plus the
 /// RuntimeClass overhead, as the scheduler counts them, and the `/dev/kvm`
@@ -432,6 +481,17 @@ pub fn settle_budget(previous: Option<(Budget, u8)>, observed: Budget) -> (Budge
         }
         _ => (observed, 0),
     }
+}
+
+/// Debounce the combined static node budget and live headroom budget through
+/// [`settle_budget`] so a transient PSI, RSS, or node-status blip cannot halve
+/// warm pools on the first pass.
+pub fn settle_effective_budget(
+    previous: Option<(Budget, u8)>,
+    static_budget: Budget,
+    headroom_budget: Budget,
+) -> (Budget, u8) {
+    settle_budget(previous, static_budget.min_with(headroom_budget))
 }
 
 /// The configured percentage (validated by `WarmPoolConfig`) of each

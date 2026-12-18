@@ -29,14 +29,15 @@ use crate::sandbox::warm_pool::{
 };
 use crate::sandbox::{CRD_VERSION, EXTENSIONS_GROUP, SANDBOX_GROUP};
 pub use plan::{
-    Budget, ClassOverheads, DrainWrite, HostMemorySample, MAX_HOST_MEMORY_PSI_FULL_AVG10,
-    MAX_HOST_MEMORY_PSI_SOME_AVG10, MAX_HOST_MEMORY_RSS_PERCENT_WITH_WARM_POOL,
-    MAX_TOTAL_NODE_PERCENT_WITH_WARM_POOL, Reservation, available_pool_budget,
-    available_pool_budget_with_host_memory, budget_after, clamp_members,
+    Budget, ClassOverheads, DrainWrite, HostMemorySample, MAX_AGE_ROTATIONS_PER_POOL_PER_PASS,
+    MAX_HOST_MEMORY_PSI_FULL_AVG10, MAX_HOST_MEMORY_PSI_SOME_AVG10,
+    MAX_HOST_MEMORY_RSS_PERCENT_WITH_WARM_POOL, MAX_TOTAL_NODE_PERCENT_WITH_WARM_POOL,
+    MEMBER_MAX_AGE_JITTER, Reservation, age_rotation_drain_count, available_pool_budget,
+    available_pool_budget_with_host_memory, budget_after, clamp_members, deterministic_jitter,
     host_memory_headroom_bytes, host_memory_psi_pressured, host_memory_rss_pressured,
-    image_cache_warm, member_reservation, node_budget, node_memory_pressured, node_unfit,
-    plan_legacy_drain, pod_overhead, pod_reservation, quantity_millis, quantity_units,
-    settle_budget,
+    image_cache_warm, member_max_age_for_slot, member_reservation, node_budget,
+    node_memory_pressured, node_unfit, plan_legacy_drain, pod_overhead, pod_reservation,
+    quantity_millis, quantity_units, settle_budget, settle_effective_budget,
 };
 
 /// The wanted pools as this driver renders them: template/pool objects and

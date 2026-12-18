@@ -1022,3 +1022,80 @@ fn available_pool_budget_preserves_dev_256gib_warm_pools_and_avoids_oscillation(
     );
     assert_eq!(post_drain.memory_bytes, 10 * GIB);
 }
+
+#[test]
+fn settle_effective_budget_debounces_transient_headroom_drops() {
+    let static_budget = Budget {
+        cpu_millis: 160_000,
+        memory_bytes: 800 << 30,
+        kvm_devices: 200,
+    };
+    let full_headroom = static_budget;
+    let blipped_headroom = Budget {
+        cpu_millis: 80_000,
+        memory_bytes: 400 << 30,
+        kvm_devices: 100,
+    };
+
+    // Steady state establishes the full budget.
+    let state = settle_effective_budget(None, static_budget, full_headroom);
+    assert_eq!(state, (static_budget, 0));
+
+    // A 1-pass or 2-pass headroom blip (e.g. transient PSI/RSS spike on one node)
+    // must NOT shrink the effective budget immediately.
+    let pass1 = settle_effective_budget(Some(state), static_budget, blipped_headroom);
+    assert_eq!(pass1, (static_budget, 1));
+    let pass2 = settle_effective_budget(Some(pass1), static_budget, blipped_headroom);
+    assert_eq!(pass2, (static_budget, 2));
+
+    // Recovery before the 3rd consecutive lower pass resets hysteresis with zero drain.
+    let recovered = settle_effective_budget(Some(pass2), static_budget, full_headroom);
+    assert_eq!(recovered, (static_budget, 0));
+
+    // Three consecutive lower headroom observations apply the reduced budget.
+    let pass3 = settle_effective_budget(Some(pass2), static_budget, blipped_headroom);
+    assert_eq!(pass3, (blipped_headroom, 0));
+}
+
+#[test]
+fn member_max_age_for_slot_jitters_deterministically_within_window() {
+    use std::collections::BTreeSet;
+
+    let min_age = MEMBER_MAX_AGE - MEMBER_MAX_AGE_JITTER;
+    let mut ages = BTreeSet::new();
+    for i in 0..198 {
+        let uid = format!("10000000-0000-4000-8000-{i:012}");
+        let age = member_max_age_for_slot(&uid);
+        assert_eq!(age, member_max_age_for_slot(&uid));
+        assert!(
+            age >= min_age && age <= MEMBER_MAX_AGE,
+            "slot {uid} age {age:?} outside [{min_age:?}, {MEMBER_MAX_AGE:?}]"
+        );
+        ages.insert(age);
+    }
+    // 198 slots spread across the 4-hour jitter window rather than expiring together.
+    assert!(
+        ages.len() > 150,
+        "expected wide spread across 198 slots, got {} unique ages",
+        ages.len()
+    );
+}
+
+#[test]
+fn age_rotation_drain_count_caps_rate_and_preserves_ready_floor() {
+    // Even if all 50 slots are aged out simultaneously, cap to 2 per pass.
+    assert_eq!(age_rotation_drain_count(50, 50, 50, 0), 2);
+    // Subtract in-flight draining slots so 3s passes do not stack up drains.
+    assert_eq!(age_rotation_drain_count(50, 50, 50, 1), 1);
+    assert_eq!(age_rotation_drain_count(50, 50, 50, 2), 0);
+    // Once 2 slots start draining and ready drops below target, wait for refill.
+    assert_eq!(age_rotation_drain_count(50, 48, 48, 0), 0);
+    // For target == 2, keep at least 1 Ready slot serving traffic.
+    assert_eq!(age_rotation_drain_count(2, 2, 2, 0), 1);
+    // For target == 1, allow rotating the single slot when healthy and not already draining.
+    assert_eq!(age_rotation_drain_count(1, 1, 1, 0), 1);
+    assert_eq!(age_rotation_drain_count(1, 1, 1, 1), 0);
+    // Zero aged or zero target returns 0.
+    assert_eq!(age_rotation_drain_count(50, 50, 0, 0), 0);
+    assert_eq!(age_rotation_drain_count(0, 0, 5, 0), 0);
+}

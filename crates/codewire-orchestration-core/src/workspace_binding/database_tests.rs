@@ -923,3 +923,96 @@ async fn db_record_daemon_restarted_records_only_running_unleased_sandbox_and_en
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_list_destroyed_leased_slots_decodes_rollout_family() -> Result<()> {
+    use crate::sandbox::direct_pool::store::{
+        NewWarmPoolSlot, insert_warming_slot, lease_ready_slot_in_tx, list_destroyed_leased_slots,
+        promote_slot_ready, record_daemon_parked,
+    };
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, 1).await?;
+        let pool = &db.pool;
+        let rev = "3333333333333333333333333333333333333333333333333333333333333333";
+        let family = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let destroyed_env = "33333333-3333-4333-8333-333333333333";
+        sqlx::query(
+            "INSERT INTO environments \
+             (id,org_id,created_by,preset_id,type,state,desired_state,project_spec, \
+              environment_operation_generation,external_cleanup_completed_at) \
+             VALUES ($1,$2,$3,$4,'sandbox','destroyed','destroyed', \
+             '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb,1,now())",
+        )
+        .bind(destroyed_env)
+        .bind(ORGANIZATION)
+        .bind(CREATOR)
+        .bind(PRESET)
+        .execute(pool)
+        .await?;
+
+        for (uid, pod, pvc, pvc_uid, env_id) in [
+            (
+                "30000000-0000-4000-8000-000000000001",
+                "cw-dpool-destroyed-1",
+                "cw-dpool-destroyed-1-ws",
+                "40000000-0000-4000-8000-000000000001",
+                destroyed_env,
+            ),
+            (
+                "30000000-0000-4000-8000-000000000002",
+                "cw-dpool-active-1",
+                "cw-dpool-active-1-ws",
+                "40000000-0000-4000-8000-000000000002",
+                ENV,
+            ),
+        ] {
+            insert_warming_slot(
+                pool,
+                &NewWarmPoolSlot {
+                    pod_uid: uid,
+                    namespace: "dev-sandboxes",
+                    pod_name: pod,
+                    pod_ip: "",
+                    pool_name: "cw-pool-1000m-4096mi-120gi-rev3",
+                    pool_revision: rev,
+                    rollout_family: family,
+                    shape: "1000m-4096mi-120gi",
+                    runtime_profile: "standard",
+                    workspace_pvc_name: pvc,
+                    workspace_pvc_uid: pvc_uid,
+                },
+            )
+            .await?;
+            promote_slot_ready(pool, uid, "10.0.2.1").await?;
+            record_daemon_parked(pool, uid).await?;
+            let mut tx = pool.begin().await?;
+            let leased = lease_ready_slot_in_tx(
+                &mut tx,
+                "1000m-4096mi-120gi",
+                "standard",
+                "cw-pool-1000m-4096mi-120gi-rev3",
+                rev,
+                family,
+                env_id,
+            )
+            .await?;
+            ensure!(leased.is_some(), "expected slot to lease for {env_id}");
+            tx.commit().await?;
+        }
+
+        let destroyed = list_destroyed_leased_slots(pool, "dev-sandboxes", 16).await?;
+        ensure!(
+            destroyed.len() == 1,
+            "expected exactly 1 destroyed leased slot, got {}",
+            destroyed.len()
+        );
+        ensure!(destroyed[0].leased_environment_id.as_deref() == Some(destroyed_env));
+        ensure!(destroyed[0].rollout_family == family);
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
