@@ -1151,6 +1151,32 @@ fn pool_rollout_family_matches_across_routine_image_digests_only() {
     bigger["podTemplate"]["spec"]["containers"][0]["resources"]["limits"]["cpu"] = json!("4");
     assert_ne!(fam_a, pool_rollout_family(&bigger, "standard", "v1"));
 
+    // Adding or tuning Kubernetes Pod scheduling/lifecycle metadata (such as
+    // `priorityClassName` from #8141) MUST rotate `pool_revision` while keeping
+    // `pool_rollout_family` identical so #7979 surge-before-drain keeps warm
+    // slots serving during rollout.
+    let mut scheduled = base_spec.clone();
+    scheduled["podTemplate"]["spec"]["priorityClassName"] = json!("codewire-sandbox");
+    scheduled["podTemplate"]["spec"]["preemptionPolicy"] = json!("PreemptLowerPriority");
+    scheduled["podTemplate"]["spec"]["terminationGracePeriodSeconds"] = json!(30);
+    scheduled["podTemplate"]["spec"]["tolerations"] = json!([{
+        "key": "codewire.sh/sandbox",
+        "operator": "Exists",
+        "effect": "NoSchedule"
+    }]);
+    scheduled["podTemplate"]["spec"]["topologySpreadConstraints"] = json!([{
+        "maxSkew": 1,
+        "topologyKey": "kubernetes.io/hostname",
+        "whenUnsatisfiable": "ScheduleAnyway"
+    }]);
+    assert_ne!(pool_revision(&base_spec), pool_revision(&scheduled));
+    assert_eq!(fam_a, pool_rollout_family(&scheduled, "standard", "v1"));
+
+    // Changing runtimeClassName MUST still yield a distinct rollout_family.
+    let mut gvisor = base_spec.clone();
+    gvisor["podTemplate"]["spec"]["runtimeClassName"] = json!("gvisor");
+    assert_ne!(fam_a, pool_rollout_family(&gvisor, "standard", "v1"));
+
     // OciPull custom images MUST keep CODEWIRE_WORKSPACE_IMAGE exact (never mix ubuntu & alpine).
     let oci_ubuntu = json!({
         "podTemplate": {

@@ -337,7 +337,10 @@ pub fn configured_rollout_epoch() -> String {
 
 /// Stable compatibility family hash for a rendered SandboxTemplate spec
 /// (#7979): identical across routine releases that bump only pinned image
-/// digests (`SANDBOX_DAEMON_IMAGE`, `workspace-disk`, `pod-runtime`) while
+/// digests (`SANDBOX_DAEMON_IMAGE`, `workspace-disk`, `pod-runtime`) and
+/// non-security Kubernetes Pod scheduling/lifecycle metadata
+/// (`priorityClassName`, `preemptionPolicy`, `tolerations`,
+/// `topologySpreadConstraints`, `terminationGracePeriodSeconds`) while
 /// remaining distinct across shapes, runtime profiles, `prewarm_browser`,
 /// seeded OCI images, security contexts, mounts, egress settings, and explicit
 /// security-epoch bumps.
@@ -440,6 +443,21 @@ fn normalize_spec_for_rollout_family(template_spec: &Value) -> Value {
                 let stripped = strip_image_digest(reference).to_owned();
                 volume["image"]["reference"] = Value::String(stripped);
             }
+        }
+    }
+
+    // Strip non-security Kubernetes Pod scheduling/lifecycle metadata so adding
+    // or tuning e.g. `priorityClassName` rotates slots via #7979 surge-before-drain
+    // instead of draining every warm pool at once.
+    if let Some(pod_obj) = pod_spec.as_object_mut() {
+        for field in [
+            "priorityClassName",
+            "preemptionPolicy",
+            "tolerations",
+            "topologySpreadConstraints",
+            "terminationGracePeriodSeconds",
+        ] {
+            pod_obj.remove(field);
         }
     }
 
