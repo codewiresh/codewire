@@ -29,7 +29,7 @@ grep -q 'automountServiceAccountToken: false' "$DAEMONSET"
 grep -q 'allowPrivilegeEscalation: false' "$DAEMONSET"
 grep -q 'readOnlyRootFilesystem: true' "$DAEMONSET"
 grep -q 'operator: DoesNotExist' "$DAEMONSET"
-if grep -q 'SYS_MODULE' "$DAEMONSET"; then
+if grep -Ev '^[[:space:]]*#' "$DAEMONSET" | grep -q 'SYS_MODULE'; then
   echo "ERROR: CAP_SYS_MODULE must never be granted to cw-metal-worker" >&2
   exit 1
 fi

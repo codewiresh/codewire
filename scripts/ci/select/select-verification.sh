@@ -2497,6 +2497,11 @@ if [ "$event_selected" = false ]; then
         esac
         recognized=true
         ;;
+      scripts/runtime/tests/test-metal-worker-m4-security-parity.sh)
+        select_token rust
+        select_token rust_pkg_codewire_metal_worker
+        recognized=true
+        ;;
       scripts/runtime/*)
         # Live dev/Kata harnesses are operator tooling. Policy supplies shell
         # syntax for every runtime script; product families are selected only

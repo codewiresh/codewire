@@ -1736,6 +1736,9 @@ run_rust() {
       || selected rust_pkg_codewire_orchestration_worker; }; then
     scripts/ci/tests/test-openbao-only-secret-authority.sh --production-features
   fi
+  if shard_stage checks && selected rust_pkg_codewire_metal_worker; then
+    scripts/runtime/tests/test-metal-worker-m4-security-parity.sh
+  fi
   if selected rust_workspace || selected rust_pkg_codewire_protected_store; then
     # Platform primitives are optional; default workspace/package tests alone
     # do not promise that their tests or warning-denied targets are exercised.
