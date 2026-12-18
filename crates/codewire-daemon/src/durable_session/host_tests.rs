@@ -39,11 +39,15 @@ struct StopLog {
 }
 
 impl StopLog {
-    /// Each logged cause of a cleanup that could not be confirmed.
+    /// Each logged step or cause of a cleanup that could not be confirmed.
     fn cleanup_causes(&self) -> Vec<String> {
         String::from_utf8_lossy(&self.kept.lock().unwrap())
             .lines()
-            .filter(|line| line.contains("cleanup could not be confirmed"))
+            .filter(|line| {
+                line.contains("could not be confirmed")
+                    || line.contains("were not confirmed")
+                    || line.contains("was not reaped")
+            })
             .map(str::to_owned)
             .collect()
     }
@@ -3259,7 +3263,19 @@ async fn a_stop_settles_when_only_a_process_outside_the_session_holds_its_output
         .flat_map(|owner| [(owner, false), (owner, true)])
     {
         let temp = tempfile::tempdir().unwrap();
-        let engine = engine_for(temp.path());
+        let engine = if pty {
+            // A PTY reader stops on cancellation rather than waiting out the
+            // cleanup budget, so the PTY cases use the hang guard and do not
+            // race the product's 2 s guest cleanup budget on a loaded runner
+            // (#5929, #6243).
+            SessionEngine::with_host_bounds(
+                &engine_for(temp.path()).inner.config,
+                CredentialBridge::new(None),
+                HostBounds::cleanup_within(HANG),
+            )
+        } else {
+            engine_for(temp.path())
+        };
         let holder = temp.path().join("holder.pid");
         // The setsid child keeps the session's output, as `setsid server &`
         // without a redirect does.
