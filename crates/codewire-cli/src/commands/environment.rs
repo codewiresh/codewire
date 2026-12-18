@@ -2547,37 +2547,144 @@ pub(crate) async fn handle_env_cp_command(
         (None, Some((dst_env, dst_path))) => {
             let environment_id =
                 resolve_environment_id(environment_client, org_id, dst_env).await?;
-            upload_cloud_file(
+            let remote = CloudRemoteFs {
                 environment_client,
                 org_id,
-                &environment_id,
+                environment_id: &environment_id,
+            };
+            let summary = transfer::directory::copy_upload(
+                &remote,
                 Path::new(&args.src),
+                dst_env,
                 dst_path,
+                args.recursive,
             )
             .await?;
-            print!(
-                "{}",
-                format_env_cp_upload_text(&args.src, &environment_id, dst_path)
-            );
+            match summary {
+                transfer::directory::CopySummary::File { .. } => {
+                    print!(
+                        "{}",
+                        format_env_cp_upload_text(&args.src, &environment_id, dst_path)
+                    );
+                }
+                transfer::directory::CopySummary::Directory { files, bytes } => {
+                    print!(
+                        "{}",
+                        format_env_cp_upload_dir_text(
+                            &args.src,
+                            &environment_id,
+                            dst_path,
+                            files,
+                            bytes,
+                        )
+                    );
+                }
+            }
         }
         (Some((src_env, src_path)), None) => {
             let environment_id =
                 resolve_environment_id(environment_client, org_id, src_env).await?;
-            let responses = environment_client
-                .download_environment_file(org_id, &environment_id, src_path)
-                .await
-                .context("download")?;
-            let written = transfer::download_to_file(Path::new(&args.dst), responses)
-                .await
-                .context("download")?;
-            print!(
-                "{}",
-                format_env_cp_download_text(&environment_id, src_path, &args.dst, written)
-            );
+            let remote = CloudRemoteFs {
+                environment_client,
+                org_id,
+                environment_id: &environment_id,
+            };
+            let summary = transfer::directory::copy_download(
+                &remote,
+                src_env,
+                src_path,
+                Path::new(&args.dst),
+                args.recursive,
+            )
+            .await?;
+            match summary {
+                transfer::directory::CopySummary::File { bytes } => {
+                    print!(
+                        "{}",
+                        format_env_cp_download_text(&environment_id, src_path, &args.dst, bytes)
+                    );
+                }
+                transfer::directory::CopySummary::Directory { files, bytes } => {
+                    print!(
+                        "{}",
+                        format_env_cp_download_dir_text(
+                            &environment_id,
+                            src_path,
+                            &args.dst,
+                            files,
+                            bytes,
+                        )
+                    );
+                }
+            }
         }
     }
 
     Ok(())
+}
+
+pub(crate) struct CloudRemoteFs<'a> {
+    pub(crate) environment_client: &'a EnvironmentClient,
+    pub(crate) org_id: &'a str,
+    pub(crate) environment_id: &'a str,
+}
+
+impl transfer::directory::RemoteFs for CloudRemoteFs<'_> {
+    async fn stat(&self, remote_path: &str) -> anyhow::Result<transfer::directory::RemoteStat> {
+        match self
+            .environment_client
+            .stat_environment_file(self.org_id, self.environment_id, remote_path)
+            .await
+        {
+            Ok(entry) => Ok(transfer::directory::RemoteStat::Found(entry)),
+            Err(error) if error.code() == codewire_client::ErrorCode::NotFound => {
+                Ok(transfer::directory::RemoteStat::NotFound(
+                    crate::environment_client::display_client_error(error),
+                ))
+            }
+            Err(error) if error.code() == codewire_client::ErrorCode::Unimplemented => {
+                Ok(transfer::directory::RemoteStat::Unsupported)
+            }
+            Err(error) => Err(crate::environment_client::display_client_error(error)),
+        }
+    }
+
+    async fn list(
+        &self,
+        remote_path: &str,
+    ) -> anyhow::Result<Vec<codewire_proto::codewire::v1::FileEntry>> {
+        self.environment_client
+            .list_environment_files(self.org_id, self.environment_id, remote_path)
+            .await
+    }
+
+    async fn mkdir(&self, remote_path: &str) -> anyhow::Result<()> {
+        self.environment_client
+            .mkdir_environment_dir(self.org_id, self.environment_id, remote_path, true)
+            .await
+    }
+
+    async fn upload_file(&self, local_path: &Path, remote_path: &str) -> anyhow::Result<u64> {
+        upload_cloud_file(
+            self.environment_client,
+            self.org_id,
+            self.environment_id,
+            local_path,
+            remote_path,
+        )
+        .await
+    }
+
+    async fn download_file(&self, remote_path: &str, local_path: &Path) -> anyhow::Result<u64> {
+        let responses = self
+            .environment_client
+            .download_environment_file(self.org_id, self.environment_id, remote_path)
+            .await
+            .context("download")?;
+        transfer::download_to_file(local_path, responses)
+            .await
+            .context("download")
+    }
 }
 
 /// A file over one part goes up in resumable parts, which pass the request
@@ -2589,7 +2696,7 @@ async fn upload_cloud_file(
     environment_id: &str,
     source: &Path,
     destination: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let len = fs::metadata(source).context("open local file")?.len();
     if len > transfer::PART_BYTES {
         let upload_id = transfer::upload_id(source, environment_id, destination)?;
@@ -2623,10 +2730,10 @@ async fn upload_cloud_file(
         .await
         .context("upload")?;
         if let transfer::Resumable::Uploaded = uploaded {
-            return Ok(());
+            return Ok(len);
         }
     }
-    transfer::upload_from_file(source, |chunks| {
+    let uploaded = transfer::upload_from_file(source, |chunks| {
         environment_client.upload_environment_file(org_id, environment_id, destination, chunks)
     })
     .await
@@ -2637,7 +2744,7 @@ async fn upload_cloud_file(
             "upload"
         }
     })?;
-    Ok(())
+    Ok(uploaded)
 }
 
 pub(crate) type EnvRemotePath<'a> = (&'a str, &'a str);
@@ -2671,6 +2778,19 @@ pub(crate) fn format_env_cp_upload_text(
     format!("Uploaded {local_path} -> {environment_id}:{remote_path}\n")
 }
 
+pub(crate) fn format_env_cp_upload_dir_text(
+    local_path: &str,
+    environment_id: &str,
+    remote_path: &str,
+    files: u64,
+    bytes: u64,
+) -> String {
+    let noun = if files == 1 { "file" } else { "files" };
+    format!(
+        "Uploaded {local_path} -> {environment_id}:{remote_path} ({files} {noun}, {bytes} bytes)\n"
+    )
+}
+
 pub(crate) fn format_env_cp_download_text(
     environment_id: &str,
     remote_path: &str,
@@ -2678,6 +2798,19 @@ pub(crate) fn format_env_cp_download_text(
     bytes: u64,
 ) -> String {
     format!("Downloaded {environment_id}:{remote_path} -> {local_path} ({bytes} bytes)\n")
+}
+
+pub(crate) fn format_env_cp_download_dir_text(
+    environment_id: &str,
+    remote_path: &str,
+    local_path: &str,
+    files: u64,
+    bytes: u64,
+) -> String {
+    let noun = if files == 1 { "file" } else { "files" };
+    format!(
+        "Downloaded {environment_id}:{remote_path} -> {local_path} ({files} {noun}, {bytes} bytes)\n"
+    )
 }
 
 pub(crate) async fn handle_env_port_command(

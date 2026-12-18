@@ -1128,6 +1128,82 @@ impl EnvironmentClient {
             .map_err(display_client_error)?;
         Ok(responses.map_err(display_client_error))
     }
+
+    /// Returns metadata for a single remote path, keeping the raw `ClientError`
+    /// so callers can distinguish `NotFound` and `Unimplemented`.
+    pub async fn stat_environment_file(
+        &self,
+        org_id: &str,
+        environment_id: &str,
+        remote_path: &str,
+    ) -> Result<rpc::FileEntry, ClientError> {
+        let response = self
+            .inner
+            .stat_file(rpc::StatFileRequest {
+                org_id: org_id.to_string(),
+                environment_id: environment_id.to_string(),
+                path: remote_path.to_string(),
+                ..Default::default()
+            })
+            .await?;
+        response.entry.into_option().ok_or_else(|| {
+            ClientError::from(connectrpc::ConnectError::internal(
+                "stat_file returned no entry",
+            ))
+        })
+    }
+
+    /// Lists entries in a remote directory.
+    pub async fn list_environment_files(
+        &self,
+        org_id: &str,
+        environment_id: &str,
+        remote_path: &str,
+    ) -> anyhow::Result<Vec<rpc::FileEntry>> {
+        let mut entries = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let response = self
+                .inner
+                .list_files(rpc::ListFilesRequest {
+                    org_id: org_id.to_string(),
+                    environment_id: environment_id.to_string(),
+                    path: remote_path.to_string(),
+                    page_token,
+                    ..Default::default()
+                })
+                .await
+                .map_err(display_client_error)?;
+            entries.extend(response.entries);
+            if response.next_page_token.is_empty() {
+                break;
+            }
+            page_token = response.next_page_token;
+        }
+        Ok(entries)
+    }
+
+    /// Creates a remote directory (with missing parents when `parents` is true).
+    pub async fn mkdir_environment_dir(
+        &self,
+        org_id: &str,
+        environment_id: &str,
+        remote_path: &str,
+        parents: bool,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .mkdir(rpc::MkdirRequest {
+                org_id: org_id.to_string(),
+                environment_id: environment_id.to_string(),
+                path: remote_path.to_string(),
+                parents,
+                mode: 0,
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        Ok(())
+    }
 }
 
 /// An accepted start. `completes_with_log` says its log ends with a

@@ -15,10 +15,10 @@ use codewire_proto::codewire::v1::{
     EnvironmentServiceClient, ExecRequest, ExecResponse, ExecServiceClient, FileEntry,
     FileServiceClient, GetEnvironmentDaemonStatusRequest, GetEnvironmentHostKeyRequest,
     GetEnvironmentHostKeyResponse, GetSessionRequest, ListEnvironmentsRequest, ListFilesRequest,
-    RepairEnvironmentDaemonRequest, RunRequest, RunResponse, RunStart, StopSessionRequest,
-    StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, UploadFileHeader,
-    UploadFileRequest, UploadFileResponse, download_file_response, run_request, run_response,
-    upload_file_request,
+    MkdirRequest, RepairEnvironmentDaemonRequest, RunRequest, RunResponse, RunStart,
+    StatFileRequest, StopSessionRequest, StreamEnvironmentDaemonLogsRequest,
+    StreamEnvironmentDaemonLogsResponse, UploadFileHeader, UploadFileRequest, UploadFileResponse,
+    download_file_response, run_request, run_response, upload_file_request,
 };
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use std::sync::Arc;
@@ -505,6 +505,46 @@ impl NativePublicDataClient {
             })
             .await
             .map(|response| response.into_owned().entries)
+            .map_err(NativePublicClientError::Rpc)
+    }
+
+    pub async fn stat_file(
+        &self,
+        path: impl Into<String>,
+    ) -> Result<FileEntry, NativePublicClientError> {
+        let response = self
+            .files
+            .stat_file(StatFileRequest {
+                org_id: self.org_id.clone(),
+                environment_id: self.environment_id.clone(),
+                path: path.into(),
+                ..Default::default()
+            })
+            .await
+            .map_err(NativePublicClientError::Rpc)?
+            .into_owned();
+        response
+            .entry
+            .into_option()
+            .ok_or(NativePublicClientError::Protocol)
+    }
+
+    pub async fn mkdir(
+        &self,
+        path: impl Into<String>,
+        parents: bool,
+    ) -> Result<(), NativePublicClientError> {
+        self.files
+            .mkdir(MkdirRequest {
+                org_id: self.org_id.clone(),
+                environment_id: self.environment_id.clone(),
+                path: path.into(),
+                parents,
+                mode: 0,
+                ..Default::default()
+            })
+            .await
+            .map(|_| ())
             .map_err(NativePublicClientError::Rpc)
     }
 

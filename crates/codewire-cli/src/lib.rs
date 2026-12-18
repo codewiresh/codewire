@@ -711,8 +711,8 @@ What to do next:
     )]
     Update(UpdateEnvironmentArgs),
     #[command(
-        about = "Copy a file to or from an environment",
-        long_about = "Copy files between the local filesystem and an environment.\n\nUse ENV:PATH for the environment side:\n  cw cp local.txt ENV:/workspace/local.txt\n  cw cp ENV:/workspace/file.txt ./file.txt"
+        about = "Copy files or directories to or from an environment",
+        long_about = "Copy files or (with `-r`) directories between the local filesystem and an environment.\n\nUse ENV:PATH for the environment side:\n  cw cp local.txt ENV:/workspace/local.txt\n  cw cp ENV:/workspace/file.txt ./file.txt\n  cw cp -r ./dir ENV:/workspace/dir\n  cw cp -r ENV:/workspace/dir ./dir"
     )]
     Cp(EnvCpArgs),
     #[command(

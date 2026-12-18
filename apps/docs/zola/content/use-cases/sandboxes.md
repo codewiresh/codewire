@@ -1,7 +1,7 @@
 ---
 title: Sandboxes
 description: Run untrusted code or reproducible project environments in an isolated VM, with a copy, clone, or live mount of your workspace and optional credentials.
-updated: 2026-12-16
+updated: 2026-12-18
 weight: 3
 aliases: ["/use-cases/untrusted-code", "/use-cases/development-sandboxes", "/use-cases/local-first", "/use-cases/team-workspaces"]
 ---
@@ -27,7 +27,7 @@ cw rm --local scratch                                        # deletes VM and it
 | `--path-mode mount` *(default)* | Live read-write mount of your folder | **No** (guest root can edit or delete host files) |
 
 {% aside(kind="caution") %}
-With a live mount (`--path-mode mount`), untrusted code can modify `.git` hooks or config that `git` on your host runs later. Use `clone` or `copy` for untrusted code, and pull commits rather than copying `.git` out with `cw cp`.
+With a live mount (`--path-mode mount`), untrusted code can modify `.git` hooks or config that `git` on your host runs later. Use `clone` or `copy` for untrusted code, and pull commits rather than copying `.git` out with `cw cp -r`.
 {% end %}
 
 ## Reproducible setups for a project or team

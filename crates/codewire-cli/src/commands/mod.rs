@@ -1099,6 +1099,8 @@ pub(crate) struct EnvNukeArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct EnvCpArgs {
+    #[arg(short = 'r', long = "recursive", help = "Copy directories recursively")]
+    recursive: bool,
     #[arg(value_name = "SRC")]
     src: String,
     #[arg(value_name = "DST")]

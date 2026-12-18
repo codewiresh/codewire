@@ -1932,6 +1932,44 @@ Issue: #3968; download speed is #4394.
     Dev's source was not recorded. Evidence: #4393.
   - Production: not yet observed.
 
+## `sandbox-cp-directory`: copy a directory tree with `cw cp -r`
+
+Issue: #5481 (`cw cp` copied one file only and had no `-r`).
+
+- **Entry points:** `cw cp -r LOCAL ENV:PATH`, `cw cp -r ENV:PATH LOCAL`, and
+  `cw cp` without `-r` on a directory in either direction.
+- **States to exercise:**
+  - uploading a directory without `-r` is refused in plain words naming `-r`;
+  - downloading a directory without `-r` is refused in plain words naming `-r`;
+  - uploading a directory tree with `-r` preserves nested subdirectories,
+    empty directories, and file bytes, in both Dev and a local VM;
+  - downloading a directory tree with `-r` preserves nested subdirectories,
+    empty directories, and file bytes, in both Dev and a local VM;
+  - a large file (> 64 MiB) inside an uploaded directory uses resumable parts
+    on cloud and resumes when the same `cw cp -r` command is rerun.
+- **Driving it:**
+
+  ```sh
+  mkdir -p tree/sub/empty
+  printf 'hello\n' > tree/root.txt
+  printf 'nested\n' > tree/sub/nested.txt
+  cw cp tree cp-walk:/workspace/tree          # refused, naming -r
+  cw cp -r tree cp-walk:/workspace/tree
+  cw cp cp-walk:/workspace/tree ./tree-back   # refused, naming -r
+  cw cp -r cp-walk:/workspace/tree ./tree-back
+  diff -ru tree tree-back
+  ```
+
+- **Proof:**
+  - both non-recursive directory invocations exit non-zero and name `-r`;
+  - `diff -ru tree tree-back` exits 0 with no differences, and
+    `tree-back/sub/empty` exists as a directory;
+  - verified on both Dev and a local VM.
+- **Observed:**
+  - Dev: not yet observed.
+  - Local VM: not yet observed.
+  - Production: not yet observed.
+
 ## `sandbox-rollout`: transfers and API calls across an orchestration rollout
 
 Issue: #4426 (a rollout cut open transfers); the drain shipped in #4445 and

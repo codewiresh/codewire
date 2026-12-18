@@ -2306,8 +2306,27 @@ fn env_cp_parser_accepts_source_and_destination() {
     };
     assert!(local);
     assert!(!platform);
+    assert!(!args.recursive);
     assert_eq!(args.src, "local.txt");
     assert_eq!(args.dst, "builder:/workspace/local.txt");
+
+    let cli = Cli::try_parse_from(["cw", "cp", "-r", "./dir", "builder:/workspace/dir"]).unwrap();
+    let (_, _, EnvCommand::Cp(args)) = env_operation(cli) else {
+        panic!("expected environment command");
+    };
+    assert!(args.recursive);
+    assert_eq!(args.src, "./dir");
+    assert_eq!(args.dst, "builder:/workspace/dir");
+
+    let cli =
+        Cli::try_parse_from(["cw", "cp", "--recursive", "builder:/workspace/dir", "./dir"])
+            .unwrap();
+    let (_, _, EnvCommand::Cp(args)) = env_operation(cli) else {
+        panic!("expected environment command");
+    };
+    assert!(args.recursive);
+    assert_eq!(args.src, "builder:/workspace/dir");
+    assert_eq!(args.dst, "./dir");
 }
 
 #[test]
@@ -2351,6 +2370,22 @@ fn env_cp_text_matches_go_messages() {
     assert_eq!(
         format_env_cp_download_text("env_123", "/workspace/file.txt", "./file.txt", 42),
         "Downloaded env_123:/workspace/file.txt -> ./file.txt (42 bytes)\n"
+    );
+    assert_eq!(
+        format_env_cp_upload_dir_text("./dir", "env_123", "/workspace/dir", 1, 12),
+        "Uploaded ./dir -> env_123:/workspace/dir (1 file, 12 bytes)\n"
+    );
+    assert_eq!(
+        format_env_cp_upload_dir_text("./dir", "env_123", "/workspace/dir", 3, 99),
+        "Uploaded ./dir -> env_123:/workspace/dir (3 files, 99 bytes)\n"
+    );
+    assert_eq!(
+        format_env_cp_download_dir_text("env_123", "/workspace/dir", "./dir", 1, 7),
+        "Downloaded env_123:/workspace/dir -> ./dir (1 file, 7 bytes)\n"
+    );
+    assert_eq!(
+        format_env_cp_download_dir_text("env_123", "/workspace/dir", "./dir", 2, 50),
+        "Downloaded env_123:/workspace/dir -> ./dir (2 files, 50 bytes)\n"
     );
 }
 

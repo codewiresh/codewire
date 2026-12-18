@@ -2,6 +2,8 @@
 //! moves without being held in memory (#3968), and large uploads in
 //! resumable parts (#4373).
 
+pub(crate) mod directory;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -329,7 +331,7 @@ where
         match response.map_err(Into::into)?.payload {
             Some(download_file_response::Payload::Info(info)) if expected.is_none() => {
                 if info.is_dir {
-                    bail!("the remote path is a directory");
+                    bail!("the remote path is a directory; pass `-r` to copy directories");
                 }
                 expected =
                     Some(u64::try_from(info.size).context("the server sent a negative size")?);

@@ -1181,7 +1181,7 @@ directory, `.git` included, so Git hooks and settings it writes there run on
 the host the next time the user runs git in that folder. This is accepted
 (owner, 2026-11-10, #4004); `clone` is the mode for untrusted workloads.
 Pulling a VM's commits brings no hooks or git config; copying a repository's
-`.git` directory out of a VM with `cw cp` does, so copy files or pull commits
+`.git` directory out of a VM with `cw cp -r` does, so copy files or pull commits
 instead. The share policy refuses the home
 directory itself, anything containing it, top-level system directories and
 credential stores. Folders matching `workspace.vm_only` (default `node_modules`,
@@ -1956,6 +1956,18 @@ environment.
 
 `scp`, `sftp` and `rsync` over the SSH path; `cw cp` and the SDKs through the
 daemon's file RPCs (`FileService`).
+
+- **`cw cp` files and directories (#5481):** `cw cp SRC DST` copies a single
+  file to or from an environment (`ENV:PATH`) in both placements; large cloud
+  uploads (> 64 MiB) go in resumable parts (`UploadFilePart`). `cw cp -r SRC
+  DST` (or `--recursive`) copies a directory tree in either direction, in both
+  placements, preserving empty directories and keeping the same per-file
+  streaming and resumable large-file upload behaviour. Passing a directory
+  without `-r` is refused in plain words naming `-r` on both upload and
+  download. Non-regular entries (symlinks, sockets, FIFOs, devices) inside a
+  directory tree are skipped with a notice on stderr rather than followed.
+  The journey is `sandbox-cp-directory` in
+  [docs/journeys/cloud-sandbox.md](docs/journeys/cloud-sandbox.md).
 
 - **Path scope & symlinks (#7313):** A hosted sandbox's daemon serves authorized
   sandbox paths beyond `/workspace` and `/home/codewire` (defaulting to `/`,

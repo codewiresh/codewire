@@ -1,7 +1,7 @@
 ---
 title: SSH, VS Code & files
 description: Connect to any cloud sandbox or local VM with OpenSSH, scp, rsync, cw cp, port forwarding, or VS Code Remote-SSH.
-updated: 2026-12-16
+updated: 2026-12-18
 weight: 2
 aliases: ["/guides/ssh-and-vscode", "/access/files"]
 ---
@@ -33,11 +33,13 @@ Host keys are verified automatically via `KnownHostsCommand` (no TOFU prompt). R
 ## Copy files (`cw cp`)
 
 ```sh
-cw cp notes.txt my-app:/workspace/notes.txt          # upload
-cw cp my-app:/workspace/result.txt ./result.txt      # download
+cw cp notes.txt my-app:/workspace/notes.txt          # upload a file
+cw cp my-app:/workspace/result.txt ./result.txt      # download a file
+cw cp -r ./src my-app:/workspace/src                 # upload a directory tree
+cw cp -r my-app:/workspace/out ./out                 # download a directory tree
 ```
 
-Works on both cloud sandboxes and local VMs (on local VMs, the VM path must be under `/workspace`). Large cloud uploads (> 64 MiB) upload in parts and resume automatically if interrupted.
+Works on both cloud sandboxes and local VMs (on local VMs, the VM path must be under `/workspace`). Pass `-r` (or `--recursive`) to copy directories; without `-r`, directories are refused. Large cloud uploads (> 64 MiB) upload in parts and resume automatically if interrupted, including inside recursive directory copies.
 
 ## Port forwarding
 

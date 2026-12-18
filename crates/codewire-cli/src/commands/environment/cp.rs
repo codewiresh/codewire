@@ -79,41 +79,75 @@ async fn copy(
         .expect("validated copy direction has one remote environment");
     match target {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        UnifiedEnvironmentTarget::NativeLocal(name) => match (src_remote, dst_remote) {
-            (None, Some((_environment, remote_path))) => {
-                let client = native_environment_data_client(&name).await?;
-                let client = &client;
-                transfer::upload_from_file(Path::new(&args.src), |chunks| async move {
-                    let stored = client
-                        .upload_file_stream(remote_path, chunks)
-                        .await
-                        .context("upload")?;
-                    Ok(u64::try_from(stored.size).unwrap_or(0))
-                })
-                .await?;
-                print!(
-                    "{}",
-                    format_env_cp_upload_text(&args.src, &name, remote_path)
-                );
-                Ok(())
+        UnifiedEnvironmentTarget::NativeLocal(name) => {
+            let client = native_environment_data_client(&name).await?;
+            let remote = LocalVmRemoteFs { client: &client };
+            match (src_remote, dst_remote) {
+                (None, Some((_environment, remote_path))) => {
+                    let summary = transfer::directory::copy_upload(
+                        &remote,
+                        Path::new(&args.src),
+                        &name,
+                        remote_path,
+                        args.recursive,
+                    )
+                    .await?;
+                    match summary {
+                        transfer::directory::CopySummary::File { .. } => {
+                            print!(
+                                "{}",
+                                format_env_cp_upload_text(&args.src, &name, remote_path)
+                            );
+                        }
+                        transfer::directory::CopySummary::Directory { files, bytes } => {
+                            print!(
+                                "{}",
+                                format_env_cp_upload_dir_text(
+                                    &args.src,
+                                    &name,
+                                    remote_path,
+                                    files,
+                                    bytes,
+                                )
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                (Some((_environment, remote_path)), None) => {
+                    let summary = transfer::directory::copy_download(
+                        &remote,
+                        &name,
+                        remote_path,
+                        Path::new(&args.dst),
+                        args.recursive,
+                    )
+                    .await?;
+                    match summary {
+                        transfer::directory::CopySummary::File { bytes } => {
+                            print!(
+                                "{}",
+                                format_env_cp_download_text(&name, remote_path, &args.dst, bytes)
+                            );
+                        }
+                        transfer::directory::CopySummary::Directory { files, bytes } => {
+                            print!(
+                                "{}",
+                                format_env_cp_download_dir_text(
+                                    &name,
+                                    remote_path,
+                                    &args.dst,
+                                    files,
+                                    bytes,
+                                )
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                _ => unreachable!("validated copy direction"),
             }
-            (Some((_environment, remote_path)), None) => {
-                let responses = native_environment_data_client(&name)
-                    .await?
-                    .download_file_stream(remote_path.to_owned())
-                    .await
-                    .context("download")?;
-                let written = transfer::download_to_file(Path::new(&args.dst), responses)
-                    .await
-                    .context("download")?;
-                print!(
-                    "{}",
-                    format_env_cp_download_text(&name, remote_path, &args.dst, written)
-                );
-                Ok(())
-            }
-            _ => unreachable!("validated copy direction"),
-        },
+        }
         UnifiedEnvironmentTarget::Platform(_) => {
             let env = OsEnv;
             let paths = ResolvePaths::from_env(&env)?;
@@ -129,5 +163,74 @@ async fn copy(
                 done => done,
             }
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct LocalVmRemoteFs<'a> {
+    client: &'a codewire_local_vmm::public_client::NativePublicDataClient,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl transfer::directory::RemoteFs for LocalVmRemoteFs<'_> {
+    async fn stat(&self, remote_path: &str) -> anyhow::Result<transfer::directory::RemoteStat> {
+        match self.client.stat_file(remote_path).await {
+            Ok(entry) => Ok(transfer::directory::RemoteStat::Found(entry)),
+            Err(codewire_local_vmm::public_client::NativePublicClientError::Rpc(error))
+                if error.code == ErrorCode::NotFound =>
+            {
+                Ok(transfer::directory::RemoteStat::NotFound(
+                    anyhow::Error::new(
+                        codewire_local_vmm::public_client::NativePublicClientError::Rpc(error),
+                    ),
+                ))
+            }
+            Err(codewire_local_vmm::public_client::NativePublicClientError::Rpc(error))
+                if error.code == ErrorCode::Unimplemented =>
+            {
+                Ok(transfer::directory::RemoteStat::Unsupported)
+            }
+            Err(error) => Err(anyhow::Error::new(error)),
+        }
+    }
+
+    async fn list(
+        &self,
+        remote_path: &str,
+    ) -> anyhow::Result<Vec<codewire_proto::codewire::v1::FileEntry>> {
+        self.client
+            .list_files(remote_path)
+            .await
+            .map_err(anyhow::Error::new)
+    }
+
+    async fn mkdir(&self, remote_path: &str) -> anyhow::Result<()> {
+        self.client
+            .mkdir(remote_path, true)
+            .await
+            .map_err(anyhow::Error::new)
+    }
+
+    async fn upload_file(&self, local_path: &Path, remote_path: &str) -> anyhow::Result<u64> {
+        let client = self.client;
+        transfer::upload_from_file(local_path, |chunks| async move {
+            let stored = client
+                .upload_file_stream(remote_path, chunks)
+                .await
+                .context("upload")?;
+            Ok(u64::try_from(stored.size).unwrap_or(0))
+        })
+        .await
+    }
+
+    async fn download_file(&self, remote_path: &str, local_path: &Path) -> anyhow::Result<u64> {
+        let responses = self
+            .client
+            .download_file_stream(remote_path.to_owned())
+            .await
+            .context("download")?;
+        transfer::download_to_file(local_path, responses)
+            .await
+            .context("download")
     }
 }

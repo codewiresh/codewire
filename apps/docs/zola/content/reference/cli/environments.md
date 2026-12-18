@@ -1,7 +1,7 @@
 ---
 title: Environments
 description: CLI reference for create, fork, ls, info, trust, start, stop, restart, rm, update, resize, ports, local-https, cp, checkpoint, snapshots, presets, and setup.
-updated: 2026-12-15
+updated: 2026-12-18
 weight: 2
 aliases: ["/cli/environments"]
 ---
@@ -161,11 +161,11 @@ Removes stuck local VMs and unused cached workspace images (retained for up to 2
 ## cw cp
 
 ```sh
-cw cp ./local my-app:/workspace/remote
-cw cp my-app:/workspace/remote ./local
+cw cp [-r] ./local my-app:/workspace/remote
+cw cp [-r] my-app:/workspace/remote ./local
 ```
 
-Streams files in or out (local VMs restrict guest paths to `/workspace`; cloud uploads > 64 MiB resume automatically). See [SSH, VS Code & files](@/access/ssh-and-vscode.md).
+Streams files or (with `-r` / `--recursive`) directory trees in or out (local VMs restrict guest paths to `/workspace`; cloud uploads > 64 MiB resume automatically). See [SSH, VS Code & files](@/access/ssh-and-vscode.md).
 
 ## cw checkpoint (cloud & local)
 
