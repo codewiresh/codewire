@@ -121,8 +121,12 @@ python3 -I "$repo/scripts/ci/release/kernel_builder_mirror.py" fetch --dir "$mir
   die "the kernel builder's packages could not be read from their mirror"
 runtime_container_mounts "$job_container" "$repo" "$git_common" "$source_dir" "$bc" -- "$parent" ||
   die "the build's paths cannot be mounted"
+# shellcheck source=scripts/dev/cpu-slice.sh
+. "$repo/scripts/dev/cpu-slice.sh"
+cpu_slice_docker_args
 started="$(date +%s)"
-docker run --rm --init --network none "${RUNTIME_MOUNTS[@]}" \
+docker run --rm --init --network none ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"} \
+  "${RUNTIME_MOUNTS[@]}" \
   -e MIRROR="$mirror" -e TOOLS="$tools" -e PACKAGES="$packages" \
   -e BUILD_UID="$uid" -e BUILD_GID="$gid" -e REPO="$repo" -e SOURCE="$source_dir" -e ARCH="$arch" \
   -e BC="$bc" -e OUTPUT="$output" -e JOBS="$jobs" \

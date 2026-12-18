@@ -518,10 +518,74 @@ for bad in 0 1.5 four -2; do
   [ "$(CI=true LOCAL_RUNTIME_CPUS="$bad" bash -c ". '$ROOT/scripts/dev/cpu-slice.sh'; $args" 2>/dev/null)" = 'args=' ] ||
     fail "a malformed LOCAL_RUNTIME_CPUS ($bad) reached docker"
 done
-for builder in build-runtime-cw.sh build-runtime-guest-root.sh; do
-  grep -qF 'docker run --rm --init ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"}' \
-    "$ROOT/scripts/ci/release/$builder" || fail "$builder starts its container outside the slice"
-done
+check_docker_run_cpu_slice() { # MIN_COUNT DIR... -> fails if any *.sh has `docker run` without CPU_SLICE_DOCKER_ARGS
+  local min_count="$1" dir script count=0 line_no joined start_line line stripped first_docker_line
+  shift
+  for dir in "$@"; do
+    for script in "$dir"/*.sh; do
+      [ -f "$script" ] || continue
+      line_no=0
+      joined=""
+      start_line=0
+      first_docker_line=0
+      while IFS= read -r line || [ -n "$line" ]; do
+        line_no=$((line_no + 1))
+        if [ -z "$joined" ]; then
+          stripped="${line#"${line%%[![:space:]]*}"}"
+          case "$stripped" in
+            ''|'#'*) continue ;;
+          esac
+          start_line=$line_no
+          joined="$line"
+        else
+          joined="$joined $line"
+        fi
+        if [[ "$joined" == *\\ ]]; then
+          joined="${joined%\\}"
+          continue
+        fi
+        if [[ "$joined" =~ (^|[[:space:]\;\&\|\(])docker[[:space:]]+run([[:space:]]|$) ]]; then
+          count=$((count + 1))
+          [ "$first_docker_line" -ne 0 ] || first_docker_line=$start_line
+          # shellcheck disable=SC2016 # literal parameter expansion in script source
+          case "$joined" in
+            *'${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"}'*) ;;
+            *)
+              echo "${script#"$ROOT/"}:$start_line starts a container outside the slice" >&2
+              return 1
+              ;;
+          esac
+        fi
+        joined=""
+      done < "$script"
+      if [ "$first_docker_line" -ne 0 ]; then
+        if ! grep -qF 'scripts/dev/cpu-slice.sh' "$script" || ! grep -qw 'cpu_slice_docker_args' "$script"; then
+          echo "${script#"$ROOT/"}:$first_docker_line uses CPU_SLICE_DOCKER_ARGS without cpu_slice_docker_args" >&2
+          return 1
+        fi
+      fi
+    done
+  done
+  [ "$count" -ge "$min_count" ] || {
+    echo "expected at least $min_count docker run invocations across $*, found $count" >&2
+    return 1
+  }
+}
+check_docker_run_cpu_slice 8 "$ROOT/scripts/ci/release" "$ROOT/scripts/ci/local" ||
+  fail 'a script under scripts/ci/release or scripts/ci/local starts a container outside the slice'
+mkdir -p "$TMP/bad-docker-run"
+cat > "$TMP/bad-docker-run/escapes.sh" <<'EOF'
+#!/usr/bin/env bash
+docker run --rm --init alpine true
+EOF
+bad_out=""
+if bad_out="$(check_docker_run_cpu_slice 1 "$TMP/bad-docker-run" 2>&1)"; then
+  fail 'check_docker_run_cpu_slice accepted a docker run without CPU_SLICE_DOCKER_ARGS'
+fi
+case "$bad_out" in
+  *'escapes.sh:2 starts a container outside the slice'*) ;;
+  *) fail "unexpected refusal from check_docker_run_cpu_slice: $bad_out" ;;
+esac
 grep -qx '  cpu_slice_enter build-local-runtime' "$ROOT/scripts/ci/release/build-local-runtime.sh" ||
   fail 'build-local-runtime.sh no longer enters the slice'
 
@@ -537,8 +601,6 @@ ln -s "$ROOT/scripts/dev/workstation-cpu.sh" "$TMP/slot-bin/codewire-cpu"
 [ "$(slot_probe 'CODEWIRE_CPU_SLOT=2; ')" = 'prefix=' ] || fail 'a command inside a slot would wait for a second one'
 [ "$(CI=true PATH="$TMP/slot-bin:/usr/bin:/bin" bash -c ". '$ROOT/scripts/dev/cpu-slice.sh'; $slot_prefix")" = 'prefix=' ] ||
   fail 'a CI job would wait for a workstation build slot'
-grep -qF '"${docker_memory[@]}" ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"}' "$ROOT/scripts/ci/local/run-family.sh" ||
-  fail 'run-family.sh starts its step containers outside the slice'
 
 # The slots themselves: a job holds one for its command and no longer, a job
 # past the last slot waits and names the holders, and a freed slot runs it.
