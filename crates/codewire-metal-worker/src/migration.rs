@@ -16,7 +16,7 @@ use std::net::Ipv4Addr;
 
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
-use rand::rngs::OsRng;
+use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -108,8 +108,9 @@ impl std::fmt::Debug for EpochAuthority {
 impl EpochAuthority {
     /// Generate a fresh random Ed25519 epoch signing key using the OS CSPRNG.
     pub fn generate() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
-        Self { signing_key }
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        Self::from_seed(seed)
     }
 
     /// Construct an authority from a 32-byte Ed25519 seed (for deterministic
