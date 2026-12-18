@@ -1,8 +1,10 @@
-"""Static PostgreSQL migration and org-deletion FK integrity check (#6990).
+"""Static PostgreSQL migration, locking-DDL, and org-deletion FK integrity check (#6990, #8178).
 
 Catches migration numbering gaps/duplicates, mismatched migrate.rs SHA-384
-checksums, and newly introduced foreign keys referencing organizations,
-environment_presets, or environments that are missing from
+checksums, blocking DDL (non-CONCURRENTLY CREATE INDEX and non-NOT VALID
+ADD CONSTRAINT ... CHECK) on hot tables in new migrations (> 0138), and newly
+introduced foreign keys referencing organizations, environment_presets, or
+environments that are missing from
 crates/codewire-server-core/tests/org_deletion_lifecycle.rs — in <0.5 s without
 starting PostgreSQL.
 """
@@ -20,11 +22,18 @@ MIGRATE_RS = Path("crates/codewire-server-core/src/migrate.rs")
 ORG_DELETION_TEST = Path("crates/codewire-server-core/tests/org_deletion_lifecycle.rs")
 GUARDED_TARGETS = ("organizations", "environment_presets", "environments")
 
+# Hot tables where blocking DDL (CREATE INDEX without CONCURRENTLY, or
+# ALTER TABLE ADD [CONSTRAINT] CHECK without NOT VALID) can trigger a
+# lock-queue stampede during rollout (#8178). Applied migrations <= 0138 are
+# immutable and grandfathered; all new migrations (> 0138) must comply.
+HOT_TABLES = frozenset(("environments", "warm_pool_slots", "audit_logs", "organizations"))
+LOCKING_DDL_MIN_VERSION = 139
+
 FILENAME_RE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
 CONST_RE = re.compile(r'const\s+(APPLIED_[A-Z0-9_]+_CHECKSUM)\s*:\s*&str\s*=\s*"([0-9a-f]{96})"\s*;')
 ENTRY_RE = re.compile(r"\(\s*(\d+)\s*,\s*(APPLIED_[A-Z0-9_]+_CHECKSUM)\s*\)")
 
-# SQL statement parsers for static FK extraction.
+# SQL statement parsers for static FK extraction and locking-DDL linting.
 SQL_COMMENT_LINE_RE = re.compile(r"--[^\n]*")
 SQL_COMMENT_BLOCK_RE = re.compile(r"/\*.*?\*/", re.S)
 CREATE_TABLE_RE = re.compile(
@@ -33,6 +42,26 @@ CREATE_TABLE_RE = re.compile(
 )
 ALTER_TABLE_RE = re.compile(
     r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:public\.)?([a-z_][a-z0-9_]*)\b",
+    re.I,
+)
+ALTER_TABLE_HOT_RE = re.compile(
+    r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?"
+    r'(?:(?:"?public"?\.)?(?:(?P<table>[a-z_][a-z0-9_]*)|"(?P<qtable>[^"]+)"))'
+    r'(?![a-z0-9_"])',
+    re.I,
+)
+ADD_CHECK_RE = re.compile(
+    r'\bADD\s+(?:CONSTRAINT\s+(?:[a-z_][a-z0-9_]*|"[^"]+")\s+)?CHECK\s*\(',
+    re.I,
+)
+NOT_VALID_RE = re.compile(r"^\s*(?:NO\s+INHERIT\s+)?NOT\s+VALID\b", re.I)
+CREATE_INDEX_RE = re.compile(
+    r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?P<concurrently>CONCURRENTLY\s+)?"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?"
+    r'(?:(?:[a-z_][a-z0-9_]*|"[^"]+")\s+)?'
+    r"ON\s+(?:ONLY\s+)?"
+    r'(?:(?:"?public"?\.)?(?:(?P<table>[a-z_][a-z0-9_]*)|"(?P<qtable>[^"]+)"))'
+    r'(?![a-z0-9_"])',
     re.I,
 )
 DROP_TABLE_RE = re.compile(
@@ -51,6 +80,60 @@ REF_RE = re.compile(
 def _strip_sql_comments(sql: str) -> str:
     sql = SQL_COMMENT_BLOCK_RE.sub(" ", sql)
     return SQL_COMMENT_LINE_RE.sub("", sql)
+
+
+def _strip_sql_comments_and_dollar_quotes(sql: str) -> str:
+    clean = _strip_sql_comments(sql)
+    # Remove dollar-quoted function bodies so SQL inside functions doesn't look like DDL.
+    return re.sub(r"\$[a-zA-Z0-9_]*\$.*?\$[a-zA-Z0-9_]*\$", "''", clean, flags=re.S)
+
+
+def check_locking_ddl(
+    migration_files: list[tuple[int, str, bytes]],
+    *,
+    min_version: int = LOCKING_DDL_MIN_VERSION,
+) -> list[str]:
+    """Flag blocking DDL on hot tables in migrations with version >= min_version."""
+    failures: list[str] = []
+    for ver, name, raw in migration_files:
+        if ver < min_version:
+            continue
+        clean = _strip_sql_comments_and_dollar_quotes(raw.decode("utf-8"))
+        for stmt in clean.split(";"):
+            stmt_s = stmt.strip()
+            if not stmt_s:
+                continue
+            m_index = CREATE_INDEX_RE.search(stmt_s)
+            if m_index:
+                table = (m_index.group("table") or m_index.group("qtable") or "").lower()
+                if table in HOT_TABLES and not m_index.group("concurrently"):
+                    failures.append(
+                        f"migration-integrity: {name}: CREATE INDEX on hot table {table} "
+                        "must use CONCURRENTLY (with `-- no-transaction` if needed) to avoid "
+                        "blocking writes during rollout"
+                    )
+                continue
+            m_alter = ALTER_TABLE_HOT_RE.search(stmt_s)
+            if m_alter:
+                table = (m_alter.group("table") or m_alter.group("qtable") or "").lower()
+                if table not in HOT_TABLES:
+                    continue
+                rest = stmt_s[m_alter.end() :]
+                pos = 0
+                while True:
+                    m_check = ADD_CHECK_RE.search(rest, pos)
+                    if not m_check:
+                        break
+                    _body, after_close = _extract_balanced_parens(rest, m_check.end() - 1)
+                    tail = rest[after_close:]
+                    if not NOT_VALID_RE.match(tail):
+                        failures.append(
+                            f"migration-integrity: {name}: ALTER TABLE {table} ADD CONSTRAINT ... CHECK "
+                            "must use NOT VALID (followed by VALIDATE CONSTRAINT in a separate statement) "
+                            "to avoid a full-table ACCESS EXCLUSIVE validation lock"
+                        )
+                    pos = after_close
+    return failures
 
 
 def _norm_delete_action(raw: str | None) -> str:
@@ -88,9 +171,7 @@ def extract_sql_fks(migration_files: list[tuple[int, str, bytes]]) -> dict[str, 
     # Map target -> table -> set(actions)
     refs: dict[str, dict[str, set[str]]] = {t: {} for t in GUARDED_TARGETS}
     for _ver, _name, raw in migration_files:
-        clean = _strip_sql_comments(raw.decode("utf-8"))
-        # Remove dollar-quoted function bodies so SQL inside functions doesn't look like DDL.
-        clean = re.sub(r"\$[a-zA-Z0-9_]*\$.*?\$[a-zA-Z0-9_]*\$", "''", clean, flags=re.S)
+        clean = _strip_sql_comments_and_dollar_quotes(raw.decode("utf-8"))
         for stmt in clean.split(";"):
             stmt_s = stmt.strip()
             if not stmt_s:
@@ -223,6 +304,8 @@ def validate_tree(root: Path) -> list[str]:
     if extra_pins:
         failures.append(f"migration-integrity: {MIGRATE_RS} pins non-existent migrations: {extra_pins}")
 
+    failures.extend(check_locking_ddl(files))
+
     if org_test_path.is_file():
         guard_sets = parse_org_deletion_guard(org_test_path.read_text(encoding="utf-8"))
         sql_fks = extract_sql_fks(files)
@@ -308,6 +391,96 @@ def self_test() -> list[str]:
         dup_fail = validate_tree(root)
         if not any("duplicate migration version 0002" in msg for msg in dup_fail):
             failures.append(f"self-test: duplicate migration version was not caught: {dup_fail}")
+
+    # 4. Locking DDL lint on hot tables for new migrations (>= LOCKING_DDL_MIN_VERSION).
+    grandfathered = [
+        (
+            LOCKING_DDL_MIN_VERSION - 1,
+            "0138_grandfathered.sql",
+            (
+                "CREATE INDEX idx_env_old ON public.environments (org_id);\n"
+                "ALTER TABLE public.environments ADD CONSTRAINT old_chk CHECK (org_id <> '');\n"
+            ).encode("utf-8"),
+        )
+    ]
+    gf_failures = check_locking_ddl(grandfathered)
+    if gf_failures:
+        failures.append(f"self-test: grandfathered migration should not be flagged: {gf_failures}")
+
+    safe_new = [
+        (
+            LOCKING_DDL_MIN_VERSION,
+            "0139_safe_ddl.sql",
+            (
+                "-- no-transaction\n"
+                "-- CREATE INDEX idx_commented ON public.environments (org_id);\n"
+                "/* ALTER TABLE public.organizations ADD CONSTRAINT c CHECK (true); */\n"
+                "CREATE INDEX CONCURRENTLY idx_env_safe ON public.environments (org_id);\n"
+                "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_wps_safe\n"
+                "    ON ONLY public.warm_pool_slots (shape);\n"
+                "CREATE INDEX idx_non_hot ON public.environments_archive (org_id);\n"
+                "ALTER TABLE ONLY public.environments\n"
+                "    DROP CONSTRAINT IF EXISTS env_state_check,\n"
+                "    ADD CONSTRAINT env_state_check CHECK (state IN ('ready', 'stopped')) NOT VALID;\n"
+                "ALTER TABLE public.environments VALIDATE CONSTRAINT env_state_check;\n"
+                "ALTER TABLE public.organizations\n"
+                "    ADD CONSTRAINT org_name_chk CHECK (char_length(name) > 0) NO INHERIT NOT VALID;\n"
+                "CREATE FUNCTION public.fn_ignored() RETURNS void LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n"
+                "    EXECUTE 'CREATE INDEX idx_in_fn ON public.audit_logs (id)';\n"
+                "END;\n"
+                "$$;\n"
+            ).encode("utf-8"),
+        )
+    ]
+    safe_failures = check_locking_ddl(safe_new)
+    if safe_failures:
+        failures.append(f"self-test: safe non-blocking DDL was falsely flagged: {safe_failures}")
+
+    for table in sorted(HOT_TABLES):
+        blocking_idx = [
+            (
+                LOCKING_DDL_MIN_VERSION,
+                f"0139_blocking_idx_{table}.sql",
+                f"CREATE INDEX IF NOT EXISTS idx_{table}_bad ON public.{table} (id);\n".encode("utf-8"),
+            )
+        ]
+        idx_failures = check_locking_ddl(blocking_idx)
+        if not any("CONCURRENTLY" in msg and table in msg for msg in idx_failures):
+            failures.append(
+                f"self-test: non-CONCURRENTLY CREATE INDEX on {table} was not caught: {idx_failures}"
+            )
+
+        blocking_check = [
+            (
+                LOCKING_DDL_MIN_VERSION,
+                f"0139_blocking_check_{table}.sql",
+                (
+                    f"ALTER TABLE ONLY public.{table}\n"
+                    f"    DROP CONSTRAINT IF EXISTS {table}_old_chk,\n"
+                    f"    ADD CONSTRAINT {table}_new_chk CHECK (id IS NOT NULL AND (id <> ''));\n"
+                ).encode("utf-8"),
+            )
+        ]
+        chk_failures = check_locking_ddl(blocking_check)
+        if not any("NOT VALID" in msg and table in msg for msg in chk_failures):
+            failures.append(
+                f"self-test: non-NOT VALID ADD CONSTRAINT CHECK on {table} was not caught: {chk_failures}"
+            )
+
+    unnamed_check = [
+        (
+            LOCKING_DDL_MIN_VERSION,
+            "0139_unnamed_check.sql",
+            b'ALTER TABLE "organizations" ADD CHECK (id <> \'\');\n',
+        )
+    ]
+    unnamed_failures = check_locking_ddl(unnamed_check)
+    if not any("NOT VALID" in msg and "organizations" in msg for msg in unnamed_failures):
+        failures.append(
+            f"self-test: unnamed ADD CHECK without NOT VALID was not caught: {unnamed_failures}"
+        )
+
     return failures
 
 

@@ -1,10 +1,36 @@
 //! Standard SQLx migration entrypoint shared by the Rust services.
 
+use std::time::Duration;
+
 use anyhow::Context;
 use sqlx::migrate::Migrator;
 use sqlx::{Connection, PgConnection};
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// Maximum time startup migrations wait on any PostgreSQL lock before failing
+/// fast, preventing queued DDL from blocking live service traffic behind it.
+pub const MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn migration_lock_timeout_sql(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 && timeout.as_secs() > 0 {
+        format!("SET lock_timeout = '{}s'", timeout.as_secs())
+    } else {
+        let millis = timeout.as_millis().max(1);
+        format!("SET lock_timeout = '{millis}ms'")
+    }
+}
+
+async fn set_migration_lock_timeout(
+    connection: &mut PgConnection,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(migration_lock_timeout_sql(timeout)))
+        .execute(connection)
+        .await
+        .context("set PostgreSQL lock_timeout for SQLx database migrations")?;
+    Ok(())
+}
 
 /// Return the single embedded application-schema migration history.
 ///
@@ -20,9 +46,17 @@ pub fn application_migrator() -> &'static Migrator {
 /// state, and transaction boundaries. Keep this function as a thin entrypoint;
 /// schema inference and migration-ledger repair do not belong in services.
 pub async fn ensure_schema(database_url: &str) -> anyhow::Result<()> {
+    ensure_schema_with_lock_timeout(database_url, MIGRATION_LOCK_TIMEOUT).await
+}
+
+async fn ensure_schema_with_lock_timeout(
+    database_url: &str,
+    lock_timeout: Duration,
+) -> anyhow::Result<()> {
     let mut connection = PgConnection::connect(database_url)
         .await
         .context("connect for SQLx database migrations")?;
+    set_migration_lock_timeout(&mut connection, lock_timeout).await?;
     application_migrator()
         .run(&mut connection)
         .await
@@ -160,7 +194,6 @@ mod tests {
     mod user_preferred_locale;
     mod workspace_binding;
     mod workspace_binding_live_hotsync;
-    use std::time::Duration;
 
     use sha2::{Digest, Sha384};
     use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -1996,6 +2029,81 @@ mod tests {
                 .await
                 .expect_err("dirty migration ledger must fail closed");
             anyhow::ensure!(format!("{error:#}").contains("partially applied"));
+            anyhow::Ok(())
+        }
+        .await;
+        let cleanup = test_db.drop().await;
+        result.and(cleanup)
+    }
+
+    #[test]
+    fn migration_lock_timeout_defaults_to_five_seconds() {
+        assert_eq!(MIGRATION_LOCK_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(
+            migration_lock_timeout_sql(MIGRATION_LOCK_TIMEOUT),
+            "SET lock_timeout = '5s'"
+        );
+        assert_eq!(
+            migration_lock_timeout_sql(Duration::from_millis(200)),
+            "SET lock_timeout = '200ms'"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn migration_session_sets_lock_timeout_and_fails_fast_when_blocked() -> anyhow::Result<()>
+    {
+        let admin_url = std::env::var("TEST_DATABASE_URL")
+            .context("TEST_DATABASE_URL is required for migration tests")?;
+        let test_db = TestDatabase::create(&admin_url).await?;
+        let result = async {
+            ensure_schema(&test_db.url).await?;
+
+            let mut conn = PgConnection::connect(&test_db.url).await?;
+            set_migration_lock_timeout(&mut conn, MIGRATION_LOCK_TIMEOUT).await?;
+            let configured: String = sqlx::query_scalar("SHOW lock_timeout")
+                .fetch_one(&mut conn)
+                .await?;
+            anyhow::ensure!(
+                configured == "5s",
+                "expected migration session lock_timeout = 5s, got {configured}"
+            );
+            conn.close().await?;
+
+            let pool = PgPoolOptions::new()
+                .max_connections(2)
+                .connect(&test_db.url)
+                .await?;
+            let mut blocker = pool.begin().await?;
+            sqlx::query("LOCK TABLE _sqlx_migrations IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *blocker)
+                .await?;
+
+            let started = std::time::Instant::now();
+            let err = ensure_schema_with_lock_timeout(&test_db.url, Duration::from_millis(200))
+                .await
+                .expect_err("blocked migration must fail fast on lock_timeout");
+            let elapsed = started.elapsed();
+            anyhow::ensure!(
+                elapsed < Duration::from_secs(3),
+                "blocked migration took too long to fail: {elapsed:?}"
+            );
+            let has_lock_timeout_code = err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<sqlx::Error>()
+                    .and_then(|db_err| db_err.as_database_error())
+                    .and_then(|db_err| db_err.code())
+                    .is_some_and(|code| code == "55P03")
+            });
+            anyhow::ensure!(
+                has_lock_timeout_code || format!("{err:#}").contains("lock timeout"),
+                "expected PostgreSQL lock_timeout error (55P03), got: {err:#}"
+            );
+
+            blocker.rollback().await?;
+            pool.close().await;
+
+            ensure_schema(&test_db.url).await?;
             anyhow::Ok(())
         }
         .await;
