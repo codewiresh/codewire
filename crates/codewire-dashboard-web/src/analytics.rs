@@ -83,8 +83,15 @@ pub(crate) fn mark_ad_click_captured() {
 
 /// The public site's pages, whose path and title say nothing about an
 /// account; the docs and the Go module page are under these prefixes.
-const PUBLIC_PAGES: [&str; 7] = [
-    "/", "/pricing", "/about", "/contact", "/privacy", "/terms", "/updates",
+const PUBLIC_PAGES: [&str; 8] = [
+    "/",
+    "/pricing",
+    "/clusters",
+    "/about",
+    "/contact",
+    "/privacy",
+    "/terms",
+    "/updates",
 ];
 const PUBLIC_PREFIXES: [&str; 2] = ["/docs", "/sdk-go"];
 

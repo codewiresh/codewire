@@ -19,7 +19,7 @@ type Pending = Partial<Record<`${Viewport} ${Check}`, number>>;
 const pending: Record<string, Pending> = {};
 
 // The public site (home.html, pricing.html, pricing-unavailable.html, privacy.html, terms.html, updates.html, updates-unavailable.html) uses public.css's own scale: it keeps an 11px text floor, not the console type and radius scale.
-const ownScale = new Set(["home.html", "pricing.html", "pricing-unavailable.html", "privacy.html", "terms.html", "updates.html", "updates-unavailable.html"]);
+const ownScale = new Set(["home.html", "pricing.html", "pricing-unavailable.html", "clusters.html", "privacy.html", "terms.html", "updates.html", "updates-unavailable.html"]);
 
 const fixtureDirectory = new URL("../../../packages/codewire-design/reference/fixtures/", import.meta.url);
 // Whole pages only. A fragment such as terminal-ports.html has no stylesheets of
@@ -894,11 +894,14 @@ test("homepage animations load on scroll and recover from WebGL context loss", {
   // page so software WebGL frames do not stall repeated CDP round trips.
   const results = await page.evaluate(async () => {
     const nextFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
-    const waitUntil = async <T>(read: () => T, check: (v: T) => boolean, maxMs = 4000): Promise<T> => {
+    const waitUntil = async <T>(read: () => T, check: (v: T) => boolean, maxMs = 4000, minFrames = 4): Promise<T> => {
       const deadline = performance.now() + maxMs;
+      const hardDeadline = performance.now() + Math.max(maxMs, 12000);
+      let frames = 0;
       let val = read();
-      while (!check(val) && performance.now() < deadline) {
+      while (!check(val) && performance.now() < hardDeadline && (frames < minFrames || performance.now() < deadline)) {
         await nextFrame();
+        frames += 1;
         val = read();
       }
       return val;
@@ -1224,5 +1227,64 @@ test("Admin Account Access contains its table at phone width and formats Created
   }
   for (const text of layout.allTimeTexts) {
     expect(text, "no raw ISO timestamps in table cells").not.toMatch(/T\d{2}:\d{2}/);
+  }
+});
+
+// Journey: docs/journeys/public-controls.md ("Inspect the Production & Custom Infrastructure section (#infrastructure) on the homepage").
+test("Homepage Production & Custom Infrastructure section aligns 4-across on desktop and stacks cleanly on phones", { tag: "@mobile" }, async ({ page, isMobile }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system for fixture checks");
+  await page.goto(`${origin}/reference/fixtures/home.html`);
+  const section = page.locator("#infrastructure");
+  await section.scrollIntoViewIfNeeded();
+  await expect(section.getByRole("heading", { level: 2, name: "From dedicated CPUs and 25 Gbps cloud to managed on-premises clusters." })).toBeVisible();
+  const demo = section.getByRole("link", { name: "Book a demo" });
+  const talk = section.getByRole("link", { name: "Talk to engineering" });
+  await expect(demo).toHaveAttribute("href", "https://cal.com/noel-jackson-m0boi4/codewire-demo");
+  await expect(demo).toHaveAttribute("data-demo-trigger", "");
+  await expect(talk).toHaveAttribute("href", "mailto:hello@codewire.sh");
+
+  if (!isMobile) {
+    const talkRestBg = await talk.evaluate((el) => getComputedStyle(el).backgroundColor);
+    await talk.hover();
+    await expect.poll(() => talk.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe(talkRestBg);
+  }
+
+  const geometry = await section.evaluate((sec) => {
+    const lead = sec.querySelector(".infra-lead")!.getBoundingClientRect();
+    const cards = [...sec.querySelectorAll(".infra-card")].map((el) => el.getBoundingClientRect());
+    const pills = [...sec.querySelectorAll(".pill")].map((el) => ({
+      height: el.getBoundingClientRect().height,
+      radius: parseFloat(getComputedStyle(el).borderTopLeftRadius),
+    }));
+    return {
+      innerWidth: window.innerWidth,
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      lead: { left: lead.left, right: lead.right },
+      cards: cards.map((r) => ({ top: r.top, height: r.height, left: r.left, right: r.right })),
+      pills,
+    };
+  });
+
+  expect(geometry.docOverflow, "page does not scroll sideways").toBeLessThanOrEqual(0);
+  expect(geometry.cards).toHaveLength(4);
+  for (const pill of geometry.pills) {
+    expect(pill.radius, "pill end-caps stay fully rounded").toBeGreaterThanOrEqual(pill.height / 2 - 1);
+  }
+  if (geometry.innerWidth >= 1025) {
+    for (const card of geometry.cards) {
+      expect(Math.abs(card.top - geometry.cards[0].top), "desktop cards share one top edge").toBeLessThanOrEqual(1);
+      expect(Math.abs(card.height - geometry.cards[0].height), "desktop cards share equal height").toBeLessThanOrEqual(1);
+    }
+    expect(Math.abs(geometry.cards[0].left - geometry.lead.left), "first card aligns with lead left edge").toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.cards[3].right - geometry.lead.right), "fourth card aligns with lead right edge").toBeLessThanOrEqual(1);
+  } else if (geometry.innerWidth <= 560) {
+    for (let i = 0; i < geometry.cards.length; i += 1) {
+      expect(Math.abs(geometry.cards[i].left - geometry.lead.left), "mobile card aligns with lead left edge").toBeLessThanOrEqual(1);
+      expect(Math.abs(geometry.cards[i].right - geometry.lead.right), "mobile card aligns with lead right edge").toBeLessThanOrEqual(1);
+      if (i > 0) {
+        expect(geometry.cards[i].top, "mobile cards stack vertically").toBeGreaterThan(geometry.cards[i - 1].top);
+      }
+    }
   }
 });

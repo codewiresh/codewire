@@ -37,6 +37,15 @@ impl PricingTemplate {
 }
 
 #[derive(Template)]
+#[template(path = "clusters.html")]
+pub(crate) struct ClustersTemplate {
+    /// Where this deployment is served, for the share tags' absolute URLs.
+    pub(crate) public_origin: String,
+    pub(crate) i18n: crate::i18n::I18n,
+    pub(crate) csrf_token: crate::view::PageCsrfToken,
+}
+
+#[derive(Template)]
 #[template(path = "privacy.html")]
 pub(crate) struct PrivacyTemplate {
     /// Where this deployment is served, for the share tags' absolute URLs.

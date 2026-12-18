@@ -38,6 +38,7 @@
   <nav class="nav-links" aria-label="Main">
     <a href="/docs">{{ i18n.t("nav.docs") }}</a>
     <a href="/pricing" aria-current="page">{{ i18n.t("nav.pricing") }}</a>
+    <a href="/clusters">{{ i18n.t("nav.clusters") }}</a>
     <a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-header">{{ i18n.t("public.book_a_demo") }}</a>
     <a href="/login">{{ i18n.t("public.log_in") }}</a>
   </nav>
@@ -72,6 +73,7 @@
   <ul>
     <li><a href="/docs">{{ i18n.t("nav.docs") }}</a></li>
     <li><a href="/pricing" aria-current="page">{{ i18n.t("nav.pricing") }}</a></li>
+    <li><a href="/clusters">{{ i18n.t("nav.clusters") }}</a></li>
     <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-menu">{{ i18n.t("public.book_a_demo") }}</a></li>
     <li><a href="/login">{{ i18n.t("public.log_in") }}</a></li>
     <li><a class="signup" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-menu">{{ i18n.t("common.get_started") }}</a></li>
@@ -87,8 +89,9 @@
       <p class="pricing-hero-lead"><strong>{{ i18n.t("pricing.hero.lead_strong") }}</strong> {{ i18n.t("pricing.hero.lead_body") }}</p>
       <div class="pill-row">
         <a class="pill pill--primary" href="#plans">{{ i18n.t("pricing.hero.view_plans") }}</a>
-        <a class="pill pill--secondary" href="#compare">{{ i18n.t("pricing.hero.compare_plans") }}</a>
         <a class="pill pill--secondary" href="#estimate">{{ i18n.t("pricing.hero.calculator") }}</a>
+        <a class="pill pill--secondary" href="/clusters">{{ i18n.t("pricing.hero.managed_clusters") }}</a>
+        <a class="pill pill--secondary" href="#compare">{{ i18n.t("pricing.hero.compare_plans") }}</a>
       </div>
     </div>
 
@@ -256,216 +259,9 @@
         </ul>
       </li>
     </ul>
-
-    <article class="tile tile--light pricing-plan-wide" aria-labelledby="plan-custom-title">
-      <div class="pricing-plan-intro">
-        <header class="pricing-plan-head">
-          <h3 id="plan-custom-title">{{ i18n.t("pricing.custom.title") }}</h3>
-          <p class="pricing-plan-price">{{ i18n.t("pricing.custom.price") }}</p>
-        </header>
-        <p class="pricing-plan-copy">{{ i18n.t("pricing.custom.copy") }}</p>
-        <div class="pill-row">
-          <a class="pill pill--primary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-custom">{{ i18n.t("public.book_a_demo") }}<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
-          <a class="pill pill--secondary" href="mailto:hello@codewire.sh" data-umami-event="cta-plan-select" data-umami-event-plan="custom">{{ i18n.t("pricing.custom.email") }}</a>
-        </div>
-      </div>
-      <ul class="pricing-feats">
-        <li>{{ i18n.t("pricing.custom.f1") }}</li>
-        <li>{{ i18n.t("pricing.custom.f2") }}</li>
-        <li>{{ i18n.t("pricing.custom.f3") }}</li>
-        <li>{{ i18n.t("pricing.custom.f4") }}</li>
-        <li>{{ i18n.t("pricing.custom.f5") }}</li>
-        <li>{{ i18n.t("pricing.custom.f6") }}</li>
-        <li>{{ i18n.t("pricing.shared.zero_data_retention") }}</li>
-      </ul>
-    </article>
   </section>
 
-  <section class="tile tile--light pricing-compare-tile" id="compare" data-st="2" data-st-key="safety" aria-labelledby="compare-title">
-    <div class="pricing-compare-head">
-      <div class="statement-block">
-        <h2 class="statement statement--lg" id="compare-title">{{ i18n.t("pricing.compare.title") }}</h2>
-        <p class="statement-sub">{{ i18n.t("pricing.compare.sub") }}</p>
-      </div>
-    </div>
-
-    <div class="pricing-compare-wrap">
-      <table class="pricing-compare-table">
-        <thead>
-          <tr>
-            <th scope="col">Feature</th>
-            <th scope="col">Local<span>Free forever</span></th>
-            <th scope="col">Pay as you go<span>$0 / mo</span></th>
-            <th scope="col">Pro<span>$40 / mo</span></th>
-            <th scope="col" class="is-featured">Max<span>$100 / mo</span></th>
-            <th scope="col">Ultra<span>$500 / mo</span></th>
-            <th scope="col">Custom<span>Talk to us</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr class="pricing-compare-group">
-            <th scope="colgroup" colspan="7">Security &amp; isolation <span class="pricing-compare-group-badge">Every plan</span></th>
-          </tr>
-          <tr>
-            <th scope="row">Credentials + Secrets Proxy<small>API keys and tokens stay outside the VM</small></th>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-          </tr>
-          <tr>
-            <th scope="row">Network Egress Controls<small>Per-sandbox domain and port allowlists</small></th>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-          </tr>
-          <tr>
-            <th scope="row">Dedicated Linux VM &amp; kernel<small>Full KVM / Apple Virtualization with Docker and systemd</small></th>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-          </tr>
-          <tr>
-            <th scope="row">{{ i18n.t("pricing.shared.zero_data_retention") }}<small>Workspace contents are never retained after deletion or used for training</small></th>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-          </tr>
-          <tr>
-            <th scope="row">SSO &amp; audit logs</th>
-            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
-            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
-            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
-            <td class="is-featured"><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
-            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-          </tr>
-
-          <tr class="pricing-compare-group">
-            <th scope="colgroup" colspan="7">Compute &amp; limits</th>
-          </tr>
-          <tr>
-            <th scope="row">Included monthly compute</th>
-            <td>Your machine</td>
-            <td>Per-second billing</td>
-            <td>$100 / mo</td>
-            <td class="is-featured">$250 / mo</td>
-            <td>$1,250 / mo</td>
-            <td>Volume pricing</td>
-          </tr>
-          <tr>
-            <th scope="row">Concurrent sandboxes</th>
-            <td>Unlimited</td>
-            <td>{{ payg_limits.sandboxes_table_cell() }}</td>
-            <td>{{ pro_limits.sandboxes_table_cell() }}</td>
-            <td class="is-featured">{{ max_limits.sandboxes_table_cell() }}</td>
-            <td>{{ ultra_limits.sandboxes_table_cell() }}</td>
-            <td>Unlimited</td>
-          </tr>
-          <tr>
-            <th scope="row">Sandbox creation rate<small>Per-minute burst and hourly cap</small></th>
-            <td>Unlimited</td>
-            <td>{{ payg_limits.create_rate_table_cell() }}</td>
-            <td>{{ pro_limits.create_rate_table_cell() }}</td>
-            <td class="is-featured">{{ max_limits.create_rate_table_cell() }}</td>
-            <td>{{ ultra_limits.create_rate_table_cell() }}</td>
-            <td>Custom</td>
-          </tr>
-          <tr>
-            <th scope="row">Sandbox start rate<small>Starting stopped sandboxes</small></th>
-            <td>Unlimited</td>
-            <td>{{ payg_limits.start_rate_table_cell() }}</td>
-            <td>{{ pro_limits.start_rate_table_cell() }}</td>
-            <td class="is-featured">{{ max_limits.start_rate_table_cell() }}</td>
-            <td>{{ ultra_limits.start_rate_table_cell() }}</td>
-            <td>Custom</td>
-          </tr>
-          <tr>
-            <th scope="row">Max machine size</th>
-            <td>Host hardware</td>
-            <td>{{ payg_limits.machine_table_cell() }}</td>
-            <td>{{ pro_limits.machine_table_cell() }}</td>
-            <td class="is-featured">{{ max_limits.machine_table_cell() }}</td>
-            <td>{{ ultra_limits.machine_table_cell() }}</td>
-            <td>32 vCPU · 128 GB+</td>
-          </tr>
-          <tr>
-            <th scope="row">Teammates</th>
-            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not applicable</span></td>
-            <td>{{ payg_limits.teammates_table_cell() }}</td>
-            <td>{{ pro_limits.teammates_table_cell() }}</td>
-            <td class="is-featured">{{ max_limits.teammates_table_cell() }}</td>
-            <td>{{ ultra_limits.teammates_table_cell() }}</td>
-            <td>Unlimited</td>
-          </tr>
-
-          <tr class="pricing-compare-group">
-            <th scope="colgroup" colspan="7">Platform &amp; deployment</th>
-          </tr>
-          <tr>
-            <th scope="row">CLI, SDKs &amp; agent integrations<small>Python, TypeScript, Go, Rust, Claude, Codex, Cursor, and more</small></th>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-          </tr>
-          <tr>
-            <th scope="row">Live forks, suspend &amp; hibernate</th>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-          </tr>
-          <tr>
-            <th scope="row">Instant HTTPS preview URLs</th>
-            <td>Local ports</td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
-          </tr>
-          <tr>
-            <th scope="row">Deployment &amp; residency</th>
-            <td>Your machine</td>
-            <td>EU cloud (AMS / FRA)</td>
-            <td>EU cloud (AMS / FRA)</td>
-            <td class="is-featured">EU cloud (AMS / FRA)</td>
-            <td>EU cloud (AMS / FRA)</td>
-            <td>EU &amp; US or self-hosted</td>
-          </tr>
-        </tbody>
-        <tfoot>
-          <tr>
-            <td></td>
-            <td><a class="pill pill--secondary" href="#plans">Install CLI</a></td>
-            <td><a class="pill pill--secondary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">Start PAYG</a></td>
-            <td><a class="pill pill--secondary" href="/signup?plan=pro" data-umami-event="cta-plan-select" data-umami-event-plan="pro">Choose Pro</a></td>
-            <td class="is-featured"><a class="pill pill--primary" href="/signup?plan=max" data-umami-event="cta-plan-select" data-umami-event-plan="max">Choose Max</a></td>
-            <td><a class="pill pill--secondary" href="/signup?plan=ultra" data-umami-event="cta-plan-select" data-umami-event-plan="ultra">Choose Ultra</a></td>
-            <td><a class="pill pill--secondary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-compare">Book a demo</a></td>
-          </tr>
-        </tfoot>
-      </table>
-    </div>
-  </section>
-
-  <section id="estimate" data-st="3" data-st-key="mesh" aria-labelledby="estimate-title">
+  <section id="estimate" data-st="2" data-st-key="mesh" aria-labelledby="estimate-title">
     {% if let Some(rates) = rates -%}
     <div class="tile tile--light pricing-compare-tile pricing-tiers-tile" aria-labelledby="tiers-title">
       <div class="pricing-compare-head">
@@ -608,7 +404,217 @@
     {%- endif %}
   </section>
 
-  <section class="tile tile--light pricing-faq-tile" id="questions" data-st="4" data-st-key="open" aria-labelledby="faq-title">
+  <section class="pricing-plans" id="dedicated" data-st="3" data-st-key="safety" aria-label="Managed clusters and custom">
+    <article class="tile tile--light pricing-plan-wide" aria-labelledby="plan-custom-title">
+      <div class="pricing-plan-intro">
+        <header class="pricing-plan-head">
+          <h3 id="plan-custom-title">{{ i18n.t("pricing.custom.title") }}</h3>
+          <p class="pricing-plan-price">{{ i18n.t("pricing.custom.price") }}</p>
+        </header>
+        <p class="pricing-plan-copy">{{ i18n.t("pricing.custom.copy") }}</p>
+        <div class="pill-row">
+          <a class="pill pill--primary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-custom">{{ i18n.t("public.book_a_demo") }}<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+          <a class="pill pill--secondary" href="/clusters">{{ i18n.t("pricing.custom.clusters_cta") }}</a>
+          <a class="pill pill--secondary" href="mailto:hello@codewire.sh" data-umami-event="cta-plan-select" data-umami-event-plan="custom">{{ i18n.t("pricing.custom.email") }}</a>
+        </div>
+      </div>
+      <ul class="pricing-feats">
+        <li>{{ i18n.t("pricing.custom.f1") }}</li>
+        <li>{{ i18n.t("pricing.custom.f2") }}</li>
+        <li>{{ i18n.t("pricing.custom.f3") }}</li>
+        <li>{{ i18n.t("pricing.custom.f4") }}</li>
+        <li>{{ i18n.t("pricing.custom.f5") }}</li>
+        <li>{{ i18n.t("pricing.custom.f6") }}</li>
+        <li>{{ i18n.t("pricing.shared.zero_data_retention") }}</li>
+      </ul>
+    </article>
+  </section>
+
+  <section class="tile tile--light pricing-compare-tile" id="compare" data-st="4" data-st-key="open" aria-labelledby="compare-title">
+    <div class="pricing-compare-head">
+      <div class="statement-block">
+        <h2 class="statement statement--lg" id="compare-title">{{ i18n.t("pricing.compare.title") }}</h2>
+        <p class="statement-sub">{{ i18n.t("pricing.compare.sub") }}</p>
+      </div>
+    </div>
+
+    <div class="pricing-compare-wrap">
+      <table class="pricing-compare-table">
+        <thead>
+          <tr>
+            <th scope="col">Feature</th>
+            <th scope="col">Local<span>Free forever</span></th>
+            <th scope="col">Pay as you go<span>$0 / mo</span></th>
+            <th scope="col">Pro<span>$40 / mo</span></th>
+            <th scope="col" class="is-featured">Max<span>$100 / mo</span></th>
+            <th scope="col">Ultra<span>$500 / mo</span></th>
+            <th scope="col">Custom<span>Talk to us</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="pricing-compare-group">
+            <th scope="colgroup" colspan="7">Security &amp; isolation <span class="pricing-compare-group-badge">Every plan</span></th>
+          </tr>
+          <tr>
+            <th scope="row">Credentials + Secrets Proxy<small>API keys and tokens stay outside the VM</small></th>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">Network Egress Controls<small>Per-sandbox domain and port allowlists</small></th>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">Dedicated Linux VM &amp; kernel<small>Full KVM / Apple Virtualization with Docker and systemd</small></th>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">{{ i18n.t("pricing.shared.zero_data_retention") }}<small>Workspace contents are never retained after deletion or used for training</small></th>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">SSO &amp; audit logs</th>
+            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
+            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
+            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
+            <td class="is-featured"><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
+            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+
+          <tr class="pricing-compare-group">
+            <th scope="colgroup" colspan="7">Compute &amp; limits</th>
+          </tr>
+          <tr>
+            <th scope="row">Included monthly compute</th>
+            <td>Your machine</td>
+            <td>Per-second billing</td>
+            <td>$100 / mo</td>
+            <td class="is-featured">$250 / mo</td>
+            <td>$1,250 / mo</td>
+            <td>Volume pricing</td>
+          </tr>
+          <tr>
+            <th scope="row">Concurrent sandboxes</th>
+            <td>Unlimited</td>
+            <td>{{ payg_limits.sandboxes_table_cell() }}</td>
+            <td>{{ pro_limits.sandboxes_table_cell() }}</td>
+            <td class="is-featured">{{ max_limits.sandboxes_table_cell() }}</td>
+            <td>{{ ultra_limits.sandboxes_table_cell() }}</td>
+            <td>Unlimited</td>
+          </tr>
+          <tr>
+            <th scope="row">Sandbox creation rate<small>Per-minute burst and hourly cap</small></th>
+            <td>Unlimited</td>
+            <td>{{ payg_limits.create_rate_table_cell() }}</td>
+            <td>{{ pro_limits.create_rate_table_cell() }}</td>
+            <td class="is-featured">{{ max_limits.create_rate_table_cell() }}</td>
+            <td>{{ ultra_limits.create_rate_table_cell() }}</td>
+            <td>Custom</td>
+          </tr>
+          <tr>
+            <th scope="row">Sandbox start rate<small>Starting stopped sandboxes</small></th>
+            <td>Unlimited</td>
+            <td>{{ payg_limits.start_rate_table_cell() }}</td>
+            <td>{{ pro_limits.start_rate_table_cell() }}</td>
+            <td class="is-featured">{{ max_limits.start_rate_table_cell() }}</td>
+            <td>{{ ultra_limits.start_rate_table_cell() }}</td>
+            <td>Custom</td>
+          </tr>
+          <tr>
+            <th scope="row">Max machine size</th>
+            <td>Host hardware</td>
+            <td>{{ payg_limits.machine_table_cell() }}</td>
+            <td>{{ pro_limits.machine_table_cell() }}</td>
+            <td class="is-featured">{{ max_limits.machine_table_cell() }}</td>
+            <td>{{ ultra_limits.machine_table_cell() }}</td>
+            <td>128 vCPU · 256 GB</td>
+          </tr>
+          <tr>
+            <th scope="row">Teammates</th>
+            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not applicable</span></td>
+            <td>{{ payg_limits.teammates_table_cell() }}</td>
+            <td>{{ pro_limits.teammates_table_cell() }}</td>
+            <td class="is-featured">{{ max_limits.teammates_table_cell() }}</td>
+            <td>{{ ultra_limits.teammates_table_cell() }}</td>
+            <td>Unlimited</td>
+          </tr>
+
+          <tr class="pricing-compare-group">
+            <th scope="colgroup" colspan="7">Platform &amp; deployment</th>
+          </tr>
+          <tr>
+            <th scope="row">CLI, SDKs &amp; agent integrations<small>Python, TypeScript, Go, Rust, Claude, Codex, Cursor, and more</small></th>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">Live forks, suspend &amp; hibernate</th>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">Instant HTTPS preview URLs</th>
+            <td>Local ports</td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">Deployment &amp; residency</th>
+            <td>Your machine</td>
+            <td>EU cloud (AMS / FRA)</td>
+            <td>EU cloud (AMS / FRA)</td>
+            <td class="is-featured">EU cloud (AMS / FRA)</td>
+            <td>EU cloud (AMS / FRA)</td>
+            <td>EU &amp; US or self-hosted</td>
+          </tr>
+        </tbody>
+        <tfoot>
+          <tr>
+            <td></td>
+            <td><a class="pill pill--secondary" href="#plans">Install CLI</a></td>
+            <td><a class="pill pill--secondary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">Start PAYG</a></td>
+            <td><a class="pill pill--secondary" href="/signup?plan=pro" data-umami-event="cta-plan-select" data-umami-event-plan="pro">Choose Pro</a></td>
+            <td class="is-featured"><a class="pill pill--primary" href="/signup?plan=max" data-umami-event="cta-plan-select" data-umami-event-plan="max">Choose Max</a></td>
+            <td><a class="pill pill--secondary" href="/signup?plan=ultra" data-umami-event="cta-plan-select" data-umami-event-plan="ultra">Choose Ultra</a></td>
+            <td><a class="pill pill--secondary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-compare">Book a demo</a></td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  </section>
+
+  <section class="tile tile--light pricing-faq-tile" id="questions" data-st="5" data-st-key="open" aria-labelledby="faq-title">
     <div class="statement-block">
       <p class="kicker"><i aria-hidden="true"></i>FAQ</p>
       <h2 class="statement statement--lg" id="faq-title">{{ i18n.t("pricing.faq.title") }}</h2>
@@ -626,7 +632,7 @@
     </dl>
   </section>
 
-  <div class="home-finale" data-st="5" data-st-key="end">
+  <div class="home-finale" data-st="6" data-st-key="end">
     <section class="tile tile--light cta-strip" aria-labelledby="access-title">
       <div class="cta-left">
         <h2 id="access-title">{% if let Some(credit) = signup_credit %}Add a card to unlock {{ credit }} free compute.{% else %}Start building.{% endif %}</h2>

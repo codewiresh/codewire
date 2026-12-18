@@ -49,6 +49,10 @@ pub(crate) const XTERM_STYLE_PATH: &str = "/assets/codewire/xterm-6.0.0.css";
 pub(crate) const SCRIPT_PATH: &str = "/assets/codewire/dashboard-v1.js";
 pub(crate) const PUBLIC_SCRIPT_PATH: &str = "/assets/codewire/public-v2.js";
 pub(crate) const PRICING_SCRIPT_PATH: &str = "/assets/codewire/pricing-v1.js";
+pub(crate) const CLUSTERS_SCRIPT_PATH: &str = "/assets/codewire/clusters-v1.js";
+pub(crate) const HARDWARE_PROCESSOR_PATH: &str = "/assets/codewire/hardware/processor-v1.webp";
+pub(crate) const HARDWARE_DOLLY_PATH: &str = "/assets/codewire/hardware/dolly-v1.mp4";
+pub(crate) const HARDWARE_COMPACT_PATH: &str = "/assets/codewire/hardware/compact-v1.mp4";
 pub(crate) const DEMO_MODAL_SCRIPT_PATH: &str = "/assets/codewire/demo-modal-v1.js";
 /// The public pages' analytics tag: Codewire's own before-send hook, then
 /// Umami's tracker, copied from the Umami image Production runs (infra#2677).
@@ -165,6 +169,13 @@ const DASHBOARD_SCRIPT: &str = concat!(
 );
 const PUBLIC_SCRIPT: &str = include_str!("../../../packages/codewire-design/public.js");
 const PRICING_SCRIPT: &str = include_str!("../../../packages/codewire-design/pricing.js");
+const CLUSTERS_SCRIPT: &str = include_str!("../../../packages/codewire-design/clusters.js");
+const HARDWARE_PROCESSOR: &[u8] =
+    include_bytes!("../../../packages/codewire-design/assets/hardware/processor.webp");
+const HARDWARE_DOLLY: &[u8] =
+    include_bytes!("../../../packages/codewire-design/assets/hardware/dolly.mp4");
+const HARDWARE_COMPACT: &[u8] =
+    include_bytes!("../../../packages/codewire-design/assets/hardware/compact.mp4");
 const DEMO_MODAL_SCRIPT: &str = include_str!("../../../packages/codewire-design/demo-modal.js");
 const ANALYTICS_SCRIPT: &str = include_str!("../../../packages/codewire-design/analytics.js");
 const THEME_SCRIPT: &str = include_str!("../../../packages/codewire-design/theme.js");
@@ -309,6 +320,10 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     (SCRIPT_PATH, JS, DASHBOARD_SCRIPT.as_bytes()),
     (PUBLIC_SCRIPT_PATH, JS, PUBLIC_SCRIPT.as_bytes()),
     (PRICING_SCRIPT_PATH, JS, PRICING_SCRIPT.as_bytes()),
+    (CLUSTERS_SCRIPT_PATH, JS, CLUSTERS_SCRIPT.as_bytes()),
+    (HARDWARE_PROCESSOR_PATH, "image/webp", HARDWARE_PROCESSOR),
+    (HARDWARE_DOLLY_PATH, "video/mp4", HARDWARE_DOLLY),
+    (HARDWARE_COMPACT_PATH, "video/mp4", HARDWARE_COMPACT),
     (DEMO_MODAL_SCRIPT_PATH, JS, DEMO_MODAL_SCRIPT.as_bytes()),
     (ANALYTICS_SCRIPT_PATH, JS, ANALYTICS_SCRIPT.as_bytes()),
     (UMAMI_TRACKER_SCRIPT_PATH, JS, UMAMI_TRACKER.as_bytes()),
@@ -511,7 +526,12 @@ fn asset_response(headers: &HeaderMap, path: &str, query: Option<&str>) -> Respo
             .split('&')
             .any(|pair| pair.strip_prefix("h=") == Some(asset.version.as_str()))
     });
-    let serve_gzip = asset.gzip_body.is_some() && crate::compression::accepts_gzip(headers);
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    let serve_gzip = range_header.is_none()
+        && asset.gzip_body.is_some()
+        && crate::compression::accepts_gzip(headers);
     let active_etag = if serve_gzip {
         asset.gzip_etag.as_deref().unwrap_or(&asset.etag)
     } else {
@@ -527,12 +547,49 @@ fn asset_response(headers: &HeaderMap, path: &str, query: Option<&str>) -> Respo
         });
     let mut response = if not_modified {
         StatusCode::NOT_MODIFIED.into_response()
+    } else if let Some(range_header) = range_header {
+        match parse_byte_range(range_header, asset.body.len()) {
+            Some((start, end)) => {
+                let slice = asset.body.slice(start..=end);
+                let mut partial = Response::new(Body::from(slice));
+                *partial.status_mut() = StatusCode::PARTIAL_CONTENT;
+                let total = asset.body.len();
+                partial.headers_mut().insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
+                        .expect("content-range header is valid"),
+                );
+                partial.headers_mut().insert(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&(end - start + 1).to_string())
+                        .expect("content-length header is valid"),
+                );
+                partial
+            }
+            None => {
+                let mut invalid = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                let total = asset.body.len();
+                invalid.headers_mut().insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_str(&format!("bytes */{total}"))
+                        .expect("content-range header is valid"),
+                );
+                invalid
+            }
+        }
     } else if let Some(gzip) = asset.gzip_body.as_ref().filter(|_| serve_gzip) {
         Response::new(Body::from(gzip.clone()))
     } else {
-        Response::new(Body::from(asset.body.clone()))
+        let mut full = Response::new(Body::from(asset.body.clone()));
+        full.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_str(&asset.body.len().to_string())
+                .expect("content-length header is valid"),
+        );
+        full
     };
     let response_headers = response.headers_mut();
+    response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     response_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(asset.content_type),
@@ -560,6 +617,35 @@ fn asset_response(headers: &HeaderMap, path: &str, query: Option<&str>) -> Respo
         }
     }
     response
+}
+
+fn parse_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    if start_str.is_empty() {
+        let suffix: usize = end_str.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: usize = start_str.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_str.is_empty() {
+        total - 1
+    } else {
+        end_str.parse::<usize>().ok()?.min(total - 1)
+    };
+    (start <= end).then_some((start, end))
 }
 
 fn content_version(body: &[u8]) -> String {
@@ -624,6 +710,16 @@ mod tests {
                 .unwrap(),
             ),
             (
+                include_str!("../../../packages/codewire-design/reference/fixtures/clusters.html"),
+                crate::templates::ClustersTemplate {
+                    public_origin: "https://codewire.sh".into(),
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
+                }
+                .render()
+                .unwrap(),
+            ),
+            (
                 include_str!("../../../packages/codewire-design/reference/fixtures/privacy.html"),
                 crate::templates::PrivacyTemplate {
                     public_origin: "https://codewire.sh".into(),
@@ -672,6 +768,10 @@ mod tests {
                 ("routes/public.css", PUBLIC_STYLE_PATH),
                 ("public.js", PUBLIC_SCRIPT_PATH),
                 ("pricing.js", PRICING_SCRIPT_PATH),
+                ("clusters.js", CLUSTERS_SCRIPT_PATH),
+                ("assets/hardware/processor.webp", HARDWARE_PROCESSOR_PATH),
+                ("assets/hardware/dolly.mp4", HARDWARE_DOLLY_PATH),
+                ("assets/hardware/compact.mp4", HARDWARE_COMPACT_PATH),
                 ("demo-modal.js", DEMO_MODAL_SCRIPT_PATH),
                 ("theme.js", THEME_SCRIPT_PATH),
                 ("assets/brand-icon.svg", BRAND_ICON_PATH),

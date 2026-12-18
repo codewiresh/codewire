@@ -91,6 +91,7 @@
   <nav class="nav-links" aria-label="Main">
     <a href="/docs">{{ i18n.t("nav.docs") }}</a>
     <a href="/pricing">{{ i18n.t("nav.pricing") }}</a>
+    <a href="/clusters">{{ i18n.t("nav.clusters") }}</a>
     <a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="home-header">{{ i18n.t("public.book_a_demo") }}</a>
     <a href="/login">{{ i18n.t("public.log_in") }}</a>
   </nav>
@@ -125,6 +126,7 @@
   <ul>
     <li><a href="/docs">{{ i18n.t("nav.docs") }}</a></li>
     <li><a href="/pricing">{{ i18n.t("nav.pricing") }}</a></li>
+    <li><a href="/clusters">{{ i18n.t("nav.clusters") }}</a></li>
     <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="home-mobile-menu">{{ i18n.t("public.book_a_demo") }}</a></li>
     <li><a href="/login">{{ i18n.t("public.log_in") }}</a></li>
     <li><a class="signup" href="/signup" data-umami-event="cta-signup" data-umami-event-location="home-mobile-menu">{{ i18n.t("common.get_started") }}</a></li>
@@ -770,7 +772,60 @@ port = env.<span class="fn">create_port</span>(port=<span class="num">3000</span
     </ul>
   </section>
 
-  <div class="home-finale" id="end" data-st="8">
+  <section class="infra-group" id="infrastructure" data-st="8" aria-labelledby="infra-title">
+    <div class="tile tile--dark infra-lead">
+      <div class="infra-lead-copy">
+        <div class="statement-block">
+          <h2 class="statement statement--lg" id="infra-title">{{ i18n.t("home.infra.title") }}</h2>
+          <p class="statement-sub">{{ i18n.t("home.infra.sub") }}</p>
+        </div>
+      </div>
+      <div class="pill-row">
+        <a class="pill pill--primary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="home-infrastructure">{{ i18n.t("public.book_a_demo") }}<svg class="pill-arrow" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+        <a class="pill pill--secondary" href="mailto:hello@codewire.sh" data-umami-event="cta-talk-engineering" data-umami-event-location="home-infrastructure">{{ i18n.t("home.infra.cta_talk") }}</a>
+      </div>
+    </div>
+
+    <ul class="infra-grid">
+      <li class="tile tile--dark infra-card">
+        <div class="infra-card-top">
+          <svg class="infra-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3.2 2"/></svg>
+          <span class="infra-spec">{{ i18n.t("home.infra.c1.tag") }}</span>
+        </div>
+        <h3>{{ i18n.t("home.infra.c1.title") }}</h3>
+        <p>{{ i18n.t("home.infra.c1.body") }}</p>
+      </li>
+
+      <li class="tile tile--dark infra-card">
+        <div class="infra-card-top">
+          <svg class="infra-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg>
+          <span class="infra-spec">{{ i18n.t("home.infra.c2.tag") }}</span>
+        </div>
+        <h3>{{ i18n.t("home.infra.c2.title") }}</h3>
+        <p>{{ i18n.t("home.infra.c2.body") }}</p>
+      </li>
+
+      <li class="tile tile--dark infra-card">
+        <div class="infra-card-top">
+          <svg class="infra-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9h13l-3-3M20 15H7l3 3"/></svg>
+          <span class="infra-spec">{{ i18n.t("home.infra.c3.tag") }}</span>
+        </div>
+        <h3>{{ i18n.t("home.infra.c3.title") }}</h3>
+        <p>{{ i18n.t("home.infra.c3.body") }}</p>
+      </li>
+
+      <li class="tile tile--dark infra-card">
+        <div class="infra-card-top">
+          <svg class="infra-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="6" rx="1.5"/><rect x="4" y="14" width="16" height="6" rx="1.5"/><circle cx="8" cy="7" r="1" fill="currentColor" stroke="none"/><circle cx="8" cy="17" r="1" fill="currentColor" stroke="none"/><path d="M13 7h4M13 17h4"/></svg>
+          <span class="infra-spec">{{ i18n.t("home.infra.c4.tag") }}</span>
+        </div>
+        <h3>{{ i18n.t("home.infra.c4.title") }}</h3>
+        <p>{{ i18n.t("home.infra.c4.body") }}</p>
+      </li>
+    </ul>
+  </section>
+
+  <div class="home-finale" id="end" data-st="9">
     <section class="tile tile--light cta-strip">
       <div class="cta-left">
         <h2>{{ i18n.t("home.cta.title") }}</h2>

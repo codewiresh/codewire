@@ -103,23 +103,57 @@ cloud access”. The acceptance journey is `docs/journeys/agent-quickstart.md`.
 
 ## Pricing plans
 
-The pricing page's plans are one list in the twelve-column grid. Local
-sandboxes, free forever, spans the row: its title, copy, install command and
-agent prompt on the left, its feature list on the right, six columns each; the
-list's top rule is the card's own top line, not a second line below it. The
-three cloud plans sit side by side below it, four columns each and the same
-height. Custom spans the row with its feature list in two columns and offers
-both “Book a demo” (primary) and “Email us” (outlined secondary) actions. At 900
-pixels and below every plan spans the row and the Local plan's two halves
-stack, text first, and the list's top rule sits under the text. The page lede
-runs from the fourth column to the grid's right edge.
+The pricing page's plans sit in the bento shell (`#plans`). Local sandboxes,
+free forever, spans the row: its title, copy, install command and agent prompt
+on the left, its feature list on the right. The four cloud plans (Pay as you
+go, Pro, Max, Ultra) sit in a two-column grid below it, followed immediately by
+the interactive Sandbox price calculator (`#estimate`) so per-second and
+monthly sandbox rates sit directly beside the cloud allowances. Below the
+calculator, the Custom wide card links to `/clusters` for dedicated Managed
+Kubernetes clusters (5–100 nodes, BYOC/on-prem or Codewire bare metal) and
+covers 100+ node fleets, dedicated hosted cloud CPUs, and custom SLAs, followed
+by the full plan comparison table (`#compare`) and FAQ (`#questions`). At 64rem
+/ 900 pixels and below, two-column bands stack cleanly with zero horizontal
+overflow.
+
+## Clusters and bare metal
+
+The public `/clusters` page tells a three-part story in the site's bento system:
+
+1. **Opening hero (`#top`).** A light/dark theme-aware two-bento row pairs
+   “Own your sandbox infrastructure. Operated by us.” and primary/secondary
+   CTAs (“Book a demo” and “Estimate pricing”) on the left with an interactive
+   isometric cluster architecture canvas (`#clusterIso`) on the right showing
+   dedicated nodes, KVM + Kubernetes, the managed control plane (credential
+   proxy and egress policy), and isolated microVMs.
+2. **Story and capabilities (`#story`).** A lead bento tile (“Full control
+   without building a virtualization team.”) sits above four obsidian
+   capability cards covering KVM microVMs, host-side credentials and egress
+   allowlists, 100 ms bursts to indefinite workspaces, and native SDKs / CLI /
+   ComputeSDK plus engineering-assisted migration from E2B or Daytona.
+3. **Codewire Metal hardware reveal (`#hardware`) and estimator
+   (`#managed-cluster`).** A two-bento obsidian hardware band pairs “Dedicated
+   AMD EPYC™ metal.” copy on the left with a scroll-driven Blender Cycles
+   processor-to-1U-sled reveal on the right (`compact.mp4` on small screens and
+   `dolly.mp4` on wider screens with HTTP byte-range support; `processor.webp`
+   as poster and `prefers-reduced-motion` / no-JS fallback). Public copy never
+   claims a specific chassis manufacturer model and distinguishes physical
+   servers from isolated KVM environments. Immediately below, `#managed-cluster`
+   defaults to 5 nodes and toggles between `Your nodes (On-prem)` (`$4,000/mo`
+   control plane + `$600/node` for 1–10 + `$400/node` for 11–100) and
+   `Codewire Metal` (`$4,000/mo` control plane + `$3,000/node` for 1–10 +
+   `$2,600/node` for 11–100).
 
 ## Demo booking
 
-Public pages (`/`, `/pricing`, `/privacy`, `/terms` and signed-out `/updates`)
-expose “Book a demo” in the header navigation and mobile drawer; `/pricing`
-also pairs it with “Email us” in the Custom card, and `/` and `/pricing` pair
-it as an outlined secondary action beside “Get started” in the closing CTA.
+Public pages (`/`, `/pricing`, `/clusters`, `/privacy`, `/terms` and signed-out
+`/updates`) expose “Book a demo” in the header navigation and mobile drawer;
+`/` pairs it with “Talk to engineering” (`mailto:hello@codewire.sh`) in the
+Production & Custom Infrastructure section (`#infrastructure`); `/clusters`
+places it in the opening hero (`#top`), beside “Talk to engineering” in
+`#managed-cluster`, and in the closing CTA; `/pricing` pairs it with “Email us”
+in the Custom card; and `/` and `/pricing` pair it as an outlined secondary
+action beside “Get started” in the closing CTA.
 Every trigger is a normal link to `https://cal.com/noel-jackson-m0boi4/codewire-demo`
 so modified clicks and no-JavaScript browsers still reach the booking page.
 
@@ -243,6 +277,21 @@ and their output follow the quickstart and the preview environments guide.
 `public.js` reads the Speed section's markup; `cargo test -p codewire-dashboard-web`
 pins what it reads and that the previews section needs none. The acceptance journey is
 `docs/journeys/homepage-speed-previews.md`.
+
+## Production and custom infrastructure
+
+The homepage's Production & Custom Infrastructure section (`#infrastructure`)
+sits between the Core capabilities grid (`#open`) and the closing CTA (`#end`).
+An obsidian lead tile pairs the headline (“From dedicated CPUs and 25 Gbps
+cloud to managed on-premises clusters.”) and workload-lifespan copy with primary
+“Book a demo” and secondary “Talk to engineering” (`mailto:hello@codewire.sh`)
+pill links. Below it, a four-item list of obsidian spec tiles covers workload
+lifespan (100 ms bursts to
+indefinite runtimes with no lifetime cap), dedicated cloud CPUs, up to 25 Gbps
+throughput, and managed on-premises clusters. The four tiles sit in one row on desktop, a 2×2
+grid at 64 rem and below, and a single column at 560 pixels and below. The
+acceptance journeys are `docs/journeys/public-controls.md` and
+`docs/journeys/book-demo.md`.
 
 ## The wire through the story
 

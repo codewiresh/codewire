@@ -100,9 +100,10 @@ test.describe("homepage", () => {
     const page = await context.newPage();
     try {
       await page.goto("/");
-      for (const name of ["Size each sandbox for the task.", "Locally, in the cloud, or self-hosted.", "Choose your isolation.", "Give your agents their own computer."]) {
+      for (const name of ["Size each sandbox for the task.", "Locally, in the cloud, or self-hosted.", "Choose your isolation.", "From dedicated CPUs and 25 Gbps cloud to managed on-premises clusters.", "Give your agents their own computer."]) {
         await expect(page.getByRole("heading", { name })).toBeVisible();
       }
+      await expect(page.locator("#infrastructure").getByRole("link", { name: "Talk to engineering" })).toHaveAttribute("href", "mailto:hello@codewire.sh");
       await expect(page.locator("#end").getByRole("link", { name: /Get started/ })).toHaveAttribute("href", "/signup");
     } finally {
       await context.close();
@@ -164,6 +165,29 @@ test.describe("homepage", () => {
     } finally {
       await context.close();
     }
+  });
+
+  test("clusters page renders cluster architecture, hardware reveal, and BYOC/metal estimator", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const response = await page.goto("/clusters");
+    expect(response?.status()).toBe(200);
+    expect(response?.headers()["content-security-policy"]).not.toContain("unsafe-inline");
+    await expect(page.locator("script:not([src]), style")).toHaveCount(0);
+    await expect(page.getByRole("heading", { level: 1, name: /Own your sandbox infrastructure\./ })).toBeVisible();
+    await expect(page.locator("#clusterIso")).toBeVisible();
+    await expect(page.getByRole("heading", { level: 2, name: "Full control without building a virtualization team." })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 2, name: "Dedicated AMD EPYC™ metal." })).toBeVisible();
+    const clusterTotal = page.locator('[data-cluster-cost="total"]');
+    await expect(clusterTotal).toHaveText("$7,000");
+    await page.getByRole("button", { name: "10 nodes", exact: true }).click();
+    await expect(clusterTotal).toHaveText("$10,000");
+    await page.getByRole("button", { name: "Codewire Metal" }).click();
+    await expect(clusterTotal).toHaveText("$34,000");
+    await page.getByRole("button", { name: "5 nodes", exact: true }).click();
+    await expect(clusterTotal).toHaveText("$19,000");
+    expect(await page.locator("body").evaluate((body) => body.scrollWidth <= window.innerWidth)).toBe(true);
+    expect(errors).toEqual([]);
   });
 });
 

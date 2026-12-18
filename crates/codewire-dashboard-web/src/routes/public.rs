@@ -12,8 +12,9 @@ use crate::{
     },
     state::AppState,
     templates::{
-        AboutTemplate, AuthStatusTemplate, ContactTemplate, DashboardUpdatesTemplate, HomeTemplate,
-        PricingTemplate, PrivacyTemplate, TermsTemplate, UpdatesTemplate,
+        AboutTemplate, AuthStatusTemplate, ClustersTemplate, ContactTemplate,
+        DashboardUpdatesTemplate, HomeTemplate, PricingTemplate, PrivacyTemplate, TermsTemplate,
+        UpdatesTemplate,
     },
     view::AuthQuery,
 };
@@ -101,6 +102,18 @@ pub(super) async fn pricing(
         public_origin: state.public_origin.clone(),
         signup_credit: crate::billing_connect::signup_credit_text(credit),
         rates: crate::public_rates::public_rates(&state).await,
+        i18n,
+        csrf_token: crate::view::PageCsrfToken::from_headers(&headers),
+    })
+}
+
+pub(super) async fn clusters(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    i18n: crate::i18n::I18n,
+) -> Response {
+    render_public_page(ClustersTemplate {
+        public_origin: state.public_origin.clone(),
         i18n,
         csrf_token: crate::view::PageCsrfToken::from_headers(&headers),
     })
@@ -257,8 +270,8 @@ mod tests {
     use codewire_server_core::auth::SESSION_COOKIE_NAME;
 
     use super::{
-        AboutTemplate, ContactTemplate, HomeTemplate, PricingTemplate, PrivacyTemplate,
-        TermsTemplate, UpdatesTemplate, verified_view,
+        AboutTemplate, ClustersTemplate, ContactTemplate, HomeTemplate, PricingTemplate,
+        PrivacyTemplate, TermsTemplate, UpdatesTemplate, verified_view,
     };
 
     fn config() -> crate::Config {
@@ -385,6 +398,16 @@ mod tests {
                     public_origin: origin(),
                     signup_credit: None,
                     rates: None,
+                    i18n: Default::default(),
+                    csrf_token: Default::default(),
+                }
+                .render(),
+            ),
+            (
+                "clusters.html",
+                "/clusters",
+                ClustersTemplate {
+                    public_origin: origin(),
                     i18n: Default::default(),
                     csrf_token: Default::default(),
                 }

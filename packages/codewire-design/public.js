@@ -1754,6 +1754,7 @@ void main() {
     mesh:      { cam: [-1.0, 1.2, 13.5], tgt: [0.6, -0.3, 0],   roll: 0.32,   spread: 4.6, twist: 0.34, fade: 0.16, fov: 44, ws: 2.4 },
     tools:     { cam: [2.8, 1.2, 5.4],   tgt: [-1.1, -0.2, 0],  roll: -0.48,  spread: 1.05, twist: 1.0,  fade: 0.18, fov: 42, ws: 1.0 },
     open:      { cam: [0.0, 0.0, 10.2],  tgt: [0.0, 1.2, 0],    roll: 0.08,   spread: 1.0, twist: 1.0,  fade: 0.22, fov: 44, ws: 1.0 },
+    infrastructure: { cam: [-1.6, 0.5, 8.4], tgt: [0.4, 0.5, 0], roll: 0.28,  spread: 1.15, twist: 0.94, fade: 0.14, fov: 42, ws: 1.0 },
     end:       { cam: [0.0, 0.0, 7.2],   tgt: [0.0, 1.15, 0],   roll: -0.10,  spread: 1.0, twist: 1.0,  fade: 0.06, fov: 40, ws: 1.0 },
   };
   const glyphAtlas = (() => {

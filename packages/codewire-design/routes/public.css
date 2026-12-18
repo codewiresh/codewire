@@ -1016,7 +1016,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --bento-gap-finale: clamp(20px, 3vw, 32px);
   --bento-finale-min-h: clamp(360px, 50svh, 540px);
   --bento-ch-headline: 16.5ch; --bento-ch-sub: 31ch; --bento-ch-lg: 34ch; --bento-ch-speed: 44ch; --bento-ch-eco: 20ch;
-  --bento-ch-wb: 15ch; --bento-ch-browser: 42ch; --bento-ch-feat: 24ch; --bento-ch-flag: 8ch;
+  --bento-ch-wb: 15ch; --bento-ch-browser: 42ch; --bento-ch-feat: 24ch; --bento-ch-flag: 8ch; --bento-ch-infra: 64ch;
   --bento-cur-w: .58em; --bento-cur-h: 1.15em;
   --bento-nav-pad: 5px 6px 5px 16px;
   --bento-nav-pad-sm: 4px;
@@ -1136,7 +1136,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --bento-obsidian-signal: var(--bento-dark-signal);
 }
 
-:is(body[data-route="home"], body[data-route="pricing"]) {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) {
   --paper: var(--bento-paper);
   --ink: var(--bento-ink);
   --grey: var(--bento-grey);
@@ -1168,16 +1168,16 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   color: var(--ink);
   font: 400 var(--bento-fs-15)/var(--bento-lh-15) var(--f-sans);
 }
-:is(body[data-route="home"], body[data-route="pricing"])::before { display: none; }
-:is(body[data-route="home"], body[data-route="pricing"]) a { text-decoration: none; }
-:is(body[data-route="home"], body[data-route="pricing"]) button { font: inherit; color: inherit; }
-:is(body[data-route="home"], body[data-route="pricing"]) :is(a, button, summary, [tabindex]):focus-visible {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"])::before { display: none; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) a { text-decoration: none; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) button { font: inherit; color: inherit; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) :is(a, button, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--signal);
   outline-offset: var(--focus-offset);
 }
 
 /* Floating navigation bar */
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav {
   position: fixed;
   top: var(--bento-nav-inset);
   right: var(--bento-nav-inset);
@@ -1192,7 +1192,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   box-shadow: var(--bento-nav-shadow);
   transition: transform .35s cubic-bezier(.22, 1, .36, 1), padding .3s ease;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-brand {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-brand {
   display: inline-flex;
   align-items: center;
   height: var(--bento-32);
@@ -1202,27 +1202,27 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   margin-right: 0;
   transition: max-width .35s cubic-bezier(.22, 1, .36, 1), opacity .25s ease, margin .3s ease;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav.scrolled .nav-brand,
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-brand:focus-visible {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav.scrolled .nav-brand,
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-brand:focus-visible {
   max-width: var(--bento-108);
   opacity: 1;
   margin-right: var(--bento-18);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-brand svg {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-brand svg {
   display: block;
   width: var(--bento-92);
   height: var(--bento-brand-h);
   color: var(--bento-logo);
   transform: translateY(-2.5px);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-links {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-links {
   display: flex;
   align-items: center;
   height: var(--bento-32);
   gap: var(--space-l);
   margin-right: var(--space-m);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-links a {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-links a {
   display: inline-flex;
   align-items: center;
   height: var(--bento-32);
@@ -1232,9 +1232,9 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   white-space: nowrap;
   transition: color .15s ease;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-links a:hover,
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-links a[aria-current="page"] { color: var(--ink); }
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-cta {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-links a:hover,
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-links a[aria-current="page"] { color: var(--ink); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-cta {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1248,8 +1248,8 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   white-space: nowrap;
   transition: opacity .15s ease;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-cta:hover { opacity: .86; }
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-icon-link {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-cta:hover { opacity: .86; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-icon-link {
   display: grid;
   place-items: center;
   width: var(--bento-32);
@@ -1259,9 +1259,9 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   color: var(--grey);
   transition: background-color .15s ease, color .15s ease;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-icon-link:hover { background: var(--bento-pill-bg); color: var(--ink); }
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-icon-link svg { width: var(--space-l); height: var(--space-l); display: block; }
-:is(body[data-route="home"], body[data-route="pricing"]) .cw-site-icon.icon-btn {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-icon-link:hover { background: var(--bento-pill-bg); color: var(--ink); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-icon-link svg { width: var(--space-l); height: var(--space-l); display: block; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-icon.icon-btn {
   display: grid;
   place-items: center;
   width: var(--bento-32);
@@ -1275,17 +1275,17 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   cursor: pointer;
   transition: background-color .15s ease, color .15s ease;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .cw-site-icon.icon-btn:hover { background: var(--bento-pill-bg); color: var(--ink); border-color: transparent; }
-:is(body[data-route="home"], body[data-route="pricing"]) .cw-site-icon.icon-btn svg { width: var(--bento-15); height: var(--bento-15); display: block; }
-:is(body[data-route="home"], body[data-route="pricing"]) .cw-site-icon.icon-btn .cw-site-theme-icon { display: none; }
-:is(body[data-route="home"], body[data-route="pricing"]) .cw-site-icon.icon-btn[data-theme-current="system"] .cw-site-theme-icon--system,
-:is(body[data-route="home"], body[data-route="pricing"]) .cw-site-icon.icon-btn[data-theme-current="light"] .cw-site-theme-icon--light,
-:is(body[data-route="home"], body[data-route="pricing"]) .cw-site-icon.icon-btn[data-theme-current="dark"] .cw-site-theme-icon--dark { display: block; }
-:is(body[data-route="home"], body[data-route="pricing"]) .cw-site-icon.icon-btn.menuBtn { display: none; }
-html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-icon.icon-btn { display: none; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-icon.icon-btn:hover { background: var(--bento-pill-bg); color: var(--ink); border-color: transparent; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-icon.icon-btn svg { width: var(--bento-15); height: var(--bento-15); display: block; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-icon.icon-btn .cw-site-theme-icon { display: none; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-icon.icon-btn[data-theme-current="system"] .cw-site-theme-icon--system,
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-icon.icon-btn[data-theme-current="light"] .cw-site-theme-icon--light,
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-icon.icon-btn[data-theme-current="dark"] .cw-site-theme-icon--dark { display: block; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-icon.icon-btn.menuBtn { display: none; }
+html:not(.js) :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-icon.icon-btn { display: none; }
 
 /* Mobile menu panel under floating nav */
-:is(body[data-route="home"], body[data-route="pricing"]) .menu {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .menu {
   z-index: 48;
   position: fixed;
   top: var(--bento-menu-top);
@@ -1300,13 +1300,13 @@ html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-
   box-shadow: var(--bento-nav-shadow);
   border-bottom: 0;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .menu a {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .menu a {
   padding: var(--pad-menu-link);
   border-bottom: 1px solid var(--rule);
   font: 500 var(--bento-fs-16)/var(--bento-lh-12) var(--f-sans);
   color: var(--ink);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .menu .signup {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .menu .signup {
   margin-top: var(--space-m);
   text-align: center;
   border-bottom: 0;
@@ -1316,7 +1316,7 @@ html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-
 }
 
 /* Bento shell and base tiles */
-:is(body[data-route="home"], body[data-route="pricing"]) .shell {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .shell {
   position: relative;
   z-index: 2;
   display: grid;
@@ -1324,20 +1324,20 @@ html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-
   gap: var(--bento-gap);
   padding: var(--bento-gap);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .shell > * { min-width: 0; }
-:is(body[data-route="home"], body[data-route="pricing"]) .tile {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .shell > * { min-width: 0; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .tile {
   position: relative;
   border-radius: var(--bento-radius);
   overflow: hidden;
   min-width: 0;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .tile--light {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .tile--light {
   background: var(--bento-card);
   backdrop-filter: blur(var(--bento-blur)) saturate(1.06);
   -webkit-backdrop-filter: blur(var(--bento-blur)) saturate(1.06);
   box-shadow: var(--bento-tile-shadow);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .tile--dark {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .tile--dark {
   background: var(--bento-obsidian);
   backdrop-filter: blur(var(--bento-blur-md));
   -webkit-backdrop-filter: blur(var(--bento-blur-md));
@@ -1350,39 +1350,39 @@ html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-
   --paper: var(--bento-obsidian-solid);
   --proxy-band: var(--bento-obsidian-sleep-band);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .tile--stage {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .tile--stage {
   background: var(--bento-stage-tint);
   box-shadow: var(--bento-tile-shadow);
 }
 
 /* Editorial typography */
-:is(body[data-route="home"], body[data-route="pricing"]) .statement-block {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .statement-block {
   display: grid;
   gap: var(--bento-6);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .statement {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .statement {
   margin: 0;
   font: 500 var(--bento-fs-stmt)/var(--bento-lh-128) var(--f-sans);
   letter-spacing: var(--bento-tr-neg-25);
   color: var(--ink);
   text-wrap: pretty;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .statement strong { font-weight: 500; color: var(--ink); }
-:is(body[data-route="home"], body[data-route="pricing"]) .statement span { font-weight: 400; color: var(--grey); }
-:is(body[data-route="home"], body[data-route="pricing"]) .statement--lg {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .statement strong { font-weight: 500; color: var(--ink); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .statement span { font-weight: 400; color: var(--grey); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .statement--lg {
   font-size: var(--bento-fs-stmt-lg);
   line-height: var(--bento-lh-122);
   letter-spacing: var(--bento-tr-neg-3);
   max-width: var(--bento-ch-lg);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .statement-sub {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .statement-sub {
   margin: 0;
   font: 400 var(--bento-fs-18)/var(--bento-lh-14) var(--f-sans);
   letter-spacing: var(--bento-tr-neg-16);
   color: var(--grey);
   text-wrap: pretty;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .kicker {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .kicker {
   display: inline-flex;
   align-items: center;
   gap: var(--space-s);
@@ -1391,7 +1391,7 @@ html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-
   letter-spacing: var(--bento-tr-pos-2);
   color: var(--grey);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .kicker i {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .kicker i {
   width: var(--bento-6);
   height: var(--bento-6);
   border-radius: var(--radius-pill);
@@ -1399,8 +1399,8 @@ html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-
 }
 
 /* Pill buttons & segmented toggles */
-:is(body[data-route="home"], body[data-route="pricing"]) .pill-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-s); }
-:is(body[data-route="home"], body[data-route="pricing"]) .pill {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .pill-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-s); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .pill {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1415,18 +1415,18 @@ html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-
   white-space: nowrap;
   transition: background-color .15s ease, opacity .15s ease;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .pill svg { width: var(--bento-15); height: var(--bento-15); flex-shrink: 0; display: block; }
-:is(body[data-route="home"], body[data-route="pricing"]) .pill--primary { background: var(--ink); color: var(--paper); }
-:is(body[data-route="home"], body[data-route="pricing"]) .pill--primary:hover { opacity: .86; }
-:is(body[data-route="home"], body[data-route="pricing"]) .pill--secondary { background: var(--bento-pill-bg); color: var(--ink); }
-:is(body[data-route="home"], body[data-route="pricing"]) .pill--secondary:hover { background: var(--bento-pill-hover); }
-:is(body[data-route="home"], body[data-route="pricing"]) .tile--dark .pill--secondary { background: var(--bento-obsidian-pill); color: var(--bento-obsidian-ink); }
-:is(body[data-route="home"], body[data-route="pricing"]) .tile--dark .pill--secondary:hover { background: var(--bento-obsidian-pill-hover); }
-:is(body[data-route="home"], body[data-route="pricing"]) .cw-site-copy .ok,
-:is(body[data-route="home"], body[data-route="pricing"]) .cw-site-copy.done .cp { display: none; }
-:is(body[data-route="home"], body[data-route="pricing"]) .cw-site-copy.done .ok { display: block; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .pill svg { width: var(--bento-15); height: var(--bento-15); flex-shrink: 0; display: block; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .pill--primary { background: var(--ink); color: var(--paper); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .pill--primary:hover { opacity: .86; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .pill--secondary { background: var(--bento-pill-bg); color: var(--ink); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .pill--secondary:hover { background: var(--bento-pill-hover); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .tile--dark .pill--secondary { background: var(--bento-obsidian-pill); color: var(--bento-obsidian-ink); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .tile--dark .pill--secondary:hover { background: var(--bento-obsidian-pill-hover); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-copy .ok,
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-copy.done .cp { display: none; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-copy.done .ok { display: block; }
 
-:is(body[data-route="home"], body[data-route="pricing"]) .seg-pills {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .seg-pills {
   display: inline-flex;
   flex-wrap: wrap;
   padding: var(--bento-3);
@@ -1434,8 +1434,8 @@ html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-
   background: var(--bento-pill-bg);
   gap: var(--bento-2);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .tile--dark .seg-pills { background: var(--bento-obsidian-pill); }
-:is(body[data-route="home"], body[data-route="pricing"]) .seg-pills .cw-site-segment {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .tile--dark .seg-pills { background: var(--bento-obsidian-pill); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .seg-pills .cw-site-segment {
   border: 0;
   background: transparent;
   color: var(--grey);
@@ -1445,8 +1445,8 @@ html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-
   cursor: pointer;
   transition: background-color .15s ease, color .15s ease;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .seg-pills .cw-site-segment[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
-:is(body[data-route="home"], body[data-route="pricing"]) .seg-pills .cw-site-segment:not([aria-pressed="true"]):hover { color: var(--ink); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .seg-pills .cw-site-segment[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .seg-pills .cw-site-segment:not([aria-pressed="true"]):hover { color: var(--ink); }
 
 /* Row 1: Hero */
 body[data-route="home"] .hero-row {
@@ -1565,7 +1565,7 @@ body[data-route="home"] .hero-headline span {
   color: var(--grey);
   max-width: var(--bento-ch-sub);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .hero-install-bar {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .hero-install-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1579,7 +1579,7 @@ body[data-route="home"] .hero-headline span {
   background: var(--bento-install-bg);
   box-shadow: var(--bento-tile-shadow);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .hero-install-bar code {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .hero-install-bar code {
   flex: 1 1 0;
   min-width: 0;
   font: 400 var(--bento-fs-125)/var(--bento-lh-14) var(--f-mono);
@@ -1588,7 +1588,7 @@ body[data-route="home"] .hero-headline span {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .hero-install-bar .mini-copy {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .hero-install-bar .mini-copy {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1602,8 +1602,8 @@ body[data-route="home"] .hero-headline span {
   cursor: pointer;
   flex-shrink: 0;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .hero-install-bar .mini-copy:hover { background: var(--bento-pill-hover); }
-:is(body[data-route="home"], body[data-route="pricing"]) .hero-install-bar .mini-copy svg { width: var(--bento-fs-13); height: var(--bento-fs-13); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .hero-install-bar .mini-copy:hover { background: var(--bento-pill-hover); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .hero-install-bar .mini-copy svg { width: var(--bento-fs-13); height: var(--bento-fs-13); }
 body[data-route="home"] .hero-prompt-details { font: 400 var(--bento-fs-125)/var(--bento-lh-15) var(--f-sans); color: var(--grey); text-align: right; }
 body[data-route="home"] .hero-prompt-details summary {
   cursor: pointer;
@@ -2297,14 +2297,78 @@ body[data-route="home"] .features-grid svg { width: var(--bento-28); height: var
 body[data-route="home"] .features-grid h3 { margin: 0; font: 500 var(--bento-fs-15)/var(--bento-lh-125) var(--f-sans); letter-spacing: var(--bento-tr-neg-1); }
 body[data-route="home"] .features-grid p { margin: 0; max-width: var(--bento-ch-feat); font: 400 var(--bento-fs-14)/var(--bento-lh-145) var(--f-sans); color: var(--grey); }
 
+/* Row 9: Production & custom infrastructure bento chapter */
+:is(body[data-route="home"], body[data-route="clusters"]) .infra-group { display: grid; gap: var(--bento-gap); }
+body[data-route="home"] .infra-lead {
+  padding: var(--bento-pad);
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--bento-28) var(--bento-gap-wb);
+}
+body[data-route="home"] .infra-lead-copy {
+  display: grid;
+  gap: var(--space-l);
+  flex: 1 1 var(--bento-460);
+  min-width: 0;
+}
+body[data-route="home"] .infra-lead .statement-sub { max-width: var(--bento-ch-infra); }
+:is(body[data-route="home"], body[data-route="clusters"]) .infra-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--bento-gap);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+:is(body[data-route="home"], body[data-route="clusters"]) .infra-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-m);
+  padding: var(--bento-pad-eco);
+  transition: background-color .2s ease;
+}
+:is(body[data-route="home"], body[data-route="clusters"]) .infra-card:hover { background: var(--bento-obsidian-hover); }
+:is(body[data-route="home"], body[data-route="clusters"]) .infra-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-m);
+  margin-bottom: var(--bento-4);
+}
+:is(body[data-route="home"], body[data-route="clusters"]) .infra-icon { width: var(--space-xl); height: var(--space-xl); color: var(--ink); opacity: .88; display: block; flex: none; }
+:is(body[data-route="home"], body[data-route="clusters"]) .infra-spec {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--bento-4) var(--bento-10);
+  border-radius: var(--radius-pill);
+  background: var(--bento-obsidian-pill);
+  color: var(--bento-obsidian-signal);
+  font: 500 var(--bento-fs-11)/var(--lh-none) var(--f-mono);
+  letter-spacing: var(--bento-tr-pos-2);
+  white-space: nowrap;
+}
+:is(body[data-route="home"], body[data-route="clusters"]) .infra-card :is(h2, h3) {
+  margin: 0;
+  font: 500 var(--bento-fs-18)/var(--bento-lh-125) var(--f-sans);
+  letter-spacing: var(--bento-tr-neg-2);
+  color: var(--ink);
+}
+:is(body[data-route="home"], body[data-route="clusters"]) .infra-card p {
+  margin: 0;
+  font: 400 var(--bento-fs-14)/var(--bento-lh-15) var(--f-sans);
+  color: var(--bento-obsidian-grey);
+}
+
 /* Row 9: Closing CTA strip + open-wire monumental footer */
-:is(body[data-route="home"], body[data-route="pricing"]) .home-finale { display: grid; gap: var(--bento-gap); }
-:is(body[data-route="home"], body[data-route="pricing"]) .cta-strip { padding: var(--bento-pad-cta); display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-xl) var(--bento-32); }
-:is(body[data-route="home"], body[data-route="pricing"]) .cta-left { display: grid; gap: var(--bento-6); }
-:is(body[data-route="home"], body[data-route="pricing"]) .cta-left h2 { margin: 0; font: 500 var(--bento-fs-cta)/var(--bento-lh-11) var(--f-sans); letter-spacing: var(--bento-tr-neg-32); }
-:is(body[data-route="home"], body[data-route="pricing"]) .cta-left p { margin: 0; font: 400 var(--bento-fs-15)/var(--bento-lh-145) var(--f-sans); color: var(--grey); }
-:is(body[data-route="home"], body[data-route="pricing"]) .cta-right { display: flex; align-items: center; flex-wrap: wrap; gap: var(--bento-10); }
-:is(body[data-route="home"], body[data-route="pricing"]) .cta-cmd {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .home-finale { display: grid; gap: var(--bento-gap); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cta-strip { padding: var(--bento-pad-cta); display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-xl) var(--bento-32); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cta-left { display: grid; gap: var(--bento-6); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cta-left h2 { margin: 0; font: 500 var(--bento-fs-cta)/var(--bento-lh-11) var(--f-sans); letter-spacing: var(--bento-tr-neg-32); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cta-left p { margin: 0; font: 400 var(--bento-fs-15)/var(--bento-lh-145) var(--f-sans); color: var(--grey); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cta-right { display: flex; align-items: center; flex-wrap: wrap; gap: var(--bento-10); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cta-cmd {
   display: inline-flex;
   align-items: center;
   gap: var(--bento-10);
@@ -2315,11 +2379,11 @@ body[data-route="home"] .features-grid p { margin: 0; max-width: var(--bento-ch-
   box-shadow: var(--bento-tile-shadow);
   font: 400 var(--bento-fs-125)/var(--lh-none) var(--f-mono);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .cta-cmd button { display: grid; place-items: center; width: var(--bento-28); height: var(--bento-28); border: 0; border-radius: var(--radius-pill); background: var(--bento-pill-bg); cursor: pointer; }
-:is(body[data-route="home"], body[data-route="pricing"]) .cta-cmd button:hover { background: var(--bento-pill-hover); }
-:is(body[data-route="home"], body[data-route="pricing"]) .cta-cmd button svg { width: var(--bento-14); height: var(--bento-14); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cta-cmd button { display: grid; place-items: center; width: var(--bento-28); height: var(--bento-28); border: 0; border-radius: var(--radius-pill); background: var(--bento-pill-bg); cursor: pointer; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cta-cmd button:hover { background: var(--bento-pill-hover); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cta-cmd button svg { width: var(--bento-14); height: var(--bento-14); }
 
-:is(body[data-route="home"], body[data-route="pricing"]) .footer-finale {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .footer-finale {
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
@@ -2330,8 +2394,8 @@ body[data-route="home"] .features-grid p { margin: 0; max-width: var(--bento-ch-
   box-shadow: none;
   border-radius: 0;
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .footer-wordmark { display: block; width: 100%; line-height: 0; overflow: hidden; padding-top: var(--bento-6); }
-:is(body[data-route="home"], body[data-route="pricing"]) .footer-wordmark svg {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .footer-wordmark { display: block; width: 100%; line-height: 0; overflow: hidden; padding-top: var(--bento-6); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .footer-wordmark svg {
   display: block;
   width: 100%;
   height: auto;
@@ -2341,11 +2405,11 @@ body[data-route="home"] .features-grid p { margin: 0; max-width: var(--bento-ch-
   transition: transform 1.05s cubic-bezier(.16, 1, .3, 1), opacity .75s cubic-bezier(.22, 1, .36, 1);
   will-change: transform, opacity;
 }
-html.js :is(body[data-route="home"], body[data-route="pricing"]) .footer-wordmark:not(.in) svg { opacity: 0; transform: translateY(62%) scaleY(.45); }
-:is(body[data-route="home"], body[data-route="pricing"]) .footer-wordmark.in svg { opacity: .14; transform: translateY(0) scaleY(1); }
-:is(body[data-route="home"], body[data-route="pricing"]) .footer-wordmark.in:hover svg { opacity: .24; transition: opacity .25s ease; }
+html.js :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .footer-wordmark:not(.in) svg { opacity: 0; transform: translateY(62%) scaleY(.45); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .footer-wordmark.in svg { opacity: .14; transform: translateY(0) scaleY(1); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .footer-wordmark.in:hover svg { opacity: .24; transition: opacity .25s ease; }
 
-:is(body[data-route="home"], body[data-route="pricing"]) .site-footer {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .site-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2359,12 +2423,12 @@ html.js :is(body[data-route="home"], body[data-route="pricing"]) .footer-wordmar
   text-transform: uppercase;
   color: var(--grey);
 }
-:is(body[data-route="home"], body[data-route="pricing"]) .footer-navs { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-m) var(--space-xl); }
-:is(body[data-route="home"], body[data-route="pricing"]) .site-footer ul { display: flex; flex-wrap: wrap; gap: var(--space-xl); list-style: none; margin: 0; padding: 0; }
-:is(body[data-route="home"], body[data-route="pricing"]) .site-footer a { text-decoration: underline; text-underline-offset: var(--underline-offset); }
-:is(body[data-route="home"], body[data-route="pricing"]) .site-footer a:hover { color: var(--ink); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .footer-navs { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-m) var(--space-xl); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .site-footer ul { display: flex; flex-wrap: wrap; gap: var(--space-xl); list-style: none; margin: 0; padding: 0; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .site-footer a { text-decoration: underline; text-underline-offset: var(--underline-offset); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .site-footer a:hover { color: var(--ink); }
 
-:is(body[data-route="home"], body[data-route="pricing"]) .toast {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .toast {
   z-index: 60;
   border-radius: var(--radius-pill);
   font: 500 var(--bento-fs-13)/var(--lh-none) var(--f-sans);
@@ -2373,48 +2437,48 @@ html.js :is(body[data-route="home"], body[data-route="pricing"]) .footer-wordmar
 }
 
 /* ---------- pricing bento layout (body[data-route="pricing"]) ---------- */
-body[data-route="pricing"] .float-nav .nav-brand {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-brand {
   max-width: var(--bento-108);
   opacity: 1;
   margin-right: var(--bento-18);
 }
-body[data-route="pricing"] .pricing-hero-row {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-hero-row {
   display: grid;
   grid-template-columns: minmax(0, 58fr) minmax(0, 42fr);
   gap: var(--bento-gap);
   align-items: stretch;
 }
-body[data-route="pricing"] .pricing-hero-tile {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-hero-tile {
   padding: calc(var(--bento-pad) + var(--bento-36)) var(--bento-pad) var(--bento-pad);
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: var(--space-l);
 }
-body[data-route="pricing"] .pricing-byok-tile {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-byok-tile {
   padding: calc(var(--bento-pad) + var(--bento-36)) var(--bento-pad) var(--bento-pad);
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: var(--bento-20);
 }
-body[data-route="pricing"] .pricing-byok-head {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-byok-head {
   display: grid;
   gap: var(--space-s);
 }
-body[data-route="pricing"] .pricing-byok-title {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-byok-title {
   margin: 0;
   font: 500 var(--bento-fs-qs)/var(--bento-lh-115) var(--f-sans);
   letter-spacing: var(--bento-tr-neg-3);
   color: var(--ink);
   text-wrap: balance;
 }
-body[data-route="pricing"] .pricing-byok-copy {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-byok-copy {
   margin: 0;
   font: 400 var(--bento-fs-15)/var(--bento-lh-15) var(--f-sans);
   color: var(--grey);
 }
-body[data-route="pricing"] .pricing-byok-tile .cw-handoff-marks {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-byok-tile .cw-handoff-marks {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -2424,7 +2488,7 @@ body[data-route="pricing"] .pricing-byok-tile .cw-handoff-marks {
   padding: 0;
   color: var(--ink);
 }
-body[data-route="pricing"] .pricing-byok-tile .cw-handoff-marks li {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-byok-tile .cw-handoff-marks li {
   display: grid;
   place-items: center;
   width: auto;
@@ -2433,15 +2497,15 @@ body[data-route="pricing"] .pricing-byok-tile .cw-handoff-marks li {
   background: transparent;
   margin-left: 0;
 }
-body[data-route="pricing"] .pricing-byok-tile .cw-handoff-marks svg {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-byok-tile .cw-handoff-marks svg {
   width: var(--bento-22);
   height: var(--bento-22);
   display: block;
   opacity: .86;
   transition: opacity .15s ease;
 }
-body[data-route="pricing"] .pricing-byok-tile .cw-handoff-marks svg:hover { opacity: 1; }
-body[data-route="pricing"] .pricing-multiplier {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-byok-tile .cw-handoff-marks svg:hover { opacity: 1; }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-multiplier {
   display: grid;
   gap: var(--space-s);
   padding: var(--space-m) var(--bento-14);
@@ -2453,7 +2517,7 @@ body[data-route="pricing"] .tile--dark .pricing-multiplier {
   background: var(--bento-obsidian-tile);
   box-shadow: var(--bento-obsidian-shadow);
 }
-body[data-route="pricing"] .pricing-multiplier-head {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-multiplier-head {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -2461,47 +2525,47 @@ body[data-route="pricing"] .pricing-multiplier-head {
   font: 500 var(--bento-fs-12)/var(--lh-none) var(--f-mono);
   color: var(--grey);
 }
-body[data-route="pricing"] .pricing-multiplier-head strong {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-multiplier-head strong {
   font-weight: 500;
   color: var(--signal);
 }
-body[data-route="pricing"] .pricing-multiplier-bar {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-multiplier-bar {
   display: grid;
   grid-template-columns: 40fr 60fr;
   gap: var(--bento-3);
   height: var(--bento-6);
 }
-body[data-route="pricing"] .pricing-multiplier-paid {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-multiplier-paid {
   border-radius: var(--radius-pill);
   background: var(--ink);
 }
-body[data-route="pricing"] .pricing-multiplier-bonus {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-multiplier-bonus {
   border-radius: var(--radius-pill);
   background: var(--signal);
 }
-body[data-route="pricing"] .pricing-hero-title {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-hero-title {
   margin: 0;
   font: 500 var(--bento-fs-cta)/var(--bento-lh-11) var(--f-sans);
   letter-spacing: var(--bento-tr-neg-32);
 }
-body[data-route="pricing"] .pricing-hero-lead {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-hero-lead {
   margin: 0;
   font: 400 var(--bento-fs-hero-sub)/var(--bento-lh-136) var(--f-sans);
   letter-spacing: var(--bento-tr-neg-16);
   color: var(--grey);
   max-width: var(--bento-ch-speed);
 }
-body[data-route="pricing"] .pricing-hero-lead strong { font-weight: 500; color: var(--ink); }
-body[data-route="pricing"] .pricing-plans { display: grid; gap: var(--bento-gap); }
-body[data-route="pricing"] .pricing-plan-wide {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-hero-lead strong { font-weight: 500; color: var(--ink); }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plans { display: grid; gap: var(--bento-gap); }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plan-wide {
   padding: var(--bento-pad);
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--bento-28) var(--bento-gap-wb);
   align-items: start;
 }
-body[data-route="pricing"] .pricing-plan-intro { display: grid; gap: var(--space-l); align-content: start; min-width: 0; }
-body[data-route="pricing"] .pricing-cloud-grid {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plan-intro { display: grid; gap: var(--space-l); align-content: start; min-width: 0; }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-cloud-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--bento-gap);
@@ -2509,26 +2573,26 @@ body[data-route="pricing"] .pricing-cloud-grid {
   margin: 0;
   padding: 0;
 }
-body[data-route="pricing"] .pricing-plan-card {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plan-card {
   padding: var(--bento-pad);
   display: flex;
   flex-direction: column;
   gap: var(--bento-20);
 }
-body[data-route="pricing"] .pricing-plan-head { display: grid; gap: var(--bento-6); }
-body[data-route="pricing"] .pricing-plan-head-row {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plan-head { display: grid; gap: var(--bento-6); }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plan-head-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-s);
   flex-wrap: wrap;
 }
-body[data-route="pricing"] .pricing-plan-head h3 {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plan-head :is(h2, h3) {
   margin: 0;
   font: 500 var(--bento-fs-19)/var(--bento-lh-12) var(--f-sans);
   letter-spacing: var(--bento-tr-neg-2);
 }
-body[data-route="pricing"] .pricing-plan-badge {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plan-badge {
   display: inline-flex;
   align-items: center;
   padding: var(--bento-4) var(--bento-10);
@@ -2539,19 +2603,19 @@ body[data-route="pricing"] .pricing-plan-badge {
   letter-spacing: var(--bento-tr-pos-4);
   text-transform: uppercase;
 }
-body[data-route="pricing"] .pricing-plan-price {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plan-price {
   margin: 0;
   font: 500 var(--bento-fs-stmt-lg)/var(--bento-lh-115) var(--f-sans);
   letter-spacing: var(--bento-tr-neg-3);
   font-variant-numeric: tabular-nums;
 }
-body[data-route="pricing"] .pricing-plan-copy {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plan-copy {
   margin: 0;
   font: 400 var(--bento-fs-15)/var(--bento-lh-15) var(--f-sans);
   color: var(--grey);
 }
-body[data-route="pricing"] .pricing-plan-card .pill { align-self: flex-start; }
-body[data-route="pricing"] .pricing-feats {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plan-card .pill { align-self: flex-start; }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-feats {
   margin: 0;
   padding: var(--space-l) 0 0;
   list-style: none;
@@ -2561,12 +2625,12 @@ body[data-route="pricing"] .pricing-feats {
   font: 400 var(--bento-fs-14)/var(--bento-lh-145) var(--f-sans);
   color: var(--ink);
 }
-body[data-route="pricing"] .pricing-plan-wide .pricing-feats { border-top: 0; padding-top: 0; align-self: center; }
-body[data-route="pricing"] .pricing-feats li {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plan-wide .pricing-feats { border-top: 0; padding-top: 0; align-self: center; }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-feats li {
   position: relative;
   padding-left: var(--bento-18);
 }
-body[data-route="pricing"] .pricing-feats li::before {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-feats li::before {
   content: "";
   position: absolute;
   left: 0;
@@ -2576,8 +2640,8 @@ body[data-route="pricing"] .pricing-feats li::before {
   border-radius: var(--radius-pill);
   background: var(--signal);
 }
-body[data-route="pricing"] .pricing-local-controls { display: grid; gap: var(--space-m); min-width: 0; }
-body[data-route="pricing"] .pricing-agent-row {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-local-controls { display: grid; gap: var(--space-m); min-width: 0; }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-agent-row {
   margin: 0;
   display: flex;
   align-items: center;
@@ -2586,123 +2650,141 @@ body[data-route="pricing"] .pricing-agent-row {
   font: 400 var(--bento-fs-135)/var(--bento-lh-145) var(--f-sans);
   color: var(--grey);
 }
-body[data-route="pricing"] .pricing-calc-row {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-calc-row,
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-cluster-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--bento-gap);
 }
-body[data-route="pricing"] .pricing-calc-card {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-cluster-est-title {
+  margin: 0;
+  font: 500 var(--bento-fs-stmt-lg)/var(--bento-lh-115) var(--f-sans);
+  letter-spacing: var(--bento-tr-neg-3);
+}
+body[data-route="clusters"] .pricing-cluster-est .seg-pills {
+  align-self: flex-start;
+}
+body[data-route="clusters"] .pricing-cluster-est .seg-pills[data-cluster-modes] {
+  align-self: stretch;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+body[data-route="clusters"] .pricing-cluster-est .seg-pills[data-cluster-modes] .cw-site-segment {
+  justify-content: center;
+  text-align: center;
+}
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-calc-card {
   padding: var(--bento-pad);
   display: flex;
   flex-direction: column;
   gap: var(--bento-22);
   min-width: 0;
 }
-body[data-route="pricing"] .pricing-sliders { display: grid; gap: var(--bento-18); }
-body[data-route="pricing"] .pricing-slider {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-sliders { display: grid; gap: var(--bento-18); }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-slider {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: var(--space-s) var(--space-m);
   align-items: baseline;
 }
-body[data-route="pricing"] .pricing-slider label {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-slider label {
   font: 500 var(--bento-fs-12)/var(--lh-none) var(--f-mono);
   letter-spacing: var(--bento-tr-pos-4);
   text-transform: uppercase;
   color: var(--grey);
 }
-body[data-route="pricing"] .pricing-slider output {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-slider output {
   font: 500 var(--bento-fs-135)/var(--lh-none) var(--f-mono);
   font-variant-numeric: tabular-nums;
   color: var(--ink);
 }
-body[data-route="pricing"] .pricing-slider .cw-site-range {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-slider .cw-site-range {
   grid-column: 1 / -1;
   width: 100%;
   margin: 0;
   accent-color: var(--ink);
 }
-body[data-route="pricing"] .pricing-slider .cw-site-range::-webkit-slider-runnable-track {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-slider .cw-site-range::-webkit-slider-runnable-track {
   height: var(--bento-4);
   border-radius: var(--radius-pill);
   background: var(--rule);
 }
-body[data-route="pricing"] .pricing-slider .cw-site-range::-webkit-slider-thumb {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-slider .cw-site-range::-webkit-slider-thumb {
   width: var(--bento-18);
   height: var(--bento-18);
   margin-top: var(--bento-neg-7);
   border-radius: var(--radius-pill);
   background: var(--ink);
 }
-body[data-route="pricing"] .pricing-slider .cw-site-range::-moz-range-track {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-slider .cw-site-range::-moz-range-track {
   height: var(--bento-4);
   border-radius: var(--radius-pill);
   background: var(--rule);
 }
-body[data-route="pricing"] .pricing-slider .cw-site-range::-moz-range-thumb {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-slider .cw-site-range::-moz-range-thumb {
   width: var(--bento-18);
   height: var(--bento-18);
   border-radius: var(--radius-pill);
   background: var(--ink);
 }
-body[data-route="pricing"] .pricing-total {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-total {
   margin: 0;
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
   gap: var(--space-s) var(--space-m);
 }
-body[data-route="pricing"] .pricing-total output {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-total output {
   font: 500 var(--bento-fs-clock)/var(--lh-none) var(--f-sans);
   letter-spacing: var(--bento-tr-neg-4);
   font-variant-numeric: tabular-nums;
   color: var(--ink);
 }
-body[data-route="pricing"] .pricing-total-unit {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-total-unit {
   font: 500 var(--bento-fs-12)/var(--lh-none) var(--f-mono);
   letter-spacing: var(--bento-tr-pos-4);
   text-transform: uppercase;
   color: var(--grey);
 }
-body[data-route="pricing"] .pricing-shape {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-shape {
   margin: 0;
   font: 400 var(--bento-fs-13)/var(--bento-lh-14) var(--f-mono);
   color: var(--grey);
 }
-body[data-route="pricing"] .pricing-calc-note {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-calc-note {
   margin: 0;
   font: 400 var(--bento-fs-12)/var(--bento-lh-145) var(--f-mono);
   color: var(--grey);
 }
-body[data-route="pricing"] .pricing-calc-card .pill { align-self: flex-start; margin-top: auto; }
-body[data-route="pricing"] .pricing-compare-tile {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-calc-card .pill { align-self: flex-start; margin-top: auto; }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-tile {
   padding: var(--bento-pad);
   display: grid;
   gap: var(--bento-26);
 }
-body[data-route="pricing"] .pricing-tiers-tile {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-tiers-tile {
   margin-bottom: var(--space-xl);
 }
-body[data-route="pricing"] .pricing-compare-head {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-head {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--space-m) var(--space-xl);
 }
-body[data-route="pricing"] .pricing-compare-wrap {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-wrap {
   width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
 }
-body[data-route="pricing"] .pricing-compare-table {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table {
   width: 100%;
   min-width: var(--bento-720);
   border-collapse: separate;
   border-spacing: 0;
   font-variant-numeric: tabular-nums;
 }
-body[data-route="pricing"] .pricing-compare-table thead th {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table thead th {
   padding: var(--space-m) var(--space-l);
   text-align: left;
   vertical-align: bottom;
@@ -2712,35 +2794,35 @@ body[data-route="pricing"] .pricing-compare-table thead th {
   text-transform: none;
   color: var(--ink);
 }
-body[data-route="pricing"] .pricing-compare-table thead th span {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table thead th span {
   display: block;
   margin-top: var(--bento-3);
   font: 400 var(--bento-fs-12)/var(--lh-none) var(--f-mono);
   color: var(--grey);
 }
-body[data-route="pricing"] .pricing-compare-table thead th:first-child { padding-left: 0; }
-body[data-route="pricing"] .pricing-compare-table tbody th,
-body[data-route="pricing"] .pricing-compare-table tbody td {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table thead th:first-child { padding-left: 0; }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table tbody th,
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table tbody td {
   padding: var(--bento-14) var(--space-l);
   box-shadow: var(--line-under);
   vertical-align: middle;
   font: 400 var(--bento-fs-14)/var(--bento-lh-135) var(--f-sans);
   color: var(--ink);
 }
-body[data-route="pricing"] .pricing-compare-table tbody th[scope="row"] {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table tbody th[scope="row"] {
   padding-left: 0;
   font-weight: 500;
   text-transform: none;
   letter-spacing: var(--bento-tr-neg-1);
   color: var(--ink);
 }
-body[data-route="pricing"] .pricing-compare-table tbody th[scope="row"] small {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table tbody th[scope="row"] small {
   display: block;
   margin-top: var(--bento-2);
   font: 400 var(--bento-fs-12)/var(--bento-lh-135) var(--f-sans);
   color: var(--grey);
 }
-body[data-route="pricing"] .pricing-compare-table tr.pricing-compare-group th {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table tr.pricing-compare-group th {
   padding: var(--bento-22) 0 var(--space-s);
   box-shadow: var(--line-under);
   font: 500 var(--bento-fs-11)/var(--lh-none) var(--f-mono);
@@ -2748,7 +2830,7 @@ body[data-route="pricing"] .pricing-compare-table tr.pricing-compare-group th {
   text-transform: uppercase;
   color: var(--grey);
 }
-body[data-route="pricing"] .pricing-compare-group-badge {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-group-badge {
   display: inline-flex;
   align-items: center;
   margin-left: var(--space-s);
@@ -2760,10 +2842,10 @@ body[data-route="pricing"] .pricing-compare-group-badge {
   letter-spacing: var(--bento-tr-pos-4);
   text-transform: uppercase;
 }
-body[data-route="pricing"] .pricing-compare-table .is-featured {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table .is-featured {
   background: var(--bento-proxy-band);
 }
-body[data-route="pricing"] .pricing-compare-check {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-check {
   display: inline-grid;
   place-items: center;
   width: var(--bento-22);
@@ -2772,55 +2854,55 @@ body[data-route="pricing"] .pricing-compare-check {
   background: var(--bento-conf-bg);
   color: var(--signal);
 }
-body[data-route="pricing"] .pricing-compare-check svg {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-check svg {
   width: var(--bento-14);
   height: var(--bento-14);
   display: block;
 }
-body[data-route="pricing"] .pricing-compare-dash { color: var(--grey); }
-body[data-route="pricing"] .pricing-compare-table tfoot td {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-dash { color: var(--grey); }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table tfoot td {
   padding: var(--bento-18) var(--space-l) var(--bento-4);
   box-shadow: none;
   vertical-align: middle;
 }
-body[data-route="pricing"] .pricing-compare-table tfoot td:first-child { padding-left: 0; }
-body[data-route="pricing"] .pricing-compare-table tfoot .pill {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table tfoot td:first-child { padding-left: 0; }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-compare-table tfoot .pill {
   height: var(--bento-34);
   padding: 0 var(--bento-14);
   font-size: var(--bento-fs-13);
 }
-body[data-route="pricing"] .pricing-faq-tile {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-faq-tile {
   padding: var(--bento-pad);
   display: grid;
   gap: var(--bento-28);
 }
-body[data-route="pricing"] .pricing-faq-grid {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-faq-grid {
   margin: 0;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--bento-28) var(--bento-gap-feat-x);
 }
-body[data-route="pricing"] .pricing-faq-grid > div {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-faq-grid > div {
   display: grid;
   gap: var(--space-s);
   align-content: start;
 }
-body[data-route="pricing"] .pricing-faq-grid dt {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-faq-grid dt {
   font: 500 var(--bento-fs-16)/var(--bento-lh-13) var(--f-sans);
   letter-spacing: var(--bento-tr-neg-15);
   color: var(--ink);
 }
-body[data-route="pricing"] .pricing-faq-grid dd {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-faq-grid dd {
   margin: 0;
   font: 400 var(--bento-fs-14)/var(--bento-lh-15) var(--f-sans);
   color: var(--grey);
 }
-body[data-route="pricing"] .pricing-faq-grid dd a {
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-faq-grid dd a {
   color: var(--ink);
   text-decoration: underline;
   text-underline-offset: var(--underline-offset);
 }
-body[data-route="pricing"] .pricing-faq-grid dd a:hover { color: var(--signal); }
+:is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-faq-grid dd a:hover { color: var(--signal); }
 
 @media (max-width: 64rem) {
   body[data-route="home"] .hero-row { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; min-height: auto; }
@@ -2841,44 +2923,47 @@ body[data-route="pricing"] .pricing-faq-grid dd a:hover { color: var(--signal); 
   body[data-route="home"] .eco-lead .statement--lg { max-width: var(--bento-ch-lg); }
   body[data-route="home"] .eco-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   body[data-route="home"] .features-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  body[data-route="pricing"] .pricing-hero-row { grid-template-columns: minmax(0, 1fr); }
-  body[data-route="pricing"] .pricing-byok-tile { padding-top: var(--bento-pad); }
-  body[data-route="pricing"] .pricing-cloud-grid { grid-template-columns: minmax(0, 1fr); }
-  body[data-route="pricing"] .pricing-plan-wide { grid-template-columns: minmax(0, 1fr); }
-  body[data-route="pricing"] .pricing-faq-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  :is(body[data-route="home"], body[data-route="clusters"]) .infra-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  :is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-hero-row { grid-template-columns: minmax(0, 1fr); }
+  :is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-byok-tile { padding-top: var(--bento-pad); }
+  :is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-cloud-grid { grid-template-columns: minmax(0, 1fr); }
+  :is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-plan-wide { grid-template-columns: minmax(0, 1fr); }
+  :is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-faq-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 900px) {
   body[data-route="home"] .pair-row,
   body[data-route="home"] .cw-proxy-pair,
-  body[data-route="pricing"] .pricing-calc-row { display: grid; grid-template-columns: minmax(0, 1fr); }
+  :is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-calc-row,
+  :is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-cluster-row { display: grid; grid-template-columns: minmax(0, 1fr); }
   body[data-route="home"] .arch-stack { grid-template-rows: auto; }
-  :is(body[data-route="home"], body[data-route="pricing"]) .float-nav { padding: var(--bento-nav-pad-sm); }
-  :is(body[data-route="home"], body[data-route="pricing"]) .float-nav.scrolled,
-  :is(body[data-route="home"], body[data-route="pricing"]) .float-nav:has(.nav-brand:focus-visible),
-  body[data-route="pricing"] .float-nav { padding: var(--bento-nav-pad-sm-scrolled); }
-  :is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-links { display: none; }
-  :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-icon.icon-btn.menuBtn { display: grid; }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav { padding: var(--bento-nav-pad-sm); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav.scrolled,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav:has(.nav-brand:focus-visible),
+  :is(body[data-route="pricing"], body[data-route="clusters"]) .float-nav { padding: var(--bento-nav-pad-sm-scrolled); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-links { display: none; }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-icon.icon-btn.menuBtn { display: grid; }
   body[data-route="home"] .net-box { height: var(--bento-320); }
   body[data-route="home"] .cw-cross { height: var(--proxy-stage-narrow); }
 }
 @media (max-width: 560px) {
-  :is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-icon-link,
-  :is(body[data-route="home"], body[data-route="pricing"]) .float-nav .cw-site-icon.icon-btn { margin-left: var(--bento-2); }
-  :is(body[data-route="home"], body[data-route="pricing"]) .float-nav.scrolled .nav-brand,
-  :is(body[data-route="home"], body[data-route="pricing"]) .float-nav .nav-brand:focus-visible,
-  body[data-route="pricing"] .float-nav .nav-brand { margin-right: var(--bento-10); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-icon-link,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .cw-site-icon.icon-btn { margin-left: var(--bento-2); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav.scrolled .nav-brand,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-brand:focus-visible,
+  :is(body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-brand { margin-right: var(--bento-10); }
   body[data-route="home"] .arch-cols { grid-template-columns: minmax(0, 1fr); }
   body[data-route="home"] .eco-grid { grid-template-columns: minmax(0, 1fr); }
   body[data-route="home"] .features-grid { grid-template-columns: minmax(0, 1fr); }
-  body[data-route="pricing"] .pricing-faq-grid { grid-template-columns: minmax(0, 1fr); }
+  :is(body[data-route="home"], body[data-route="clusters"]) .infra-grid { grid-template-columns: minmax(0, 1fr); }
+  :is(body[data-route="pricing"], body[data-route="clusters"]) .pricing-faq-grid { grid-template-columns: minmax(0, 1fr); }
   body[data-route="home"] .cw-cross { --proxy-gutter: var(--bento-96); }
   body[data-route="home"] .cw-cross-actor { flex-direction: column; align-items: flex-start; gap: var(--bento-4); }
   body[data-route="home"] .hero-stage-caption { position: static; margin-top: var(--bento-14); }
-  :is(body[data-route="home"], body[data-route="pricing"]) .hero-install-bar { flex-wrap: nowrap; height: var(--bento-38); }
-  :is(body[data-route="home"], body[data-route="pricing"]) .hero-install-bar .mini-copy { height: var(--bento-30); }
-  :is(body[data-route="home"], body[data-route="pricing"]) .hero-install-bar code { font-size: var(--bento-fs-115); min-width: 0; }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .hero-install-bar { flex-wrap: nowrap; height: var(--bento-38); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .hero-install-bar .mini-copy { height: var(--bento-30); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .hero-install-bar code { font-size: var(--bento-fs-115); min-width: 0; }
   body[data-route="home"] .wb-stage[data-wb-active="sdk"] .wb-stage-title { display: none; }
-  :is(body[data-route="home"], body[data-route="pricing"]) .pill { height: var(--bento-38); padding: 0 var(--bento-14); font-size: var(--bento-fs-135); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .pill { height: var(--bento-38); padding: 0 var(--bento-14); font-size: var(--bento-fs-135); }
   body[data-route="home"] .wb-head .pill,
   body[data-route="home"] .hero-qs-actions .pill { height: auto; padding: var(--space-m); }
   body[data-route="home"] .cta-cmd { display: none; }
@@ -2894,9 +2979,11 @@ body[data-route="pricing"] .pricing-faq-grid dd a:hover { color: var(--signal); 
   body[data-route="home"] .mini-term .where-flag,
   body[data-route="home"] .mini-term .where-local,
   body[data-route="home"] .mini-term .where-cloud,
-  body[data-route="home"] .eco-link-icon { transition: none; }
-  html.js :is(body[data-route="home"], body[data-route="pricing"]) .footer-wordmark:not(.in) svg,
-  :is(body[data-route="home"], body[data-route="pricing"]) .footer-wordmark svg { opacity: .14; transform: none; transition: none; }
+  body[data-route="home"] .eco-link-icon,
+  :is(body[data-route="home"], body[data-route="clusters"]) .infra-card,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .pill { transition: none; }
+  html.js :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .footer-wordmark:not(.in) svg,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .footer-wordmark svg { opacity: .14; transform: none; transition: none; }
 }
 
 /* Booking dialog: chromeless native <dialog> hosting Cal.com's embed iframe, sized to Cal's rendered height. */
@@ -2919,7 +3006,7 @@ body:has(.cw-demo-dialog[open]) { overflow: hidden; }
 }
 
 .cw-site-locale-menu { position: relative; display: inline-flex; align-items: center; }
-:is(body[data-route="home"], body[data-route="pricing"]) .float-nav .cw-site-locale-menu {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .cw-site-locale-menu {
   margin-left: var(--bento-6);
 }
 .nav-locale-btn {
@@ -2984,4 +3071,194 @@ body:has(.cw-demo-dialog[open]) { overflow: hidden; }
 .cw-site-locale-option[aria-current="true"] {
   font-weight: 600;
   background: var(--rule);
+}
+
+/* ---------- clusters: opening hero, story band, and scroll-driven bare-metal reveal ---------- */
+:root {
+  /* #090909 matches the baked Cycles MP4 frame background so the video edges blend seamlessly. */
+  --metal-bg: #090909;
+  --clusters-hero-min: clamp(500px, 68svh, 680px);
+  --clusters-stage-min-sm: 360px;
+  --metal-stage-h: clamp(460px, 64svh, 620px);
+  --metal-stage-min-sm: 520px;
+  --metal-art-max: 112svh;
+  --metal-art-row-sm: min(36svh, 72vw);
+  --metal-col-min: 310px;
+  --metal-fs-h1: clamp(28px, 2.6vw, 42px);
+  --metal-fs-h1-sm: clamp(28px, 7.8vw, 40px);
+  --metal-lh-h1: 1.04;
+  --metal-tr-h1: -.04em;
+  --metal-h1-indent: -.03em;
+  --metal-fs-intro: clamp(14px, 1.05vw, 16px);
+  --metal-fs-intro-sm: clamp(14px, 1.8svh, 16px);
+  --metal-lh-intro: 1.5;
+  --metal-tr-intro: -.01em;
+  --metal-intro-max: 34ch;
+  --metal-intro-max-sm: 39ch;
+  --metal-intro-mt: clamp(14px, 2svh, 24px);
+  --metal-intro-mt-sm: 12px;
+  --metal-actions-mt: clamp(18px, 2.4svh, 28px);
+  --metal-actions-mt-sm: 16px;
+  --metal-nav-offset: 68px;
+  --metal-art-mask-sm: linear-gradient(90deg, transparent, #000 8% 92%, transparent);
+  --metal-art-mask-y: linear-gradient(0deg, transparent, #000 12% 88%, transparent);
+}
+body[data-route="clusters"] .clusters-hero-row {
+  display: grid;
+  grid-template-columns: minmax(var(--metal-col-min), 36fr) 64fr;
+  gap: var(--bento-gap);
+  min-height: var(--clusters-hero-min);
+}
+body[data-route="clusters"] .clusters-hero-lead {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding: var(--bento-pad-hero);
+  min-width: 0;
+}
+body[data-route="clusters"] .clusters-hero-copy {
+  display: grid;
+  gap: 0;
+}
+body[data-route="clusters"] .clusters-hero-copy .pill-row {
+  margin-top: var(--metal-actions-mt);
+}
+body[data-route="clusters"] .clusters-hero-stage {
+  position: relative;
+  margin: 0;
+  min-height: var(--clusters-hero-min);
+  overflow: hidden;
+}
+body[data-route="clusters"] .clusters-hero-stage canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+body[data-route="clusters"] .clusters-story-lead {
+  padding: var(--bento-pad);
+}
+body[data-route="clusters"] .clusters-story-lead .statement-sub {
+  max-width: var(--bento-ch-infra);
+}
+body[data-route="clusters"] .metal {
+  position: relative;
+  z-index: 2;
+  color: var(--bento-obsidian-ink);
+}
+body[data-route="clusters"] .metal-stage {
+  height: var(--metal-stage-h);
+  display: grid;
+  grid-template-columns: minmax(var(--metal-col-min), 25fr) 75fr;
+  gap: var(--bento-gap);
+  --open: 0;
+}
+body[data-route="clusters"] .metal-copy-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: var(--space-l);
+  padding: var(--bento-pad);
+  min-width: 0;
+  overflow: hidden;
+}
+body[data-route="clusters"] .metal-art-tile {
+  isolation: isolate;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding: calc(var(--bento-pad) + var(--metal-nav-offset)) var(--bento-pad) var(--bento-pad);
+  border-radius: var(--bento-radius);
+  background: var(--metal-bg);
+  box-shadow: var(--bento-obsidian-shadow);
+  min-width: 0;
+  overflow: hidden;
+}
+body[data-route="clusters"] .metal-art {
+  position: absolute;
+  z-index: -1;
+  aspect-ratio: 1.6;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  max-width: var(--metal-art-max);
+  width: calc(104% - 10% * var(--open));
+  mask-image: var(--metal-art-mask-sm);
+}
+body[data-route="clusters"] .metal-art img,
+body[data-route="clusters"] .metal-art video {
+  display: block;
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  mask-image: var(--metal-art-mask-y);
+}
+body[data-route="clusters"] .metal-art video { opacity: 0; }
+body[data-route="clusters"] .metal.ready .metal-art img { visibility: hidden; }
+body[data-route="clusters"] .metal.ready .metal-art video { opacity: 1; }
+body[data-route="clusters"] .metal-copy {
+  position: relative;
+  z-index: 1;
+}
+body[data-route="clusters"] .metal-title {
+  margin: 0 0 0 var(--metal-h1-indent);
+  font: 500 var(--metal-fs-h1)/var(--metal-lh-h1) var(--f-sans);
+  letter-spacing: var(--metal-tr-h1);
+  color: var(--ink);
+}
+body[data-route="clusters"] .metal-title em {
+  font-style: normal;
+  color: var(--grey);
+}
+body[data-route="clusters"] .metal-intro {
+  margin: var(--metal-intro-mt) 0 0;
+  font: 400 var(--metal-fs-intro)/var(--metal-lh-intro) var(--f-sans);
+  color: var(--grey);
+  letter-spacing: var(--metal-tr-intro);
+  max-width: var(--metal-intro-max);
+  text-wrap: pretty;
+}
+body[data-route="clusters"] .metal-shell {
+  padding-top: var(--bento-gap);
+}
+@media (max-aspect-ratio: 6/5), (max-width: 900px) and (orientation: portrait) {
+  body[data-route="clusters"] .clusters-hero-row {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
+  body[data-route="clusters"] .clusters-hero-lead {
+    padding: calc(var(--bento-pad) + var(--metal-nav-offset)) var(--bento-pad) var(--bento-pad);
+  }
+  body[data-route="clusters"] .clusters-hero-stage {
+    min-height: var(--clusters-stage-min-sm);
+  }
+  body[data-route="clusters"] .metal-stage {
+    height: auto;
+    min-height: var(--metal-stage-min-sm);
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+  body[data-route="clusters"] .metal-copy-tile {
+    padding-top: var(--bento-pad);
+  }
+  body[data-route="clusters"] .metal-art-tile {
+    padding: var(--bento-pad);
+    min-height: var(--metal-art-row-sm);
+    overflow: hidden;
+  }
+  body[data-route="clusters"] .metal-art {
+    left: 50%;
+    width: calc(104% - 10% * var(--open));
+  }
+  body[data-route="clusters"] .metal-title { font-size: var(--metal-fs-h1-sm); }
+  body[data-route="clusters"] .metal-intro {
+    font-size: var(--metal-fs-intro-sm);
+    max-width: var(--metal-intro-max-sm);
+    margin-top: var(--metal-intro-mt-sm);
+  }
+  body[data-route="clusters"] .clusters-hero-copy .pill-row {
+    margin-top: var(--metal-actions-mt-sm);
+  }
 }

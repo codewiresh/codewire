@@ -2,8 +2,11 @@
 
 Spec: `packages/codewire-design/README.md`, "Demo booking". Public marketing
 pages offer a "Book a demo" action in the header navigation (and mobile menu),
-beside "Email us" on the Pricing page's Custom card, and beside "Get started"
-in the closing CTA on `/` and `/pricing`. Clicking a trigger opens Cal.com's
+beside "Talk to engineering" in the Production & Custom Infrastructure section
+(`#infrastructure`) on `/`, in the hero (`#top`), Managed Kubernetes Cluster
+section (`#managed-cluster`), and closing CTA on `/clusters`, beside "Email us"
+on the Pricing page's Custom card, and beside "Get started" in the closing CTA
+on `/` and `/pricing`. Clicking a trigger opens Cal.com's
 embed in a chromeless native `<dialog>` backed by first-party `demo-modal.js`
 and `frame-src https://app.cal.com https://cal.com` on public pages only,
 without adding third-party scripts or relaxing `script-src`/`style-src`.
@@ -11,8 +14,10 @@ without adding third-party scripts or relaxing `script-src`/`style-src`.
 ## demo-01: open, preload and theme the booking modal
 
 - **Entry points:** header navigation and mobile `#menu` on `/`, `/pricing`,
-  `/privacy`, `/terms` and signed-out `/updates`; Custom card on `/pricing`;
-  closing CTA on `/` and `/pricing`.
+  `/clusters`, `/privacy`, `/terms` and signed-out `/updates`; Production &
+  Custom Infrastructure (`#infrastructure`) on `/`; hero (`#top`), Managed
+  Kubernetes Cluster (`#managed-cluster`), and closing CTA on `/clusters`;
+  Custom card on `/pricing`; closing CTA on `/` and `/pricing`.
 - **States to exercise:** idle preload after `window.load` and instant open;
   fast click before preload completes; close via `×`, `Escape` and backdrop
   click, then reopen; light and dark themes (including toggling theme while
@@ -31,9 +36,10 @@ without adding third-party scripts or relaxing `script-src`/`style-src`.
     matching light/dark chrome.
   - Waiting a couple seconds after load lets the dialog appear immediately on
     click without reloading the iframe.
-  - On `/pricing`, Custom shows both **Book a demo** and **Email us**, and the
-    closing CTA on `/` and `/pricing` shows both **Get started** and **Book a
-    demo**.
+  - On `/`, `#infrastructure` shows both **Book a demo** and **Talk to
+    engineering** (`mailto:hello@codewire.sh`); on `/pricing`, Custom shows both
+    **Book a demo** and **Email us**; and the closing CTA on `/` and `/pricing`
+    shows both **Get started** and **Book a demo**.
   - `/privacy` lists `Cal.com` in the processor table (7 rows).
   - Public responses carry `script-src 'self'; style-src 'self'; frame-src https://app.cal.com https://cal.com`,
     while authenticated dashboard responses omit `cal.com`.

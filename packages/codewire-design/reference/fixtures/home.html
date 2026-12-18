@@ -91,6 +91,7 @@
   <nav class="nav-links" aria-label="Main">
     <a href="/docs">Docs</a>
     <a href="/pricing">Pricing</a>
+    <a href="/clusters">Clusters</a>
     <a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="home-header">Book a demo</a>
     <a href="/login">Log in</a>
   </nav>
@@ -125,6 +126,7 @@
   <ul>
     <li><a href="/docs">Docs</a></li>
     <li><a href="/pricing">Pricing</a></li>
+    <li><a href="/clusters">Clusters</a></li>
     <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="home-mobile-menu">Book a demo</a></li>
     <li><a href="/login">Log in</a></li>
     <li><a class="signup" href="/signup" data-umami-event="cta-signup" data-umami-event-location="home-mobile-menu">Get started</a></li>
@@ -770,7 +772,60 @@ port = env.<span class="fn">create_port</span>(port=<span class="num">3000</span
     </ul>
   </section>
 
-  <div class="home-finale" id="end" data-st="8">
+  <section class="infra-group" id="infrastructure" data-st="8" aria-labelledby="infra-title">
+    <div class="tile tile--dark infra-lead">
+      <div class="infra-lead-copy">
+        <div class="statement-block">
+          <h2 class="statement statement--lg" id="infra-title">From dedicated CPUs and 25 Gbps cloud to managed on-premises clusters.</h2>
+          <p class="statement-sub">Most providers hand you a throwaway container and a hard timeout. Codewire is built for the full spectrum, whether you need a sandbox that runs a 100 ms eval and disappears, or a persistent Linux machine that runs indefinitely across months of engineering and production work. Tell us what your workload demands and we will build around it.</p>
+        </div>
+      </div>
+      <div class="pill-row">
+        <a class="pill pill--primary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="home-infrastructure">Book a demo<svg class="pill-arrow" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+        <a class="pill pill--secondary" href="mailto:hello@codewire.sh" data-umami-event="cta-talk-engineering" data-umami-event-location="home-infrastructure">Talk to engineering</a>
+      </div>
+    </div>
+
+    <ul class="infra-grid">
+      <li class="tile tile--dark infra-card">
+        <div class="infra-card-top">
+          <svg class="infra-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3.2 2"/></svg>
+          <span class="infra-spec">100 ms → ∞</span>
+        </div>
+        <h3>100 ms bursts, or run indefinitely</h3>
+        <p>One runtime and SDK for ephemeral agent execution, warm forks, and persistent Linux machines with Docker, systemd, and no lifetime cap.</p>
+      </li>
+
+      <li class="tile tile--dark infra-card">
+        <div class="infra-card-top">
+          <svg class="infra-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg>
+          <span class="infra-spec">Dedicated cores</span>
+        </div>
+        <h3>Dedicated CPUs in our cloud</h3>
+        <p>Reserve physical CPU cores and custom VM shapes in Codewire Cloud for predictable, zero-noisy-neighbor performance.</p>
+      </li>
+
+      <li class="tile tile--dark infra-card">
+        <div class="infra-card-top">
+          <svg class="infra-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9h13l-3-3M20 15H7l3 3"/></svg>
+          <span class="infra-spec">Up to 25 Gbps</span>
+        </div>
+        <h3>Up to 25 Gbps throughput</h3>
+        <p>Pulling massive container images, weights, or monorepos? We provision high-bandwidth networking up to 25 Gbps to match your pipeline.</p>
+      </li>
+
+      <li class="tile tile--dark infra-card">
+        <div class="infra-card-top">
+          <svg class="infra-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="6" rx="1.5"/><rect x="4" y="14" width="16" height="6" rx="1.5"/><circle cx="8" cy="7" r="1" fill="currentColor" stroke="none"/><circle cx="8" cy="17" r="1" fill="currentColor" stroke="none"/><path d="M13 7h4M13 17h4"/></svg>
+          <span class="infra-spec">Managed on-prem</span>
+        </div>
+        <h3>Managed on-premises clusters</h3>
+        <p>Want Codewire on your own metal or VPC without running it yourself? We deploy, operate, and upgrade your cluster for you.</p>
+      </li>
+    </ul>
+  </section>
+
+  <div class="home-finale" id="end" data-st="9">
     <section class="tile tile--light cta-strip">
       <div class="cta-left">
         <h2>Give your agents their own computer.</h2>

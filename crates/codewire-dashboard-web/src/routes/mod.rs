@@ -108,6 +108,7 @@ fn public_routes() -> Router<AppState> {
         .route("/pricing", get(public::pricing))
         .route("/about", get(public::about))
         .route("/contact", get(public::contact))
+        .route("/clusters", get(public::clusters))
         .route("/privacy", get(public::privacy))
         .route("/terms", get(public::terms))
         .route("/updates", get(public::updates))

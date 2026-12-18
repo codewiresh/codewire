@@ -38,6 +38,7 @@
   <nav class="nav-links" aria-label="Main">
     <a href="/docs">Docs</a>
     <a href="/pricing" aria-current="page">Pricing</a>
+    <a href="/clusters">Clusters</a>
     <a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-header">Book a demo</a>
     <a href="/login">Log in</a>
   </nav>
@@ -72,6 +73,7 @@
   <ul>
     <li><a href="/docs">Docs</a></li>
     <li><a href="/pricing" aria-current="page">Pricing</a></li>
+    <li><a href="/clusters">Clusters</a></li>
     <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-menu">Book a demo</a></li>
     <li><a href="/login">Log in</a></li>
     <li><a class="signup" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-menu">Get started</a></li>
@@ -87,8 +89,9 @@
       <p class="pricing-hero-lead"><strong>Security isn’t an enterprise upsell.</strong> Local VMs are free forever, and every plan — from Local to Ultra — includes our Credentials + Secrets Proxy and Network Egress Controls.</p>
       <div class="pill-row">
         <a class="pill pill--primary" href="#plans">View plans</a>
-        <a class="pill pill--secondary" href="#compare">Compare plans</a>
         <a class="pill pill--secondary" href="#estimate">Calculator</a>
+        <a class="pill pill--secondary" href="/clusters">Managed clusters</a>
+        <a class="pill pill--secondary" href="#compare">Compare plans</a>
       </div>
     </div>
 
@@ -256,7 +259,19 @@
         </ul>
       </li>
     </ul>
+  </section>
 
+  <section id="estimate" data-st="2" data-st-key="mesh" aria-labelledby="estimate-title">
+    <div class="tile tile--light pricing-calc-card">
+      <div class="statement-block">
+        <p class="kicker"><i aria-hidden="true"></i>Calculator</p>
+        <h2 class="statement statement--lg" id="estimate-title">Price a sandbox.</h2>
+        <p class="statement-sub">Prices can’t be shown right now.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="pricing-plans" id="dedicated" data-st="3" data-st-key="safety" aria-label="Managed clusters and custom">
     <article class="tile tile--light pricing-plan-wide" aria-labelledby="plan-custom-title">
       <div class="pricing-plan-intro">
         <header class="pricing-plan-head">
@@ -266,13 +281,14 @@
         <p class="pricing-plan-copy">Install Codewire on your own infrastructure, or run high-volume fleets with dedicated support.</p>
         <div class="pill-row">
           <a class="pill pill--primary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-custom">Book a demo<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+          <a class="pill pill--secondary" href="/clusters">Explore clusters &#38; hardware</a>
           <a class="pill pill--secondary" href="mailto:hello@codewire.sh" data-umami-event="cta-plan-select" data-umami-event-plan="custom">Email us</a>
         </div>
       </div>
       <ul class="pricing-feats">
-        <li>Cluster setup on your own infrastructure</li>
-        <li>Self-hosted control plane</li>
-        <li>Bigger machines (up to 32 vCPU · 128 GB RAM)</li>
+        <li>100+ node clusters or dedicated hosted infrastructure</li>
+        <li>Dedicated CPUs in Codewire Cloud and up to 25 Gbps networking</li>
+        <li>Bigger machines (up to 128 vCPU · 256 GB RAM)</li>
         <li>Volume pricing for companies small and large</li>
         <li>EU and US data residency</li>
         <li>SSO and audit logs</li>
@@ -281,7 +297,7 @@
     </article>
   </section>
 
-  <section class="tile tile--light pricing-compare-tile" id="compare" data-st="2" data-st-key="safety" aria-labelledby="compare-title">
+  <section class="tile tile--light pricing-compare-tile" id="compare" data-st="4" data-st-key="open" aria-labelledby="compare-title">
     <div class="pricing-compare-head">
       <div class="statement-block">
         <h2 class="statement statement--lg" id="compare-title">Compare plans.</h2>
@@ -398,7 +414,7 @@
             <td>8 vCPU · 16 GB · 120 GB</td>
             <td class="is-featured">16 vCPU · 32 GB · 200 GB</td>
             <td>16 vCPU · 32 GB · 200 GB</td>
-            <td>32 vCPU · 128 GB+</td>
+            <td>128 vCPU · 256 GB</td>
           </tr>
           <tr>
             <th scope="row">Teammates</th>
@@ -465,17 +481,7 @@
     </div>
   </section>
 
-  <section id="estimate" data-st="3" data-st-key="mesh" aria-labelledby="estimate-title">
-    <div class="tile tile--light pricing-calc-card">
-      <div class="statement-block">
-        <p class="kicker"><i aria-hidden="true"></i>Calculator</p>
-        <h2 class="statement statement--lg" id="estimate-title">Price a sandbox.</h2>
-        <p class="statement-sub">Prices can’t be shown right now.</p>
-      </div>
-    </div>
-  </section>
-
-  <section class="tile tile--light pricing-faq-tile" id="questions" data-st="4" data-st-key="open" aria-labelledby="faq-title">
+  <section class="tile tile--light pricing-faq-tile" id="questions" data-st="5" data-st-key="open" aria-labelledby="faq-title">
     <div class="statement-block">
       <p class="kicker"><i aria-hidden="true"></i>FAQ</p>
       <h2 class="statement statement--lg" id="faq-title">Questions.</h2>
@@ -493,7 +499,7 @@
     </dl>
   </section>
 
-  <div class="home-finale" data-st="5" data-st-key="end">
+  <div class="home-finale" data-st="6" data-st-key="end">
     <section class="tile tile--light cta-strip" aria-labelledby="access-title">
       <div class="cta-left">
         <h2 id="access-title">Start building.</h2>
