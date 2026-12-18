@@ -19,7 +19,8 @@ use crate::migration::{
 };
 use crate::overlay::OverlayRouteEntry;
 use crate::types::{AttestRequest, AttestResponse, CreateVmRequest, NodeCapacity, VmRecord};
-use crate::uffd::{CHUNK_SHA256_HEADER, ChunkManifest, SNAPSHOT_ORG_HEADER};
+use crate::uffd::{CHUNK_SHA256_HEADER, ChunkManifest, SNAPSHOT_ORG_HEADER, UffdPagerStats};
+use crate::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -38,6 +39,8 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/vms/{vm_id}/start", post(start_vm))
         .route("/v1/vms/{vm_id}/suspend", post(suspend_vm))
         .route("/v1/vms/{vm_id}/resume", post(resume_vm))
+        .route("/v1/vms/{vm_id}/uffd/stats", get(get_vm_uffd_stats))
+        .route("/v1/vms/{vm_id}/uffd/fault", post(post_vm_uffd_fault))
         .route("/v1/vms/{vm_id}/migrate/prepare", post(prepare_migration))
         .route("/v1/vms/{vm_id}/migrate/transfer", post(transfer_migration))
         .route(
@@ -150,6 +153,30 @@ async fn resume_vm(
 ) -> Result<Json<VmRecord>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     Ok(Json(state.manager.resume_vm(&vm_id).await?))
+}
+
+async fn get_vm_uffd_stats(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+) -> Result<Json<UffdPagerStats>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.vm_uffd_stats(&vm_id)?))
+}
+
+async fn post_vm_uffd_fault(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<DemandFaultRequest>,
+) -> Result<Json<DemandFaultResponse>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(
+        state
+            .manager
+            .handle_vm_uffd_fault(&vm_id, req.guest_offset)
+            .await?,
+    ))
 }
 
 async fn destroy_vm(

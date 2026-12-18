@@ -97,6 +97,35 @@ struct SendMigrationPayload {
     local: bool,
 }
 
+#[derive(Serialize)]
+struct SnapshotPayload {
+    destination_url: String,
+}
+
+#[derive(Serialize)]
+struct RestorePayload {
+    source_url: String,
+    prefault: bool,
+}
+
+fn validate_file_url_path(path: &Path, label: &str) -> Result<String, WorkerError> {
+    if !path.is_absolute() {
+        return Err(WorkerError::InvalidRequest(format!(
+            "{label} path must be absolute: {}",
+            path.display()
+        )));
+    }
+    let raw = path
+        .to_str()
+        .ok_or_else(|| WorkerError::InvalidRequest(format!("{label} path must be valid UTF-8")))?;
+    if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+        return Err(WorkerError::InvalidRequest(format!(
+            "{label} path contains disallowed control characters"
+        )));
+    }
+    Ok(format!("file://{raw}"))
+}
+
 /// Pause a running Cloud Hypervisor VMM (`PUT /api/v1/vm.pause`).
 pub async fn vm_pause(api_socket: &Path) -> Result<(), WorkerError> {
     put_json(api_socket, "/api/v1/vm.pause", None, DEFAULT_CH_API_TIMEOUT).await
@@ -164,6 +193,37 @@ pub async fn vm_send_migration(
         timeout,
     )
     .await
+}
+
+/// Snapshot a paused Cloud Hypervisor VMM to `destination_dir`
+/// (`PUT /api/v1/vm.snapshot`).
+pub async fn vm_snapshot(
+    api_socket: &Path,
+    destination_dir: &Path,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    let destination_url = validate_file_url_path(destination_dir, "vm.snapshot destination")?;
+    let body = serde_json::to_vec(&SnapshotPayload { destination_url })
+        .map_err(|err| WorkerError::Vmm(format!("encode vm.snapshot: {err}")))?;
+    put_json(api_socket, "/api/v1/vm.snapshot", Some(&body), timeout).await
+}
+
+/// Restore a Cloud Hypervisor VMM from `source_dir` (`PUT /api/v1/vm.restore`),
+/// typically with `prefault = false` for `MAP_PRIVATE` CoW forks and UFFD lazy
+/// wakes.
+pub async fn vm_restore(
+    api_socket: &Path,
+    source_dir: &Path,
+    prefault: bool,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    let source_url = validate_file_url_path(source_dir, "vm.restore source")?;
+    let body = serde_json::to_vec(&RestorePayload {
+        source_url,
+        prefault,
+    })
+    .map_err(|err| WorkerError::Vmm(format!("encode vm.restore: {err}")))?;
+    put_json(api_socket, "/api/v1/vm.restore", Some(&body), timeout).await
 }
 
 async fn put_json(
@@ -358,5 +418,62 @@ mod tests {
             .expect_err("500 response must fail");
         assert!(err.to_string().contains("HTTP 500"));
         assert!(err.to_string().contains("migration failed"));
+    }
+
+    #[tokio::test]
+    async fn ch_api_client_supports_vm_snapshot_and_vm_restore_with_path_validation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch-snap.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock ch.sock");
+
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut conn, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0_u8; 4096];
+                let n = conn.read(&mut buf).await.expect("read request");
+                captured.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .expect("write response");
+            }
+            captured
+        });
+
+        let snap_dir = dir.path().join("snap-1");
+        vm_snapshot(&sock_path, &snap_dir, Duration::from_secs(5))
+            .await
+            .expect("vm_snapshot");
+        vm_restore(&sock_path, &snap_dir, false, Duration::from_secs(5))
+            .await
+            .expect("vm_restore");
+
+        let requests = server.await.expect("join mock server");
+        assert!(requests[0].starts_with("PUT /api/v1/vm.snapshot HTTP/1.1\r\n"));
+        assert!(requests[0].contains("\"destination_url\":\"file://"));
+        assert!(requests[1].starts_with("PUT /api/v1/vm.restore HTTP/1.1\r\n"));
+        assert!(requests[1].contains("\"source_url\":\"file://"));
+        assert!(requests[1].contains("\"prefault\":false"));
+
+        // Relative paths and control characters must be refused before socket I/O.
+        assert!(
+            vm_restore(
+                &sock_path,
+                Path::new("relative/snap"),
+                false,
+                Duration::from_secs(1)
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            vm_snapshot(
+                &sock_path,
+                Path::new("/tmp/snap\r\nbad"),
+                Duration::from_secs(1)
+            )
+            .await
+            .is_err()
+        );
     }
 }

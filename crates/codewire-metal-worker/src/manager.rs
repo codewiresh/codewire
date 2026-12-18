@@ -34,7 +34,11 @@ use crate::types::{
     AttestRequest, AttestResponse, CreateVmRequest, LaunchMode, NodeCapacity, VmPhase, VmRecord,
     validate_vm_id,
 };
-use crate::uffd::{ChunkManifest, InMemoryChunkStore};
+use crate::uffd::{ChunkManifest, ChunkSource, InMemoryChunkStore, UffdPagerStats};
+use crate::uffd_peer::{
+    ActiveUffdSession, DEFAULT_PEER_FETCH_TIMEOUT, DEFAULT_UFFD_CACHE_BYTES, DemandFaultResponse,
+    FaultResolutionKind, HttpPeerChunkSource,
+};
 use crate::uid_pool::{UidPool, UidSlot};
 use crate::vmm::{VmmBackend, VmmHandle, VmmLaunchSpec};
 
@@ -72,6 +76,7 @@ struct ManagedVm {
     vm_state_dir: PathBuf,
     launch_mode: LaunchMode,
     pending_migration: Option<StagedMigration>,
+    uffd_session: Option<Arc<ActiveUffdSession>>,
 }
 
 enum ShardSlot {
@@ -101,6 +106,8 @@ pub struct MetalVmManager {
     overlay: Option<Arc<dyn OverlayDataplane>>,
     /// Worker-local sparse snapshot chunk store for peer UFFD lazy wakes.
     chunk_store: Arc<InMemoryChunkStore>,
+    /// Optional bearer token used when fetching UFFD chunks from peer workers.
+    peer_auth_token: Option<Arc<String>>,
     active_vms: AtomicU32,
     used_vcpus: AtomicU32,
     used_memory_mib: AtomicU32,
@@ -147,6 +154,7 @@ impl MetalVmManager {
             epoch_verifier,
             overlay,
             chunk_store: Arc::new(InMemoryChunkStore::new()),
+            peer_auth_token: None,
             active_vms: AtomicU32::new(0),
             used_vcpus: AtomicU32::new(0),
             used_memory_mib: AtomicU32::new(0),
@@ -157,6 +165,16 @@ impl MetalVmManager {
 
     pub fn node_name(&self) -> &str {
         &self.config.node_name
+    }
+
+    /// Configure the bearer token presented when fetching snapshot manifests
+    /// and chunks from peer `cw-metal-worker` nodes during UFFD lazy wakes.
+    pub fn with_peer_auth_token(mut self, token: impl Into<String>) -> Self {
+        let token = token.into();
+        if !token.trim().is_empty() {
+            self.peer_auth_token = Some(Arc::new(token));
+        }
+        self
     }
 
     pub fn fenced_epoch_for(&self, vm_id: &str) -> Option<u64> {
@@ -434,6 +452,20 @@ impl MetalVmManager {
             }
         };
 
+        let uffd_session = match self
+            .prepare_uffd_session(&req.organization_id, &req.launch_mode)
+            .await
+        {
+            Ok(session) => session,
+            Err(err) => {
+                let _ = self.netns.destroy(&netns);
+                let _ = self.cgroups.destroy(&cgroup);
+                credentials.wipe();
+                let _ = fs::remove_dir_all(&vm_state_dir);
+                return Err((err, resources));
+            }
+        };
+
         let launch_spec = VmmLaunchSpec {
             vm_id: req.vm_id.clone(),
             vm_state_dir: vm_state_dir.clone(),
@@ -448,6 +480,9 @@ impl MetalVmManager {
         let vmm_handle = match self.vmm.launch(&launch_spec).await {
             Ok(handle) => handle,
             Err(err) => {
+                if let Some(session) = &uffd_session {
+                    session.cancel_and_abort();
+                }
                 let _ = self.netns.destroy(&netns);
                 let _ = self.cgroups.destroy(&cgroup);
                 credentials.wipe();
@@ -457,6 +492,9 @@ impl MetalVmManager {
         };
 
         if let Err(err) = self.cgroups.attach_pid(&cgroup, vmm_handle.pid) {
+            if let Some(session) = &uffd_session {
+                session.cancel_and_abort();
+            }
             let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
             let _ = self.netns.destroy(&netns);
             let _ = self.cgroups.destroy(&cgroup);
@@ -522,6 +560,7 @@ impl MetalVmManager {
             vm_state_dir,
             launch_mode: req.launch_mode,
             pending_migration: None,
+            uffd_session,
         };
 
         {
@@ -532,6 +571,105 @@ impl MetalVmManager {
             shard.insert(req.vm_id, ShardSlot::Ready(Box::new(managed)));
         }
         Ok(record)
+    }
+
+    async fn prepare_uffd_session(
+        &self,
+        organization_id: &str,
+        launch_mode: &LaunchMode,
+    ) -> Result<Option<Arc<ActiveUffdSession>>, WorkerError> {
+        let LaunchMode::UffdLazyWake {
+            snapshot_id,
+            peer_worker_url,
+        } = launch_mode
+        else {
+            return Ok(None);
+        };
+        let (manifest, upstream): (ChunkManifest, Arc<dyn ChunkSource>) = if let Some(peer_url) =
+            peer_worker_url
+        {
+            let peer = Arc::new(HttpPeerChunkSource::new(
+                peer_url,
+                self.peer_auth_token.clone(),
+                DEFAULT_PEER_FETCH_TIMEOUT,
+            )?);
+            let manifest = peer.fetch_manifest(organization_id, snapshot_id).await?;
+            (manifest, peer)
+        } else {
+            let manifest = self
+                .chunk_store
+                .get_manifest(organization_id, snapshot_id)?;
+            let store: Arc<dyn ChunkSource> = Arc::clone(&self.chunk_store) as Arc<dyn ChunkSource>;
+            (manifest, store)
+        };
+        let session = ActiveUffdSession::start(manifest, upstream, DEFAULT_UFFD_CACHE_BYTES)?;
+        Ok(Some(Arc::new(session)))
+    }
+
+    /// Snapshot live UFFD lazy-paging telemetry for `vm_id`.
+    pub fn vm_uffd_stats(&self, vm_id: &str) -> Result<UffdPagerStats, WorkerError> {
+        let shard = self
+            .shard_for(vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let vm = match shard.get(vm_id) {
+            Some(ShardSlot::Ready(vm)) => vm,
+            _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+        };
+        let session = vm
+            .uffd_session
+            .as_ref()
+            .ok_or_else(|| WorkerError::NotFound(format!("{vm_id}:uffd")))?;
+        Ok(session.stats())
+    }
+
+    /// Trigger demand-priority UFFD resolution at `guest_offset` for `vm_id`.
+    pub async fn handle_vm_uffd_fault(
+        &self,
+        vm_id: &str,
+        guest_offset: u64,
+    ) -> Result<DemandFaultResponse, WorkerError> {
+        let session = {
+            let shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let vm = match shard.get(vm_id) {
+                Some(ShardSlot::Ready(vm)) => vm,
+                _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+            };
+            vm.uffd_session
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| WorkerError::NotFound(format!("{vm_id}:uffd")))?
+        };
+        let resolution = session.handle_demand_fault(guest_offset).await?;
+        Ok(DemandFaultResponse {
+            resolution: FaultResolutionKind::from(resolution),
+            stats: session.stats(),
+        })
+    }
+
+    /// Read guest-RAM bytes populated by `vm_id`'s active UFFD session.
+    pub fn read_vm_uffd_slice(
+        &self,
+        vm_id: &str,
+        offset: usize,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, WorkerError> {
+        let shard = self
+            .shard_for(vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let vm = match shard.get(vm_id) {
+            Some(ShardSlot::Ready(vm)) => vm,
+            _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+        };
+        let session = vm
+            .uffd_session
+            .as_ref()
+            .ok_or_else(|| WorkerError::NotFound(format!("{vm_id}:uffd")))?;
+        Ok(session.read_guest_slice(offset, len))
     }
 
     pub fn get_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
@@ -570,6 +708,9 @@ impl MetalVmManager {
             if vm.record.phase == VmPhase::Stopped {
                 return Ok(vm.record.clone());
             }
+            if let Some(session) = vm.uffd_session.take() {
+                session.cancel_and_abort();
+            }
             vm.vmm.take()
         };
         if let Some(handle) = handle {
@@ -589,7 +730,7 @@ impl MetalVmManager {
     }
 
     pub async fn start_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
-        let launch_spec = {
+        let (launch_spec, organization_id) = {
             let shard = self
                 .shard_for(vm_id)
                 .lock()
@@ -619,28 +760,53 @@ impl MetalVmManager {
                     Some(self.config.snapshot_root.join(snapshot_id))
                 }
             };
-            VmmLaunchSpec {
-                vm_id: vm_id.to_owned(),
-                vm_state_dir: vm.vm_state_dir.clone(),
-                uid_slot: vm.uid_slot,
-                resources: vm.record.resources,
-                launch_mode: vm.launch_mode.clone(),
-                kernel_path: self.config.kernel_path.clone(),
-                disk_path: vm.vm_state_dir.join("disk.raw"),
-                snapshot_dir,
-            }
+            (
+                VmmLaunchSpec {
+                    vm_id: vm_id.to_owned(),
+                    vm_state_dir: vm.vm_state_dir.clone(),
+                    uid_slot: vm.uid_slot,
+                    resources: vm.record.resources,
+                    launch_mode: vm.launch_mode.clone(),
+                    kernel_path: self.config.kernel_path.clone(),
+                    disk_path: vm.vm_state_dir.join("disk.raw"),
+                    snapshot_dir,
+                },
+                vm.record.organization_id.clone(),
+            )
         };
 
-        let handle = self.vmm.launch(&launch_spec).await?;
+        let uffd_session = self
+            .prepare_uffd_session(&organization_id, &launch_spec.launch_mode)
+            .await?;
+        let handle = match self.vmm.launch(&launch_spec).await {
+            Ok(handle) => handle,
+            Err(err) => {
+                if let Some(session) = &uffd_session {
+                    session.cancel_and_abort();
+                }
+                return Err(err);
+            }
+        };
         let mut shard = self
             .shard_for(vm_id)
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let vm = match shard.get_mut(vm_id) {
             Some(ShardSlot::Ready(vm)) => vm,
-            _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+            _ => {
+                if let Some(session) = &uffd_session {
+                    session.cancel_and_abort();
+                }
+                return Err(WorkerError::NotFound(vm_id.to_owned()));
+            }
         };
-        self.cgroups.attach_pid(&vm.cgroup, handle.pid)?;
+        if let Err(err) = self.cgroups.attach_pid(&vm.cgroup, handle.pid) {
+            if let Some(session) = &uffd_session {
+                session.cancel_and_abort();
+            }
+            return Err(err);
+        }
+        vm.uffd_session = uffd_session;
         vm.vmm = Some(handle);
         vm.record.phase = VmPhase::Running;
         vm.record.stopped_at = None;
@@ -747,6 +913,9 @@ impl MetalVmManager {
         let Some(managed) = managed else {
             return Ok(());
         };
+        if let Some(session) = &managed.uffd_session {
+            session.cancel_and_abort();
+        }
         if let Some(handle) = managed.vmm {
             // Best-effort VMM termination during destroy.
             let _ = self.vmm.destroy(vm_id, &handle).await;
@@ -1059,6 +1228,9 @@ impl MetalVmManager {
             }
         };
 
+        if let Some(session) = &managed.uffd_session {
+            session.cancel_and_abort();
+        }
         if let Some(handle) = &managed.vmm {
             // Pause first to quiesce guest vCPUs cleanly before teardown.
             let _ = self.vmm.pause(vm_id, handle).await;

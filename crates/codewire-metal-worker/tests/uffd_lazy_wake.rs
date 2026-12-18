@@ -20,8 +20,9 @@ use codewire_metal_worker::types::{CreateVmRequest, LaunchMode, NodeCapacity, Vm
 use codewire_metal_worker::uffd::{
     CHUNK_SHA256_HEADER, CachedChunkSource, ChunkDescriptor, ChunkManifest, ChunkSource,
     FaultResolution, InMemoryChunkStore, InMemoryPageResolver, PageResolver, SNAPSHOT_ORG_HEADER,
-    UffdPager, probe_uffd_capability, sha256_hex,
+    UffdPager, UffdPagerStats, probe_uffd_capability, sha256_hex,
 };
+use codewire_metal_worker::uffd_peer::{DemandFaultResponse, FaultResolutionKind};
 use codewire_metal_worker::uid_pool::UidSlot;
 use codewire_metal_worker::vmm::{CloudHypervisorArgs, InProcessVmmBackend, VmmLaunchSpec};
 use tower::ServiceExt as _;
@@ -481,6 +482,11 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
     assert!(!built.args.iter().any(|a| a.contains("shared=on")));
     assert!(built.args.iter().any(|a| a.contains("prefault=off")));
 
+    let (manifest, chunks) = build_sparse_fixture("org-alpha", "snap-lazy-1", &[0, 4]);
+    manager
+        .register_snapshot_chunks(manifest, chunks)
+        .expect("register local snapshot");
+
     let rec = manager
         .create_vm(CreateVmRequest {
             vm_id: "sandbox-uffd-1".into(),
@@ -495,7 +501,7 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
             },
             launch_mode: LaunchMode::UffdLazyWake {
                 snapshot_id: "snap-lazy-1".into(),
-                peer_worker_url: Some("https://metal-01.internal:9443".into()),
+                peer_worker_url: None,
             },
             daemon_token: "daemon-tok-uffd-1".into(),
             egress_token: "egress-tok-uffd-1".into(),
@@ -507,6 +513,209 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
         .await
         .expect("create UFFD lazy wake VM");
     assert!(rec.shared_memory_disabled);
+    let stats = manager
+        .vm_uffd_stats("sandbox-uffd-1")
+        .expect("active UFFD stats");
+    assert_eq!(stats.snapshot_id, "snap-lazy-1");
+    assert_eq!(stats.present_chunks, 2);
+}
+
+#[tokio::test]
+async fn cross_node_http_peer_uffd_wake_fetches_verified_chunks_and_enforces_tenant_isolation() {
+    let token = "peer-uffd-test-token";
+    let tmp_a = tempfile::tempdir().expect("tempdir a");
+    let tmp_b = tempfile::tempdir().expect("tempdir b");
+
+    let source_mgr = test_manager(tmp_a.path());
+    let present = [0, 5, 42, 200];
+    let (manifest, chunks) = build_sparse_fixture("org-alpha", "snap-cross-node-1", &present);
+    source_mgr
+        .register_snapshot_chunks(manifest, chunks.clone())
+        .expect("register snapshot on source worker");
+
+    let source_app = build_router(ServerState {
+        manager: Arc::clone(&source_mgr),
+        auth_token: Arc::new(token.to_owned()),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind source peer");
+    let source_addr = listener.local_addr().expect("source addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, source_app).await;
+    });
+    let peer_url = format!("http://{source_addr}");
+
+    let target_cfg = WorkerConfig {
+        node_name: "metal-m3-target-02".into(),
+        state_root: tmp_b.path().join("state"),
+        kernel_path: tmp_b.path().join("vmlinux"),
+        snapshot_root: tmp_b.path().join("snapshots"),
+        total_vcpus: 64,
+        total_memory_mib: 65_536,
+        max_vms: 64,
+        uid_base: 220_000,
+    };
+    let target_mgr = Arc::new(
+        MetalVmManager::new(
+            target_cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::new()),
+        )
+        .expect("create target manager")
+        .with_peer_auth_token(token),
+    );
+
+    // 1. Cross-tenant wake attempt must fail closed with EpochFencingViolation (HTTP 403).
+    let cross_tenant_err = target_mgr
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-cross-tenant".into(),
+            environment_id: "env-cross-tenant".into(),
+            organization_id: "org-beta".into(),
+            claim_uid: "claim-beta".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::UffdLazyWake {
+                snapshot_id: "snap-cross-node-1".into(),
+                peer_worker_url: Some(peer_url.clone()),
+            },
+            daemon_token: "d-beta".into(),
+            egress_token: "e-beta".into(),
+            image_digest: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+        })
+        .await
+        .expect_err("cross-tenant peer wake must be refused");
+    assert!(
+        matches!(cross_tenant_err, WorkerError::EpochFencingViolation(_)),
+        "expected EpochFencingViolation, got {cross_tenant_err:?}"
+    );
+    assert_eq!(target_mgr.capacity().active_vms, 0);
+
+    // 2. Same-tenant cross-node wake succeeds and starts background prefetch.
+    let rec = target_mgr
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-cross-ok".into(),
+            environment_id: "env-cross-ok".into(),
+            organization_id: "org-alpha".into(),
+            claim_uid: "claim-alpha".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::UffdLazyWake {
+                snapshot_id: "snap-cross-node-1".into(),
+                peer_worker_url: Some(peer_url),
+            },
+            daemon_token: "d-alpha".into(),
+            egress_token: "e-alpha".into(),
+            image_digest: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+        })
+        .await
+        .expect("same-tenant cross-node UFFD wake");
+    assert_eq!(rec.vm_id, "sandbox-cross-ok");
+
+    // 3. Exercise HTTP fault endpoint on a sparse zero chunk (zero network I/O).
+    let target_app = build_router(ServerState {
+        manager: Arc::clone(&target_mgr),
+        auth_token: Arc::new(token.to_owned()),
+    });
+    let fault_resp = target_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/vms/sandbox-cross-ok/uffd/fault")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "guest_offset": 7 * u64::from(CHUNK_SIZE) }).to_string(),
+                ))
+                .expect("fault req"),
+        )
+        .await
+        .expect("fault resp");
+    assert_eq!(fault_resp.status(), StatusCode::OK);
+    let fault_bytes = axum::body::to_bytes(fault_resp.into_body(), 64 * 1024)
+        .await
+        .expect("fault body");
+    let fault: DemandFaultResponse = serde_json::from_slice(&fault_bytes).expect("decode fault");
+    assert_eq!(
+        fault.resolution,
+        FaultResolutionKind::ZeroPage {
+            chunk_index: 7,
+            byte_len: CHUNK_SIZE as usize,
+        }
+    );
+
+    // 4. Wait for background streaming prefetch to complete via GET /v1/vms/{id}/uffd/stats.
+    let mut final_stats: Option<UffdPagerStats> = None;
+    for _ in 0..100 {
+        let stats_resp = target_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/vms/sandbox-cross-ok/uffd/stats")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("stats req"),
+            )
+            .await
+            .expect("stats resp");
+        assert_eq!(stats_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(stats_resp.into_body(), 64 * 1024)
+            .await
+            .expect("stats body");
+        let stats: UffdPagerStats = serde_json::from_slice(&body).expect("decode stats");
+        if stats.background_complete {
+            final_stats = Some(stats);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stats = final_stats.expect("background prefetch completed within timeout");
+    assert_eq!(stats.present_chunks, present.len());
+    assert_eq!(stats.remote_fetches, present.len() as u64);
+    assert_eq!(stats.integrity_failures, 0);
+    assert_eq!(source_mgr.chunk_store().fetch_count(), present.len() as u64);
+
+    // 5. Every present chunk matches source bytes exactly; sparse chunks remain zero.
+    for &idx in &present {
+        let off = (idx as usize) * (CHUNK_SIZE as usize);
+        let got = target_mgr
+            .read_vm_uffd_slice("sandbox-cross-ok", off, CHUNK_SIZE as usize)
+            .expect("read slice")
+            .expect("in bounds");
+        assert_eq!(got, chunks[&idx]);
+    }
+    let sparse_chunk = target_mgr
+        .read_vm_uffd_slice(
+            "sandbox-cross-ok",
+            7 * (CHUNK_SIZE as usize),
+            CHUNK_SIZE as usize,
+        )
+        .expect("read sparse slice")
+        .expect("in bounds");
+    assert!(sparse_chunk.iter().all(|&b| b == 0));
+
+    // 6. Stopping the VM cancels and removes its active UFFD session.
+    target_mgr.stop_vm("sandbox-cross-ok").await.expect("stop");
+    assert!(matches!(
+        target_mgr.vm_uffd_stats("sandbox-cross-ok"),
+        Err(WorkerError::NotFound(_))
+    ));
 }
 
 #[cfg(target_os = "linux")]

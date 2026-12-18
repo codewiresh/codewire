@@ -47,6 +47,8 @@ use crate::sandbox::{ClaimOpts, claim_name};
 
 mod migration;
 pub use migration::LiveMigrationReceipt;
+mod uffd_wake;
+pub use uffd_wake::{UffdLazyWakeReceipt, UffdLazyWakeRequest};
 
 #[cfg(test)]
 mod tests;

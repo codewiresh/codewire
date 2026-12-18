@@ -216,7 +216,8 @@ async fn main() -> anyhow::Result<()> {
     let vmm = Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary));
     let manager = Arc::new(
         MetalVmManager::new_with_epoch_verifier(config, cgroups, netns, vmm, epoch_verifier)
-            .context("initialize cw-metal-worker VM manager")?,
+            .context("initialize cw-metal-worker VM manager")?
+            .with_peer_auth_token(auth_token.clone()),
     );
     let capacity = manager.capacity();
     tracing::info!(

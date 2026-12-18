@@ -13,5 +13,6 @@ pub mod server;
 pub mod session;
 pub mod types;
 pub mod uffd;
+pub mod uffd_peer;
 pub mod uid_pool;
 pub mod vmm;

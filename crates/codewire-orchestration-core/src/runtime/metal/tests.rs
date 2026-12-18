@@ -44,7 +44,8 @@ async fn spawn_named_test_worker(
             Arc::new(InProcessVmmBackend::new()),
             verifier,
         )
-        .expect("init MetalVmManager"),
+        .expect("init MetalVmManager")
+        .with_peer_auth_token(auth_token),
     );
     let app = build_router(ServerState {
         manager,
@@ -710,4 +711,205 @@ async fn metal_driver_concurrent_multi_tenant_live_migrations_soak() {
     let caps = driver.node_capacities().await.expect("capacities");
     let total_active: u32 = caps.iter().map(|c| c.active_vms).sum();
     assert_eq!(total_active, 6);
+}
+
+#[tokio::test]
+async fn metal_driver_orchestrates_cross_node_uffd_fork_and_enforces_org_gate() {
+    use codewire_metal_worker::uffd::{ChunkDescriptor, ChunkManifest, sha256_hex};
+    use codewire_metal_worker::uffd_peer::FaultResolutionKind;
+
+    let token = "m3-driver-test-token";
+    let authority = EpochAuthority::generate();
+    let verifier = authority.verifier();
+    let overlay = Arc::new(InMemoryOverlayDataplane::new(verifier.clone()));
+
+    // Spawn two real HTTP workers so node-b fetches chunks over HTTP from node-a.
+    let dir_a = tempfile::tempdir().expect("tempdir a");
+    let mgr_a = Arc::new(
+        MetalVmManager::new_with_epoch_verifier(
+            WorkerConfig {
+                node_name: "metal-node-a".into(),
+                state_root: dir_a.path().to_path_buf(),
+                kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: dir_a.path().join("snapshots"),
+                total_vcpus: 64,
+                total_memory_mib: 65_536,
+                max_vms: 64,
+                uid_base: DEFAULT_UID_BASE,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::new()),
+            Some(verifier.clone()),
+        )
+        .expect("init node-a")
+        .with_peer_auth_token(token),
+    );
+
+    let chunk_size: u32 = 64 * 1024;
+    let present = [0u32, 3, 19];
+    let mut descriptors = Vec::new();
+    let mut chunks = HashMap::new();
+    for &idx in &present {
+        let mut data = vec![u8::try_from((idx % 200) + 1).expect("byte"); chunk_size as usize];
+        data[0..4].copy_from_slice(&idx.to_le_bytes());
+        descriptors.push(ChunkDescriptor {
+            chunk_index: idx,
+            byte_len: chunk_size,
+            sha256_hex: sha256_hex(&data),
+        });
+        chunks.insert(idx, data);
+    }
+    let manifest = ChunkManifest {
+        snapshot_id: "snap-fork-m3".into(),
+        organization_id: "org-opted-in".into(),
+        total_memory_bytes: u64::from(chunk_size) * 64,
+        chunk_size_bytes: chunk_size,
+        present_chunks: descriptors,
+    };
+    mgr_a
+        .register_snapshot_chunks(manifest, chunks)
+        .expect("register sparse snapshot on node-a");
+
+    let app_a = build_router(ServerState {
+        manager: Arc::clone(&mgr_a),
+        auth_token: Arc::new(token.to_owned()),
+    });
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind node-a");
+    let url_a = format!("http://{}", listener_a.local_addr().expect("addr a"));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener_a, app_a).await;
+    });
+
+    let (_dir_b, url_b) = spawn_named_test_worker("metal-node-b", token, Some(verifier)).await;
+
+    let driver = MetalDriver::new_with_overlay(
+        MetalDriverConfig {
+            endpoints: vec![
+                MetalWorkerEndpoint {
+                    node_name: "metal-node-a".into(),
+                    base_url: url_a.clone(),
+                },
+                MetalWorkerEndpoint {
+                    node_name: "metal-node-b".into(),
+                    base_url: url_b,
+                },
+            ],
+            auth_token: token.into(),
+            default_golden_snapshot_id: None,
+            org_gate: MetalV2OrgGate::parse("org-opted-in,org-other-allowed").expect("gate"),
+            request_timeout: Duration::from_secs(5),
+        },
+        authority,
+        overlay.clone(),
+    )
+    .expect("construct MetalDriver");
+
+    // 1. Non-opted-in org is refused fail-closed before contacting any worker.
+    let denied = driver
+        .uffd_lazy_wake_vm(UffdLazyWakeRequest {
+            environment_id: "env-denied".into(),
+            organization_id: "org-not-allowed".into(),
+            snapshot_id: "snap-fork-m3".into(),
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            source_node_name: Some("metal-node-a".into()),
+            peer_worker_url: None,
+            target_node_name: Some("metal-node-b".into()),
+            operation_generation: 1,
+            image_digest: None,
+            claim_name_override: None,
+        })
+        .await;
+    assert!(denied.is_err());
+
+    // 2. Cross-tenant fork attempt by another allowed org is refused by source peer (403).
+    let cross_tenant = driver
+        .uffd_lazy_wake_vm(UffdLazyWakeRequest {
+            environment_id: "env-cross-tenant".into(),
+            organization_id: "org-other-allowed".into(),
+            snapshot_id: "snap-fork-m3".into(),
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            source_node_name: Some("metal-node-a".into()),
+            peer_worker_url: None,
+            target_node_name: Some("metal-node-b".into()),
+            operation_generation: 1,
+            image_digest: None,
+            claim_name_override: None,
+        })
+        .await;
+    assert!(cross_tenant.is_err());
+
+    // 3. Same-tenant cross-node UFFD fork succeeds on metal-node-b fetching from metal-node-a.
+    let receipt = driver
+        .uffd_lazy_wake_vm(UffdLazyWakeRequest {
+            environment_id: "env-uffd-fork-1".into(),
+            organization_id: "org-opted-in".into(),
+            snapshot_id: "snap-fork-m3".into(),
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            source_node_name: Some("metal-node-a".into()),
+            peer_worker_url: None,
+            target_node_name: Some("metal-node-b".into()),
+            operation_generation: 1,
+            image_digest: None,
+            claim_name_override: None,
+        })
+        .await
+        .expect("cross-node UFFD fork");
+    assert_eq!(receipt.target_node, "metal-node-b");
+    assert_eq!(receipt.peer_worker_url.as_deref(), Some(url_a.as_str()));
+    assert_eq!(receipt.uffd_stats.snapshot_id, "snap-fork-m3");
+    assert_eq!(receipt.uffd_stats.present_chunks, present.len());
+
+    // Overlay route is installed on metal-node-b at epoch 1.
+    let route = overlay
+        .lookup_by_vm(&receipt.vm_id)
+        .expect("overlay route installed");
+    assert_eq!(route.owner_node, "metal-node-b");
+    assert_eq!(route.virtual_ip, receipt.virtual_ip);
+
+    // Trigger a demand fault on a sparse zero chunk.
+    let fault = driver
+        .trigger_vm_uffd_fault(&receipt.vm_id, 10 * u64::from(chunk_size))
+        .await
+        .expect("trigger zero-page demand fault");
+    assert_eq!(
+        fault.resolution,
+        FaultResolutionKind::ZeroPage {
+            chunk_index: 10,
+            byte_len: chunk_size as usize,
+        }
+    );
+
+    // Wait for background prefetch on metal-node-b to finish streaming from metal-node-a.
+    let mut completed = false;
+    for _ in 0..100 {
+        if let Some(stats) = driver
+            .vm_uffd_stats(&receipt.vm_id)
+            .await
+            .expect("poll stats")
+            && stats.background_complete
+        {
+            assert_eq!(stats.remote_fetches, present.len() as u64);
+            assert_eq!(stats.integrity_failures, 0);
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(completed, "background prefetch must complete");
+    assert_eq!(mgr_a.chunk_store().fetch_count(), present.len() as u64);
 }
