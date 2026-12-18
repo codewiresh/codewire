@@ -224,9 +224,13 @@ pub fn probe_uffd_capability() -> UffdCapability {
     #[cfg(target_os = "linux")]
     {
         match linux_uffd::probe_kernel_uffd() {
-            Ok(()) => UffdCapability {
+            Ok(linux_uffd::UffdOpenBackend::DevUserfaultfd) => UffdCapability {
                 supported: true,
-                reason: "kernel userfaultfd API ready".into(),
+                reason: "kernel userfaultfd API ready via /dev/userfaultfd".into(),
+            },
+            Ok(linux_uffd::UffdOpenBackend::Syscall) => UffdCapability {
+                supported: true,
+                reason: "kernel userfaultfd API ready via SYS_userfaultfd".into(),
             },
             Err(reason) => UffdCapability {
                 supported: false,
@@ -335,13 +339,16 @@ pub mod linux_uffd {
 
     const UFFD_API: u64 = 0xAA;
     const UFFDIO_REGISTER_MODE_MISSING: u64 = 1 << 0;
+    const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
 
     // Exact Linux `linux/userfaultfd.h` ioctl request codes:
-    //   UFFDIO_API        = _IOWR(0xAA, 0x3F, struct uffdio_api [24])
-    //   UFFDIO_REGISTER   = _IOWR(0xAA, 0x00, struct uffdio_register [32])
-    //   UFFDIO_UNREGISTER = _IOR (0xAA, 0x01, struct uffdio_range [16])
-    //   UFFDIO_COPY       = _IOWR(0xAA, 0x03, struct uffdio_copy [40])
-    //   UFFDIO_ZEROPAGE   = _IOWR(0xAA, 0x04, struct uffdio_zeropage [32])
+    //   USERFAULTFD_IOC_NEW = _IO  (0xAA, 0x00)
+    //   UFFDIO_API          = _IOWR(0xAA, 0x3F, struct uffdio_api [24])
+    //   UFFDIO_REGISTER     = _IOWR(0xAA, 0x00, struct uffdio_register [32])
+    //   UFFDIO_UNREGISTER   = _IOR (0xAA, 0x01, struct uffdio_range [16])
+    //   UFFDIO_COPY         = _IOWR(0xAA, 0x03, struct uffdio_copy [40])
+    //   UFFDIO_ZEROPAGE     = _IOWR(0xAA, 0x04, struct uffdio_zeropage [32])
+    const USERFAULTFD_IOC_NEW: libc::Ioctl = 0x0000_AA00_u32 as libc::Ioctl;
     const UFFDIO_API: libc::Ioctl = 0xC018_AA3F_u32 as libc::Ioctl;
     const UFFDIO_REGISTER: libc::Ioctl = 0xC020_AA00_u32 as libc::Ioctl;
     const UFFDIO_UNREGISTER: libc::Ioctl = 0x8010_AA01_u32 as libc::Ioctl;
@@ -389,7 +396,54 @@ pub mod linux_uffd {
         zeropage: i64,
     }
 
-    fn open_uffd() -> io::Result<OwnedFd> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct UffdPagefaultArg {
+        flags: u64,
+        address: u64,
+        feat_ptid: u32,
+        pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct UffdMsg {
+        event: u8,
+        reserved1: u8,
+        reserved2: u16,
+        reserved3: u32,
+        arg: UffdPagefaultArg,
+    }
+
+    /// How the Linux `userfaultfd` descriptor was opened.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum UffdOpenBackend {
+        DevUserfaultfd,
+        Syscall,
+    }
+
+    fn open_via_dev_userfaultfd() -> io::Result<OwnedFd> {
+        let path = c"/dev/userfaultfd";
+        // SAFETY: `path` is a valid NUL-terminated C string; `O_RDWR | O_CLOEXEC`
+        // opens the Linux 6.1+ `/dev/userfaultfd` device node when permitted.
+        let dev_raw = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if dev_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `dev_raw` is a freshly opened valid file descriptor.
+        let dev_fd = unsafe { OwnedFd::from_raw_fd(dev_raw) };
+        let flags = (libc::O_CLOEXEC | libc::O_NONBLOCK) as libc::c_ulong;
+        // SAFETY: `USERFAULTFD_IOC_NEW` takes the uffd flags integer and returns
+        // a new userfaultfd descriptor or `-1` with `errno` set.
+        let raw = unsafe { libc::ioctl(dev_fd.as_raw_fd(), USERFAULTFD_IOC_NEW, flags) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a freshly created, valid userfaultfd file descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    fn open_via_syscall() -> io::Result<OwnedFd> {
         // SAFETY: `SYS_userfaultfd` takes a single flags argument and returns
         // a new file descriptor or `-1` with `errno` set.
         let raw = unsafe {
@@ -404,7 +458,22 @@ pub mod linux_uffd {
         let fd = libc::c_int::try_from(raw)
             .map_err(|_| io::Error::other("userfaultfd returned out-of-range fd"))?;
         // SAFETY: `fd` is a freshly created, valid file descriptor owned exclusively here.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn open_uffd() -> io::Result<(OwnedFd, UffdOpenBackend)> {
+        let (owned, backend) = match open_via_dev_userfaultfd() {
+            Ok(fd) => (fd, UffdOpenBackend::DevUserfaultfd),
+            Err(dev_err) => match open_via_syscall() {
+                Ok(fd) => (fd, UffdOpenBackend::Syscall),
+                Err(sys_err) => {
+                    return Err(io::Error::new(
+                        sys_err.kind(),
+                        format!("/dev/userfaultfd: {dev_err}; SYS_userfaultfd: {sys_err}"),
+                    ));
+                }
+            },
+        };
 
         let mut api = UffdioApi {
             api: UFFD_API,
@@ -417,11 +486,13 @@ pub mod linux_uffd {
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(owned)
+        Ok((owned, backend))
     }
 
-    pub(crate) fn probe_kernel_uffd() -> Result<(), String> {
-        open_uffd().map(|_fd| ()).map_err(|err| err.to_string())
+    pub(crate) fn probe_kernel_uffd() -> Result<UffdOpenBackend, String> {
+        open_uffd()
+            .map(|(_fd, backend)| backend)
+            .map_err(|err| err.to_string())
     }
 
     /// Active Linux `userfaultfd` session registered over a page-aligned
@@ -453,7 +524,8 @@ pub mod linux_uffd {
                     "UFFD region base and length must be non-zero and page-aligned".into(),
                 ));
             }
-            let fd = open_uffd().map_err(|err| WorkerError::Uffd(format!("open uffd: {err}")))?;
+            let (fd, _backend) =
+                open_uffd().map_err(|err| WorkerError::Uffd(format!("open uffd: {err}")))?;
             let mut reg = UffdioRegister {
                 range: UffdioRange {
                     start: base_addr as u64,
@@ -480,6 +552,83 @@ pub mod linux_uffd {
 
         pub fn raw_fd(&self) -> libc::c_int {
             self.fd.as_raw_fd()
+        }
+
+        pub fn base_addr(&self) -> usize {
+            self.base_addr
+        }
+
+        pub fn region_len(&self) -> usize {
+            self.region_len
+        }
+
+        /// Non-blocking read of one pending `UFFD_EVENT_PAGEFAULT` from the
+        /// kernel, returning the fault's guest-RAM offset (`Ok(None)` on
+        /// `EAGAIN`/`EWOULDBLOCK`).
+        pub fn try_read_pagefault_offset(&self) -> Result<Option<u64>, WorkerError> {
+            let mut msg = std::mem::MaybeUninit::<UffdMsg>::zeroed();
+            // SAFETY: `self.fd` is a valid non-blocking userfaultfd descriptor
+            // and `msg` points to a writable `UffdMsg` buffer matching kernel ABI.
+            let n = unsafe {
+                libc::read(
+                    self.fd.as_raw_fd(),
+                    msg.as_mut_ptr().cast::<libc::c_void>(),
+                    std::mem::size_of::<UffdMsg>(),
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    return Ok(None);
+                }
+                return Err(WorkerError::Uffd(format!("read uffd_msg failed: {err}")));
+            }
+            if n as usize != std::mem::size_of::<UffdMsg>() {
+                return Err(WorkerError::Uffd(format!(
+                    "short uffd_msg read: got {n} bytes, expected {}",
+                    std::mem::size_of::<UffdMsg>()
+                )));
+            }
+            // SAFETY: Kernel wrote a complete `UffdMsg` into `msg`.
+            let msg = unsafe { msg.assume_init() };
+            if msg.event != UFFD_EVENT_PAGEFAULT {
+                return Err(WorkerError::Uffd(format!(
+                    "unexpected userfaultfd event code {}",
+                    msg.event
+                )));
+            }
+            let addr = usize::try_from(msg.arg.address)
+                .map_err(|_| WorkerError::Uffd("UFFD fault address exceeds usize".into()))?;
+            let end = self
+                .base_addr
+                .checked_add(self.region_len)
+                .ok_or_else(|| WorkerError::Uffd("UFFD region end overflow".into()))?;
+            if addr < self.base_addr || addr >= end {
+                return Err(WorkerError::Uffd(format!(
+                    "UFFD fault address 0x{addr:x} outside registered region 0x{:x}..0x{end:x}",
+                    self.base_addr
+                )));
+            }
+            Ok(Some((addr - self.base_addr) as u64))
+        }
+
+        /// Poll the `userfaultfd` descriptor for readability up to `timeout_ms`.
+        pub fn poll_readable(&self, timeout_ms: libc::c_int) -> Result<bool, WorkerError> {
+            let mut pfd = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to a single valid `pollfd` struct.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    return Ok(false);
+                }
+                return Err(WorkerError::Uffd(format!("poll uffd failed: {err}")));
+            }
+            Ok(rc > 0 && (pfd.revents & libc::POLLIN) != 0)
         }
 
         fn checked_target_addr(&self, guest_offset: u64, len: usize) -> Result<u64, WorkerError> {

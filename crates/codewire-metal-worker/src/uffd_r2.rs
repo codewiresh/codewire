@@ -1,0 +1,796 @@
+//! Chunked AEAD-encrypted R2/object-store [`ChunkSource`] for cold UFFD wakes
+//! (#8109 Milestone 3 Slice 3).
+//!
+//! Security invariants:
+//! - Every chunk is encrypted independently with AES-256-GCM using a 96-bit
+//!   nonce `base_nonce (8B) || chunk_index.to_be_bytes() (4B)` so demand faults
+//!   can decrypt any hot RAM chunk out of order without downloading the whole
+//!   snapshot.
+//! - Every chunk's AAD binds `(domain_prefix, organization_id, snapshot_id,
+//!   chunk_index, plaintext_len, plaintext_sha256_hex)` with length-prefixed
+//!   fields so cross-tenant chunk substitution, cross-snapshot substitution,
+//!   chunk reordering, and truncation fail AEAD authentication immediately.
+//! - After AEAD verification, the decrypted plaintext is additionally verified
+//!   against the pinned [`ChunkDescriptor`] byte length and SHA-256 digest.
+//! - Object keys validate `organization_id` and `snapshot_id` strictly to prevent
+//!   path traversal or cross-tenant key aliasing.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use async_trait::async_trait;
+use rand::RngCore as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+use zeroize::Zeroizing;
+
+use crate::error::WorkerError;
+use crate::types::validate_vm_id;
+use crate::uffd::{ChunkDescriptor, ChunkManifest, ChunkSource, MAX_CHUNK_BYTES, sha256_hex};
+
+/// Fixed 8-byte binary header magic for AEAD-sealed UFFD R2 chunks.
+pub const R2_CHUNK_MAGIC: [u8; 8] = *b"CWUFD01\0";
+/// AES-256 DEK length in bytes.
+pub const R2_AES_256_KEY_BYTES: usize = 32;
+/// Per-snapshot random nonce prefix length in bytes.
+pub const R2_BASE_NONCE_BYTES: usize = 8;
+/// AES-GCM authentication tag length in bytes.
+pub const R2_AEAD_TAG_BYTES: usize = 16;
+/// Fixed header size: 8B magic + 8B base_nonce + 4B big-endian chunk_index.
+pub const R2_CHUNK_HEADER_BYTES: usize = R2_CHUNK_MAGIC.len() + R2_BASE_NONCE_BYTES + 4;
+/// Default timeout for HTTP R2 object fetches.
+pub const DEFAULT_R2_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+const AAD_DOMAIN_PREFIX: &[u8] = b"cwuffd-r2-v1\0";
+const MAX_SEALED_CHUNK_HTTP_BYTES: usize =
+    (MAX_CHUNK_BYTES as usize) + R2_CHUNK_HEADER_BYTES + R2_AEAD_TAG_BYTES + 16 * 1024;
+
+/// Validate an organization identifier used in object keys and AAD bindings.
+pub fn validate_org_id(org_id: &str) -> Result<(), WorkerError> {
+    if org_id.is_empty() || org_id.len() > 128 {
+        return Err(WorkerError::InvalidRequest(
+            "organization_id must be 1..=128 ASCII characters".into(),
+        ));
+    }
+    if !org_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(WorkerError::InvalidRequest(format!(
+            "organization_id {org_id:?} contains disallowed key characters"
+        )));
+    }
+    if org_id.starts_with('-') || org_id.starts_with('_') {
+        return Err(WorkerError::InvalidRequest(format!(
+            "organization_id {org_id:?} must start with an alphanumeric character"
+        )));
+    }
+    Ok(())
+}
+
+/// Build the canonical tenant-isolated R2 object key for one encrypted chunk.
+///
+/// Format: `<prefix>/<organization_id>/<snapshot_id>/chunks/<chunk_index:08>.cwe`
+pub fn r2_chunk_object_key(
+    prefix: &str,
+    organization_id: &str,
+    snapshot_id: &str,
+    chunk_index: u32,
+) -> Result<String, WorkerError> {
+    validate_org_id(organization_id)?;
+    validate_vm_id(snapshot_id).map_err(WorkerError::InvalidRequest)?;
+    let trimmed_prefix = prefix.trim().trim_matches('/');
+    if trimmed_prefix.contains("..")
+        || trimmed_prefix
+            .bytes()
+            .any(|b| b == b'\\' || b == 0 || b == b'\r' || b == b'\n' || b.is_ascii_whitespace())
+    {
+        return Err(WorkerError::InvalidRequest(
+            "R2 key prefix contains disallowed characters".into(),
+        ));
+    }
+    if trimmed_prefix.is_empty() {
+        Ok(format!(
+            "{organization_id}/{snapshot_id}/chunks/{chunk_index:08}.cwe"
+        ))
+    } else {
+        Ok(format!(
+            "{trimmed_prefix}/{organization_id}/{snapshot_id}/chunks/{chunk_index:08}.cwe"
+        ))
+    }
+}
+
+/// Encode canonical length-prefixed AAD binding a chunk to its exact tenant,
+/// snapshot, chunk index, plaintext length, and pinned SHA-256 digest.
+pub fn encode_r2_chunk_aad(
+    organization_id: &str,
+    snapshot_id: &str,
+    descriptor: &ChunkDescriptor,
+) -> Result<Vec<u8>, WorkerError> {
+    validate_org_id(organization_id)?;
+    validate_vm_id(snapshot_id).map_err(WorkerError::InvalidRequest)?;
+    let org_bytes = organization_id.as_bytes();
+    let snap_bytes = snapshot_id.as_bytes();
+    let sha_bytes = descriptor.sha256_hex.as_bytes();
+    let org_len = u32::try_from(org_bytes.len())
+        .map_err(|_| WorkerError::InvalidRequest("organization_id too long".into()))?;
+    let snap_len = u32::try_from(snap_bytes.len())
+        .map_err(|_| WorkerError::InvalidRequest("snapshot_id too long".into()))?;
+    let sha_len = u32::try_from(sha_bytes.len())
+        .map_err(|_| WorkerError::InvalidRequest("sha256_hex too long".into()))?;
+
+    let mut out = Vec::with_capacity(
+        AAD_DOMAIN_PREFIX.len()
+            + 4
+            + org_bytes.len()
+            + 4
+            + snap_bytes.len()
+            + 4
+            + 4
+            + 4
+            + sha_bytes.len(),
+    );
+    out.extend_from_slice(AAD_DOMAIN_PREFIX);
+    out.extend_from_slice(&org_len.to_le_bytes());
+    out.extend_from_slice(org_bytes);
+    out.extend_from_slice(&snap_len.to_le_bytes());
+    out.extend_from_slice(snap_bytes);
+    out.extend_from_slice(&descriptor.chunk_index.to_le_bytes());
+    out.extend_from_slice(&descriptor.byte_len.to_le_bytes());
+    out.extend_from_slice(&sha_len.to_le_bytes());
+    out.extend_from_slice(sha_bytes);
+    Ok(out)
+}
+
+fn derive_chunk_nonce(base_nonce: [u8; R2_BASE_NONCE_BYTES], chunk_index: u32) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[..R2_BASE_NONCE_BYTES].copy_from_slice(&base_nonce);
+    nonce[R2_BASE_NONCE_BYTES..].copy_from_slice(&chunk_index.to_be_bytes());
+    nonce
+}
+
+/// Generate a fresh random 256-bit DEK wrapped in [`Zeroizing`].
+pub fn generate_r2_dek() -> Zeroizing<[u8; R2_AES_256_KEY_BYTES]> {
+    let mut key = Zeroizing::new([0u8; R2_AES_256_KEY_BYTES]);
+    rand::rngs::OsRng.fill_bytes(&mut *key);
+    key
+}
+
+/// Generate a fresh random 64-bit per-snapshot base nonce.
+pub fn generate_r2_base_nonce() -> [u8; R2_BASE_NONCE_BYTES] {
+    let mut nonce = [0u8; R2_BASE_NONCE_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    nonce
+}
+
+/// Encrypt one plaintext RAM chunk into a self-describing AEAD-sealed R2 object.
+pub fn encrypt_r2_chunk(
+    dek: &[u8; R2_AES_256_KEY_BYTES],
+    base_nonce: [u8; R2_BASE_NONCE_BYTES],
+    organization_id: &str,
+    snapshot_id: &str,
+    descriptor: &ChunkDescriptor,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, WorkerError> {
+    let expected_len = usize::try_from(descriptor.byte_len)
+        .map_err(|_| WorkerError::InvalidRequest("chunk byte_len exceeds usize".into()))?;
+    if plaintext.len() != expected_len {
+        return Err(WorkerError::InvalidRequest(format!(
+            "chunk {} plaintext length {} does not match descriptor {}",
+            descriptor.chunk_index,
+            plaintext.len(),
+            descriptor.byte_len
+        )));
+    }
+    if sha256_hex(plaintext) != descriptor.sha256_hex {
+        return Err(WorkerError::InvalidRequest(format!(
+            "chunk {} plaintext SHA-256 does not match descriptor",
+            descriptor.chunk_index
+        )));
+    }
+
+    let aad = encode_r2_chunk_aad(organization_id, snapshot_id, descriptor)?;
+    let nonce_bytes = derive_chunk_nonce(base_nonce, descriptor.chunk_index);
+    let cipher = Aes256Gcm::new_from_slice(dek)
+        .map_err(|_| WorkerError::Uffd("failed to initialize AES-256-GCM cipher".into()))?;
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| WorkerError::Uffd("R2 chunk AEAD encryption failed".into()))?;
+
+    let mut sealed = Vec::with_capacity(R2_CHUNK_HEADER_BYTES + ciphertext.len());
+    sealed.extend_from_slice(&R2_CHUNK_MAGIC);
+    sealed.extend_from_slice(&base_nonce);
+    sealed.extend_from_slice(&descriptor.chunk_index.to_be_bytes());
+    sealed.extend_from_slice(&ciphertext);
+    Ok(sealed)
+}
+
+/// Decrypt and authenticate one AEAD-sealed R2 chunk object against the
+/// expected tenant/org/snapshot AAD and pinned [`ChunkDescriptor`] SHA-256.
+pub fn decrypt_r2_chunk(
+    dek: &[u8; R2_AES_256_KEY_BYTES],
+    organization_id: &str,
+    snapshot_id: &str,
+    descriptor: &ChunkDescriptor,
+    sealed: &[u8],
+) -> Result<Vec<u8>, WorkerError> {
+    let expected_len = usize::try_from(descriptor.byte_len)
+        .map_err(|_| WorkerError::Uffd("chunk byte_len exceeds usize".into()))?;
+    let expected_sealed_len = R2_CHUNK_HEADER_BYTES
+        .checked_add(expected_len)
+        .and_then(|n| n.checked_add(R2_AEAD_TAG_BYTES))
+        .ok_or_else(|| WorkerError::Uffd("sealed chunk length overflow".into()))?;
+
+    if sealed.len() != expected_sealed_len {
+        return Err(WorkerError::EpochFencingViolation(format!(
+            "sealed R2 chunk {snapshot_id}:chunk:{} length {} does not match expected {expected_sealed_len}",
+            descriptor.chunk_index,
+            sealed.len()
+        )));
+    }
+    if sealed[..R2_CHUNK_MAGIC.len()] != R2_CHUNK_MAGIC {
+        return Err(WorkerError::EpochFencingViolation(format!(
+            "sealed R2 chunk {snapshot_id}:chunk:{} has invalid magic",
+            descriptor.chunk_index
+        )));
+    }
+
+    let mut base_nonce = [0u8; R2_BASE_NONCE_BYTES];
+    base_nonce
+        .copy_from_slice(&sealed[R2_CHUNK_MAGIC.len()..R2_CHUNK_MAGIC.len() + R2_BASE_NONCE_BYTES]);
+    let mut index_bytes = [0u8; 4];
+    index_bytes.copy_from_slice(
+        &sealed[R2_CHUNK_MAGIC.len() + R2_BASE_NONCE_BYTES..R2_CHUNK_HEADER_BYTES],
+    );
+    let header_chunk_index = u32::from_be_bytes(index_bytes);
+    if header_chunk_index != descriptor.chunk_index {
+        return Err(WorkerError::EpochFencingViolation(format!(
+            "sealed R2 chunk index mismatch: header={header_chunk_index}, expected={}",
+            descriptor.chunk_index
+        )));
+    }
+
+    let aad = encode_r2_chunk_aad(organization_id, snapshot_id, descriptor)?;
+    let nonce_bytes = derive_chunk_nonce(base_nonce, descriptor.chunk_index);
+    let cipher = Aes256Gcm::new_from_slice(dek)
+        .map_err(|_| WorkerError::Uffd("failed to initialize AES-256-GCM cipher".into()))?;
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &sealed[R2_CHUNK_HEADER_BYTES..],
+                aad: &aad,
+            },
+        )
+        .map_err(|_| {
+            WorkerError::EpochFencingViolation(format!(
+                "R2 chunk AEAD authentication failed for org={organization_id} snapshot={snapshot_id} chunk={}",
+                descriptor.chunk_index
+            ))
+        })?;
+
+    if plaintext.len() != expected_len || sha256_hex(&plaintext) != descriptor.sha256_hex {
+        return Err(WorkerError::Uffd(format!(
+            "decrypted R2 chunk {snapshot_id}:chunk:{} failed SHA-256 verification",
+            descriptor.chunk_index
+        )));
+    }
+
+    Ok(plaintext)
+}
+
+/// Async object-store transport for encrypted UFFD RAM chunks (Cloudflare R2 /
+/// S3-compatible gateway or in-memory test store).
+#[async_trait]
+pub trait R2ObjectStore: Send + Sync {
+    async fn get_object(&self, object_key: &str) -> Result<Vec<u8>, WorkerError>;
+    async fn put_object(&self, object_key: &str, data: Vec<u8>) -> Result<(), WorkerError>;
+}
+
+/// In-memory R2 object store for deterministic tests and benchmarks.
+#[derive(Default)]
+pub struct InMemoryR2ObjectStore {
+    objects: Mutex<HashMap<String, Vec<u8>>>,
+    get_count: AtomicU64,
+    put_count: AtomicU64,
+}
+
+impl std::fmt::Debug for InMemoryR2ObjectStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let object_count = self
+            .objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        f.debug_struct("InMemoryR2ObjectStore")
+            .field("object_count", &object_count)
+            .field("get_count", &self.get_count.load(Ordering::Acquire))
+            .field("put_count", &self.put_count.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl InMemoryR2ObjectStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_count(&self) -> u64 {
+        self.get_count.load(Ordering::Acquire)
+    }
+
+    pub fn put_count(&self) -> u64 {
+        self.put_count.load(Ordering::Acquire)
+    }
+
+    /// Seal and upload every present chunk in `manifest` under `key_prefix`.
+    pub async fn upload_encrypted_snapshot(
+        &self,
+        key_prefix: &str,
+        manifest: &ChunkManifest,
+        chunks: &HashMap<u32, Vec<u8>>,
+        dek: &[u8; R2_AES_256_KEY_BYTES],
+        base_nonce: [u8; R2_BASE_NONCE_BYTES],
+    ) -> Result<usize, WorkerError> {
+        manifest.validate()?;
+        let mut uploaded = 0usize;
+        for desc in &manifest.present_chunks {
+            let plaintext = chunks.get(&desc.chunk_index).ok_or_else(|| {
+                WorkerError::InvalidRequest(format!(
+                    "missing plaintext chunk {} for R2 upload",
+                    desc.chunk_index
+                ))
+            })?;
+            let sealed = encrypt_r2_chunk(
+                dek,
+                base_nonce,
+                &manifest.organization_id,
+                &manifest.snapshot_id,
+                desc,
+                plaintext,
+            )?;
+            let key = r2_chunk_object_key(
+                key_prefix,
+                &manifest.organization_id,
+                &manifest.snapshot_id,
+                desc.chunk_index,
+            )?;
+            self.put_object(&key, sealed).await?;
+            uploaded += 1;
+        }
+        Ok(uploaded)
+    }
+
+    /// Directly overwrite an object key (used in tests to simulate tampering or
+    /// cross-tenant object substitution in R2).
+    pub fn overwrite_raw(&self, object_key: &str, data: Vec<u8>) {
+        self.objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(object_key.to_owned(), data);
+    }
+
+    /// Inspect raw sealed bytes stored at `object_key`.
+    pub fn get_raw(&self, object_key: &str) -> Option<Vec<u8>> {
+        self.objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(object_key)
+            .cloned()
+    }
+}
+
+#[async_trait]
+impl R2ObjectStore for InMemoryR2ObjectStore {
+    async fn get_object(&self, object_key: &str) -> Result<Vec<u8>, WorkerError> {
+        self.get_count.fetch_add(1, Ordering::AcqRel);
+        let guard = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get(object_key)
+            .cloned()
+            .ok_or_else(|| WorkerError::NotFound(object_key.to_owned()))
+    }
+
+    async fn put_object(&self, object_key: &str, data: Vec<u8>) -> Result<(), WorkerError> {
+        self.put_count.fetch_add(1, Ordering::AcqRel);
+        self.objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(object_key.to_owned(), data);
+        Ok(())
+    }
+}
+
+/// Minimal HTTP/1.1 object-store client targeting an internal R2/S3 chunk
+/// gateway endpoint (`http://<host>[:<port>][/<prefix>]`), matching the
+/// zero-extra-dependency pattern of `HttpPeerChunkSource`.
+#[derive(Clone)]
+pub struct HttpR2ObjectStore {
+    host_header: String,
+    connect_addr: String,
+    path_prefix: String,
+    auth_token: Option<Arc<String>>,
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for HttpR2ObjectStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpR2ObjectStore")
+            .field("connect_addr", &self.connect_addr)
+            .field("path_prefix", &self.path_prefix)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl HttpR2ObjectStore {
+    pub fn new(
+        base_url: &str,
+        auth_token: Option<Arc<String>>,
+        timeout: Duration,
+    ) -> Result<Self, WorkerError> {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        if trimmed.is_empty()
+            || trimmed
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == 0 || b.is_ascii_whitespace())
+        {
+            return Err(WorkerError::InvalidRequest(
+                "R2 gateway base_url contains disallowed whitespace or control characters".into(),
+            ));
+        }
+        let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
+            WorkerError::InvalidRequest(format!(
+                "R2 gateway base_url {trimmed:?} must use the http:// scheme on the internal gateway"
+            ))
+        })?;
+        let (authority, prefix) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if authority.is_empty() || authority.contains('@') {
+            return Err(WorkerError::InvalidRequest(format!(
+                "R2 gateway base_url {trimmed:?} has an invalid authority"
+            )));
+        }
+        let connect_addr = if authority.starts_with('[') {
+            if authority.contains("]:") {
+                authority.to_owned()
+            } else {
+                format!("{authority}:80")
+            }
+        } else if authority.contains(':') {
+            authority.to_owned()
+        } else {
+            format!("{authority}:80")
+        };
+        Ok(Self {
+            host_header: authority.to_owned(),
+            connect_addr,
+            path_prefix: prefix.trim_end_matches('/').to_owned(),
+            auth_token,
+            timeout,
+        })
+    }
+
+    fn path_for(&self, object_key: &str) -> Result<String, WorkerError> {
+        let clean = object_key.trim_start_matches('/');
+        if clean.is_empty()
+            || clean.contains("..")
+            || clean.bytes().any(|b| {
+                b == b'\r' || b == b'\n' || b == 0 || b == b'\\' || b.is_ascii_whitespace()
+            })
+        {
+            return Err(WorkerError::InvalidRequest(
+                "R2 object_key contains disallowed characters".into(),
+            ));
+        }
+        if self.path_prefix.is_empty() {
+            Ok(format!("/{clean}"))
+        } else {
+            Ok(format!("{}/{clean}", self.path_prefix))
+        }
+    }
+
+    async fn get_inner(&self, path: &str) -> Result<Vec<u8>, WorkerError> {
+        let mut stream = TcpStream::connect(&self.connect_addr)
+            .await
+            .map_err(|err| {
+                WorkerError::Uffd(format!(
+                    "connect R2 gateway {} for {path}: {err}",
+                    self.connect_addr
+                ))
+            })?;
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            self.host_header
+        );
+        if let Some(token) = &self.auth_token {
+            if token.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                return Err(WorkerError::InvalidRequest(
+                    "invalid R2 gateway auth token".into(),
+                ));
+            }
+            req.push_str("Authorization: Bearer ");
+            req.push_str(token);
+            req.push_str("\r\n");
+        }
+        req.push_str("\r\n");
+
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|err| WorkerError::Uffd(format!("write R2 GET {path}: {err}")))?;
+        stream
+            .flush()
+            .await
+            .map_err(|err| WorkerError::Uffd(format!("flush R2 GET {path}: {err}")))?;
+
+        let mut raw = Vec::new();
+        let mut limited =
+            stream.take(u64::try_from(MAX_SEALED_CHUNK_HTTP_BYTES).unwrap_or(u64::MAX));
+        limited
+            .read_to_end(&mut raw)
+            .await
+            .map_err(|err| WorkerError::Uffd(format!("read R2 GET {path}: {err}")))?;
+
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| WorkerError::Uffd("malformed HTTP response from R2 gateway".into()))?;
+        let head = std::str::from_utf8(&raw[..split])
+            .map_err(|_| WorkerError::Uffd("non-UTF-8 HTTP headers from R2 gateway".into()))?;
+        let status_line = head
+            .lines()
+            .next()
+            .ok_or_else(|| WorkerError::Uffd("empty HTTP status line from R2 gateway".into()))?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| WorkerError::Uffd(format!("malformed R2 status line: {status_line:?}")))?
+            .parse()
+            .map_err(|_| WorkerError::Uffd(format!("invalid R2 status code: {status_line:?}")))?;
+        let body = raw[split + 4..].to_vec();
+        match status {
+            200..=299 => Ok(body),
+            401 => Err(WorkerError::Unauthorized),
+            403 => Err(WorkerError::EpochFencingViolation(format!(
+                "R2 gateway denied access to {path}"
+            ))),
+            404 => Err(WorkerError::NotFound(path.to_owned())),
+            code => Err(WorkerError::Uffd(format!(
+                "R2 gateway returned HTTP {code} for {path}"
+            ))),
+        }
+    }
+}
+
+#[async_trait]
+impl R2ObjectStore for HttpR2ObjectStore {
+    async fn get_object(&self, object_key: &str) -> Result<Vec<u8>, WorkerError> {
+        let path = self.path_for(object_key)?;
+        tokio::time::timeout(self.timeout, self.get_inner(&path))
+            .await
+            .map_err(|_| {
+                WorkerError::Uffd(format!(
+                    "R2 object fetch {path} timed out after {}s",
+                    self.timeout.as_secs()
+                ))
+            })?
+    }
+
+    async fn put_object(&self, _object_key: &str, _data: Vec<u8>) -> Result<(), WorkerError> {
+        Err(WorkerError::Uffd(
+            "HttpR2ObjectStore is read-only for UFFD cold wakes".into(),
+        ))
+    }
+}
+
+/// Chunked AEAD-encrypted R2 [`ChunkSource`] for cold UFFD wakes.
+///
+/// Fetches only requested chunks on demand (or during background prefetch),
+/// authenticating each chunk's AES-256-GCM tag against the pinned tenant/org
+/// AAD and verifying its plaintext SHA-256 digest before returning bytes.
+pub struct R2AeadChunkSource {
+    store: Arc<dyn R2ObjectStore>,
+    manifest: ChunkManifest,
+    descriptors: HashMap<u32, ChunkDescriptor>,
+    dek: Zeroizing<[u8; R2_AES_256_KEY_BYTES]>,
+    key_prefix: String,
+    decrypted_chunks: AtomicU64,
+    decrypted_bytes: AtomicU64,
+    aead_failures: AtomicU64,
+}
+
+impl std::fmt::Debug for R2AeadChunkSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("R2AeadChunkSource")
+            .field("snapshot_id", &self.manifest.snapshot_id)
+            .field("organization_id", &self.manifest.organization_id)
+            .field("key_prefix", &self.key_prefix)
+            .field("dek", &"[REDACTED]")
+            .field(
+                "decrypted_chunks",
+                &self.decrypted_chunks.load(Ordering::Acquire),
+            )
+            .field("aead_failures", &self.aead_failures.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl R2AeadChunkSource {
+    pub fn new(
+        store: Arc<dyn R2ObjectStore>,
+        manifest: ChunkManifest,
+        dek: Zeroizing<[u8; R2_AES_256_KEY_BYTES]>,
+        key_prefix: impl Into<String>,
+    ) -> Result<Self, WorkerError> {
+        manifest.validate()?;
+        validate_org_id(&manifest.organization_id)?;
+        let key_prefix = key_prefix.into();
+        // Validate key_prefix up front.
+        let _ = r2_chunk_object_key(
+            &key_prefix,
+            &manifest.organization_id,
+            &manifest.snapshot_id,
+            0,
+        )?;
+        let mut descriptors = HashMap::with_capacity(manifest.present_chunks.len());
+        for desc in &manifest.present_chunks {
+            descriptors.insert(desc.chunk_index, desc.clone());
+        }
+        Ok(Self {
+            store,
+            manifest,
+            descriptors,
+            dek,
+            key_prefix,
+            decrypted_chunks: AtomicU64::new(0),
+            decrypted_bytes: AtomicU64::new(0),
+            aead_failures: AtomicU64::new(0),
+        })
+    }
+
+    pub fn manifest(&self) -> &ChunkManifest {
+        &self.manifest
+    }
+
+    pub fn decrypted_chunks(&self) -> u64 {
+        self.decrypted_chunks.load(Ordering::Acquire)
+    }
+
+    pub fn decrypted_bytes(&self) -> u64 {
+        self.decrypted_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn aead_failures(&self) -> u64 {
+        self.aead_failures.load(Ordering::Acquire)
+    }
+}
+
+#[async_trait]
+impl ChunkSource for R2AeadChunkSource {
+    async fn fetch_chunk(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+        chunk_index: u32,
+    ) -> Result<Vec<u8>, WorkerError> {
+        if organization_id != self.manifest.organization_id
+            || snapshot_id != self.manifest.snapshot_id
+        {
+            self.aead_failures.fetch_add(1, Ordering::AcqRel);
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "cross-tenant R2 chunk fetch denied for org={organization_id} snapshot={snapshot_id}"
+            )));
+        }
+        let desc = self
+            .descriptors
+            .get(&chunk_index)
+            .ok_or_else(|| WorkerError::NotFound(format!("{snapshot_id}:chunk:{chunk_index}")))?;
+        let key = r2_chunk_object_key(&self.key_prefix, organization_id, snapshot_id, chunk_index)?;
+        let sealed = self.store.get_object(&key).await?;
+        match decrypt_r2_chunk(&self.dek, organization_id, snapshot_id, desc, &sealed) {
+            Ok(plaintext) => {
+                self.decrypted_chunks.fetch_add(1, Ordering::AcqRel);
+                self.decrypted_bytes
+                    .fetch_add(plaintext.len() as u64, Ordering::AcqRel);
+                Ok(plaintext)
+            }
+            Err(err) => {
+                self.aead_failures.fetch_add(1, Ordering::AcqRel);
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_chunk(index: u32, fill: u8) -> (ChunkDescriptor, Vec<u8>) {
+        let mut data = vec![fill; 4096];
+        data[0..4].copy_from_slice(&index.to_le_bytes());
+        let desc = ChunkDescriptor {
+            chunk_index: index,
+            byte_len: 4096,
+            sha256_hex: sha256_hex(&data),
+        };
+        (desc, data)
+    }
+
+    #[test]
+    fn r2_chunk_roundtrip_and_cross_tenant_aad_rejection() {
+        let dek = generate_r2_dek();
+        let nonce = generate_r2_base_nonce();
+        let (desc, data) = sample_chunk(3, 0xAB);
+
+        let sealed = encrypt_r2_chunk(&dek, nonce, "org-alpha", "snap-1", &desc, &data)
+            .expect("encrypt chunk");
+        let decrypted =
+            decrypt_r2_chunk(&dek, "org-alpha", "snap-1", &desc, &sealed).expect("decrypt chunk");
+        assert_eq!(decrypted, data);
+
+        // Cross-tenant AAD substitution must fail AEAD verification.
+        let err = decrypt_r2_chunk(&dek, "org-beta", "snap-1", &desc, &sealed)
+            .expect_err("cross-tenant AAD must fail");
+        assert!(matches!(err, WorkerError::EpochFencingViolation(_)));
+
+        // Cross-snapshot AAD substitution must fail AEAD verification.
+        let err = decrypt_r2_chunk(&dek, "org-alpha", "snap-2", &desc, &sealed)
+            .expect_err("cross-snapshot AAD must fail");
+        assert!(matches!(err, WorkerError::EpochFencingViolation(_)));
+
+        // Bitflip in ciphertext must fail AEAD verification.
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(decrypt_r2_chunk(&dek, "org-alpha", "snap-1", &desc, &tampered).is_err());
+    }
+
+    #[test]
+    fn r2_object_key_rejects_path_traversal() {
+        let key = r2_chunk_object_key("ram-chunks", "org-alpha", "snap-1", 42).expect("valid key");
+        assert_eq!(key, "ram-chunks/org-alpha/snap-1/chunks/00000042.cwe");
+
+        assert!(r2_chunk_object_key("ram-chunks", "../evil", "snap-1", 0).is_err());
+        assert!(r2_chunk_object_key("ram-chunks", "org-alpha", "../snap", 0).is_err());
+        assert!(r2_chunk_object_key("../escape", "org-alpha", "snap-1", 0).is_err());
+    }
+
+    #[test]
+    fn debug_redacts_r2_dek() {
+        let (desc, _) = sample_chunk(0, 0x11);
+        let manifest = ChunkManifest {
+            snapshot_id: "snap-1".into(),
+            organization_id: "org-alpha".into(),
+            total_memory_bytes: 4096,
+            chunk_size_bytes: 4096,
+            present_chunks: vec![desc],
+        };
+        let src = R2AeadChunkSource::new(
+            Arc::new(InMemoryR2ObjectStore::new()),
+            manifest,
+            generate_r2_dek(),
+            "ram-chunks",
+        )
+        .expect("create R2AeadChunkSource");
+        let dbg = format!("{src:?}");
+        assert!(dbg.contains("[REDACTED]"));
+    }
+}

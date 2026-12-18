@@ -12,6 +12,8 @@ use std::sync::{Mutex, PoisonError};
 use crate::error::WorkerError;
 use crate::types::VmResources;
 
+/// Default cgroup v2 CPU period (100 ms in microseconds).
+pub const DEFAULT_CPU_PERIOD_US: u64 = 100_000;
 /// Default PID ceiling for a single Cloud Hypervisor VMM + vCPU/io_uring threads.
 pub const DEFAULT_VMM_PIDS_MAX: u32 = 256;
 /// Overhead memory added above guest RAM for the VMM process itself (MiB).
@@ -25,6 +27,96 @@ pub struct CgroupHandle {
     pub cpu_period_us: u64,
     pub memory_max_bytes: u64,
     pub pids_max: u32,
+}
+
+impl CgroupHandle {
+    /// Verify that this handle enforces exact bounded CPU, memory, and PID
+    /// limits matching `resources` (M4 noisy-neighbor containment invariant).
+    pub fn verify_bounds(&self, resources: VmResources) -> Result<(), WorkerError> {
+        resources.validate().map_err(WorkerError::InvalidRequest)?;
+        let expected_quota = u64::from(resources.vcpus).saturating_mul(DEFAULT_CPU_PERIOD_US);
+        let expected_mem =
+            (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB).saturating_mul(1024 * 1024);
+        if self.cpu_period_us != DEFAULT_CPU_PERIOD_US || self.cpu_quota_us != expected_quota {
+            return Err(WorkerError::Cgroup(format!(
+                "cgroup cpu.max mismatch: got {} {}, expected {expected_quota} {DEFAULT_CPU_PERIOD_US}",
+                self.cpu_quota_us, self.cpu_period_us
+            )));
+        }
+        if self.memory_max_bytes != expected_mem {
+            return Err(WorkerError::Cgroup(format!(
+                "cgroup memory.max mismatch: got {}, expected {expected_mem}",
+                self.memory_max_bytes
+            )));
+        }
+        if self.pids_max == 0 || self.pids_max > DEFAULT_VMM_PIDS_MAX {
+            return Err(WorkerError::Cgroup(format!(
+                "cgroup pids.max {} out of allowed range 1..={DEFAULT_VMM_PIDS_MAX}",
+                self.pids_max
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Read back and validate cgroup v2 control files (`cpu.max`, `memory.max`,
+/// `pids.max`) in `dir`, rejecting unbounded `"max"` values or mismatched caps.
+pub fn validate_cgroup_v2_limits(dir: &Path, resources: VmResources) -> Result<(), WorkerError> {
+    resources.validate().map_err(WorkerError::InvalidRequest)?;
+    let cpu_raw = fs::read_to_string(dir.join("cpu.max"))
+        .map_err(|err| WorkerError::Cgroup(format!("read cpu.max in {}: {err}", dir.display())))?;
+    let mut cpu_parts = cpu_raw.split_whitespace();
+    let quota_str = cpu_parts
+        .next()
+        .ok_or_else(|| WorkerError::Cgroup("empty cpu.max".into()))?;
+    let period_str = cpu_parts
+        .next()
+        .ok_or_else(|| WorkerError::Cgroup("missing period in cpu.max".into()))?;
+    if quota_str == "max" {
+        return Err(WorkerError::Cgroup(
+            "unbounded cpu.max ('max') is forbidden for multi-tenant VMs".into(),
+        ));
+    }
+    let cpu_quota_us: u64 = quota_str
+        .parse()
+        .map_err(|_| WorkerError::Cgroup(format!("invalid cpu.max quota {quota_str:?}")))?;
+    let cpu_period_us: u64 = period_str
+        .parse()
+        .map_err(|_| WorkerError::Cgroup(format!("invalid cpu.max period {period_str:?}")))?;
+
+    let mem_raw = fs::read_to_string(dir.join("memory.max")).map_err(|err| {
+        WorkerError::Cgroup(format!("read memory.max in {}: {err}", dir.display()))
+    })?;
+    let mem_trimmed = mem_raw.trim();
+    if mem_trimmed == "max" {
+        return Err(WorkerError::Cgroup(
+            "unbounded memory.max ('max') is forbidden for multi-tenant VMs".into(),
+        ));
+    }
+    let memory_max_bytes: u64 = mem_trimmed
+        .parse()
+        .map_err(|_| WorkerError::Cgroup(format!("invalid memory.max {mem_trimmed:?}")))?;
+
+    let pids_raw = fs::read_to_string(dir.join("pids.max"))
+        .map_err(|err| WorkerError::Cgroup(format!("read pids.max in {}: {err}", dir.display())))?;
+    let pids_trimmed = pids_raw.trim();
+    if pids_trimmed == "max" {
+        return Err(WorkerError::Cgroup(
+            "unbounded pids.max ('max') is forbidden for multi-tenant VMs".into(),
+        ));
+    }
+    let pids_max: u32 = pids_trimmed
+        .parse()
+        .map_err(|_| WorkerError::Cgroup(format!("invalid pids.max {pids_trimmed:?}")))?;
+
+    let handle = CgroupHandle {
+        path: dir.to_path_buf(),
+        cpu_quota_us,
+        cpu_period_us,
+        memory_max_bytes,
+        pids_max,
+    };
+    handle.verify_bounds(resources)
 }
 
 /// Manages per-VM cgroup v2 slices.
@@ -52,11 +144,12 @@ impl LinuxCgroupV2Manager {
 
 impl CgroupManager for LinuxCgroupV2Manager {
     fn create(&self, vm_id: &str, resources: VmResources) -> Result<CgroupHandle, WorkerError> {
+        resources.validate().map_err(WorkerError::InvalidRequest)?;
         let dir = self.root.join(format!("vm-{vm_id}"));
         fs::create_dir_all(&dir)
             .map_err(|err| WorkerError::Cgroup(format!("create {}: {err}", dir.display())))?;
 
-        let cpu_period_us: u64 = 100_000;
+        let cpu_period_us: u64 = DEFAULT_CPU_PERIOD_US;
         let cpu_quota_us = u64::from(resources.vcpus).saturating_mul(cpu_period_us);
         let memory_max_bytes =
             (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB).saturating_mul(1024 * 1024);
@@ -123,7 +216,8 @@ impl InMemoryCgroupManager {
 
 impl CgroupManager for InMemoryCgroupManager {
     fn create(&self, vm_id: &str, resources: VmResources) -> Result<CgroupHandle, WorkerError> {
-        let cpu_period_us: u64 = 100_000;
+        resources.validate().map_err(WorkerError::InvalidRequest)?;
+        let cpu_period_us: u64 = DEFAULT_CPU_PERIOD_US;
         let cpu_quota_us = u64::from(resources.vcpus).saturating_mul(cpu_period_us);
         let memory_max_bytes =
             (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB).saturating_mul(1024 * 1024);

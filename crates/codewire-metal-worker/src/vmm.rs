@@ -22,6 +22,89 @@ use crate::error::WorkerError;
 use crate::types::{LaunchMode, VmResources};
 use crate::uid_pool::UidSlot;
 
+/// Default Cloud Hypervisor disk bandwidth ceiling per VM (150 MiB/s),
+/// aligned with [`DEFAULT_DISK_RATE_LIMITER_ARGS`].
+pub const DEFAULT_DISK_MAX_BW_BYTES_PER_SEC: u64 = 150 * 1024 * 1024;
+/// Default Cloud Hypervisor disk IOPS ceiling per VM, aligned with
+/// [`DEFAULT_DISK_RATE_LIMITER_ARGS`].
+pub const DEFAULT_DISK_MAX_IOPS: u64 = 3_000;
+/// Default token-bucket refill period for Cloud Hypervisor rate-limit groups (ms).
+pub const DEFAULT_DISK_REFILL_TIME_MS: u64 = 1_000;
+/// Minimum allowed disk bandwidth cap (1 MiB/s).
+pub const MIN_DISK_MAX_BW_BYTES_PER_SEC: u64 = 1024 * 1024;
+/// Maximum allowed disk bandwidth cap (4 GiB/s).
+pub const MAX_DISK_MAX_BW_BYTES_PER_SEC: u64 = 4 * 1024 * 1024 * 1024;
+/// Minimum allowed disk IOPS cap.
+pub const MIN_DISK_MAX_IOPS: u64 = 100;
+/// Maximum allowed disk IOPS cap.
+pub const MAX_DISK_MAX_IOPS: u64 = 200_000;
+/// Minimum allowed token-bucket refill period (ms).
+pub const MIN_DISK_REFILL_TIME_MS: u64 = 10;
+/// Maximum allowed token-bucket refill period (ms).
+pub const MAX_DISK_REFILL_TIME_MS: u64 = 10_000;
+
+/// Validated Cloud Hypervisor `--rate-limit-group` disk IOPS and bandwidth
+/// caps preventing noisy-neighbor NVMe starvation (#8109 M4 prep).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskIoLimits {
+    pub max_bw_bytes_per_sec: u64,
+    pub max_iops: u64,
+    pub refill_time_ms: u64,
+}
+
+impl Default for DiskIoLimits {
+    fn default() -> Self {
+        Self {
+            max_bw_bytes_per_sec: DEFAULT_DISK_MAX_BW_BYTES_PER_SEC,
+            max_iops: DEFAULT_DISK_MAX_IOPS,
+            refill_time_ms: DEFAULT_DISK_REFILL_TIME_MS,
+        }
+    }
+}
+
+impl DiskIoLimits {
+    pub fn validate(self) -> Result<(), WorkerError> {
+        if !(MIN_DISK_MAX_BW_BYTES_PER_SEC..=MAX_DISK_MAX_BW_BYTES_PER_SEC)
+            .contains(&self.max_bw_bytes_per_sec)
+        {
+            return Err(WorkerError::InvalidRequest(format!(
+                "max_bw_bytes_per_sec {} must be in {MIN_DISK_MAX_BW_BYTES_PER_SEC}..={MAX_DISK_MAX_BW_BYTES_PER_SEC}",
+                self.max_bw_bytes_per_sec
+            )));
+        }
+        if !(MIN_DISK_MAX_IOPS..=MAX_DISK_MAX_IOPS).contains(&self.max_iops) {
+            return Err(WorkerError::InvalidRequest(format!(
+                "max_iops {} must be in {MIN_DISK_MAX_IOPS}..={MAX_DISK_MAX_IOPS}",
+                self.max_iops
+            )));
+        }
+        if !(MIN_DISK_REFILL_TIME_MS..=MAX_DISK_REFILL_TIME_MS).contains(&self.refill_time_ms) {
+            return Err(WorkerError::InvalidRequest(format!(
+                "refill_time_ms {} must be in {MIN_DISK_REFILL_TIME_MS}..={MAX_DISK_REFILL_TIME_MS}",
+                self.refill_time_ms
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn to_ch_rate_limit_group_arg(self, group_id: &str) -> Result<String, WorkerError> {
+        self.validate()?;
+        if group_id.is_empty()
+            || !group_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid rate_limit_group id {group_id:?}"
+            )));
+        }
+        Ok(format!(
+            "id={group_id},bw_size={},bw_refill_time={},ops_size={},ops_refill_time={}",
+            self.max_bw_bytes_per_sec, self.refill_time_ms, self.max_iops, self.refill_time_ms
+        ))
+    }
+}
+
 /// Parameters required to launch one confined Cloud Hypervisor `v55.0` VMM.
 #[derive(Clone, Debug)]
 pub struct VmmLaunchSpec {
@@ -48,11 +131,38 @@ pub struct CloudHypervisorArgs {
 }
 
 impl CloudHypervisorArgs {
-    /// Build and validate a `cloud-hypervisor` `v55.0` invocation.
+    /// Build and validate a `cloud-hypervisor` `v55.0` invocation using the
+    /// default inline virtio-blk rate limiter ([`DEFAULT_DISK_RATE_LIMITER_ARGS`]).
     ///
     /// Standardizes unconditionally on `shared=off,mergeable=off` and enables
-    /// `--seccomp true` and native `--landlock`.
+    /// `--seccomp true`, native `--landlock`, and bounded disk IOPS/bandwidth
+    /// rate limiting.
     pub fn build(binary: &Path, spec: &VmmLaunchSpec) -> Result<Self, WorkerError> {
+        Self::build_inner(binary, spec, None)
+    }
+
+    /// Build and validate a `cloud-hypervisor` `v55.0` invocation with explicit
+    /// [`DiskIoLimits`] enforced via `--rate-limit-group`.
+    pub fn build_with_io_limits(
+        binary: &Path,
+        spec: &VmmLaunchSpec,
+        io_limits: DiskIoLimits,
+    ) -> Result<Self, WorkerError> {
+        Self::build_inner(binary, spec, Some(io_limits))
+    }
+
+    fn build_inner(
+        binary: &Path,
+        spec: &VmmLaunchSpec,
+        io_limits: Option<DiskIoLimits>,
+    ) -> Result<Self, WorkerError> {
+        spec.resources
+            .validate()
+            .map_err(WorkerError::InvalidRequest)?;
+        let rate_limit_arg = match io_limits {
+            Some(limits) => Some(limits.to_ch_rate_limit_group_arg("disk0")?),
+            None => None,
+        };
         let api_socket = spec.vm_state_dir.join("ch.sock");
         let mut args = vec![
             "--api-socket".to_owned(),
@@ -76,13 +186,24 @@ impl CloudHypervisorArgs {
                     ),
                     "--kernel".to_owned(),
                     spec.kernel_path.display().to_string(),
-                    "--disk".to_owned(),
-                    format!(
-                        "path={},{}",
-                        spec.disk_path.display(),
-                        DEFAULT_DISK_RATE_LIMITER_ARGS
-                    ),
                 ]);
+                if let Some(group_arg) = rate_limit_arg {
+                    args.extend([
+                        "--rate-limit-group".to_owned(),
+                        group_arg,
+                        "--disk".to_owned(),
+                        format!("path={},rate_limit_group=disk0", spec.disk_path.display()),
+                    ]);
+                } else {
+                    args.extend([
+                        "--disk".to_owned(),
+                        format!(
+                            "path={},{}",
+                            spec.disk_path.display(),
+                            DEFAULT_DISK_RATE_LIMITER_ARGS
+                        ),
+                    ]);
+                }
             }
             LaunchMode::GoldenSnapshotFork { .. } => {
                 let snapshot_dir = spec.snapshot_dir.as_ref().ok_or_else(|| {
@@ -141,6 +262,38 @@ impl CloudHypervisorArgs {
         }
         if !self.args.iter().any(|a| a == "--landlock") {
             return Err(WorkerError::Vmm("native --landlock is mandatory".into()));
+        }
+        // Whenever a disk is attached on the CLI, require either an inline
+        // bounded virtio-blk rate limiter (`bw_size=` + `ops_size=`) or a
+        // matching bounded `--rate-limit-group` to prevent noisy-neighbor NVMe
+        // starvation.
+        for pair in self.args.windows(2) {
+            if pair[0] == "--disk" {
+                let has_inline_limiter =
+                    pair[1].contains("bw_size=") && pair[1].contains("ops_size=");
+                if has_inline_limiter {
+                    continue;
+                }
+                let group_id = pair[1]
+                    .split(',')
+                    .find_map(|part| part.strip_prefix("rate_limit_group="))
+                    .ok_or_else(|| {
+                        WorkerError::Vmm(
+                            "attached --disk must specify an inline rate limiter or a bounded rate_limit_group".into(),
+                        )
+                    })?;
+                let has_matching_group = self.args.windows(2).any(|w| {
+                    w[0] == "--rate-limit-group"
+                        && w[1].split(',').any(|p| p == format!("id={group_id}"))
+                        && w[1].contains("bw_size=")
+                        && w[1].contains("ops_size=")
+                });
+                if !has_matching_group {
+                    return Err(WorkerError::Vmm(format!(
+                        "missing bounded --rate-limit-group definition for {group_id:?}"
+                    )));
+                }
+            }
         }
         Ok(())
     }

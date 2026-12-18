@@ -2473,6 +2473,7 @@ dependencies = [
 name = "codewire-metal-worker"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm 0.10.3",
  "anyhow",
  "async-trait",
  "axum",
@@ -2494,6 +2495,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
