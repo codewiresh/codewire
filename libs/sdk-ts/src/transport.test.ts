@@ -5,6 +5,9 @@ import { Code, ConnectError, type Transport } from "@connectrpc/connect";
 import { connectNodeAdapter } from "@connectrpc/connect-node";
 import { ApiKeyService } from "@codewire/proto-ts/gen/codewire/v1/api_key_pb";
 import { FileService } from "@codewire/proto-ts/gen/codewire/v1/file_pb";
+import { OrganizationService } from "@codewire/proto-ts/gen/codewire/v1/organization_pb";
+import { SnapshotService, SnapshotState } from "@codewire/proto-ts/gen/codewire/v1/snapshot_pb";
+import { Codewire } from "./index.js";
 import {
   SharedHttp2Pool,
   createCodewireClients,
@@ -259,6 +262,269 @@ export async function runTransportTests(): Promise<void> {
     /NGHTTP2_REFUSED_STREAM/,
   );
   assert.equal(callsPerSlot[0] + callsPerSlot[1], 4, "aborted call did not retry");
+
+  // 4b. Stream NGHTTP2_REFUSED_STREAM retries once on an alternate session when
+  //     rejected during stream open or before the first yielded frame (replaying
+  //     single-item server-streaming requests), while post-first-frame errors,
+  //     non-REFUSED_STREAM errors, aborted calls, and multi-item client streams
+  //     do not retry and always release inFlight counts.
+  const streamSlots: Array<{ inFlight: number; calls: number; seenInputs: unknown[][] }> = [];
+  const streamRetryPool = new SharedHttp2Pool({
+    maxStreamsPerSession: 64,
+    maxSessionsPerOrigin: 4,
+    createSlot: () => {
+      const idx = streamSlots.length;
+      const state = { inFlight: 0, calls: 0, seenInputs: [] as unknown[][] };
+      streamSlots.push(state);
+      const fakeTransport: Transport = {
+        async unary() {
+          throw new Error("unused");
+        },
+        async stream(_method, _signal, _timeoutMs, _header, input) {
+          state.calls += 1;
+          const items: unknown[] = [];
+          for await (const item of input) {
+            items.push(item);
+          }
+          state.seenInputs.push(items);
+          const mode = (items[0] as { mode?: string } | undefined)?.mode;
+          if (idx === 0 && mode === "refused-on-open") {
+            throw new Error("Stream closed with error code NGHTTP2_REFUSED_STREAM");
+          }
+          if (mode === "refused-always") {
+            throw new Error("Stream closed with error code NGHTTP2_REFUSED_STREAM");
+          }
+          if (mode === "other-on-open") {
+            throw new Error("stream upstream unavailable");
+          }
+          if (idx === 0 && mode === "refused-before-first-frame") {
+            return {
+              stream: true,
+              service: {} as never,
+              method: {} as never,
+              header: new Headers(),
+              trailer: new Headers(),
+              message: (async function* () {
+                throw Object.assign(new Error("wrapped"), {
+                  cause: Object.assign(new Error("rst"), { code: "ERR_HTTP2_STREAM_ERROR", rstCode: 7 }),
+                });
+              })(),
+            };
+          }
+          if (mode === "refused-after-first-frame") {
+            return {
+              stream: true,
+              service: {} as never,
+              method: {} as never,
+              header: new Headers(),
+              trailer: new Headers(),
+              message: (async function* () {
+                yield { slot: idx, frame: 1 } as never;
+                throw new Error("Stream closed with error code NGHTTP2_REFUSED_STREAM");
+              })(),
+            };
+          }
+          if (mode === "other-before-first-frame") {
+            return {
+              stream: true,
+              service: {} as never,
+              method: {} as never,
+              header: new Headers(),
+              trailer: new Headers(),
+              message: (async function* () {
+                throw new Error("stream body failure");
+              })(),
+            };
+          }
+          return {
+            stream: true,
+            service: {} as never,
+            method: {} as never,
+            header: new Headers(),
+            trailer: new Headers(),
+            message: (async function* () {
+              yield { slot: idx, payload: items } as never;
+            })(),
+          };
+        },
+      };
+      return {
+        manager: { state: () => "open" } as never,
+        jsonTransport: fakeTransport,
+        binaryTransport: fakeTransport,
+        get inFlight() {
+          return state.inFlight;
+        },
+        set inFlight(value: number) {
+          state.inFlight = value;
+        },
+      };
+    },
+  });
+  const tStreamRetry = streamRetryPool.transportFor("https://codewire.sh", "tok", 5_000, false);
+
+  // Refused during open -> retries once on slot 1 and replays the request message.
+  const openRetryResp = await tStreamRetry.stream(
+    {} as never,
+    undefined,
+    undefined,
+    undefined,
+    (async function* () {
+      yield { mode: "refused-on-open", cmd: "echo hi" } as never;
+    })(),
+  );
+  const openRetryChunks: unknown[] = [];
+  for await (const chunk of openRetryResp.message) {
+    openRetryChunks.push(chunk);
+  }
+  assert.deepEqual(openRetryChunks, [
+    { slot: 1, payload: [{ mode: "refused-on-open", cmd: "echo hi" }] },
+  ]);
+  assert.equal(streamSlots[0].calls, 1);
+  assert.equal(streamSlots[1].calls, 1);
+  assert.deepEqual(streamSlots[1].seenInputs[0], [{ mode: "refused-on-open", cmd: "echo hi" }]);
+  assert.equal(streamSlots[0].inFlight, 0);
+  assert.equal(streamSlots[1].inFlight, 0);
+
+  // Refused before first yielded frame -> retries once on slot 1 and replays input.
+  const beforeFrameResp = await tStreamRetry.stream(
+    {} as never,
+    undefined,
+    undefined,
+    undefined,
+    (async function* () {
+      yield { mode: "refused-before-first-frame", cmd: "echo ok" } as never;
+    })(),
+  );
+  const beforeFrameChunks: unknown[] = [];
+  for await (const chunk of beforeFrameResp.message) {
+    beforeFrameChunks.push(chunk);
+  }
+  assert.deepEqual(beforeFrameChunks, [
+    { slot: 1, payload: [{ mode: "refused-before-first-frame", cmd: "echo ok" }] },
+  ]);
+  assert.equal(streamSlots[0].inFlight, 0);
+  assert.equal(streamSlots[1].inFlight, 0);
+
+  // Refused AFTER first frame was already yielded -> MUST NOT retry.
+  const callsBeforePostYield = streamSlots.reduce((sum, s) => sum + s.calls, 0);
+  const postYieldResp = await tStreamRetry.stream(
+    {} as never,
+    undefined,
+    undefined,
+    undefined,
+    (async function* () {
+      yield { mode: "refused-after-first-frame" } as never;
+    })(),
+  );
+  const postYieldChunks: unknown[] = [];
+  await assert.rejects(
+    (async () => {
+      for await (const chunk of postYieldResp.message) {
+        postYieldChunks.push(chunk);
+      }
+    })(),
+    /NGHTTP2_REFUSED_STREAM/,
+  );
+  assert.equal(postYieldChunks.length, 1, "first frame was yielded before error");
+  assert.equal(
+    streamSlots.reduce((sum, s) => sum + s.calls, 0),
+    callsBeforePostYield + 1,
+    "post-first-frame REFUSED_STREAM must not retry",
+  );
+  assert.equal(streamSlots.every((s) => s.inFlight === 0), true);
+
+  // Non-REFUSED_STREAM errors do not retry (neither on open nor before first frame).
+  const callsBeforeOther = streamSlots.reduce((sum, s) => sum + s.calls, 0);
+  await assert.rejects(
+    tStreamRetry.stream(
+      {} as never,
+      undefined,
+      undefined,
+      undefined,
+      (async function* () {
+        yield { mode: "other-on-open" } as never;
+      })(),
+    ),
+    /stream upstream unavailable/,
+  );
+  assert.equal(streamSlots.reduce((sum, s) => sum + s.calls, 0), callsBeforeOther + 1);
+  const otherBodyResp = await tStreamRetry.stream(
+    {} as never,
+    undefined,
+    undefined,
+    undefined,
+    (async function* () {
+      yield { mode: "other-before-first-frame" } as never;
+    })(),
+  );
+  await assert.rejects(
+    (async () => {
+      for await (const _chunk of otherBodyResp.message) {
+        // drain
+      }
+    })(),
+    /stream body failure/,
+  );
+  assert.equal(streamSlots.reduce((sum, s) => sum + s.calls, 0), callsBeforeOther + 2);
+
+  // Aborted signal does not retry.
+  const callsBeforeAborted = streamSlots.reduce((sum, s) => sum + s.calls, 0);
+  await assert.rejects(
+    tStreamRetry.stream(
+      {} as never,
+      aborted.signal,
+      undefined,
+      undefined,
+      (async function* () {
+        yield { mode: "refused-always" } as never;
+      })(),
+    ),
+    /NGHTTP2_REFUSED_STREAM/,
+  );
+  assert.equal(streamSlots.reduce((sum, s) => sum + s.calls, 0), callsBeforeAborted + 1);
+
+  // Multi-item client stream cannot be safely replayed after >1 item consumed.
+  const callsBeforeMulti = streamSlots.reduce((sum, s) => sum + s.calls, 0);
+  await assert.rejects(
+    tStreamRetry.stream(
+      {} as never,
+      undefined,
+      undefined,
+      undefined,
+      (async function* () {
+        yield { mode: "refused-always", part: 1 } as never;
+        yield { mode: "refused-always", part: 2 } as never;
+      })(),
+    ),
+    /NGHTTP2_REFUSED_STREAM/,
+  );
+  assert.equal(
+    streamSlots.reduce((sum, s) => sum + s.calls, 0),
+    callsBeforeMulti + 1,
+    "multi-item client stream must not retry once >1 item consumed",
+  );
+
+  // Persistent REFUSED_STREAM retries at most once and releases both slots.
+  const callsBeforeAlways = streamSlots.reduce((sum, s) => sum + s.calls, 0);
+  await assert.rejects(
+    tStreamRetry.stream(
+      {} as never,
+      undefined,
+      undefined,
+      undefined,
+      (async function* () {
+        yield { mode: "refused-always" } as never;
+      })(),
+    ),
+    /NGHTTP2_REFUSED_STREAM/,
+  );
+  assert.equal(
+    streamSlots.reduce((sum, s) => sum + s.calls, 0),
+    callsBeforeAlways + 2,
+    "persistent REFUSED_STREAM retries at most once",
+  );
+  assert.equal(streamSlots.every((s) => s.inFlight === 0), true, "all slots released after stream retry tests");
 
   // 5. Session attach uses native gRPC on HTTPS origins (Cloudflare/ingress-nginx
   //    bidirectional streaming) and Connect on cleartext HTTP origins.
@@ -562,6 +828,102 @@ export async function runTransportTests(): Promise<void> {
     clients.close();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  // 8. Codewire.snapshots and Codewire.organizations use the pooled Connect transport.
+  const snapServer = createServer(
+    connectNodeAdapter({
+      routes: (router) => {
+        router.service(OrganizationService, {
+          async listOrganizations(req) {
+            if (!req.pageToken) {
+              return {
+                organizations: [
+                  { organization: { id: "org_1", name: "Acme", slug: "acme" } },
+                ],
+                nextPageToken: "page-2",
+              };
+            }
+            return {
+              organizations: [
+                { organization: { id: "org_2", name: "Beta", slug: "beta" } },
+              ],
+              nextPageToken: "",
+            };
+          },
+        });
+        router.service(SnapshotService, {
+          async getSnapshot(req) {
+            return {
+              snapshot: {
+                id: req.snapshotId,
+                orgId: req.orgId,
+                name: "snap-a",
+                sourceEnvironmentId: "env_1",
+                state: SnapshotState.READY,
+                hasLiveCheckpoint: true,
+              },
+            };
+          },
+          async listSnapshots(req) {
+            return {
+              snapshots: [
+                {
+                  id: "snap_1",
+                  orgId: req.orgId,
+                  name: "snap-a",
+                  sourceEnvironmentId: "env_1",
+                  state: SnapshotState.READY,
+                  hasLiveCheckpoint: false,
+                },
+              ],
+            };
+          },
+          async renameSnapshot(req) {
+            return {
+              snapshot: {
+                id: req.snapshotId,
+                orgId: req.orgId,
+                name: req.name,
+                sourceEnvironmentId: "env_1",
+                state: SnapshotState.READY,
+                hasLiveCheckpoint: false,
+              },
+            };
+          },
+          async deleteSnapshot() {
+            return {};
+          },
+        });
+      },
+    }),
+  );
+  await new Promise<void>((resolve) => snapServer.listen(0, "127.0.0.1", resolve));
+  const snapPort = (snapServer.address() as AddressInfo).port;
+  const sdk = new Codewire({
+    apiKey: "cw_test",
+    organizationId: "org_1",
+    apiUrl: `http://127.0.0.1:${snapPort}`,
+  });
+  try {
+    const orgs = await sdk.organizations.list();
+    assert.deepEqual(orgs, [
+      { id: "org_1", name: "Acme", slug: "acme" },
+      { id: "org_2", name: "Beta", slug: "beta" },
+    ]);
+    const snap = await sdk.snapshots.get("snap_1");
+    assert.equal(snap.id, "snap_1");
+    assert.equal(snap.state, "ready");
+    assert.equal(snap.hasLiveCheckpoint, true);
+    const snaps = await sdk.snapshots.list();
+    assert.equal(snaps.length, 1);
+    const renamed = await sdk.snapshots.rename("snap_1", "snap-b");
+    assert.equal(renamed.name, "snap-b");
+    await sdk.snapshots.delete("snap_1");
+  } finally {
+    sdk.close();
+    snapServer.closeAllConnections();
+    await new Promise<void>((resolve) => snapServer.close(() => resolve()));
   }
 
   console.log("transport tests passed");

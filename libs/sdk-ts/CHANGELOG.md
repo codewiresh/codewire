@@ -2,6 +2,17 @@
 
 All notable changes to `@codewire/sdk` are documented here.
 
+## 0.2.3
+
+### Added
+- Support opt-in `user: "root"` on command execution (`sandbox.commands.run` / `exec`) (#7877).
+- Full managed run session capabilities and native gRPC for HTTPS `AttachSession` streams (#8082, #8089).
+- Expose `client.snapshots` (`get`, `list`, `rename`, `delete`) and `client.organizations` (`list`) over the shared pooled Connect transport (#8175).
+
+### Fixed
+- Omit `defaultTimeoutMs` on `FileService` transports so large file uploads and streaming downloads are not terminated by the short default unary RPC timeout while preserving per-call `timeoutMs` and `AbortSignal` (#8157).
+- Automatically retry `SharedHttp2Pool.stream()` once on an alternate HTTP/2 session when the peer rejects the stream before the first yielded frame with `NGHTTP2_REFUSED_STREAM` (RFC 9113 §8.7) (#8175).
+
 ## 0.2.2
 
 ### Fixed

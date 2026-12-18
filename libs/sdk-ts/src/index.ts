@@ -10,6 +10,8 @@ import { NetworkPolicies } from "./network-policies.js";
 import { SandboxIdentity } from "./sandbox-identity.js";
 import { Audit } from "./audit.js";
 import { Credentials } from "./credentials.js";
+import { Organizations } from "./organizations.js";
+import { Snapshots } from "./snapshots.js";
 import { createCodewireClients } from "./transport.js";
 import { reportOnce, resolveSettings } from "./settings.js";
 import type { ClientOptions } from "./types.js";
@@ -30,6 +32,8 @@ export class Codewire {
   readonly sandboxIdentity: SandboxIdentity;
   readonly audit: Audit;
   readonly credentials: Credentials;
+  readonly organizations: Organizations;
+  readonly snapshots: Snapshots;
   private readonly closeClients: () => void;
 
   /**
@@ -61,6 +65,8 @@ export class Codewire {
     this.sandboxIdentity = new SandboxIdentity(clients.sandboxIdentity, orgId);
     this.audit = new Audit(clients.audit, orgId);
     this.credentials = new Credentials(clients.credentials, clients.credentialMutations, clients.githubRepositories);
+    this.organizations = new Organizations(clients.organizations);
+    this.snapshots = new Snapshots(clients.snapshots, orgId);
     this.closeClients = clients.close;
   }
 
@@ -141,6 +147,9 @@ export type {
 } from "./sandbox.js";
 export { Environment } from "./environment.js";
 export { Files } from "./files.js";
+export { Organizations } from "./organizations.js";
+export type { OrganizationSummary } from "./organizations.js";
+export { Snapshots } from "./snapshots.js";
 export { CwRuntime, CwRuntimeOutcomeUnknownError } from "./cw-runtime.js";
 export { Desktop } from "./desktop.js";
 export type {

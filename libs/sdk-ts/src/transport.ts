@@ -22,6 +22,7 @@ import {
 import { EnvironmentSessionService } from "@codewire/proto-ts/gen/codewire/v1/environment_session_pb";
 import { ExecService } from "@codewire/proto-ts/gen/codewire/v1/exec_pb";
 import { FileService } from "@codewire/proto-ts/gen/codewire/v1/file_pb";
+import { OrganizationService } from "@codewire/proto-ts/gen/codewire/v1/organization_pb";
 import { PortService } from "@codewire/proto-ts/gen/codewire/v1/port_pb";
 import { PresetService } from "@codewire/proto-ts/gen/codewire/v1/preset_pb";
 import { SecretService } from "@codewire/proto-ts/gen/codewire/v1/secret_pb";
@@ -42,6 +43,7 @@ export type BrowserSessionClient = Client<typeof BrowserSessionService>;
 export type SessionClient = Client<typeof EnvironmentSessionService>;
 export type ExecClient = Client<typeof ExecService>;
 export type FileClient = Client<typeof FileService>;
+export type OrganizationClient = Client<typeof OrganizationService>;
 export type PortClient = Client<typeof PortService>;
 export type PresetClient = Client<typeof PresetService>;
 export type SecretClient = Client<typeof SecretService>;
@@ -76,6 +78,7 @@ export interface CodewireClients {
   execRun: ExecClient;
   files: FileClient;
   fileUploads: FileClient;
+  organizations: OrganizationClient;
   ports: PortClient;
   presets: PresetClient;
   secrets: SecretClient;
@@ -250,41 +253,124 @@ export class SharedHttp2Pool {
         }
       },
       async stream(method, signal, timeoutMs, header, input, contextValues) {
-        const slot = pool.acquire(baseUrl);
-        let released = false;
-        const releaseOnce = () => {
-          if (!released) {
-            released = true;
-            pool.release(slot);
-          }
-        };
-        try {
+        type InputItem = typeof input extends AsyncIterable<infer T> ? T : never;
+        let sourceIterator: AsyncIterator<InputItem> | undefined;
+        const buffered: InputItem[] = [];
+        let inputDone = false;
+        let canReplay = true;
+        const maxReplayItems = 1;
+
+        const makeInputIterable = (): AsyncIterable<InputItem> => ({
+          async *[Symbol.asyncIterator]() {
+            for (const item of buffered) {
+              yield item;
+            }
+            if (inputDone) {
+              return;
+            }
+            if (!sourceIterator) {
+              sourceIterator = (input as AsyncIterable<InputItem>)[Symbol.asyncIterator]();
+            }
+            while (true) {
+              const next = await sourceIterator.next();
+              if (next.done) {
+                inputDone = true;
+                return;
+              }
+              if (canReplay) {
+                if (buffered.length < maxReplayItems) {
+                  buffered.push(next.value);
+                } else {
+                  canReplay = false;
+                  buffered.length = 0;
+                }
+              }
+              yield next.value;
+            }
+          },
+        });
+
+        const openOnSlot = async (slot: SharedHttp2Slot) => {
           const inner = useBinaryFormat ? slot.binaryTransport : slot.jsonTransport;
-          const response = await inner.stream(
+          return inner.stream(
             method,
             signal,
             timeoutMs ?? defaultTimeoutMs,
             withBearerHeader(header, bearer),
-            input,
+            makeInputIterable() as typeof input,
             contextValues,
           );
-          const wrappedMessage = (async function* () {
-            try {
-              for await (const chunk of response.message) {
-                yield chunk;
-              }
-            } finally {
-              releaseOnce();
-            }
-          })();
-          return {
-            ...response,
-            message: wrappedMessage,
-          };
+        };
+
+        let activeSlot = pool.acquire(baseUrl);
+        let retried = false;
+        let response;
+        try {
+          response = await openOnSlot(activeSlot);
         } catch (error) {
-          releaseOnce();
-          throw error;
+          const failedSlot = activeSlot;
+          pool.release(failedSlot);
+          // RFC 9113 §8.7 guarantees REFUSED_STREAM was rejected prior to
+          // server-side processing, so one retry on an alternate session is
+          // safe before any response frame has been received.
+          if (signal?.aborted || !canReplay || !isRefusedStreamError(error)) {
+            throw error;
+          }
+          retried = true;
+          activeSlot = pool.acquire(baseUrl, failedSlot);
+          try {
+            response = await openOnSlot(activeSlot);
+          } catch (retryError) {
+            pool.release(activeSlot);
+            throw retryError;
+          }
         }
+
+        let released = false;
+        const releaseActive = () => {
+          if (!released) {
+            released = true;
+            pool.release(activeSlot);
+          }
+        };
+
+        const wrappedMessage = (async function* () {
+          let currentResponse = response;
+          let yieldedAny = false;
+          try {
+            while (true) {
+              try {
+                for await (const chunk of currentResponse.message) {
+                  yieldedAny = true;
+                  yield chunk;
+                }
+                return;
+              } catch (error) {
+                if (
+                  retried ||
+                  yieldedAny ||
+                  signal?.aborted ||
+                  !canReplay ||
+                  !isRefusedStreamError(error)
+                ) {
+                  throw error;
+                }
+                retried = true;
+                const failedSlot = activeSlot;
+                pool.release(failedSlot);
+                activeSlot = pool.acquire(baseUrl, failedSlot);
+                currentResponse = await openOnSlot(activeSlot);
+              }
+            }
+          } finally {
+            releaseActive();
+          }
+        })();
+
+        return {
+          ...response,
+          message: wrappedMessage,
+        };
       },
     };
   }
@@ -497,6 +583,7 @@ export function createCodewireClients(
     execRun: createClient(ExecService, bidiTransport),
     files: createClient(FileService, fileTransport),
     fileUploads: createClient(FileService, uploadTransport),
+    organizations: createClient(OrganizationService, fetchTransport),
     ports: createClient(PortService, fetchTransport),
     presets: createClient(PresetService, fetchTransport),
     secrets: createClient(SecretService, fetchTransport),
