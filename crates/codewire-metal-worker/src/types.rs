@@ -61,14 +61,22 @@ impl VmResources {
 }
 
 /// How the VMM boots: cold boot, `MAP_PRIVATE` CoW fork from a golden
-/// snapshot (`shared=off` unconditionally), or a confined live-migration
-/// receiver awaiting `PUT /api/v1/vm.receive-migration`.
+/// snapshot (`shared=off` unconditionally), a confined live-migration
+/// receiver awaiting `PUT /api/v1/vm.receive-migration`, or a `userfaultfd`
+/// lazy cross-node fork / cold R2 wake (#8109 Milestone 3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LaunchMode {
     ColdBoot,
-    GoldenSnapshotFork { snapshot_id: String },
+    GoldenSnapshotFork {
+        snapshot_id: String,
+    },
     ReceiveMigration,
+    UffdLazyWake {
+        snapshot_id: String,
+        #[serde(default)]
+        peer_worker_url: Option<String>,
+    },
 }
 
 /// Request sent by `MetalDriver` to create or CoW-fork a VM on a metal worker.
@@ -173,6 +181,8 @@ pub struct NodeCapacity {
     pub max_vms: u32,
     pub active_vms: u32,
     pub pagemap_verified: bool,
+    #[serde(default)]
+    pub uffd_available: bool,
     pub shared_memory_disabled: bool,
     pub custom_kernel_modules: bool,
 }

@@ -34,6 +34,7 @@ use crate::types::{
     AttestRequest, AttestResponse, CreateVmRequest, LaunchMode, NodeCapacity, VmPhase, VmRecord,
     validate_vm_id,
 };
+use crate::uffd::{ChunkManifest, InMemoryChunkStore};
 use crate::uid_pool::{UidPool, UidSlot};
 use crate::vmm::{VmmBackend, VmmHandle, VmmLaunchSpec};
 
@@ -98,10 +99,13 @@ pub struct MetalVmManager {
     /// Worker-local eBPF-ready overlay dataplane synced by `MetalDriver` via
     /// Ed25519-signed [`EpochCertificate`]s before target unpause.
     overlay: Option<Arc<dyn OverlayDataplane>>,
+    /// Worker-local sparse snapshot chunk store for peer UFFD lazy wakes.
+    chunk_store: Arc<InMemoryChunkStore>,
     active_vms: AtomicU32,
     used_vcpus: AtomicU32,
     used_memory_mib: AtomicU32,
     pagemap_verified: bool,
+    uffd_available: bool,
 }
 
 impl MetalVmManager {
@@ -124,6 +128,7 @@ impl MetalVmManager {
         fs::create_dir_all(config.state_root.join("vms"))?;
         let uid_pool = UidPool::new(config.uid_base, config.max_vms)?;
         let pagemap_verified = vmm.verify_pagemap()?;
+        let uffd_available = vmm.verify_uffd().unwrap_or(false);
         let mut shards = Vec::with_capacity(NUM_SHARDS);
         for _ in 0..NUM_SHARDS {
             shards.push(Mutex::new(HashMap::new()));
@@ -141,10 +146,12 @@ impl MetalVmManager {
             fenced_epochs: Mutex::new(HashMap::new()),
             epoch_verifier,
             overlay,
+            chunk_store: Arc::new(InMemoryChunkStore::new()),
             active_vms: AtomicU32::new(0),
             used_vcpus: AtomicU32::new(0),
             used_memory_mib: AtomicU32::new(0),
             pagemap_verified,
+            uffd_available,
         })
     }
 
@@ -164,6 +171,41 @@ impl MetalVmManager {
     /// configured with an [`EpochVerifier`].
     pub fn overlay_dataplane(&self) -> Option<&Arc<dyn OverlayDataplane>> {
         self.overlay.as_ref()
+    }
+
+    /// Reference to this worker's tenant-scoped sparse snapshot chunk store.
+    pub fn chunk_store(&self) -> &Arc<InMemoryChunkStore> {
+        &self.chunk_store
+    }
+
+    /// Register a verified sparse snapshot manifest and its present chunks on
+    /// this worker so peer nodes can demand-page them over UFFD.
+    pub fn register_snapshot_chunks(
+        &self,
+        manifest: ChunkManifest,
+        chunks: HashMap<u32, Vec<u8>>,
+    ) -> Result<(), WorkerError> {
+        self.chunk_store.register_snapshot(manifest, chunks)
+    }
+
+    /// Fetch a snapshot's sparse chunk manifest, enforcing tenant isolation.
+    pub fn get_snapshot_manifest(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+    ) -> Result<ChunkManifest, WorkerError> {
+        self.chunk_store.get_manifest(organization_id, snapshot_id)
+    }
+
+    /// Fetch one verified chunk and its SHA-256 hex digest, enforcing tenant isolation.
+    pub fn fetch_snapshot_chunk(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+        chunk_index: u32,
+    ) -> Result<(Vec<u8>, String), WorkerError> {
+        self.chunk_store
+            .get_chunk(organization_id, snapshot_id, chunk_index)
     }
 
     /// Install or atomically cut over a VM's virtual-IP route in this worker's
@@ -376,7 +418,8 @@ impl MetalVmManager {
 
         let snapshot_dir = match &req.launch_mode {
             LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => None,
-            LaunchMode::GoldenSnapshotFork { snapshot_id } => {
+            LaunchMode::GoldenSnapshotFork { snapshot_id }
+            | LaunchMode::UffdLazyWake { snapshot_id, .. } => {
                 if validate_vm_id(snapshot_id).is_err() {
                     let _ = self.netns.destroy(&netns);
                     let _ = self.cgroups.destroy(&cgroup);
@@ -571,7 +614,8 @@ impl MetalVmManager {
             }
             let snapshot_dir = match &vm.launch_mode {
                 LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => None,
-                LaunchMode::GoldenSnapshotFork { snapshot_id } => {
+                LaunchMode::GoldenSnapshotFork { snapshot_id }
+                | LaunchMode::UffdLazyWake { snapshot_id, .. } => {
                     Some(self.config.snapshot_root.join(snapshot_id))
                 }
             };
@@ -1207,6 +1251,7 @@ impl MetalVmManager {
             max_vms: self.config.max_vms,
             active_vms: self.active_vms.load(Ordering::Acquire),
             pagemap_verified: self.pagemap_verified,
+            uffd_available: self.uffd_available,
             shared_memory_disabled: true,
             custom_kernel_modules: false,
         }

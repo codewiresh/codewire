@@ -62,6 +62,9 @@ pub enum WorkerError {
     #[error("live migration failed: {0}")]
     Migration(String),
 
+    #[error("userfaultfd lazy paging failed: {0}")]
+    Uffd(String),
+
     #[error("filesystem I/O failed: {0}")]
     Io(#[from] io::Error),
 }
@@ -83,6 +86,7 @@ impl WorkerError {
             | Self::Credentials(_)
             | Self::Vmm(_)
             | Self::Overlay(_)
+            | Self::Uffd(_)
             | Self::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

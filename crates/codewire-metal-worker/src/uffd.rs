@@ -1,0 +1,1112 @@
+//! Userspace `userfaultfd` (UFFD) lazy memory paging for cross-node forks and
+//! cold R2 wakes (#8109 Milestone 3).
+//!
+//! Architecture & security invariants:
+//! - Runs inside the host `cw-metal-worker` daemon, keeping `SYS_userfaultfd`
+//!   strictly denied inside confined guest VMM processes (`codewire-confinement`).
+//! - Sparse [`ChunkManifest`] describes guest RAM as fixed-size, page-aligned
+//!   chunks (default 1 MiB). Unallocated zero chunks are resolved locally via
+//!   `UFFDIO_ZEROPAGE` with zero network I/O.
+//! - Every present chunk fetched from a peer `cw-metal-worker` or chunked R2
+//!   object store is verified against its pinned SHA-256 digest before being
+//!   copied into guest RAM (`UFFDIO_COPY`).
+//! - Every manifest and chunk lookup is scoped to `(organization_id, snapshot_id)`
+//!   so one tenant can never read another tenant's memory chunks.
+//! - Concurrent demand faults and background prefetch coalesce per chunk
+//!   (single-flight) and populate a bounded read-through cache.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Notify;
+
+use crate::error::WorkerError;
+use crate::types::validate_vm_id;
+
+/// Standard Linux host page size (4 KiB).
+pub const HOST_PAGE_SIZE: usize = 4096;
+/// Minimum permitted sparse RAM chunk size (4 KiB).
+pub const MIN_CHUNK_BYTES: u32 = 4 * 1024;
+/// Default sparse RAM chunk size (1 MiB), aligned with `ram_blob.rs`.
+pub const DEFAULT_CHUNK_BYTES: u32 = 1024 * 1024;
+/// Maximum permitted sparse RAM chunk size (16 MiB).
+pub const MAX_CHUNK_BYTES: u32 = 16 * 1024 * 1024;
+/// HTTP header carrying the caller's organization ID on peer chunk fetches.
+pub const SNAPSHOT_ORG_HEADER: &str = "x-codewire-org-id";
+/// HTTP response header carrying the hex-encoded SHA-256 of the returned chunk.
+pub const CHUNK_SHA256_HEADER: &str = "x-codewire-chunk-sha256";
+
+/// Compute lowercase hex SHA-256 of a byte slice.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Integrity descriptor for one non-zero chunk in a sparse [`ChunkManifest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkDescriptor {
+    pub chunk_index: u32,
+    pub byte_len: u32,
+    pub sha256_hex: String,
+}
+
+/// Sparse guest-RAM layout manifest for a snapshot or cross-node fork.
+///
+/// Chunks omitted from `present_chunks` are sparse zero ranges and are resolved
+/// locally via `UFFDIO_ZEROPAGE` without fetching bytes over the network.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkManifest {
+    pub snapshot_id: String,
+    pub organization_id: String,
+    pub total_memory_bytes: u64,
+    pub chunk_size_bytes: u32,
+    pub present_chunks: Vec<ChunkDescriptor>,
+}
+
+impl ChunkManifest {
+    /// Validate manifest invariants (bounds, alignment, uniqueness, digests).
+    pub fn validate(&self) -> Result<(), WorkerError> {
+        validate_vm_id(&self.snapshot_id).map_err(WorkerError::InvalidRequest)?;
+        if self.organization_id.trim().is_empty()
+            || self
+                .organization_id
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b == 0)
+        {
+            return Err(WorkerError::InvalidRequest(
+                "manifest organization_id must be non-empty without whitespace or NUL".into(),
+            ));
+        }
+        if self.chunk_size_bytes < MIN_CHUNK_BYTES
+            || self.chunk_size_bytes > MAX_CHUNK_BYTES
+            || !self.chunk_size_bytes.is_power_of_two()
+        {
+            return Err(WorkerError::InvalidRequest(format!(
+                "chunk_size_bytes {} must be a power of two in {}..={}",
+                self.chunk_size_bytes, MIN_CHUNK_BYTES, MAX_CHUNK_BYTES
+            )));
+        }
+        if self.total_memory_bytes == 0
+            || !self
+                .total_memory_bytes
+                .is_multiple_of(HOST_PAGE_SIZE as u64)
+        {
+            return Err(WorkerError::InvalidRequest(format!(
+                "total_memory_bytes {} must be non-zero and {HOST_PAGE_SIZE}-byte aligned",
+                self.total_memory_bytes
+            )));
+        }
+        let total = self.total_chunks()?;
+        let mut seen = HashMap::with_capacity(self.present_chunks.len());
+        for desc in &self.present_chunks {
+            if desc.chunk_index >= total {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "chunk_index {} out of range (total_chunks={total})",
+                    desc.chunk_index
+                )));
+            }
+            if seen.insert(desc.chunk_index, ()).is_some() {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "duplicate chunk_index {} in manifest",
+                    desc.chunk_index
+                )));
+            }
+            let (_, expected_len) = self.chunk_offset_and_len(desc.chunk_index)?;
+            if usize::try_from(desc.byte_len).unwrap_or(0) != expected_len {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "chunk {} byte_len {} does not match expected length {expected_len}",
+                    desc.chunk_index, desc.byte_len
+                )));
+            }
+            if !is_valid_sha256_hex(&desc.sha256_hex) {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "chunk {} has invalid sha256_hex",
+                    desc.chunk_index
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Total number of chunks (present + sparse zero) covering `total_memory_bytes`.
+    pub fn total_chunks(&self) -> Result<u32, WorkerError> {
+        let cs = u64::from(self.chunk_size_bytes);
+        if cs == 0 {
+            return Err(WorkerError::InvalidRequest(
+                "chunk_size_bytes must be non-zero".into(),
+            ));
+        }
+        let count = self.total_memory_bytes.div_ceil(cs);
+        u32::try_from(count)
+            .map_err(|_| WorkerError::InvalidRequest("chunk count exceeds u32::MAX".into()))
+    }
+
+    /// Number of non-zero chunks present in the backing store.
+    pub fn present_chunk_count(&self) -> usize {
+        self.present_chunks.len()
+    }
+
+    /// Number of sparse zero chunks resolved locally without network I/O.
+    pub fn zero_chunk_count(&self) -> Result<u32, WorkerError> {
+        let total = self.total_chunks()?;
+        let present = u32::try_from(self.present_chunks.len()).unwrap_or(u32::MAX);
+        Ok(total.saturating_sub(present))
+    }
+
+    /// Map a guest-RAM byte offset to its owning chunk index.
+    pub fn chunk_for_offset(&self, guest_offset: u64) -> Result<u32, WorkerError> {
+        if guest_offset >= self.total_memory_bytes {
+            return Err(WorkerError::Uffd(format!(
+                "fault offset {guest_offset} exceeds total_memory_bytes {}",
+                self.total_memory_bytes
+            )));
+        }
+        let idx = guest_offset / u64::from(self.chunk_size_bytes);
+        u32::try_from(idx)
+            .map_err(|_| WorkerError::Uffd("chunk index overflow for guest offset".into()))
+    }
+
+    /// Return `(byte_offset, byte_len)` for `chunk_index`.
+    pub fn chunk_offset_and_len(&self, chunk_index: u32) -> Result<(u64, usize), WorkerError> {
+        let cs = u64::from(self.chunk_size_bytes);
+        let offset = u64::from(chunk_index)
+            .checked_mul(cs)
+            .ok_or_else(|| WorkerError::Uffd("chunk offset overflow".into()))?;
+        if offset >= self.total_memory_bytes {
+            return Err(WorkerError::Uffd(format!(
+                "chunk_index {chunk_index} starts at {offset} >= total_memory_bytes {}",
+                self.total_memory_bytes
+            )));
+        }
+        let remaining = self.total_memory_bytes - offset;
+        let len = remaining.min(cs);
+        let len_usize = usize::try_from(len)
+            .map_err(|_| WorkerError::Uffd("chunk length exceeds usize".into()))?;
+        Ok((offset, len_usize))
+    }
+
+    /// Look up the [`ChunkDescriptor`] for `chunk_index`, returning `None` for
+    /// sparse zero chunks.
+    pub fn descriptor(&self, chunk_index: u32) -> Option<&ChunkDescriptor> {
+        self.present_chunks
+            .iter()
+            .find(|c| c.chunk_index == chunk_index)
+    }
+}
+
+fn is_valid_sha256_hex(hex: &str) -> bool {
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Host kernel `userfaultfd` capability probe result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UffdCapability {
+    pub supported: bool,
+    pub reason: String,
+}
+
+/// Probe whether this host kernel permits `cw-metal-worker` to create and
+/// initialize a `userfaultfd` descriptor (`SYS_userfaultfd` + `UFFDIO_API`).
+pub fn probe_uffd_capability() -> UffdCapability {
+    #[cfg(target_os = "linux")]
+    {
+        match linux_uffd::probe_kernel_uffd() {
+            Ok(()) => UffdCapability {
+                supported: true,
+                reason: "kernel userfaultfd API ready".into(),
+            },
+            Err(reason) => UffdCapability {
+                supported: false,
+                reason,
+            },
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        UffdCapability {
+            supported: false,
+            reason: "userfaultfd requires Linux".into(),
+        }
+    }
+}
+
+/// Target memory resolver abstraction (`LinuxUffdSession` on real Linux hosts,
+/// `InMemoryPageResolver` for deterministic tests and control-plane benchmarks).
+pub trait PageResolver: Send + Sync {
+    /// Populate `[guest_offset, guest_offset + data.len())` with `data`
+    /// (`UFFDIO_COPY`).
+    fn copy_chunk(&self, guest_offset: u64, data: &[u8]) -> Result<(), WorkerError>;
+
+    /// Zero-fill `[guest_offset, guest_offset + len)` locally (`UFFDIO_ZEROPAGE`).
+    fn zero_chunk(&self, guest_offset: u64, len: usize) -> Result<(), WorkerError>;
+}
+
+/// In-memory [`PageResolver`] backed by a guest-RAM byte buffer for tests.
+#[derive(Debug)]
+pub struct InMemoryPageResolver {
+    memory: Mutex<Vec<u8>>,
+    copy_ops: AtomicU64,
+    zero_ops: AtomicU64,
+}
+
+impl InMemoryPageResolver {
+    pub fn new(total_memory_bytes: usize) -> Self {
+        Self {
+            memory: Mutex::new(vec![0u8; total_memory_bytes]),
+            copy_ops: AtomicU64::new(0),
+            zero_ops: AtomicU64::new(0),
+        }
+    }
+
+    pub fn read_slice(&self, offset: usize, len: usize) -> Option<Vec<u8>> {
+        let mem = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        let end = offset.checked_add(len)?;
+        mem.get(offset..end).map(|s| s.to_vec())
+    }
+
+    pub fn copy_ops(&self) -> u64 {
+        self.copy_ops.load(Ordering::Acquire)
+    }
+
+    pub fn zero_ops(&self) -> u64 {
+        self.zero_ops.load(Ordering::Acquire)
+    }
+}
+
+impl PageResolver for InMemoryPageResolver {
+    fn copy_chunk(&self, guest_offset: u64, data: &[u8]) -> Result<(), WorkerError> {
+        let offset = usize::try_from(guest_offset)
+            .map_err(|_| WorkerError::Uffd("guest_offset exceeds usize".into()))?;
+        let end = offset
+            .checked_add(data.len())
+            .ok_or_else(|| WorkerError::Uffd("copy range overflow".into()))?;
+        let mut mem = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        if end > mem.len() {
+            return Err(WorkerError::Uffd(format!(
+                "copy range {offset}..{end} exceeds guest memory {}",
+                mem.len()
+            )));
+        }
+        mem[offset..end].copy_from_slice(data);
+        self.copy_ops.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn zero_chunk(&self, guest_offset: u64, len: usize) -> Result<(), WorkerError> {
+        let offset = usize::try_from(guest_offset)
+            .map_err(|_| WorkerError::Uffd("guest_offset exceeds usize".into()))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| WorkerError::Uffd("zero range overflow".into()))?;
+        let mut mem = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        if end > mem.len() {
+            return Err(WorkerError::Uffd(format!(
+                "zero range {offset}..{end} exceeds guest memory {}",
+                mem.len()
+            )));
+        }
+        mem[offset..end].fill(0);
+        self.zero_ops.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+/// Real Linux `userfaultfd` kernel bindings (`SYS_userfaultfd` + `UFFDIO_*`).
+#[cfg(target_os = "linux")]
+pub mod linux_uffd {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    use super::{HOST_PAGE_SIZE, PageResolver};
+    use crate::error::WorkerError;
+
+    const UFFD_API: u64 = 0xAA;
+    const UFFDIO_REGISTER_MODE_MISSING: u64 = 1 << 0;
+
+    // Exact Linux `linux/userfaultfd.h` ioctl request codes:
+    //   UFFDIO_API        = _IOWR(0xAA, 0x3F, struct uffdio_api [24])
+    //   UFFDIO_REGISTER   = _IOWR(0xAA, 0x00, struct uffdio_register [32])
+    //   UFFDIO_UNREGISTER = _IOR (0xAA, 0x01, struct uffdio_range [16])
+    //   UFFDIO_COPY       = _IOWR(0xAA, 0x03, struct uffdio_copy [40])
+    //   UFFDIO_ZEROPAGE   = _IOWR(0xAA, 0x04, struct uffdio_zeropage [32])
+    const UFFDIO_API: libc::Ioctl = 0xC018_AA3F_u32 as libc::Ioctl;
+    const UFFDIO_REGISTER: libc::Ioctl = 0xC020_AA00_u32 as libc::Ioctl;
+    const UFFDIO_UNREGISTER: libc::Ioctl = 0x8010_AA01_u32 as libc::Ioctl;
+    const UFFDIO_COPY: libc::Ioctl = 0xC028_AA03_u32 as libc::Ioctl;
+    const UFFDIO_ZEROPAGE: libc::Ioctl = 0xC020_AA04_u32 as libc::Ioctl;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct UffdioApi {
+        api: u64,
+        features: u64,
+        ioctls: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct UffdioRange {
+        start: u64,
+        len: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct UffdioRegister {
+        range: UffdioRange,
+        mode: u64,
+        ioctls: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct UffdioCopy {
+        dst: u64,
+        src: u64,
+        len: u64,
+        mode: u64,
+        copy: i64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct UffdioZeropage {
+        range: UffdioRange,
+        mode: u64,
+        zeropage: i64,
+    }
+
+    fn open_uffd() -> io::Result<OwnedFd> {
+        // SAFETY: `SYS_userfaultfd` takes a single flags argument and returns
+        // a new file descriptor or `-1` with `errno` set.
+        let raw = unsafe {
+            libc::syscall(
+                libc::SYS_userfaultfd,
+                (libc::O_CLOEXEC | libc::O_NONBLOCK) as libc::c_long,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = libc::c_int::try_from(raw)
+            .map_err(|_| io::Error::other("userfaultfd returned out-of-range fd"))?;
+        // SAFETY: `fd` is a freshly created, valid file descriptor owned exclusively here.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        let mut api = UffdioApi {
+            api: UFFD_API,
+            features: 0,
+            ioctls: 0,
+        };
+        // SAFETY: `owned` is a valid userfaultfd descriptor and `api` matches
+        // the kernel `struct uffdio_api` ABI.
+        let rc = unsafe { libc::ioctl(owned.as_raw_fd(), UFFDIO_API, &mut api) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(owned)
+    }
+
+    pub(crate) fn probe_kernel_uffd() -> Result<(), String> {
+        open_uffd().map(|_fd| ()).map_err(|err| err.to_string())
+    }
+
+    /// Active Linux `userfaultfd` session registered over a page-aligned
+    /// anonymous `mmap` guest-memory region.
+    #[derive(Debug)]
+    pub struct LinuxUffdSession {
+        fd: OwnedFd,
+        base_addr: usize,
+        region_len: usize,
+    }
+
+    impl LinuxUffdSession {
+        /// Create a `userfaultfd` descriptor and register `[base_addr, base_addr + region_len)`
+        /// in `UFFDIO_REGISTER_MODE_MISSING` mode.
+        ///
+        /// # Safety
+        /// `base_addr` must point to a valid, page-aligned anonymous mapping of
+        /// at least `region_len` bytes that outlives this `LinuxUffdSession`.
+        pub unsafe fn register_region(
+            base_addr: usize,
+            region_len: usize,
+        ) -> Result<Self, WorkerError> {
+            if base_addr == 0
+                || !base_addr.is_multiple_of(HOST_PAGE_SIZE)
+                || region_len == 0
+                || !region_len.is_multiple_of(HOST_PAGE_SIZE)
+            {
+                return Err(WorkerError::Uffd(
+                    "UFFD region base and length must be non-zero and page-aligned".into(),
+                ));
+            }
+            let fd = open_uffd().map_err(|err| WorkerError::Uffd(format!("open uffd: {err}")))?;
+            let mut reg = UffdioRegister {
+                range: UffdioRange {
+                    start: base_addr as u64,
+                    len: region_len as u64,
+                },
+                mode: UFFDIO_REGISTER_MODE_MISSING,
+                ioctls: 0,
+            };
+            // SAFETY: Caller guarantees `[base_addr, base_addr + region_len)` is
+            // a valid page-aligned mapping; `fd` is a valid initialized uffd.
+            let rc = unsafe { libc::ioctl(fd.as_raw_fd(), UFFDIO_REGISTER, &mut reg) };
+            if rc < 0 {
+                return Err(WorkerError::Uffd(format!(
+                    "UFFDIO_REGISTER failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            Ok(Self {
+                fd,
+                base_addr,
+                region_len,
+            })
+        }
+
+        pub fn raw_fd(&self) -> libc::c_int {
+            self.fd.as_raw_fd()
+        }
+
+        fn checked_target_addr(&self, guest_offset: u64, len: usize) -> Result<u64, WorkerError> {
+            let off = usize::try_from(guest_offset)
+                .map_err(|_| WorkerError::Uffd("guest_offset exceeds usize".into()))?;
+            if !off.is_multiple_of(HOST_PAGE_SIZE)
+                || len == 0
+                || !len.is_multiple_of(HOST_PAGE_SIZE)
+            {
+                return Err(WorkerError::Uffd(
+                    "UFFD target offset and length must be page-aligned".into(),
+                ));
+            }
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| WorkerError::Uffd("UFFD target range overflow".into()))?;
+            if end > self.region_len {
+                return Err(WorkerError::Uffd(format!(
+                    "UFFD target {off}..{end} exceeds registered region {}",
+                    self.region_len
+                )));
+            }
+            let addr = self
+                .base_addr
+                .checked_add(off)
+                .ok_or_else(|| WorkerError::Uffd("UFFD base_addr + offset overflow".into()))?;
+            Ok(addr as u64)
+        }
+    }
+
+    impl Drop for LinuxUffdSession {
+        fn drop(&mut self) {
+            let mut range = UffdioRange {
+                start: self.base_addr as u64,
+                len: self.region_len as u64,
+            };
+            // SAFETY: Best-effort unregister of the region registered by `register_region`.
+            let _ = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_UNREGISTER, &mut range) };
+        }
+    }
+
+    impl PageResolver for LinuxUffdSession {
+        fn copy_chunk(&self, guest_offset: u64, data: &[u8]) -> Result<(), WorkerError> {
+            let dst = self.checked_target_addr(guest_offset, data.len())?;
+            let mut copy = UffdioCopy {
+                dst,
+                src: data.as_ptr() as u64,
+                len: data.len() as u64,
+                mode: 0,
+                copy: 0,
+            };
+            // SAFETY: `dst..dst+len` is bounds- and page-alignment-checked within
+            // the registered region; `src..src+len` is the valid `data` slice.
+            let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_COPY, &mut copy) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EEXIST) {
+                    return Ok(());
+                }
+                return Err(WorkerError::Uffd(format!("UFFDIO_COPY failed: {err}")));
+            }
+            Ok(())
+        }
+
+        fn zero_chunk(&self, guest_offset: u64, len: usize) -> Result<(), WorkerError> {
+            let start = self.checked_target_addr(guest_offset, len)?;
+            let mut zp = UffdioZeropage {
+                range: UffdioRange {
+                    start,
+                    len: len as u64,
+                },
+                mode: 0,
+                zeropage: 0,
+            };
+            // SAFETY: `start..start+len` is bounds- and page-alignment-checked within
+            // the registered region.
+            let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_ZEROPAGE, &mut zp) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EEXIST) {
+                    return Ok(());
+                }
+                return Err(WorkerError::Uffd(format!("UFFDIO_ZEROPAGE failed: {err}")));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Async backing source for snapshot/fork RAM chunks (peer `cw-metal-worker`
+/// over mTLS/WireGuard or chunked R2 object store).
+#[async_trait]
+pub trait ChunkSource: Send + Sync {
+    async fn fetch_chunk(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+        chunk_index: u32,
+    ) -> Result<Vec<u8>, WorkerError>;
+}
+
+struct StoredSnapshot {
+    manifest: ChunkManifest,
+    chunks: HashMap<u32, Vec<u8>>,
+}
+
+/// Worker-local sparse snapshot chunk store with strict tenant isolation.
+///
+/// Serves peer workers over `GET /v1/snapshots/{id}/manifest` and
+/// `GET /v1/snapshots/{id}/chunks/{index}` and implements [`ChunkSource`].
+#[derive(Default)]
+pub struct InMemoryChunkStore {
+    snapshots: Mutex<HashMap<String, StoredSnapshot>>,
+    fetch_count: AtomicU64,
+}
+
+impl std::fmt::Debug for InMemoryChunkStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        f.debug_struct("InMemoryChunkStore")
+            .field("snapshot_count", &count)
+            .field("fetch_count", &self.fetch_count.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl InMemoryChunkStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a sparse snapshot manifest and its present chunk payloads,
+    /// verifying every chunk's length and SHA-256 digest before admitting it.
+    pub fn register_snapshot(
+        &self,
+        manifest: ChunkManifest,
+        chunks: HashMap<u32, Vec<u8>>,
+    ) -> Result<(), WorkerError> {
+        manifest.validate()?;
+        if chunks.len() != manifest.present_chunks.len() {
+            return Err(WorkerError::InvalidRequest(format!(
+                "chunk map count {} does not match manifest present_chunks count {}",
+                chunks.len(),
+                manifest.present_chunks.len()
+            )));
+        }
+        for desc in &manifest.present_chunks {
+            let data = chunks.get(&desc.chunk_index).ok_or_else(|| {
+                WorkerError::InvalidRequest(format!(
+                    "missing chunk {} declared in manifest",
+                    desc.chunk_index
+                ))
+            })?;
+            if usize::try_from(desc.byte_len).unwrap_or(0) != data.len() {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "chunk {} length {} does not match descriptor {}",
+                    desc.chunk_index,
+                    data.len(),
+                    desc.byte_len
+                )));
+            }
+            let actual = sha256_hex(data);
+            if actual != desc.sha256_hex {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "chunk {} sha256 mismatch at registration",
+                    desc.chunk_index
+                )));
+            }
+        }
+        self.snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                manifest.snapshot_id.clone(),
+                StoredSnapshot { manifest, chunks },
+            );
+        Ok(())
+    }
+
+    /// Fetch a snapshot's manifest, failing closed on cross-tenant access.
+    pub fn get_manifest(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+    ) -> Result<ChunkManifest, WorkerError> {
+        validate_vm_id(snapshot_id).map_err(WorkerError::InvalidRequest)?;
+        let guard = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let stored = guard
+            .get(snapshot_id)
+            .ok_or_else(|| WorkerError::NotFound(snapshot_id.to_owned()))?;
+        if stored.manifest.organization_id != organization_id {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "cross-tenant snapshot manifest access denied for snapshot {snapshot_id}"
+            )));
+        }
+        Ok(stored.manifest.clone())
+    }
+
+    /// Fetch a single verified chunk and its SHA-256 hex digest, failing closed
+    /// on cross-tenant access.
+    pub fn get_chunk(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+        chunk_index: u32,
+    ) -> Result<(Vec<u8>, String), WorkerError> {
+        validate_vm_id(snapshot_id).map_err(WorkerError::InvalidRequest)?;
+        let guard = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let stored = guard
+            .get(snapshot_id)
+            .ok_or_else(|| WorkerError::NotFound(snapshot_id.to_owned()))?;
+        if stored.manifest.organization_id != organization_id {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "cross-tenant snapshot chunk access denied for snapshot {snapshot_id}"
+            )));
+        }
+        let desc = stored
+            .manifest
+            .descriptor(chunk_index)
+            .ok_or_else(|| WorkerError::NotFound(format!("{snapshot_id}:chunk:{chunk_index}")))?;
+        let data = stored
+            .chunks
+            .get(&chunk_index)
+            .ok_or_else(|| WorkerError::NotFound(format!("{snapshot_id}:chunk:{chunk_index}")))?;
+        self.fetch_count.fetch_add(1, Ordering::AcqRel);
+        Ok((data.clone(), desc.sha256_hex.clone()))
+    }
+
+    /// Total number of chunk reads served by this store.
+    pub fn fetch_count(&self) -> u64 {
+        self.fetch_count.load(Ordering::Acquire)
+    }
+}
+
+#[async_trait]
+impl ChunkSource for InMemoryChunkStore {
+    async fn fetch_chunk(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+        chunk_index: u32,
+    ) -> Result<Vec<u8>, WorkerError> {
+        let (bytes, _) = self.get_chunk(organization_id, snapshot_id, chunk_index)?;
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    organization_id: String,
+    snapshot_id: String,
+    chunk_index: u32,
+}
+
+#[derive(Default)]
+struct CacheState {
+    entries: HashMap<CacheKey, Arc<Vec<u8>>>,
+    order: VecDeque<CacheKey>,
+    total_bytes: usize,
+    inflight: HashMap<CacheKey, Arc<Notify>>,
+}
+
+/// Bounded read-through chunk cache with single-flight deduplication and
+/// mandatory SHA-256 verification against [`ChunkDescriptor`].
+pub struct CachedChunkSource {
+    upstream: Arc<dyn ChunkSource>,
+    max_cached_bytes: usize,
+    state: Mutex<CacheState>,
+    cache_hits: AtomicU64,
+    remote_fetches: AtomicU64,
+    remote_bytes_fetched: AtomicU64,
+    coalesced_waiters: AtomicU64,
+    integrity_failures: AtomicU64,
+}
+
+impl std::fmt::Debug for CachedChunkSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedChunkSource")
+            .field("max_cached_bytes", &self.max_cached_bytes)
+            .field("cache_hits", &self.cache_hits.load(Ordering::Acquire))
+            .field(
+                "remote_fetches",
+                &self.remote_fetches.load(Ordering::Acquire),
+            )
+            .finish()
+    }
+}
+
+impl CachedChunkSource {
+    pub fn new(upstream: Arc<dyn ChunkSource>, max_cached_bytes: usize) -> Self {
+        Self {
+            upstream,
+            max_cached_bytes,
+            state: Mutex::new(CacheState::default()),
+            cache_hits: AtomicU64::new(0),
+            remote_fetches: AtomicU64::new(0),
+            remote_bytes_fetched: AtomicU64::new(0),
+            coalesced_waiters: AtomicU64::new(0),
+            integrity_failures: AtomicU64::new(0),
+        }
+    }
+
+    /// Fetch a chunk verified against `descriptor`, coalescing concurrent
+    /// requests for the same `(organization_id, snapshot_id, chunk_index)`.
+    pub async fn fetch_verified(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+        descriptor: &ChunkDescriptor,
+    ) -> Result<Arc<Vec<u8>>, WorkerError> {
+        let key = CacheKey {
+            organization_id: organization_id.to_owned(),
+            snapshot_id: snapshot_id.to_owned(),
+            chunk_index: descriptor.chunk_index,
+        };
+
+        loop {
+            let wait_notify = {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(hit) = guard.entries.get(&key) {
+                    self.cache_hits.fetch_add(1, Ordering::AcqRel);
+                    return Ok(Arc::clone(hit));
+                }
+                if let Some(notify) = guard.inflight.get(&key) {
+                    self.coalesced_waiters.fetch_add(1, Ordering::AcqRel);
+                    Some(Arc::clone(notify))
+                } else {
+                    guard.inflight.insert(key.clone(), Arc::new(Notify::new()));
+                    None
+                }
+            };
+
+            if let Some(notify) = wait_notify {
+                notify.notified().await;
+                continue;
+            }
+
+            // We own the single-flight slot for `key`; guarantee cleanup on all exits.
+            let fetched = self
+                .upstream
+                .fetch_chunk(organization_id, snapshot_id, descriptor.chunk_index)
+                .await;
+
+            let verified = match fetched {
+                Ok(bytes) => {
+                    self.remote_fetches.fetch_add(1, Ordering::AcqRel);
+                    self.remote_bytes_fetched
+                        .fetch_add(bytes.len() as u64, Ordering::AcqRel);
+                    let expected_len = usize::try_from(descriptor.byte_len).unwrap_or(0);
+                    if bytes.len() != expected_len || sha256_hex(&bytes) != descriptor.sha256_hex {
+                        self.integrity_failures.fetch_add(1, Ordering::AcqRel);
+                        Err(WorkerError::Uffd(format!(
+                            "chunk integrity verification failed for {snapshot_id}:chunk:{}",
+                            descriptor.chunk_index
+                        )))
+                    } else {
+                        Ok(Arc::new(bytes))
+                    }
+                }
+                Err(err) => Err(err),
+            };
+
+            let notify = {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Ok(ref chunk) = verified {
+                    self.insert_cached_locked(&mut guard, key.clone(), Arc::clone(chunk));
+                }
+                guard.inflight.remove(&key)
+            };
+            if let Some(n) = notify {
+                n.notify_waiters();
+            }
+
+            return verified;
+        }
+    }
+
+    fn insert_cached_locked(&self, state: &mut CacheState, key: CacheKey, chunk: Arc<Vec<u8>>) {
+        if self.max_cached_bytes == 0 || chunk.len() > self.max_cached_bytes {
+            return;
+        }
+        if state.entries.contains_key(&key) {
+            return;
+        }
+        while state.total_bytes.saturating_add(chunk.len()) > self.max_cached_bytes {
+            if let Some(evicted_key) = state.order.pop_front() {
+                if let Some(evicted) = state.entries.remove(&evicted_key) {
+                    state.total_bytes = state.total_bytes.saturating_sub(evicted.len());
+                }
+            } else {
+                break;
+            }
+        }
+        state.total_bytes = state.total_bytes.saturating_add(chunk.len());
+        state.order.push_back(key.clone());
+        state.entries.insert(key, chunk);
+    }
+
+    pub fn cache_hits(&self) -> u64 {
+        self.cache_hits.load(Ordering::Acquire)
+    }
+
+    pub fn remote_fetches(&self) -> u64 {
+        self.remote_fetches.load(Ordering::Acquire)
+    }
+
+    pub fn remote_bytes_fetched(&self) -> u64 {
+        self.remote_bytes_fetched.load(Ordering::Acquire)
+    }
+
+    pub fn coalesced_waiters(&self) -> u64 {
+        self.coalesced_waiters.load(Ordering::Acquire)
+    }
+
+    pub fn integrity_failures(&self) -> u64 {
+        self.integrity_failures.load(Ordering::Acquire)
+    }
+}
+
+/// Outcome of handling a single on-demand page fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultResolution {
+    /// Non-zero chunk fetched (from cache or remote source), SHA-256 verified,
+    /// and copied via `UFFDIO_COPY`.
+    CopiedChunk { chunk_index: u32, byte_len: usize },
+    /// Sparse zero chunk resolved locally via `UFFDIO_ZEROPAGE` (0 network bytes).
+    ZeroPage { chunk_index: u32, byte_len: usize },
+    /// Chunk was already populated by an earlier demand fault or prefetch.
+    AlreadyResolved { chunk_index: u32 },
+}
+
+/// Telemetry snapshot for a [`UffdPager`] session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UffdPagerStats {
+    pub snapshot_id: String,
+    pub total_chunks: u32,
+    pub present_chunks: usize,
+    pub resolved_chunks: u64,
+    pub demand_faults: u64,
+    pub zero_page_faults: u64,
+    pub prefetch_chunks: u64,
+    pub cache_hits: u64,
+    pub remote_fetches: u64,
+    pub remote_bytes_fetched: u64,
+    pub coalesced_waiters: u64,
+    pub integrity_failures: u64,
+    pub background_complete: bool,
+    pub cancelled: bool,
+}
+
+/// Coordinates on-demand UFFD page-fault resolution and background streaming
+/// prefetch for one cross-node fork or cold R2 wake.
+pub struct UffdPager {
+    manifest: ChunkManifest,
+    descriptors: HashMap<u32, ChunkDescriptor>,
+    present_order: Vec<u32>,
+    source: Arc<CachedChunkSource>,
+    resolver: Arc<dyn PageResolver>,
+    /// Per-chunk completion bitmap (`true` once resolved in guest RAM).
+    resolved: Vec<AtomicBool>,
+    cancelled: AtomicBool,
+    background_complete: AtomicBool,
+    resolved_count: AtomicU64,
+    demand_faults: AtomicU64,
+    zero_page_faults: AtomicU64,
+    prefetch_chunks: AtomicU64,
+}
+
+impl UffdPager {
+    pub fn new(
+        manifest: ChunkManifest,
+        source: Arc<CachedChunkSource>,
+        resolver: Arc<dyn PageResolver>,
+    ) -> Result<Self, WorkerError> {
+        manifest.validate()?;
+        let total = manifest.total_chunks()? as usize;
+        let mut descriptors = HashMap::with_capacity(manifest.present_chunks.len());
+        let mut present_order = Vec::with_capacity(manifest.present_chunks.len());
+        for desc in &manifest.present_chunks {
+            descriptors.insert(desc.chunk_index, desc.clone());
+            present_order.push(desc.chunk_index);
+        }
+        present_order.sort_unstable();
+        let resolved = (0..total).map(|_| AtomicBool::new(false)).collect();
+        Ok(Self {
+            manifest,
+            descriptors,
+            present_order,
+            source,
+            resolver,
+            resolved,
+            cancelled: AtomicBool::new(false),
+            background_complete: AtomicBool::new(false),
+            resolved_count: AtomicU64::new(0),
+            demand_faults: AtomicU64::new(0),
+            zero_page_faults: AtomicU64::new(0),
+            prefetch_chunks: AtomicU64::new(0),
+        })
+    }
+
+    pub fn manifest(&self) -> &ChunkManifest {
+        &self.manifest
+    }
+
+    /// Cancel background prefetch (e.g. when the VM stops or is destroyed).
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Resolve a guest-RAM page fault at `guest_offset` with demand priority.
+    pub async fn handle_demand_fault(
+        &self,
+        guest_offset: u64,
+    ) -> Result<FaultResolution, WorkerError> {
+        if self.is_cancelled() {
+            return Err(WorkerError::Uffd("UFFD pager session is cancelled".into()));
+        }
+        let chunk_index = self.manifest.chunk_for_offset(guest_offset)?;
+        let idx = chunk_index as usize;
+        if self.resolved[idx].load(Ordering::Acquire) {
+            return Ok(FaultResolution::AlreadyResolved { chunk_index });
+        }
+
+        let (offset, len) = self.manifest.chunk_offset_and_len(chunk_index)?;
+        if let Some(desc) = self.descriptors.get(&chunk_index) {
+            let data = self
+                .source
+                .fetch_verified(
+                    &self.manifest.organization_id,
+                    &self.manifest.snapshot_id,
+                    desc,
+                )
+                .await?;
+            self.resolver.copy_chunk(offset, &data)?;
+            if !self.resolved[idx].swap(true, Ordering::AcqRel) {
+                self.resolved_count.fetch_add(1, Ordering::AcqRel);
+            }
+            self.demand_faults.fetch_add(1, Ordering::AcqRel);
+            Ok(FaultResolution::CopiedChunk {
+                chunk_index,
+                byte_len: len,
+            })
+        } else {
+            self.resolver.zero_chunk(offset, len)?;
+            if !self.resolved[idx].swap(true, Ordering::AcqRel) {
+                self.resolved_count.fetch_add(1, Ordering::AcqRel);
+            }
+            self.zero_page_faults.fetch_add(1, Ordering::AcqRel);
+            Ok(FaultResolution::ZeroPage {
+                chunk_index,
+                byte_len: len,
+            })
+        }
+    }
+
+    /// Stream all remaining unresolved present chunks into guest RAM in the
+    /// background, yielding between chunks so demand faults get immediate CPU.
+    pub async fn run_background_prefetch(&self) -> Result<UffdPagerStats, WorkerError> {
+        for &chunk_index in &self.present_order {
+            if self.is_cancelled() {
+                return Ok(self.stats());
+            }
+            let idx = chunk_index as usize;
+            if self.resolved[idx].load(Ordering::Acquire) {
+                continue;
+            }
+            let Some(desc) = self.descriptors.get(&chunk_index) else {
+                continue;
+            };
+            let (offset, _len) = self.manifest.chunk_offset_and_len(chunk_index)?;
+            let data = self
+                .source
+                .fetch_verified(
+                    &self.manifest.organization_id,
+                    &self.manifest.snapshot_id,
+                    desc,
+                )
+                .await?;
+            if self.is_cancelled() {
+                return Ok(self.stats());
+            }
+            if !self.resolved[idx].load(Ordering::Acquire) {
+                self.resolver.copy_chunk(offset, &data)?;
+                if !self.resolved[idx].swap(true, Ordering::AcqRel) {
+                    self.resolved_count.fetch_add(1, Ordering::AcqRel);
+                    self.prefetch_chunks.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        if !self.is_cancelled() {
+            self.background_complete.store(true, Ordering::Release);
+        }
+        Ok(self.stats())
+    }
+
+    /// Snapshot current paging telemetry.
+    pub fn stats(&self) -> UffdPagerStats {
+        UffdPagerStats {
+            snapshot_id: self.manifest.snapshot_id.clone(),
+            total_chunks: self.manifest.total_chunks().unwrap_or(0),
+            present_chunks: self.manifest.present_chunk_count(),
+            resolved_chunks: self.resolved_count.load(Ordering::Acquire),
+            demand_faults: self.demand_faults.load(Ordering::Acquire),
+            zero_page_faults: self.zero_page_faults.load(Ordering::Acquire),
+            prefetch_chunks: self.prefetch_chunks.load(Ordering::Acquire),
+            cache_hits: self.source.cache_hits(),
+            remote_fetches: self.source.remote_fetches(),
+            remote_bytes_fetched: self.source.remote_bytes_fetched(),
+            coalesced_waiters: self.source.coalesced_waiters(),
+            integrity_failures: self.source.integrity_failures(),
+            background_complete: self.background_complete.load(Ordering::Acquire),
+            cancelled: self.is_cancelled(),
+        }
+    }
+}

@@ -12,5 +12,6 @@ pub mod overlay;
 pub mod server;
 pub mod session;
 pub mod types;
+pub mod uffd;
 pub mod uid_pool;
 pub mod vmm;

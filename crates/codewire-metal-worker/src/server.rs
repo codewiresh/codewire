@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 
@@ -18,6 +19,7 @@ use crate::migration::{
 };
 use crate::overlay::OverlayRouteEntry;
 use crate::types::{AttestRequest, AttestResponse, CreateVmRequest, NodeCapacity, VmRecord};
+use crate::uffd::{CHUNK_SHA256_HEADER, ChunkManifest, SNAPSHOT_ORG_HEADER};
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -49,6 +51,14 @@ pub fn build_router(state: ServerState) -> Router {
             get(list_overlay_routes).post(sync_overlay_route),
         )
         .route("/v1/overlay/routes/remove", post(remove_overlay_route))
+        .route(
+            "/v1/snapshots/{snapshot_id}/manifest",
+            get(get_snapshot_manifest),
+        )
+        .route(
+            "/v1/snapshots/{snapshot_id}/chunks/{chunk_index}",
+            get(get_snapshot_chunk),
+        )
         .route("/v1/attest", post(attest_vm))
         .with_state(state)
 }
@@ -251,4 +261,50 @@ async fn remove_overlay_route(
     require_auth(&headers, &state.auth_token)?;
     state.manager.remove_overlay_route(req)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn require_org_header(headers: &HeaderMap) -> Result<&str, WorkerError> {
+    let org = headers
+        .get(SNAPSHOT_ORG_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            WorkerError::InvalidRequest(format!("missing required {SNAPSHOT_ORG_HEADER} header"))
+        })?;
+    Ok(org)
+}
+
+async fn get_snapshot_manifest(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(snapshot_id): Path<String>,
+) -> Result<Json<ChunkManifest>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    let org_id = require_org_header(&headers)?;
+    Ok(Json(
+        state.manager.get_snapshot_manifest(org_id, &snapshot_id)?,
+    ))
+}
+
+async fn get_snapshot_chunk(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((snapshot_id, chunk_index)): Path<(String, u32)>,
+) -> Result<Response, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    let org_id = require_org_header(&headers)?;
+    let (bytes, sha256_hex) =
+        state
+            .manager
+            .fetch_snapshot_chunk(org_id, &snapshot_id, chunk_index)?;
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&sha256_hex) {
+        resp_headers.insert(HeaderName::from_static(CHUNK_SHA256_HEADER), val);
+    }
+    Ok((StatusCode::OK, resp_headers, bytes).into_response())
 }

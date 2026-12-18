@@ -93,6 +93,18 @@ impl CloudHypervisorArgs {
                 // on `api_socket`; memory and device topology arrive over the
                 // sparse `shared=off` migration stream.
             }
+            LaunchMode::UffdLazyWake { .. } => {
+                let snapshot_dir = spec.snapshot_dir.as_ref().ok_or_else(|| {
+                    WorkerError::Vmm("UFFD lazy wake requires snapshot_dir".into())
+                })?;
+                // Confined restore with `prefault=off` backed by host-side
+                // `userfaultfd` lazy paging (fetching hot chunks on demand from
+                // peer worker or chunked R2 while streaming remaining chunks).
+                args.extend([
+                    "--restore".to_owned(),
+                    format!("source_url=file://{},prefault=off", snapshot_dir.display()),
+                ]);
+            }
         }
 
         let built = Self {
@@ -163,6 +175,9 @@ pub trait VmmBackend: Send + Sync {
     async fn stop(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     async fn destroy(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     fn verify_pagemap(&self) -> Result<bool, WorkerError>;
+    fn verify_uffd(&self) -> Result<bool, WorkerError> {
+        Ok(crate::uffd::probe_uffd_capability().supported)
+    }
 }
 
 /// Real Linux Cloud Hypervisor `v55.0` backend using `codewire-confinement`.
