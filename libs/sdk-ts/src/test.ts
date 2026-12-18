@@ -1482,7 +1482,10 @@ async function runTests() {
       timeout: 120,
     });
     assert(streamExecCount === streamCountBefore + 1, "timeout > 60s routes direct exec to StreamExec");
-    assert(lastStreamExecTimeoutHeader === "120000", "long direct exec forwards Connect-Timeout-Ms");
+    assert(
+      lastStreamExecTimeoutHeader === "125000",
+      "long direct exec forwards Connect-Timeout-Ms with server buffer",
+    );
     assert(longDirectExec.exit_code === 0, "long direct exec exit code 0");
     assert(longDirectExec.stdout === "streamed\n", "long direct exec collects stdout and ignores keepalive");
     assert(longDirectExec.stderr === "warn\n", "long direct exec collects stderr");
@@ -1683,7 +1686,10 @@ async function runTests() {
       streamExecCount === longWrapperStreamBefore + 1,
       "wrapper env.exec timeout > 60s routes to StreamExec",
     );
-    assert(lastStreamExecTimeoutHeader === "300000", "wrapper long exec forwards Connect-Timeout-Ms");
+    assert(
+      lastStreamExecTimeoutHeader === "305000",
+      "wrapper long exec forwards Connect-Timeout-Ms with server buffer",
+    );
     assert(longWrapperResult.stdout === "streamed\n", "wrapper long exec stdout matches");
 
     // Test: Stop via wrapper

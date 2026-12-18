@@ -1155,6 +1155,31 @@ pub(crate) async fn resolve_effective_plan(pool: &PgPool, org_id: &str) -> Strin
     String::new()
 }
 
+/// Whether a `rate_card` value represents the unlimited card.
+pub(crate) fn is_unlimited_rate_card(rate_card: Option<&str>) -> bool {
+    rate_card.is_some_and(|card| card.trim() == crate::quota::UNLIMITED_RATE_CARD)
+}
+
+/// Returns `true` when `org_id` is an active organization on
+/// `rate_card = 'unlimited'`.
+pub(crate) async fn is_org_unlimited_rate_card(pool: &PgPool, org_id: &str) -> AppResult<bool> {
+    let rate_card: Option<String> = sqlx::query_scalar(
+        "SELECT rate_card FROM organizations WHERE id = $1 AND deletion_state = 'active'",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, org_id, "organization rate_card lookup unavailable");
+        coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "rate_limit_unavailable",
+            "request limits are temporarily unavailable; try again shortly",
+        )
+    })?;
+    Ok(is_unlimited_rate_card(rate_card.as_deref()))
+}
+
 /// Counts one request by `user_id` against `limit` (#3297) and refuses past
 /// the count in force, with a message that names it and when it resets. A
 /// database error refuses too, never lets the request through (#3256).
@@ -1165,6 +1190,21 @@ pub(crate) async fn take_user_rate_limit(
     what: &str,
 ) -> AppResult<()> {
     take_user_rate_limit_for_tier(pool, limit, user_id, rate_limit::DefaultTier::Free, what).await
+}
+
+/// As [`take_user_rate_limit`], bypassing completely for active organizations
+/// on `rate_card = 'unlimited'`.
+pub(crate) async fn take_org_user_rate_limit(
+    pool: &PgPool,
+    org_id: &str,
+    limit: &rate_limit::Limit,
+    user_id: &str,
+    what: &str,
+) -> AppResult<()> {
+    if is_org_unlimited_rate_card(pool, org_id).await? {
+        return Ok(());
+    }
+    take_user_rate_limit(pool, limit, user_id, what).await
 }
 
 /// As [`take_user_rate_limit`], selecting the fallback default cap from `tier`

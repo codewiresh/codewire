@@ -209,6 +209,10 @@ where
                 .backend
                 .validation_error(violations, request_id.as_deref()));
         }
+        let timeout = stream_exec_timeout(request.timeout.into_option()).map_err(|violations| {
+            self.backend
+                .validation_error(violations, request_id.as_deref())
+        })?;
         let revoked = self
             .backend
             .admit_stream(&ctx, &request.org_id, &request.environment_id)
@@ -238,6 +242,7 @@ where
         let (tx, rx) = mpsc::channel(STREAM_BUFFER);
         tokio::spawn(relay_stream_exec(
             session,
+            timeout,
             self.backend.clone(),
             request_id,
             STREAM_KEEPALIVE_INTERVAL,
@@ -351,11 +356,13 @@ where
 
 async fn relay_stream_exec<B: ExecBackend>(
     mut session: DaemonRunSession,
+    timeout: Option<StdDuration>,
     backend: B,
     request_id: Option<String>,
     keepalive_interval: StdDuration,
     tx: mpsc::Sender<Result<proto::StreamExecResponse, connectrpc::ConnectError>>,
 ) {
+    let mut deadline = timeout.map(|timeout| Box::pin(tokio::time::sleep(timeout)));
     let keepalive = tokio::time::sleep(keepalive_interval);
     tokio::pin!(keepalive);
     loop {
@@ -371,6 +378,16 @@ async fn relay_stream_exec<B: ExecBackend>(
                     return;
                 }
                 continue;
+            }
+            () = async {
+                match deadline.as_mut() {
+                    Some(deadline) => deadline.as_mut().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                // Returning drops `session`, which stops the command process group.
+                let _ = tx.send(Err(backend.timeout_error(request_id.as_deref()))).await;
+                return;
             }
             output = session.next_output() => output,
         };
@@ -576,6 +593,21 @@ fn exec_timeout(timeout: Option<Duration>) -> Result<StdDuration, Vec<FieldViola
     } else {
         timeout
     })
+}
+
+fn stream_exec_timeout(
+    timeout: Option<Duration>,
+) -> Result<Option<StdDuration>, Vec<FieldViolation>> {
+    let Some(timeout) = timeout else {
+        return Ok(None);
+    };
+    let timeout = StdDuration::try_from(timeout).map_err(|_| {
+        vec![FieldViolation {
+            path: Cow::Borrowed("/timeout"),
+            message: "must be a valid non-negative duration",
+        }]
+    })?;
+    Ok((!timeout.is_zero()).then_some(timeout))
 }
 
 fn run_timeout(timeout: Option<Duration>) -> Result<Option<StdDuration>, Vec<FieldViolation>> {
@@ -1096,6 +1128,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(STREAM_BUFFER);
         tokio::spawn(relay_stream_exec(
             session,
+            None,
             backend,
             None,
             Duration::from_millis(50),
@@ -1174,5 +1207,120 @@ mod tests {
         );
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].path, "/user");
+    }
+
+    #[test]
+    fn stream_exec_timeout_handles_none_zero_positive_and_negative() {
+        assert_eq!(stream_exec_timeout(None).unwrap(), None);
+        assert_eq!(
+            stream_exec_timeout(Some(buffa_types::Duration {
+                seconds: 0,
+                nanos: 0,
+                ..Default::default()
+            }))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            stream_exec_timeout(Some(buffa_types::Duration {
+                seconds: 5,
+                nanos: 500_000_000,
+                ..Default::default()
+            }))
+            .unwrap(),
+            Some(Duration::from_millis(5_500))
+        );
+        let violations = stream_exec_timeout(Some(buffa_types::Duration {
+            seconds: -1,
+            nanos: 0,
+            ..Default::default()
+        }))
+        .unwrap_err();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].path, "/timeout");
+    }
+
+    #[tokio::test]
+    async fn stream_exec_enforces_server_timeout_and_returns_deadline_exceeded() {
+        let harness = DaemonHarness::spawn().await;
+        let backend = TestBackend {
+            daemon: harness.client().await,
+            deny_authorization: false,
+            revoke: None,
+        };
+        let bridge = ExecBridge::new(backend);
+        let message = proto::StreamExecRequest {
+            org_id: "org-1".into(),
+            environment_id: "env-1".into(),
+            command: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            working_dir: harness.workspace_root().to_string_lossy().into_owned(),
+            timeout: Some(buffa_types::Duration {
+                seconds: 0,
+                nanos: 200_000_000,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        let body = bytes::Bytes::from(buffa::Message::encode_to_vec(&message));
+        let view = proto::StreamExecRequest::decode_view(&body).expect("decode stream exec view");
+        let mut stream = proto::ExecService::stream_exec(
+            &bridge,
+            RequestContext::default(),
+            ServiceRequest::from_parts(&view, &body),
+        )
+        .await
+        .expect("stream exec started")
+        .body;
+
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = stream.next().await {
+                if let Err(err) = item {
+                    return err;
+                }
+            }
+            panic!("stream ended without timeout error");
+        })
+        .await
+        .expect("server timeout fired");
+        assert_eq!(err.code, connectrpc::ErrorCode::DeadlineExceeded);
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stream_exec_rejects_negative_timeout() {
+        let harness = DaemonHarness::spawn().await;
+        let backend = TestBackend {
+            daemon: harness.client().await,
+            deny_authorization: false,
+            revoke: None,
+        };
+        let bridge = ExecBridge::new(backend);
+        let message = proto::StreamExecRequest {
+            org_id: "org-1".into(),
+            environment_id: "env-1".into(),
+            command: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            timeout: Some(buffa_types::Duration {
+                seconds: -5,
+                nanos: 0,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        let body = bytes::Bytes::from(buffa::Message::encode_to_vec(&message));
+        let view = proto::StreamExecRequest::decode_view(&body).expect("decode stream exec view");
+        let err = match proto::ExecService::stream_exec(
+            &bridge,
+            RequestContext::default(),
+            ServiceRequest::from_parts(&view, &body),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected invalid_argument for negative timeout"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, connectrpc::ErrorCode::InvalidArgument);
+        harness.shutdown().await;
     }
 }

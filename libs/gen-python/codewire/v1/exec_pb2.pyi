@@ -44,7 +44,7 @@ class ExecResponse(_message.Message):
     def __init__(self, exit_code: _Optional[int] = ..., stdout: _Optional[bytes] = ..., stderr: _Optional[bytes] = ...) -> None: ...
 
 class StreamExecRequest(_message.Message):
-    __slots__ = ("org_id", "environment_id", "command", "working_dir", "env", "user")
+    __slots__ = ("org_id", "environment_id", "command", "working_dir", "env", "user", "timeout")
     class EnvEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -58,13 +58,15 @@ class StreamExecRequest(_message.Message):
     WORKING_DIR_FIELD_NUMBER: _ClassVar[int]
     ENV_FIELD_NUMBER: _ClassVar[int]
     USER_FIELD_NUMBER: _ClassVar[int]
+    TIMEOUT_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     environment_id: str
     command: _containers.RepeatedScalarFieldContainer[str]
     working_dir: str
     env: _containers.ScalarMap[str, str]
     user: str
-    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., user: _Optional[str] = ...) -> None: ...
+    timeout: _duration_pb2.Duration
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., user: _Optional[str] = ..., timeout: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class StreamExecResponse(_message.Message):
     __slots__ = ("stdout", "stderr", "exit_code")

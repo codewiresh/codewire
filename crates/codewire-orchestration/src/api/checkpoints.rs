@@ -22,7 +22,7 @@ use sqlx::{FromRow, PgPool};
 use super::ApiState;
 use super::environments::{
     EnvSummary, check_credit_in, check_not_suspended_in, coded, fetch_env_summary,
-    require_environment_access, require_org_member, take_user_rate_limit,
+    require_environment_access, require_org_member, take_org_user_rate_limit, take_user_rate_limit,
 };
 use super::snapshots::{MAX_CAPTURING_PER_ORG, count_org_capturing_in, valid_snapshot_name};
 use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, StandardRuntime};
@@ -327,8 +327,9 @@ pub async fn create_checkpoint_core(
              digits, dots, underscores and hyphens",
         ));
     }
-    take_user_rate_limit(
+    take_org_user_rate_limit(
         &state.pool,
+        org_id,
         &rate_limit::SNAPSHOT_CREATE,
         &user.user_id,
         "checkpoint creates",

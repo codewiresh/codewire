@@ -99,6 +99,7 @@ export async function runSandboxTests(): Promise<void> {
     workingDir: string;
     env: Record<string, string>;
     user: string;
+    timeoutSeconds: bigint | undefined;
     connectTimeoutMs: string | null;
   }> = [];
   const runStdinSeen: string[] = [];
@@ -277,6 +278,7 @@ export async function runSandboxTests(): Promise<void> {
           workingDir: req.workingDir,
           env: { ...req.env },
           user: req.user,
+          timeoutSeconds: req.timeout?.seconds,
           connectTimeoutMs: ctx.requestHeader.get("connect-timeout-ms"),
         });
         yield { event: { case: undefined } };
@@ -698,7 +700,8 @@ export async function runSandboxTests(): Promise<void> {
     assert.equal(longRes.stdout, "line1\nline2\n");
     assert.equal(longRes.stderr, "warn1\n");
     assert.equal(streamExecCalls.length, 2);
-    assert.equal(streamExecCalls.at(-1)?.connectTimeoutMs, "120000");
+    assert.equal(streamExecCalls.at(-1)?.timeoutSeconds, 120n);
+    assert.equal(streamExecCalls.at(-1)?.connectTimeoutMs, "125000");
 
     // 6. Commands: stdin via ExecService.Run over HTTP/2 (h2c).
     // Node's global fetch speaks HTTP/1.1 on plaintext http://, so route unary

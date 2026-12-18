@@ -78,6 +78,9 @@ pub(super) const CLEARING_POLL: Duration = Duration::from_millis(200);
 pub(super) const OBJECT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// A capture or delete untouched for this long may have no workflow.
 pub(super) const STRANDED_AFTER_MINUTES: i32 = 15;
+/// Failed snapshots older than this are transitioned to `deleting` so the
+/// reconciler reaps their rows and any stray capture objects.
+pub(super) const FAILED_REAP_AFTER_HOURS: i32 = 24;
 /// How long organization deletion waits for captures in progress.
 pub(super) const CAPTURE_SETTLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// Outer timeout for `capture_raw`, covering live `vm.snapshot` memory dump
@@ -1388,16 +1391,20 @@ pub async fn reconcile_snapshots(ctx: &WorkerContext) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Mark a deleted creator's snapshots for deletion, already overdue, and return
-/// every capture or delete that has gone quiet.
+/// Mark a deleted creator's snapshots and expired `failed` snapshots for
+/// deletion, already overdue, and return every capture or delete that has gone
+/// quiet.
 async fn unsettled_snapshots(pool: &PgPool) -> anyhow::Result<Vec<(String, String)>> {
     sqlx::query(
         "UPDATE hosted_snapshots
             SET state = 'deleting', updated_at = now() - make_interval(mins => $1)
-          WHERE state IN ('ready', 'failed')
-            AND NOT EXISTS (SELECT 1 FROM users WHERE users.id = hosted_snapshots.created_by)",
+          WHERE (state IN ('ready', 'failed')
+                 AND NOT EXISTS (SELECT 1 FROM users WHERE users.id = hosted_snapshots.created_by))
+             OR (state = 'failed'
+                 AND updated_at <= now() - make_interval(hours => $2))",
     )
     .bind(STRANDED_AFTER_MINUTES)
+    .bind(FAILED_REAP_AFTER_HOURS)
     .execute(pool)
     .await?;
     Ok(sqlx::query_as(

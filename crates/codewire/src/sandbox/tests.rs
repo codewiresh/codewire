@@ -471,7 +471,11 @@ async fn commands_unary_streaming_empty_argv_and_check_exit() {
             let payload = &req.body[5..];
             let decoded = StreamExecRequest::decode_from_slice(payload).unwrap();
             if decoded.command.first().map(String::as_str) == Some("sleep") {
-                return stream::<StreamExecResponse>(&[]).set_delay(Duration::from_millis(200));
+                assert!(
+                    decoded.timeout.as_option().is_some(),
+                    "StreamExecRequest must carry server-side timeout"
+                );
+                return connect_error(ConnectError::deadline_exceeded("command timed out"));
             }
             stream(&[
                 StreamExecResponse {

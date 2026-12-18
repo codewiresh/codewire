@@ -171,6 +171,13 @@ async fn db_the_sweep_finds_quiet_work_and_a_deleted_creators_snapshots_only() {
         ("quiet-delete", &user, "deleting", None, 60),
         ("kept", &user, "ready", None, 60),
         ("failed", &user, "failed", Some("capture_failed"), 60),
+        (
+            "old-failed",
+            &user,
+            "failed",
+            Some("capture_failed"),
+            FAILED_REAP_AFTER_HOURS * 60 + 5,
+        ),
         ("orphan-ready", &gone, "ready", None, 0),
         ("orphan-failed", &gone, "failed", Some("capture_failed"), 0),
         ("orphan-capture", &gone, "capturing", None, 0),
@@ -203,6 +210,7 @@ async fn db_the_sweep_finds_quiet_work_and_a_deleted_creators_snapshots_only() {
         .collect();
     found.sort();
     let expected = [
+        ("old-failed", "deleting"),
         ("orphan-failed", "deleting"),
         ("orphan-ready", "deleting"),
         ("quiet-capture", "capturing"),

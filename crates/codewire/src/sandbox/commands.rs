@@ -765,15 +765,19 @@ impl SandboxCommands {
             working_dir: opts.cwd.unwrap_or_default(),
             env: opts.env.into_iter().collect(),
             user: opts.user.unwrap_or_default(),
+            timeout: opts.timeout.map(ProtoDuration::from).into(),
             ..Default::default()
         };
         let mut stdout_bytes = Vec::new();
         let mut stderr_bytes = Vec::new();
         let mut exit_code = 0;
 
+        let transport_timeout = opts
+            .timeout
+            .map(|timeout| timeout.saturating_add(SERVER_TIMEOUT_BUFFER));
         let fut = self
             .client
-            .stream_exec(request, opts.timeout, |message| match message.event {
+            .stream_exec(request, transport_timeout, |message| match message.event {
                 Some(stream_exec_response::Event::Stdout(chunk)) => {
                     if let Some(cb) = opts.on_stdout.as_mut() {
                         cb(&String::from_utf8_lossy(&chunk));
@@ -792,7 +796,7 @@ impl SandboxCommands {
                 None => {}
             });
 
-        if let Some(timeout) = opts.timeout {
+        if let Some(timeout) = transport_timeout {
             tokio::time::timeout(timeout, fut).await.map_err(|_| {
                 SandboxError::timeout(format!("command timed out after {timeout:?}"))
             })??;

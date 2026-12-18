@@ -222,6 +222,8 @@ struct CreateOrgAdmissionRow {
     max_memory_mb: Option<i32>,
     plan_key: Option<String>,
     plan_max_concurrent_sandboxes: Option<i32>,
+    plan_max_vcpu: Option<i32>,
+    plan_max_memory_gib: Option<i32>,
     plan_creates_per_minute: Option<i32>,
     plan_creates_per_hour: Option<i32>,
     plan_starts_per_minute: Option<i32>,
@@ -265,6 +267,8 @@ pub(super) async fn load_create_org_admission_context(
                   q.max_memory_mb,
                   d.plan_key,
                   d.max_concurrent_sandboxes AS plan_max_concurrent_sandboxes,
+                  d.max_vcpu AS plan_max_vcpu,
+                  d.max_memory_gib AS plan_max_memory_gib,
                   pd.max_creates_per_minute AS plan_creates_per_minute,
                   pd.max_creates_per_hour AS plan_creates_per_hour,
                   pd.max_starts_per_minute AS plan_starts_per_minute
@@ -319,6 +323,8 @@ pub(super) async fn load_create_org_admission_context(
             max_memory_mb: row.max_memory_mb,
             plan_key: row.plan_key,
             plan_max_concurrent_sandboxes: row.plan_max_concurrent_sandboxes,
+            plan_max_vcpu: row.plan_max_vcpu,
+            plan_max_memory_gib: row.plan_max_memory_gib,
         },
     })
 }

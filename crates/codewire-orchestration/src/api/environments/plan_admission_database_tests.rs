@@ -111,6 +111,8 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
     let payg_quota = get_org_quota(pool, org_id).await.unwrap();
     assert_eq!(payg_quota.max_concurrent_sandbox, 10);
     assert_eq!(payg_quota.max_concurrent_environments, 10);
+    assert_eq!(payg_quota.max_cpu_millicores, 80_000);
+    assert_eq!(payg_quota.max_memory_mb, 163_840);
 
     let mut tx = pool.begin().await.unwrap();
     admission::check_plan_in(
@@ -240,6 +242,9 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
     upsert_subscription(pool, org_id, "pro", "active").await;
     let pro_quota = get_org_quota(pool, org_id).await.unwrap();
     assert_eq!(pro_quota.max_concurrent_sandbox, 50);
+    assert_eq!(pro_quota.max_concurrent_environments, 50);
+    assert_eq!(pro_quota.max_cpu_millicores, 400_000);
+    assert_eq!(pro_quota.max_memory_mb, 819_200);
 
     let mut tx = pool.begin().await.unwrap();
     let err = admission::check_plan_in(

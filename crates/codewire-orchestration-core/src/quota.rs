@@ -130,6 +130,49 @@ pub struct OrgQuotaRow {
     pub max_memory_mb: Option<i32>,
     pub plan_key: Option<String>,
     pub plan_max_concurrent_sandboxes: Option<i32>,
+    pub plan_max_vcpu: Option<i32>,
+    pub plan_max_memory_gib: Option<i32>,
+}
+
+/// Scales a finite plan's aggregate CPU and memory caps so running up to
+/// `concurrent` sandboxes at the plan's maximum per-sandbox VM shape is never
+/// silently blocked by the smaller `environment_quota_defaults` ceiling.
+fn resolve_plan_quota(
+    concurrent: i32,
+    plan_max_vcpu: Option<i32>,
+    plan_max_memory_gib: Option<i32>,
+    defaults: OrgQuota,
+) -> OrgQuota {
+    let max_cpu_millicores = if defaults.max_cpu_millicores == -1 {
+        -1
+    } else if concurrent > 0
+        && let Some(vcpu) = plan_max_vcpu.filter(|&v| v > 0)
+    {
+        concurrent
+            .saturating_mul(vcpu)
+            .saturating_mul(1_000)
+            .max(defaults.max_cpu_millicores)
+    } else {
+        defaults.max_cpu_millicores
+    };
+    let max_memory_mb = if defaults.max_memory_mb == -1 {
+        -1
+    } else if concurrent > 0
+        && let Some(memory_gib) = plan_max_memory_gib.filter(|&m| m > 0)
+    {
+        concurrent
+            .saturating_mul(memory_gib)
+            .saturating_mul(1_024)
+            .max(defaults.max_memory_mb)
+    } else {
+        defaults.max_memory_mb
+    };
+    OrgQuota {
+        max_concurrent_environments: concurrent,
+        max_concurrent_sandbox: concurrent,
+        max_cpu_millicores,
+        max_memory_mb,
+    }
 }
 
 /// Resolves an organization's effective [`OrgQuota`] from an already-fetched
@@ -155,20 +198,21 @@ pub async fn resolve_org_quota_row(
         Some(OrgQuotaRow {
             plan_key: Some(_),
             plan_max_concurrent_sandboxes,
+            plan_max_vcpu,
+            plan_max_memory_gib,
             ..
-        }) => {
-            if plan_max_concurrent_sandboxes.is_none() {
-                Ok(NO_QUOTA)
-            } else {
+        }) => match plan_max_concurrent_sandboxes {
+            None => Ok(NO_QUOTA),
+            Some(concurrent) => {
                 let defaults = quota_defaults(pool).await?;
-                let concurrent = plan_max_concurrent_sandboxes.unwrap_or(-1);
-                Ok(OrgQuota {
-                    max_concurrent_environments: concurrent,
-                    max_concurrent_sandbox: concurrent,
-                    ..defaults
-                })
+                Ok(resolve_plan_quota(
+                    concurrent,
+                    plan_max_vcpu,
+                    plan_max_memory_gib,
+                    defaults,
+                ))
             }
-        }
+        },
         _ => quota_defaults(pool).await,
     }
 }
@@ -186,7 +230,9 @@ pub async fn get_org_quota(pool: &PgPool, org_id: &str) -> Result<OrgQuota, sqlx
                   q.max_cpu_millicores,
                   q.max_memory_mb,
                   d.plan_key,
-                  d.max_concurrent_sandboxes AS plan_max_concurrent_sandboxes
+                  d.max_concurrent_sandboxes AS plan_max_concurrent_sandboxes,
+                  d.max_vcpu AS plan_max_vcpu,
+                  d.max_memory_gib AS plan_max_memory_gib
            FROM organizations o
            LEFT JOIN environment_quotas q ON q.org_id = o.id
            LEFT JOIN org_subscriptions os
@@ -235,3 +281,38 @@ pub use admission::{
     check_cloud_activated_in, check_credit_in, check_not_suspended_in, check_plan_vm_size_in,
     evaluate_credit, evaluate_quota,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_plan_quota_scales_pro_and_payg_cpu_and_memory() {
+        let pro = resolve_plan_quota(50, Some(8), Some(16), FALLBACK_QUOTA_DEFAULTS);
+        assert_eq!(pro.max_concurrent_environments, 50);
+        assert_eq!(pro.max_concurrent_sandbox, 50);
+        assert_eq!(pro.max_cpu_millicores, 400_000);
+        assert_eq!(pro.max_memory_mb, 819_200);
+
+        let payg = resolve_plan_quota(10, Some(8), Some(16), FALLBACK_QUOTA_DEFAULTS);
+        assert_eq!(payg.max_concurrent_environments, 10);
+        assert_eq!(payg.max_concurrent_sandbox, 10);
+        assert_eq!(payg.max_cpu_millicores, 80_000);
+        assert_eq!(payg.max_memory_mb, 163_840);
+    }
+
+    #[test]
+    fn resolve_plan_quota_preserves_higher_or_unlimited_admin_defaults() {
+        let raised_defaults = OrgQuota {
+            max_concurrent_environments: 100,
+            max_concurrent_sandbox: 100,
+            max_cpu_millicores: 500_000,
+            max_memory_mb: -1,
+        };
+        let payg = resolve_plan_quota(10, Some(8), Some(16), raised_defaults);
+        assert_eq!(payg.max_concurrent_environments, 10);
+        assert_eq!(payg.max_concurrent_sandbox, 10);
+        assert_eq!(payg.max_cpu_millicores, 500_000);
+        assert_eq!(payg.max_memory_mb, -1);
+    }
+}

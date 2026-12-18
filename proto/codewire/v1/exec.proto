@@ -43,6 +43,9 @@ message StreamExecRequest {
   // default workspace user (uid 1000). "root" runs as uid 0 when supported
   // by the sandbox runtime.
   string user = 6;
+  // Optional server-side command timeout. When unset or zero, no server-side
+  // deadline is enforced.
+  google.protobuf.Duration timeout = 7;
 }
 
 message StreamExecResponse {

@@ -20,7 +20,8 @@ use sqlx::{FromRow, PgPool};
 use super::ApiState;
 use super::environments::{
     EnvSummary, check_credit_in, check_not_suspended_in, coded, fetch_env_summary,
-    require_environment_access, require_org_member, take_user_rate_limit,
+    is_unlimited_rate_card, require_environment_access, require_org_member,
+    take_org_user_rate_limit,
 };
 use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
 use codewire_server_core::rate_limit;
@@ -29,11 +30,17 @@ const MAX_NAME_CHARS: usize = 128;
 /// Captures running at once in one organization across snapshots, checkpoints,
 /// and live forks. Each is a Kata VM and a restored volume on a shared thin pool.
 pub(crate) const MAX_CAPTURING_PER_ORG: i64 = 4;
-/// Snapshots one organization may hold, failed ones included. A safety bound while
-/// nothing bills for them: the owner's "no quota" (Q7, #3046) is for billed storage,
-/// so this goes with the billing meter (H4). Production runs without H4 under this
-/// bound (owner, 2026-11-12, #4370).
+/// Active snapshots (`capturing` or `ready`) one organization may hold.
+/// Failed and deleting snapshots are excluded, and organizations on
+/// `rate_card = 'unlimited'` bypass this cap. A safety bound while nothing
+/// bills for them: the owner's "no quota" (Q7, #3046) is for billed storage,
+/// so this goes with the billing meter (H4). Production runs without H4 under
+/// this bound (owner, 2026-11-12, #4370).
 const MAX_SNAPSHOTS_PER_ORG: i64 = 32;
+
+fn snapshot_quota_exceeded(held: i64, unlimited: bool) -> bool {
+    !unlimited && held >= MAX_SNAPSHOTS_PER_ORG
+}
 const COLUMNS: &str = "id, org_id, source_environment_id, name, state, failure_code, size_bytes, \
                        live_checkpoint_record, region, cell_id, created_at, last_used_at";
 
@@ -118,9 +125,16 @@ async fn insert_snapshot(
     if credit_enforcement.is_on() {
         check_credit_in(&mut tx, org_id).await?;
     }
+    let rate_card: Option<String> =
+        sqlx::query_scalar("SELECT rate_card FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let unlimited = is_unlimited_rate_card(rate_card.as_deref());
     let capturing = count_org_capturing_in(&mut tx, org_id).await?;
     let held: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM hosted_snapshots WHERE org_id = $1 AND state <> 'deleting'",
+        "SELECT count(*) FROM hosted_snapshots \
+          WHERE org_id = $1 AND state NOT IN ('deleting', 'failed')",
     )
     .bind(org_id)
     .fetch_one(&mut *tx)
@@ -132,7 +146,7 @@ async fn insert_snapshot(
             "this organization has too many snapshots being captured; try again shortly",
         ));
     }
-    if held >= MAX_SNAPSHOTS_PER_ORG {
+    if snapshot_quota_exceeded(held, unlimited) {
         return Err(coded(
             StatusCode::CONFLICT,
             "snapshot_limit_reached",
@@ -262,8 +276,9 @@ pub async fn create_snapshot_core(
              digits, dots, underscores and hyphens",
         ));
     }
-    take_user_rate_limit(
+    take_org_user_rate_limit(
         &state.pool,
+        org_id,
         &rate_limit::SNAPSHOT_CREATE,
         &user.user_id,
         "snapshot creates",
@@ -354,11 +369,11 @@ async fn creators_snapshot(
     .ok_or_else(not_found)
 }
 
-/// Mark a settled snapshot for deletion. A capture in progress isn't matched, so
-/// its own cleanup can't race the delete. Nor is one an environment is still
-/// being created from, whose volume may not exist yet to hold the snapshot in
-/// place: the row lock waits out a create in flight, and the next statement
-/// sees it.
+/// Mark a snapshot for deletion, including a capture still in progress so
+/// stuck or abandoned captures can be cleaned up. The `FOR UPDATE` row lock
+/// serializes with any capture create in flight (`FOR SHARE` /
+/// `FOR NO KEY UPDATE`) and with an environment being created from the
+/// snapshot, whose volume may not exist yet to hold it in place.
 async fn mark_deleting(
     pool: &PgPool,
     user_id: &str,
@@ -369,7 +384,7 @@ async fn mark_deleting(
     sqlx::query_scalar::<_, String>(
         "SELECT id FROM hosted_snapshots
           WHERE id = $1 AND org_id = $2 AND created_by = $3
-            AND state IN ('ready', 'failed', 'deleting')
+            AND state IN ('capturing', 'ready', 'failed', 'deleting')
           FOR UPDATE",
     )
     .bind(snapshot_id)
@@ -509,14 +524,7 @@ pub async fn delete_snapshot_core(
     org_id: &str,
     snapshot_id: &str,
 ) -> AppResult<SnapshotRow> {
-    let current = get_snapshot_core(state, user, org_id, snapshot_id).await?;
-    if current.state == "capturing" {
-        return Err(coded(
-            StatusCode::BAD_REQUEST,
-            "invalid_state",
-            "this snapshot is still being captured",
-        ));
-    }
+    let _current = get_snapshot_core(state, user, org_id, snapshot_id).await?;
 
     let dispatch_ambiguous = AtomicBool::new(false);
     let owned_state = state.clone();
@@ -1102,8 +1110,29 @@ mod tests {
             .await
             .unwrap();
 
-        // A capture in progress can't be deleted, even by its creator.
-        assert!(mark_deleting(&pool, &creator, &org, &row.id).await.is_err());
+        // A capture in progress can be canceled/abandoned into `deleting` by
+        // its creator.
+        let canceled_capture = insert_snapshot(
+            &pool,
+            CreditEnforcement::Off,
+            &creator,
+            &org,
+            "env-gone",
+            "cancel-capturing",
+        )
+        .await
+        .unwrap();
+        assert_eq!(canceled_capture.state, "capturing");
+        let canceled = mark_deleting(&pool, &creator, &org, &canceled_capture.id)
+            .await
+            .unwrap();
+        assert_eq!(canceled.state, "deleting");
+        sqlx::query("DELETE FROM hosted_snapshots WHERE id = $1")
+            .bind(&canceled_capture.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
         sqlx::query("UPDATE hosted_snapshots SET state = 'ready' WHERE id = $1")
             .bind(&row.id)
             .execute(&pool)
@@ -2280,6 +2309,137 @@ mod tests {
             .await
             .unwrap();
         sqlx::query("DELETE FROM org_members WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+            .bind(vec![creator, other])
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn snapshot_quota_and_unlimited_rate_card_helpers() {
+        assert!(!snapshot_quota_exceeded(MAX_SNAPSHOTS_PER_ORG - 1, false));
+        assert!(snapshot_quota_exceeded(MAX_SNAPSHOTS_PER_ORG, false));
+        assert!(!snapshot_quota_exceeded(MAX_SNAPSHOTS_PER_ORG, true));
+        assert!(!snapshot_quota_exceeded(MAX_SNAPSHOTS_PER_ORG + 100, true));
+
+        assert!(is_unlimited_rate_card(Some("unlimited")));
+        assert!(is_unlimited_rate_card(Some(" unlimited ")));
+        assert!(!is_unlimited_rate_card(Some("regular")));
+        assert!(!is_unlimited_rate_card(Some("discounted")));
+        assert!(!is_unlimited_rate_card(None));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_failed_snapshots_excluded_and_unlimited_rate_card_bypasses_limits() {
+        let database_url =
+            std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url)
+            .await
+            .unwrap();
+        let (creator, other, org) = seed(&pool).await;
+
+        // 32 failed snapshots do not count toward MAX_SNAPSHOTS_PER_ORG.
+        for index in 0..MAX_SNAPSHOTS_PER_ORG {
+            sqlx::query(
+                "INSERT INTO hosted_snapshots
+                   (org_id, created_by, source_environment_id, name, state, failure_code)
+                 VALUES ($1, $2, 'env', $3, 'failed', 'capture_failed')",
+            )
+            .bind(&org)
+            .bind(&creator)
+            .bind(format!("failed-{index}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let admitted = insert_snapshot(
+            &pool,
+            CreditEnforcement::Off,
+            &creator,
+            &org,
+            "env",
+            "after-failed",
+        )
+        .await
+        .unwrap();
+        assert_eq!(admitted.state, "capturing");
+
+        // Mark 32 ready snapshots: regular org is blocked at MAX_SNAPSHOTS_PER_ORG.
+        sqlx::query("DELETE FROM hosted_snapshots WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for index in 0..MAX_SNAPSHOTS_PER_ORG {
+            sqlx::query(
+                "INSERT INTO hosted_snapshots
+                   (org_id, created_by, source_environment_id, name, state)
+                 VALUES ($1, $2, 'env', $3, 'ready')",
+            )
+            .bind(&org)
+            .bind(&creator)
+            .bind(format!("ready-{index}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let refused = insert_snapshot(
+            &pool,
+            CreditEnforcement::Off,
+            &creator,
+            &org,
+            "env",
+            "over-limit-regular",
+        )
+        .await
+        .unwrap_err();
+        assert!(is_code(refused, "snapshot_limit_reached"));
+
+        // Switching to rate_card = 'unlimited' bypasses both MAX_SNAPSHOTS_PER_ORG
+        // and SNAPSHOT_CREATE per-minute rate limiting.
+        sqlx::query("UPDATE organizations SET rate_card = 'unlimited' WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let unlimited_row = insert_snapshot(
+            &pool,
+            CreditEnforcement::Off,
+            &creator,
+            &org,
+            "env",
+            "over-limit-unlimited",
+        )
+        .await
+        .unwrap();
+        assert_eq!(unlimited_row.state, "capturing");
+
+        for _ in 0..15 {
+            take_org_user_rate_limit(
+                &pool,
+                &org,
+                &rate_limit::SNAPSHOT_CREATE,
+                &creator,
+                "snapshot creates",
+            )
+            .await
+            .unwrap();
+        }
+
+        sqlx::query("DELETE FROM hosted_snapshots WHERE org_id = $1")
             .bind(&org)
             .execute(&pool)
             .await

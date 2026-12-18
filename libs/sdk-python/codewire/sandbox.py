@@ -747,6 +747,10 @@ class SandboxCommands:
         )
         if env is not None:
             request.env.update(env)
+        if timeout is not None:
+            duration = Duration()
+            duration.FromSeconds(math.ceil(timeout))
+            request.timeout.CopyFrom(duration)
         timeout_ms = (
             math.ceil(timeout * 1000) + _SERVER_TIMEOUT_BUFFER_MS
             if timeout is not None

@@ -59,9 +59,21 @@ export async function runStreamExec(
   const stdoutChunks: Uint8Array[] = [];
   const stderrChunks: Uint8Array[] = [];
   let exitCode = 0;
+  const timeout =
+    options.timeoutSeconds !== undefined && options.timeoutSeconds > 0
+      ? {
+          seconds: BigInt(Math.trunc(options.timeoutSeconds)),
+          nanos: Math.round(
+            (options.timeoutSeconds - Math.trunc(options.timeoutSeconds)) * 1e9,
+          ),
+        }
+      : undefined;
   const callOptions =
     options.timeoutSeconds !== undefined
-      ? { timeoutMs: Math.ceil(options.timeoutSeconds * 1000) }
+      ? {
+          timeoutMs:
+            Math.ceil(options.timeoutSeconds * 1000) + SERVER_TIMEOUT_BUFFER_MS,
+        }
       : undefined;
 
   for await (const response of client.streamExec(
@@ -72,6 +84,7 @@ export async function runStreamExec(
       workingDir: options.cwd ?? "",
       env: options.env ? { ...options.env } : {},
       user: options.user ?? "",
+      timeout,
     },
     callOptions,
   )) {

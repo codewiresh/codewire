@@ -245,8 +245,8 @@ Issues: #7116, #7242.
     ENV";
   - a ready snapshot and a failed one (`inspect` names the reason, such as
     "its delivered sign-ins could not be cleared");
-  - `rm` while the snapshot is still being captured: "this snapshot is still
-    being captured";
+  - `rm` while the snapshot is still being captured: transitions to `deleting`
+    and cancels/abandons the capture (#8176, not yet observed);
   - `rm` while an environment is being created from it: "an environment is
     being created from this snapshot; try again when it has started";
   - `rm` with forks running: the forks keep working;
