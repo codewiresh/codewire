@@ -10,6 +10,7 @@ use codewire_metal_worker::migration::{EpochAuthority, EpochVerifier};
 use codewire_metal_worker::netns::InMemoryNetnsManager;
 use codewire_metal_worker::overlay::InMemoryOverlayDataplane;
 use codewire_metal_worker::server::{ServerState, build_router};
+use codewire_metal_worker::session::{RegisterSessionParams, SessionKind};
 use codewire_metal_worker::uid_pool::DEFAULT_UID_BASE;
 use codewire_metal_worker::vmm::InProcessVmmBackend;
 
@@ -436,4 +437,277 @@ async fn metal_driver_rolls_back_cleanly_when_transfer_fails_before_fencing() {
     let caps = driver.node_capacities().await.expect("capacities");
     assert_eq!(caps[0].active_vms, 1);
     assert_eq!(caps[1].active_vms, 0);
+}
+
+#[tokio::test]
+async fn metal_driver_preserves_active_ssh_and_egress_sessions_across_three_node_live_migration_and_teardown()
+ {
+    let authority = EpochAuthority::from_seed([88_u8; 32]);
+    let verifier = authority.verifier();
+    let overlay = Arc::new(InMemoryOverlayDataplane::new(verifier.clone()));
+
+    let (_d0, url0) =
+        spawn_named_test_worker("metal-v2-s0", "s-token", Some(verifier.clone())).await;
+    let (_d1, url1) =
+        spawn_named_test_worker("metal-v2-s1", "s-token", Some(verifier.clone())).await;
+    let (_d2, url2) = spawn_named_test_worker("metal-v2-s2", "s-token", Some(verifier)).await;
+
+    let driver = MetalDriver::new_with_overlay(
+        MetalDriverConfig {
+            endpoints: vec![
+                MetalWorkerEndpoint {
+                    node_name: "metal-v2-s0".into(),
+                    base_url: url0.clone(),
+                },
+                MetalWorkerEndpoint {
+                    node_name: "metal-v2-s1".into(),
+                    base_url: url1.clone(),
+                },
+                MetalWorkerEndpoint {
+                    node_name: "metal-v2-s2".into(),
+                    base_url: url2.clone(),
+                },
+            ],
+            auth_token: "s-token".into(),
+            default_golden_snapshot_id: Some("std-v1".into()),
+            org_gate: MetalV2OrgGate::parse("org-sess").expect("parse gate"),
+            request_timeout: Duration::from_secs(5),
+        },
+        authority,
+        overlay.clone(),
+    )
+    .expect("construct driver");
+
+    let placement = Placement::new("metal-v2");
+    let created = driver
+        .claim_with_details(&placement, &sample_claim("org-sess", "env-sess-1"))
+        .await
+        .expect("claim VM");
+    let vm_id = created.claim.name.clone();
+    let pre_session = driver
+        .session_identity_for_vm(&vm_id)
+        .expect("session identity");
+
+    let ssh_fp = "SHA256:9xQpL2mV7kN4wR1zT8cB5yH3dE6aU0gS9iO2uV4wX1y";
+    let sessions = driver.session_registry();
+    sessions
+        .register_session(
+            RegisterSessionParams {
+                session_id: "ssh-live-1".into(),
+                vm_id: vm_id.clone(),
+                organization_id: "org-sess".into(),
+                tenant_vni: pre_session.tenant_vni,
+                virtual_ip: pre_session.virtual_ip,
+                kind: SessionKind::Ssh,
+                ssh_host_key_fingerprint: Some(ssh_fp.into()),
+            },
+            overlay.as_ref(),
+        )
+        .expect("register ssh");
+    sessions
+        .register_session(
+            RegisterSessionParams {
+                session_id: "egress-live-1".into(),
+                vm_id: vm_id.clone(),
+                organization_id: "org-sess".into(),
+                tenant_vni: pre_session.tenant_vni,
+                virtual_ip: pre_session.virtual_ip,
+                kind: SessionKind::EgressHttp,
+                ssh_host_key_fingerprint: None,
+            },
+            overlay.as_ref(),
+        )
+        .expect("register egress");
+    sessions
+        .register_session(
+            RegisterSessionParams {
+                session_id: "preview-live-1".into(),
+                vm_id: vm_id.clone(),
+                organization_id: "org-sess".into(),
+                tenant_vni: pre_session.tenant_vni,
+                virtual_ip: pre_session.virtual_ip,
+                kind: SessionKind::PreviewIngress,
+                ssh_host_key_fingerprint: None,
+            },
+            overlay.as_ref(),
+        )
+        .expect("register preview");
+
+    // Verify 3-hop live migration s0 -> s1 -> s2 -> s0 preserves all 3 active
+    // sessions and the SSH host key fingerprint while fencing every prior node.
+    let hops = [
+        ("metal-v2-s1", "metal-v2-s0", 2_u64),
+        ("metal-v2-s2", "metal-v2-s1", 3_u64),
+        ("metal-v2-s0", "metal-v2-s2", 4_u64),
+    ];
+    for (target_node, prev_node, expected_epoch) in hops {
+        let receipt = driver
+            .live_migrate_vm(&vm_id, target_node)
+            .await
+            .expect("live migrate hop");
+        assert!(receipt.fenced_before_unpause);
+        assert_eq!(receipt.new_epoch, expected_epoch);
+        assert_eq!(receipt.synced_worker_nodes, 3);
+        assert_eq!(receipt.handed_off_sessions, 3);
+        assert_eq!(receipt.preserved_ssh_host_keys, 1);
+        assert_eq!(receipt.virtual_ip, pre_session.virtual_ip);
+
+        let ssh = sessions
+            .get_session("ssh-live-1")
+            .expect("ssh survives hop");
+        assert_eq!(ssh.bound_owner_node, target_node);
+        assert_eq!(ssh.bound_epoch, expected_epoch);
+        assert_eq!(ssh.ssh_host_key_fingerprint.as_deref(), Some(ssh_fp));
+
+        sessions
+            .authorize_frame("ssh-live-1", expected_epoch, target_node, overlay.as_ref())
+            .expect("new owner frame allowed");
+        sessions
+            .authorize_frame(
+                "egress-live-1",
+                expected_epoch,
+                target_node,
+                overlay.as_ref(),
+            )
+            .expect("new owner egress frame allowed");
+        assert!(matches!(
+            sessions.authorize_frame(
+                "ssh-live-1",
+                expected_epoch - 1,
+                prev_node,
+                overlay.as_ref()
+            ),
+            Err(WorkerError::StaleEpoch { .. })
+        ));
+    }
+
+    // Permanent teardown closes all VM sessions and removes overlay routes.
+    driver
+        .tear_down(
+            &placement,
+            &RuntimeTeardown {
+                environment_id: "env-sess-1",
+                known_member: &vm_id,
+                per_environment_template: None,
+                prove_confidential_storage_absent: false,
+                recorded_volume_uid: None,
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .expect("tear down VM");
+    assert_eq!(sessions.active_session_count(), 0);
+    assert!(overlay.list_routes().is_empty());
+}
+
+#[tokio::test]
+async fn metal_driver_concurrent_multi_tenant_live_migrations_soak() {
+    let authority = EpochAuthority::from_seed([99_u8; 32]);
+    let verifier = authority.verifier();
+    let overlay = Arc::new(InMemoryOverlayDataplane::new(verifier.clone()));
+
+    let (_d0, url0) =
+        spawn_named_test_worker("metal-soak-0", "soak-token", Some(verifier.clone())).await;
+    let (_d1, url1) =
+        spawn_named_test_worker("metal-soak-1", "soak-token", Some(verifier.clone())).await;
+    let (_d2, url2) = spawn_named_test_worker("metal-soak-2", "soak-token", Some(verifier)).await;
+
+    let driver = Arc::new(
+        MetalDriver::new_with_overlay(
+            MetalDriverConfig {
+                endpoints: vec![
+                    MetalWorkerEndpoint {
+                        node_name: "metal-soak-0".into(),
+                        base_url: url0,
+                    },
+                    MetalWorkerEndpoint {
+                        node_name: "metal-soak-1".into(),
+                        base_url: url1,
+                    },
+                    MetalWorkerEndpoint {
+                        node_name: "metal-soak-2".into(),
+                        base_url: url2,
+                    },
+                ],
+                auth_token: "soak-token".into(),
+                default_golden_snapshot_id: Some("std-v1".into()),
+                org_gate: MetalV2OrgGate::parse("org-soak-a,org-soak-b").expect("parse gate"),
+                request_timeout: Duration::from_secs(10),
+            },
+            authority,
+            overlay.clone(),
+        )
+        .expect("construct driver"),
+    );
+
+    let placement = Placement::new("metal-v2");
+    let specs = [
+        ("org-soak-a", "env-soak-0", "metal-soak-1"),
+        ("org-soak-b", "env-soak-1", "metal-soak-2"),
+        ("org-soak-a", "env-soak-2", "metal-soak-0"),
+        ("org-soak-b", "env-soak-3", "metal-soak-1"),
+        ("org-soak-a", "env-soak-4", "metal-soak-2"),
+        ("org-soak-b", "env-soak-5", "metal-soak-0"),
+    ];
+
+    let mut vm_targets = Vec::with_capacity(specs.len());
+    for (idx, (org, env_id, target_node)) in specs.iter().enumerate() {
+        let created = driver
+            .claim_with_details(&placement, &sample_claim(org, env_id))
+            .await
+            .expect("claim soak VM");
+        let vm_id = created.claim.name;
+        let ident = driver.session_identity_for_vm(&vm_id).expect("identity");
+        driver
+            .session_registry()
+            .register_session(
+                RegisterSessionParams {
+                    session_id: format!("ssh-soak-{idx}"),
+                    vm_id: vm_id.clone(),
+                    organization_id: (*org).to_owned(),
+                    tenant_vni: ident.tenant_vni,
+                    virtual_ip: ident.virtual_ip,
+                    kind: SessionKind::Ssh,
+                    ssh_host_key_fingerprint: Some(format!("SHA256:soak-key-{idx}")),
+                },
+                overlay.as_ref(),
+            )
+            .expect("register soak ssh");
+        vm_targets.push((idx, vm_id, (*target_node).to_owned(), ident.virtual_ip));
+    }
+
+    let mut handles = Vec::with_capacity(vm_targets.len());
+    for (idx, vm_id, target_node, expected_vip) in vm_targets {
+        let drv = driver.clone();
+        handles.push(tokio::spawn(async move {
+            let receipt = drv
+                .live_migrate_vm(&vm_id, &target_node)
+                .await
+                .expect("concurrent live migration");
+            assert!(receipt.fenced_before_unpause);
+            assert_eq!(receipt.new_epoch, 2);
+            assert_eq!(receipt.virtual_ip, expected_vip);
+            assert_eq!(receipt.handed_off_sessions, 1);
+            assert_eq!(receipt.preserved_ssh_host_keys, 1);
+            (idx, target_node)
+        }));
+    }
+
+    for handle in handles {
+        let (idx, target_node) = handle.await.expect("join soak task");
+        let session = driver
+            .session_registry()
+            .get_session(&format!("ssh-soak-{idx}"))
+            .expect("soak session alive");
+        assert_eq!(session.bound_owner_node, target_node);
+        assert_eq!(session.bound_epoch, 2);
+        assert_eq!(
+            session.ssh_host_key_fingerprint.as_deref(),
+            Some(format!("SHA256:soak-key-{idx}").as_str())
+        );
+    }
+
+    let caps = driver.node_capacities().await.expect("capacities");
+    let total_active: u32 = caps.iter().map(|c| c.active_vms).sum();
+    assert_eq!(total_active, 6);
 }

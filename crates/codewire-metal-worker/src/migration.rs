@@ -647,6 +647,14 @@ pub struct SyncOverlayRouteRequest {
     pub geneve_port: u16,
 }
 
+/// Request sent to worker nodes (`POST /v1/overlay/routes/remove`) to remove a
+/// VM's virtual-IP route on permanent teardown while preserving its epoch
+/// watermark against stale-certificate replay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveOverlayRouteRequest {
+    pub certificate: EpochCertificate,
+}
+
 /// Snapshot of a worker's local overlay routing table (`GET /v1/overlay/routes`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayRoutesResponse {

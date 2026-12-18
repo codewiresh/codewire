@@ -10,6 +10,7 @@ pub mod migration;
 pub mod netns;
 pub mod overlay;
 pub mod server;
+pub mod session;
 pub mod types;
 pub mod uid_pool;
 pub mod vmm;

@@ -23,12 +23,14 @@ use codewire_metal_worker::migration::{
     AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse,
     DEFAULT_EPOCH_CERT_TTL_SECS, EpochCertificate, EpochIssueParams, EpochVerifier,
     INITIAL_MIGRATION_EPOCH, MigrationStartParams, MigrationStateMachine, PrepareMigrationRequest,
-    PrepareMigrationResponse, QuiesceAndFenceRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
-    TransferMigrationRequest, TransferMigrationResponse,
+    PrepareMigrationResponse, QuiesceAndFenceRequest, RemoveOverlayRouteRequest,
+    SourceFenceReceipt, SyncOverlayRouteRequest, TransferMigrationRequest,
+    TransferMigrationResponse,
 };
 use codewire_metal_worker::overlay::{
     DEFAULT_GENEVE_PORT, OverlayDataplane, OverlayRouteEntry, OverlayRouteUpdate, SessionIdentity,
 };
+use codewire_metal_worker::session::SessionRegistry;
 use codewire_metal_worker::types::{LaunchMode, VmRecord};
 use uuid::Uuid;
 
@@ -51,6 +53,8 @@ pub struct LiveMigrationReceipt {
     pub transfer_duration_ms: u64,
     pub sparse_pagemap_enabled: bool,
     pub synced_worker_nodes: usize,
+    pub handed_off_sessions: usize,
+    pub preserved_ssh_host_keys: usize,
     pub pause_duration_ms: u64,
     pub fenced_before_unpause: bool,
     pub target_record: VmRecord,
@@ -70,6 +74,12 @@ impl MetalDriver {
         &self.overlay
     }
 
+    /// Reference to the session-preserving virtual-IP handoff registry for
+    /// `cw-egress`, SSH/tailnet, preview ingress, and raw TCP sessions.
+    pub fn session_registry(&self) -> &Arc<SessionRegistry> {
+        &self.sessions
+    }
+
     /// Resolve a VM's current stable [`SessionIdentity`] from the overlay
     /// dataplane (used by `cw-egress`, preview ingress, and SSH proxies).
     pub fn session_identity_for_vm(&self, vm_id: &str) -> Option<SessionIdentity> {
@@ -78,7 +88,7 @@ impl MetalDriver {
             .map(|entry| entry.session_identity())
     }
 
-    pub(super) fn register_initial_overlay_route(
+    pub(super) async fn register_initial_overlay_route(
         &self,
         record: &VmRecord,
         node_idx: usize,
@@ -100,12 +110,21 @@ impl MetalDriver {
             })
             .context("issue initial epoch-1 certificate")?;
         let owner_ip = node_overlay_ip(node_idx);
-        self.overlay
+        let update = self
+            .overlay
             .upsert_route(&cert, owner_ip, DEFAULT_GENEVE_PORT, now)
-            .context("install initial overlay route")
+            .context("install initial overlay route")?;
+        // Best-effort worker sync on initial create: workers running without an
+        // EpochVerifier (e.g. M1 single-node mode) reject overlay sync while
+        // M2-enabled workers immediately install the epoch-1 route.
+        let _ = self
+            .sync_overlay_route_to_workers(&cert, owner_ip, DEFAULT_GENEVE_PORT)
+            .await;
+        Ok(update)
     }
 
-    pub(super) fn remove_overlay_route_for_vm(&self, record: &VmRecord) {
+    pub(super) async fn remove_overlay_route_for_vm(&self, record: &VmRecord) {
+        self.sessions.close_vm_sessions(&record.vm_id);
         let now = Utc::now().timestamp();
         let Ok(cert) = self.epoch_authority.issue_certificate(EpochIssueParams {
             vm_id: record.vm_id.clone(),
@@ -123,6 +142,8 @@ impl MetalDriver {
         };
         // Best-effort overlay route removal during VM teardown.
         let _ = self.overlay.remove_route(&cert, now);
+        self.best_effort_remove_overlay_route_from_workers(&cert)
+            .await;
         self.vip_allocator
             .release(record.tenant_vni, record.virtual_ip);
     }
@@ -261,6 +282,10 @@ impl MetalDriver {
         let synced_worker_nodes = self
             .sync_overlay_route_to_workers(&cert, target_node_ip, DEFAULT_GENEVE_PORT)
             .await?;
+        let session_handoff = self
+            .sessions
+            .handoff_vm_sessions(&cert, target_node_ip, &self.epoch_authority.verifier(), now)
+            .context("hand off active VIP sessions before target unpause")?;
         sm.record_overlay_cutover(cert.clone(), &self.epoch_authority.verifier(), now)
             .context("record overlay cutover in migration state machine")?;
 
@@ -300,6 +325,8 @@ impl MetalDriver {
             transfer_duration_ms: transfer.transfer_duration_ms,
             sparse_pagemap_enabled: transfer.sparse_pagemap_enabled,
             synced_worker_nodes,
+            handed_off_sessions: session_handoff.handed_off_sessions,
+            preserved_ssh_host_keys: session_handoff.preserved_ssh_host_keys,
             pause_duration_ms,
             fenced_before_unpause: committed.fenced_before_unpause,
             target_record: committed.record,
@@ -442,6 +469,26 @@ impl MetalDriver {
             synced = synced.saturating_add(1);
         }
         Ok(synced)
+    }
+
+    async fn best_effort_remove_overlay_route_from_workers(&self, cert: &EpochCertificate) {
+        let req = RemoveOverlayRouteRequest {
+            certificate: cert.clone(),
+        };
+        for ep in &self.config.endpoints {
+            let url = format!(
+                "{}/v1/overlay/routes/remove",
+                ep.base_url.trim_end_matches('/')
+            );
+            // Best-effort worker overlay route removal during VM teardown.
+            let _ = self
+                .client
+                .post(&url)
+                .bearer_auth(&self.config.auth_token)
+                .json(&req)
+                .send()
+                .await;
+        }
     }
 
     async fn commit_target_worker(

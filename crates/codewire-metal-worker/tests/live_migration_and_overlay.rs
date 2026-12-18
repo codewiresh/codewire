@@ -15,14 +15,16 @@ use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
 use codewire_metal_worker::migration::{
     AbortMigrationRequest, CommitMigrationRequest, DEFAULT_EPOCH_CERT_TTL_SECS, EpochAuthority,
     EpochIssueParams, EpochVerifier, INITIAL_MIGRATION_EPOCH, MigrationPhase, MigrationStartParams,
-    MigrationStateMachine, PrepareMigrationRequest, QuiesceAndFenceRequest, SourceFenceReceipt,
-    SyncOverlayRouteRequest, TransferMigrationRequest,
+    MigrationStateMachine, PrepareMigrationRequest, QuiesceAndFenceRequest,
+    RemoveOverlayRouteRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
+    TransferMigrationRequest,
 };
 use codewire_metal_worker::netns::InMemoryNetnsManager;
 use codewire_metal_worker::overlay::{
     DEFAULT_GENEVE_PORT, InMemoryOverlayDataplane, OVERLAY_FLAG_ACTIVE, OVERLAY_FLAG_EPOCH_FENCED,
     OverlayDataplane, VirtualIpAllocator, derive_tenant_vni,
 };
+use codewire_metal_worker::session::{RegisterSessionParams, SessionKind, SessionRegistry};
 use codewire_metal_worker::types::{
     AttestRequest, CreateVmRequest, LaunchMode, VmPhase, VmResources,
 };
@@ -772,5 +774,350 @@ fn worker_overlay_sync_verifies_ed25519_and_rejects_stale_epoch_replays() {
             geneve_port: DEFAULT_GENEVE_PORT,
         }),
         Err(WorkerError::EpochFencingViolation(_))
+    ));
+}
+
+#[test]
+fn session_registry_preserves_ssh_and_egress_sessions_across_handoff_and_fences_stale_source() {
+    let authority = EpochAuthority::from_seed([81_u8; 32]);
+    let rogue = EpochAuthority::from_seed([82_u8; 32]);
+    let verifier = authority.verifier();
+    let overlay = InMemoryOverlayDataplane::new(verifier.clone());
+    let registry = SessionRegistry::new();
+
+    let vni = derive_tenant_vni("org-sessions");
+    let vip = Ipv4Addr::new(100, 96, 30, 5);
+    let now = Utc::now().timestamp();
+
+    let cert_e1 = authority
+        .issue_certificate(EpochIssueParams {
+            vm_id: "sandbox-sess-1".into(),
+            organization_id: "org-sessions".into(),
+            tenant_vni: vni,
+            virtual_ip: vip,
+            epoch: 1,
+            owner_node: "metal-a".into(),
+            previous_owner_node: None,
+            migration_id: "init-sess-1".into(),
+            now_unix_secs: now,
+            ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
+        })
+        .expect("issue e1");
+    overlay
+        .upsert_route(
+            &cert_e1,
+            Ipv4Addr::new(10, 240, 0, 1),
+            DEFAULT_GENEVE_PORT,
+            now,
+        )
+        .expect("install e1");
+
+    let ssh_fp = "SHA256:k8fJ2x9vQ3mLpR7tW1nZ4cB6yH0dE5aU8gS2iO9uV3w";
+    let ssh = registry
+        .register_session(
+            RegisterSessionParams {
+                session_id: "ssh-1".into(),
+                vm_id: "sandbox-sess-1".into(),
+                organization_id: "org-sessions".into(),
+                tenant_vni: vni,
+                virtual_ip: vip,
+                kind: SessionKind::Ssh,
+                ssh_host_key_fingerprint: Some(ssh_fp.into()),
+            },
+            &overlay,
+        )
+        .expect("register ssh");
+    assert_eq!(ssh.bound_epoch, 1);
+    assert_eq!(ssh.bound_owner_node, "metal-a");
+
+    registry
+        .register_session(
+            RegisterSessionParams {
+                session_id: "egress-1".into(),
+                vm_id: "sandbox-sess-1".into(),
+                organization_id: "org-sessions".into(),
+                tenant_vni: vni,
+                virtual_ip: vip,
+                kind: SessionKind::EgressHttp,
+                ssh_host_key_fingerprint: None,
+            },
+            &overlay,
+        )
+        .expect("register egress");
+    registry
+        .register_session(
+            RegisterSessionParams {
+                session_id: "preview-1".into(),
+                vm_id: "sandbox-sess-1".into(),
+                organization_id: "org-sessions".into(),
+                tenant_vni: vni,
+                virtual_ip: vip,
+                kind: SessionKind::PreviewIngress,
+                ssh_host_key_fingerprint: None,
+            },
+            &overlay,
+        )
+        .expect("register preview");
+
+    registry
+        .authorize_frame("ssh-1", 1, "metal-a", &overlay)
+        .expect("epoch-1 frame on metal-a allowed");
+    assert!(matches!(
+        registry.authorize_frame("ssh-1", 1, "metal-b", &overlay),
+        Err(WorkerError::EpochFencingViolation(_))
+    ));
+
+    // Cut over overlay to epoch 2 on metal-b, then hand off all active sessions.
+    let cert_e2 = authority
+        .issue_certificate(EpochIssueParams {
+            vm_id: "sandbox-sess-1".into(),
+            organization_id: "org-sessions".into(),
+            tenant_vni: vni,
+            virtual_ip: vip,
+            epoch: 2,
+            owner_node: "metal-b".into(),
+            previous_owner_node: Some("metal-a".into()),
+            migration_id: "mig-sess-2".into(),
+            now_unix_secs: now,
+            ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
+        })
+        .expect("issue e2");
+    overlay
+        .upsert_route(
+            &cert_e2,
+            Ipv4Addr::new(10, 240, 0, 2),
+            DEFAULT_GENEVE_PORT,
+            now,
+        )
+        .expect("cutover e2");
+
+    let receipt = registry
+        .handoff_vm_sessions(&cert_e2, Ipv4Addr::new(10, 240, 0, 2), &verifier, now)
+        .expect("handoff active sessions");
+    assert_eq!(receipt.previous_epoch, Some(1));
+    assert_eq!(receipt.new_epoch, 2);
+    assert_eq!(receipt.handed_off_sessions, 3);
+    assert_eq!(receipt.preserved_ssh_host_keys, 1);
+
+    let ssh_after = registry.get_session("ssh-1").expect("ssh still active");
+    assert_eq!(ssh_after.bound_owner_node, "metal-b");
+    assert_eq!(ssh_after.bound_epoch, 2);
+    assert_eq!(ssh_after.handoff_count, 1);
+    assert_eq!(ssh_after.ssh_host_key_fingerprint.as_deref(), Some(ssh_fp));
+
+    // Post-cutover fencing: stale source frames are immediately rejected while
+    // target frames pass seamlessly.
+    assert!(matches!(
+        registry.authorize_frame("ssh-1", 1, "metal-a", &overlay),
+        Err(WorkerError::StaleEpoch {
+            active_epoch: 2,
+            presented_epoch: 1,
+            ..
+        })
+    ));
+    registry
+        .authorize_frame("ssh-1", 2, "metal-b", &overlay)
+        .expect("epoch-2 ssh frame on metal-b allowed");
+    registry
+        .authorize_frame("egress-1", 2, "metal-b", &overlay)
+        .expect("epoch-2 egress frame on metal-b allowed");
+
+    // Stale and forged handoff attempts must fail without mutating active sessions.
+    assert!(matches!(
+        registry.handoff_vm_sessions(&cert_e1, Ipv4Addr::new(10, 240, 0, 1), &verifier, now),
+        Err(WorkerError::StaleEpoch { .. })
+    ));
+    let forged = rogue
+        .issue_certificate(EpochIssueParams {
+            vm_id: "sandbox-sess-1".into(),
+            organization_id: "org-sessions".into(),
+            tenant_vni: vni,
+            virtual_ip: vip,
+            epoch: 3,
+            owner_node: "metal-rogue".into(),
+            previous_owner_node: Some("metal-b".into()),
+            migration_id: "mig-rogue".into(),
+            now_unix_secs: now,
+            ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
+        })
+        .expect("forged cert");
+    assert!(matches!(
+        registry.handoff_vm_sessions(&forged, Ipv4Addr::new(10, 240, 0, 9), &verifier, now),
+        Err(WorkerError::EpochFencingViolation(_))
+    ));
+    assert_eq!(
+        registry
+            .get_session("ssh-1")
+            .expect("ssh intact")
+            .bound_owner_node,
+        "metal-b"
+    );
+}
+
+#[tokio::test]
+async fn commit_migration_refuses_unpause_when_local_overlay_lags_behind_target_epoch() {
+    let authority = EpochAuthority::from_seed([91_u8; 32]);
+    let verifier = authority.verifier();
+    let (_src_dir, source) = test_worker("metal-lag-src", Some(verifier.clone()));
+    let (_dst_dir, target) = test_worker("metal-lag-dst", Some(verifier));
+
+    let vni = derive_tenant_vni("org-lag");
+    let vip = Ipv4Addr::new(100, 96, 40, 9);
+    let now = Utc::now().timestamp();
+
+    let created = source
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-lag-1".into(),
+            environment_id: "env-lag-1".into(),
+            organization_id: "org-lag".into(),
+            claim_uid: "claim-lag-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "lag-src-daemon".into(),
+            egress_token: "lag-src-egress".into(),
+            image_digest: None,
+            virtual_ip: Some(vip),
+            tenant_vni: Some(vni),
+            migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
+        })
+        .await
+        .expect("create source");
+
+    // Target worker already knows the epoch-1 route pointing at source.
+    let cert_e1 = authority
+        .issue_certificate(EpochIssueParams {
+            vm_id: "sandbox-lag-1".into(),
+            organization_id: "org-lag".into(),
+            tenant_vni: vni,
+            virtual_ip: vip,
+            epoch: 1,
+            owner_node: "metal-lag-src".into(),
+            previous_owner_node: None,
+            migration_id: "init-lag-1".into(),
+            now_unix_secs: now,
+            ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
+        })
+        .expect("issue e1");
+    target
+        .sync_overlay_route(SyncOverlayRouteRequest {
+            certificate: cert_e1.clone(),
+            owner_node_ip: Ipv4Addr::new(10, 240, 0, 1),
+            geneve_port: DEFAULT_GENEVE_PORT,
+        })
+        .expect("sync e1 on target");
+
+    let prepared = target
+        .prepare_migration_target(PrepareMigrationRequest {
+            migration_id: "mig-lag-2".into(),
+            vm_id: "sandbox-lag-1".into(),
+            environment_id: "env-lag-1".into(),
+            organization_id: "org-lag".into(),
+            claim_uid: "claim-lag-1".into(),
+            operation_generation: 1,
+            resources: created.resources,
+            launch_mode: LaunchMode::ReceiveMigration,
+            source_node: "metal-lag-src".into(),
+            source_epoch: 1,
+            target_epoch: 2,
+            tenant_vni: vni,
+            virtual_ip: vip,
+            daemon_token: "lag-dst-daemon".into(),
+            egress_token: "lag-dst-egress".into(),
+            image_digest: None,
+        })
+        .await
+        .expect("prepare target");
+    source
+        .transfer_migration_source(
+            "sandbox-lag-1",
+            TransferMigrationRequest {
+                migration_id: "mig-lag-2".into(),
+                expected_epoch: 1,
+                destination_url: prepared.receiver_url,
+            },
+        )
+        .await
+        .expect("transfer");
+    let fence = source
+        .quiesce_and_fence_source(
+            "sandbox-lag-1",
+            QuiesceAndFenceRequest {
+                migration_id: "mig-lag-2".into(),
+                expected_epoch: 1,
+                target_node: "metal-lag-dst".into(),
+            },
+        )
+        .await
+        .expect("fence source");
+    let cert_e2 = authority
+        .issue_certificate(EpochIssueParams {
+            vm_id: "sandbox-lag-1".into(),
+            organization_id: "org-lag".into(),
+            tenant_vni: vni,
+            virtual_ip: vip,
+            epoch: 2,
+            owner_node: "metal-lag-dst".into(),
+            previous_owner_node: Some("metal-lag-src".into()),
+            migration_id: "mig-lag-2".into(),
+            now_unix_secs: now,
+            ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
+        })
+        .expect("issue e2");
+
+    // Target MUST refuse to unpause while its local overlay still points to epoch 1 on source.
+    assert!(matches!(
+        target
+            .commit_migration_target(
+                "sandbox-lag-1",
+                CommitMigrationRequest {
+                    migration_id: "mig-lag-2".into(),
+                    certificate: cert_e2.clone(),
+                    source_fence_receipt: fence.clone(),
+                },
+            )
+            .await,
+        Err(WorkerError::EpochFencingViolation(_))
+    ));
+
+    // Once target's local overlay is synced to epoch 2, commit succeeds.
+    target
+        .sync_overlay_route(SyncOverlayRouteRequest {
+            certificate: cert_e2.clone(),
+            owner_node_ip: Ipv4Addr::new(10, 240, 0, 2),
+            geneve_port: DEFAULT_GENEVE_PORT,
+        })
+        .expect("sync e2 on target");
+    let committed = target
+        .commit_migration_target(
+            "sandbox-lag-1",
+            CommitMigrationRequest {
+                migration_id: "mig-lag-2".into(),
+                certificate: cert_e2.clone(),
+                source_fence_receipt: fence,
+            },
+        )
+        .await
+        .expect("commit after overlay sync");
+    assert_eq!(committed.active_epoch, 2);
+
+    // Teardown route removal removes the active entry while keeping epoch-2 watermark.
+    target
+        .remove_overlay_route(RemoveOverlayRouteRequest {
+            certificate: cert_e2,
+        })
+        .expect("remove route");
+    assert!(target.list_overlay_routes().routes.is_empty());
+    assert!(matches!(
+        target.sync_overlay_route(SyncOverlayRouteRequest {
+            certificate: cert_e1,
+            owner_node_ip: Ipv4Addr::new(10, 240, 0, 1),
+            geneve_port: DEFAULT_GENEVE_PORT,
+        }),
+        Err(WorkerError::StaleEpoch { .. })
     ));
 }

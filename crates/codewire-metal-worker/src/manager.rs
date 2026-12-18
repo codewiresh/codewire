@@ -22,8 +22,9 @@ use crate::error::WorkerError;
 use crate::migration::{
     AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse, EpochVerifier,
     INITIAL_MIGRATION_EPOCH, OverlayRoutesResponse, PrepareMigrationRequest,
-    PrepareMigrationResponse, QuiesceAndFenceRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
-    TransferMigrationRequest, TransferMigrationResponse, compute_state_digest,
+    PrepareMigrationResponse, QuiesceAndFenceRequest, RemoveOverlayRouteRequest,
+    SourceFenceReceipt, SyncOverlayRouteRequest, TransferMigrationRequest,
+    TransferMigrationResponse, compute_state_digest,
 };
 use crate::netns::{GUEST_DAEMON_PORT, GUEST_SSH_PORT, NetnsHandle, NetnsManager};
 use crate::overlay::{
@@ -183,6 +184,18 @@ impl MetalVmManager {
             Utc::now().timestamp(),
         )?;
         Ok(update.entry)
+    }
+
+    /// Remove a VM's virtual-IP route from this worker's local overlay
+    /// dataplane on permanent teardown after verifying the signed
+    /// [`EpochCertificate`]. Preserves the monotonic epoch watermark.
+    pub fn remove_overlay_route(&self, req: RemoveOverlayRouteRequest) -> Result<(), WorkerError> {
+        let overlay = self.overlay.as_ref().ok_or_else(|| {
+            WorkerError::EpochFencingViolation(
+                "worker has no EpochVerifier configured; refusing overlay route removal".into(),
+            )
+        })?;
+        overlay.remove_route(&req.certificate, Utc::now().timestamp())
     }
 
     /// Return all active routes in this worker's local overlay dataplane.
@@ -1108,6 +1121,21 @@ impl MetalVmManager {
                 return Err(WorkerError::EpochFencingViolation(
                     "epoch certificate does not match staged target VM identity".into(),
                 ));
+            }
+            if let Some(overlay) = &self.overlay
+                && let Some(route) = overlay.lookup_route(staged.tenant_vni, staged.virtual_ip)
+                && (route.active_epoch != staged.target_epoch
+                    || route.owner_node != self.config.node_name)
+            {
+                return Err(WorkerError::EpochFencingViolation(format!(
+                    "worker overlay route for VNI {} VIP {} is still at ({}, epoch {}), refusing unpause before overlay cutover to ({}, epoch {})",
+                    staged.tenant_vni,
+                    staged.virtual_ip,
+                    route.owner_node,
+                    route.active_epoch,
+                    self.config.node_name,
+                    staged.target_epoch
+                )));
             }
             vm.vmm.clone()
         };

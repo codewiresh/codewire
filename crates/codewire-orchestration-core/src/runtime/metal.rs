@@ -16,6 +16,7 @@ use codewire_metal_worker::migration::{EpochAuthority, INITIAL_MIGRATION_EPOCH};
 use codewire_metal_worker::overlay::{
     InMemoryOverlayDataplane, OverlayDataplane, VirtualIpAllocator, derive_tenant_vni,
 };
+use codewire_metal_worker::session::SessionRegistry;
 use codewire_metal_worker::types::{
     AttestRequest, AttestResponse, CreateVmRequest, LaunchMode, NodeCapacity, VmPhase, VmRecord,
     VmResources,
@@ -99,6 +100,9 @@ pub struct MetalDriver {
     vip_allocator: VirtualIpAllocator,
     /// eBPF-ready tenant-scoped overlay routing table.
     overlay: Arc<dyn OverlayDataplane>,
+    /// Active SSH, `cw-egress`, preview ingress, and raw TCP session registry
+    /// keyed on stable `(tenant_vni, virtual_ip)`.
+    sessions: Arc<SessionRegistry>,
 }
 
 impl MetalDriver {
@@ -133,6 +137,7 @@ impl MetalDriver {
             epoch_authority,
             vip_allocator: VirtualIpAllocator::default(),
             overlay,
+            sessions: Arc::new(SessionRegistry::new()),
         })
     }
 
@@ -503,7 +508,7 @@ impl RuntimeClaims for MetalDriver {
             .await
             .with_context(|| format!("decode {url}"))?;
 
-        self.register_initial_overlay_route(&record, idx)?;
+        self.register_initial_overlay_route(&record, idx).await?;
         self.record_vm_endpoint(&record.vm_id, idx);
         Ok(ClaimCreated {
             claim: ClaimRef {
@@ -698,7 +703,7 @@ impl RuntimeLifecycle for MetalDriver {
                 .with_context(|| format!("DELETE {url}"))?
                 .error_for_status()
                 .with_context(|| format!("DELETE {url} status"))?;
-            self.remove_overlay_route_for_vm(&rec);
+            self.remove_overlay_route_for_vm(&rec).await;
         }
         self.forget_vm_endpoint(&vm_id);
         Ok(())

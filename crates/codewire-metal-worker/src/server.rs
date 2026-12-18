@@ -12,8 +12,9 @@ use crate::error::WorkerError;
 use crate::manager::MetalVmManager;
 use crate::migration::{
     AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse, OverlayRoutesResponse,
-    PrepareMigrationRequest, PrepareMigrationResponse, QuiesceAndFenceRequest, SourceFenceReceipt,
-    SyncOverlayRouteRequest, TransferMigrationRequest, TransferMigrationResponse,
+    PrepareMigrationRequest, PrepareMigrationResponse, QuiesceAndFenceRequest,
+    RemoveOverlayRouteRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
+    TransferMigrationRequest, TransferMigrationResponse,
 };
 use crate::overlay::OverlayRouteEntry;
 use crate::types::{AttestRequest, AttestResponse, CreateVmRequest, NodeCapacity, VmRecord};
@@ -47,6 +48,7 @@ pub fn build_router(state: ServerState) -> Router {
             "/v1/overlay/routes",
             get(list_overlay_routes).post(sync_overlay_route),
         )
+        .route("/v1/overlay/routes/remove", post(remove_overlay_route))
         .route("/v1/attest", post(attest_vm))
         .with_state(state)
 }
@@ -239,4 +241,14 @@ async fn sync_overlay_route(
 ) -> Result<Json<OverlayRouteEntry>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     Ok(Json(state.manager.sync_overlay_route(req)?))
+}
+
+async fn remove_overlay_route(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<RemoveOverlayRouteRequest>,
+) -> Result<StatusCode, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    state.manager.remove_overlay_route(req)?;
+    Ok(StatusCode::NO_CONTENT)
 }
