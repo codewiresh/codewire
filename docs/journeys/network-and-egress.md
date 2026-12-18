@@ -56,6 +56,7 @@ separately.
 | `local-vm-disk-cleared` | #6277 | observed 2026-11-25, source a76dad14ba (#6277) | partly observed 2026-11-25, source c6470caabd: off then on, the scans and the flags (#6277) | n/a | n/a |
 | `agent-hosted` | #4001, #4002 | n/a | n/a | partly observed 2026-11-29 (Dev `5f93780a58`: `platform.claude.com:443` leaf and Claude Code managed refresh, #6197; live profile edit #6736), 2026-12-01 (Dev `609828ede5`: joined front-door 120 s idle end and recovery, #4963), and 2026-12-08 (Dev `77066b9dfb`, `codewire/deploy` `edf9feea`, `cw v0.4.63`: `hosted-interception-gate.sh` pass including post-#7272/#7296 `OPENAI_API_KEY` `cwp1_` placeholder with `OPENAI_BASE_URL` unset and `api.openai.com` TLS front-door swap, `cw exec`/`cw run` parity, user-owned login preservation across stop/start, and in-Sandbox shape scan exit 0; live real-token `claude -p`/`codex exec` turns not yet walked) | no command yet |
 | `hosted-enforcement` | #4000, #6111 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (`cw info` on a selected and a changed revision and on `locked`), 2026-11-24, Dev source d9abce139c (a lockdown not applied fails closed), 2026-12-06, Dev source 0b06869b4d (#5565: `locked` blocks API/dashboard/preview from inside with one-line `cw` refusal and refusal-log counts while outside `cw exec`/`shell` work; custom policy allowing `codewire-dev.sh` restores inside `cw ls`), and 2026-12-16, Dev source `eaee81ed6c` (`codewire/deploy` `eeb2aa3c`, #6111: isolated scratch-Pod `lockdown_not_applied` refusal and recovery in `cw info` and dashboard Sandbox details, plus stopped `UNCONFIRMED`; running `UNCONFIRMED` not forced on shared Dev nodes) | not yet observed |
+| `opt-in-outbound-udp` | #6844 | not yet observed | not yet observed | not yet observed | not yet observed |
 
 #2537's status comment of 2026-10-24 records an earlier host walk of
 `policy-select` (select at create and update, and a live edit across two VMs).
@@ -3418,3 +3419,36 @@ Issue: #4000.
       nodes and is verified by CLI and dashboard unit/SSR tests. The scratch
       `NetworkPolicy` and scratch Sandbox were deleted by exact name and
       verified absent.
+
+## `opt-in-outbound-udp`: a policy opts into outbound UDP with flow limits and UDP 443 protection
+
+Issue: #6844. Code: `crates/codewire-egress-policy`,
+`crates/codewire-egress-broker`, `crates/codewire-egress-worker`,
+`crates/codewire-egress-node`.
+
+- **Starts from:** a hosted Sandbox or local VM under default `open`, `web`, or
+  `locked`, and a custom network policy with explicit `udp` allow rules.
+- **Steps:**
+  1. Under `open`, `web`, and `locked`, send a non-DNS UDP datagram (for
+     example to a public STUN port). Confirm it receives no reply and is
+     recorded as refused (`udp_not_carried`).
+  2. Attach a custom policy that explicitly opts into outbound UDP for a public
+     destination and port. Send a UDP datagram and confirm the bidirectional
+     exchange succeeds and is recorded in the audit log.
+  3. Under the same UDP-enabled policy, send UDP to a protected address
+     (RFC1918, loopback, link-local, metadata, cluster Service/Pod CIDR, or
+     `CODEWIRE_EGRESS_REFUSED_ADDRESSES`). Confirm it is refused identically to
+     TCP (`protected_address`).
+  4. With a model provider or host-bound secret credential selected (binding
+     interception on port 443), send UDP 443 (QUIC) to the intercepted host
+     under a policy that allows UDP on 443. Confirm UDP 443 is refused
+     (`udp_not_carried`) and an HTTP/3-capable client cleanly falls back to
+     intercepted TCP HTTPS without sending `cwp1_` placeholders over QUIC.
+  5. Open more concurrent UDP flows than the per-Sandbox NAT/conntrack limit
+     and exceed the per-Sandbox packet/byte rate limit. Confirm excess flows
+     and datagrams are dropped without affecting TCP or DNS, and that new flows
+     succeed again once idle flows expire or tokens refill.
+- **Proof:** non-DNS UDP stays closed on built-in policies; opt-in UDP enforces
+  protected addresses, intercepted-host UDP 443 protection, bounded per-Sandbox
+  conntrack/rate limits, and audit/refusal logging.
+- **Observed:** not yet observed.

@@ -1306,6 +1306,26 @@ booted.
 Target, not shipped (#6226): the dashboard's Network policies page shows the
 three built-ins as above, and says that UDP other than DNS is blocked.
 
+Target, not shipped (#6844): opt-in outbound workload UDP. Built-in policies
+(`open`, `web`, `locked`) keep workload egress TCP and DNS-53 only, refusing
+all other UDP as `udp_not_carried`. A custom network policy may opt into
+outbound UDP via explicit `udp` rules (named or CIDR, deny-first, with the
+same DNS-to-IP lease attribution as TCP). Every UDP send enforces protected
+addresses (loopback, RFC1918/private, link-local, metadata, cluster
+Service/Pod CIDRs, host interface addresses, and
+`CODEWIRE_EGRESS_REFUSED_ADDRESSES`) and protected names before any rule,
+identically to TCP. UDP to any port bound for credential/secrets front-door
+interception (including UDP 443 / QUIC for model providers, GitHub, and
+host-bound secret hosts) is always refused as `udp_not_carried` even under a
+matching UDP allow rule, so HTTP/3 clients cleanly fall back to TCP HTTPS and
+never send `cwp1_` placeholders over unintercepted QUIC. In
+`codewire-egress-worker` / `cw-egress`, each Sandbox is bounded by a
+per-Sandbox NAT/conntrack UDP flow table (maximum concurrent flows and idle
+expiry) and outbound packet/byte rate limits to prevent UDP amplification and
+DDoS abuse; unsolicited inbound UDP datagrams that do not match an active
+tracked flow are dropped. Audit and refusal logs record UDP allows and
+refusals.
+
 `cw create --local --policy REF` and `cw update ENV --policy REF` select
 another, built-in or named, and an edit to a selected policy applies to the
 running VMs that select it (#3378, #3386). Loopback, private, link-local and

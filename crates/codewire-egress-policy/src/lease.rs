@@ -31,6 +31,9 @@ use crate::{
 };
 
 mod names;
+mod udp;
+
+pub use udp::{UdpAdmission, UdpVerdict};
 
 pub const MAX_CNAME_CHAIN: usize = 8;
 pub const MAX_DNS_ADDRESSES: usize = 16;

@@ -1,0 +1,302 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+
+use crate::host_addresses::HostAddressSet;
+use crate::intercept::{InterceptBinding, InterceptSet, InterceptSuffix};
+use crate::lease::{
+    DnsAddress, DnsResolution, EgressLeaseTable, LeaseInstant, RefusalReason, UdpVerdict,
+};
+use crate::{BuiltinPolicy, CompiledPolicy, DecisionReason, PolicyDocument, RouteClass};
+
+const PUBLIC_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+const SECOND_PUBLIC_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35));
+const INTERCEPTED_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(104, 18, 32, 7));
+
+fn parse_policy(yaml: &str) -> CompiledPolicy {
+    PolicyDocument::parse_yaml(yaml.as_bytes()).expect("test policy YAML must compile")
+}
+
+fn broad_udp_policy() -> CompiledPolicy {
+    parse_policy(
+        r#"
+version: 1
+default: deny
+rules:
+  - id: allow-dns
+    action: allow
+    protocols: [dns]
+    ports: [53]
+    destinations: ["*"]
+    route_classes: [general]
+  - id: allow-udp-all
+    action: allow
+    protocols: [udp]
+    cidrs: [0.0.0.0/0, "::/0"]
+    route_classes: [general]
+"#,
+    )
+}
+
+fn named_udp_policy() -> CompiledPolicy {
+    parse_policy(
+        r#"
+version: 1
+default: deny
+rules:
+  - id: allow-dns
+    action: allow
+    protocols: [dns]
+    ports: [53]
+    destinations: ["stun.example.org"]
+    route_classes: [general]
+  - id: allow-stun-udp
+    action: allow
+    protocols: [udp]
+    ports: [3478]
+    destinations: ["stun.example.org"]
+    route_classes: [general]
+"#,
+    )
+}
+
+fn resolve_single(
+    table: &mut EgressLeaseTable,
+    name: &str,
+    address: IpAddr,
+    ttl_seconds: u32,
+    now: LeaseInstant,
+) {
+    let resolution = DnsResolution::new(
+        Vec::new(),
+        vec![DnsAddress::new(address, ttl_seconds).unwrap()],
+    )
+    .unwrap();
+    table
+        .admit_resolution(name, RouteClass::General, resolution, now)
+        .unwrap()
+        .expect("resolution should be admitted");
+}
+
+#[test]
+fn builtins_keep_non_dns_udp_refused_as_udp_not_carried() {
+    for builtin in BuiltinPolicy::ALL {
+        let policy = builtin.compile();
+        assert!(!policy.allows_any_udp(), "{builtin} must not opt into UDP");
+        let mut table = EgressLeaseTable::new(policy);
+        let refusal = table
+            .admit_udp(PUBLIC_IP, 3478, RouteClass::General, LeaseInstant::ZERO)
+            .unwrap()
+            .expect_err("built-in policy must refuse non-DNS UDP");
+        assert_eq!(refusal.reason, RefusalReason::UdpNotCarried);
+        assert_eq!(table.refusal_counts().get(RefusalReason::UdpNotCarried), 1);
+    }
+}
+
+#[test]
+fn protected_and_refused_host_addresses_are_refused_identically_to_tcp() {
+    let host_addresses = HostAddressSet::new([], [PUBLIC_IP]).unwrap();
+
+    let mut table = EgressLeaseTable::new(broad_udp_policy());
+    table.set_host_addresses(host_addresses);
+    for blocked in [
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(10, 96, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(172, 16, 0, 10)),
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        PUBLIC_IP,
+    ] {
+        let refusal = table
+            .admit_udp(blocked, 3478, RouteClass::General, LeaseInstant::ZERO)
+            .unwrap()
+            .expect_err("protected or refused address must be blocked for UDP");
+        assert_eq!(
+            refusal.reason,
+            RefusalReason::ProtectedAddress,
+            "address {blocked}"
+        );
+    }
+    assert_eq!(
+        table.refusal_counts().get(RefusalReason::ProtectedAddress),
+        6
+    );
+
+    // An unprotected public address is admitted under the opt-in UDP policy.
+    let admission = table
+        .admit_udp(
+            SECOND_PUBLIC_IP,
+            3478,
+            RouteClass::General,
+            LeaseInstant::ZERO,
+        )
+        .unwrap()
+        .expect("unprotected public address should be admitted");
+    assert_eq!(admission.address(), SECOND_PUBLIC_IP);
+    assert_eq!(admission.port(), 3478);
+    assert_eq!(admission.hostname(), None);
+}
+
+#[test]
+fn intercepted_host_udp_443_is_refused_even_under_broad_udp_allow() {
+    let mut table = EgressLeaseTable::new(broad_udp_policy());
+    let intercepts = InterceptSet::with_suffixes(
+        [
+            InterceptBinding::new("api.openai.com", 443).unwrap(),
+            InterceptBinding::new("github.com", 443).unwrap(),
+        ],
+        [InterceptSuffix::new("chatgpt.com", 443).unwrap()],
+    )
+    .unwrap();
+    table.replace_intercepts(
+        intercepts,
+        std::iter::empty::<(u64, &crate::lease::TcpAdmission)>(),
+        LeaseInstant::ZERO,
+    );
+
+    let now = LeaseInstant::from_millis(1_000);
+    resolve_single(&mut table, "api.openai.com", INTERCEPTED_IP, 120, now);
+    resolve_single(&mut table, "ab.chatgpt.com", SECOND_PUBLIC_IP, 120, now);
+
+    // UDP 443 to exact intercepted host is refused so HTTP/3 falls back to TCP.
+    let refusal = table
+        .admit_udp(INTERCEPTED_IP, 443, RouteClass::General, now)
+        .unwrap()
+        .expect_err("UDP 443 to intercepted host must be refused");
+    assert_eq!(refusal.reason, RefusalReason::UdpNotCarried);
+    assert_eq!(refusal.decision.reason, DecisionReason::InterceptBinding);
+
+    // UDP 443 to suffix-intercepted host is also refused.
+    let suffix_refusal = table
+        .admit_udp(SECOND_PUBLIC_IP, 443, RouteClass::General, now)
+        .unwrap()
+        .expect_err("UDP 443 to suffix-intercepted host must be refused");
+    assert_eq!(suffix_refusal.reason, RefusalReason::UdpNotCarried);
+    assert_eq!(
+        suffix_refusal.decision.reason,
+        DecisionReason::InterceptBinding
+    );
+
+    // Even after the lease expires (within grace window), UDP 443 stays refused.
+    let after_expiry = LeaseInstant::from_millis(200_000);
+    let grace_refusal = table
+        .admit_udp(INTERCEPTED_IP, 443, RouteClass::General, after_expiry)
+        .unwrap()
+        .expect_err("UDP 443 must remain refused while intercepted lease is in grace");
+    assert_eq!(grace_refusal.reason, RefusalReason::UdpNotCarried);
+    assert_eq!(
+        grace_refusal.decision.reason,
+        DecisionReason::InterceptBinding
+    );
+
+    // Non-intercepted port on a non-intercepted host is still allowed.
+    let allowed = table
+        .admit_udp(PUBLIC_IP, 443, RouteClass::General, now)
+        .unwrap()
+        .expect("UDP 443 to non-intercepted host should be allowed under broad UDP policy");
+    assert_eq!(allowed.address(), PUBLIC_IP);
+    assert_eq!(allowed.port(), 443);
+}
+
+#[test]
+fn named_udp_rule_uses_dns_lease_attribution_port_checks_and_readmission() {
+    let mut table = EgressLeaseTable::new(named_udp_policy());
+    let t0 = LeaseInstant::from_millis(1_000);
+
+    // Without DNS lease, direct IP is refused as AddressNotAllowed.
+    let no_lease = table
+        .admit_udp(PUBLIC_IP, 3478, RouteClass::General, t0)
+        .unwrap()
+        .expect_err("named UDP rule requires DNS lease");
+    assert_eq!(no_lease.reason, RefusalReason::AddressNotAllowed);
+
+    resolve_single(&mut table, "stun.example.org", PUBLIC_IP, 60, t0);
+
+    // Active lease on allowed port succeeds with hostname attribution.
+    let admitted = table
+        .admit_udp(PUBLIC_IP, 3478, RouteClass::General, t0)
+        .unwrap()
+        .expect("active lease on allowed port should succeed");
+    assert_eq!(admitted.hostname(), Some("stun.example.org"));
+    assert_eq!(admitted.port(), 3478);
+
+    // Wrong port on leased name returns PortNotAllowed.
+    let wrong_port = table
+        .admit_udp(PUBLIC_IP, 9999, RouteClass::General, t0)
+        .unwrap()
+        .expect_err("disallowed UDP port must be refused");
+    assert_eq!(wrong_port.reason, RefusalReason::PortNotAllowed);
+
+    // After lease expiry (within grace), admit_udp_or_expired returns LeaseExpired
+    // and readmit_expired_udp refreshes and admits it.
+    let t_expired = LeaseInstant::from_millis(90_000);
+    let expired = match table
+        .admit_udp_or_expired(PUBLIC_IP, 3478, RouteClass::General, t_expired)
+        .unwrap()
+    {
+        UdpVerdict::LeaseExpired(expired) => expired,
+        other => panic!("expected LeaseExpired, got {other:?}"),
+    };
+    let refreshed =
+        DnsResolution::new(Vec::new(), vec![DnsAddress::new(PUBLIC_IP, 60).unwrap()]).unwrap();
+    let readmitted = table
+        .readmit_expired_udp(expired, Some(refreshed), t_expired)
+        .unwrap()
+        .expect("readmission with matching IP should succeed");
+    assert_eq!(readmitted.hostname(), Some("stun.example.org"));
+}
+
+#[test]
+fn still_admits_udp_invalidates_flow_when_policy_or_intercept_tightens() {
+    let mut table = EgressLeaseTable::new(broad_udp_policy());
+    let now = LeaseInstant::from_millis(1_000);
+    resolve_single(&mut table, "api.openai.com", INTERCEPTED_IP, 120, now);
+
+    let admission = table
+        .admit_udp(INTERCEPTED_IP, 443, RouteClass::General, now)
+        .unwrap()
+        .expect("allowed before interception is bound");
+    assert!(table.still_admits_udp(&admission));
+
+    // Binding interception on port 443 revokes the active UDP 443 flow.
+    let intercepts =
+        InterceptSet::new([InterceptBinding::new("api.openai.com", 443).unwrap()]).unwrap();
+    table.replace_intercepts(
+        intercepts,
+        std::iter::empty::<(u64, &crate::lease::TcpAdmission)>(),
+        now,
+    );
+    assert!(!table.still_admits_udp(&admission));
+
+    // Replacing policy with `open` (TCP+DNS only) revokes non-intercepted UDP too.
+    let other = table
+        .admit_udp(PUBLIC_IP, 3478, RouteClass::General, now)
+        .unwrap()
+        .expect("allowed under broad UDP policy");
+    assert!(table.still_admits_udp(&other));
+    table.replace_policy(
+        CompiledPolicy::open(),
+        std::iter::empty::<(u64, &crate::lease::TcpAdmission)>(),
+        now,
+    );
+    assert!(!table.still_admits_udp(&other));
+}
+
+#[test]
+fn platform_peers_never_admit_udp() {
+    let policy = CompiledPolicy::locked_with_platform_peers(&[SocketAddrV4::new(
+        Ipv4Addr::new(10, 96, 0, 10),
+        8089,
+    )])
+    .expect("platform peer policy compiles");
+    assert!(!policy.allows_any_udp());
+    let mut table = EgressLeaseTable::new(policy);
+    let refusal = table
+        .admit_udp(
+            IpAddr::V4(Ipv4Addr::new(10, 96, 0, 10)),
+            8089,
+            RouteClass::General,
+            LeaseInstant::ZERO,
+        )
+        .unwrap()
+        .expect_err("platform peers are TCP-only and must refuse UDP");
+    assert_eq!(refusal.reason, RefusalReason::ProtectedAddress);
+}

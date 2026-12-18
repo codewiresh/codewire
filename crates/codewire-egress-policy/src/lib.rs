@@ -100,6 +100,7 @@ pub enum PolicyAction {
 pub enum EgressProtocol {
     Dns,
     Tcp,
+    Udp,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -340,6 +341,39 @@ impl EgressRequest {
             })?;
         Ok(Self {
             protocol: EgressProtocol::Tcp,
+            hostname,
+            address: Some(address),
+            port,
+            route_class,
+        })
+    }
+
+    /// Construct one UDP decision request.
+    ///
+    /// `hostname` is trusted policy evidence, not a guest-supplied label. A
+    /// transport adapter must pass it only after validating and pinning the
+    /// matching DNS answer; direct-IP requests must pass `None`.
+    pub fn udp(
+        address: IpAddr,
+        port: u16,
+        hostname: Option<&str>,
+        route_class: RouteClass,
+    ) -> Result<Self, PolicyError> {
+        if port == 0 {
+            return Err(PolicyError::InvalidRequest {
+                field: "port",
+                detail: "UDP port must be non-zero".to_string(),
+            });
+        }
+        let hostname = hostname
+            .map(canonical_hostname)
+            .transpose()
+            .map_err(|detail| PolicyError::InvalidRequest {
+                field: "hostname",
+                detail,
+            })?;
+        Ok(Self {
+            protocol: EgressProtocol::Udp,
             hostname,
             address: Some(address),
             port,
@@ -634,6 +668,15 @@ impl CompiledPolicy {
 
     pub fn canonical_json(&self) -> Result<Vec<u8>, PolicyError> {
         Ok(serde_json::to_vec(&self.document)?)
+    }
+
+    /// Whether this policy contains any allow rule for outbound workload UDP.
+    /// Built-in policies (`open`, `web`, `locked`) return `false`.
+    pub fn allows_any_udp(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.action == PolicyAction::Allow
+                && rule.protocols.binary_search(&EgressProtocol::Udp).is_ok()
+        })
     }
 
     pub fn evaluate(&self, request: &EgressRequest) -> PolicyDecision {

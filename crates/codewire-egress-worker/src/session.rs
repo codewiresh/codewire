@@ -34,6 +34,7 @@ use uuid::Uuid;
 pub mod drops;
 mod udp;
 pub mod udp_bridge;
+pub mod udp_flow;
 
 pub use drops::{WorkerDropReason, WorkerDropTotal, WorkerDropTotals, WorkerDropWatch};
 pub use udp_bridge::{
