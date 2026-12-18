@@ -41,7 +41,7 @@ nothing else is.
 | Step | ID | Detail | Dev | Production |
 | --- | --- | --- | --- | --- |
 | 1 | `launch-signup` | below, and [signup-and-verification.md](signup-and-verification.md) | failure paths observed 2026-11-11 (#4062); a sign-up not yet observed | the owner's provider pass observed 2026-11-21 on v0.4.26, except the admin delete, which found #5767 |
-| 2 | `launch-agent-push` | below | not yet observed; the fix (#4303) is released in `v0.4.17` | not yet observed |
+| 2 | `launch-agent-push` | below | not yet observed; the fix (#4303) is released in `v0.4.17` | connecting GitHub reported working by the owner on 2026-11-15 and 2026-11-18 (#4899, #5303); agent push not yet observed |
 | 3 | `launch-preview` | [previews-and-ports.md](previews-and-ports.md) | loopback & `0.0.0.0` creator previews, non-browser 401 and signed-out browser return observed 2026-12-16 on `c6fde215e8` (#4700) | a loopback server's preview observed 2026-11-25 on v0.4.32 (#4370); the signed-out `creator` state not yet observed |
 | 4 | `launch-cp` | [cloud-sandbox.md](cloud-sandbox.md) | upload, resume and download observed 2026-11-13 with builds of the fixes (#4373, #4394), which are tagged `v0.4.18`; not yet observed with it | upload, resume and download observed 2026-11-25 on v0.4.32 (#4370) |
 | 5 | `launch-invite` | [invitations.md](invitations.md) | invite, email, accept and remove observed 2026-11-13 (#3847, #3840) | the invitation and its email's send observed 2026-11-14 on `v0.4.18` (#3847); arrival, accept and remove not yet observed |
@@ -255,7 +255,10 @@ Pod breaks shows `creating` for a long time).
     configuration sends `github.com` through the managed connection.
   - Delete both branches afterwards.
 - **Observed:**
-  - Dev and Production: not yet observed.
+  - Dev: not yet observed.
+  - Production: the owner reported connecting GitHub working on 2026-11-15 and
+    2026-11-18 (#4899, #5303). Agent clone, commit and the >4 MiB push are not
+    yet observed on Production.
   - The failure before the fix is known from tests, not from a run: the
     bridge limited a request body to 4 MiB and its unit tests asserted the
     413 for a larger one (#4280).

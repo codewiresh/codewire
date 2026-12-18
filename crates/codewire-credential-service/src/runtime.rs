@@ -450,7 +450,12 @@ async fn run_connected(
                 Some(GitHubDeviceLogin::new(device, transport)),
             )
         }
-        None => (None, None),
+        None => {
+            tracing::warn!(
+                "GitHub App authorization is not configured: CREDENTIAL_GITHUB_APP_CLIENT_ID, CREDENTIAL_GITHUB_APP_CLIENT_SECRET, and CREDENTIAL_GITHUB_APP_SLUG are not set"
+            );
+            (None, None)
+        }
     };
     // Codex device login has its own family: only the three enrollment
     // routes, never the Codex bridge.

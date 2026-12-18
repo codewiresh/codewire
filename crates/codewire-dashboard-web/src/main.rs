@@ -22,6 +22,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().as_deref(),
         LOG_TARGETS,
     )?;
+    config.log_startup_warnings();
     let listen_addr = config.listen_addr;
     let listener = tokio::net::TcpListener::bind(listen_addr)
         .await

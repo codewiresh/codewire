@@ -198,16 +198,15 @@ impl From<reqwest::Error> for ReadFailure {
     }
 }
 
-/// The one module the dashboard writes logs from, and the level it logs at
-/// (#5409); `main` hands this to `obs::init_traces_with_logs_from`.
+/// The Updates reader's log target and level (#5409); `main` hands
+/// `LOG_TARGETS` to `obs::init_traces_with_logs_from`.
 pub(crate) const LOG_TARGET: (&str, tracing::Level) = (module_path!(), tracing::Level::WARN);
 
 /// One read of Liminal inside an `updates.read` span whose `outcome` (and
 /// `http.response.status_code`, for a status failure) says how it went;
 /// codewire-server-core's `obs` exports Codewire DEBUG spans where trace
 /// export is on. A failed read also writes one warning carrying the same two
-/// fields, the dashboard's only log line, so a deployment without trace
-/// export still records why.
+/// fields so a deployment without trace export still records why.
 pub(crate) async fn read_traced(updates: &Updates) -> Result<Vec<UpdatePost>, ReadFailure> {
     let span = tracing::debug_span!(
         "updates.read",

@@ -3,6 +3,8 @@ use std::{env, net::SocketAddr, path::PathBuf, str::FromStr};
 use anyhow::{Context as _, bail};
 use url::Url;
 
+pub(crate) const LOG_TARGET: (&str, tracing::Level) = (module_path!(), tracing::Level::WARN);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeMode {
     MultiThread,
@@ -105,16 +107,12 @@ impl Config {
             .unwrap_or_default()
             .trim()
             .to_owned();
-        let github_app_slug = match env::var("GITHUB_APP_SLUG") {
-            Ok(value) => parse_github_app_slug(value)?,
-            Err(env::VarError::NotPresent) => String::new(),
-            Err(env::VarError::NotUnicode(_)) => bail!("GITHUB_APP_SLUG must be valid UTF-8"),
-        };
-        let github_app_client_id = match env::var("GITHUB_APP_CLIENT_ID") {
-            Ok(value) => parse_github_app_client_id(value)?,
-            Err(env::VarError::NotPresent) => String::new(),
-            Err(env::VarError::NotUnicode(_)) => bail!("GITHUB_APP_CLIENT_ID must be valid UTF-8"),
-        };
+        let github_app_required = parse_bool_env("GITHUB_APP_REQUIRED", false)?;
+        let (github_app_slug, github_app_client_id) = parse_github_app_config(
+            optional_env("GITHUB_APP_SLUG")?,
+            optional_env("GITHUB_APP_CLIENT_ID")?,
+            github_app_required,
+        )?;
         let support_email = match env::var("CODEWIRE_SUPPORT_EMAIL") {
             Ok(value) => parse_support_email(&value)?,
             Err(env::VarError::NotPresent) => None,
@@ -151,6 +149,17 @@ impl Config {
             updates_site,
             analytics,
         })
+    }
+
+    /// Log startup warnings for optional integrations that are left
+    /// unconfigured so an operator sees the missing setting names at boot
+    /// rather than only on a user click.
+    pub fn log_startup_warnings(&self) {
+        if self.github_app_slug.is_empty() || self.github_app_client_id.is_empty() {
+            tracing::warn!(
+                "GitHub App authorization is not configured: GITHUB_APP_SLUG and GITHUB_APP_CLIENT_ID are not set"
+            );
+        }
     }
 }
 
@@ -226,6 +235,31 @@ fn parse_liminal_origin(label: &str, raw: String) -> anyhow::Result<String> {
         bail!("{label} must be an https:// origin");
     }
     Ok(origin)
+}
+
+/// Both public GitHub App identifiers or neither: setting only one is a
+/// half-configured deployment and refuses to start. When
+/// `GITHUB_APP_REQUIRED=true`, both must be set; otherwise a self-hosted
+/// deployment without the App still starts and logs a startup warning.
+fn parse_github_app_config(
+    slug: Option<String>,
+    client_id: Option<String>,
+    required: bool,
+) -> anyhow::Result<(String, String)> {
+    let slug = slug.filter(|value| !value.trim().is_empty());
+    let client_id = client_id.filter(|value| !value.trim().is_empty());
+    match (slug, client_id) {
+        (None, None) if required => bail!(
+            "GITHUB_APP_SLUG and GITHUB_APP_CLIENT_ID are required when GITHUB_APP_REQUIRED=true"
+        ),
+        (None, None) => Ok((String::new(), String::new())),
+        (Some(_), None) => bail!("GITHUB_APP_CLIENT_ID is missing while GITHUB_APP_SLUG is set"),
+        (None, Some(_)) => bail!("GITHUB_APP_SLUG is missing while GITHUB_APP_CLIENT_ID is set"),
+        (Some(slug), Some(client_id)) => Ok((
+            parse_github_app_slug(slug)?,
+            parse_github_app_client_id(client_id)?,
+        )),
+    }
 }
 
 fn parse_github_app_client_id(value: String) -> anyhow::Result<String> {
@@ -454,5 +488,135 @@ mod tests {
             assert!(parse_github_app_client_id(value.into()).is_err());
         }
         assert!(parse_github_app_client_id("a".repeat(101)).is_err());
+    }
+
+    #[test]
+    fn github_app_config_requires_both_or_neither_and_honors_required_flag() {
+        assert_eq!(
+            parse_github_app_config(None, None, false).unwrap(),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            parse_github_app_config(Some("  ".into()), Some(String::new()), false).unwrap(),
+            (String::new(), String::new())
+        );
+
+        let missing_both = parse_github_app_config(None, None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(missing_both.contains("GITHUB_APP_SLUG"), "{missing_both}");
+        assert!(
+            missing_both.contains("GITHUB_APP_CLIENT_ID"),
+            "{missing_both}"
+        );
+
+        for required in [false, true] {
+            let missing_client_id =
+                parse_github_app_config(Some("codewire-app".into()), None, required)
+                    .unwrap_err()
+                    .to_string();
+            assert!(
+                missing_client_id.contains("GITHUB_APP_CLIENT_ID"),
+                "{missing_client_id}"
+            );
+            assert!(
+                !missing_client_id.contains("codewire-app"),
+                "{missing_client_id}"
+            );
+
+            let missing_slug =
+                parse_github_app_config(None, Some("Iv1.kindsynthetic".into()), required)
+                    .unwrap_err()
+                    .to_string();
+            assert!(missing_slug.contains("GITHUB_APP_SLUG"), "{missing_slug}");
+            assert!(
+                !missing_slug.contains("Iv1.kindsynthetic"),
+                "{missing_slug}"
+            );
+
+            assert_eq!(
+                parse_github_app_config(
+                    Some("codewire-app".into()),
+                    Some("Iv1.kindsynthetic".into()),
+                    required
+                )
+                .unwrap(),
+                ("codewire-app".to_owned(), "Iv1.kindsynthetic".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn startup_warning_names_missing_github_app_settings_when_unconfigured() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Capture(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+        struct MessageVisitor(String);
+        impl tracing::field::Visit for MessageVisitor {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = value.to_owned();
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.is_event() && metadata.target() == LOG_TARGET.0
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() != LOG_TARGET.0 {
+                    return;
+                }
+                let mut visitor = MessageVisitor(String::new());
+                event.record(&mut visitor);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), visitor.0));
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        assert!(
+            crate::LOG_TARGETS.contains(&LOG_TARGET),
+            "dashboard LOG_TARGETS must include config warnings"
+        );
+
+        let mut config = crate::test_support::unreachable_config();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Capture(Arc::clone(&events)), || {
+            config.log_startup_warnings();
+        });
+        let logged = events.lock().unwrap().clone();
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0].0, tracing::Level::WARN);
+        assert!(logged[0].1.contains("GITHUB_APP_SLUG"), "{}", logged[0].1);
+        assert!(
+            logged[0].1.contains("GITHUB_APP_CLIENT_ID"),
+            "{}",
+            logged[0].1
+        );
+
+        config.github_app_slug = "codewire-app".into();
+        config.github_app_client_id = "Iv1.kindsynthetic".into();
+        events.lock().unwrap().clear();
+        tracing::subscriber::with_default(Capture(Arc::clone(&events)), || {
+            config.log_startup_warnings();
+        });
+        assert!(events.lock().unwrap().is_empty());
     }
 }

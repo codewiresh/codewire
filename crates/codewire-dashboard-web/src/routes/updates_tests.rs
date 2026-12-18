@@ -374,11 +374,14 @@ async fn each_read_records_its_outcome_on_an_exported_span_and_a_failure_in_the_
     };
     assert_eq!(
         crate::LOG_TARGETS,
-        &[(
-            "codewire_dashboard_web::updates_connect",
-            tracing::Level::WARN
-        )],
-        "the dashboard logs its Updates reader's warnings and nothing else"
+        &[
+            (
+                "codewire_dashboard_web::updates_connect",
+                tracing::Level::WARN
+            ),
+            ("codewire_dashboard_web::config", tracing::Level::WARN),
+        ],
+        "the dashboard logs its Updates reader and startup config warnings and nothing else"
     );
     assert_eq!(
         *spans.logged.lock().unwrap(),
