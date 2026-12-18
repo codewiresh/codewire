@@ -1726,11 +1726,19 @@ audit logging).
     restart", not "applied", and the credential its revision selects can't
     be deleted. After its restart it follows the profile's current
     revision.
-  - The organization profile's edit doesn't reach the other member's
-    running environment: its requests keep the swap of the revision it was
-    bound to, and its placeholder is unchanged, until it is rebound, and a
-    stop and start keeps them too (#6354 decides live organization
-    edits).
+  - An organization profile edit requires organization `owner` or `admin`
+    role (regular members receive `PERMISSION_DENIED`; non-members receive
+    `NOT_FOUND`). When one or more environments select the profile, an
+    unconfirmed edit is refused with `FAILED_PRECONDITION`
+    (`ORGANIZATION_PROFILE_EDIT_CONFIRMATION_REQUIRED`), naming how many
+    running Sandboxes it reaches and whose they are; declined or non-TTY
+    without `--yes` changes nothing. Confirmed (or `--yes`), it atomically
+    advances every selecting environment's binding, hot-syncs the other
+    member's running Sandbox on its next request without restart, writes one
+    `org.access_profile.updated` organization audit row (naming editor,
+    profile, slots, reached environments, and affected members), and records
+    per-Sandbox `sandbox_audit_events` (`detached`/`attached`) on each
+    reached running Sandbox (#6354; not yet observed on Dev).
 - **Gotchas:** an Anthropic API key replaced by a Claude sign-in changes the
   form, so it reaches each process only at its next launch. Walk that
   separately.

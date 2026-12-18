@@ -22,16 +22,19 @@ use sqlx::{PgPool, Postgres, Transaction};
 pub mod edit;
 
 /// What [`AccessProfiles::update`] did: committed the edit and counted where
-/// it applied, or rolled it back because it moves a slot to a different
-/// directly delivered credential without its owner's confirmation of exactly
-/// these environments (#6339).
+/// it applied, or rolled it back because confirmation of exactly the reached
+/// environments is required (direct delivery on a personal profile under #6339,
+/// or any selecting environment on an organization profile under #6354).
 pub enum ProfileUpdate {
     Updated {
         profile: AccessProfile,
         default: bool,
         reach: edit::EditReach,
     },
-    ConfirmationRequired(Vec<edit::ReachedEnvironment>),
+    ConfirmationRequired {
+        kind: edit::ConfirmationKind,
+        reached: Vec<edit::ReachedEnvironment>,
+    },
 }
 
 /// Account-scoped profile metadata and explicit environment selections.
@@ -247,7 +250,7 @@ impl AccessProfiles {
         bound_entries: BTreeMap<BoundCredentialSlot, CredentialId>,
         confirmed: Option<&[String]>,
     ) -> AppResult<ProfileUpdate> {
-        let owner = personal_owner(user)?;
+        user.require_account_credential()?;
         positive_revision(expected_revision)?;
         let id = profile_id(id)?;
         let mut tx = self
@@ -255,6 +258,7 @@ impl AccessProfiles {
             .begin_transaction()
             .await
             .map_err(profile_error)?;
+        let owner = resolve_edit_owner(&mut tx, user, &id).await?;
         let edit = self
             .profiles
             .update_in_with_bound(
@@ -270,10 +274,13 @@ impl AccessProfiles {
         let mut reached = edit::reached(&mut tx, edit.profile.id.as_str())
             .await
             .map_err(database_error)?;
-        let confirmation_required = edit::needs_confirmation(&edit);
-        if confirmation_required && !confirmed.is_some_and(|ids| edit::confirms(ids, &reached)) {
+        let confirmation_kind = edit::confirmation_kind(&edit, &reached);
+        let confirmation_required = confirmation_kind.is_some();
+        if let Some(kind) = confirmation_kind
+            && !confirmed.is_some_and(|ids| edit::confirms(ids, &reached))
+        {
             tx.rollback().await.map_err(database_error)?;
-            return Ok(ProfileUpdate::ConfirmationRequired(reached));
+            return Ok(ProfileUpdate::ConfirmationRequired { kind, reached });
         }
         let mut reverted_envs = BTreeSet::new();
         for binding in &edit.advanced_bindings {
@@ -300,6 +307,7 @@ impl AccessProfiles {
             &mut tx,
             &user.user_id,
             &edit,
+            &reached,
             reach,
             confirmation_required,
             confirmation_required,
@@ -309,8 +317,8 @@ impl AccessProfiles {
         tx.commit().await.map_err(database_error)?;
 
         // Record per-Sandbox audit events (`sandbox_audit_events`) for each
-        // running Sandbox where the edit applied live (#6339). Best-effort
-        // after commit, matching `record_policy_edited`.
+        // running Sandbox where the edit applied live (#6339, #6354).
+        // Best-effort after commit, matching `record_policy_edited`.
         let sandbox_events = edit::sandbox_credential_events(&edit);
         if !sandbox_events.is_empty() {
             for env in reached
@@ -331,7 +339,10 @@ impl AccessProfiles {
             }
         }
 
-        let (profile, default) = self.with_default(&owner, edit.profile).await?;
+        let (profile, default) = match owner {
+            Owner::User(_) => self.with_default(&owner, edit.profile).await?,
+            Owner::Organization(_) => (edit.profile, false),
+        };
         Ok(ProfileUpdate::Updated {
             profile,
             default,
@@ -476,6 +487,66 @@ fn personal_owner(user: &AuthUser) -> AppResult<Owner> {
     Ok(Owner::User(
         OwnerId::parse(&user.user_id).map_err(|_| AppError::Unauthorized)?,
     ))
+}
+
+/// Whether `role` in `org_members` may edit an organization access profile (#6354).
+fn can_edit_organization_profile(role: &str) -> bool {
+    matches!(role, "owner" | "admin")
+}
+
+/// Resolve and authorize the owner of `profile_id` for an edit inside the
+/// edit's transaction:
+/// - Personal profiles belong solely to their `user_id`.
+/// - Organization profiles lock the active organization owner first and require
+///   an `owner` or `admin` row in `org_members` (`FOR SHARE`). Non-members
+///   receive `NotFound` so profile existence is never leaked across tenants;
+///   regular members receive `Forbidden`.
+async fn resolve_edit_owner(
+    tx: &mut Transaction<'_, Postgres>,
+    user: &AuthUser,
+    profile_id: &AccessProfileId,
+) -> AppResult<Owner> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT user_id, organization_id FROM platform_access_profiles WHERE id=$1")
+            .bind(profile_id.as_str())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(database_error)?;
+    match row {
+        Some((Some(uid), None)) if uid == user.user_id => Ok(Owner::User(
+            OwnerId::parse(uid).map_err(|_| AppError::Unauthorized)?,
+        )),
+        Some((None, Some(org_id))) => {
+            let active: bool = sqlx::query_scalar(
+                "SELECT public.codewire_platform_lock_owner('organization', $1::text)",
+            )
+            .bind(&org_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(database_error)?;
+            if !active {
+                return Err(not_found());
+            }
+            let role: Option<String> = sqlx::query_scalar(
+                "SELECT role FROM org_members WHERE org_id=$1 AND user_id=$2 FOR SHARE",
+            )
+            .bind(&org_id)
+            .bind(&user.user_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(database_error)?;
+            let Some(role) = role else {
+                return Err(not_found());
+            };
+            if !can_edit_organization_profile(&role) {
+                return Err(AppError::Forbidden);
+            }
+            Ok(Owner::Organization(
+                OwnerId::parse(org_id).map_err(|_| unavailable())?,
+            ))
+        }
+        _ => Err(not_found()),
+    }
 }
 
 async fn authorize_environment(
@@ -828,5 +899,14 @@ mod tests {
             plan_live_workspace_binding_sync(Some(captured.clone())),
             LiveBindingSyncPlan::Update(captured)
         );
+    }
+
+    #[test]
+    fn only_org_owners_and_admins_may_edit_organization_profiles() {
+        assert!(can_edit_organization_profile("owner"));
+        assert!(can_edit_organization_profile("admin"));
+        assert!(!can_edit_organization_profile("member"));
+        assert!(!can_edit_organization_profile("viewer"));
+        assert!(!can_edit_organization_profile(""));
     }
 }

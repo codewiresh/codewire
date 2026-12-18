@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
 use codewire_access::{CapabilitySlot, CredentialId};
-use codewire_orchestration::access_profiles::edit::{EditReach, Reached};
+use codewire_orchestration::access_profiles::edit::{ConfirmationKind, EditReach, Reached};
 use codewire_orchestration::access_profiles::{AccessProfiles, ProfileUpdate};
 use serde_json::json;
 
@@ -69,7 +69,10 @@ async fn a_sign_in_edit_needs_confirmation_of_exactly_what_it_reaches() -> Resul
         let with_claude = entries(&[("codex", CREDENTIAL), ("anthropic", CLAUDE)])?;
 
         // Unconfirmed: refused, listing the one environment, nothing written.
-        let ProfileUpdate::ConfirmationRequired(first) = profiles
+        let ProfileUpdate::ConfirmationRequired {
+            kind: ConfirmationKind::DirectDelivery,
+            reached: first,
+        } = profiles
             .update(&alice, &profile, 1, with_claude.clone(), None)
             .await?
         else {
@@ -109,7 +112,10 @@ async fn a_sign_in_edit_needs_confirmation_of_exactly_what_it_reaches() -> Resul
             .bind(ORG)
             .execute(&h.db)
             .await?;
-        let ProfileUpdate::ConfirmationRequired(second) = profiles
+        let ProfileUpdate::ConfirmationRequired {
+            kind: ConfirmationKind::DirectDelivery,
+            reached: second,
+        } = profiles
             .update(&alice, &profile, 1, with_claude.clone(), Some(&ids(&first)))
             .await?
         else {
@@ -207,6 +213,155 @@ async fn a_sign_in_edit_needs_confirmation_of_exactly_what_it_reaches() -> Resul
         .fetch_one(&h.db)
         .await?;
         ensure!(detached == 1, "expected per-Sandbox detached audit event");
+        Ok(())
+    }
+    .await;
+    h.finish(result).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn organization_profile_edit_enforces_role_confirmation_reach_and_audit() -> Result<()> {
+    let h = Harness::create().await?;
+    let result = async {
+        const ORG_CRED_A: &str = "synthetic-org-anthropic-a";
+        const ORG_CRED_B: &str = "synthetic-org-anthropic-b";
+        const BOB_ENV: &str = "synthetic-bob-org-env";
+
+        for cred in [ORG_CRED_A, ORG_CRED_B] {
+            sqlx::query(
+                "INSERT INTO platform_credentials(id,organization_id,provider,authentication_kind,display_name,status,revocation_generation,material_generation) \
+                 VALUES ($1,$2,'anthropic','api_key',$1,'active',1,1)",
+            )
+            .bind(cred)
+            .bind(ORG)
+            .execute(&h.db)
+            .await?;
+        }
+        let org_store = codewire_platform_credentials::PlatformAccessProfileStore::new(
+            h.db.clone(),
+            codewire_access::builtin_provider_catalog(),
+        );
+        let created_org_profile = org_store
+            .create(
+                &codewire_access::Owner::Organization(codewire_access::OwnerId::parse(ORG)?),
+                codewire_access::AccessProfileName::parse("org-shared")?,
+                entries(&[("anthropic", ORG_CRED_A)])?,
+            )
+            .await?;
+        let org_profile = created_org_profile.id.as_str();
+
+        // Bob is a regular member; Alice is org owner/admin.
+        sqlx::query("UPDATE org_members SET role='owner' WHERE user_id=$1 AND org_id=$2")
+            .bind(ALICE)
+            .bind(ORG)
+            .execute(&h.db)
+            .await?;
+        sqlx::query("UPDATE org_members SET role='member' WHERE user_id=$1 AND org_id=$2")
+            .bind(BOB)
+            .bind(ORG)
+            .execute(&h.db)
+            .await?;
+
+        // Bind both Alice's running ENV and Bob's running BOB_ENV to the org profile.
+        sqlx::query(
+            "INSERT INTO environments(id,org_id,created_by,type,preset_id,name,state,desired_state,visibility,environment_operation_generation,project_spec) \
+             VALUES ($1,$2,$3,'sandbox','profile-preset','bob-box','running','started','private',1, \
+             '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
+        )
+        .bind(BOB_ENV)
+        .bind(ORG)
+        .bind(BOB)
+        .execute(&h.db)
+        .await?;
+        for env_id in [ENV, BOB_ENV] {
+            sqlx::query(
+                "INSERT INTO platform_environment_access_bindings(environment_id,profile_id,profile_revision) \
+                 VALUES ($1,$2,1)",
+            )
+            .bind(env_id)
+            .bind(org_profile)
+            .execute(&h.db)
+            .await?;
+        }
+
+        let profiles = AccessProfiles::new(h.service_pool.clone());
+        let alice = source_actor(ALICE);
+        let bob = source_actor(BOB);
+        let swap_b = entries(&[("anthropic", ORG_CRED_B)])?;
+
+        // Regular member is refused with Forbidden.
+        let bob_err = profiles
+            .update(&bob, org_profile, 1, swap_b.clone(), None)
+            .await
+            .err()
+            .expect("member must not edit organization profile");
+        ensure!(bob_err.is_forbidden(), "expected forbidden, got {bob_err:?}");
+
+        // Owner without confirmation is refused with OrganizationEdit listing both Sandboxes.
+        let ProfileUpdate::ConfirmationRequired {
+            kind: ConfirmationKind::OrganizationEdit,
+            reached,
+        } = profiles
+            .update(&alice, org_profile, 1, swap_b.clone(), None)
+            .await?
+        else {
+            anyhow::bail!("unconfirmed org profile edit committed");
+        };
+        ensure!(ids(&reached) == [BOB_ENV, ENV] || ids(&reached) == [ENV, BOB_ENV]);
+        ensure!(reached.iter().all(|e| e.reached == Reached::Applied));
+
+        // Confirmed with exact reached IDs: commits, advances both bindings,
+        // writes org.access_profile.updated, and records per-Sandbox events.
+        let ProfileUpdate::Updated {
+            profile: updated,
+            default,
+            reach,
+        } = profiles
+            .update(&alice, org_profile, 1, swap_b, Some(&ids(&reached)))
+            .await?
+        else {
+            anyhow::bail!("confirmed org profile edit was refused");
+        };
+        ensure!(updated.revision == 2 && !default);
+        ensure!(
+            reach
+                == EditReach {
+                    applied: 2,
+                    at_next_restart: 0,
+                    stopped: 0,
+                }
+        );
+
+        let revisions: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT environment_id, profile_revision FROM platform_environment_access_bindings \
+             WHERE profile_id=$1 ORDER BY environment_id",
+        )
+        .bind(org_profile)
+        .fetch_all(&h.db)
+        .await?;
+        ensure!(revisions.len() == 2 && revisions.iter().all(|(_, rev)| *rev == 2));
+
+        let audit: serde_json::Value = sqlx::query_scalar(
+            "SELECT metadata FROM audit_logs WHERE action='org.access_profile.updated' AND user_id=$1",
+        )
+        .bind(ALICE)
+        .fetch_one(&h.db)
+        .await?;
+        ensure!(audit["org_id"] == ORG && audit["revision"] == 2);
+        ensure!(audit["confirmation_required"] == true && audit["confirmation_given"] == true);
+        ensure!(audit["affected_member_ids"].as_array().map(Vec::len) == Some(2));
+
+        let sandbox_events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sandbox_audit_events WHERE environment_id=$1 AND kind='credentials'",
+        )
+        .bind(BOB_ENV)
+        .fetch_one(&h.db)
+        .await?;
+        ensure!(
+            sandbox_events == 2,
+            "expected detached+attached per-Sandbox audit events on Bob's Sandbox, got {sandbox_events}"
+        );
         Ok(())
     }
     .await;

@@ -4,9 +4,9 @@
 //! not unchecked request fields. This store fences their exact database scope;
 //! it does not authenticate a user or establish original OAuth/client authority.
 //! Authorized credential identities still come from that trusted caller.
-//! Only same-owner entries are supported. Personal profile edits publish a new
-//! immutable revision and advance existing environment bindings to it (#6736);
-//! organization profiles keep rebind-only semantics (#6354).
+//! Only same-owner entries are supported. Personal and organization profile
+//! edits publish a new immutable revision and advance existing environment
+//! bindings to it (#6736, #6354).
 //! A rename relabels the profile row and publishes no revision.
 //! A user with any personal profile has exactly one default: their first
 //! profile becomes it, it moves only to another of their own profiles, and it
@@ -502,10 +502,9 @@ impl PlatformAccessProfileStore {
     }
 
     /// CAS advances the current pointer without editing any existing revision.
-    /// For personal profiles (`Owner::User`), every existing environment binding
-    /// for this profile is atomically advanced to the new revision (#6736);
-    /// organization profiles keep rebind-only semantics (#6354). Slot removal,
-    /// including removal of the final slot, is explicit.
+    /// Every existing environment binding for this profile (personal or
+    /// organization) is atomically advanced to the new revision (#6736, #6354).
+    /// Slot removal, including removal of the final slot, is explicit.
     pub async fn update(
         &self,
         owner: &Owner,
@@ -546,11 +545,11 @@ impl PlatformAccessProfileStore {
     /// live workspace bindings, and write the audit row in the same transaction
     /// (#6339, #6736).
     ///
-    /// For personal profiles, `platform_environment_access_bindings` rows
-    /// belonging to `owner`'s profile are locked in `environment_id` order
-    /// before `platform_access_profiles` to match
-    /// `replace_environment_sources_in`'s lock order without locking another
-    /// tenant's bindings. Only those exact locked bindings are advanced.
+    /// `platform_environment_access_bindings` rows belonging to `owner`'s
+    /// profile are locked in `environment_id` order before
+    /// `platform_access_profiles` to match `replace_environment_sources_in`'s
+    /// lock order without locking another tenant's bindings. Only those exact
+    /// locked bindings are advanced.
     pub async fn update_in(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -575,35 +574,34 @@ impl PlatformAccessProfileStore {
         let expected = generation(expected_revision)?;
         let next = expected.checked_add(1).ok_or(Error::InvalidInput)?;
         lock_owner(tx, owner).await?;
-        let bound_environments = match owner {
-            Owner::User(user_id) => {
-                let rows: Vec<(String, i64)> = sqlx::query_as(
-                    "SELECT b.environment_id, b.profile_revision \
-                     FROM platform_environment_access_bindings b \
-                     WHERE b.profile_id=$1 \
-                       AND EXISTS ( \
-                           SELECT 1 FROM platform_access_profiles p \
-                           WHERE p.id=b.profile_id AND p.user_id=$2 \
-                       ) \
-                     ORDER BY b.environment_id FOR UPDATE OF b",
-                )
-                .bind(id.as_str())
-                .bind(user_id.as_str())
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(database_error)?;
-                rows.into_iter()
-                    .map(|(env_id, previous_revision)| {
-                        Ok(AdvancedEnvironmentBinding {
-                            environment_id: EnvironmentId::parse(env_id)
-                                .map_err(|_| Error::CorruptRecord)?,
-                            previous_revision: positive(previous_revision)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?
-            }
-            Owner::Organization(_) => Vec::new(),
-        };
+        let (user_id, organization_id) = owner_columns(owner);
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT b.environment_id, b.profile_revision \
+             FROM platform_environment_access_bindings b \
+             WHERE b.profile_id=$1 \
+               AND EXISTS ( \
+                   SELECT 1 FROM platform_access_profiles p \
+                   WHERE p.id=b.profile_id \
+                     AND (p.user_id=$2 OR p.organization_id=$3) \
+               ) \
+             ORDER BY b.environment_id FOR UPDATE OF b",
+        )
+        .bind(id.as_str())
+        .bind(user_id)
+        .bind(organization_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(database_error)?;
+        let bound_environments = rows
+            .into_iter()
+            .map(|(env_id, previous_revision)| {
+                Ok(AdvancedEnvironmentBinding {
+                    environment_id: EnvironmentId::parse(env_id)
+                        .map_err(|_| Error::CorruptRecord)?,
+                    previous_revision: positive(previous_revision)?,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
         let current = load_profile(tx, owner, id, None, true).await?;
         if current.revision != expected_revision {
             return Err(Error::StaleRevision);
@@ -649,7 +647,7 @@ impl PlatformAccessProfileStore {
             .into_iter()
             .filter(|binding| (binding.previous_revision as i64) < next)
             .collect();
-        if matches!(owner, Owner::User(_)) && !advanced_bindings.is_empty() {
+        if !advanced_bindings.is_empty() {
             let env_ids: Vec<&str> = advanced_bindings
                 .iter()
                 .map(|binding| binding.environment_id.as_str())

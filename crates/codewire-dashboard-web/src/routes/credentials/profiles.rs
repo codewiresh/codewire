@@ -223,8 +223,9 @@ pub(in crate::routes) async fn update_profile_action(
     .await
     {
         Ok(reach) => page_redirect(&updated(reach), false, &query, &headers),
-        Err(ProfileEditError::ConfirmationRequired(environments)) => {
+        Err(ProfileEditError::ConfirmationRequired { kind, environments }) => {
             let delivery = ProfileDeliveryView {
+                kind,
                 profile_id: form.profile_id,
                 expected_revision: form.expected_revision,
                 codex: retained_codex,

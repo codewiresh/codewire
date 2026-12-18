@@ -488,7 +488,9 @@ async fn omitting_gemini_field_preserves_existing_binding_while_empty_string_cle
 #[test]
 fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
     use super::super::tests::{page_view, render_view, render_with};
-    use crate::credentials_connect::{CredentialSettingsData, ReachedEnvironment};
+    use crate::credentials_connect::{
+        ConfirmationKind, CredentialSettingsData, ReachedEnvironment,
+    };
     use crate::view::{CredentialChoicesView, CredentialProfileRowView};
 
     const WORK: &str = "00000000-0000-4000-8000-000000000032";
@@ -522,6 +524,7 @@ fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
         choices: CredentialChoicesView::default(),
     };
     let delivery = |environments| ProfileDeliveryView {
+        kind: ConfirmationKind::DirectDelivery,
         profile_id: PROFILE_ID.into(),
         expected_revision: 9,
         codex: String::new(),
@@ -551,11 +554,17 @@ fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
             id: WORK.into(),
             name: "work".into(),
             shared: true,
+            owner_id: String::new(),
+            owner_email: String::new(),
+            running: true,
         },
         ReachedEnvironment {
             id: SOLO.into(),
             name: "solo".into(),
             shared: false,
+            owner_id: String::new(),
+            owner_email: String::new(),
+            running: true,
         },
     ];
     let html = render_with(&page, Some(&delivery(reached)));

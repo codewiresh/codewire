@@ -2,13 +2,16 @@
 //! applied, in the owner's words, as the CLI's `sign_in_question` and
 //! `edit_reach` say them (#6339).
 
-use super::CredentialSettingsView;
-use crate::credentials_connect::{EditReach, ReachedEnvironment};
+use std::collections::BTreeMap;
 
-/// A refused sign-in edit, held for its confirmation: the edit exactly as it
+use super::CredentialSettingsView;
+use crate::credentials_connect::{ConfirmationKind, EditReach, ReachedEnvironment};
+
+/// A refused profile edit, held for its confirmation: the edit exactly as it
 /// was submitted and the environments the service listed. Continue sends
 /// both back; none of it is a credential value.
 pub(crate) struct ProfileDeliveryView {
+    pub(crate) kind: ConfirmationKind,
     pub(crate) profile_id: String,
     pub(crate) expected_revision: u64,
     pub(crate) codex: String,
@@ -33,7 +36,12 @@ impl ProfileDeliveryView {
     }
 
     pub(crate) fn question(&self, name: &str) -> String {
-        sign_in_question(name, &self.environments)
+        match self.kind {
+            ConfirmationKind::DirectDelivery => sign_in_question(name, &self.environments),
+            ConfirmationKind::OrganizationEdit => {
+                organization_edit_question(name, &self.environments)
+            }
+        }
     }
 
     /// The list's heading, counting every listed environment.
@@ -73,6 +81,57 @@ fn sign_in_question(name: &str, reached: &[ReachedEnvironment]) -> String {
     format!(
         "Anyone who can open an environment using profile {name:?} will be able to read this sign-in{including}. Continue?"
     )
+}
+
+/// The question before an organization profile edit commits, naming how many
+/// running (and stopped) Sandboxes it reaches and whose they are (#6354).
+pub(crate) fn organization_edit_question(name: &str, reached: &[ReachedEnvironment]) -> String {
+    let running: Vec<&ReachedEnvironment> = reached.iter().filter(|env| env.running).collect();
+    let stopped_count = reached.len().saturating_sub(running.len());
+    let breakdown = |envs: &[&ReachedEnvironment]| -> String {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for env in envs {
+            let owner = if !env.owner_email.is_empty() {
+                env.owner_email.as_str()
+            } else if !env.owner_id.is_empty() {
+                env.owner_id.as_str()
+            } else {
+                "unknown"
+            };
+            *counts.entry(owner).or_insert(0) += 1;
+        }
+        counts
+            .into_iter()
+            .map(|(owner, count)| format!("{count} of {owner}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let noun = |n: usize| if n == 1 { "Sandbox" } else { "Sandboxes" };
+    if !running.is_empty() {
+        let running_summary = format!(
+            "Applies to {} running {}: {}",
+            running.len(),
+            noun(running.len()),
+            breakdown(&running)
+        );
+        if stopped_count > 0 {
+            format!(
+                "{running_summary} (and {stopped_count} stopped {} on next start) using organization profile {name:?}. Continue?",
+                noun(stopped_count)
+            )
+        } else {
+            format!("{running_summary} using organization profile {name:?}. Continue?")
+        }
+    } else if stopped_count > 0 {
+        let all: Vec<&ReachedEnvironment> = reached.iter().collect();
+        format!(
+            "Applies to {stopped_count} stopped {}: {} when they start using organization profile {name:?}. Continue?",
+            noun(stopped_count),
+            breakdown(&all)
+        )
+    } else {
+        format!("Update organization profile {name:?}? Continue?")
+    }
 }
 
 /// Where an edit applied, or nothing when no environment uses the profile.
@@ -123,6 +182,9 @@ mod tests {
             id: format!("id-of-{name}"),
             name: name.into(),
             shared,
+            owner_id: String::new(),
+            owner_email: String::new(),
+            running: true,
         }
     }
 
@@ -149,9 +211,47 @@ mod tests {
     }
 
     #[test]
+    fn organization_edit_question_counts_running_and_stopped_sandboxes_by_owner() {
+        let org_env = |name: &str, email: &str, running: bool| ReachedEnvironment {
+            id: format!("id-of-{name}"),
+            name: name.into(),
+            shared: false,
+            owner_id: format!("uid-{email}"),
+            owner_email: email.into(),
+            running,
+        };
+        assert_eq!(
+            organization_edit_question(
+                "team",
+                &[
+                    org_env("a1", "alice@example.test", true),
+                    org_env("a2", "alice@example.test", true),
+                    org_env("b1", "bob@example.test", true),
+                ]
+            ),
+            "Applies to 3 running Sandboxes: 2 of alice@example.test, 1 of bob@example.test using organization profile \"team\". Continue?"
+        );
+        assert_eq!(
+            organization_edit_question(
+                "team",
+                &[
+                    org_env("a1", "alice@example.test", true),
+                    org_env("b1", "bob@example.test", false),
+                ]
+            ),
+            "Applies to 1 running Sandbox: 1 of alice@example.test (and 1 stopped Sandbox on next start) using organization profile \"team\". Continue?"
+        );
+        assert_eq!(
+            organization_edit_question("team", &[org_env("b1", "bob@example.test", false)]),
+            "Applies to 1 stopped Sandbox: 1 of bob@example.test when they start using organization profile \"team\". Continue?"
+        );
+    }
+
+    #[test]
     fn the_list_heading_counts_every_environment() {
         let heading = |environments| {
             ProfileDeliveryView {
+                kind: ConfirmationKind::DirectDelivery,
                 profile_id: String::new(),
                 expected_revision: 1,
                 codex: String::new(),

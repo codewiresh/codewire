@@ -557,14 +557,23 @@ async fn update_profile(
         ..Default::default()
     };
     let response = match client.update_access_profile(request(None)).await {
-        // The edit puts a sign-in into the environments that use the
-        // profile: name them, ask, and confirm exactly those (#6339).
+        // The edit needs explicit confirmation before committing: either a
+        // personal profile sign-in delivery (#6339) or an organization profile
+        // edit reaching organization environments (#6354).
         Err(error) => {
-            let Some(reached) = sign_in_reach(&error) else {
+            let Some((kind, reached)) = edit_confirmation(&error) else {
                 return Err(error.into());
             };
-            let details = super::credentials::output::sign_in_reached_list(&reached);
-            let question = super::credentials::output::sign_in_question(&profile.name, &reached);
+            let (details, question) = match kind {
+                EditConfirmationKind::DirectDelivery => (
+                    super::credentials::output::sign_in_reached_list(&reached),
+                    super::credentials::output::sign_in_question(&profile.name, &reached),
+                ),
+                EditConfirmationKind::OrganizationEdit => (
+                    super::credentials::output::org_edit_reached_list(&reached),
+                    super::credentials::output::org_edit_question(&profile.name, &reached),
+                ),
+            };
             if !super::credentials::confirm::confirm(
                 "cloud",
                 &profile.name,
@@ -610,24 +619,42 @@ async fn update_profile(
     Ok(())
 }
 
-/// One environment a sign-in edit would reach, as the refusal names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditConfirmationKind {
+    DirectDelivery,
+    OrganizationEdit,
+}
+
+/// One environment a profile edit would reach, as the refusal names it.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub(super) struct ReachedEnvironment {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) shared: bool,
+    #[serde(default)]
+    pub(super) owner_id: String,
+    #[serde(default)]
+    pub(super) owner_email: String,
+    #[serde(default)]
+    pub(super) running: bool,
 }
 
-/// The environments of the cloud's direct-delivery refusal; none for any
-/// other error.
-fn sign_in_reach(error: &rpc::ClientError) -> Option<Vec<ReachedEnvironment>> {
+/// The environments of the cloud's direct-delivery or organization-edit
+/// refusal; none for any other error.
+fn edit_confirmation(
+    error: &rpc::ClientError,
+) -> Option<(EditConfirmationKind, Vec<ReachedEnvironment>)> {
     if error.code() != rpc::ErrorCode::FailedPrecondition {
         return None;
     }
-    let info = error
-        .error_info()
-        .filter(|info| info.reason() == "DIRECT_DELIVERY_CONFIRMATION_REQUIRED")?;
-    serde_json::from_str(info.metadata().get("environments")?).ok()
+    let info = error.error_info()?;
+    let kind = match info.reason() {
+        "DIRECT_DELIVERY_CONFIRMATION_REQUIRED" => EditConfirmationKind::DirectDelivery,
+        "ORGANIZATION_PROFILE_EDIT_CONFIRMATION_REQUIRED" => EditConfirmationKind::OrganizationEdit,
+        _ => return None,
+    };
+    let reached = serde_json::from_str(info.metadata().get("environments")?).ok()?;
+    Some((kind, reached))
 }
 
 /// The default profile first; the rest keep the platform's order.
@@ -671,11 +698,17 @@ mod tests {
                 id: "env-a".into(),
                 name: "work".into(),
                 shared: true,
+                owner_id: String::new(),
+                owner_email: String::new(),
+                running: true,
             },
             ReachedEnvironment {
                 id: "env-b".into(),
                 name: "notes".into(),
                 shared: false,
+                owner_id: String::new(),
+                owner_email: String::new(),
+                running: true,
             },
         ];
         assert_eq!(

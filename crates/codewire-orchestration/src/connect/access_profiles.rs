@@ -25,7 +25,7 @@ use codewire_server_core::{AppError, AppResult};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use sqlx::PgPool;
 
-use crate::access_profiles::edit::ReachedEnvironment;
+use crate::access_profiles::edit::{ConfirmationKind, ReachedEnvironment};
 use crate::access_profiles::{
     AccessProfiles, ProfileSelector, ProfileUpdate, profile_entries_with_bound,
 };
@@ -35,27 +35,58 @@ use crate::access_profiles::{
 /// goes, or with one that no longer matches (#6339).
 pub const DIRECT_DELIVERY_CONFIRMATION_REQUIRED: &str = "DIRECT_DELIVERY_CONFIRMATION_REQUIRED";
 
-/// The refusal: which environments the edit would deliver the sign-in to,
-/// each by id and name and whether anyone but its creator can open it, as
-/// ErrorInfo metadata `environments` (a JSON list). Nothing else is said.
-fn confirmation_required(reached: &[ReachedEnvironment]) -> connectrpc::ConnectError {
-    let environments: Vec<serde_json::Value> = reached
-        .iter()
-        .map(|environment| {
-            serde_json::json!({
-                "id": environment.id,
-                "name": environment.name,
-                "shared": environment.shared,
-            })
-        })
-        .collect();
+/// The ErrorInfo reason of an organization profile edit that reaches one or
+/// more environments in the organization without the editor's confirmation of
+/// exactly those environments (#6354).
+pub const ORGANIZATION_PROFILE_EDIT_CONFIRMATION_REQUIRED: &str =
+    "ORGANIZATION_PROFILE_EDIT_CONFIRMATION_REQUIRED";
+
+/// The refusal: which environments the edit reaches, as ErrorInfo metadata
+/// `environments` (a JSON list).
+fn confirmation_required(
+    kind: ConfirmationKind,
+    reached: &[ReachedEnvironment],
+) -> connectrpc::ConnectError {
+    let (reason, message, environments): (&str, &str, Vec<serde_json::Value>) = match kind {
+        ConfirmationKind::DirectDelivery => (
+            DIRECT_DELIVERY_CONFIRMATION_REQUIRED,
+            "this edit delivers a sign-in into the environments that use the profile; \
+             confirm them to continue",
+            reached
+                .iter()
+                .map(|environment| {
+                    serde_json::json!({
+                        "id": environment.id,
+                        "name": environment.name,
+                        "shared": environment.shared,
+                    })
+                })
+                .collect(),
+        ),
+        ConfirmationKind::OrganizationEdit => (
+            ORGANIZATION_PROFILE_EDIT_CONFIRMATION_REQUIRED,
+            "this organization profile edit reaches environments in your organization; \
+             confirm them to continue",
+            reached
+                .iter()
+                .map(|environment| {
+                    serde_json::json!({
+                        "id": environment.id,
+                        "name": environment.name,
+                        "shared": environment.shared,
+                        "owner_id": environment.owner_id,
+                        "owner_email": environment.owner_email,
+                        "running": environment.reached.is_running(),
+                    })
+                })
+                .collect(),
+        ),
+    };
     wire_error(&ConnectError {
         code: ConnectCode::FailedPrecondition,
-        message: "this edit delivers a sign-in into the environments that use the profile; \
-                  confirm them to continue"
-            .into(),
+        message: message.into(),
         details: vec![ConnectErrorDetail::ErrorInfo(ErrorInfo {
-            reason: DIRECT_DELIVERY_CONFIRMATION_REQUIRED.into(),
+            reason: reason.into(),
             domain: ERROR_INFO_DOMAIN.into(),
             metadata: std::collections::BTreeMap::from([(
                 "environments".to_owned(),
@@ -226,7 +257,9 @@ impl AccessProfileService for ProfileConnectService {
                 .into(),
                 ..Default::default()
             }),
-            ProfileUpdate::ConfirmationRequired(reached) => Err(confirmation_required(&reached)),
+            ProfileUpdate::ConfirmationRequired { kind, reached } => {
+                Err(confirmation_required(kind, &reached))
+            }
         }
     }
 

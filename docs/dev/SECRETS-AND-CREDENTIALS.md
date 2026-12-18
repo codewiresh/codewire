@@ -448,7 +448,9 @@ The first profile `set` creates the profile if absent. Enrollment does not
 silently select an identity. Profiles retain immutable revisions and current
 user/organization authorization. Editing a personal profile automatically
 advances existing environment bindings to the new revision and hot-syncs running
-environments (#6736); organization profiles keep rebind-only semantics (#6354).
+environments (#6736); organization profile edits follow the same live hot-sync
+path when authorized by an organization owner or admin with explicit
+confirmation and organization audit logging (#6354).
 Deleting a credential always succeeds even when one or more local VMs or hosted
 Sandboxes are bound to a profile revision (current or earlier) that selects it
 (#7819). Deletion automatically detaches the credential from any profile whose
@@ -2156,10 +2158,10 @@ own call and leaves these selections alone. Selection changes use a confirmed ma
 invalidate old grants and retain workspace data. Secret-value changes affect
 the next managed launch; existing processes retain inherited values. Install
 completion follows the existing setup identity/marker rules; startup runs per
-boot. Editing a personal profile automatically advances bound environments and
-hot-syncs running ones without a restart or manual rebind
-([Live hot-sync of personal profile and secret edits](#live-hot-sync-of-personal-profile-and-secret-edits-6736));
-organization profiles keep rebind-only semantics (#6354).
+boot. Editing a personal or organization profile automatically advances bound
+environments and hot-syncs running ones without a restart or manual rebind
+([Live hot-sync of personal profile and secret edits](#live-hot-sync-of-personal-profile-and-secret-edits-6736),
+[Organization profile edits](#organization-profile-edits-6354)).
 
 `cw use` selects execution only. Saved platform selections must bind the exact
 server/organization; stale local or platform selections must not fall back to a
@@ -2172,13 +2174,14 @@ Editing a personal credential profile (`Owner::User`) or editing plain
 application secrets takes effect in running environments without a sandbox
 restart or manual revision re-bind:
 
-- **Automatic revision advance.** Saving a new revision of a personal profile
-  atomically advances every environment binding for that profile
-  (`platform_environment_access_bindings` on hosted, `environment_access_bindings`
-  on local) to the new revision. Stopped or restarted environments pick up the
-  latest revision automatically when they start. Organization profiles
-  (`Owner::Organization`) keep rebind-only semantics (#6354): editing one leaves
-  existing environment bindings pinned until explicitly rebound.
+- **Automatic revision advance.** Saving a new revision of a personal or
+  organization profile atomically advances every environment binding for that
+  profile (`platform_environment_access_bindings` on hosted,
+  `environment_access_bindings` on local) to the new revision. Stopped or
+  restarted environments pick up the latest revision automatically when they
+  start. Organization profile edits additionally require organization owner or
+  admin authorization, explicit confirmation of the reached environments, and
+  organization-scoped audit logging ([Organization profile edits](#organization-profile-edits-6354)).
 - **Live workspace binding sync and epoch rotation (hosted).** In the same
   transaction as a personal profile save, orchestration updates each live
   Pod-scoped `sandbox_workspace_bindings` row for the profile's bound
@@ -2326,14 +2329,47 @@ Design notes retained for reference (implemented across #6736, #6339/#6786 and #
   An edit therefore needs no new consent: it changes only the owner's own
   environments that already selected the profile with that person's
   confirmation. An organization API key still can't read or edit a profile.
-- **Organization profiles keep rebind-only semantics.** A profile an
-  organization owns (`Owner::Organization`) is selected by other members'
-  environments. An edit to one would change the credential under their
-  running agents, so it keeps today's rule: environments keep the revision
-  they were bound to, and an edit reaches them only through a rebind. Who
-  may edit an organization profile, what its editor sees and
-  confirms, and how it is audited as an organization edit are a separate
-  decision (#6354).
+- **Organization profile edits (#6354).** See
+  [Organization profile edits](#organization-profile-edits-6354) below for the
+  owner/admin role gate, live reach, confirmation, and organization audit rules.
+
+### Organization profile edits (#6354)
+
+An organization credential profile (`Owner::Organization`) may be selected by
+environments belonging to any member of that organization, so live edits follow
+tighter authorization, confirmation, and audit rules than personal profiles:
+
+- **Who may edit.** Only a current organization `owner` or `admin` (matching
+  organization secrets), authenticated through an account session (never an
+  organization API key). Non-members receive `NOT_FOUND`; regular organization
+  members receive `PERMISSION_DENIED`.
+- **Reach.** Saving a new revision of an organization profile atomically
+  advances every `platform_environment_access_bindings` row selecting that
+  profile in the organization, synchronizes live Pod-scoped
+  `sandbox_workspace_bindings` and rotates credential bridge epochs, and
+  reaches every running environment in the organization on its next request
+  without a restart (stopped environments pick it up when they start).
+- **Confirmation.** Whenever an organization profile edit reaches one or more
+  selecting environments, it commits only when the request confirms the exact
+  set of reached environment IDs computed inside the edit's transaction under
+  the profile lock. Without confirmation, or when the reached set changed while
+  confirming, the service rolls back and answers `FAILED_PRECONDITION` with
+  `ErrorInfo` reason `ORGANIZATION_PROFILE_EDIT_CONFIRMATION_REQUIRED` and
+  metadata `environments` (`id`, `name`, `shared`, `owner_id`, `owner_email`,
+  `running`; never a credential value). Both the CLI (`--yes` skips; non-TTY
+  without `--yes` refuses) and the dashboard confirmation dialog show how many
+  running Sandboxes the edit reaches and whose they are (for example,
+  `"Applies to 5 running Sandboxes: 3 of yours, 2 of alice@example.com"`), and
+  resend the exact confirmed ID set.
+- **Audit.** Every committed organization profile edit writes one
+  `org.access_profile.updated` row in `audit_logs` inside the edit's
+  transaction naming the editor (`user_id`), `org_id`, `profile_id`,
+  `revision`, changed `slots` (credential ID and kind, never a value), `reach`,
+  `reached_environments` (`id`, `name`, `owner_id`, `reached`),
+  `affected_member_ids`, and confirmation flags. It also records per-Sandbox
+  `sandbox_audit_events` (`credentials` `detached` / `attached`) on every
+  running Sandbox where the edit applied live so each affected member sees it
+  in that Sandbox's audit log (#6189).
 - **Deleting a credential.** A credential the current revision of any
   profile selects can't be deleted, as a bound credential can't be today.
   Neither can one selected by a revision that an old-derivation binding

@@ -20,6 +20,7 @@ const LATE: &str = "00000000-0000-4000-8000-000000000008";
 /// What the synthetic service answers each edit, in order.
 enum Reply {
     Refuse(&'static [(&'static str, &'static str, bool)]),
+    RefuseOrg(&'static [(&'static str, &'static str, &'static str, bool)]),
     Save(u32, u32, u32),
     Fail(StatusCode, &'static str),
 }
@@ -45,6 +46,36 @@ fn delivery_refusal(environments: &[(&str, &str, bool)]) -> axum::response::Resp
     );
     let value = base64::engine::general_purpose::STANDARD_NO_PAD.encode(info.encode_to_vec());
     let body = serde_json::json!({"code": "failed_precondition", "message": "synthetic refusal",
+        "details": [{"type": "google.rpc.ErrorInfo", "value": value}]});
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
+fn org_edit_refusal(environments: &[(&str, &str, &str, bool)]) -> axum::response::Response {
+    use base64::Engine as _;
+    let listed: Vec<_> = environments
+        .iter()
+        .map(|(id, name, owner_email, running)| {
+            serde_json::json!({
+                "id": id,
+                "name": name,
+                "shared": false,
+                "owner_id": format!("uid-{owner_email}"),
+                "owner_email": owner_email,
+                "running": running,
+            })
+        })
+        .collect();
+    let mut info = codewire_proto::google::rpc::ErrorInfo {
+        domain: "codewire.sh".into(),
+        reason: "ORGANIZATION_PROFILE_EDIT_CONFIRMATION_REQUIRED".into(),
+        ..Default::default()
+    };
+    info.metadata.insert(
+        "environments".into(),
+        serde_json::Value::Array(listed).to_string(),
+    );
+    let value = base64::engine::general_purpose::STANDARD_NO_PAD.encode(info.encode_to_vec());
+    let body = serde_json::json!({"code": "failed_precondition", "message": "synthetic org refusal",
         "details": [{"type": "google.rpc.ErrorInfo", "value": value}]});
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
@@ -92,6 +123,7 @@ async fn profile_service(replies: Vec<Reply>) -> (TestServer, Sent) {
                 let reply = replies.lock().unwrap().pop_front();
                 match reply.expect("an edit the test did not expect") {
                     Reply::Refuse(environments) => return delivery_refusal(environments),
+                    Reply::RefuseOrg(environments) => return org_edit_refusal(environments),
                     Reply::Fail(status, code) => {
                         let body = serde_json::json!({"code": code, "message": "synthetic"});
                         return (status, Json(body)).into_response();
@@ -286,4 +318,41 @@ async fn other_edit_outcomes_keep_their_redirects() {
         }
         assert_eq!(sent.lock().unwrap().len(), edits, "{outcome}");
     }
+}
+
+#[tokio::test]
+async fn organization_profile_edit_confirmation_shows_owners_and_commits_on_confirm() {
+    let (upstream, sent) = profile_service(vec![
+        Reply::RefuseOrg(&[
+            (WORK, "alice-box", "alice@example.test", true),
+            (SOLO, "bob-box", "bob@example.test", true),
+        ]),
+        Reply::Save(2, 0, 0),
+    ])
+    .await;
+    let dashboard = serve(crate::app(config(&upstream.origin))).await;
+
+    let asked = post_edit(&dashboard.origin, None).await;
+    assert_eq!(asked.status(), StatusCode::OK);
+    let html = asked.text().await.unwrap();
+    assert!(
+        html.contains("Applies to 2 running Sandboxes: 1 of alice@example.test, 1 of bob@example.test using organization profile &#34;dev&#34;. Continue?"),
+        "missing organization edit confirmation question: {html}"
+    );
+    assert!(html.contains("alice@example.test"));
+    assert!(html.contains("bob@example.test"));
+    let confirmed = carried(&html, "confirmed_environments");
+    assert_eq!(confirmed, format!("{WORK} {SOLO}"));
+
+    let saved = post_edit(&dashboard.origin, Some(&confirmed)).await;
+    assert_eq!(saved.status(), StatusCode::SEE_OTHER);
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[1]
+            .direct_delivery_confirmation
+            .as_option()
+            .map(|c| c.environment_ids.clone()),
+        Some(vec![WORK.to_owned(), SOLO.to_owned()])
+    );
 }

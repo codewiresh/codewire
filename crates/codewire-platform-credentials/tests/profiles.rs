@@ -606,8 +606,9 @@ async fn credential_deletion_fences_current_and_bound_revisions_but_not_unused_h
         )
         .await?;
         let profiles = profiles(&db);
-        // Organization profiles keep rebind-only semantics (#6354, #6736), so
-        // updating to rev 2 leaves the Sandbox pinned on rev 1 fencing delete.
+        // Organization profile updates advance bound environments to the new
+        // revision (#6354); deleting a credential detaches it and advances the
+        // profile to rev 2 while leaving earlier revisions immutable (#7819).
         let profile = profiles
             .create(&org, name("work"), entries(&credential.metadata.id))
             .await?;

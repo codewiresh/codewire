@@ -38,7 +38,9 @@ use status::{credential_status, credential_status_at};
 mod live_check;
 pub(crate) use live_check::live_check_allowed;
 mod profile_edit;
-pub(crate) use profile_edit::{EditReach, ProfileEditError, ReachedEnvironment, update_profile};
+pub(crate) use profile_edit::{
+    ConfirmationKind, EditReach, ProfileEditError, ReachedEnvironment, update_profile,
+};
 mod profile_usage;
 use profile_usage::{IndexedCredential, build_profile_rows_and_usage};
 mod enrollment_failure;

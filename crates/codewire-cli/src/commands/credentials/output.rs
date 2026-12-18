@@ -1323,6 +1323,96 @@ pub(in crate::commands) fn sign_in_question(
     )
 }
 
+/// The list of reached environments shown before an organization profile edit
+/// confirmation, naming each Sandbox and its owner (#6354).
+pub(in crate::commands) fn org_edit_reached_list(
+    reached: &[crate::commands::platform_profiles::ReachedEnvironment],
+) -> Option<String> {
+    if reached.is_empty() {
+        return None;
+    }
+    let heading = if reached.len() == 1 {
+        "Reaches 1 Sandbox:".to_owned()
+    } else {
+        format!("Reaches {} Sandboxes:", reached.len())
+    };
+    let mut lines = Vec::with_capacity(reached.len() + 1);
+    lines.push(heading);
+    for environment in reached {
+        let label = reached_label(environment);
+        let owner = if !environment.owner_email.is_empty() {
+            environment.owner_email.as_str()
+        } else if !environment.owner_id.is_empty() {
+            environment.owner_id.as_str()
+        } else {
+            "unknown"
+        };
+        let state = if environment.running {
+            "running"
+        } else {
+            "stopped"
+        };
+        lines.push(format!("  {label} ({owner}, {state})"));
+    }
+    Some(lines.join("\n"))
+}
+
+/// The question before an organization profile edit commits, naming how many
+/// running (and stopped) Sandboxes it reaches and whose they are (#6354).
+pub(in crate::commands) fn org_edit_question(
+    name: &str,
+    reached: &[crate::commands::platform_profiles::ReachedEnvironment],
+) -> String {
+    let running: Vec<&crate::commands::platform_profiles::ReachedEnvironment> =
+        reached.iter().filter(|env| env.running).collect();
+    let stopped_count = reached.len().saturating_sub(running.len());
+    let breakdown = |envs: &[&crate::commands::platform_profiles::ReachedEnvironment]| -> String {
+        let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for env in envs {
+            let owner = if !env.owner_email.is_empty() {
+                env.owner_email.as_str()
+            } else if !env.owner_id.is_empty() {
+                env.owner_id.as_str()
+            } else {
+                "unknown"
+            };
+            *counts.entry(owner).or_insert(0) += 1;
+        }
+        counts
+            .into_iter()
+            .map(|(owner, count)| format!("{count} of {owner}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let noun = |n: usize| if n == 1 { "Sandbox" } else { "Sandboxes" };
+    if !running.is_empty() {
+        let running_summary = format!(
+            "Applies to {} running {}: {}",
+            running.len(),
+            noun(running.len()),
+            breakdown(&running)
+        );
+        if stopped_count > 0 {
+            format!(
+                "{running_summary} (and {stopped_count} stopped {} on next start) using organization profile {name:?}. Continue?",
+                noun(stopped_count)
+            )
+        } else {
+            format!("{running_summary} using organization profile {name:?}. Continue?")
+        }
+    } else if stopped_count > 0 {
+        let all: Vec<&crate::commands::platform_profiles::ReachedEnvironment> =
+            reached.iter().collect();
+        format!(
+            "Applies to {stopped_count} stopped {}: {} when they start using organization profile {name:?}. Continue?",
+            noun(stopped_count),
+            breakdown(&all)
+        )
+    } else {
+        format!("Update organization profile {name:?}? Continue?")
+    }
+}
+
 /// Where a profile edit applied, or nothing when no environment uses it
 /// (#6339; the owner's wording).
 pub(in crate::commands) fn edit_reach(
