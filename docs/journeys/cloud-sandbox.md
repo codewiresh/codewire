@@ -886,6 +886,9 @@ server it belongs to and says what it can do, instead of asking for a URL.
   - a sandbox in `error`: `cw --cloud start` recovers it, retrying its create
     and replacing a failed Pod, as one `cw --local start` recovers a local VM
     in `error` (#4953); not walked yet;
+  - a sandbox in `error`: `cw --cloud stop` ends it and releases its
+    resources, reaching `stopped` just as `cw --local stop` stops a local VM
+    in `error` (#4979; not yet observed);
   - a start the cluster has no room for, which ends with a "no capacity"
     message (not walked yet);
   - a named session running at the stop, in a Sandbox with and without a
@@ -921,6 +924,9 @@ server it belongs to and says what it can do, instead of asking for a URL.
   - the second stop prints `Environment walk is already stopped.` and the
     second start `Environment walk is already running.`, each exiting 0, as
     `cw --local stop` and `cw --local start` of a local VM do (not yet
+    observed);
+  - stopping an environment in `error` transitions it to `stopped` and
+    releases its compute resources in both placements (#4979; not yet
     observed);
   - after the start, `cw ls` shows it as `running`;
   - the marker command prints the marker written before the stop. A file that

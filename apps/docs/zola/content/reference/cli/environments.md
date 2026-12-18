@@ -82,7 +82,7 @@ cw restart ENV                                   # local VMs & hosts only
 cw rm ENV [-y]                                   # non-interactive/JSON requires -y
 ```
 
-`start` boots a stopped environment (or recovers `error`); cloud `start` waits until Git identity and `startup_script` complete. `stop`/`start` on an already-stopped/running environment exits `0`. Cloud `create`/`start` with zero credit exits `1` ([When credit runs out](@/organizations/usage.md#when-credit-runs-out)). See [Lifecycle](@/environments/lifecycle.md).
+`start` boots a stopped environment (or recovers `error`); cloud `start` waits until Git identity and `startup_script` complete. `stop` works in any non-stopped state (including `error`), releasing compute resources while keeping the disk; `stop`/`start` on an already-stopped/running environment exits `0` in both placements. Cloud `create`/`start` with zero credit exits `1` ([When credit runs out](@/organizations/usage.md#when-credit-runs-out)). See [Lifecycle](@/environments/lifecycle.md).
 
 ## cw update, resize, refresh-skills
 

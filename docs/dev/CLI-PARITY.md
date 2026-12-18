@@ -573,6 +573,7 @@ for cloud environments", and `prune --local` goes to its own handler
 | Command | Local | Cloud | Same or gap |
 | --- | --- | --- | --- |
 | `stop ENV` | `✓ Environment N stopped`, `local VM · environment disk retained`, `→ cw --local start N` | `✓ Environment N stopped`, `cloud VM`, `→ cw --cloud start N` | same |
+| `stop` an errored (or non-stopped) environment | Stops the VM and releases its resources (`✓ Environment N stopped`) | Same | Same in both now (#4979): cloud stop accepts every state except `stopped`, `stopping`, `destroying`/`destroyed`, and `archiving`/`archived`, releasing what an errored Sandbox holds |
 | `stop` a stopped environment | `Environment N is already stopped.`, exit 0 | Same | Same in both now (d3505ab915); was L1: the whole result again locally, "must be running to stop" and exit 1 in the cloud |
 | `start ENV` | `✓ Environment N started · local VM` with its progress | The same shape; the progress includes "desired state -> started" | same (the server's words are a CLI-design item) |
 | `start` a running environment; `start --output json` | `Environment N is already running.`, exit 0; JSON is the `info` record | The same line; JSON `{"status": "running"}`, as a finished start | Same in both now (d3505ab915); was L1: a second start locally, the plan then a refusal and exit 1 in the cloud |

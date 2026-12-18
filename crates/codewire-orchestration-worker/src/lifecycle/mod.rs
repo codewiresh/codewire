@@ -773,14 +773,17 @@ impl<S: LifecycleStore> Service<S> {
     }
 
     /// Mirrors `PrepareStop`: Ok(true) → proceed with the stop.
+    /// Accepts every non-stopped, non-terminal state (including `error`,
+    /// `pending`, `creating`, `starting`, `resizing`, `restoring`) so a stop
+    /// releases whatever runtime resources the Sandbox holds.
     pub async fn prepare_stop(&self, snap: &Snapshot) -> anyhow::Result<bool> {
         match snap.state.as_str() {
-            "running" => {
-                self.transition(&snap.id, "running", "stopping").await?;
+            "stopped" | "destroying" | "destroyed" | "archiving" | "archived" => Ok(false),
+            "stopping" => Ok(true),
+            other => {
+                self.transition(&snap.id, other, "stopping").await?;
                 Ok(true)
             }
-            "stopping" => Ok(true),
-            _ => Ok(false),
         }
     }
 
@@ -2054,18 +2057,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_stop_transitions_only_from_running() {
+    async fn prepare_stop_accepts_every_non_stopped_non_terminal_state() {
+        for state in [
+            "running",
+            "error",
+            "pending",
+            "creating",
+            "starting",
+            "resizing",
+            "restoring",
+        ] {
+            let store = MockStore::new(true);
+            let svc = Service::new(store.clone());
+            assert!(
+                svc.prepare_stop(&snap(state, "stopped")).await.unwrap(),
+                "prepare_stop should accept {state}"
+            );
+            assert_eq!(store.calls(), vec![format!("cas:{state}->stopping")]);
+        }
+
         let store = MockStore::new(true);
         let svc = Service::new(store.clone());
-        assert!(svc.prepare_stop(&snap("running", "stopped")).await.unwrap());
-        assert_eq!(store.calls(), vec!["cas:running->stopping".to_string()]);
         assert!(
             svc.prepare_stop(&snap("stopping", "stopped"))
                 .await
                 .unwrap()
         );
-        assert!(!svc.prepare_stop(&snap("stopped", "stopped")).await.unwrap());
-        assert!(!svc.prepare_stop(&snap("pending", "stopped")).await.unwrap());
+        assert!(store.calls().is_empty());
+
+        for state in [
+            "stopped",
+            "destroying",
+            "destroyed",
+            "archiving",
+            "archived",
+        ] {
+            let store = MockStore::new(true);
+            let svc = Service::new(store.clone());
+            assert!(
+                !svc.prepare_stop(&snap(state, "stopped")).await.unwrap(),
+                "prepare_stop should skip {state}"
+            );
+            assert!(store.calls().is_empty());
+        }
     }
 
     #[tokio::test]

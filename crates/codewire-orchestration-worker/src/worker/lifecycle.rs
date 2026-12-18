@@ -354,13 +354,21 @@ pub async fn handle_environment_stop(
         tracing::info!(
             environment_id = env_id,
             state = env.state,
-            "environment.stop: not in running/stopping state, skipping"
+            "environment.stop: state not stoppable, skipping"
         );
         return Ok(());
     }
 
     let backend = match load_backend_row(&ctx.pool, env_id).await {
-        Ok(b) => b,
+        Ok(b) => Some(b),
+        Err(e)
+            if matches!(
+                e.downcast_ref::<sqlx::Error>(),
+                Some(sqlx::Error::RowNotFound)
+            ) =>
+        {
+            None
+        }
         Err(e) => {
             record_environment_error(&svc, authority, env_id, &format!("load backend: {e:#}"))
                 .await?;
@@ -368,80 +376,91 @@ pub async fn handle_environment_stop(
         }
     };
 
-    if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
+    if let Some(backend) = backend.as_ref()
+        && crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name)
+    {
         return Box::pin(direct::stop_direct_environment(
-            ctx, &env, &backend, authority, &svc,
+            ctx, &env, backend, authority, &svc,
         ))
         .await;
     }
 
-    // Scale the sandbox down to 0 replicas (keeps the claim/sandbox, deletes pod).
-    let runtime = ctx.require_runtime()?;
-    let claim = workspace_claim(&env, &backend);
-    let stored_hibernate = hibernate::load_hibernate_state(&ctx.pool, env_id)
-        .await
-        .ok();
-    let armed_hibernate = hibernate::arm_pre_stop_hibernate(
-        ctx,
-        runtime,
-        &env.runtime_profile,
-        &backend.namespace,
-        env_id,
-        &backend.pod_name,
-        stored_hibernate
-            .as_ref()
-            .and_then(|s| s.stop_reason.as_deref()),
-    )
-    .await;
-    let previous = authority
-        .run_while_authoritative_for_states(
-            STOP_MUTATION_STATES,
-            runtime.members(&claim.placement, env_id, &backend.pod_name),
-        )
-        .await?;
-    if let Err(e) = authority
-        .run_external_mutation(STOP_MUTATION_STATES, runtime.scale_down(&claim))
-        .await
-    {
-        record_environment_error(&svc, authority, env_id, &format!("{e:#}")).await?;
-        return Err(anyhow::anyhow!("set replicas 0: {e:#}"));
-    }
-    let scaled_down_token = tokio_util::sync::CancellationToken::new();
-    let (scale_down_result, hibernated_outcome) = tokio::join!(
-        async {
-            let result = authority
+    let mut hibernated_outcome = None;
+    let claim = backend.as_ref().map(|b| workspace_claim(&env, b));
+    if let (Some(backend), Some(claim)) = (backend.as_ref(), claim.as_ref()) {
+        let runtime = ctx.require_runtime()?;
+        if !backend.claim_name.trim().is_empty() {
+            // Scale the sandbox down to 0 replicas (keeps the claim/sandbox, deletes pod).
+            let stored_hibernate = hibernate::load_hibernate_state(&ctx.pool, env_id)
+                .await
+                .ok();
+            let armed_hibernate = hibernate::arm_pre_stop_hibernate(
+                ctx,
+                runtime,
+                &env.runtime_profile,
+                &backend.namespace,
+                env_id,
+                &backend.pod_name,
+                stored_hibernate
+                    .as_ref()
+                    .and_then(|s| s.stop_reason.as_deref()),
+            )
+            .await;
+            let previous = authority
                 .run_while_authoritative_for_states(
                     STOP_MUTATION_STATES,
-                    runtime.wait_scaled_down(
-                        &claim,
-                        &backend.pod_name,
-                        &previous,
-                        hibernate::scale_down_timeout(armed_hibernate.as_ref(), DELETED_TIMEOUT),
-                    ),
+                    runtime.members(&claim.placement, env_id, &backend.pod_name),
                 )
-                .await;
-            scaled_down_token.cancel();
-            result
-        },
-        async {
-            if let Some(armed) = armed_hibernate.as_ref() {
-                hibernate::observe_hibernate_during_scale_down(
-                    runtime,
-                    &claim.placement,
-                    env_id,
-                    armed,
-                    scaled_down_token.clone(),
-                )
+                .await?;
+            if let Err(e) = authority
+                .run_external_mutation(STOP_MUTATION_STATES, runtime.scale_down(claim))
                 .await
-            } else {
-                None
+            {
+                record_environment_error(&svc, authority, env_id, &format!("{e:#}")).await?;
+                return Err(anyhow::anyhow!("set replicas 0: {e:#}"));
             }
+            let scaled_down_token = tokio_util::sync::CancellationToken::new();
+            let (scale_down_result, outcome) = tokio::join!(
+                async {
+                    let result = authority
+                        .run_while_authoritative_for_states(
+                            STOP_MUTATION_STATES,
+                            runtime.wait_scaled_down(
+                                claim,
+                                &backend.pod_name,
+                                &previous,
+                                hibernate::scale_down_timeout(
+                                    armed_hibernate.as_ref(),
+                                    DELETED_TIMEOUT,
+                                ),
+                            ),
+                        )
+                        .await;
+                    scaled_down_token.cancel();
+                    result
+                },
+                async {
+                    if let Some(armed) = armed_hibernate.as_ref() {
+                        hibernate::observe_hibernate_during_scale_down(
+                            runtime,
+                            &claim.placement,
+                            env_id,
+                            armed,
+                            scaled_down_token.clone(),
+                        )
+                        .await
+                    } else {
+                        None
+                    }
+                }
+            );
+            scale_down_result?;
+            hibernated_outcome = outcome;
         }
-    );
-    scale_down_result?;
-    // Design §10: the Pod is observed absent, so its binding is released. A
-    // later start binds the new Pod UID.
-    release_workspace_binding(ctx.require_runtime()?, authority, STOP_MUTATION_STATES).await?;
+        // Design §10: the Pod is observed absent, so its binding is released. A
+        // later start binds the new Pod UID.
+        release_workspace_binding(runtime, authority, STOP_MUTATION_STATES).await?;
+    }
     // B2c: with the Pod gone, a stopped confidential environment authorizes
     // no guest; the next start authorizes exactly what it boots.
     if env.isolation_tier == "confidential" {
@@ -458,18 +477,21 @@ pub async fn handle_environment_stop(
             return Err(e);
         }
     }
-    if let Err(e) = authority
-        .run_external_mutation(
-            STOP_MUTATION_STATES,
-            runtime.delete_access(&claim.placement, env_id),
-        )
-        .await
-    {
-        tracing::warn!(
-            environment_id = env_id,
-            error = %e,
-            "environment.stop: failed to delete access stack, continuing"
-        );
+    if let Some(claim) = claim.as_ref() {
+        let runtime = ctx.require_runtime()?;
+        if let Err(e) = authority
+            .run_external_mutation(
+                STOP_MUTATION_STATES,
+                runtime.delete_access(&claim.placement, env_id),
+            )
+            .await
+        {
+            tracing::warn!(
+                environment_id = env_id,
+                error = %e,
+                "environment.stop: failed to delete access stack, continuing"
+            );
+        }
     }
 
     // Record hibernate metadata (or discard a parked hibernate CA on fallback)

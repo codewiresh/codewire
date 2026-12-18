@@ -1394,6 +1394,20 @@ pub(crate) async fn delete_environment_core(
     Ok(())
 }
 
+/// Refusal message when `stop_environment_core` cannot accept `state`.
+/// Any non-stopped, non-terminal state (including `error`, `pending`,
+/// `creating`, `starting`, `resizing`, `restoring`) is stoppable so resources
+/// held by a failed or in-flight Sandbox are released.
+fn stop_state_refusal(state: &str) -> Option<&'static str> {
+    match state {
+        "stopped" => Some("environment is already stopped"),
+        "stopping" => Some("environment is already stopping"),
+        "destroying" | "destroyed" => Some("environment is already destroyed or destroying"),
+        "archiving" | "archived" => Some("environment is archived"),
+        _ => None,
+    }
+}
+
 #[tracing::instrument(level = "debug", name = "stop_environment", skip_all, fields(environment_id = %env_id))]
 pub(crate) async fn stop_environment_core(
     state: &ApiState,
@@ -1419,8 +1433,9 @@ pub(crate) async fn stop_environment_core(
     run_environment_runtime_mutation(&state.pool, org_id, env_id, async move {
         let state = &owned_state;
         let result: AppResult<StatusResponse> = async {
+            let env = fetch_env_summary(&state.pool, &cascade_org_id, &env.id).await?;
+            let lifecycle = crate::lifecycle::Service::for_pool(state.pool.clone());
             if env.state == "stopped" {
-                let lifecycle = crate::lifecycle::Service::for_pool(state.pool.clone());
                 let cleared = lifecycle.clear_hibernate(&env.id).await.map_err(|_| {
                     coded(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1432,19 +1447,35 @@ pub(crate) async fn stop_environment_core(
                     return Ok(StatusResponse { status: "stopped" });
                 }
             }
-            if env.state != "running" {
-                return Err(coded(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_state",
-                    "environment must be running to stop",
-                ));
+            if let Some(message) = stop_state_refusal(&env.state) {
+                return Err(coded(StatusCode::BAD_REQUEST, "invalid_state", message));
             }
 
-            let lifecycle = crate::lifecycle::Service::for_pool(state.pool.clone());
             if lifecycle
                 .request_stop(&env.id, crate::lifecycle::StopReason::User)
                 .await
                 .is_err()
+            {
+                return Err(coded(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "failed to stop environment",
+                ));
+            }
+            // Transition into `stopping` before returning so callers polling
+            // after `StopEnvironment` (including `cw stop` on an `error`
+            // Sandbox) observe `stopping` rather than the prior state, and a
+            // concurrent second stop sees `stopping` immediately.
+            let snap = crate::lifecycle::Snapshot {
+                id: env.id.clone(),
+                state: env.state.clone(),
+                desired_state: "stopped".to_owned(),
+                external_cleanup_complete: false,
+            };
+            if let Err(error) = lifecycle.prepare_stop(&snap).await
+                && !error
+                    .to_string()
+                    .contains(crate::lifecycle::STATE_NOT_TRANSITIONED)
             {
                 return Err(coded(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -2059,5 +2090,53 @@ mod tests {
         assert!(ENV_SELECT_COLS.contains("e.project_spec->'secrets'"));
         assert!(ENV_SELECT_COLS.contains("e.project_spec->'credentials'"));
         assert!(!ENV_SELECT_COLS.contains("e.project_spec->'environment'"));
+    }
+
+    #[test]
+    fn stop_state_refusal_accepts_error_and_non_stopped_states_and_refuses_stopped_or_stopping() {
+        for accepted in [
+            "running",
+            "error",
+            "pending",
+            "pending_build",
+            "building",
+            "build_failed",
+            "pulling_snapshot",
+            "creating",
+            "starting",
+            "resizing",
+            "restoring",
+            "unknown",
+        ] {
+            assert_eq!(
+                stop_state_refusal(accepted),
+                None,
+                "stop should accept {accepted}"
+            );
+        }
+        assert_eq!(
+            stop_state_refusal("stopped"),
+            Some("environment is already stopped")
+        );
+        assert_eq!(
+            stop_state_refusal("stopping"),
+            Some("environment is already stopping")
+        );
+        assert_eq!(
+            stop_state_refusal("destroying"),
+            Some("environment is already destroyed or destroying")
+        );
+        assert_eq!(
+            stop_state_refusal("destroyed"),
+            Some("environment is already destroyed or destroying")
+        );
+        assert_eq!(
+            stop_state_refusal("archiving"),
+            Some("environment is archived")
+        );
+        assert_eq!(
+            stop_state_refusal("archived"),
+            Some("environment is archived")
+        );
     }
 }

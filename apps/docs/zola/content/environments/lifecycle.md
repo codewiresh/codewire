@@ -1,7 +1,7 @@
 ---
 title: Lifecycle
 description: Stop, start, resize, protect, expire, and remove cloud sandboxes and local VMs.
-updated: 2026-12-16
+updated: 2026-12-18
 weight: 5
 aliases: ["/guides/lifecycle"]
 ---
@@ -21,7 +21,7 @@ cw rm app                          # deletes VM and disk (host folder untouched)
 
 ## Stop and start
 
-- `cw stop` sends `SIGTERM`, waits up to 5 seconds, and powers off the VM. Session logs stay readable with `cw logs`.
+- `cw stop` works in any non-stopped state (including `error`), ending the VM and releasing its compute resources while keeping the disk. It sends `SIGTERM`, waits up to 5 seconds, and powers off the VM. Session logs stay readable with `cw logs`.
 - On cloud sandboxes, `cw stop` waits up to 3 minutes for the stop to complete so you can chain `cw stop app && cw start app`.
 - `cw start` waits until Git identity and `startup_script` finish, so your next command can run immediately. Background any long-running servers in `startup_script` ([Services after a start](@/environments/codewire-yaml.md)).
 
