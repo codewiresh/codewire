@@ -38,6 +38,9 @@ pub(crate) use fenced::{ClientNodeMessage, FencedClient, Revocations, SessionRev
 /// A decoded message entering the shared peer session.
 pub(crate) enum SessionInput {
     Node(Node),
+    /// The peer sent a node frame the transport could not decode; the session
+    /// ends rather than leaving the peer up with no node.
+    InvalidNode,
     Ping,
     /// A fresh peer token re-proving an environment peer's session.
     Proof(String),
@@ -62,6 +65,8 @@ pub(crate) enum SessionOutput {
     NodeKeyRefused(Refusal),
     /// The session's node carried an address it may not; the session ends.
     AddressRefused(AddressRefusal),
+    /// The peer sent a node that could not be decoded; the session ends.
+    InvalidNode,
 }
 
 /// The outcome of re-checking a client's access to its environment.
@@ -144,6 +149,8 @@ enum PeerEnd {
     NodeKeyRefused(Refusal),
     /// The address the peer announced was refused (#5561).
     AddressRefused(AddressRefusal),
+    /// The peer sent a node that could not be decoded.
+    InvalidNode,
     /// A newer session of the same principal took the node key over.
     Retired,
     /// A session that pings went quiet for [`SESSION_SILENCE_LIMIT`].
@@ -760,6 +767,9 @@ impl PeerSession {
                     self.audit_guard = Some(crate::access_audit::track_session(reporter, opened));
                 }
             }
+            Some(SessionInput::InvalidNode) => {
+                return ControlFlow::Break(Some(PeerEnd::InvalidNode));
+            }
             Some(SessionInput::Proof(token)) => return self.prove(&token).await,
             Some(SessionInput::Ping) => self.pinged = true,
             Some(SessionInput::Noop) => {}
@@ -856,6 +866,7 @@ impl PeerSession {
             }
             Some(PeerEnd::NodeKeyRefused(refusal)) => Some(SessionOutput::NodeKeyRefused(refusal)),
             Some(PeerEnd::AddressRefused(refusal)) => Some(SessionOutput::AddressRefused(refusal)),
+            Some(PeerEnd::InvalidNode) => Some(SessionOutput::InvalidNode),
             _ => None,
         };
         if let Some(reason) = reason {

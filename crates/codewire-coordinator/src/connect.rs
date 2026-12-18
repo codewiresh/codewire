@@ -109,6 +109,22 @@ const ACCESS_REVOKED: &str = "environment access revoked";
 /// The message a client reads when the credential it joined with is lost,
 /// as every revoked stream reads (AUTH-POLICY, "Account access revocation").
 const CREDENTIAL_REVOKED: &str = "access revoked";
+/// The `ErrorInfo.reason` a peer reads when a node it announced fails to decode.
+const INVALID_NODE_REASON: &str = "INVALID_NODE";
+/// The message a peer reads when a node it announced fails to decode.
+const INVALID_NODE_MESSAGE: &str = "coordinator refused invalid node";
+
+/// The error a peer reads when a node frame it announced fails to decode.
+fn invalid_node_error() -> ConnectError {
+    let info = codewire_proto::google::rpc::ErrorInfo {
+        reason: INVALID_NODE_REASON.into(),
+        domain: codewire_server_core::connect_error::ERROR_INFO_DOMAIN.into(),
+        ..Default::default()
+    };
+    ConnectError::invalid_argument(INVALID_NODE_MESSAGE).with_detail(
+        connectrpc::ErrorDetail::from_message("google.rpc.ErrorInfo", &info),
+    )
+}
 
 /// The error a peer reads when its node key is refused. A lost race and an
 /// unreachable store are worth retrying; a key bound elsewhere is not.
@@ -477,7 +493,7 @@ impl SessionSource for ConnectSource {
                     Ok(node) => Some(SessionInput::Node(node)),
                     Err(err) => {
                         tracing::warn!(error = ?err, peer_id = %self.peer_id, "coordinator Connect node decode failed");
-                        Some(SessionInput::Noop)
+                        Some(SessionInput::InvalidNode)
                     }
                 },
                 Some(coordinate_request::Msg::Ping(_)) => Some(SessionInput::Ping),
@@ -509,6 +525,7 @@ impl SessionSink for ConnectSink {
             SessionOutput::AddressRefused(refusal) => {
                 Err(ConnectError::invalid_argument(refusal.message()))
             }
+            SessionOutput::InvalidNode => Err(invalid_node_error()),
             output => {
                 let response = session_output_to_proto(output);
                 if let Err(err) = &response {
@@ -551,6 +568,7 @@ fn session_output_to_proto(output: SessionOutput) -> Result<CoordinateResponse, 
         SessionOutput::AddressRefused(refusal) => {
             return Err(ConnectError::invalid_argument(refusal.message()));
         }
+        SessionOutput::InvalidNode => return Err(invalid_node_error()),
     };
     Ok(CoordinateResponse {
         msg,
@@ -1265,6 +1283,7 @@ mod tests {
     const PRODUCTION_AUTH_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
     mod hello_wake;
+    mod invalid_node;
     mod org_deleting;
     mod revocation;
 

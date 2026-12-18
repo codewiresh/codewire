@@ -1623,3 +1623,23 @@ async fn client_session_reports_access_on_first_admitted_node_and_skips_derp_pro
     assert_eq!(spy.closed.lock().unwrap().len(), 1);
     assert_eq!(spy.closed.lock().unwrap()[0].session_key, client_id);
 }
+
+#[tokio::test]
+async fn invalid_node_ends_session_with_reason() {
+    let peers = Arc::new(PeerRegistry::default());
+    let env_id = Uuid::new_v4();
+    let client_id = Uuid::new_v4();
+    let (client_tx, mut client_out, client_task) =
+        spawn_session(peers, client_id, Some(env_id), PeerKind::Client);
+    assert!(matches!(
+        next_output(&mut client_out).await,
+        SessionOutput::DerpMap(_)
+    ));
+
+    client_tx.send(SessionInput::InvalidNode).unwrap();
+    assert!(matches!(
+        next_output(&mut client_out).await,
+        SessionOutput::InvalidNode
+    ));
+    ends(client_task).await;
+}

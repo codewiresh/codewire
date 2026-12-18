@@ -48,6 +48,10 @@ pub const COORDINATOR_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// `revocation::ended_error`): failed precondition, "organization is being
 /// deleted".
 const ORGANIZATION_DELETING: &str = "ORGANIZATION_DELETING";
+/// The reason the coordinator ends a peer's session with when a node frame
+/// it announced fails to decode: invalid argument, "coordinator refused
+/// invalid node".
+const INVALID_NODE: &str = "INVALID_NODE";
 
 /// Callbacks supplied by the tailnet data-plane owner.
 pub struct Handlers<P, D>
@@ -133,9 +137,9 @@ pub enum Error {
 
 impl Error {
     /// The coordinator refused this peer: its access was revoked, its
-    /// credential is not accepted, or its organization's deletion started.
-    /// Joining again would be refused the same way, so the caller stops
-    /// rather than retrying.
+    /// credential is not accepted, its organization's deletion started, or
+    /// the node it announced could not be decoded. Joining again would be
+    /// refused the same way, so the caller stops rather than retrying.
     pub fn is_refusal(&self) -> bool {
         let refused = |error: &crate::ClientError| match error.code() {
             connectrpc::ErrorCode::PermissionDenied | connectrpc::ErrorCode::Unauthenticated => {
@@ -143,6 +147,9 @@ impl Error {
             }
             connectrpc::ErrorCode::FailedPrecondition => error.error_info().is_some_and(|info| {
                 info.domain() == "codewire.sh" && info.reason() == ORGANIZATION_DELETING
+            }),
+            connectrpc::ErrorCode::InvalidArgument => error.error_info().is_some_and(|info| {
+                info.domain() == "codewire.sh" && info.reason() == INVALID_NODE
             }),
             _ => false,
         };
@@ -1519,6 +1526,33 @@ mod tests {
         assert!(
             !ended("example.com").is_refusal(),
             "another domain's reason"
+        );
+    }
+
+    #[test]
+    fn only_codewires_invalid_node_reason_is_a_refusal() {
+        let ended = |domain: &str| {
+            let info = codewire_proto::google::rpc::ErrorInfo {
+                reason: INVALID_NODE.into(),
+                domain: domain.into(),
+                ..Default::default()
+            };
+            Error::Connect(
+                connectrpc::ConnectError::invalid_argument("coordinator refused invalid node")
+                    .with_detail(connectrpc::ErrorDetail::from_message(
+                        "google.rpc.ErrorInfo",
+                        &info,
+                    )),
+            )
+        };
+        assert!(ended("codewire.sh").is_refusal());
+        assert!(
+            !ended("example.com").is_refusal(),
+            "another domain's reason"
+        );
+        assert!(
+            !Error::Connect(connectrpc::ConnectError::invalid_argument("invalid")).is_refusal(),
+            "bare invalid argument without coordinator reason"
         );
     }
 

@@ -1588,6 +1588,22 @@ mod tests {
             /// Refuse the session as not running: a precondition that isn't
             /// the deletion's.
             NotRunning,
+            /// Send the DERP map, then end the stream as the coordinator does
+            /// when a node frame fails to decode.
+            InvalidNodeAfterSetup,
+        }
+
+        /// The coordinator's end of a session whose node failed to decode:
+        /// invalid argument with the `INVALID_NODE` reason.
+        fn invalid_node() -> ConnectError {
+            let info = codewire_proto::google::rpc::ErrorInfo {
+                reason: "INVALID_NODE".into(),
+                domain: "codewire.sh".into(),
+                ..Default::default()
+            };
+            ConnectError::invalid_argument("coordinator refused invalid node").with_detail(
+                connectrpc::ErrorDetail::from_message("google.rpc.ErrorInfo", &info),
+            )
         }
 
         /// The coordinator's end of a session in an organization being
@@ -1659,6 +1675,9 @@ mod tests {
                         }
                         Session::DeletingAfterSetup => {
                             let _ = responses.send(Err(deleting())).await;
+                        }
+                        Session::InvalidNodeAfterSetup => {
+                            let _ = responses.send(Err(invalid_node())).await;
                         }
                         Session::Silent => {
                             drain.await;
@@ -1760,6 +1779,28 @@ mod tests {
             .expect("the loop returns the server's refusal");
             assert_eq!(refusal.message(), "organization is being deleted");
             assert_eq!(refusal.reason(), Some("ORGANIZATION_DELETING"));
+            assert_eq!(
+                coordinator.sessions.load(Ordering::SeqCst),
+                1,
+                "never joined again"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_invalid_node_refusal_ends_the_session_as_an_error() {
+            let (coordinator, address) = serve(&[Session::InvalidNodeAfterSetup]).await;
+            let first = dial(address).await.expect("first session");
+            let refusal = tokio::time::timeout(
+                HANG_GUARD,
+                keep_coordinator_sessions(first, || dial(address), run),
+            )
+            .await
+            .expect("an invalid node ends the rejoin loop")
+            .into_refusal()
+            .expect("the loop returns the server's refusal");
+            assert_eq!(refusal.code(), connectrpc::ErrorCode::InvalidArgument);
+            assert_eq!(refusal.message(), "coordinator refused invalid node");
+            assert_eq!(refusal.reason(), Some("INVALID_NODE"));
             assert_eq!(
                 coordinator.sessions.load(Ordering::SeqCst),
                 1,
