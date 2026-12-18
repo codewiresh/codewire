@@ -13,7 +13,14 @@ use tokio::sync::Mutex;
 
 use crate::Config;
 
-static MESH_MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+// Allow N-1 binaries to start against a database that already has newer
+// forward-compatible migrations applied (during rolling deploys or rollbacks).
+// Checksum mismatches and dirty ledger rows still fail closed.
+static MESH_MIGRATOR: Migrator = {
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.ignore_missing = true;
+    migrator
+};
 
 pub const NETWORK_ROLE_OWNER: &str = "owner";
 pub const NETWORK_ROLE_MEMBER: &str = "member";
@@ -3380,6 +3387,38 @@ mod migration_tests {
                 .iter()
                 .all(|migration| migration.checksum.len() == 48)
         );
+        assert!(
+            MESH_MIGRATOR.ignore_missing,
+            "mesh migrator must allow N-1 pods and rollbacks against newer databases"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn mesh_migrator_allows_n_minus_1_rollback_against_newer_database() -> anyhow::Result<()>
+    {
+        let test_db = TestDatabase::create(&test_database_url()?).await?;
+        let result = async {
+            let store = PostgresMeshStore::connect(&test_db.url).await?;
+            let all: Vec<_> = MESH_MIGRATOR.iter().cloned().collect();
+            anyhow::ensure!(all.len() >= 2, "expected at least 2 mesh migrations");
+            let n_minus_1 = Migrator {
+                migrations: std::borrow::Cow::Owned(all[..all.len() - 1].to_vec()),
+                ignore_missing: MESH_MIGRATOR.ignore_missing,
+                locking: MESH_MIGRATOR.locking,
+                no_tx: MESH_MIGRATOR.no_tx,
+                table_name: MESH_MIGRATOR.table_name.clone(),
+                create_schemas: MESH_MIGRATOR.create_schemas.clone(),
+            };
+            n_minus_1
+                .run(&store.pool)
+                .await
+                .context("N-1 mesh migrator must boot cleanly against an N database")?;
+            Ok(())
+        }
+        .await;
+        let cleanup = test_db.drop().await;
+        result.and(cleanup)
     }
 
     /// #2697: a session's end records when the node was last heard from,

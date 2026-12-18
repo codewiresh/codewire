@@ -6,7 +6,14 @@ use anyhow::Context;
 use sqlx::migrate::Migrator;
 use sqlx::{Connection, PgConnection};
 
-static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+// Allow N-1 binaries to start against a database that already has newer
+// forward-compatible migrations applied (during rolling deploys or rollbacks).
+// Checksum mismatches and dirty ledger rows still fail closed.
+static MIGRATOR: Migrator = {
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.ignore_missing = true;
+    migrator
+};
 
 /// Maximum time startup migrations wait on any PostgreSQL lock before failing
 /// fast, preventing queued DDL from blocking live service traffic behind it.
@@ -2037,6 +2044,50 @@ mod tests {
                 .await
                 .expect_err("dirty migration ledger must fail closed");
             anyhow::ensure!(format!("{error:#}").contains("partially applied"));
+            anyhow::Ok(())
+        }
+        .await;
+        let cleanup = test_db.drop().await;
+        result.and(cleanup)
+    }
+
+    #[test]
+    fn application_migrator_ignores_newer_applied_migrations() {
+        assert!(
+            application_migrator().ignore_missing,
+            "application migrator must allow N-1 pods and rollbacks against newer databases"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn standard_migrator_allows_n_minus_1_rollback_against_newer_database()
+    -> anyhow::Result<()> {
+        let admin_url = std::env::var("TEST_DATABASE_URL")
+            .context("TEST_DATABASE_URL is required for migration tests")?;
+        let test_db = TestDatabase::create(&admin_url).await?;
+        let result = async {
+            ensure_schema(&test_db.url).await?;
+
+            // Simulate an N-1 binary whose embedded migration list stops before the
+            // latest migration already applied in `_sqlx_migrations`.
+            let all: Vec<_> = application_migrator().iter().cloned().collect();
+            anyhow::ensure!(all.len() >= 2, "expected at least 2 migrations");
+            let n_minus_1 = Migrator {
+                migrations: std::borrow::Cow::Owned(all[..all.len() - 1].to_vec()),
+                ignore_missing: application_migrator().ignore_missing,
+                locking: application_migrator().locking,
+                no_tx: application_migrator().no_tx,
+                table_name: application_migrator().table_name.clone(),
+                create_schemas: application_migrator().create_schemas.clone(),
+            };
+
+            let mut conn = PgConnection::connect(&test_db.url).await?;
+            n_minus_1
+                .run(&mut conn)
+                .await
+                .context("N-1 migrator must boot cleanly against an N database")?;
+            conn.close().await?;
             anyhow::Ok(())
         }
         .await;

@@ -257,6 +257,7 @@ CREATE TABLE IF NOT EXISTS public.oci_image_cache_entries (
     snapshot_name     text NOT NULL UNIQUE
                       CHECK (
                           snapshot_name ~ '^cw-ocicache-[0-9a-f]{16}$'
+                          AND snapshot_name = 'cw-ocicache-' || cache_key
                       ),
     builder_pod_name  text
                       CHECK (
@@ -275,47 +276,11 @@ CREATE TABLE IF NOT EXISTS public.oci_image_cache_entries (
     failure_count     integer NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
     created_at        timestamp with time zone NOT NULL DEFAULT now(),
     updated_at        timestamp with time zone NOT NULL DEFAULT now(),
-    refresh_state     text
-                      CHECK (refresh_state IS NULL OR refresh_state IN ('building', 'snapshotting')),
-    refresh_snapshot_name text UNIQUE
-                      CHECK (refresh_snapshot_name IS NULL OR refresh_snapshot_name ~ '^cw-ocicache-[0-9a-f]{16}$'),
-    refresh_pod_name  text
-                      CHECK (refresh_pod_name IS NULL OR refresh_pod_name ~ '^cw-ocicache-[0-9a-f]{16}-build-[0-9a-f]{8}$'),
-    refresh_pvc_name  text
-                      CHECK (refresh_pvc_name IS NULL OR refresh_pvc_name ~ '^cw-ocicache-[0-9a-f]{16}-build-[0-9a-f]{8}-workspace$'),
-    refresh_started_at timestamp with time zone,
-    retiring_snapshot_name text
-                      CHECK (retiring_snapshot_name IS NULL OR retiring_snapshot_name ~ '^cw-ocicache-[0-9a-f]{16}$'),
     UNIQUE (namespace, storage_class, size_gib, canonical_image),
     CHECK ((state = 'building') OR (builder_pod_name IS NULL)),
     CHECK ((state IN ('building', 'snapshotting', 'evicting')) OR (builder_pvc_name IS NULL)),
-    CHECK ((state <> 'ready') OR (built_at IS NOT NULL)),
-    CONSTRAINT oci_image_cache_entries_refresh_ready_check
-        CHECK (refresh_state IS NULL OR state = 'ready'),
-    CONSTRAINT oci_image_cache_entries_refresh_pod_check
-        CHECK ((refresh_state = 'building') OR (state = 'evicting') OR (refresh_pod_name IS NULL)),
-    CONSTRAINT oci_image_cache_entries_refresh_pvc_check
-        CHECK ((refresh_state IN ('building', 'snapshotting')) OR (state = 'evicting') OR (refresh_pvc_name IS NULL)),
-    CONSTRAINT oci_image_cache_entries_refresh_snapshot_check
-        CHECK ((refresh_state IN ('building', 'snapshotting')) OR (state = 'evicting') OR (refresh_snapshot_name IS NULL)),
-    CONSTRAINT oci_image_cache_entries_refresh_distinct_check
-        CHECK (refresh_snapshot_name IS NULL OR refresh_snapshot_name <> snapshot_name),
-    CONSTRAINT oci_image_cache_entries_retiring_distinct_check
-        CHECK (retiring_snapshot_name IS NULL OR retiring_snapshot_name <> snapshot_name)
+    CHECK ((state <> 'ready') OR (built_at IS NOT NULL))
 );
-
-ALTER TABLE public.oci_image_cache_entries
-    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_check,
-    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_snapshot_name_check,
-    ADD CONSTRAINT oci_image_cache_entries_snapshot_name_check CHECK (
-        snapshot_name ~ '^cw-ocicache-[0-9a-f]{16}$'
-    ),
-    ADD COLUMN IF NOT EXISTS refresh_state text,
-    ADD COLUMN IF NOT EXISTS refresh_snapshot_name text,
-    ADD COLUMN IF NOT EXISTS refresh_pod_name text,
-    ADD COLUMN IF NOT EXISTS refresh_pvc_name text,
-    ADD COLUMN IF NOT EXISTS refresh_started_at timestamp with time zone,
-    ADD COLUMN IF NOT EXISTS retiring_snapshot_name text;
 
 CREATE INDEX IF NOT EXISTS idx_oci_image_cache_ready
     ON public.oci_image_cache_entries (namespace, storage_class, canonical_image, size_gib)
@@ -336,6 +301,7 @@ BEGIN
            NEW.canonical_image,
            NEW.storage_class,
            NEW.size_gib,
+           NEW.snapshot_name,
            NEW.created_at
        ) IS DISTINCT FROM ROW(
            OLD.cache_key,
@@ -343,18 +309,12 @@ BEGIN
            OLD.canonical_image,
            OLD.storage_class,
            OLD.size_gib,
+           OLD.snapshot_name,
            OLD.created_at
        ) THEN
         RAISE EXCEPTION USING
             ERRCODE = '23514',
             MESSAGE = 'oci image cache entry identity columns are immutable';
-    END IF;
-
-    IF NEW.snapshot_name IS DISTINCT FROM OLD.snapshot_name
-       AND NOT (OLD.state = 'ready' AND NEW.state = 'ready') THEN
-        RAISE EXCEPTION USING
-            ERRCODE = '23514',
-            MESSAGE = 'oci image cache snapshot_name may only swap while ready';
     END IF;
 
     IF OLD.state = 'evicting' AND NEW.state <> 'evicting' THEN
@@ -410,39 +370,54 @@ pub async fn ensure_cell_pool_schema_on_pool(pool: &PgPool) -> anyhow::Result<()
     .execute(&mut *tx)
     .await?;
 
-    let applied: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.cell_pool_schema_migrations WHERE version = 1)",
+    apply_cell_pool_migration_if_missing(&mut tx, 1, CELL_POOL_SCHEMA_V1_SQL, "v1").await?;
+    apply_cell_pool_migration_if_missing(
+        &mut tx,
+        2,
+        CELL_POOL_SCHEMA_V2_SQL,
+        "v2 (warm_pool_slots.rollout_family)",
     )
-    .fetch_one(&mut *tx)
+    .await?;
+    apply_cell_pool_migration_if_missing(
+        &mut tx,
+        3,
+        CELL_POOL_SCHEMA_V3_SQL,
+        "v3 (oci_image_cache_entries blue-green refresh)",
+    )
+    .await?;
+    apply_cell_pool_migration_if_missing(
+        &mut tx,
+        4,
+        CELL_POOL_SCHEMA_V4_SQL,
+        "v4 (warm_pool_slots.storage_layout)",
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn apply_cell_pool_migration_if_missing(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    version: i32,
+    sql: &'static str,
+    label: &str,
+) -> anyhow::Result<()> {
+    let applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.cell_pool_schema_migrations WHERE version = $1)",
+    )
+    .bind(version)
+    .fetch_one(&mut **tx)
     .await?;
 
     if !applied {
-        sqlx::raw_sql(CELL_POOL_SCHEMA_V1_SQL)
-            .execute(&mut *tx)
+        sqlx::raw_sql(sql).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO public.cell_pool_schema_migrations (version) VALUES ($1)")
+            .bind(version)
+            .execute(&mut **tx)
             .await?;
-        sqlx::query("INSERT INTO public.cell_pool_schema_migrations (version) VALUES (1)")
-            .execute(&mut *tx)
-            .await?;
-        tracing::info!("cell-pool-db: applied schema v1");
+        tracing::info!("cell-pool-db: applied schema {label}");
     }
-
-    let applied_v2: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.cell_pool_schema_migrations WHERE version = 2)",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-
-    if !applied_v2 {
-        sqlx::raw_sql(CELL_POOL_SCHEMA_V2_SQL)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("INSERT INTO public.cell_pool_schema_migrations (version) VALUES (2)")
-            .execute(&mut *tx)
-            .await?;
-        tracing::info!("cell-pool-db: applied schema v2 (warm_pool_slots.rollout_family)");
-    }
-
-    tx.commit().await?;
     Ok(())
 }
 
@@ -537,6 +512,121 @@ END;
 $$;
 "#;
 
+/// Schema DDL for `cell-pool-db` migration 3: blue-green OCI image cache refresh
+/// parity with `0139_oci_image_cache_blue_green.sql`.
+///
+/// Written idempotently (`IF NOT EXISTS` / `DROP CONSTRAINT IF EXISTS`) so both
+/// pre-blue-green databases and databases initialized while V1 briefly carried
+/// these columns upgrade cleanly.
+pub const CELL_POOL_SCHEMA_V3_SQL: &str = r#"
+ALTER TABLE public.oci_image_cache_entries
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_check,
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_snapshot_name_check,
+    ADD CONSTRAINT oci_image_cache_entries_snapshot_name_check CHECK (
+        snapshot_name ~ '^cw-ocicache-[0-9a-f]{16}$'
+    ),
+    ADD COLUMN IF NOT EXISTS refresh_state text,
+    ADD COLUMN IF NOT EXISTS refresh_snapshot_name text,
+    ADD COLUMN IF NOT EXISTS refresh_pod_name text,
+    ADD COLUMN IF NOT EXISTS refresh_pvc_name text,
+    ADD COLUMN IF NOT EXISTS refresh_started_at timestamp with time zone,
+    ADD COLUMN IF NOT EXISTS retiring_snapshot_name text,
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_refresh_state_check,
+    ADD CONSTRAINT oci_image_cache_entries_refresh_state_check
+        CHECK (refresh_state IS NULL OR refresh_state IN ('building', 'snapshotting')),
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_refresh_snapshot_name_key,
+    ADD CONSTRAINT oci_image_cache_entries_refresh_snapshot_name_key
+        UNIQUE (refresh_snapshot_name),
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_refresh_snapshot_name_check,
+    ADD CONSTRAINT oci_image_cache_entries_refresh_snapshot_name_check
+        CHECK (refresh_snapshot_name IS NULL OR refresh_snapshot_name ~ '^cw-ocicache-[0-9a-f]{16}$'),
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_refresh_pod_name_check,
+    ADD CONSTRAINT oci_image_cache_entries_refresh_pod_name_check
+        CHECK (refresh_pod_name IS NULL OR refresh_pod_name ~ '^cw-ocicache-[0-9a-f]{16}-build-[0-9a-f]{8}$'),
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_refresh_pvc_name_check,
+    ADD CONSTRAINT oci_image_cache_entries_refresh_pvc_name_check
+        CHECK (refresh_pvc_name IS NULL OR refresh_pvc_name ~ '^cw-ocicache-[0-9a-f]{16}-build-[0-9a-f]{8}-workspace$'),
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_retiring_snapshot_name_check,
+    ADD CONSTRAINT oci_image_cache_entries_retiring_snapshot_name_check
+        CHECK (retiring_snapshot_name IS NULL OR retiring_snapshot_name ~ '^cw-ocicache-[0-9a-f]{16}$'),
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_refresh_ready_check,
+    ADD CONSTRAINT oci_image_cache_entries_refresh_ready_check
+        CHECK (refresh_state IS NULL OR state = 'ready'),
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_refresh_pod_check,
+    ADD CONSTRAINT oci_image_cache_entries_refresh_pod_check
+        CHECK ((refresh_state = 'building') OR (state = 'evicting') OR (refresh_pod_name IS NULL)),
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_refresh_pvc_check,
+    ADD CONSTRAINT oci_image_cache_entries_refresh_pvc_check
+        CHECK ((refresh_state IN ('building', 'snapshotting')) OR (state = 'evicting') OR (refresh_pvc_name IS NULL)),
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_refresh_snapshot_check,
+    ADD CONSTRAINT oci_image_cache_entries_refresh_snapshot_check
+        CHECK ((refresh_state IN ('building', 'snapshotting')) OR (state = 'evicting') OR (refresh_snapshot_name IS NULL)),
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_refresh_distinct_check,
+    ADD CONSTRAINT oci_image_cache_entries_refresh_distinct_check
+        CHECK (refresh_snapshot_name IS NULL OR refresh_snapshot_name <> snapshot_name),
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_retiring_distinct_check,
+    ADD CONSTRAINT oci_image_cache_entries_retiring_distinct_check
+        CHECK (retiring_snapshot_name IS NULL OR retiring_snapshot_name <> snapshot_name);
+
+CREATE OR REPLACE FUNCTION public.codewire_oci_image_cache_entry_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+    IF ROW(
+           NEW.cache_key,
+           NEW.namespace,
+           NEW.canonical_image,
+           NEW.storage_class,
+           NEW.size_gib,
+           NEW.created_at
+       ) IS DISTINCT FROM ROW(
+           OLD.cache_key,
+           OLD.namespace,
+           OLD.canonical_image,
+           OLD.storage_class,
+           OLD.size_gib,
+           OLD.created_at
+       ) THEN
+        RAISE EXCEPTION USING
+            ERRCODE = '23514',
+            MESSAGE = 'oci image cache entry identity columns are immutable';
+    END IF;
+
+    IF NEW.snapshot_name IS DISTINCT FROM OLD.snapshot_name
+       AND NOT (OLD.state = 'ready' AND NEW.state = 'ready') THEN
+        RAISE EXCEPTION USING
+            ERRCODE = '23514',
+            MESSAGE = 'oci image cache snapshot_name may only swap while ready';
+    END IF;
+
+    IF OLD.state = 'evicting' AND NEW.state <> 'evicting' THEN
+        RAISE EXCEPTION USING
+            ERRCODE = '23514',
+            MESSAGE = format(
+                'invalid oci_image_cache_entries state transition: %s -> %s',
+                OLD.state,
+                NEW.state
+            );
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+"#;
+
+/// Schema DDL for `cell-pool-db` migration 4: `warm_pool_slots.storage_layout`
+/// parity with `0140_warm_pool_slot_storage_layout.sql`.
+pub const CELL_POOL_SCHEMA_V4_SQL: &str = r#"
+ALTER TABLE ONLY public.warm_pool_slots
+    ADD COLUMN IF NOT EXISTS storage_layout text DEFAULT 'filesystem'::text NOT NULL;
+
+ALTER TABLE ONLY public.warm_pool_slots
+    DROP CONSTRAINT IF EXISTS warm_pool_slots_storage_layout_check,
+    ADD CONSTRAINT warm_pool_slots_storage_layout_check
+        CHECK (storage_layout = ANY (ARRAY['filesystem'::text, 'block'::text]));
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,6 +661,140 @@ mod tests {
         assert!(
             sql_lower.contains("old.state in ('claimed', 'draining') and new.state <> old.state")
         );
+        assert!(
+            !sql_lower.contains("refresh_state"),
+            "V1 DDL must stay pre-blue-green so fresh DBs exercise V3"
+        );
+        assert!(
+            !sql_lower.contains("storage_layout"),
+            "V1 DDL must stay pre-storage-layout so fresh DBs exercise V4"
+        );
+    }
+
+    fn extract_table_columns_from_sql(
+        sql: &str,
+        table: &str,
+    ) -> std::collections::BTreeSet<String> {
+        let mut columns = std::collections::BTreeSet::new();
+        let lower = sql.to_ascii_lowercase();
+        let target_create = format!("create table if not exists public.{table}");
+        let target_create_plain = format!("create table public.{table}");
+        let mut in_create = false;
+        let mut in_alter = false;
+        for raw_line in lower.lines() {
+            let line = raw_line.split("--").next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with(&target_create) || line.starts_with(&target_create_plain) {
+                in_create = true;
+                continue;
+            }
+            if in_create {
+                if line.starts_with(");") || line == ")" {
+                    in_create = false;
+                    continue;
+                }
+                let first = line.split_whitespace().next().unwrap_or("");
+                if !first.is_empty()
+                    && !matches!(
+                        first,
+                        "check"
+                            | "unique"
+                            | "constraint"
+                            | "primary"
+                            | "foreign"
+                            | "exclude"
+                            | "and"
+                            | "or"
+                            | ")"
+                            | "),"
+                    )
+                    && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    let rest = line[first.len()..].trim_start();
+                    if rest.starts_with("text")
+                        || rest.starts_with("integer")
+                        || rest.starts_with("bigint")
+                        || rest.starts_with("boolean")
+                        || rest.starts_with("timestamp")
+                        || rest.starts_with("timestamptz")
+                        || rest.starts_with("uuid")
+                        || rest.starts_with("jsonb")
+                    {
+                        columns.insert(first.to_owned());
+                    }
+                }
+                continue;
+            }
+            if line.starts_with(&format!("alter table public.{table}"))
+                || line.starts_with(&format!("alter table only public.{table}"))
+            {
+                in_alter = true;
+            }
+            if in_alter {
+                if let Some(after_add) = line.strip_prefix("add column if not exists ") {
+                    if let Some(col) = after_add.split_whitespace().next() {
+                        columns.insert(col.trim_end_matches(',').to_owned());
+                    }
+                } else if let Some(after_add) = line.strip_prefix("add column ")
+                    && let Some(col) = after_add.split_whitespace().next()
+                {
+                    columns.insert(col.trim_end_matches(',').to_owned());
+                }
+                if line.ends_with(';') {
+                    in_alter = false;
+                }
+            }
+        }
+        columns
+    }
+
+    #[test]
+    fn cell_pool_schema_columns_match_codewire_db_migrations() {
+        let migrations_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../codewire-server-core/migrations");
+        let mut migration_files: Vec<_> = std::fs::read_dir(&migrations_dir)
+            .expect("read codewire-server-core migrations directory")
+            .map(|entry| entry.expect("dir entry").path())
+            .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("sql"))
+            .collect();
+        migration_files.sort();
+        assert!(
+            !migration_files.is_empty(),
+            "expected SQL migrations in {}",
+            migrations_dir.display()
+        );
+
+        let all_codewire_db_sql: String = migration_files
+            .iter()
+            .map(|path| std::fs::read_to_string(path).expect("read migration sql"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let all_cell_pool_sql = [
+            CELL_POOL_SCHEMA_V1_SQL,
+            CELL_POOL_SCHEMA_V2_SQL,
+            CELL_POOL_SCHEMA_V3_SQL,
+            CELL_POOL_SCHEMA_V4_SQL,
+        ]
+        .join("\n");
+
+        for table in [
+            "warm_pool_slots",
+            "blank_pvc_slots",
+            "oci_image_cache_entries",
+        ] {
+            let expected = extract_table_columns_from_sql(&all_codewire_db_sql, table);
+            let actual = extract_table_columns_from_sql(&all_cell_pool_sql, table);
+            assert!(
+                !expected.is_empty(),
+                "expected columns for public.{table} from codewire-db migrations"
+            );
+            assert_eq!(
+                actual, expected,
+                "cell-pool-db schema for public.{table} drifted from codewire-db migrations"
+            );
+        }
     }
 
     #[tokio::test]
@@ -607,20 +831,42 @@ mod tests {
             let pvc_uid = "22222222-2222-2222-2222-222222222222";
             let rev = "a".repeat(64);
 
-            // Insert warming -> ready -> leased with an unreferenced env ID (no public.environments table).
+            // Insert warming -> ready -> leased with an unreferenced env ID (no public.environments table)
+            // and verify V4 storage_layout column + check constraint work.
             sqlx::query(
                 r#"INSERT INTO public.warm_pool_slots
                        (pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
-                        shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid, state)
+                        shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid, state,
+                        storage_layout)
                    VALUES ($1, 'sandboxes', 'cw-dpool-test-1', '10.103.0.10', 'cw-wpool-default', $2,
-                           '2000m-4096mi-20gi', 'standard', 'cw-dpool-test-1-workspace', $3, 'warming')"#,
+                           '2000m-4096mi-20gi', 'standard', 'cw-dpool-test-1-workspace', $3, 'warming',
+                           'block')"#,
             )
             .bind(pod_uid)
             .bind(&rev)
             .bind(pvc_uid)
             .execute(&pool)
             .await
-            .expect("insert warming slot");
+            .expect("insert warming slot with storage_layout");
+
+            // Verify V3 blue-green OCI cache columns are present and queryable.
+            let blue_green_cols: i64 = sqlx::query_scalar(
+                r#"SELECT COUNT(*) FROM information_schema.columns
+                   WHERE table_schema = 'public'
+                     AND table_name = 'oci_image_cache_entries'
+                     AND column_name IN (
+                         'refresh_state',
+                         'refresh_snapshot_name',
+                         'refresh_pod_name',
+                         'refresh_pvc_name',
+                         'refresh_started_at',
+                         'retiring_snapshot_name'
+                     )"#,
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("query oci_image_cache_entries blue-green columns");
+            assert_eq!(blue_green_cols, 6);
 
             sqlx::query("UPDATE public.warm_pool_slots SET state = 'ready' WHERE pod_uid = $1")
                 .bind(pod_uid)

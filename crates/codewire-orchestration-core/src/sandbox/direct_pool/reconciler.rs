@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Pod, TypedLocalObjectReference};
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, DeleteParams, ListParams, PostParams, Preconditions};
@@ -21,7 +22,7 @@ use super::attest::{
 use super::oci_cache::{
     configured_oci_cache_config, primary_standard_oci_warm_shape, render_seeded_oci_warm_pool_opts,
 };
-use super::oci_cache_store::{OciCacheState, list_oci_cache_entries};
+use super::oci_cache_store::{OciCacheEntryRow, OciCacheState, list_oci_cache_entries};
 use super::orphan_sweeper::{CELL_ORPHAN_SWEEP_GRACE, select_orphan_leased_slots};
 use super::snapshot_prebind::{
     SNAPSHOT_PREBIND_MAX_WAIT, annotate_pvc_selected_node, pick_storage_node_for_snapshot_pvc,
@@ -44,7 +45,9 @@ use crate::runtime::kubernetes::warm_pools::{
 use crate::runtime::{
     Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts, WantedPool, WantedPools,
 };
-use crate::sandbox::template::{RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD, TemplateOpts};
+use crate::sandbox::template::{
+    RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD, StandardStorageLayout, TemplateOpts,
+};
 use crate::sandbox::warm_pool::{
     ConfiguredShape, configured_rollout_epoch, pool_rollout_family, shape_label,
 };
@@ -140,7 +143,7 @@ pub async fn reconcile_once(
     // ahead of large default burst pools so budget-clamped single-node
     // clusters do not starve seeded OCI slots to zero.
     let mut rendered = Vec::new();
-    append_seeded_oci_warm_pools(&render_cfg, cfg, pool, namespace, wanted, &mut rendered).await;
+    append_seeded_oci_warm_pools(&render_cfg, cfg, pool, namespace, wanted, &mut rendered).await?;
     rendered.extend(render_wanted_pools(&render_cfg, namespace, wanted)?);
     let rendered_pools = RenderedPools {
         pools: rendered.iter().map(|p| p.desired.clone()).collect(),
@@ -794,67 +797,85 @@ fn render_wanted_pools(
     Ok(out)
 }
 
-/// Appends pre-warmed direct `standard` pools for ready seeded public OCI
-/// images (from `CODEWIRE_OCI_IMAGE_CACHE_SPEC`) after the primary configured
-/// warm pools so primary pools always keep node-budget priority (#7140).
-async fn append_seeded_oci_warm_pools(
+/// Selects the `Ready` OCI cache entry for `canonical_image` that fits within
+/// `max_size_gib`, preferring `preferred_storage_class` and falling back to an
+/// alternate `Ready` storage class (for example `linstor-local` while
+/// `linstor-standard-block` snapshots are still building during block cutover)
+/// so existing Ready seeded OCI warm-pool Pods are not drained prematurely.
+fn select_seeded_oci_cache_entry<'a>(
+    entries: &'a [OciCacheEntryRow],
+    canonical_image: &str,
+    preferred_storage_class: &str,
+    max_size_gib: i32,
+) -> Option<&'a OciCacheEntryRow> {
+    let is_ready = |entry: &&OciCacheEntryRow| {
+        entry.canonical_image == canonical_image
+            && entry.state == OciCacheState::Ready.as_str()
+            && entry.size_gib <= max_size_gib
+    };
+    entries
+        .iter()
+        .find(|entry| is_ready(entry) && entry.storage_class == preferred_storage_class)
+        .or_else(|| entries.iter().find(|entry| is_ready(entry)))
+}
+
+fn render_seeded_oci_warm_pools_from_entries(
     render_cfg: &KubernetesRenderConfig,
     cfg: &SandboxWorkerCfg,
-    pool: &PgPool,
     namespace: &str,
-    wanted: &WantedPools,
-    rendered: &mut Vec<RenderedDirectPool>,
-) {
-    let Some(cache_cfg) = configured_oci_cache_config() else {
-        return;
-    };
-    if cache_cfg.warm_members <= 0 || cache_cfg.seed_images.is_empty() {
-        return;
-    }
+    shape: crate::sandbox::warm_pool::WorkspaceShape,
+    seed_images: &[String],
+    warm_members: i32,
+    entries: &[OciCacheEntryRow],
+) -> Vec<RenderedDirectPool> {
+    let mut rendered = Vec::new();
     let Some(sr) = cfg.standard_runtime.as_ref() else {
-        return;
-    };
-    let Some(shape) = primary_standard_oci_warm_shape(
-        wanted
-            .pools
-            .iter()
-            .map(|entry| (entry.configured, entry.profile.as_deref())),
-        cfg.runtime_profile.trim(),
-    ) else {
-        return;
-    };
-    let entries = match list_oci_cache_entries(pool, namespace).await {
-        Ok(entries) => entries,
-        Err(error) => {
-            tracing::warn!(namespace, error = %error, "direct warm pool: failed to list oci cache entries for seeded warm pools");
-            return;
-        }
+        return rendered;
     };
     let storage_class = cfg.effective_standard_storage_class();
+    let block_storage_class = cfg.standard_block_storage_class.trim();
     let max_size_gib = i32::try_from(shape.disk_gib).unwrap_or(i32::MAX);
-    for seed_image in &cache_cfg.seed_images {
+    let epoch = configured_rollout_epoch();
+    for seed_image in seed_images {
         if !sr.uses_oci_pull(seed_image) {
             continue;
         }
-        let Some(entry) = entries.iter().find(|e| {
-            e.canonical_image == *seed_image
-                && e.storage_class == storage_class
-                && e.state == OciCacheState::Ready.as_str()
-                && e.size_gib <= max_size_gib
-        }) else {
+        let Some(entry) =
+            select_seeded_oci_cache_entry(entries, seed_image, storage_class, max_size_gib)
+        else {
             continue;
         };
-        let opts = match render_seeded_oci_warm_pool_opts(render_cfg, shape, seed_image) {
+        let mut opts = match render_seeded_oci_warm_pool_opts(render_cfg, shape, seed_image) {
             Ok(opts) => opts,
             Err(error) => {
                 tracing::warn!(image = %seed_image, error = %format!("{error:#}"), "direct warm pool: failed to render seeded OCI pool opts");
                 continue;
             }
         };
+        if entry.storage_class != storage_class {
+            // Keep serving Ready seeded OCI warm-pool Pods on the prior storage
+            // class and matching volume layout until the target storage class
+            // snapshot becomes Ready; once it does, surge-before-drain replaces
+            // them cleanly by rollout_family.
+            opts.workspace_storage_class = entry.storage_class.clone();
+            opts.standard_storage_layout =
+                if !block_storage_class.is_empty() && entry.storage_class == block_storage_class {
+                    StandardStorageLayout::Block
+                } else {
+                    StandardStorageLayout::Filesystem
+                };
+            tracing::info!(
+                namespace,
+                image = %seed_image,
+                target_storage_class = %storage_class,
+                fallback_storage_class = %entry.storage_class,
+                "direct warm pool: using fallback Ready OCI cache snapshot while target storage class builds"
+            );
+        }
         let synthetic_wanted = WantedPool {
             configured: ConfiguredShape {
                 shape,
-                members: cache_cfg.warm_members,
+                members: warm_members,
             },
             profile: Some(RUNTIME_PROFILE_STANDARD.to_owned()),
             prewarm_browser: false,
@@ -867,7 +888,6 @@ async fn append_seeded_oci_warm_pools(
                 continue;
             }
         };
-        let epoch = configured_rollout_epoch();
         let rollout_family = pool_rollout_family(
             &desired.objects.template["spec"],
             RUNTIME_PROFILE_STANDARD,
@@ -884,6 +904,79 @@ async fn append_seeded_oci_warm_pools(
             source_snapshot_name: Some(entry.snapshot_name.clone()),
         });
     }
+    rendered
+}
+
+/// Appends pre-warmed direct `standard` pools for ready seeded public OCI
+/// images (from `CODEWIRE_OCI_IMAGE_CACHE_SPEC`) after the primary configured
+/// warm pools so primary pools always keep node-budget priority (#7140).
+///
+/// Propagates database errors so a transient `oci_image_cache_entries` query
+/// failure aborts the pass instead of emitting zero seeded pools and draining
+/// healthy Ready seeded OCI warm-pool Pods.
+async fn append_seeded_oci_warm_pools(
+    render_cfg: &KubernetesRenderConfig,
+    cfg: &SandboxWorkerCfg,
+    pool: &PgPool,
+    namespace: &str,
+    wanted: &WantedPools,
+    rendered: &mut Vec<RenderedDirectPool>,
+) -> anyhow::Result<()> {
+    let Some(cache_cfg) = configured_oci_cache_config() else {
+        return Ok(());
+    };
+    append_seeded_oci_warm_pools_with_config(
+        render_cfg,
+        cfg,
+        pool,
+        namespace,
+        wanted,
+        &cache_cfg.seed_images,
+        cache_cfg.warm_members,
+        rendered,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_seeded_oci_warm_pools_with_config(
+    render_cfg: &KubernetesRenderConfig,
+    cfg: &SandboxWorkerCfg,
+    pool: &PgPool,
+    namespace: &str,
+    wanted: &WantedPools,
+    seed_images: &[String],
+    warm_members: i32,
+    rendered: &mut Vec<RenderedDirectPool>,
+) -> anyhow::Result<()> {
+    if warm_members <= 0 || seed_images.is_empty() {
+        return Ok(());
+    }
+    if cfg.standard_runtime.is_none() {
+        return Ok(());
+    }
+    let Some(shape) = primary_standard_oci_warm_shape(
+        wanted
+            .pools
+            .iter()
+            .map(|entry| (entry.configured, entry.profile.as_deref())),
+        cfg.runtime_profile.trim(),
+    ) else {
+        return Ok(());
+    };
+    let entries = list_oci_cache_entries(pool, namespace)
+        .await
+        .context("list oci cache entries for seeded warm pools")?;
+    rendered.extend(render_seeded_oci_warm_pools_from_entries(
+        render_cfg,
+        cfg,
+        namespace,
+        shape,
+        seed_images,
+        warm_members,
+        &entries,
+    ));
+    Ok(())
 }
 
 /// Whether `pod` in the sandbox namespace is an active non-pool workload
@@ -1963,7 +2056,8 @@ mod tests {
                  {canonical}"
             ),
         )
-        .unwrap();
+        .unwrap()
+        .map(|sr| sr.with_arbitrary_images(true));
         let hosted_egress = HostedEgress::on(HostedEgressTemplate {
             stream_addr: "10.44.0.89:8089".into(),
             binding_addr: "10.44.0.87:8087".into(),
@@ -2236,5 +2330,239 @@ mod tests {
                 ("cw-ws-legacy-1", "uid-absent-ws", "env-absent"),
             ]
         );
+    }
+
+    #[test]
+    fn seeded_oci_warm_pools_fall_back_to_ready_prior_storage_class_during_block_cutover() {
+        use chrono::Utc;
+
+        use crate::egress::own_mode::HostedEgress;
+        use crate::sandbox::canonical_workspace_runtime_image;
+        use crate::sandbox::template::{GatewayPeer, HostedEgressTemplate, StandardRuntime};
+        use crate::sandbox::warm_pool::WorkspaceShape;
+
+        crate::egress::gateway_check::assume_verified();
+        let canonical = canonical_workspace_runtime_image();
+        let standard_runtime = StandardRuntime::parse(
+            "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            &format!(
+                "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+                 3333333333333333333333333333333333333333333333333333333333333333 \
+                 44444444444444444444444444444444 \
+                 {canonical}"
+            ),
+        )
+        .unwrap()
+        .map(|sr| sr.with_arbitrary_images(true));
+        let hosted_egress = HostedEgress::on(HostedEgressTemplate {
+            stream_addr: "10.44.0.89:8089".into(),
+            binding_addr: "10.44.0.87:8087".into(),
+            fence_revision: "4".into(),
+            gateway: GatewayPeer {
+                namespace: "gateway-proxies".into(),
+                gateway_name: "public".into(),
+                gateway_namespace: "gateway".into(),
+                port: 10443,
+            },
+            derp_tls_port: 8443,
+            gateway_addr: "10.44.0.43:443".into(),
+            derp_addr: "derp.example.invalid=10.44.0.84:8443".into(),
+            cluster_dns_ip: "10.44.0.10".into(),
+            udp_relay_peers: Vec::new(),
+            oci_mirror_addr: None,
+        });
+        let cfg = SandboxWorkerCfg {
+            runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+            workspace_storage_class: "linstor-local".into(),
+            standard_block_storage_class: "linstor-standard-block".into(),
+            standard_storage_layout: StandardStorageLayout::Block,
+            hosted_egress: hosted_egress.clone(),
+            standard_runtime,
+            ..Default::default()
+        };
+        let mut render_cfg = KubernetesRenderConfig::from(&cfg);
+        render_cfg.server_namespace = "dev".into();
+        render_cfg.workspace_binding_url = "https://binding.dev.svc.cluster.local:8443".into();
+        let shape = WorkspaceShape {
+            cpu_millicores: 2000,
+            memory_mib: 4096,
+            disk_gib: 120,
+        };
+        let seed_image = "docker.io/library/python:3.12-slim".to_owned();
+        let now = Utc::now();
+        let make_entry =
+            |cache_key: &str, storage_class: &str, state: &str, snap: &str| OciCacheEntryRow {
+                cache_key: cache_key.to_owned(),
+                namespace: "sandboxes".to_owned(),
+                canonical_image: seed_image.clone(),
+                storage_class: storage_class.to_owned(),
+                size_gib: 20,
+                snapshot_name: snap.to_owned(),
+                builder_pod_name: None,
+                builder_pvc_name: None,
+                state: state.to_owned(),
+                last_used_at: now,
+                built_at: (state == OciCacheState::Ready.as_str()).then_some(now),
+                failure_count: 0,
+                created_at: now,
+                updated_at: now,
+                refresh_state: None,
+                refresh_snapshot_name: None,
+                refresh_pod_name: None,
+                refresh_pvc_name: None,
+                refresh_started_at: None,
+                retiring_snapshot_name: None,
+            };
+
+        // Cutover in progress: linstor-standard-block is still building while
+        // linstor-local is Ready. Must fall back to linstor-local (Filesystem)
+        // instead of emitting 0 pools and draining Ready seeded OCI pods.
+        let cutover_entries = vec![
+            make_entry(
+                "1111111111111111",
+                "linstor-local",
+                "ready",
+                "cw-ocicache-1111111111111111",
+            ),
+            make_entry(
+                "2222222222222222",
+                "linstor-standard-block",
+                "building",
+                "cw-ocicache-2222222222222222",
+            ),
+        ];
+        let fallback_rendered = render_seeded_oci_warm_pools_from_entries(
+            &render_cfg,
+            &cfg,
+            "sandboxes",
+            shape,
+            std::slice::from_ref(&seed_image),
+            2,
+            &cutover_entries,
+        );
+        assert_eq!(fallback_rendered.len(), 1);
+        assert_eq!(
+            fallback_rendered[0].source_snapshot_name.as_deref(),
+            Some("cw-ocicache-1111111111111111")
+        );
+        assert_eq!(
+            fallback_rendered[0].opts.workspace_storage_class,
+            "linstor-local"
+        );
+        assert_eq!(
+            fallback_rendered[0].opts.standard_storage_layout,
+            StandardStorageLayout::Filesystem
+        );
+
+        // Once linstor-standard-block becomes Ready, prefer it with Block layout
+        // while keeping the same rollout_family for surge-before-drain.
+        let ready_entries = vec![
+            make_entry(
+                "1111111111111111",
+                "linstor-local",
+                "ready",
+                "cw-ocicache-1111111111111111",
+            ),
+            make_entry(
+                "2222222222222222",
+                "linstor-standard-block",
+                "ready",
+                "cw-ocicache-2222222222222222",
+            ),
+        ];
+        let block_rendered = render_seeded_oci_warm_pools_from_entries(
+            &render_cfg,
+            &cfg,
+            "sandboxes",
+            shape,
+            std::slice::from_ref(&seed_image),
+            2,
+            &ready_entries,
+        );
+        assert_eq!(block_rendered.len(), 1);
+        assert_eq!(
+            block_rendered[0].source_snapshot_name.as_deref(),
+            Some("cw-ocicache-2222222222222222")
+        );
+        assert_eq!(
+            block_rendered[0].opts.workspace_storage_class,
+            "linstor-standard-block"
+        );
+        assert_eq!(
+            block_rendered[0].opts.standard_storage_layout,
+            StandardStorageLayout::Block
+        );
+        assert_eq!(
+            fallback_rendered[0].rollout_family, block_rendered[0].rollout_family,
+            "fallback Filesystem and target Block seeded OCI pools must share rollout_family"
+        );
+    }
+
+    #[tokio::test]
+    async fn append_seeded_oci_warm_pools_propagates_database_error() {
+        use crate::runtime::WantedPool;
+        use crate::sandbox::canonical_workspace_runtime_image;
+        use crate::sandbox::template::StandardRuntime;
+        use crate::sandbox::warm_pool::{ConfiguredShape, WorkspaceShape};
+
+        let canonical = canonical_workspace_runtime_image();
+        let standard_runtime = StandardRuntime::parse(
+            "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            &format!(
+                "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+                 3333333333333333333333333333333333333333333333333333333333333333 \
+                 44444444444444444444444444444444 \
+                 {canonical}"
+            ),
+        )
+        .unwrap()
+        .map(|sr| sr.with_arbitrary_images(true));
+        let cfg = SandboxWorkerCfg {
+            runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+            workspace_storage_class: "linstor-local".into(),
+            standard_runtime,
+            ..Default::default()
+        };
+        let render_cfg = KubernetesRenderConfig::from(&cfg);
+        let shape = WorkspaceShape {
+            cpu_millicores: 2000,
+            memory_mib: 4096,
+            disk_gib: 120,
+        };
+        let wanted = WantedPools {
+            max_host_percent: 84,
+            image_cache_namespace: None,
+            draining: false,
+            pools: vec![WantedPool {
+                configured: ConfiguredShape { shape, members: 2 },
+                profile: Some(RUNTIME_PROFILE_STANDARD.to_owned()),
+                prewarm_browser: false,
+                allow_unpinned_images: false,
+            }],
+        };
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .expect("lazy pool");
+        pool.close().await;
+
+        let mut rendered = Vec::new();
+        let err = append_seeded_oci_warm_pools_with_config(
+            &render_cfg,
+            &cfg,
+            &pool,
+            "sandboxes",
+            &wanted,
+            &["docker.io/library/python:3.12-slim".to_owned()],
+            2,
+            &mut rendered,
+        )
+        .await
+        .expect_err("DB error listing oci_image_cache_entries must abort reconcile pass");
+        assert!(
+            format!("{err:#}").contains("list oci cache entries for seeded warm pools"),
+            "unexpected error: {err:#}"
+        );
+        assert!(rendered.is_empty());
     }
 }
