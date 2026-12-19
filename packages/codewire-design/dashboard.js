@@ -5728,9 +5728,6 @@ if (app) {
       || paneSlot.querySelector(`dialog#${CSS.escape(dialogId)}`);
     if (!(sourceDialog instanceof HTMLDialogElement)) return false;
 
-    const prevTitle = secondaryStack.length
-      ? secondaryStack[secondaryStack.length - 1].title
-      : rootPageTitle;
     const screenTitle = sourceDialog.querySelector(".cw-dialog-header h2")?.textContent?.trim() || "Details";
 
     const screen = document.createElement("div");
@@ -5743,7 +5740,7 @@ if (app) {
     back.setAttribute("data-settings-secondary-back", "");
     back.appendChild(createIcon("icon-chevron-left"));
     const backSpan = document.createElement("span");
-    backSpan.textContent = `Back to ${prevTitle}`;
+    backSpan.textContent = "Back";
     back.appendChild(backSpan);
     screen.appendChild(back);
 
@@ -5758,21 +5755,24 @@ if (app) {
     head.appendChild(row);
     screen.appendChild(head);
 
+    const convertDialogActionChild = (child) => {
+      const clone = child.cloneNode(true);
+      if (clone.querySelector?.("[data-dialog-close]") || clone.matches?.("[data-dialog-close]")) {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.className = "cw-button cw-button--outline";
+        cancelBtn.type = "button";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.setAttribute("data-settings-secondary-back", "");
+        return cancelBtn;
+      }
+      return clone;
+    };
+
     const convertDialogActions = (actionsSrc) => {
       const actions = document.createElement("div");
       actions.className = "cw-settings-modal-secondary-actions";
       Array.from(actionsSrc.children).forEach((child) => {
-        const clone = child.cloneNode(true);
-        if (clone.querySelector?.("[data-dialog-close]") || clone.matches?.("[data-dialog-close]")) {
-          const cancelBtn = document.createElement("button");
-          cancelBtn.className = "cw-button cw-button--outline";
-          cancelBtn.type = "button";
-          cancelBtn.textContent = "Cancel";
-          cancelBtn.setAttribute("data-settings-secondary-back", "");
-          actions.appendChild(cancelBtn);
-        } else {
-          actions.appendChild(clone);
-        }
+        actions.appendChild(convertDialogActionChild(child));
       });
       return actions;
     };
@@ -5780,15 +5780,25 @@ if (app) {
     const appendDialogContent = (sourceContainer, targetContainer) => {
       Array.from(sourceContainer.children).forEach((child) => {
         if (child.matches(".cw-dialog-header")) return;
-        if (child.matches(".cw-dialog-body")) {
+        if (child instanceof HTMLFormElement) {
+          const formClone = child.cloneNode(false);
+          formClone.classList.remove("cw-dialog-body");
+          delete formClone.dataset.tsCreateWired;
+          if (formClone.classList.contains("cw-dialog-actions")) {
+            formClone.classList.remove("cw-dialog-actions");
+            formClone.classList.add("cw-settings-modal-secondary-actions");
+            Array.from(child.children).forEach((actionChild) => {
+              formClone.appendChild(convertDialogActionChild(actionChild));
+            });
+          } else {
+            appendDialogContent(child, formClone);
+          }
+          targetContainer.appendChild(formClone);
+        } else if (child.matches(".cw-dialog-body")) {
           const bodyClone = child.cloneNode(true);
           while (bodyClone.firstChild) targetContainer.appendChild(bodyClone.firstChild);
         } else if (child.matches(".cw-dialog-actions")) {
           targetContainer.appendChild(convertDialogActions(child));
-        } else if (child instanceof HTMLFormElement) {
-          const formClone = child.cloneNode(false);
-          appendDialogContent(child, formClone);
-          targetContainer.appendChild(formClone);
         } else {
           targetContainer.appendChild(child.cloneNode(true));
         }
@@ -5797,8 +5807,21 @@ if (app) {
 
     appendDialogContent(sourceDialog, screen);
 
+    // Avoid id collisions with any hidden form on the page behind the modal so
+    // external submit buttons (`form="..."`) always submit the modal's form.
+    screen.querySelectorAll("form[id]").forEach((form) => {
+      const oldId = form.id;
+      if (!oldId || !document.getElementById(oldId)) return;
+      const scopedId = `cw-settings-modal-${oldId}`;
+      form.id = scopedId;
+      screen.querySelectorAll(`[form="${CSS.escape(oldId)}"]`).forEach((ctrl) => {
+        ctrl.setAttribute("form", scopedId);
+      });
+    });
+
     secondaryStack.push({ id: dialogId, title: screenTitle, node: screen });
     paneSlot.replaceChildren(screen);
+    screen.dispatchEvent(new CustomEvent("htmx:afterSwap", { bubbles: true }));
     paneSlot.scrollTop = 0;
     paneSlot.focus({ preventScroll: true });
     announce(screenTitle);

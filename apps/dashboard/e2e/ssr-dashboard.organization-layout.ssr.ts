@@ -520,3 +520,112 @@ test("settings modal secondary screen preserves wrapping form and hidden inputs 
   expect(params.get("user_id")).toBe("member-2");
   expect(params.get("role")).toBe("admin");
 });
+
+test("settings modal secondary screen preserves form.cw-dialog-body, external submit buttons, and uniform Back link", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const secretsRes = await page.request.get(`${origin}/reference/fixtures/project-secrets-bound.html`);
+  const secretsHtml = (await secretsRes.text()).replace(
+    'action="/example-org/secrets/myapp/_actions/set"',
+    'action="/example-org/secrets/organization/_actions/set"',
+  );
+  const policiesRes = await page.request.get(`${origin}/reference/fixtures/network-policies.html`);
+  const policiesHtml = (await policiesRes.text()).replace(
+    'action="#"',
+    'action="/example-org/network-policies/_actions/create"',
+  );
+  const tailscaleRes = await page.request.get(`${origin}/reference/fixtures/tailscale-connections.html`);
+  const tailscaleHtml = (await tailscaleRes.text()).replace(
+    'action="#"',
+    'action="/example-org/tailscale/_actions/create"',
+  );
+  const submitted: { url: string; body: string }[] = [];
+  await page.route("**/example-org/secrets/organization/_actions/set", async (route) => {
+    const entry = { url: route.request().url(), body: route.request().postData() || "" };
+    await route.fulfill({ status: 200, contentType: "text/html", body: secretsHtml });
+    submitted.push(entry);
+  });
+  await page.route("**/example-org/network-policies/_actions/create", async (route) => {
+    const entry = { url: route.request().url(), body: route.request().postData() || "" };
+    await route.fulfill({ status: 200, contentType: "text/html", body: policiesHtml });
+    submitted.push(entry);
+  });
+  await page.route("**/example-org/tailscale/_actions/create", async (route) => {
+    const entry = { url: route.request().url(), body: route.request().postData() || "" };
+    await route.fulfill({ status: 200, contentType: "text/html", body: tailscaleHtml });
+    submitted.push(entry);
+  });
+  await page.route("**/network-policies.html", async (route) => {
+    await route.fulfill({ status: 200, contentType: "text/html", body: policiesHtml });
+  });
+  await page.route("**/tailscale-connections.html", async (route) => {
+    await route.fulfill({ status: 200, contentType: "text/html", body: tailscaleHtml });
+  });
+  await page.route("**/{settings/**,settings-account.html}", async (route) => {
+    await route.fulfill({ status: 200, contentType: "text/html", body: secretsHtml });
+  });
+  await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
+
+  await page.keyboard.press("Control+Shift+,");
+  const modal = page.locator("dialog[data-settings-modal]");
+  await expect(modal).toBeVisible();
+
+  // Organization secrets: <form class="cw-dialog-body cw-form" id="add-secret-form">
+  // + external <button type="submit" form="add-secret-form">Save secret</button>.
+  await modal.getByRole("button", { name: "Add secret", exact: true }).click();
+  const secretScreen = modal.locator("[data-settings-secondary-screen='add-secret']");
+  await expect(secretScreen).toBeVisible();
+  await expect(secretScreen.locator("form")).toHaveCount(1);
+
+  const backBtn = secretScreen.locator("[data-settings-secondary-back]").first();
+  await expect(backBtn).toHaveText("Back");
+  const backStyle = await backBtn.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { bg: cs.backgroundColor, borderWidth: cs.borderTopWidth, paddingLeft: cs.paddingLeft };
+  });
+  expect(backStyle.bg).toBe("rgba(0, 0, 0, 0)");
+  expect(backStyle.borderWidth).toBe("0px");
+  expect(backStyle.paddingLeft).toBe("0px");
+
+  await secretScreen.getByLabel("Key", { exact: true }).fill("ORG_API_KEY");
+  await secretScreen.getByLabel("Value", { exact: true }).fill("synthetic-org-secret-value");
+  await secretScreen.getByRole("button", { name: "Save secret", exact: true }).click();
+  await expect.poll(() => submitted.length).toBe(1);
+  await expect(modal.locator("[data-settings-secondary-screen]")).toHaveCount(0);
+  const secretParams = new URLSearchParams(submitted[0].body);
+  expect(secretParams.get("_csrf")).toBe("design-fixture-only");
+  expect(secretParams.get("mode")).toBe("add");
+  expect(secretParams.get("key")).toBe("ORG_API_KEY");
+  expect(secretParams.get("value")).toBe("synthetic-org-secret-value");
+
+  // Network policies: <form class="cw-dialog-body cw-form" id="create-network-policy-form">
+  // + external <button type="submit" form="create-network-policy-form">Create policy</button>.
+  await modal.locator(".cw-context-nav").getByRole("link", { name: "Network policies", exact: true }).click();
+  await modal.getByRole("button", { name: "Create policy", exact: true }).click();
+  const policyScreen = modal.locator("[data-settings-secondary-screen='create-network-policy']");
+  await expect(policyScreen).toBeVisible();
+  await expect(policyScreen.locator("form")).toHaveCount(1);
+  await expect(policyScreen.locator("[data-settings-secondary-back]").first()).toHaveText("Back");
+  await policyScreen.getByLabel("Name", { exact: true }).fill("ci-egress");
+  await policyScreen.getByRole("button", { name: "Create policy", exact: true }).click();
+  await expect.poll(() => submitted.length).toBe(2);
+  const policyParams = new URLSearchParams(submitted[1].body);
+  expect(policyParams.get("_csrf")).toBe("design-fixture-only");
+  expect(policyParams.get("name")).toBe("ci-egress");
+
+  // Tailscale connections: <form class="cw-dialog-body cw-form" id="add-tailscale-connection-form">
+  // + external <button type="submit" form="add-tailscale-connection-form">Add connection</button>.
+  await modal.locator(".cw-context-nav").getByRole("link", { name: "Tailscale", exact: true }).click();
+  await modal.getByRole("button", { name: "Add connection", exact: true }).click();
+  const tsScreen = modal.locator("[data-settings-secondary-screen='add-tailscale-connection']");
+  await expect(tsScreen).toBeVisible();
+  await expect(tsScreen.locator("form")).toHaveCount(1);
+  await expect(tsScreen.locator("[data-settings-secondary-back]").first()).toHaveText("Back");
+  await tsScreen.getByLabel("Name", { exact: true }).fill("corp-tailnet");
+  await tsScreen.getByRole("button", { name: "Add connection", exact: true }).click();
+  await expect.poll(() => submitted.length).toBe(3);
+  const tsParams = new URLSearchParams(submitted[2].body);
+  expect(tsParams.get("_csrf")).toBe("design-fixture-only");
+  expect(tsParams.get("name")).toBe("corp-tailnet");
+  expect(tsParams.get("provider")).toBe("tailscale");
+});
