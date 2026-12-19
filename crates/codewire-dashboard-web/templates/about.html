@@ -79,7 +79,7 @@
       <h2 id="about-architecture">Why microVMs and strict boundaries</h2>
       <div class="clause-body">
         <p>Autonomous coding agents run arbitrary shell commands, install packages, and start Docker services. Containers share the host kernel; Codewire gives every sandbox a dedicated Linux kernel with hardware virtualization, per-sandbox egress allowlists, and an external credential proxy that keeps provider tokens outside the guest VM.</p>
-        <p>The same <code>cw</code> command-line tool, <code>codewire.yaml</code> project format, <a href="/docs/reference/sdks">SDKs</a>, and <a href="/docs/reference/mcp">hosted MCP server</a> target both free local microVMs (<code>cw create --local</code>) and Codewire Cloud.</p>
+        <p>The same <code>cw</code> command-line tool and <code>codewire.yaml</code> project format target both free local microVMs (<code>cw create --local</code>) and Codewire Cloud, alongside <a href="/docs/reference/sdks">SDKs</a> and a <a href="/docs/reference/mcp">hosted MCP server</a> for cloud sandboxes.</p>
       </div>
     </section>
 

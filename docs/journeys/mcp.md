@@ -6,17 +6,17 @@ in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-12-13. Live Dev walk on `a5ebe02bfc0a` (including `#7703` / `5fba48f9f8`) with `@modelcontextprotocol/sdk` `StreamableHTTPClientTransport`, plus unauthenticated Production discovery/401 probe (`v0.4.85`, `7ed7d12a68`). Real-server `create_sandbox` (and `source_snapshot_id` fork) is currently blocked by a live bug (`project_spec is required` from `crates/codewire-mcp/src/tools/sandbox.rs`); authenticated Production smoke awaits an operator OpenBao session.
+Updated 2026-12-19. Live Dev walk on `1f042b5783ae` (including `#7798` `project_spec` fix) verified end-to-end discovery, Streamable HTTP protocol negotiation, all 19 Draft-07 tool schemas, resources/templates, `create_sandbox` (0.3s to `running`), file read/write/list + 256 KiB truncation, `exec_command` + 64 KiB truncation, durable sessions, idempotent `expose_port`, `get_sandbox_logs`, `control_sandbox` stop/start, `list_snapshots`, and `delete_sandbox`. `create_snapshot` remained `capturing` past 120s on Dev (cleaned up afterwards), leaving `create_sandbox(source_snapshot_id)` fork, external HTTPS CIMD happy-path, and authenticated Production smoke remaining.
 
 | ID | Dev | Production |
 | --- | --- | --- |
-| `mcp-discovery-and-auth` | observed 2026-12-13 (`a5ebe02bfc0a`, `#7408`) | partly observed 2026-12-13 (`v0.4.85`: metadata + unauth 401; authenticated calls await operator smoke session) |
+| `mcp-discovery-and-auth` | observed 2026-12-19 (`1f042b5783ae`; previously `a5ebe02bfc0a`, `#7408`) | partly observed 2026-12-13 (`v0.4.85`: metadata + unauth 401; authenticated calls await operator smoke session) |
 | `mcp-oauth-cimd-and-dcr` | partly observed 2026-12-13 (`a5ebe02bfc0a`: DCR, interactive consent, CSRF/Sec-Fetch-Site 403, approve+PKCE+`/mcp`, non-openid `codewire.api`+deny, `invalid_target`, CIMD SSRF loopback refusal; external HTTPS CIMD happy-path not yet walked) | not yet observed |
-| `mcp-sandbox-lifecycle` | partly observed 2026-12-13 (`a5ebe02bfc0a`: `get_sandbox`, label-filtered `list_sandboxes`, `control_sandbox` stop/start, `delete_sandbox` passed; `create_sandbox` blocked by live `project_spec is required` bug) | not yet observed |
-| `mcp-exec-and-files` | observed 2026-12-13 (`a5ebe02bfc0a`, `#7408`) | not yet observed |
-| `mcp-sessions` | observed 2026-12-13 (`a5ebe02bfc0a`, `#7408`) | not yet observed |
-| `mcp-snapshots-ports-logs` | partly observed 2026-12-13 (`a5ebe02bfc0a`: idempotent `expose_port`, `get_sandbox_logs`, `list_snapshots` passed; `create_snapshot` ended `capture_failed` on Dev and `create_sandbox(source_snapshot_id)` hit `project_spec is required`) | not yet observed |
-| `mcp-permissions-and-bounds` | observed 2026-12-13 (`a5ebe02bfc0a`, `#7408`: `--no-permissions` API key RBAC refusals, >256 KiB `read_file` 262,144-byte cap with `truncated: true`, zero bearer leakage) | not yet observed |
+| `mcp-sandbox-lifecycle` | observed 2026-12-19 (`1f042b5783ae`, `#7798`: `create_sandbox` reached `running` in 0.3s; `get_sandbox`, label-filtered `list_sandboxes`, `control_sandbox` stop/start, `delete_sandbox` all passed) | not yet observed |
+| `mcp-exec-and-files` | observed 2026-12-19 (`1f042b5783ae`; previously `a5ebe02bfc0a`, `#7408`) | not yet observed |
+| `mcp-sessions` | observed 2026-12-19 (`1f042b5783ae`; previously `a5ebe02bfc0a`, `#7408`) | not yet observed |
+| `mcp-snapshots-ports-logs` | partly observed 2026-12-19 (`1f042b5783ae`: idempotent `expose_port`, `get_sandbox_logs`, `list_snapshots` passed; `create_snapshot` remained `capturing` after 120s on Dev, leaving `source_snapshot_id` fork not yet observed) | not yet observed |
+| `mcp-permissions-and-bounds` | observed 2026-12-13 (`a5ebe02bfc0a`, `#7408`: `--no-permissions` API key RBAC refusals, >256 KiB `read_file` 262,144-byte cap with `truncated: true`, zero bearer leakage; `read_file` cap re-verified 2026-12-19) | not yet observed |
 
 ## Before the walk
 
@@ -107,6 +107,7 @@ Updated 2026-12-13. Live Dev walk on `a5ebe02bfc0a` (including `#7703` / `5fba48
   summary; the Sandbox reaches `running`, appears in `list_sandboxes`, stops
   and starts cleanly, and is deleted afterwards.
 - **Observed:**
+  - Dev 2026-12-19 (`https://codewire-dev.sh`, `1f042b5783ae`, Dev smoke identity, after `#7798`): `create_sandbox` (`wait_ready: true`, with `labels`) succeeded and reached `running` in 0.3s; `get_sandbox`, `resources/read` (`codewire://sandboxes/{sandbox_id}`), label-filtered `list_sandboxes`, `control_sandbox` (`stop` -> `stopped`, `start` -> `running`), and `delete_sandbox` all succeeded and left 0 live scratch Sandboxes.
   - Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, Dev smoke identity, `#7408`): `create_sandbox` failed live with `project_spec is required` because `crates/codewire-mcp/src/tools/sandbox.rs` omits `project_spec` in `CreateEnvironmentRequest`. Against a scratch Sandbox created with a default `project_spec`, MCP `get_sandbox`, label-filtered `list_sandboxes`, `control_sandbox` (`stop` -> `stopped`, `start` -> `running`), and `delete_sandbox` all succeeded and left 0 live scratch Sandboxes.
 
 ## `mcp-exec-and-files`: exec, read, write, and list files
@@ -150,6 +151,7 @@ Updated 2026-12-13. Live Dev walk on `a5ebe02bfc0a` (including `#7703` / `5fba48
   `preview_url`; `get_sandbox_logs` returns bounded log lines; the snapshot is
   listed and forks into a running Sandbox.
 - **Observed:**
+  - Dev 2026-12-19 (`https://codewire-dev.sh`, `1f042b5783ae`, Dev smoke identity): `expose_port(8080)` returned the same `preview_url` idempotently across two calls; `get_sandbox_logs(max_lines: 20)` returned bounded logs; `create_snapshot` returned a `snapshot_id` visible in `list_snapshots` but remained `capturing` after 120s on Dev and was deleted afterwards, so `create_sandbox(source_snapshot_id=...)` remains not yet observed.
   - Dev 2026-12-13 (`https://codewire-dev.sh`, `a5ebe02bfc0a`, Dev smoke identity, `#7408`): `expose_port(8080)` returned the same `preview_url` idempotently across two calls; `get_sandbox_logs(max_lines: 20)` returned 20 bounded lines; `create_snapshot` returned a `snapshot_id` visible in `list_snapshots` (ended `state: failed`, `failure_code: capture_failed` on Dev and was deleted); `create_sandbox(source_snapshot_id=...)` hit the same `project_spec is required` bug as plain `create_sandbox`.
 
 ## `mcp-permissions-and-bounds`: RBAC, API key permissions, and safety bounds

@@ -250,6 +250,24 @@ async fn initialize_tools_list_and_streamable_http_verbs() {
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
+
+    let list_sandboxes_tool = tools
+        .iter()
+        .find(|t| t["name"] == "list_sandboxes")
+        .expect("list_sandboxes tool");
+    let props = list_sandboxes_tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("list_sandboxes properties");
+    assert!(props.contains_key("labels"));
+    assert!(props.contains_key("include_destroyed"));
+    assert!(!props.contains_key("state"));
+    assert!(
+        !list_sandboxes_tool["description"]
+            .as_str()
+            .expect("description")
+            .contains("by state"),
+        "list_sandboxes description should not advertise unsupported state filter"
+    );
 }
 
 #[tokio::test]

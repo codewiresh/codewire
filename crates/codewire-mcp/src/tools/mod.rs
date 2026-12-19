@@ -48,7 +48,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "list_sandboxes",
-            description: "List cloud Sandboxes in the organization, optionally filtered by state or labels.",
+            description: "List cloud Sandboxes in the organization, optionally filtered by labels.",
             input_schema: schema_for::<sandbox::ListSandboxesArgs>(),
             annotations: Some(ToolAnnotations::READ_ONLY),
         },
