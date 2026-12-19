@@ -49,16 +49,35 @@ fn build_ipv4_l4_frame(
     src_port: u16,
     dst_port: u16,
 ) -> Vec<u8> {
-    let mut ipv4 = vec![0_u8; 28];
-    ipv4[0] = 0x45; // IPv4, IHL=5 (20 bytes)
-    ipv4[2..4].copy_from_slice(&28_u16.to_be_bytes());
+    build_ipv4_l4_frame_with_opts(
+        src_ip, dst_ip, proto, src_port, dst_port, 0x45, 0x4000, 0x10,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ipv4_l4_frame_with_opts(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    proto: u8,
+    src_port: u16,
+    dst_port: u16,
+    version_ihl: u8,
+    flags_frag_be: u16,
+    tcp_flags: u8,
+) -> Vec<u8> {
+    let mut ipv4 = vec![0_u8; 40];
+    ipv4[0] = version_ihl;
+    ipv4[2..4].copy_from_slice(&40_u16.to_be_bytes());
+    ipv4[6..8].copy_from_slice(&flags_frag_be.to_be_bytes());
     ipv4[8] = 64; // TTL
     ipv4[9] = proto;
     ipv4[12..16].copy_from_slice(&src_ip.octets());
     ipv4[16..20].copy_from_slice(&dst_ip.octets());
-    // L4 ports (TCP/UDP)
+    // L4 ports (TCP/UDP) + full 20-byte TCP header (flags at byte 33 of IPv4 = frame offset 47)
     ipv4[20..22].copy_from_slice(&src_port.to_be_bytes());
     ipv4[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    ipv4[32] = 0x50; // TCP data offset = 5 (20 bytes)
+    ipv4[33] = tcp_flags;
     build_eth_frame(0x0800, &ipv4)
 }
 
@@ -457,4 +476,103 @@ fn linux_kernel_bpf_verifier_accepts_compiled_tap_program_when_cap_bpf_permitted
     let prog_fd = load_sched_cls_program(&compiled.instructions, "cw_tap_iso")
         .expect("Linux BPF verifier must accept compiled TAP isolation bytecode");
     assert!(prog_fd.as_raw_fd() >= 0);
+}
+
+#[test]
+fn m4_p0_4_blocks_ipv4_fragmentation_bad_version_and_guest_syn_on_gateway_return_ports() {
+    let (enforcer, _metrics, _sink) = setup_enforcer();
+
+    // 1. Non-initial IPv4 fragment (frag_offset = 1) spoofing egress_proxy_port
+    //    at offset 34..38 MUST be dropped as MalformedPacket.
+    let non_initial_frag = build_ipv4_l4_frame_with_opts(
+        GUEST_IP,
+        DEFAULT_EGRESS_PROXY_IP,
+        6,
+        40_000,
+        DEFAULT_EGRESS_PROXY_PORT,
+        0x45,
+        0x0001, // frag_offset = 1
+        0x10,
+    );
+    let (act, reason) = enforcer
+        .evaluate_ingress_frame("vm-alpha", &non_initial_frag)
+        .unwrap();
+    assert_eq!(act, TC_ACT_SHOT);
+    assert_eq!(reason, Some(TapDropReason::MalformedPacket));
+
+    // 2. First IPv4 fragment (MF = 1) targeting cw-egress MUST be dropped.
+    let mf_frag = build_ipv4_l4_frame_with_opts(
+        GUEST_IP,
+        DEFAULT_EGRESS_PROXY_IP,
+        6,
+        40_000,
+        DEFAULT_EGRESS_PROXY_PORT,
+        0x45,
+        0x2000, // MF bit set
+        0x02,
+    );
+    let (act, reason) = enforcer
+        .evaluate_ingress_frame("vm-alpha", &mf_frag)
+        .unwrap();
+    assert_eq!(act, TC_ACT_SHOT);
+    assert_eq!(reason, Some(TapDropReason::MalformedPacket));
+
+    // 3. Invalid IPv4 version nibble (version = 6 inside 0x0800 frame) MUST be dropped.
+    let bad_ver = build_ipv4_l4_frame_with_opts(
+        GUEST_IP,
+        DEFAULT_EGRESS_PROXY_IP,
+        6,
+        40_000,
+        DEFAULT_EGRESS_PROXY_PORT,
+        0x65, // version 6, IHL 5
+        0x4000,
+        0x10,
+    );
+    let (act, reason) = enforcer
+        .evaluate_ingress_frame("vm-alpha", &bad_ver)
+        .unwrap();
+    assert_eq!(act, TC_ACT_SHOT);
+    assert_eq!(reason, Some(TapDropReason::MalformedPacket));
+
+    // 4. Guest-initiated TCP SYN from port 7777 or 2222 to arbitrary port on
+    //    gateway_return_ip MUST be dropped (cannot initiate new connections).
+    for src_port in [GUEST_DAEMON_PORT, GUEST_SSH_PORT] {
+        for forbidden_flags in [0x02_u8, 0x12_u8, 0x00_u8] {
+            let syn_attempt = build_ipv4_l4_frame_with_opts(
+                GUEST_IP,
+                DEFAULT_EGRESS_PROXY_IP,
+                6,
+                src_port,
+                9443,
+                0x45,
+                0x4000,
+                forbidden_flags,
+            );
+            let (act, reason) = enforcer
+                .evaluate_ingress_frame("vm-alpha", &syn_attempt)
+                .unwrap();
+            assert_eq!(
+                act, TC_ACT_SHOT,
+                "src_port={src_port} flags=0x{forbidden_flags:02x} must be dropped"
+            );
+            assert_eq!(reason, Some(TapDropReason::CrossTenantVmBlocked));
+        }
+
+        // Established return ACK (ACK=1, SYN=0) remains allowed.
+        let ack_reply = build_ipv4_l4_frame_with_opts(
+            GUEST_IP,
+            DEFAULT_EGRESS_PROXY_IP,
+            6,
+            src_port,
+            55_123,
+            0x45,
+            0x4000,
+            0x10,
+        );
+        let (act, reason) = enforcer
+            .evaluate_ingress_frame("vm-alpha", &ack_reply)
+            .unwrap();
+        assert_eq!(act, TC_ACT_OK);
+        assert_eq!(reason, None);
+    }
 }

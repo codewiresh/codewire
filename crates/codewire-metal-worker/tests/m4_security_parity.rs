@@ -1038,6 +1038,7 @@ fn m4_uid_pool_and_ch_args_enforce_unprivileged_confined_vmm_guardrails() {
         kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
         disk_path: PathBuf::from("/dev/vg0/sandbox-m4-conf"),
         snapshot_dir: Some(PathBuf::from("/var/lib/cw-metal-worker/golden/std-v1")),
+        netns_path: None,
     };
 
     for mode in [
@@ -1391,6 +1392,7 @@ async fn m4_noisy_neighbor_bounds_reject_unbounded_cgroups_disk_limits_and_capac
         kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
         disk_path: PathBuf::from("/dev/vg0/sandbox-m4-nn"),
         snapshot_dir: None,
+        netns_path: None,
     };
     let built = CloudHypervisorArgs::build_with_io_limits(
         Path::new("/usr/bin/cloud-hypervisor"),
@@ -1692,4 +1694,164 @@ async fn m4_auth_middleware_fails_closed_across_all_protected_routes_and_credent
             );
         }
     }
+}
+
+// ============================================================================
+// 6. M4 P0-1, P0-2, P0-7 regression proofs: netns fail-closed, env scrubbing,
+//    and UID slot quarantine on failed cgroup teardown
+// ============================================================================
+
+#[tokio::test]
+async fn m4_p0_2_cloud_hypervisor_backend_fails_closed_without_valid_netns() {
+    use codewire_metal_worker::vmm::{CloudHypervisorBackend, VmmBackend};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vm_dir = tmp.path().join("vm-netns-test");
+    fs::create_dir_all(&vm_dir).expect("mkdir");
+    let kernel = tmp.path().join("vmlinux");
+    fs::write(&kernel, b"kernel").expect("write kernel");
+    let disk = vm_dir.join("disk.raw");
+    fs::write(&disk, b"disk").expect("write disk");
+
+    let backend = CloudHypervisorBackend::new(PathBuf::from("/usr/bin/cloud-hypervisor"));
+
+    // Missing netns_path must fail closed before spawning any child process.
+    let spec_missing = VmmLaunchSpec {
+        vm_id: "sandbox-netns-missing".into(),
+        vm_state_dir: vm_dir.clone(),
+        uid_slot: UidSlot {
+            slot_index: 0,
+            uid: DEFAULT_UID_BASE,
+            gid: DEFAULT_UID_BASE,
+        },
+        resources: VmResources {
+            vcpus: 1,
+            memory_mib: 512,
+            disk_gib: 10,
+        },
+        launch_mode: LaunchMode::ColdBoot,
+        kernel_path: kernel.clone(),
+        disk_path: disk.clone(),
+        snapshot_dir: None,
+        netns_path: None,
+    };
+    let err = backend
+        .launch(&spec_missing)
+        .await
+        .expect_err("missing netns_path must fail closed");
+    assert!(
+        err.to_string().contains("netns_path"),
+        "unexpected error: {err}"
+    );
+
+    // Non-existent netns_path must also fail closed before fork.
+    let mut spec_bad_path = spec_missing;
+    spec_bad_path.netns_path = Some(tmp.path().join("does-not-exist-netns"));
+    let err = backend
+        .launch(&spec_bad_path)
+        .await
+        .expect_err("non-existent netns_path must fail closed");
+    assert!(
+        err.to_string().contains("open per-VM netns"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn m4_p0_7_failed_cgroup_destroy_quarantines_uid_slot_instead_of_recycling() {
+    use codewire_metal_worker::cgroup::CgroupHandle;
+
+    #[derive(Default)]
+    struct FailingDestroyCgroupManager;
+
+    impl CgroupManager for FailingDestroyCgroupManager {
+        fn create(&self, vm_id: &str, resources: VmResources) -> Result<CgroupHandle, WorkerError> {
+            Ok(CgroupHandle {
+                path: PathBuf::from(format!("/sys/fs/cgroup/cw-metal-worker.slice/vm-{vm_id}")),
+                cpu_quota_us: u64::from(resources.vcpus) * DEFAULT_CPU_PERIOD_US,
+                cpu_period_us: DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB)
+                    * 1024
+                    * 1024,
+                pids_max: DEFAULT_VMM_PIDS_MAX,
+            })
+        }
+
+        fn attach_pid(&self, _handle: &CgroupHandle, _pid: u32) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        fn destroy(&self, handle: &CgroupHandle) -> Result<(), WorkerError> {
+            Err(WorkerError::Cgroup(format!(
+                "simulated EBUSY lingering process in {}",
+                handle.path.display()
+            )))
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = WorkerConfig {
+        node_name: "metal-quarantine-node".into(),
+        state_root: tmp.path().to_path_buf(),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root: tmp.path().join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 32_768,
+        max_vms: 2,
+        uid_base: DEFAULT_UID_BASE,
+    };
+    let manager = MetalVmManager::new_with_epoch_verifier(
+        cfg,
+        Arc::new(FailingDestroyCgroupManager),
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::new(InProcessVmmBackend::new()),
+        None,
+    )
+    .expect("init manager");
+
+    let vm_a = manager
+        .create_vm(sample_create_request(
+            "vm-quarantine-a",
+            "org-a",
+            Ipv4Addr::new(100, 96, 1, 1),
+        ))
+        .await
+        .expect("create vm-a");
+    assert_eq!(vm_a.uid, DEFAULT_UID_BASE);
+
+    // Destroy triggers FailingDestroyCgroupManager -> UID slot MUST be quarantined.
+    manager
+        .destroy_vm("vm-quarantine-a")
+        .await
+        .expect("destroy vm-a");
+    assert_eq!(manager.quarantined_uid_count(), 1);
+
+    // Next tenant VM MUST receive a fresh UID, never vm-a's quarantined UID.
+    let vm_b = manager
+        .create_vm(sample_create_request(
+            "vm-quarantine-b",
+            "org-b",
+            Ipv4Addr::new(100, 96, 1, 2),
+        ))
+        .await
+        .expect("create vm-b");
+    assert_ne!(vm_b.uid, vm_a.uid);
+    assert_eq!(vm_b.uid, DEFAULT_UID_BASE + 1);
+
+    // Destroying vm-b quarantines the second slot; pool is now exhausted rather
+    // than ever recycling a quarantined UID.
+    manager
+        .destroy_vm("vm-quarantine-b")
+        .await
+        .expect("destroy vm-b");
+    assert_eq!(manager.quarantined_uid_count(), 2);
+    let err = manager
+        .create_vm(sample_create_request(
+            "vm-quarantine-c",
+            "org-c",
+            Ipv4Addr::new(100, 96, 1, 3),
+        ))
+        .await
+        .expect_err("quarantined slots must never be reused");
+    assert!(matches!(err, WorkerError::UidPoolExhausted));
 }

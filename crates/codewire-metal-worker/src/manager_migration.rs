@@ -345,12 +345,29 @@ impl MetalVmManager {
         // Permanently fence this epoch on the source node BEFORE returning
         // the fence receipt so source cannot replay or attest post-cutover.
         self.tap_ebpf.detach_vm(vm_id);
-        // Best-effort cgroup/netns/state-dir cleanup on source teardown.
-        let _ = self.cgroups.destroy(&managed.cgroup);
+        // Verify cgroup teardown before releasing the UID/GID slot; quarantine
+        // on failure so no surviving process can collide with a future tenant.
+        let cgroup_destroyed = match self.cgroups.destroy(&managed.cgroup) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::error!(
+                    vm_id = %vm_id,
+                    uid = managed.uid_slot.uid,
+                    cgroup = %managed.cgroup.path.display(),
+                    error = %err,
+                    "cgroup teardown failed during quiesce_and_fence; quarantining UID slot"
+                );
+                false
+            }
+        };
         let _ = self.netns.destroy(&managed.netns);
         managed.credentials.wipe();
         let _ = fs::remove_dir_all(&managed.vm_state_dir);
-        self.uid_pool.release(managed.uid_slot);
+        if cgroup_destroyed {
+            self.uid_pool.release(managed.uid_slot);
+        } else {
+            self.uid_pool.quarantine(managed.uid_slot);
+        }
         self.release_capacity(
             managed.record.resources.vcpus,
             managed.record.resources.memory_mib,

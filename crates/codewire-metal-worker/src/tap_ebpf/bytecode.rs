@@ -202,6 +202,19 @@ pub fn compile_tap_ingress_program(
     b.emit(BpfInsn::new(BPF_ALU64_IMM_ADD, R1, 0, 0, 34));
     let j_short_ipv4 = b.emit_jump_placeholder(BPF_JMP_JGT_REG, R1, R7, 0);
 
+    // Verify IPv4 version nibble == 4 (`(frame[14] & 0xF0) == 0x40`).
+    b.emit(BpfInsn::new(BPF_LDX_MEM_B, R1, R6, 14, 0));
+    b.emit(BpfInsn::new(BPF_ALU32_IMM_AND, R1, 0, 0, 0xf0));
+    let j_bad_ipv4_ver = b.emit_jump_placeholder(BPF_JMP32_JNE_IMM, R1, 0, 0x40);
+
+    // Drop all IPv4 fragments (MF bit `0x20` or non-zero 13-bit fragment offset
+    // in big-endian bytes 20..22) fail-closed so fragmented payloads cannot
+    // spoof L4 ports at offset 34..38.
+    let frag_mask_wire = i32::from(u16::from_ne_bytes([0x3f, 0xff]));
+    b.emit(BpfInsn::new(BPF_LDX_MEM_H, R1, R6, 20, 0));
+    b.emit(BpfInsn::new(BPF_ALU32_IMM_AND, R1, 0, 0, frag_mask_wire));
+    let j_ipv4_frag = b.emit_jump_placeholder(BPF_JMP32_JNE_IMM, R1, 0, 0);
+
     // Load IPv4 proto (offset 23), src_ip (offset 26), dst_ip (offset 30).
     b.emit(BpfInsn::new(BPF_LDX_MEM_B, R1, R6, 23, 0));
     b.emit(BpfInsn::new(BPF_STX_MEM_B, R10, R1, STACK_PROTO_OFF, 0));
@@ -250,8 +263,12 @@ pub fn compile_tap_ingress_program(
     b.patch_jump(j_not_egress_ip, lbl_after_egress_allow);
     b.patch_jump(j_not_egress_tcp, lbl_after_egress_allow);
 
-    // Explicit allowlist #2 (optional): return TCP traffic from guest daemon
-    // (7777) or SSH (2222) back to the node-local gateway IP.
+    // Explicit allowlist #2 (optional): established return TCP traffic from
+    // guest daemon (7777) or SSH (2222) back to the node-local gateway IP.
+    // Requires a full 20-byte TCP header (`data + 54 <= data_end`) with ACK
+    // set and SYN clear (`(tcp_flags & 0x12) == 0x10`) so a guest cannot
+    // initiate new TCP SYN connections from port 7777/2222 to arbitrary ports
+    // on `gateway_return_ip`.
     let mut j_allow_daemon = None;
     let mut j_allow_ssh = None;
     if let Some(gw_ip) = policy.gateway_return_ip {
@@ -259,6 +276,14 @@ pub fn compile_tap_ingress_program(
         let j_not_gw = b.emit_jump_placeholder(BPF_JMP32_JNE_IMM, R9, 0, gw_wire);
         b.emit(BpfInsn::new(BPF_LDX_MEM_B, R1, R10, STACK_PROTO_OFF, 0));
         let j_not_gw_tcp = b.emit_jump_placeholder(BPF_JMP32_JNE_IMM, R1, 0, 6);
+        // Bounds-check full Ethernet (14) + IPv4 (20) + TCP (20) = 54 bytes
+        // before loading TCP flags at offset 47.
+        b.emit(BpfInsn::new(BPF_ALU64_REG_MOV, R2, R6, 0, 0));
+        b.emit(BpfInsn::new(BPF_ALU64_IMM_ADD, R2, 0, 0, 54));
+        let j_not_gw_tcp_len = b.emit_jump_placeholder(BPF_JMP_JGT_REG, R2, R7, 0);
+        b.emit(BpfInsn::new(BPF_LDX_MEM_B, R1, R6, 47, 0));
+        b.emit(BpfInsn::new(BPF_ALU32_IMM_AND, R1, 0, 0, 0x12));
+        let j_not_gw_established = b.emit_jump_placeholder(BPF_JMP32_JNE_IMM, R1, 0, 0x10);
         b.emit(BpfInsn::new(BPF_LDX_MEM_H, R1, R10, STACK_SRC_PORT_OFF, 0));
         j_allow_daemon = Some(b.emit_jump_placeholder(
             BPF_JMP32_JEQ_IMM,
@@ -275,6 +300,8 @@ pub fn compile_tap_ingress_program(
         let lbl_after_gw = b.pos();
         b.patch_jump(j_not_gw, lbl_after_gw);
         b.patch_jump(j_not_gw_tcp, lbl_after_gw);
+        b.patch_jump(j_not_gw_tcp_len, lbl_after_gw);
+        b.patch_jump(j_not_gw_established, lbl_after_gw);
     }
 
     // Blocked destination checks (Cilium parity — fail-closed lateral movement):
@@ -360,7 +387,10 @@ pub fn compile_tap_ingress_program(
         jumps_to_drop_epilogue.push(b.emit_jump_placeholder(BPF_JMP_JA, 0, 0, 0));
     };
 
-    emit_drop_trampoline(&[j_short_eth, j_short_ipv4], TapDropReason::MalformedPacket);
+    emit_drop_trampoline(
+        &[j_short_eth, j_short_ipv4, j_bad_ipv4_ver, j_ipv4_frag],
+        TapDropReason::MalformedPacket,
+    );
     emit_drop_trampoline(&[j_ipv6], TapDropReason::Ipv6Blocked);
     emit_drop_trampoline(&[j_non_ipv4], TapDropReason::NonIpEthertype);
     emit_drop_trampoline(&[j_src_spoofed], TapDropReason::SpoofedSourceIp);

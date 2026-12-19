@@ -183,6 +183,21 @@ impl MetalVmManager {
         &self.config.node_name
     }
 
+    /// Configure the per-VM UID/GID reuse cooldown (replaces the default
+    /// zero-cooldown test pool before any VMs are created).
+    pub fn with_uid_reuse_cooldown(
+        mut self,
+        cooldown: std::time::Duration,
+    ) -> Result<Self, WorkerError> {
+        self.uid_pool =
+            UidPool::new_with_cooldown(self.config.uid_base, self.config.max_vms, cooldown)?;
+        Ok(self)
+    }
+
+    pub fn quarantined_uid_count(&self) -> u32 {
+        self.uid_pool.quarantined_count()
+    }
+
     /// Configure the local bind IP and peer-advertised IP used for one-shot
     /// encrypted `cwmig://` live-migration stream tunnels.
     pub fn with_migration_tunnel_addrs(mut self, bind_ip: IpAddr, advertise_ip: IpAddr) -> Self {
@@ -590,6 +605,7 @@ impl MetalVmManager {
             kernel_path: self.config.kernel_path.clone(),
             disk_path,
             snapshot_dir,
+            netns_path: Some(netns.path.clone()),
         };
 
         let admission_req = VmAdmissionRequest::for_launch(
@@ -921,6 +937,7 @@ impl MetalVmManager {
                     kernel_path: self.config.kernel_path.clone(),
                     disk_path: vm.vm_state_dir.join("disk.raw"),
                     snapshot_dir,
+                    netns_path: Some(vm.netns.path.clone()),
                 },
                 vm.record.organization_id.clone(),
                 vm.cgroup.clone(),
@@ -1214,13 +1231,31 @@ impl MetalVmManager {
             // Best-effort VMM termination during destroy.
             let _ = self.vmm.destroy(vm_id, &handle).await;
         }
-        // Best-effort TAP eBPF, cgroup, netns, credential, and directory teardown.
+        // Best-effort TAP eBPF, netns, credential, and directory teardown;
+        // verify cgroup teardown before releasing the per-VM UID/GID slot so a
+        // surviving VMM process can never collide with a future tenant's UID.
         self.tap_ebpf.detach_vm(vm_id);
-        let _ = self.cgroups.destroy(&managed.cgroup);
+        let cgroup_destroyed = match self.cgroups.destroy(&managed.cgroup) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::error!(
+                    vm_id = %vm_id,
+                    uid = managed.uid_slot.uid,
+                    cgroup = %managed.cgroup.path.display(),
+                    error = %err,
+                    "cgroup teardown failed during destroy_vm; quarantining UID slot"
+                );
+                false
+            }
+        };
         let _ = self.netns.destroy(&managed.netns);
         managed.credentials.wipe();
         let _ = fs::remove_dir_all(&managed.vm_state_dir);
-        self.uid_pool.release(managed.uid_slot);
+        if cgroup_destroyed {
+            self.uid_pool.release(managed.uid_slot);
+        } else {
+            self.uid_pool.quarantine(managed.uid_slot);
+        }
         self.release_capacity(
             managed.record.resources.vcpus,
             managed.record.resources.memory_mib,

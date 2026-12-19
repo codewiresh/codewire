@@ -3,6 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::Parser;
@@ -11,7 +12,11 @@ use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
 use codewire_metal_worker::migration::EpochVerifier;
 use codewire_metal_worker::netns::LinuxNetnsManager;
 use codewire_metal_worker::server::{ServerState, build_router};
-use codewire_metal_worker::uid_pool::DEFAULT_UID_BASE;
+use codewire_metal_worker::tap_ebpf::{
+    DEFAULT_EGRESS_PROXY_IP, DEFAULT_EGRESS_PROXY_PORT, DEFAULT_NODE_IP, TapIsolationConfig,
+    TapIsolationEnforcer,
+};
+use codewire_metal_worker::uid_pool::{DEFAULT_UID_BASE, DEFAULT_UID_REUSE_COOLDOWN};
 use codewire_metal_worker::vmm::CloudHypervisorBackend;
 
 #[derive(Parser)]
@@ -242,15 +247,61 @@ async fn main() -> anyhow::Result<()> {
         |s| s.parse().map_err(Into::into),
     )?;
 
+    let tap_node_ip: Ipv4Addr = env_or(None, "CW_METAL_NODE_IP", DEFAULT_NODE_IP, |s| {
+        s.parse().map_err(Into::into)
+    })?;
+    let tap_egress_proxy_ip: Ipv4Addr = env_or(
+        None,
+        "CW_METAL_EGRESS_PROXY_IP",
+        DEFAULT_EGRESS_PROXY_IP,
+        |s| s.parse().map_err(Into::into),
+    )?;
+    let tap_egress_proxy_port: u16 = env_or(
+        None,
+        "CW_METAL_EGRESS_PROXY_PORT",
+        DEFAULT_EGRESS_PROXY_PORT,
+        |s| s.parse().map_err(Into::into),
+    )?;
+    let uid_reuse_cooldown_secs: u64 = env_or(
+        None,
+        "CW_METAL_UID_REUSE_COOLDOWN_SECS",
+        DEFAULT_UID_REUSE_COOLDOWN.as_secs(),
+        |s| s.parse().map_err(Into::into),
+    )?;
+
+    let mut tap_config = TapIsolationConfig::for_node(&config.node_name);
+    tap_config.node_ip = tap_node_ip;
+    tap_config.egress_proxy_ip = tap_egress_proxy_ip;
+    tap_config.egress_proxy_port = tap_egress_proxy_port;
+    tap_config.gateway_return_ip = Some(tap_egress_proxy_ip);
+    tap_config.enforce_kernel_attach = true;
+    let tap_ebpf = Arc::new(
+        TapIsolationEnforcer::new(tap_config).context("initialize TAP eBPF isolation enforcer")?,
+    );
+
     let cgroups = Arc::new(LinuxCgroupV2Manager::new(cgroup_root));
     let netns = Arc::new(LinuxNetnsManager::new(netns_dir));
     let vmm = Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary));
     let manager = Arc::new(
         MetalVmManager::new_with_epoch_verifier(config, cgroups, netns, vmm, epoch_verifier)
             .context("initialize cw-metal-worker VM manager")?
+            .with_uid_reuse_cooldown(Duration::from_secs(uid_reuse_cooldown_secs))
+            .context("configure per-VM UID reuse cooldown")?
+            .with_tap_isolation(Arc::clone(&tap_ebpf))
             .with_peer_auth_token(auth_token.clone())
             .with_migration_tunnel_addrs(migration_bind_ip, migration_advertise_ip),
     );
+    #[cfg(target_os = "linux")]
+    {
+        let ringbuf_enforcer = Arc::clone(&tap_ebpf);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                interval.tick().await;
+                let _ = ringbuf_enforcer.drain_kernel_ringbuf();
+            }
+        });
+    }
     let capacity = manager.capacity();
     tracing::info!(
         node = %capacity.node_name,

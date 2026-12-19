@@ -277,6 +277,10 @@ pub struct TapIsolationConfig {
     pub egress_proxy_port: u16,
     pub gateway_return_ip: Option<Ipv4Addr>,
     pub enforce_egress_only: bool,
+    /// When `true` (production Linux nodes), attaching a real kernel TAP
+    /// interface loads the compiled `BPF_PROG_TYPE_SCHED_CLS` program into the
+    /// kernel and attaches it via `BPF_TCX_INGRESS` fail-closed.
+    pub enforce_kernel_attach: bool,
 }
 
 impl TapIsolationConfig {
@@ -288,6 +292,7 @@ impl TapIsolationConfig {
             egress_proxy_port: DEFAULT_EGRESS_PROXY_PORT,
             gateway_return_ip: Some(DEFAULT_EGRESS_PROXY_IP),
             enforce_egress_only: true,
+            enforce_kernel_attach: false,
         }
     }
 
@@ -544,6 +549,10 @@ struct AttachedVmTap {
     policy: TapIsolationPolicy,
     program: CompiledTapProgram,
     conntrack: HashSet<FlowTuple>,
+    /// Live kernel BPF program and TCX link FDs when attached to a real Linux
+    /// TAP interface. Dropping these FDs atomically detaches the kernel filter.
+    #[cfg(target_os = "linux")]
+    kernel_handles: Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
 }
 
 /// Per-node TAP eBPF isolation controller managing compiled TC ingress
@@ -554,6 +563,8 @@ pub struct TapIsolationEnforcer {
     metrics: Arc<TapEbpfMetrics>,
     audit_sink: Arc<dyn TapAuditSink>,
     attached: Mutex<HashMap<String, AttachedVmTap>>,
+    #[cfg(target_os = "linux")]
+    kernel_ringbuf: Mutex<Option<linux::KernelRingbufReader>>,
 }
 
 impl TapIsolationEnforcer {
@@ -563,6 +574,8 @@ impl TapIsolationEnforcer {
             metrics: Arc::new(TapEbpfMetrics::new()?),
             audit_sink: Arc::new(TracingTapAuditSink),
             attached: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "linux")]
+            kernel_ringbuf: Mutex::new(None),
         })
     }
 
@@ -576,6 +589,8 @@ impl TapIsolationEnforcer {
             metrics,
             audit_sink,
             attached: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "linux")]
+            kernel_ringbuf: Mutex::new(None),
         }
     }
 
@@ -610,10 +625,118 @@ impl TapIsolationEnforcer {
                 policy: policy.clone(),
                 program,
                 conntrack: HashSet::new(),
+                #[cfg(target_os = "linux")]
+                kernel_handles: None,
             },
         );
         self.metrics.set_active_programs(guard.len());
         Ok(policy)
+    }
+
+    /// Load the compiled eBPF TC ingress program for `vm_id` into the Linux
+    /// kernel with a live `BPF_MAP_TYPE_RINGBUF` FD and attach it fail-closed
+    /// to TAP interface `ifindex` via `BPF_TCX_INGRESS`.
+    #[cfg(target_os = "linux")]
+    pub fn attach_vm_kernel_tap(&self, vm_id: &str, ifindex: u32) -> Result<(), WorkerError> {
+        use std::os::fd::AsRawFd as _;
+
+        let ringbuf_fd = {
+            let mut rb_guard = self
+                .kernel_ringbuf
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if rb_guard.is_none() {
+                let reader = linux::KernelRingbufReader::create(linux::DEFAULT_RINGBUF_BYTES)
+                    .map_err(|err| {
+                        WorkerError::Overlay(format!(
+                            "create kernel TAP BPF_MAP_TYPE_RINGBUF: {err}"
+                        ))
+                    })?;
+                *rb_guard = Some(reader);
+            }
+            rb_guard.as_ref().map(|r| r.map_fd()).ok_or_else(|| {
+                WorkerError::Overlay("kernel TAP ringbuf reader unavailable".into())
+            })?
+        };
+
+        let policy = self.policy_for_vm(vm_id).ok_or_else(|| {
+            WorkerError::NotFound(format!("no TAP eBPF policy attached for VM {vm_id}"))
+        })?;
+        let program = compile_tap_ingress_program(&policy, Some(ringbuf_fd));
+        let prog_name = format!("cw_tap_{}", &vm_id[..vm_id.len().min(8)]);
+        let prog_fd =
+            linux::load_sched_cls_program(&program.instructions, &prog_name).map_err(|err| {
+                WorkerError::Overlay(format!(
+                    "load kernel TAP eBPF program for VM {vm_id}: {err}"
+                ))
+            })?;
+        let link_fd = linux::attach_tcx_ingress(ifindex, prog_fd.as_raw_fd()).map_err(|err| {
+            WorkerError::Overlay(format!(
+                "attach kernel TAP eBPF TCX ingress on ifindex {ifindex} for VM {vm_id}: {err}"
+            ))
+        })?;
+
+        let mut guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.get_mut(vm_id).ok_or_else(|| {
+            WorkerError::NotFound(format!("VM {vm_id} detached during kernel TAP attach"))
+        })?;
+        entry.program = program;
+        entry.kernel_handles = Some((prog_fd, link_fd));
+        Ok(())
+    }
+
+    /// Drain any pending kernel `BPF_MAP_TYPE_RINGBUF` drop records, matching
+    /// each record to its attached VM policy by `(tenant_vni, src_ip)` and
+    /// emitting Prometheus counters + structured Loki audit logs.
+    #[cfg(target_os = "linux")]
+    pub fn drain_kernel_ringbuf(&self) -> usize {
+        let mut samples: Vec<Vec<u8>> = Vec::new();
+        {
+            let mut rb_guard = self
+                .kernel_ringbuf
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(reader) = rb_guard.as_mut() else {
+                return 0;
+            };
+            reader.drain_samples(|bytes| samples.push(bytes.to_vec()));
+        }
+        if samples.is_empty() {
+            return 0;
+        }
+        let policies: Vec<TapIsolationPolicy> = self
+            .attached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(|v| v.policy.clone())
+            .collect();
+        let fallback_policy = self.config.policy_for_vm(
+            "unknown",
+            "unknown",
+            0,
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::UNSPECIFIED,
+        );
+        let mut processed = 0usize;
+        for sample in &samples {
+            let matched = TapDropEvent::from_bytes(sample)
+                .and_then(|ev| {
+                    let src = ev.src_ip();
+                    policies
+                        .iter()
+                        .find(|p| {
+                            p.tenant_vni == ev.tenant_vni
+                                && (p.guest_ip == src || p.virtual_ip == src)
+                        })
+                        .or_else(|| policies.iter().find(|p| p.tenant_vni == ev.tenant_vni))
+                })
+                .unwrap_or(&fallback_policy);
+            if self.ingest_ringbuf_sample(matched, sample).is_ok() {
+                processed = processed.saturating_add(1);
+            }
+        }
+        processed
     }
 
     /// Detach a VM's TAP eBPF program and release its conntrack entries.

@@ -474,6 +474,7 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
         kernel_path: tmp.path().join("vmlinux"),
         disk_path: tmp.path().join("disk.raw"),
         snapshot_dir: Some(tmp.path().join("snapshots/snap-lazy-1")),
+        netns_path: None,
     };
     let built =
         CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), &spec).expect("args");

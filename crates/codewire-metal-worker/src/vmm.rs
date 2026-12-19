@@ -116,6 +116,9 @@ pub struct VmmLaunchSpec {
     pub kernel_path: PathBuf,
     pub disk_path: PathBuf,
     pub snapshot_dir: Option<PathBuf>,
+    /// Per-VM Linux network namespace path entered via `setns(CLONE_NEWNET)` in
+    /// `pre_exec` before dropping privileges. Mandatory for real KVM launches.
+    pub netns_path: Option<PathBuf>,
 }
 
 /// Validated Cloud Hypervisor `v55.0` command line.
@@ -398,13 +401,36 @@ impl VmmBackend for CloudHypervisorBackend {
         let cmd_spec = CloudHypervisorArgs::build(&self.binary, spec)?;
         #[cfg(target_os = "linux")]
         {
+            use std::os::fd::AsRawFd as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
             use std::os::unix::process::CommandExt as _;
-            use std::process::{Command, Stdio};
 
             use codewire_confinement::metal_vmm::{
                 MetalVmmFilesystemSpec, MetalVmmIdentity, drop_to_unprivileged_identity,
                 prepare_metal_vmm_filesystem_domain, prepare_metal_vmm_syscall_filter,
             };
+
+            let netns_path = spec.netns_path.as_ref().ok_or_else(|| {
+                WorkerError::Vmm(format!(
+                    "VmmLaunchSpec for VM {} missing mandatory per-VM netns_path",
+                    spec.vm_id
+                ))
+            })?;
+            // Open the per-VM network namespace with O_CLOEXEC before fork so
+            // `pre_exec` can enter it via `setns(CLONE_NEWNET)` without leaking
+            // the descriptor into the exec'd Cloud Hypervisor process.
+            let netns_file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(netns_path)
+                .map_err(|err| {
+                    WorkerError::Vmm(format!(
+                        "open per-VM netns {} for VM {}: {err}",
+                        netns_path.display(),
+                        spec.vm_id
+                    ))
+                })?;
+            let netns_raw_fd = netns_file.as_raw_fd();
 
             let identity = MetalVmmIdentity::new(spec.uid_slot.uid, spec.uid_slot.gid)
                 .map_err(|err| WorkerError::Vmm(format!("invalid VMM UID/GID: {err}")))?;
@@ -446,18 +472,18 @@ impl VmmBackend for CloudHypervisorBackend {
             .map_err(WorkerError::Io)?;
             crate::credentials::chown_if_root(&stderr_path, spec.uid_slot.uid, spec.uid_slot.gid)?;
 
-            let mut command = Command::new(&cmd_spec.binary);
-            command
-                .args(&cmd_spec.args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::from(stderr_file));
+            let mut command = build_vmm_command(&cmd_spec, stderr_file);
 
             // SAFETY: `pre_exec` runs between `fork` and `exec` and invokes
-            // only async-signal-safe syscalls on pre-built values (`identity`,
-            // `fs_domain`, `seccomp`) without allocating or taking any locks.
+            // only async-signal-safe syscalls on pre-built values (`netns_raw_fd`,
+            // `identity`, `fs_domain`, `seccomp`) without allocating or taking
+            // any locks.
             unsafe {
                 command.pre_exec(move || {
+                    if libc::setns(netns_raw_fd, libc::CLONE_NEWNET) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let _ = libc::close(netns_raw_fd);
                     drop_to_unprivileged_identity(identity)?;
                     fs_domain.restrict_self()?;
                     seccomp.install()?;
@@ -468,6 +494,7 @@ impl VmmBackend for CloudHypervisorBackend {
             let child = command
                 .spawn()
                 .map_err(|err| WorkerError::Vmm(format!("spawn cloud-hypervisor: {err}")))?;
+            drop(netns_file);
             let pid = child.id();
             self.children
                 .lock()
@@ -760,6 +787,26 @@ impl VmmBackend for InProcessVmmBackend {
     }
 }
 
+/// Build the `cloud-hypervisor` child `Command` with a completely cleared
+/// environment (`env_clear()`) so supervisor secrets such as
+/// `CW_METAL_AUTH_TOKEN` are never inherited by any tenant VMM process.
+#[cfg(target_os = "linux")]
+fn build_vmm_command(
+    cmd_spec: &CloudHypervisorArgs,
+    stderr_file: std::fs::File,
+) -> std::process::Command {
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(&cmd_spec.binary);
+    command
+        .env_clear()
+        .args(&cmd_spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file));
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,6 +829,9 @@ mod tests {
             kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
             disk_path: PathBuf::from("/dev/vg0/vm-1"),
             snapshot_dir: Some(PathBuf::from("/var/lib/cw-metal-worker/golden/std-v1")),
+            netns_path: Some(PathBuf::from(
+                "/var/lib/cw-metal-worker/netns/cw-vm-sandbox-test-1",
+            )),
         }
     }
 
@@ -885,5 +935,28 @@ mod tests {
             }
         }
         assert!(built.validate_guardrails().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vmm_command_clears_all_inherited_environment_variables() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stderr_file = std::fs::File::create(dir.path().join("stderr.log")).expect("stderr");
+        let args = CloudHypervisorArgs {
+            binary: PathBuf::from("/usr/bin/env"),
+            args: Vec::new(),
+            api_socket: dir.path().join("ch.sock"),
+        };
+        let mut cmd = build_vmm_command(&args, stderr_file);
+        // Verify `get_envs()` is empty and executing `/usr/bin/env` outputs
+        // zero inherited variables (even though PATH/HOME/etc. exist in parent).
+        assert_eq!(cmd.get_envs().count(), 0);
+        let output = cmd.output().expect("spawn /usr/bin/env");
+        assert!(output.status.success());
+        assert!(
+            output.stdout.is_empty(),
+            "VMM child must inherit zero parent env vars, got: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 }
