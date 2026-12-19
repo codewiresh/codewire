@@ -1026,18 +1026,18 @@ async fn insert_environment_with_inline_row(
         )
     })?;
 
-    // Only serialize same-org creates on the per-organization quota admission
-    // advisory lock (`OrgLockMode::Update`, keeping `organizations FOR SHARE`)
-    // when an org-wide aggregate count (finite quota or host placement
-    // capacity) must be checked atomically against the insert. Otherwise
-    // `FOR SHARE` alone fences org deletion and every admin/billing update
-    // while letting concurrent creates run in parallel.
-    let initial_lock_mode =
-        if p.body.placement_host.is_some() || p.quota.has_finite_usage_limit(p.env_type, backend) {
-            crate::quota::OrgLockMode::Update
-        } else {
-            crate::quota::OrgLockMode::Share
-        };
+    // Use sharded DB-enforced per-org quota buckets (`OrgLockMode::ShardedBucket`,
+    // `organizations FOR SHARE` + `pg_advisory_xact_lock_shared`) for finite-quota
+    // creates without host placement so concurrent creates run in parallel across
+    // 8 bucket rows while strictly guaranteeing `SUM(buckets) <= cap` and falling
+    // back to `OrgLockMode::Update` on small caps, overflow, or tightening.
+    let initial_lock_mode = if p.body.placement_host.is_some() {
+        crate::quota::OrgLockMode::Update
+    } else if p.quota.has_finite_usage_limit(p.env_type, backend) {
+        crate::quota::OrgLockMode::ShardedBucket
+    } else {
+        crate::quota::OrgLockMode::Share
+    };
 
     let (environment, prefetch) = match Box::pin(insert_environment_attempt(
         pool,
@@ -1109,6 +1109,10 @@ async fn insert_environment_attempt(
         && p.body.tailscale.is_none();
     let candidate_generated_name = (plain_create && p.name.as_deref().is_none_or(str::is_empty))
         .then(|| format!("env-{}", generate_short_id()));
+    // Pre-generate the environment ID once so sharded-bucket quota admission
+    // locks the exact deterministic bucket row (`codewire_org_quota_bucket(id)`)
+    // that the `AFTER INSERT` trigger on `environments` will increment.
+    let pregenerated_env_id = uuid::Uuid::new_v4().to_string();
 
     const SQL: &str = r#"WITH env_ins AS (
             INSERT INTO environments
@@ -1120,11 +1124,11 @@ async fn insert_environment_attempt(
                  labels, visibility,
                  parent_environment_id, root_environment_id,
                  spawn_depth, spawn_max_depth, spawn_max_children,
-                 region, cell_id, dedicated_cpu, storage_layout)
+                 region, cell_id, dedicated_cpu, storage_layout, id)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                  CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                  $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                 $24, $25, $26, $27, $28, $32, $33, $34, $35)
+                 $24, $25, $26, $27, $28, $32, $33, $34, $35, $36)
              RETURNING id
          ),
          lease_ins AS (
@@ -1163,21 +1167,47 @@ async fn insert_environment_attempt(
         transaction.rollback().await?;
         return Ok(InsertEnvironmentAttempt::RetryWithExclusiveOrgLock);
     }
-    reserve_capacity_with_org_state(
-        &mut transaction,
-        p.org_id,
-        Some(&org_state),
-        CapacityRequest {
-            credit_enforcement: p.credit_enforcement,
-            quota,
-            env_type: p.env_type,
-            backend,
-            cpu_millicores: p.cpu_millicores,
-            memory_mb: p.memory_mb,
-            disk_gb: p.disk_gb,
-        },
-    )
-    .await?;
+    if lock_mode == crate::quota::OrgLockMode::ShardedBucket {
+        match crate::quota::check_sharded_quota_with_org_state_in(
+            &mut transaction,
+            p.org_id,
+            &pregenerated_env_id,
+            &org_state,
+            crate::quota::QuotaRequest {
+                credit_enforcement: p.credit_enforcement,
+                quota,
+                env_type: p.env_type,
+                backend,
+                cpu_millicores: p.cpu_millicores,
+                memory_mb: p.memory_mb,
+                disk_gb: p.disk_gb,
+            },
+        )
+        .await?
+        {
+            crate::quota::ShardedQuotaAdmission::Admitted => {}
+            crate::quota::ShardedQuotaAdmission::FallbackToExclusive => {
+                transaction.rollback().await?;
+                return Ok(InsertEnvironmentAttempt::RetryWithExclusiveOrgLock);
+            }
+        }
+    } else {
+        reserve_capacity_with_org_state(
+            &mut transaction,
+            p.org_id,
+            Some(&org_state),
+            CapacityRequest {
+                credit_enforcement: p.credit_enforcement,
+                quota,
+                env_type: p.env_type,
+                backend,
+                cpu_millicores: p.cpu_millicores,
+                memory_mb: p.memory_mb,
+                disk_gb: p.disk_gb,
+            },
+        )
+        .await?;
+    }
     if let Some(root_id) = p.body.spawn.root_environment_id.as_deref() {
         super::spawn::enforce_root_child_cap_in(
             &mut transaction,
@@ -1224,9 +1254,8 @@ async fn insert_environment_attempt(
             && let (Some(plan), Some(candidate_name)) =
                 (direct_warm, candidate_generated_name.as_deref())
         {
-            let env_id = uuid::Uuid::new_v4().to_string();
             let inline_row = inline_warm::build_plain_inline_row_for_insert(
-                &env_id,
+                &pregenerated_env_id,
                 p.org_id,
                 &p.user.user_id,
                 preset_id,
@@ -1302,11 +1331,11 @@ async fn insert_environment_attempt(
                             labels, visibility,
                             parent_environment_id, root_environment_id,
                             spawn_depth, spawn_max_depth, spawn_max_children,
-                            region, cell_id, dedicated_cpu, storage_layout)
+                            region, cell_id, dedicated_cpu, storage_layout, id)
                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                             CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                            $24, $25, $26, $27, $28, $32, $33, $34, $35)
+                            $24, $25, $26, $27, $28, $32, $33, $34, $35, $36)
                         RETURNING id, state, desired_state, recoverable, state_changed_at,
                                   retry_count, environment_operation_generation, shutdown_at,
                                   total_running_seconds, created_at, protected
@@ -1363,6 +1392,7 @@ async fn insert_environment_attempt(
                     .bind(&env_cell_id)
                     .bind(p.body.dedicated_cpu)
                     .bind(p.runtime.storage_layout.as_str())
+                    .bind(&pregenerated_env_id)
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(insert_refused)?;
@@ -1390,11 +1420,11 @@ async fn insert_environment_attempt(
                                 labels, visibility,
                                 parent_environment_id, root_environment_id,
                                 spawn_depth, spawn_max_depth, spawn_max_children,
-                                region, cell_id, dedicated_cpu, storage_layout)
+                                region, cell_id, dedicated_cpu, storage_layout, id)
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                                 CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                                $24, $25, $26, $27, $28, $32, $33, $34, $35)
+                                $24, $25, $26, $27, $28, $32, $33, $34, $35, $36)
                             RETURNING *
                        ),
                        access_ins AS (
@@ -1447,6 +1477,7 @@ async fn insert_environment_attempt(
                     .bind(&env_cell_id)
                     .bind(p.body.dedicated_cpu)
                     .bind(p.runtime.storage_layout.as_str())
+                    .bind(&pregenerated_env_id)
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(insert_refused)?;
@@ -1510,6 +1541,7 @@ async fn insert_environment_attempt(
             .bind(&env_cell_id)
             .bind(p.body.dedicated_cpu)
             .bind(p.runtime.storage_layout.as_str())
+            .bind(&pregenerated_env_id)
             .fetch_one(&mut *transaction)
             .await
             .map_err(insert_refused)?;

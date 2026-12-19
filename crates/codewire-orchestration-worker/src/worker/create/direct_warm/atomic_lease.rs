@@ -48,6 +48,10 @@ pub struct PreLeasedDirectSlot {
     pub claim_elapsed: Duration,
     pub accepted_at: Instant,
     pub created_audit: Option<InlineCreatedAudit>,
+    /// True when TX1 already inserted `sandbox_workspace_bindings` +
+    /// `sandbox_egress_enforcement` + `workspace_bind` log atomically with the
+    /// slot lease, allowing the worker to skip TX2 after `PATCH Pod`.
+    pub binding_precommitted: bool,
 }
 
 impl PreLeasedDirectSlot {
@@ -68,6 +72,7 @@ impl PreLeasedDirectSlot {
             resumed: false,
             accepted_at: Some(self.accepted_at),
             created_audit: self.created_audit,
+            binding_precommitted: self.binding_precommitted,
         };
         (self.authority, self.row, self.intent, leased)
     }
@@ -107,6 +112,7 @@ impl DirectWarmPreleasePlan {
         pool: &sqlx::PgPool,
         slot: WarmPoolSlotRow,
         started: Instant,
+        binding_precommitted: bool,
     ) -> anyhow::Result<PreLeasedDirectSlot> {
         anyhow::ensure!(
             !slot.namespace.trim().is_empty(),
@@ -128,6 +134,7 @@ impl DirectWarmPreleasePlan {
             claim_elapsed,
             accepted_at: started,
             created_audit: None,
+            binding_precommitted,
         })
     }
 }
@@ -401,6 +408,7 @@ pub(crate) async fn claim_and_lease_direct_slot_for_target_in_tx(
             claim_elapsed,
             accepted_at: started,
             created_audit: None,
+            binding_precommitted: false,
         },
     )))
 }

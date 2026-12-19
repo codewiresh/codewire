@@ -261,13 +261,107 @@ pub async fn check_plan_vm_size_in(
 
 /// Row lock strength taken on `organizations` while admitting an environment
 /// create. `Share` fences organization deletion and every admin/billing update
-/// (`FOR UPDATE`) while allowing concurrent same-org creates to run in
-/// parallel; `Update` serializes creates when an aggregate capacity or host
-/// count must be checked atomically against the insert.
+/// (`FOR UPDATE`) while allowing unlimited-org creates to run in parallel;
+/// `ShardedBucket` additionally acquires `pg_advisory_xact_lock_shared` and
+/// locks 1 of 8 trigger-maintained per-org quota buckets so finite-quota
+/// creates run in parallel while strictly guaranteeing `SUM(buckets) <= cap`;
+/// `Update` takes the exclusive per-org quota advisory lock for exact-total
+/// fallback, small caps, or host placement capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrgLockMode {
     Share,
+    ShardedBucket,
     Update,
+}
+
+/// Number of deterministic quota usage buckets per organization (matches
+/// `public.codewire_org_quota_bucket` in migration `0149`).
+pub const ORG_QUOTA_BUCKET_COUNT: i64 = 8;
+
+/// Outcome of attempting sharded-bucket quota admission under
+/// [`OrgLockMode::ShardedBucket`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardedQuotaAdmission {
+    /// Admitted strictly within `floor(cap / 8)` for every finite limit with
+    /// zero bucket overflow across the organization.
+    Admitted,
+    /// Caller must roll back and retry under [`OrgLockMode::Update`] (for
+    /// example: cap `< 8`, bucket full, prior overflow, or admin tightening).
+    FallbackToExclusive,
+}
+
+/// Effective finite caps checked by the sharded-bucket admission fast path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardedQuotaCaps {
+    pub max_total: i64,
+    pub max_sandbox: i64,
+    pub max_cpu_millicores: i64,
+    pub max_memory_mb: i64,
+}
+
+/// Pure sharded-bucket admission decision.
+///
+/// Returns `true` iff, for every finite cap `C` (where `C >= 0`, `-1` means
+/// unlimited) with per-bucket floor `B = C / ORG_QUOTA_BUCKET_COUNT`:
+/// 1. `max_all <= B` (no bucket in the organization currently exceeds `B`), and
+/// 2. `bucket + demand <= B` (this insert keeps the locked bucket `<= B`).
+///
+/// Because `ORG_QUOTA_BUCKET_COUNT * floor(C / ORG_QUOTA_BUCKET_COUNT) <= C`
+/// and `pg_advisory_xact_lock_shared` excludes concurrent `OrgLockMode::Update`
+/// transactions, every admitted create preserves `SUM(buckets) <= C`.
+pub fn sharded_bucket_admits(
+    bucket: OrgEnvironmentUsage,
+    max_all: OrgEnvironmentUsage,
+    caps: ShardedQuotaCaps,
+    env_type: &str,
+    backend: crate::runtime::RuntimeBackend,
+    cpu_millicores: i32,
+    memory_mb: i32,
+) -> bool {
+    let check_dim = |cap: i64, bucket_val: i64, max_val: i64, demand: i64| -> bool {
+        if cap < 0 {
+            return true;
+        }
+        let per_bucket = cap / ORG_QUOTA_BUCKET_COUNT;
+        if per_bucket <= 0 {
+            return false;
+        }
+        let effective_max = max_val.max(bucket_val);
+        effective_max <= per_bucket && bucket_val.saturating_add(demand) <= per_bucket
+    };
+
+    if !check_dim(caps.max_total, bucket.active_total, max_all.active_total, 1) {
+        return false;
+    }
+    if env_type == "sandbox"
+        && !check_dim(
+            caps.max_sandbox,
+            bucket.active_sandbox,
+            max_all.active_sandbox,
+            1,
+        )
+    {
+        return false;
+    }
+    if backend.platform_compute() {
+        if !check_dim(
+            caps.max_cpu_millicores,
+            bucket.total_cpu,
+            max_all.total_cpu,
+            i64::from(cpu_millicores.max(0)),
+        ) {
+            return false;
+        }
+        if !check_dim(
+            caps.max_memory_mb,
+            bucket.total_memory_mb,
+            max_all.total_memory_mb,
+            i64::from(memory_mb.max(0)),
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Organization admission state loaded from `organizations`,
@@ -328,6 +422,78 @@ impl OrgQuotaState {
 
     pub fn systemd_environments_enabled(&self) -> bool {
         self.systemd_environments_enabled
+    }
+
+    /// Resolves the organization's fresh effective [`OrgQuota`] from the
+    /// already-locked `organizations` / `environment_quotas` /
+    /// `org_subscriptions` / `billing_plan_definitions` state inside
+    /// `transaction` (consulting `environment_quota_defaults` only when
+    /// needed). Never relies on stale pre-transaction quota snapshots.
+    pub async fn resolve_effective_quota_in(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+    ) -> Result<OrgQuota, sqlx::Error> {
+        if self.rate_card == UNLIMITED_RATE_CARD {
+            return Ok(NO_QUOTA);
+        }
+        if let (Some(envs), Some(sandbox), Some(cpu), Some(mem)) = (
+            self.quota_max_environments,
+            self.quota_max_sandbox,
+            self.quota_max_cpu_millicores,
+            self.quota_max_memory_mb,
+        ) {
+            return Ok(OrgQuota {
+                max_concurrent_environments: envs,
+                max_concurrent_sandbox: sandbox,
+                max_cpu_millicores: cpu,
+                max_memory_mb: mem,
+            });
+        }
+        let active_plan = self.plan_key.is_some()
+            && matches!(
+                self.sub_status.as_deref(),
+                Some("active" | "trialing" | "past_due")
+            );
+        if active_plan {
+            let Some(concurrent) = self.max_concurrent_sandboxes else {
+                return Ok(NO_QUOTA);
+            };
+            let defaults = quota_defaults_in(transaction).await?;
+            return Ok(resolve_plan_quota(
+                concurrent,
+                self.max_vcpu,
+                self.max_memory_gib,
+                defaults,
+            ));
+        }
+        quota_defaults_in(transaction).await
+    }
+
+    /// Combines the resolved effective quota and any active plan concurrency
+    /// cap into [`ShardedQuotaCaps`] for sharded-bucket admission.
+    pub fn sharded_caps(
+        &self,
+        effective_quota: OrgQuota,
+        env_type: &str,
+        backend: crate::runtime::RuntimeBackend,
+    ) -> ShardedQuotaCaps {
+        let mut max_sandbox = i64::from(effective_quota.max_concurrent_sandbox);
+        if self.has_finite_plan_concurrency_limit(env_type, backend)
+            && let Some(plan_cap) = self.max_concurrent_sandboxes
+        {
+            let plan_cap = i64::from(plan_cap);
+            max_sandbox = if max_sandbox < 0 {
+                plan_cap
+            } else {
+                max_sandbox.min(plan_cap)
+            };
+        }
+        ShardedQuotaCaps {
+            max_total: i64::from(effective_quota.max_concurrent_environments),
+            max_sandbox,
+            max_cpu_millicores: i64::from(effective_quota.max_cpu_millicores),
+            max_memory_mb: i64::from(effective_quota.max_memory_mb),
+        }
     }
 
     /// Whether the locked organization row's effective quota or plan state
@@ -444,8 +610,19 @@ pub async fn lock_active_org_quota_state_in(
         .bind(org_id)
         .fetch_optional(&mut **transaction)
         .await?;
-    if state.is_some() && lock_mode == OrgLockMode::Update {
-        lock_org_quota_advisory_in(transaction, org_id).await?;
+    if state.is_some() {
+        match lock_mode {
+            OrgLockMode::Update => lock_org_quota_advisory_in(transaction, org_id).await?,
+            OrgLockMode::ShardedBucket => {
+                sqlx::query(
+                    "SELECT pg_advisory_xact_lock_shared(hashtextextended('org-quota-admission:' || $1, 0))",
+                )
+                .bind(org_id)
+                .execute(&mut **transaction)
+                .await?;
+            }
+            OrgLockMode::Share => {}
+        }
     }
     Ok(state)
 }
@@ -544,10 +721,15 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                   FOR SHARE OF m
            ),
            quota_lock AS MATERIALIZED (
-               SELECT pg_advisory_xact_lock(
-                          hashtextextended('org-quota-admission:' || $1, 0)
-                      ) AS locked
-                WHERE $5::boolean
+               SELECT CASE
+                          WHEN $5::smallint = 2 THEN pg_advisory_xact_lock(
+                              hashtextextended('org-quota-admission:' || $1, 0)
+                          )
+                          WHEN $5::smallint = 1 THEN pg_advisory_xact_lock_shared(
+                              hashtextextended('org-quota-admission:' || $1, 0)
+                          )
+                      END AS locked
+                WHERE $5::smallint > 0
                   AND EXISTS (SELECT 1 FROM org_row)
                   AND (NOT $3::boolean OR EXISTS (SELECT 1 FROM member_lock))
            )
@@ -557,7 +739,7 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                   CASE
                       WHEN $4::text IS NOT NULL AND o.rate_card IS NOT NULL
                            AND (NOT $3::boolean OR EXISTS (SELECT 1 FROM member_lock))
-                           AND (NOT $5::boolean OR EXISTS (SELECT 1 FROM quota_lock))
+                           AND ($5::smallint = 0 OR EXISTS (SELECT 1 FROM quota_lock))
                       THEN pg_try_advisory_xact_lock(
                           hashtextextended('environment-name:' || length($1)::text || ':' || $1 || ':' || $4, 0)
                       )
@@ -588,7 +770,11 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
     .bind(user_id)
     .bind(lock_member)
     .bind(candidate_generated_name)
-    .bind(lock_mode == OrgLockMode::Update)
+    .bind(match lock_mode {
+        OrgLockMode::Share => 0_i16,
+        OrgLockMode::ShardedBucket => 1_i16,
+        OrgLockMode::Update => 2_i16,
+    })
     .fetch_one(&mut **transaction)
     .await?;
 
@@ -750,6 +936,155 @@ pub async fn check_quota_in(
 ) -> Result<(), AppError> {
     let org_state = load_org_quota_state(transaction, org_id).await?;
     check_quota_with_org_state_in(transaction, org_id, org_state.as_ref(), request).await
+}
+
+/// Attempts sharded-bucket quota admission inside `transaction` when the
+/// caller holds `organizations FOR SHARE` and
+/// `pg_advisory_xact_lock_shared('org-quota-admission:' || org_id)`.
+///
+/// Always computes effective limits from the locked `org_state` (never from
+/// stale pre-transaction quota snapshots) and locks the deterministic bucket
+/// row for `env_id` (`public.codewire_org_quota_bucket(env_id)`). Returns
+/// [`ShardedQuotaAdmission::Admitted`] only when every finite cap satisfies
+/// `max(all buckets) <= floor(cap / 8)` and `bucket + demand <= floor(cap / 8)`.
+/// Otherwise returns [`ShardedQuotaAdmission::FallbackToExclusive`] so the
+/// caller rolls back and retries under [`OrgLockMode::Update`].
+pub async fn check_sharded_quota_with_org_state_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    org_id: &str,
+    env_id: &str,
+    org_state: &OrgQuotaState,
+    request: QuotaRequest<'_>,
+) -> Result<ShardedQuotaAdmission, AppError> {
+    if org_state.suspended {
+        return Err(coded(
+            StatusCode::FORBIDDEN,
+            RefusalReason::OrganizationSuspended.as_coded_str(),
+            "this organization is suspended; write to hello@codewire.sh if you think this is a mistake",
+        ));
+    }
+    if request.backend.platform_compute() && org_state.cloud_waiting {
+        return Err(coded(
+            StatusCode::FORBIDDEN,
+            RefusalReason::OrgNotActivated.as_coded_str(),
+            "this organization is waiting for cloud activation while we scale up capacity; local sandboxes stay free: cw create --local",
+        ));
+    }
+    let effective_quota = org_state
+        .resolve_effective_quota_in(transaction)
+        .await
+        .map_err(|error| quota_unavailable(org_id, &error))?;
+    if request.backend.platform_compute() {
+        let plan_row = org_state.as_plan_row();
+        if plan_row.rate_card != UNLIMITED_RATE_CARD {
+            check_plan_status(&plan_row, request.credit_enforcement)?;
+            check_plan_shape_limits(
+                &plan_row,
+                request.cpu_millicores,
+                request.memory_mb,
+                request.disk_gb,
+            )?;
+        }
+    }
+    let needs_credit_check = request.backend.platform_compute()
+        && request.credit_enforcement.is_on()
+        && org_state.rate_card != UNLIMITED_RATE_CARD;
+    if needs_credit_check {
+        check_credit_in(transaction, org_id).await?;
+    }
+    let caps = org_state.sharded_caps(effective_quota, request.env_type, request.backend);
+    if caps.max_total < 0
+        && (request.env_type != "sandbox" || caps.max_sandbox < 0)
+        && (!request.backend.platform_compute()
+            || (caps.max_cpu_millicores < 0 && caps.max_memory_mb < 0))
+    {
+        return Ok(ShardedQuotaAdmission::Admitted);
+    }
+    // Fast pre-check before touching org_quota_usage_buckets: if any finite
+    // cap is too small to fit even 1 request per bucket (e.g. cap < 8), fall
+    // back immediately without locking a bucket row.
+    if !sharded_bucket_admits(
+        OrgEnvironmentUsage::default(),
+        OrgEnvironmentUsage::default(),
+        caps,
+        request.env_type,
+        request.backend,
+        request.cpu_millicores,
+        request.memory_mb,
+    ) {
+        return Ok(ShardedQuotaAdmission::FallbackToExclusive);
+    }
+
+    let (b_total, b_sandbox, b_cpu, b_mem, max_total, max_sandbox, max_cpu, max_mem): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        r#"WITH locked_bucket AS MATERIALIZED (
+               INSERT INTO public.org_quota_usage_buckets (org_id, bucket_id)
+               VALUES ($1, public.codewire_org_quota_bucket($2))
+               ON CONFLICT (org_id, bucket_id) DO UPDATE
+                  SET active_total = public.org_quota_usage_buckets.active_total
+               RETURNING active_total::bigint AS active_total,
+                         active_sandbox::bigint AS active_sandbox,
+                         total_cpu_millicores,
+                         total_memory_mb
+           ),
+           all_buckets AS (
+               SELECT COALESCE(MAX(active_total), 0)::bigint AS max_total,
+                      COALESCE(MAX(active_sandbox), 0)::bigint AS max_sandbox,
+                      COALESCE(MAX(total_cpu_millicores), 0)::bigint AS max_cpu,
+                      COALESCE(MAX(total_memory_mb), 0)::bigint AS max_mem
+                 FROM public.org_quota_usage_buckets
+                WHERE org_id = $1
+           )
+           SELECT l.active_total,
+                  l.active_sandbox,
+                  l.total_cpu_millicores,
+                  l.total_memory_mb,
+                  a.max_total,
+                  a.max_sandbox,
+                  a.max_cpu,
+                  a.max_mem
+             FROM locked_bucket l
+             CROSS JOIN all_buckets a"#,
+    )
+    .bind(org_id)
+    .bind(env_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|error| quota_unavailable(org_id, &error))?;
+
+    let bucket = OrgEnvironmentUsage {
+        active_total: b_total,
+        active_sandbox: b_sandbox,
+        total_cpu: b_cpu,
+        total_memory_mb: b_mem,
+    };
+    let max_all = OrgEnvironmentUsage {
+        active_total: max_total,
+        active_sandbox: max_sandbox,
+        total_cpu: max_cpu,
+        total_memory_mb: max_mem,
+    };
+    if sharded_bucket_admits(
+        bucket,
+        max_all,
+        caps,
+        request.env_type,
+        request.backend,
+        request.cpu_millicores,
+        request.memory_mb,
+    ) {
+        Ok(ShardedQuotaAdmission::Admitted)
+    } else {
+        Ok(ShardedQuotaAdmission::FallbackToExclusive)
+    }
 }
 
 /// Evaluates suspension, cloud activation, plan enforcement, credit, and quota
@@ -935,5 +1270,130 @@ mod tests {
         assert!(
             fallback_defaults.requires_exclusive_org_lock("sandbox", RuntimeBackend::Kubernetes)
         );
+    }
+
+    #[test]
+    fn sharded_bucket_admits_enforces_per_bucket_floor_and_skew_overflow() {
+        let caps = ShardedQuotaCaps {
+            max_total: 80,              // floor(80 / 8) = 10 per bucket
+            max_sandbox: 80,            // floor(80 / 8) = 10 per bucket
+            max_cpu_millicores: 80_000, // floor(80_000 / 8) = 10_000 per bucket
+            max_memory_mb: 81_920,      // floor(81_920 / 8) = 10_240 per bucket
+        };
+
+        // Empty org admits up to exact per-bucket floor (9 + 1 == 10 <= 10).
+        let at_nine = OrgEnvironmentUsage {
+            active_total: 9,
+            active_sandbox: 9,
+            total_cpu: 9_000,
+            total_memory_mb: 9_216,
+        };
+        assert!(sharded_bucket_admits(
+            at_nine,
+            at_nine,
+            caps,
+            "sandbox",
+            RuntimeBackend::Kubernetes,
+            1_000,
+            1_024,
+        ));
+
+        // Bucket at floor (10 + 1 == 11 > 10) must fall back to exclusive lock.
+        let at_ten = OrgEnvironmentUsage {
+            active_total: 10,
+            active_sandbox: 10,
+            total_cpu: 10_000,
+            total_memory_mb: 10_240,
+        };
+        assert!(!sharded_bucket_admits(
+            at_ten,
+            at_ten,
+            caps,
+            "sandbox",
+            RuntimeBackend::Kubernetes,
+            1_000,
+            1_024,
+        ));
+
+        // Skewed tightening / prior exclusive overflow: target bucket is 0, but
+        // another bucket has 11 > floor(80 / 8) = 10 -> MUST fail closed and
+        // fall back to exclusive lock so total org usage can never exceed cap.
+        let skewed_max = OrgEnvironmentUsage {
+            active_total: 11,
+            active_sandbox: 11,
+            total_cpu: 11_000,
+            total_memory_mb: 11_264,
+        };
+        assert!(!sharded_bucket_admits(
+            OrgEnvironmentUsage::default(),
+            skewed_max,
+            caps,
+            "sandbox",
+            RuntimeBackend::Kubernetes,
+            1_000,
+            1_024,
+        ));
+
+        // Small cap (< 8, floor(7 / 8) == 0) always falls back to exclusive lock.
+        let small_caps = ShardedQuotaCaps {
+            max_total: 7,
+            max_sandbox: 7,
+            max_cpu_millicores: -1,
+            max_memory_mb: -1,
+        };
+        assert!(!sharded_bucket_admits(
+            OrgEnvironmentUsage::default(),
+            OrgEnvironmentUsage::default(),
+            small_caps,
+            "sandbox",
+            RuntimeBackend::Kubernetes,
+            1_000,
+            1_024,
+        ));
+
+        // Host backend ignores CPU/memory caps while still enforcing total cap.
+        let host_caps = ShardedQuotaCaps {
+            max_total: 16, // floor = 2
+            max_sandbox: -1,
+            max_cpu_millicores: 1_000, // floor = 125 < 1_000 (ignored for host)
+            max_memory_mb: 1_024,      // floor = 128 < 1_024 (ignored for host)
+        };
+        assert!(sharded_bucket_admits(
+            OrgEnvironmentUsage::default(),
+            OrgEnvironmentUsage::default(),
+            host_caps,
+            "sandbox",
+            RuntimeBackend::Host,
+            4_000,
+            4_096,
+        ));
+    }
+
+    #[test]
+    fn org_quota_state_sharded_caps_takes_tighter_of_quota_and_plan() {
+        let mut state = base_org_state("regular");
+        state.sub_status = Some("active".into());
+        state.plan_key = Some("pro".into());
+        state.plan_display_name = Some("Pro".into());
+        state.max_concurrent_sandboxes = Some(50);
+
+        let looser_quota = OrgQuota {
+            max_concurrent_environments: 200,
+            max_concurrent_sandbox: 200,
+            max_cpu_millicores: 400_000,
+            max_memory_mb: 819_200,
+        };
+        let caps = state.sharded_caps(looser_quota, "sandbox", RuntimeBackend::Kubernetes);
+        assert_eq!(caps.max_total, 200);
+        assert_eq!(caps.max_sandbox, 50);
+
+        let tighter_quota = OrgQuota {
+            max_concurrent_environments: 32,
+            max_concurrent_sandbox: 24,
+            max_cpu_millicores: 64_000,
+            max_memory_mb: 131_072,
+        };
+        let caps = state.sharded_caps(tighter_quota, "sandbox", RuntimeBackend::Kubernetes);
+        assert_eq!(caps.max_sandbox, 24);
     }
 }

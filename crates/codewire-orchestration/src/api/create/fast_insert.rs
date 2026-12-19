@@ -56,6 +56,18 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
         .unwrap_or(60);
     let lease_incarnation =
         org_mutation_lease.and_then(OrganizationMutationLeaseHandle::owner_incarnation);
+    let predecide_plain_interception = plan.wctx.sandbox_cfg.hosted_egress.enabled
+        && prelease
+            .initial_bootstrap
+            .projection_selection_sha256
+            .is_none()
+        && codewire_access::WorkspaceBindingClients::decode(
+            &prelease.initial_bootstrap.managed_credential_clients,
+        )
+        .is_ok_and(|clients| {
+            clients.intercepted == codewire_access::ManagedCredentialClients::default()
+        });
+    let bind_log_meta = serde_json::json!({ "duration_ms": 0, "since_accepted_ms": 0 });
 
     const SQL: &str = r#"WITH name_free AS MATERIALIZED (
                SELECT 1 AS ok
@@ -144,12 +156,45 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                  FROM env_ins e
                  JOIN leased_slot s ON true
            ),
+           predecided AS (
+               SELECT s.pod_uid, t.ca_given AS interception
+                 FROM leased_slot s
+                 JOIN sandbox_pod_interception_trust t
+                   ON t.pod_uid = s.pod_uid
+                WHERE $54::bool
+                  AND (
+                      NOT t.ca_given
+                      OR EXISTS (
+                          SELECT 1 FROM sandbox_pod_front_door_hosts f
+                           WHERE f.pod_uid = s.pod_uid
+                      )
+                  )
+           ),
+           binding_ins AS (
+               INSERT INTO sandbox_workspace_bindings
+                   (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
+                    workspace_pvc_uid, operation_generation, projection_selection_sha256,
+                    managed_credential_clients, credential_scope,
+                    interception, bound_secrets)
+               SELECT s.pod_uid, e.id, s.namespace, s.pod_name, s.pod_uid, s.pod_uid,
+                      s.workspace_pvc_uid, 1, $55, $56, 'pod',
+                      p.interception,
+                      CASE WHEN p.pod_uid IS NOT NULL THEN '[]'::jsonb ELSE NULL END
+                 FROM env_ins e
+                 JOIN leased_slot s ON true
+                 LEFT JOIN predecided p ON p.pod_uid = s.pod_uid
+               ON CONFLICT (pod_uid) DO NOTHING
+               RETURNING pod_uid
+           ),
            backend_ins AS (
                INSERT INTO sandbox_environment_backend (
                    environment_id, namespace, sandbox_claim_name, sandbox_claim_uid,
-                   pod_name, pod_ip, workspace_pvc_name, workspace_pvc_uid
+                   pod_name, pod_ip, pod_uid, bound_at,
+                   workspace_pvc_name, workspace_pvc_uid
                )
                SELECT e.id, s.namespace, $38, s.pod_uid, s.pod_name, s.pod_ip,
+                      CASE WHEN EXISTS (SELECT 1 FROM binding_ins) THEN s.pod_uid ELSE NULL END,
+                      CASE WHEN EXISTS (SELECT 1 FROM binding_ins) THEN now() ELSE NULL END,
                       s.workspace_pvc_name, s.workspace_pvc_uid
                  FROM env_ins e
                  JOIN leased_slot s ON true
@@ -159,8 +204,21 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                       sandbox_claim_uid = EXCLUDED.sandbox_claim_uid,
                       pod_name = EXCLUDED.pod_name,
                       pod_ip = EXCLUDED.pod_ip,
+                      pod_uid = COALESCE(EXCLUDED.pod_uid, sandbox_environment_backend.pod_uid),
+                      bound_at = COALESCE(EXCLUDED.bound_at, sandbox_environment_backend.bound_at),
                       workspace_pvc_name = EXCLUDED.workspace_pvc_name,
                       workspace_pvc_uid = EXCLUDED.workspace_pvc_uid
+           ),
+           egress_ins AS (
+               INSERT INTO sandbox_egress_enforcement (pod_uid, environment_id, node, state)
+               SELECT b.pod_uid, e.id, '', 'disconnected'
+                 FROM binding_ins b
+                 JOIN env_ins e ON true
+               ON CONFLICT (pod_uid) DO UPDATE
+                  SET environment_id = EXCLUDED.environment_id,
+                      lockdown_refusal = CASE
+                          WHEN sandbox_egress_enforcement.environment_id IS DISTINCT FROM EXCLUDED.environment_id
+                          THEN NULL ELSE sandbox_egress_enforcement.lockdown_refusal END
            ),
            log_ins AS (
                INSERT INTO environment_logs
@@ -169,13 +227,16 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                  FROM env_ins e
                  JOIN leased_slot s ON true
                  CROSS JOIN (VALUES
-                     ($39, 'ensure_namespace', 'completed', 'Namespace ready', NULL::jsonb),
-                     ($40, 'create_claim', 'started', 'Requesting sandbox', NULL::jsonb),
+                     ($39, 'ensure_namespace', 'completed', 'Namespace ready', NULL::jsonb, true),
+                     ($40, 'create_claim', 'started', 'Requesting sandbox', NULL::jsonb, true),
                      ($41, 'lifecycle_transition', 'completed',
-                      'state transition pending -> creating', $42::jsonb),
-                     ($43, 'create_claim', 'completed', '', $44::jsonb),
-                     ($45, 'access_ready', 'started', $46, NULL::jsonb)
-                 ) AS l(id, phase, status, message, metadata)
+                      'state transition pending -> creating', $42::jsonb, true),
+                     ($43, 'create_claim', 'completed', '', $44::jsonb, true),
+                     ($45, 'access_ready', 'started', $46, NULL::jsonb, true),
+                     ($57, 'workspace_bind', 'completed', '', $58::jsonb,
+                      EXISTS (SELECT 1 FROM binding_ins))
+                 ) AS l(id, phase, status, message, metadata, include_row)
+                WHERE l.include_row
            ),
            journal_ins AS (
                INSERT INTO environment_lifecycle_journal
@@ -205,6 +266,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                   s.state AS slot_state,
                   s.daemon_parked_at AS slot_daemon_parked_at,
                   s.leased_environment_id AS slot_leased_environment_id,
+                  EXISTS (SELECT 1 FROM binding_ins) AS binding_precommitted,
                   CASE WHEN s.pod_uid IS NOT NULL
                        THEN (SELECT 1 FROM (SELECT pg_notify('environment_logs', e.id)) AS _n)
                        ELSE 0
@@ -266,6 +328,11 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
         .bind(p.body.dedicated_cpu)
         .bind(p.runtime.storage_layout.as_str())
         .bind(&prelease.target.previous_rollout_family)
+        .bind(predecide_plain_interception)
+        .bind(&prelease.initial_bootstrap.projection_selection_sha256)
+        .bind(&prelease.initial_bootstrap.managed_credential_clients)
+        .bind(uuid::Uuid::new_v4().simple().to_string())
+        .bind(&bind_log_meta)
         .fetch_optional(&mut **transaction)
         .await
         .map_err(insert_refused)?;
@@ -304,8 +371,9 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
             daemon_parked_at: row.try_get("slot_daemon_parked_at")?,
             leased_environment_id: row.try_get("slot_leased_environment_id")?,
         };
+        let binding_precommitted: bool = row.try_get("binding_precommitted")?;
         let preleased = prelease
-            .into_preleased(&plan.wctx.pool, slot, started)
+            .into_preleased(&plan.wctx.pool, slot, started, binding_precommitted)
             .map_err(AppError::Internal)?;
         Some(Box::new(InlineWarmPrefetch::PreLeasedDirect(Box::new(
             preleased,

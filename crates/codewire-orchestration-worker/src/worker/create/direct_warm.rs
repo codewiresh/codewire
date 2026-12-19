@@ -445,7 +445,7 @@ async fn execute_leased_direct_warm_create(
     if !already_stamped {
         pre_wake_leased_standard_pod(env, CREATE_MUTATION_STATES, &slot_pod_ip);
     }
-    let (patched_pod_broker, pre_bind_access) = await_external_mutation(async {
+    let k8s_result = await_external_mutation(async {
         let patch_fut = async {
             if already_stamped {
                 Ok(false)
@@ -484,19 +484,45 @@ async fn execute_leased_direct_warm_create(
         let (is_broker, pre_bind_access) = tokio::try_join!(patch_fut, access_fut)?;
         Ok((is_broker, pre_bind_access))
     })
-    .await?;
+    .await;
+    let (patched_pod_broker, pre_bind_access) = match k8s_result {
+        Ok(pair) => pair,
+        Err(error) => {
+            if leased.binding_precommitted {
+                // Fail-closed cleanup: release the TX1-precommitted binding if
+                // Pod identity patching or pre-bind access failed.
+                let _ = sqlx::query(
+                    "UPDATE sandbox_workspace_bindings \
+                        SET released_at = now() \
+                      WHERE environment_id = $1 AND pod_uid = $2 AND released_at IS NULL",
+                )
+                .bind(env_id)
+                .bind(&slot_pod_uid)
+                .execute(authority.pool())
+                .await;
+            }
+            return Err(error);
+        }
+    };
 
     let (proven_pod_uid, gateway_elapsed, daemon_read, post_bind_access) =
-        commit_binding_and_prove(
-            ctx,
-            authority,
-            &placement,
-            intent,
-            &leased,
-            profile,
-            patched_pod_broker,
-        )
-        .await?;
+        if leased.binding_precommitted {
+            notify_precommitted_binding_and_prove(
+                ctx, authority, &placement, intent, env, &leased, profile,
+            )
+            .await?
+        } else {
+            commit_binding_and_prove(
+                ctx,
+                authority,
+                &placement,
+                intent,
+                &leased,
+                profile,
+                patched_pod_broker,
+            )
+            .await?
+        };
 
     let handover = finalize_direct_create(
         authority,
@@ -537,6 +563,7 @@ struct LeasedDirectSlot {
     resumed: bool,
     accepted_at: Option<std::time::Instant>,
     created_audit: Option<InlineCreatedAudit>,
+    binding_precommitted: bool,
 }
 
 async fn lease_or_resume_direct_slot(
@@ -600,6 +627,7 @@ async fn lease_or_resume_direct_slot(
             resumed: true,
             accepted_at: None,
             created_audit: None,
+            binding_precommitted: false,
         }));
     }
 
@@ -704,7 +732,107 @@ async fn lease_or_resume_direct_slot(
         resumed: false,
         accepted_at: None,
         created_audit: None,
+        binding_precommitted: false,
     }))
+}
+
+/// Fast path when TX1 already inserted `sandbox_workspace_bindings` +
+/// `sandbox_egress_enforcement` + `workspace_bind` log atomically with the
+/// slot lease: skips TX2 entirely, wakes any parked `BindWorkspace` RPC now
+/// that the Pod's Kubernetes identity labels are stamped, and proves access
+/// under `authority.run_while_authoritative_for_states_after_commit`.
+#[allow(clippy::too_many_arguments)]
+async fn notify_precommitted_binding_and_prove(
+    ctx: &WorkerContext,
+    authority: &ActivityAuthority,
+    placement: &Placement,
+    intent: &RenderingIntent,
+    env: &EnvironmentRow,
+    leased: &LeasedDirectSlot,
+    profile: StartProfile,
+) -> anyhow::Result<(String, Duration, DirectDaemonRead, PostBindAccess)> {
+    let slot = &leased.slot;
+    let env_id = intent.identity.environment_id.as_str();
+    if let Some(started) = leased.accepted_at
+        && let Some(path) =
+            super::super::start_timing::create_milestone_path(&env.state, StartPath::Warm)
+    {
+        record_create_milestone(
+            env_id,
+            CreateMilestone::Bound,
+            path,
+            profile,
+            started.elapsed(),
+        );
+    }
+
+    // Publish direct Pod IP hint BEFORE waking BindWorkspace so prove_access_fast
+    // dials slot.pod_ip immediately once the host key lands.
+    let (bound_pod_tx, bound_pod_rx) = watch::channel(Some(BoundPodHint {
+        pod_name: slot.pod_name.clone(),
+        pod_uid: slot.pod_uid.clone(),
+        pod_ip: slot.pod_ip.clone(),
+    }));
+    let _ = &bound_pod_tx;
+    if let Some(notifications) = &ctx.binding_notifications {
+        notifications.notify(&slot.pod_uid);
+    }
+    // Wake any BindWorkspace long-poll parked on another orchestration replica
+    // without opening a TX2 transaction or locking environments FOR UPDATE.
+    let _ = sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(crate::workspace_binding::WORKSPACE_BINDINGS_CHANNEL)
+        .bind(&slot.pod_uid)
+        .execute(authority.pool())
+        .await;
+
+    let _wake_guard = wake_bound_standard_pod_until_ready(
+        WriteOutcome::Recorded,
+        env,
+        CREATE_MUTATION_STATES,
+        &slot.pod_ip,
+    );
+
+    let runtime = ctx.require_runtime()?;
+    let daemon_svc_fut = async {
+        if leased.resumed {
+            Ok(PostBindAccess::Complete)
+        } else {
+            await_external_mutation(runtime.ensure_daemon_service_for_create(placement, intent))
+                .await
+        }
+    };
+    let host_keys = RecordedHostKeys(&ctx.pool);
+    let gateway_started = std::time::Instant::now();
+    let daemon_read = DirectDaemonRead::spawn(&ctx.sandbox_cfg.session_secret, env_id, slot);
+    let (proven_pod_uid, post_bind_access) = match authority
+        .run_while_authoritative_for_states_after_commit(CREATE_MUTATION_STATES, async {
+            let prove_fut =
+                prove_direct_warm_access(ctx, runtime, placement, env, &host_keys, bound_pod_rx);
+            tokio::try_join!(prove_fut, daemon_svc_fut)
+        })
+        .await
+    {
+        Ok(pair) => pair,
+        Err(error) => {
+            if is_authority_lost(&error)
+                && let Err(cleanup_err) = runtime.delete_access(placement, env_id).await
+            {
+                tracing::warn!(
+                    env = env_id,
+                    error = %cleanup_err,
+                    "direct warm create lost authority after precommitted bind; access cleanup failed"
+                );
+            }
+            return Err(error);
+        }
+    };
+    let gateway_elapsed = gateway_started.elapsed();
+    Ok((
+        proven_pod_uid,
+        gateway_elapsed,
+        daemon_read,
+        post_bind_access,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
