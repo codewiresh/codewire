@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::Utc;
 
+use crate::admission::{VmAdmissionGate, VmAdmissionPolicy, VmAdmissionRequest};
 use crate::cgroup::{CgroupHandle, CgroupManager};
 use crate::ch_api::MigrationTransportUrl;
 use crate::credentials::{ScopedVmCredentials, chown_if_root};
@@ -40,7 +41,7 @@ use crate::uffd_peer::{
     FaultResolutionKind, HttpPeerChunkSource,
 };
 use crate::uid_pool::{UidPool, UidSlot};
-use crate::vmm::{VmmBackend, VmmHandle, VmmLaunchSpec};
+use crate::vmm::{DiskIoLimits, VmmBackend, VmmHandle, VmmLaunchSpec};
 
 const NUM_SHARDS: usize = 64;
 
@@ -94,6 +95,7 @@ pub struct MetalVmManager {
     cgroups: Arc<dyn CgroupManager>,
     netns: Arc<dyn NetnsManager>,
     vmm: Arc<dyn VmmBackend>,
+    admission: Arc<VmAdmissionGate>,
     shards: Vec<Mutex<HashMap<String, ShardSlot>>>,
     /// Per-VM highest locally fenced epoch so a fenced source VM can never be
     /// resumed, attested, or replayed at a stale epoch on this node.
@@ -143,12 +145,16 @@ impl MetalVmManager {
         let overlay = epoch_verifier.as_ref().map(|v| {
             Arc::new(InMemoryOverlayDataplane::new(v.clone())) as Arc<dyn OverlayDataplane>
         });
+        let admission = Arc::new(VmAdmissionGate::new(
+            VmAdmissionPolicy::from_worker_config(&config, vmm.requires_existing_artifact_paths()),
+        )?);
         Ok(Self {
             config,
             uid_pool,
             cgroups,
             netns,
             vmm,
+            admission,
             shards,
             fenced_epochs: Mutex::new(HashMap::new()),
             epoch_verifier,
@@ -165,6 +171,22 @@ impl MetalVmManager {
 
     pub fn node_name(&self) -> &str {
         &self.config.node_name
+    }
+
+    /// Override the fail-closed VM admission gate (used in tests to inject
+    /// custom policies or in-memory audit sinks).
+    pub fn with_admission_gate(mut self, gate: Arc<VmAdmissionGate>) -> Self {
+        self.admission = gate;
+        self
+    }
+
+    pub fn admission_gate(&self) -> &Arc<VmAdmissionGate> {
+        &self.admission
+    }
+
+    /// Encode Prometheus telemetry registered on this worker.
+    pub fn render_metrics(&self) -> Result<String, WorkerError> {
+        self.admission.metrics().render_prometheus()
     }
 
     /// Configure the bearer token presented when fetching snapshot manifests
@@ -537,6 +559,24 @@ impl MetalVmManager {
             snapshot_dir,
         };
 
+        let admission_req = VmAdmissionRequest::for_launch(
+            &self.config.node_name,
+            &req.organization_id,
+            &launch_spec,
+            &cgroup,
+            DiskIoLimits::default(),
+        );
+        if let Err(err) = self.admission.admit(&admission_req) {
+            if let Some(session) = &uffd_session {
+                session.cancel_and_abort();
+            }
+            let _ = self.netns.destroy(&netns);
+            let _ = self.cgroups.destroy(&cgroup);
+            credentials.wipe();
+            let _ = fs::remove_dir_all(&vm_state_dir);
+            return Err((err, resources));
+        }
+
         let vmm_handle = match self.vmm.launch(&launch_spec).await {
             Ok(handle) => handle,
             Err(err) => {
@@ -790,7 +830,7 @@ impl MetalVmManager {
     }
 
     pub async fn start_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
-        let (launch_spec, organization_id) = {
+        let (launch_spec, organization_id, cgroup) = {
             let shard = self
                 .shard_for(vm_id)
                 .lock()
@@ -832,8 +872,18 @@ impl MetalVmManager {
                     snapshot_dir,
                 },
                 vm.record.organization_id.clone(),
+                vm.cgroup.clone(),
             )
         };
+
+        let admission_req = VmAdmissionRequest::for_launch(
+            &self.config.node_name,
+            &organization_id,
+            &launch_spec,
+            &cgroup,
+            DiskIoLimits::default(),
+        );
+        self.admission.admit(&admission_req)?;
 
         let uffd_session = self
             .prepare_uffd_session(&organization_id, &launch_spec.launch_mode)

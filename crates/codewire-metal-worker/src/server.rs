@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 
+use crate::admission::PROMETHEUS_CONTENT_TYPE;
 use crate::credentials::constant_time_token_eq;
 use crate::error::WorkerError;
 use crate::manager::MetalVmManager;
@@ -35,6 +36,7 @@ pub struct ServerState {
 pub fn build_router(state: ServerState) -> Router {
     Router::new()
         .route("/v1/healthz", get(healthz))
+        .route("/metrics", get(metrics))
         .route("/v1/capacity", get(capacity))
         .route("/v1/vms", get(list_vms).post(create_vm))
         .route("/v1/vms/{vm_id}", get(get_vm).delete(destroy_vm))
@@ -87,6 +89,16 @@ fn require_auth(headers: &HeaderMap, expected: &str) -> Result<(), WorkerError> 
 
 async fn healthz() -> StatusCode {
     StatusCode::OK
+}
+
+async fn metrics(State(state): State<ServerState>) -> Result<Response, WorkerError> {
+    let body = state.manager.render_metrics()?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)],
+        body,
+    )
+        .into_response())
 }
 
 async fn capacity(

@@ -44,6 +44,12 @@ pub enum WorkerError {
     #[error("VMM confinement or launch failed: {0}")]
     Vmm(String),
 
+    #[error("VM admission denied ({reason}): {detail}")]
+    AdmissionDenied {
+        reason: &'static str,
+        detail: String,
+    },
+
     #[error(
         "stale migration epoch for VM {vm_id}: active epoch {active_epoch}, presented {presented_epoch}"
     )]
@@ -74,7 +80,7 @@ impl WorkerError {
         match self {
             Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::EpochFencingViolation(_) => StatusCode::FORBIDDEN,
+            Self::EpochFencingViolation(_) | Self::AdmissionDenied { .. } => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::AlreadyExists(_)
             | Self::InvalidStateTransition { .. }

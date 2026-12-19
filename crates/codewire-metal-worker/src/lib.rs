@@ -1,6 +1,7 @@
 //! `cw-metal-worker`: bare-metal Talos worker daemon supervising per-VM
 //! confined Cloud Hypervisor `v55.0` VMMs behind `RuntimeDriver` (#8109).
 
+pub mod admission;
 pub mod cgroup;
 pub mod ch_api;
 pub mod credentials;

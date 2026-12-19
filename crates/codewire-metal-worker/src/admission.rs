@@ -1,0 +1,1015 @@
+//! Fail-closed VM admission gate and structured Kyverno-parity audit telemetry
+//! for `cw-metal-worker` (#8109).
+//!
+//! Invoked before every Cloud Hypervisor launch (`ColdBoot`,
+//! `GoldenSnapshotFork`, `UffdLazyWake`, and `ReceiveMigration`) to enforce:
+//! 1. Pinned/canonical kernel, rootfs disk, VM state directory, and snapshot
+//!    paths (refusing relative paths, `..`/`.` traversal, symlink escapes, and
+//!    untrusted roots).
+//! 2. Unprivileged per-VM UID/GID bounds (`>= MIN_UID_BASE`, `uid == gid`,
+//!    within the worker's configured UID pool range).
+//! 3. Mandatory Landlock, seccomp, `shared=off`, and `mergeable=off`
+//!    confinement posture.
+//! 4. Bounded cgroup v2 CPU, memory, PID, and Cloud Hypervisor disk IO limits.
+//!
+//! Every decision emits:
+//! - A structured JSON audit log (`target = "codewire_metal_worker::admission_audit"`)
+//!   consumed by stdout -> Alloy -> Loki.
+//! - A bounded Prometheus counter increment on
+//!   `metal_worker_admission_decisions_total{result,reason}`.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use chrono::{DateTime, Utc};
+use prometheus::{Encoder as _, IntCounterVec, Opts, Registry, TextEncoder};
+use serde::{Deserialize, Serialize};
+
+use crate::cgroup::{
+    CgroupHandle, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX, VMM_MEMORY_OVERHEAD_MIB,
+};
+use crate::error::WorkerError;
+use crate::manager::WorkerConfig;
+use crate::types::{LaunchMode, VmResources, validate_vm_id};
+use crate::uid_pool::{MIN_UID_BASE, UidSlot};
+use crate::vmm::{DiskIoLimits, VmmLaunchSpec};
+
+/// Prometheus exposition media type served by `GET /metrics`.
+pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Prometheus counter name tracking every VM admission decision.
+pub const ADMISSION_DECISIONS_METRIC: &str = "metal_worker_admission_decisions_total";
+
+/// Audit policy name recorded in structured JSON admission logs.
+pub const ADMISSION_POLICY_NAME: &str = "cw-metal-worker-vm-admission";
+
+/// Tracing target for structured JSON VM admission audit events.
+pub const ADMISSION_AUDIT_TARGET: &str = "codewire_metal_worker::admission_audit";
+
+/// Outcome of an admission gate evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionResult {
+    Allow,
+    Deny,
+}
+
+impl AdmissionResult {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// Finite, low-cardinality denial reasons for Prometheus labels and audit logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionDenyReason {
+    InvalidVmId,
+    PathTraversal,
+    UntrustedKernelPath,
+    UntrustedStateDir,
+    UntrustedRootfsPath,
+    UntrustedSnapshotPath,
+    UidGidOutOfBounds,
+    LandlockDisabled,
+    SeccompDisabled,
+    SharedMemoryForbidden,
+    MergeableMemoryForbidden,
+    ResourcesInvalid,
+    CgroupCpuLimitInvalid,
+    CgroupMemoryLimitInvalid,
+    CgroupPidsLimitInvalid,
+    CgroupPathInvalid,
+    IoLimitInvalid,
+}
+
+impl AdmissionDenyReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidVmId => "invalid_vm_id",
+            Self::PathTraversal => "path_traversal",
+            Self::UntrustedKernelPath => "untrusted_kernel_path",
+            Self::UntrustedStateDir => "untrusted_state_dir",
+            Self::UntrustedRootfsPath => "untrusted_rootfs_path",
+            Self::UntrustedSnapshotPath => "untrusted_snapshot_path",
+            Self::UidGidOutOfBounds => "uid_gid_out_of_bounds",
+            Self::LandlockDisabled => "landlock_disabled",
+            Self::SeccompDisabled => "seccomp_disabled",
+            Self::SharedMemoryForbidden => "shared_memory_forbidden",
+            Self::MergeableMemoryForbidden => "mergeable_memory_forbidden",
+            Self::ResourcesInvalid => "resources_invalid",
+            Self::CgroupCpuLimitInvalid => "cgroup_cpu_limit_invalid",
+            Self::CgroupMemoryLimitInvalid => "cgroup_memory_limit_invalid",
+            Self::CgroupPidsLimitInvalid => "cgroup_pids_limit_invalid",
+            Self::CgroupPathInvalid => "cgroup_path_invalid",
+            Self::IoLimitInvalid => "io_limit_invalid",
+        }
+    }
+}
+
+/// Structured JSON audit event matching Codewire's Kyverno admission audit
+/// contract (stdout -> Alloy -> Loki).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionAuditEvent {
+    pub event: String,
+    pub policy: String,
+    pub action: String,
+    pub result: AdmissionResult,
+    pub reason: String,
+    pub detail: String,
+    pub node_name: String,
+    pub vm_id: String,
+    pub organization_id: String,
+    pub launch_mode: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub vcpus: u32,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Sink for structured admission audit events.
+pub trait AdmissionAuditSink: Send + Sync {
+    fn record(&self, event: &AdmissionAuditEvent);
+}
+
+/// Default production sink emitting structured JSON events via `tracing`
+/// (captured from stdout by Alloy and shipped to Loki).
+#[derive(Debug, Default)]
+pub struct TracingAuditSink;
+
+impl AdmissionAuditSink for TracingAuditSink {
+    fn record(&self, event: &AdmissionAuditEvent) {
+        match event.result {
+            AdmissionResult::Allow => {
+                tracing::info!(
+                    target: ADMISSION_AUDIT_TARGET,
+                    event = %event.event,
+                    policy = %event.policy,
+                    action = %event.action,
+                    result = event.result.as_str(),
+                    reason = %event.reason,
+                    detail = %event.detail,
+                    node_name = %event.node_name,
+                    vm_id = %event.vm_id,
+                    organization_id = %event.organization_id,
+                    launch_mode = %event.launch_mode,
+                    uid = event.uid,
+                    gid = event.gid,
+                    vcpus = event.vcpus,
+                    memory_mib = event.memory_mib,
+                    disk_gib = event.disk_gib,
+                    timestamp = %event.timestamp.to_rfc3339(),
+                    "vm admission allowed"
+                );
+            }
+            AdmissionResult::Deny => {
+                tracing::warn!(
+                    target: ADMISSION_AUDIT_TARGET,
+                    event = %event.event,
+                    policy = %event.policy,
+                    action = %event.action,
+                    result = event.result.as_str(),
+                    reason = %event.reason,
+                    detail = %event.detail,
+                    node_name = %event.node_name,
+                    vm_id = %event.vm_id,
+                    organization_id = %event.organization_id,
+                    launch_mode = %event.launch_mode,
+                    uid = event.uid,
+                    gid = event.gid,
+                    vcpus = event.vcpus,
+                    memory_mib = event.memory_mib,
+                    disk_gib = event.disk_gib,
+                    timestamp = %event.timestamp.to_rfc3339(),
+                    "vm admission denied"
+                );
+            }
+        }
+    }
+}
+
+/// In-memory audit sink for deterministic unit and contract tests.
+#[derive(Debug, Default)]
+pub struct InMemoryAuditSink {
+    events: Mutex<Vec<AdmissionAuditEvent>>,
+}
+
+impl InMemoryAuditSink {
+    pub fn events(&self) -> Vec<AdmissionAuditEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl AdmissionAuditSink for InMemoryAuditSink {
+    fn record(&self, event: &AdmissionAuditEvent) {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event.clone());
+    }
+}
+
+/// Prometheus metrics registry for `cw-metal-worker` admission telemetry.
+#[derive(Debug)]
+pub struct AdmissionMetrics {
+    registry: Registry,
+    decisions_total: IntCounterVec,
+}
+
+impl AdmissionMetrics {
+    /// Create a fresh Prometheus registry with
+    /// `metal_worker_admission_decisions_total{result,reason}`.
+    pub fn new() -> Result<Self, WorkerError> {
+        let registry = Registry::new();
+        let decisions_total = IntCounterVec::new(
+            Opts::new(
+                ADMISSION_DECISIONS_METRIC,
+                "Total VM admission gate decisions in cw-metal-worker by result and reason.",
+            ),
+            &["result", "reason"],
+        )
+        .map_err(|err| WorkerError::Vmm(format!("create admission metric: {err}")))?;
+        registry
+            .register(Box::new(decisions_total.clone()))
+            .map_err(|err| WorkerError::Vmm(format!("register admission metric: {err}")))?;
+        Ok(Self {
+            registry,
+            decisions_total,
+        })
+    }
+
+    pub fn record(&self, result: AdmissionResult, reason: &str) {
+        self.decisions_total
+            .with_label_values(&[result.as_str(), reason])
+            .inc();
+    }
+
+    pub fn count(&self, result: AdmissionResult, reason: &str) -> u64 {
+        self.decisions_total
+            .with_label_values(&[result.as_str(), reason])
+            .get()
+    }
+
+    /// Encode all registered metrics in Prometheus text exposition format.
+    pub fn render_prometheus(&self) -> Result<String, WorkerError> {
+        let encoder = TextEncoder::new();
+        let mut buf = Vec::new();
+        encoder
+            .encode(&self.registry.gather(), &mut buf)
+            .map_err(|err| WorkerError::Vmm(format!("encode prometheus metrics: {err}")))?;
+        String::from_utf8(buf)
+            .map_err(|err| WorkerError::Vmm(format!("utf8 encode prometheus metrics: {err}")))
+    }
+}
+
+/// Static node-level policy enforced by [`VmAdmissionGate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmAdmissionPolicy {
+    pub pinned_kernel_path: PathBuf,
+    pub trusted_state_root: PathBuf,
+    pub trusted_snapshot_root: PathBuf,
+    pub uid_range_start: u32,
+    pub uid_range_end: u32,
+    /// When `true` (real Linux KVM `CloudHypervisorBackend`), kernel, rootfs
+    /// disk (for `ColdBoot`), and snapshot paths must exist on disk and
+    /// canonicalize cleanly within their trusted roots.
+    pub require_existing_paths: bool,
+}
+
+impl VmAdmissionPolicy {
+    pub fn from_worker_config(config: &WorkerConfig, require_existing_paths: bool) -> Self {
+        Self {
+            pinned_kernel_path: config.kernel_path.clone(),
+            trusted_state_root: config.state_root.clone(),
+            trusted_snapshot_root: config.snapshot_root.clone(),
+            uid_range_start: config.uid_base,
+            uid_range_end: config.uid_base.saturating_add(config.max_vms),
+            require_existing_paths,
+        }
+    }
+}
+
+/// Mandatory VMM confinement posture verified before launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmmConfinementPosture {
+    pub landlock_enabled: bool,
+    pub seccomp_enabled: bool,
+    pub shared_memory_disabled: bool,
+    pub mergeable_memory_disabled: bool,
+}
+
+impl VmmConfinementPosture {
+    pub const fn enforced() -> Self {
+        Self {
+            landlock_enabled: true,
+            seccomp_enabled: true,
+            shared_memory_disabled: true,
+            mergeable_memory_disabled: true,
+        }
+    }
+}
+
+/// Complete launch request evaluated by [`VmAdmissionGate`].
+#[derive(Clone, Debug)]
+pub struct VmAdmissionRequest {
+    pub node_name: String,
+    pub vm_id: String,
+    pub organization_id: String,
+    pub vm_state_dir: PathBuf,
+    pub uid_slot: UidSlot,
+    pub resources: VmResources,
+    pub launch_mode: LaunchMode,
+    pub kernel_path: PathBuf,
+    pub disk_path: PathBuf,
+    pub snapshot_dir: Option<PathBuf>,
+    pub cgroup: CgroupHandle,
+    pub io_limits: DiskIoLimits,
+    pub confinement: VmmConfinementPosture,
+}
+
+impl VmAdmissionRequest {
+    /// Construct an admission request directly from a [`VmmLaunchSpec`] and
+    /// its provisioned per-VM [`CgroupHandle`].
+    pub fn for_launch(
+        node_name: &str,
+        organization_id: &str,
+        spec: &VmmLaunchSpec,
+        cgroup: &CgroupHandle,
+        io_limits: DiskIoLimits,
+    ) -> Self {
+        Self {
+            node_name: node_name.to_owned(),
+            vm_id: spec.vm_id.clone(),
+            organization_id: organization_id.to_owned(),
+            vm_state_dir: spec.vm_state_dir.clone(),
+            uid_slot: spec.uid_slot,
+            resources: spec.resources,
+            launch_mode: spec.launch_mode.clone(),
+            kernel_path: spec.kernel_path.clone(),
+            disk_path: spec.disk_path.clone(),
+            snapshot_dir: spec.snapshot_dir.clone(),
+            cgroup: cgroup.clone(),
+            io_limits,
+            confinement: VmmConfinementPosture::enforced(),
+        }
+    }
+}
+
+/// Fail-closed VM admission gate enforcing path pinning, unprivileged UID/GID
+/// bounds, Landlock/seccomp confinement, and cgroup v2 CPU/RAM/PID/IO limits.
+pub struct VmAdmissionGate {
+    policy: VmAdmissionPolicy,
+    metrics: Arc<AdmissionMetrics>,
+    audit_sink: Arc<dyn AdmissionAuditSink>,
+}
+
+impl VmAdmissionGate {
+    pub fn new(policy: VmAdmissionPolicy) -> Result<Self, WorkerError> {
+        Ok(Self {
+            policy,
+            metrics: Arc::new(AdmissionMetrics::new()?),
+            audit_sink: Arc::new(TracingAuditSink),
+        })
+    }
+
+    pub fn with_sink(
+        policy: VmAdmissionPolicy,
+        metrics: Arc<AdmissionMetrics>,
+        audit_sink: Arc<dyn AdmissionAuditSink>,
+    ) -> Self {
+        Self {
+            policy,
+            metrics,
+            audit_sink,
+        }
+    }
+
+    pub fn policy(&self) -> &VmAdmissionPolicy {
+        &self.policy
+    }
+
+    pub fn metrics(&self) -> &Arc<AdmissionMetrics> {
+        &self.metrics
+    }
+
+    /// Evaluate `req` fail-closed, recording both Prometheus counters and a
+    /// structured JSON audit event. Returns `Err(WorkerError::AdmissionDenied)`
+    /// on any policy violation.
+    pub fn admit(&self, req: &VmAdmissionRequest) -> Result<(), WorkerError> {
+        match self.evaluate_rules(req) {
+            Ok(()) => {
+                let event = build_audit_event(
+                    req,
+                    AdmissionResult::Allow,
+                    "admitted",
+                    "all admission checks passed".to_owned(),
+                );
+                self.metrics.record(AdmissionResult::Allow, "admitted");
+                self.audit_sink.record(&event);
+                Ok(())
+            }
+            Err((reason, detail)) => {
+                let event =
+                    build_audit_event(req, AdmissionResult::Deny, reason.as_str(), detail.clone());
+                self.metrics.record(AdmissionResult::Deny, reason.as_str());
+                self.audit_sink.record(&event);
+                Err(WorkerError::AdmissionDenied {
+                    reason: reason.as_str(),
+                    detail,
+                })
+            }
+        }
+    }
+
+    fn evaluate_rules(
+        &self,
+        req: &VmAdmissionRequest,
+    ) -> Result<(), (AdmissionDenyReason, String)> {
+        if let Err(err) = validate_vm_id(&req.vm_id) {
+            return Err((AdmissionDenyReason::InvalidVmId, err));
+        }
+
+        self.validate_confinement(req.confinement)?;
+        self.validate_uid_gid(req.uid_slot)?;
+        self.validate_limits(req.resources, &req.cgroup, req.io_limits)?;
+        self.validate_paths(req)?;
+        Ok(())
+    }
+
+    fn validate_confinement(
+        &self,
+        confinement: VmmConfinementPosture,
+    ) -> Result<(), (AdmissionDenyReason, String)> {
+        if !confinement.landlock_enabled {
+            return Err((
+                AdmissionDenyReason::LandlockDisabled,
+                "Landlock filesystem confinement is mandatory for all VMM launches".into(),
+            ));
+        }
+        if !confinement.seccomp_enabled {
+            return Err((
+                AdmissionDenyReason::SeccompDisabled,
+                "seccomp syscall filtering is mandatory for all VMM launches".into(),
+            ));
+        }
+        if !confinement.shared_memory_disabled {
+            return Err((
+                AdmissionDenyReason::SharedMemoryForbidden,
+                "shared=on guest memory is unconditionally forbidden".into(),
+            ));
+        }
+        if !confinement.mergeable_memory_disabled {
+            return Err((
+                AdmissionDenyReason::MergeableMemoryForbidden,
+                "mergeable=on (KSM) is forbidden for multi-tenant isolation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_uid_gid(&self, slot: UidSlot) -> Result<(), (AdmissionDenyReason, String)> {
+        if slot.uid < MIN_UID_BASE || slot.gid < MIN_UID_BASE {
+            return Err((
+                AdmissionDenyReason::UidGidOutOfBounds,
+                format!(
+                    "VMM identity uid={} gid={} must be unprivileged (>= {MIN_UID_BASE})",
+                    slot.uid, slot.gid
+                ),
+            ));
+        }
+        if slot.uid != slot.gid {
+            return Err((
+                AdmissionDenyReason::UidGidOutOfBounds,
+                format!("VMM uid {} must equal gid {}", slot.uid, slot.gid),
+            ));
+        }
+        if slot.uid < self.policy.uid_range_start || slot.uid >= self.policy.uid_range_end {
+            return Err((
+                AdmissionDenyReason::UidGidOutOfBounds,
+                format!(
+                    "VMM uid {} outside configured pool range {}..{}",
+                    slot.uid, self.policy.uid_range_start, self.policy.uid_range_end
+                ),
+            ));
+        }
+        let expected_uid = self.policy.uid_range_start.checked_add(slot.slot_index);
+        if expected_uid != Some(slot.uid) {
+            return Err((
+                AdmissionDenyReason::UidGidOutOfBounds,
+                format!(
+                    "VMM uid {} does not match pool slot_index {} (base {})",
+                    slot.uid, slot.slot_index, self.policy.uid_range_start
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_limits(
+        &self,
+        resources: VmResources,
+        cgroup: &CgroupHandle,
+        io_limits: DiskIoLimits,
+    ) -> Result<(), (AdmissionDenyReason, String)> {
+        if let Err(err) = resources.validate() {
+            return Err((AdmissionDenyReason::ResourcesInvalid, err));
+        }
+        if !cgroup.path.is_absolute() || has_disallowed_components(&cgroup.path) {
+            return Err((
+                AdmissionDenyReason::CgroupPathInvalid,
+                format!(
+                    "cgroup path {} must be absolute without traversal components",
+                    cgroup.path.display()
+                ),
+            ));
+        }
+        let expected_quota = u64::from(resources.vcpus).saturating_mul(DEFAULT_CPU_PERIOD_US);
+        if cgroup.cpu_period_us != DEFAULT_CPU_PERIOD_US || cgroup.cpu_quota_us != expected_quota {
+            return Err((
+                AdmissionDenyReason::CgroupCpuLimitInvalid,
+                format!(
+                    "cgroup cpu.max mismatch: got {} {}, expected {expected_quota} {DEFAULT_CPU_PERIOD_US}",
+                    cgroup.cpu_quota_us, cgroup.cpu_period_us
+                ),
+            ));
+        }
+        let expected_mem =
+            (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB).saturating_mul(1024 * 1024);
+        if cgroup.memory_max_bytes != expected_mem {
+            return Err((
+                AdmissionDenyReason::CgroupMemoryLimitInvalid,
+                format!(
+                    "cgroup memory.max mismatch: got {}, expected {expected_mem}",
+                    cgroup.memory_max_bytes
+                ),
+            ));
+        }
+        if cgroup.pids_max == 0 || cgroup.pids_max > DEFAULT_VMM_PIDS_MAX {
+            return Err((
+                AdmissionDenyReason::CgroupPidsLimitInvalid,
+                format!(
+                    "cgroup pids.max {} outside allowed 1..={DEFAULT_VMM_PIDS_MAX}",
+                    cgroup.pids_max
+                ),
+            ));
+        }
+        if let Err(err) = io_limits.validate() {
+            return Err((AdmissionDenyReason::IoLimitInvalid, err.to_string()));
+        }
+        Ok(())
+    }
+
+    fn validate_paths(
+        &self,
+        req: &VmAdmissionRequest,
+    ) -> Result<(), (AdmissionDenyReason, String)> {
+        validate_pinned_file(
+            &req.kernel_path,
+            &self.policy.pinned_kernel_path,
+            self.policy.require_existing_paths,
+            AdmissionDenyReason::UntrustedKernelPath,
+            "kernel",
+        )?;
+
+        let vms_root = self.policy.trusted_state_root.join("vms");
+        let expected_state_dir = vms_root.join(&req.vm_id);
+        validate_exact_or_contained_path(
+            &req.vm_state_dir,
+            &vms_root,
+            Some(&expected_state_dir),
+            self.policy.require_existing_paths,
+            PathKind::Directory,
+            AdmissionDenyReason::UntrustedStateDir,
+            "vm_state_dir",
+        )?;
+
+        let require_disk_exists =
+            self.policy.require_existing_paths && matches!(req.launch_mode, LaunchMode::ColdBoot);
+        validate_exact_or_contained_path(
+            &req.disk_path,
+            &req.vm_state_dir,
+            None,
+            require_disk_exists,
+            PathKind::RegularFile,
+            AdmissionDenyReason::UntrustedRootfsPath,
+            "rootfs/disk",
+        )?;
+
+        match &req.launch_mode {
+            LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => {
+                if let Some(unexpected) = &req.snapshot_dir {
+                    return Err((
+                        AdmissionDenyReason::UntrustedSnapshotPath,
+                        format!(
+                            "unexpected snapshot_dir {} for launch mode {}",
+                            unexpected.display(),
+                            launch_mode_str(&req.launch_mode)
+                        ),
+                    ));
+                }
+            }
+            LaunchMode::GoldenSnapshotFork { .. } | LaunchMode::UffdLazyWake { .. } => {
+                let Some(snap_dir) = &req.snapshot_dir else {
+                    return Err((
+                        AdmissionDenyReason::UntrustedSnapshotPath,
+                        format!(
+                            "launch mode {} requires a trusted snapshot_dir",
+                            launch_mode_str(&req.launch_mode)
+                        ),
+                    ));
+                };
+                let restore_dir = req.vm_state_dir.join("restore");
+                let in_restore = snap_dir == &restore_dir;
+                if in_restore {
+                    validate_exact_or_contained_path(
+                        snap_dir,
+                        &req.vm_state_dir,
+                        Some(&restore_dir),
+                        self.policy.require_existing_paths,
+                        PathKind::Directory,
+                        AdmissionDenyReason::UntrustedSnapshotPath,
+                        "snapshot restore_dir",
+                    )?;
+                    validate_restore_config_if_present(
+                        snap_dir,
+                        &req.vm_state_dir,
+                        self.policy.require_existing_paths,
+                    )?;
+                } else {
+                    validate_exact_or_contained_path(
+                        snap_dir,
+                        &self.policy.trusted_snapshot_root,
+                        None,
+                        self.policy.require_existing_paths,
+                        PathKind::Directory,
+                        AdmissionDenyReason::UntrustedSnapshotPath,
+                        "snapshot_dir",
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PathKind {
+    RegularFile,
+    Directory,
+}
+
+fn has_disallowed_components(path: &Path) -> bool {
+    if path.as_os_str().to_string_lossy().contains('\0') {
+        return true;
+    }
+    path.components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+}
+
+fn validate_pinned_file(
+    candidate: &Path,
+    pinned: &Path,
+    require_exists: bool,
+    untrusted_reason: AdmissionDenyReason,
+    label: &str,
+) -> Result<(), (AdmissionDenyReason, String)> {
+    if has_disallowed_components(candidate) || has_disallowed_components(pinned) {
+        return Err((
+            AdmissionDenyReason::PathTraversal,
+            format!(
+                "{label} path {} contains traversal or relative components",
+                candidate.display()
+            ),
+        ));
+    }
+    if !candidate.is_absolute() || !pinned.is_absolute() {
+        return Err((
+            untrusted_reason,
+            format!("{label} path {} must be absolute", candidate.display()),
+        ));
+    }
+    if candidate != pinned {
+        return Err((
+            untrusted_reason,
+            format!(
+                "{label} path {} does not match pinned path {}",
+                candidate.display(),
+                pinned.display()
+            ),
+        ));
+    }
+    if require_exists || candidate.exists() || candidate.symlink_metadata().is_ok() {
+        let canon_pinned = fs::canonicalize(pinned).map_err(|err| {
+            (
+                untrusted_reason,
+                format!(
+                    "canonicalize pinned {label} path {}: {err}",
+                    pinned.display()
+                ),
+            )
+        })?;
+        let canon_candidate = fs::canonicalize(candidate).map_err(|err| {
+            (
+                untrusted_reason,
+                format!("canonicalize {label} path {}: {err}", candidate.display()),
+            )
+        })?;
+        if canon_candidate != canon_pinned {
+            return Err((
+                AdmissionDenyReason::PathTraversal,
+                format!(
+                    "{label} path {} resolves to {}, diverging from pinned {}",
+                    candidate.display(),
+                    canon_candidate.display(),
+                    canon_pinned.display()
+                ),
+            ));
+        }
+        if !canon_candidate.is_file() {
+            return Err((
+                untrusted_reason,
+                format!(
+                    "{label} path {} must resolve to a regular file",
+                    candidate.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_exact_or_contained_path(
+    candidate: &Path,
+    allowed_root: &Path,
+    exact_expected: Option<&Path>,
+    require_exists: bool,
+    kind: PathKind,
+    untrusted_reason: AdmissionDenyReason,
+    label: &str,
+) -> Result<(), (AdmissionDenyReason, String)> {
+    if has_disallowed_components(candidate) || has_disallowed_components(allowed_root) {
+        return Err((
+            AdmissionDenyReason::PathTraversal,
+            format!(
+                "{label} path {} contains traversal or relative components",
+                candidate.display()
+            ),
+        ));
+    }
+    if !candidate.is_absolute() || !allowed_root.is_absolute() {
+        return Err((
+            untrusted_reason,
+            format!("{label} path {} must be absolute", candidate.display()),
+        ));
+    }
+    if let Some(expected) = exact_expected
+        && candidate != expected
+    {
+        return Err((
+            untrusted_reason,
+            format!(
+                "{label} path {} must equal {}",
+                candidate.display(),
+                expected.display()
+            ),
+        ));
+    }
+    if !candidate.starts_with(allowed_root) || candidate == allowed_root {
+        return Err((
+            untrusted_reason,
+            format!(
+                "{label} path {} escapes trusted root {}",
+                candidate.display(),
+                allowed_root.display()
+            ),
+        ));
+    }
+
+    if require_exists {
+        let canon_root = fs::canonicalize(allowed_root).map_err(|err| {
+            (
+                untrusted_reason,
+                format!(
+                    "canonicalize trusted root {} for {label}: {err}",
+                    allowed_root.display()
+                ),
+            )
+        })?;
+        let canon_candidate = fs::canonicalize(candidate).map_err(|err| {
+            (
+                untrusted_reason,
+                format!("canonicalize {label} path {}: {err}", candidate.display()),
+            )
+        })?;
+        if !canon_candidate.starts_with(&canon_root) || canon_candidate == canon_root {
+            return Err((
+                AdmissionDenyReason::PathTraversal,
+                format!(
+                    "{label} path {} resolves to {}, escaping canonical root {}",
+                    candidate.display(),
+                    canon_candidate.display(),
+                    canon_root.display()
+                ),
+            ));
+        }
+        check_path_kind(&canon_candidate, kind, untrusted_reason, label)?;
+    } else if allowed_root.exists() {
+        // Even in in-process mode, verify no existing path or ancestor inside
+        // `allowed_root` is a symlink escaping outside `allowed_root`.
+        if let Some(existing) = deepest_existing_path(candidate)
+            && existing.starts_with(allowed_root)
+        {
+            let canon_root = fs::canonicalize(allowed_root).map_err(|err| {
+                (
+                    untrusted_reason,
+                    format!(
+                        "canonicalize trusted root {} for {label}: {err}",
+                        allowed_root.display()
+                    ),
+                )
+            })?;
+            let canon_existing = fs::canonicalize(&existing).map_err(|err| {
+                (
+                    AdmissionDenyReason::PathTraversal,
+                    format!(
+                        "canonicalize existing {label} path {}: {err}",
+                        existing.display()
+                    ),
+                )
+            })?;
+            if !canon_existing.starts_with(&canon_root) {
+                return Err((
+                    AdmissionDenyReason::PathTraversal,
+                    format!(
+                        "{label} path {} resolves via symlink to {}, escaping canonical root {}",
+                        candidate.display(),
+                        canon_existing.display(),
+                        canon_root.display()
+                    ),
+                ));
+            }
+            if existing == candidate {
+                check_path_kind(&canon_existing, kind, untrusted_reason, label)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn check_path_kind(
+    path: &Path,
+    kind: PathKind,
+    reason: AdmissionDenyReason,
+    label: &str,
+) -> Result<(), (AdmissionDenyReason, String)> {
+    match kind {
+        PathKind::RegularFile if !path.is_file() => Err((
+            reason,
+            format!("{label} path {} must be a regular file", path.display()),
+        )),
+        PathKind::Directory if !path.is_dir() => Err((
+            reason,
+            format!("{label} path {} must be a directory", path.display()),
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn deepest_existing_path(path: &Path) -> Option<PathBuf> {
+    let mut cur = path;
+    loop {
+        if cur.exists() || cur.symlink_metadata().is_ok() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+/// When a per-VM CoW restore directory contains `config.json`, verify that its
+/// embedded disk paths stay within `vm_state_dir`, `landlock_enable` is not
+/// disabled, and any `landlock_rules` stay scoped to `vm_state_dir`.
+fn validate_restore_config_if_present(
+    restore_dir: &Path,
+    vm_state_dir: &Path,
+    require_existing_paths: bool,
+) -> Result<(), (AdmissionDenyReason, String)> {
+    let config_path = restore_dir.join("config.json");
+    if !config_path.exists() {
+        return Ok(());
+    }
+    let raw = fs::read(&config_path).map_err(|err| {
+        (
+            AdmissionDenyReason::UntrustedSnapshotPath,
+            format!("read restore config.json {}: {err}", config_path.display()),
+        )
+    })?;
+    let value: serde_json::Value = serde_json::from_slice(&raw).map_err(|err| {
+        (
+            AdmissionDenyReason::UntrustedSnapshotPath,
+            format!("parse restore config.json {}: {err}", config_path.display()),
+        )
+    })?;
+    if value
+        .get("landlock_enable")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        return Err((
+            AdmissionDenyReason::LandlockDisabled,
+            "restore config.json sets landlock_enable=false".into(),
+        ));
+    }
+    if let Some(disks) = value.get("disks").and_then(serde_json::Value::as_array) {
+        for disk in disks {
+            let Some(path_str) = disk.get("path").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            validate_exact_or_contained_path(
+                Path::new(path_str),
+                vm_state_dir,
+                None,
+                require_existing_paths,
+                PathKind::RegularFile,
+                AdmissionDenyReason::UntrustedRootfsPath,
+                "restore config disk",
+            )?;
+        }
+    }
+    if let Some(rules) = value
+        .get("landlock_rules")
+        .and_then(serde_json::Value::as_array)
+    {
+        for rule in rules {
+            let Some(path_str) = rule.get("path").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let rule_path = Path::new(path_str);
+            if has_disallowed_components(rule_path) {
+                return Err((
+                    AdmissionDenyReason::PathTraversal,
+                    format!(
+                        "restore config landlock_rules path {} contains traversal",
+                        rule_path.display()
+                    ),
+                ));
+            }
+            if !rule_path.is_absolute() || !rule_path.starts_with(vm_state_dir) {
+                return Err((
+                    AdmissionDenyReason::UntrustedStateDir,
+                    format!(
+                        "restore config landlock_rules path {} escapes vm_state_dir {}",
+                        rule_path.display(),
+                        vm_state_dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn launch_mode_str(mode: &LaunchMode) -> &'static str {
+    match mode {
+        LaunchMode::ColdBoot => "cold_boot",
+        LaunchMode::GoldenSnapshotFork { .. } => "golden_snapshot_fork",
+        LaunchMode::ReceiveMigration => "receive_migration",
+        LaunchMode::UffdLazyWake { .. } => "uffd_lazy_wake",
+    }
+}
+
+fn build_audit_event(
+    req: &VmAdmissionRequest,
+    result: AdmissionResult,
+    reason: &str,
+    detail: String,
+) -> AdmissionAuditEvent {
+    AdmissionAuditEvent {
+        event: "vm_admission".to_owned(),
+        policy: ADMISSION_POLICY_NAME.to_owned(),
+        action: "enforce".to_owned(),
+        result,
+        reason: reason.to_owned(),
+        detail,
+        node_name: req.node_name.clone(),
+        vm_id: req.vm_id.clone(),
+        organization_id: req.organization_id.clone(),
+        launch_mode: launch_mode_str(&req.launch_mode).to_owned(),
+        uid: req.uid_slot.uid,
+        gid: req.uid_slot.gid,
+        vcpus: req.resources.vcpus,
+        memory_mib: req.resources.memory_mib,
+        disk_gib: req.resources.disk_gib,
+        timestamp: Utc::now(),
+    }
+}

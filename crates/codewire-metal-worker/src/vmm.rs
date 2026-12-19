@@ -274,6 +274,13 @@ impl CloudHypervisorArgs {
         if !self.args.iter().any(|a| a == "--landlock") {
             return Err(WorkerError::Vmm("native --landlock is mandatory".into()));
         }
+        if !self
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--seccomp" && w[1] == "true")
+        {
+            return Err(WorkerError::Vmm("--seccomp true is mandatory".into()));
+        }
         // Whenever a disk is attached on the CLI, require either an inline
         // bounded virtio-blk rate limiter (`bw_size=` + `ops_size=`) or a
         // matching bounded `--rate-limit-group` to prevent noisy-neighbor NVMe
@@ -355,6 +362,11 @@ pub trait VmmBackend: Send + Sync {
     fn verify_pagemap(&self) -> Result<bool, WorkerError>;
     fn verify_uffd(&self) -> Result<bool, WorkerError> {
         Ok(crate::uffd::probe_uffd_capability().supported)
+    }
+    /// Whether this backend spawns a real VMM requiring kernel, disk, and
+    /// snapshot paths to exist on disk during fail-closed admission.
+    fn requires_existing_artifact_paths(&self) -> bool {
+        true
     }
 }
 
@@ -731,6 +743,10 @@ impl VmmBackend for InProcessVmmBackend {
         {
             Ok(true)
         }
+    }
+
+    fn requires_existing_artifact_paths(&self) -> bool {
+        false
     }
 }
 
