@@ -16,10 +16,21 @@ use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, WORKSPACE_DAEMON_PORT};
 /// Bound on one best-effort claim wake knock so an unreachable Pod never
 /// leaks a background task.
 const CLAIM_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Per-attempt connect bound so a SYN dropped during warm-member policy
+/// Maximum per-attempt connect bound so a SYN dropped during warm-member policy
 /// regeneration retries on a fresh socket instead of waiting for the kernel's
 /// 1 s TCP SYN RTO.
 const CLAIM_WAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Adaptive connect-timeout ladder for claim wake knocks: a healthy in-cluster
+/// SYN/SYN-ACK finishes in < 2 ms, while a SYN dropped during Cilium BPF
+/// endpoint reload after `PATCH Pod` stalls until the attempt timeout expires.
+/// Starting at 50 ms recovers ~200 ms earlier on a first-attempt drop and backs
+/// off to [`CLAIM_WAKE_ATTEMPT_TIMEOUT`] on later attempts.
+const CLAIM_WAKE_ATTEMPT_TIMEOUT_STEPS: [Duration; 4] = [
+    Duration::from_millis(50),
+    Duration::from_millis(80),
+    Duration::from_millis(120),
+    CLAIM_WAKE_ATTEMPT_TIMEOUT,
+];
 /// Interval between follow-up claim wake knocks while a create is still
 /// waiting for the bound `standard` Pod's daemon to record its SSH host key.
 ///
@@ -43,11 +54,34 @@ impl Drop for ClaimWakeGuard {
         }
     }
 }
-/// Short backoff after an immediate connect error (for example `ECONNREFUSED`
-/// or `EHOSTUNREACH` while Cilium reloads the claimed Pod's BPF program) so
-/// transient claim-time races retry instead of leaving the VM paused
-/// (codewire#7825).
-const CLAIM_WAKE_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+/// Short adaptive backoff after an immediate connect error (for example
+/// `ECONNREFUSED` or `EHOSTUNREACH` while Cilium reloads the claimed Pod's BPF
+/// program) so transient claim-time races retry promptly instead of leaving the
+/// VM paused (codewire#7825).
+const CLAIM_WAKE_ERROR_BACKOFF_STEPS: [Duration; 3] = [
+    Duration::from_millis(15),
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+];
+
+fn claim_wake_attempt_timeout(attempt_index: u32, max_timeout: Duration) -> Duration {
+    CLAIM_WAKE_ATTEMPT_TIMEOUT_STEPS
+        .get(attempt_index as usize)
+        .copied()
+        .unwrap_or(max_timeout)
+        .min(max_timeout)
+}
+
+fn claim_wake_error_backoff(error_index: u32) -> Duration {
+    CLAIM_WAKE_ERROR_BACKOFF_STEPS
+        .get(error_index as usize)
+        .copied()
+        .unwrap_or(
+            *CLAIM_WAKE_ERROR_BACKOFF_STEPS
+                .last()
+                .unwrap_or(&Duration::from_millis(50)),
+        )
+}
 
 /// Non-running bindable states in which an already-recorded
 /// (`WriteOutcome::Unchanged`) `standard` binding still wakes on retry or
@@ -327,6 +361,7 @@ async fn send_claim_wake_knock(
 ) -> bool {
     let deadline = tokio::time::Instant::now() + total_timeout;
     let mut attempts = 0_u32;
+    let mut connect_errors = 0_u32;
     let mut last_error: Option<String> = None;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -340,8 +375,8 @@ async fn send_claim_wake_knock(
             );
             return false;
         }
+        let step = claim_wake_attempt_timeout(attempts, attempt_timeout).min(remaining);
         attempts = attempts.saturating_add(1);
-        let step = attempt_timeout.min(remaining);
         match tokio::time::timeout(step, tokio::net::TcpStream::connect(target)).await {
             Ok(Ok(_stream)) => {
                 tracing::debug!(
@@ -361,10 +396,12 @@ async fn send_claim_wake_knock(
                     %error,
                     "claim wake knock connect error; retrying until deadline"
                 );
+                let backoff = claim_wake_error_backoff(connect_errors);
+                connect_errors = connect_errors.saturating_add(1);
                 let remaining_after =
                     deadline.saturating_duration_since(tokio::time::Instant::now());
                 if !remaining_after.is_zero() {
-                    tokio::time::sleep(CLAIM_WAKE_ERROR_BACKOFF.min(remaining_after)).await;
+                    tokio::time::sleep(backoff.min(remaining_after)).await;
                 }
             }
             Err(_) => {
@@ -389,6 +426,39 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn claim_wake_adaptive_ladders_start_fast_and_cap_at_bounds() {
+        assert_eq!(
+            claim_wake_attempt_timeout(0, CLAIM_WAKE_ATTEMPT_TIMEOUT),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            claim_wake_attempt_timeout(1, CLAIM_WAKE_ATTEMPT_TIMEOUT),
+            Duration::from_millis(80)
+        );
+        assert_eq!(
+            claim_wake_attempt_timeout(2, CLAIM_WAKE_ATTEMPT_TIMEOUT),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            claim_wake_attempt_timeout(3, CLAIM_WAKE_ATTEMPT_TIMEOUT),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            claim_wake_attempt_timeout(9, CLAIM_WAKE_ATTEMPT_TIMEOUT),
+            Duration::from_millis(250)
+        );
+        // Never exceeds a smaller caller-provided cap.
+        assert_eq!(
+            claim_wake_attempt_timeout(0, Duration::from_millis(30)),
+            Duration::from_millis(30)
+        );
+        assert_eq!(claim_wake_error_backoff(0), Duration::from_millis(15));
+        assert_eq!(claim_wake_error_backoff(1), Duration::from_millis(25));
+        assert_eq!(claim_wake_error_backoff(2), Duration::from_millis(50));
+        assert_eq!(claim_wake_error_backoff(9), Duration::from_millis(50));
+    }
 
     #[test]
     fn claim_wake_target_selects_standard_profile_with_valid_ip_only() {

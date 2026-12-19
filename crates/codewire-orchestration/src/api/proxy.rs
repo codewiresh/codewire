@@ -3,12 +3,11 @@
 use axum::http::StatusCode;
 use codewire_server_core::AppError;
 use codewire_server_core::auth::AuthUser;
-use codewire_server_core::org::user_org_role;
-use codewire_server_core::org::{ORGANIZATION_DELETING, org_admits_streams};
+use codewire_server_core::org::ORGANIZATION_DELETING;
 use sqlx::Row;
 
 use super::ApiState;
-use super::environments::require_environment_access;
+use super::environments::evaluate_environment_access_from_loaded;
 use super::host_operations::{HostEnvironmentState, latest_observation};
 use super::host_tunnels::TunnelTarget;
 use crate::confidential_storage::{confidential_refusal_reason, require_confidential_access};
@@ -104,62 +103,79 @@ async fn resolve_running_target_inner(
     env_id: &str,
     required_role: &str,
 ) -> Result<RunningTarget, (StatusCode, &'static str)> {
-    // Run the independent authorization, org-deletion, and environment+backend
-    // reads in parallel (1 DB RTT instead of 5 sequential RTTs), then check
-    // their outcomes in the exact same precedence order.
-    let (org_role, env_access, env_backend_row, admits_streams) = tokio::join!(
-        user_org_role(&state.pool, user, org_id),
-        require_environment_access(
-            &state.pool,
-            user,
-            env_id,
-            org_id,
-            required_role,
-            "access denied",
-        ),
-        sqlx::query(
-            "SELECT e.id, e.state, e.desired_state, e.type, e.isolation_tier, \
-                    e.runtime_backend, e.host_id, e.environment_operation_generation, \
-                    COALESCE(b.namespace, '') AS namespace, \
-                    COALESCE(b.sandbox_claim_name, '') AS claim_name, \
-                    COALESCE(b.pod_name, '') AS pod_name, \
-                    COALESCE(b.pod_ip, '') AS pod_ip, \
-                    COALESCE(b.pod_uid, '') AS pod_uid, \
-                    b.setup_owner_generation, \
-                    COALESCE(b.setup_owner_status, '') AS setup_owner_status, \
-                    COALESCE(sb.pod_uid, '') AS binding_pod_uid, \
-                    COALESCE(sb.credential_scope, '') AS binding_credential_scope \
-             FROM environments e \
-             LEFT JOIN sandbox_environment_backend b \
-               ON b.environment_id = e.id \
-             LEFT JOIN sandbox_workspace_bindings sb \
-               ON sb.environment_id = e.id AND sb.released_at IS NULL \
-             WHERE e.id = $1 AND e.org_id = $2",
-        )
-        .bind(env_id)
-        .bind(org_id)
-        .fetch_optional(&state.pool),
-        org_admits_streams(&state.pool, org_id),
-    );
-    if org_role.ok().flatten().is_none() {
+    if !user.permits_organization(org_id) {
         return Err((StatusCode::NOT_FOUND, "organization not found"));
     }
-    if env_access.is_err() {
+
+    // Consolidate membership, org-deletion, environment access, backend, and
+    // live workspace-binding reads into one single SQL round-trip and one
+    // PgPool checkout (previously 5 queries across 4 concurrent checkouts).
+    let row = sqlx::query(
+        "SELECT (SELECT role FROM org_members WHERE org_id = $2 AND user_id = $3) AS org_role, \
+                (SELECT deletion_state = 'active' FROM organizations WHERE id = $2) AS org_active, \
+                e.id, e.created_by, e.visibility, e.state, e.desired_state, e.type, \
+                e.isolation_tier, e.runtime_backend, e.host_id, \
+                e.environment_operation_generation, \
+                (SELECT permission FROM environment_access \
+                  WHERE environment_id = e.id AND user_id = $3) AS explicit_permission, \
+                COALESCE(b.namespace, '') AS namespace, \
+                COALESCE(b.sandbox_claim_name, '') AS claim_name, \
+                COALESCE(b.pod_name, '') AS pod_name, \
+                COALESCE(b.pod_ip, '') AS pod_ip, \
+                COALESCE(b.pod_uid, '') AS pod_uid, \
+                b.setup_owner_generation, \
+                COALESCE(b.setup_owner_status, '') AS setup_owner_status, \
+                COALESCE(sb.pod_uid, '') AS binding_pod_uid, \
+                COALESCE(sb.credential_scope, '') AS binding_credential_scope \
+         FROM (SELECT 1) AS _probe \
+         LEFT JOIN environments e \
+           ON e.id = $1 AND e.org_id = $2 \
+         LEFT JOIN sandbox_environment_backend b \
+           ON b.environment_id = e.id \
+         LEFT JOIN sandbox_workspace_bindings sb \
+           ON sb.environment_id = e.id AND sb.released_at IS NULL",
+    )
+    .bind(env_id)
+    .bind(org_id)
+    .bind(&user.user_id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| (StatusCode::NOT_FOUND, "organization not found"))?;
+
+    let Some(org_role): Option<String> = row.get("org_role") else {
+        return Err((StatusCode::NOT_FOUND, "organization not found"));
+    };
+    let Some(id): Option<String> = row.get("id") else {
+        return Err((StatusCode::FORBIDDEN, "access denied"));
+    };
+    let created_by: Option<String> = row.get("created_by");
+    let visibility: String = row.get("visibility");
+    let explicit_permission: Option<String> = row.get("explicit_permission");
+    if evaluate_environment_access_from_loaded(
+        &state.pool,
+        user,
+        &id,
+        org_id,
+        required_role,
+        "access denied",
+        &org_role,
+        created_by.as_deref(),
+        &visibility,
+        explicit_permission.as_deref(),
+    )
+    .await
+    .is_err()
+    {
         return Err((StatusCode::FORBIDDEN, "access denied"));
     }
-    let Some(row) = env_backend_row.ok().flatten() else {
-        return Err((StatusCode::NOT_FOUND, "environment not found"));
-    };
-    let id: String = row.get("id");
     let state_value: String = row.get("state");
     let desired_state: String = row.get("desired_state");
     let environment_type: String = row.get("type");
     let isolation_tier: String = row.get("isolation_tier");
     let operation_generation: i64 = row.get("environment_operation_generation");
-    match admits_streams {
-        Ok(true) => {}
-        Ok(false) => return Err((StatusCode::CONFLICT, ORGANIZATION_DELETING)),
-        Err(_) => return Err((StatusCode::SERVICE_UNAVAILABLE, "organization unavailable")),
+    let org_active: Option<bool> = row.get("org_active");
+    if org_active != Some(true) {
+        return Err((StatusCode::CONFLICT, ORGANIZATION_DELETING));
     }
     let runtime_backend: String = row.get("runtime_backend");
     let host_id: Option<String> = row.get("host_id");

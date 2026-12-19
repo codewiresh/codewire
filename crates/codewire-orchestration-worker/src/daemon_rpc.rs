@@ -197,12 +197,34 @@ pub async fn environment_daemon_status_for_pod_with_token(
     pod_ip: &str,
     token: String,
 ) -> AppResult<EnvironmentDaemonStatus> {
+    environment_daemon_status_for_pod_with_token_with_connect_timeout(
+        namespace,
+        environment_id,
+        pod_ip,
+        token,
+        DAEMON_CONNECT_TIMEOUT,
+    )
+    .await
+}
+
+/// Like [`environment_daemon_status_for_pod_with_token`], but uses a caller-
+/// specified TCP connect timeout so warm-claim readiness probes can retry a
+/// Cilium policy-reload dropped SYN in ~60 ms instead of waiting for Linux's
+/// 1 s TCP SYN RTO.
+pub async fn environment_daemon_status_for_pod_with_token_with_connect_timeout(
+    namespace: &str,
+    environment_id: &str,
+    pod_ip: &str,
+    token: String,
+    connect_timeout: Duration,
+) -> AppResult<EnvironmentDaemonStatus> {
     let endpoint = pod_daemon_endpoint(pod_ip)
         .unwrap_or_else(|| cluster_daemon_endpoint(namespace, environment_id));
-    let channel = connect_daemon_endpoint(
+    let channel = connect_daemon_endpoint_with_timeout(
         environment_id,
         endpoint.clone(),
         DaemonRequestBudget::Control,
+        connect_timeout,
     )
     .await?;
     let result = query_daemon(channel, token, "").await;
@@ -861,10 +883,39 @@ pub fn cached_daemon_capabilities(
     daemon_channel_pool().capabilities_at(environment_id, endpoint, budget, Instant::now())
 }
 
+/// Records recently verified `Ready` daemon capabilities onto the pooled
+/// channel for `(environment_id, endpoint, budget)` so subsequent `Exec` /
+/// `StreamExec` / `File` calls on any replica skip redundant `GetCapabilities`
+/// round-trips.
+pub fn record_daemon_capabilities(
+    environment_id: &str,
+    endpoint: &str,
+    budget: DaemonRequestBudget,
+    capabilities: v1::GetCapabilitiesResponse,
+) {
+    daemon_channel_pool().record_capabilities_at(
+        environment_id,
+        endpoint,
+        budget,
+        capabilities,
+        Instant::now(),
+    );
+}
+
 async fn connect_daemon_endpoint(
     environment_id: &str,
     endpoint: String,
     budget: DaemonRequestBudget,
+) -> AppResult<Channel> {
+    connect_daemon_endpoint_with_timeout(environment_id, endpoint, budget, DAEMON_CONNECT_TIMEOUT)
+        .await
+}
+
+async fn connect_daemon_endpoint_with_timeout(
+    environment_id: &str,
+    endpoint: String,
+    budget: DaemonRequestBudget,
+    connect_timeout: Duration,
 ) -> AppResult<Channel> {
     if let Some(cached) =
         daemon_channel_pool().get_at(environment_id, &endpoint, budget, Instant::now())
@@ -876,7 +927,7 @@ async fn connect_daemon_endpoint(
             tracing::error!(environment_id, %endpoint, %error, "build daemon endpoint failed");
             AppError::InternalMsg("failed to resolve environment daemon".into())
         })?
-        .connect_timeout(DAEMON_CONNECT_TIMEOUT)
+        .connect_timeout(connect_timeout)
         .tcp_nodelay(true)
         .http2_adaptive_window(true)
         .http2_keep_alive_interval(DAEMON_HTTP2_KEEP_ALIVE_INTERVAL)

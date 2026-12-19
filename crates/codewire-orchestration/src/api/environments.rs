@@ -498,6 +498,65 @@ pub(crate) async fn require_environment_access(
     .fetch_optional(pool)
     .await?;
 
+    evaluate_explicit_environment_grant(
+        pool,
+        user,
+        env_id,
+        org_id,
+        min_permission,
+        denied,
+        grant.as_ref().map(|(permission,)| permission.as_str()),
+    )
+    .await
+}
+
+/// Evaluates the exact same environment access policy as
+/// [`require_environment_access`] from fields already fetched in a single
+/// consolidated query (saving 3 redundant DB queries per `Exec`/`StreamExec`/
+/// `File`/`Session` call while keeping identical denial audit logging).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_environment_access_from_loaded(
+    pool: &PgPool,
+    user: &AuthUser,
+    env_id: &str,
+    org_id: &str,
+    min_permission: &str,
+    denied: &'static str,
+    role: &str,
+    created_by: Option<&str>,
+    visibility: &str,
+    explicit_permission: Option<&str>,
+) -> Result<(), AppError> {
+    if !user.permits_organization(org_id) {
+        return Err(coded(StatusCode::FORBIDDEN, "access_denied", denied));
+    }
+    let visibility =
+        EnvironmentVisibility::parse(visibility).unwrap_or(EnvironmentVisibility::Private);
+    let is_creator = created_by == Some(user.user_id.as_str());
+    if visibility::implicit_access_allowed(is_creator, role, visibility, min_permission) {
+        return Ok(());
+    }
+    evaluate_explicit_environment_grant(
+        pool,
+        user,
+        env_id,
+        org_id,
+        min_permission,
+        denied,
+        explicit_permission,
+    )
+    .await
+}
+
+async fn evaluate_explicit_environment_grant(
+    pool: &PgPool,
+    user: &AuthUser,
+    env_id: &str,
+    org_id: &str,
+    min_permission: &str,
+    denied: &'static str,
+    grant: Option<&str>,
+) -> Result<(), AppError> {
     match grant {
         None => {
             log_audit_event(
@@ -512,8 +571,8 @@ pub(crate) async fn require_environment_access(
             .await;
             Err(coded(StatusCode::FORBIDDEN, "access_denied", denied))
         }
-        Some((permission,))
-            if visibility::permission_level(&permission)
+        Some(permission)
+            if visibility::permission_level(permission)
                 < visibility::permission_level(min_permission) =>
         {
             log_audit_event(

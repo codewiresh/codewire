@@ -30,10 +30,24 @@ pub(crate) async fn connect_environment_daemon_bridge_client(
         &endpoint,
         DaemonRequestBudget::Control,
     ) {
-        Ok(client.with_preverified_capabilities(capabilities))
-    } else {
-        Ok(client)
+        return Ok(client.with_preverified_capabilities(capabilities));
     }
+    // On a cache miss (e.g. a replica that did not run CreateEnvironment),
+    // verify capabilities once and cache the Ready response on the pooled
+    // channel so subsequent Exec/StreamExec/File calls on this replica skip
+    // redundant GetCapabilities round-trips. On error, return the uncached
+    // client unchanged so the caller preserves its exact DaemonClientError
+    // mapping.
+    if let Ok(capabilities) = client.require_ready(&[]).await {
+        crate::daemon_rpc::record_daemon_capabilities(
+            &target.environment_id,
+            &endpoint,
+            DaemonRequestBudget::Control,
+            capabilities.clone(),
+        );
+        return Ok(client.with_preverified_capabilities(capabilities));
+    }
+    Ok(client)
 }
 
 /// Connects a `DaemonClient` to any running environment, whether hosted in a

@@ -55,6 +55,26 @@ pub(super) async fn prove_direct_warm_access(
     }
 }
 
+/// Adaptive TCP connect timeouts for the inline direct warm-Pod daemon
+/// readiness probe (`DirectDaemonRead`). A healthy in-cluster TCP handshake
+/// finishes in < 2 ms, whereas a SYN dropped while Cilium regenerates the
+/// freshly claimed Pod's BPF policy would otherwise stall for Linux's 1 s SYN
+/// RTO under the default 5 s `DAEMON_CONNECT_TIMEOUT`.
+const DIRECT_DAEMON_CONNECT_TIMEOUT_STEPS: [Duration; 5] = [
+    Duration::from_millis(60),
+    Duration::from_millis(80),
+    Duration::from_millis(120),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+];
+
+fn direct_daemon_connect_timeout(attempt: usize) -> Duration {
+    DIRECT_DAEMON_CONNECT_TIMEOUT_STEPS
+        .get(attempt)
+        .copied()
+        .unwrap_or(Duration::from_millis(500))
+}
+
 /// Reads daemon readiness directly from a freshly bound direct warm-Pod using
 /// its in-memory Pod-scoped credential, avoiding a redundant
 /// `sandbox_workspace_bindings` query on every create and retry.
@@ -77,18 +97,22 @@ impl DirectDaemonRead {
             let timeout = Duration::from_millis(2500);
             let deadline = tokio::time::Instant::now() + timeout;
             let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+            let mut attempt = 0usize;
             loop {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     return None;
                 }
+                let connect_timeout = direct_daemon_connect_timeout(attempt).min(remaining);
+                attempt = attempt.saturating_add(1);
                 let status = tokio::time::timeout(
                     remaining,
-                    crate::daemon_rpc::environment_daemon_status_for_pod_with_token(
+                    crate::daemon_rpc::environment_daemon_status_for_pod_with_token_with_connect_timeout(
                         &namespace,
                         &env_id,
                         &pod_ip,
                         token.clone(),
+                        connect_timeout,
                     ),
                 )
                 .await;
@@ -714,4 +738,19 @@ pub(in super::super) async fn commit_direct_create_tx3(
         org_mutation_lease_released: commit_row.lease_released,
         created_audit_recorded,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_daemon_connect_timeout_ladder_starts_fast_and_caps() {
+        assert_eq!(direct_daemon_connect_timeout(0), Duration::from_millis(60));
+        assert_eq!(direct_daemon_connect_timeout(1), Duration::from_millis(80));
+        assert_eq!(direct_daemon_connect_timeout(2), Duration::from_millis(120));
+        assert_eq!(direct_daemon_connect_timeout(3), Duration::from_millis(250));
+        assert_eq!(direct_daemon_connect_timeout(4), Duration::from_millis(500));
+        assert_eq!(direct_daemon_connect_timeout(9), Duration::from_millis(500));
+    }
 }
