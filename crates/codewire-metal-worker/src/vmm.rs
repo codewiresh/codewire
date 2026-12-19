@@ -192,13 +192,16 @@ impl CloudHypervisorArgs {
                         "--rate-limit-group".to_owned(),
                         group_arg,
                         "--disk".to_owned(),
-                        format!("path={},rate_limit_group=disk0", spec.disk_path.display()),
+                        format!(
+                            "path={},image_type=raw,rate_limit_group=disk0",
+                            spec.disk_path.display()
+                        ),
                     ]);
                 } else {
                     args.extend([
                         "--disk".to_owned(),
                         format!(
-                            "path={},{}",
+                            "path={},image_type=raw,{}",
                             spec.disk_path.display(),
                             DEFAULT_DISK_RATE_LIMITER_ARGS
                         ),

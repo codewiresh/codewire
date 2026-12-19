@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -132,24 +133,85 @@ pub trait CgroupManager: Send + Sync {
 #[derive(Debug)]
 pub struct LinuxCgroupV2Manager {
     root: PathBuf,
+    init_lock: Mutex<()>,
 }
 
 impl LinuxCgroupV2Manager {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            init_lock: Mutex::new(()),
+        }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
-}
 
-impl CgroupManager for LinuxCgroupV2Manager {
-    fn create(&self, vm_id: &str, resources: VmResources) -> Result<CgroupHandle, WorkerError> {
-        resources.validate().map_err(WorkerError::InvalidRequest)?;
-        fs::create_dir_all(&self.root)
-            .map_err(|err| WorkerError::Cgroup(format!("create {}: {err}", self.root.display())))?;
-        let subtree_control = self.root.join("cgroup.subtree_control");
+    /// Resolve and prepare the cgroup v2 root where per-VM leaf slices live.
+    ///
+    /// Inside a Kubernetes container running in a private cgroup namespace
+    /// (`/proc/self/cgroup` is `0::/`), writing a PID to a sibling host slice
+    /// under a `hostPath`-mounted `/sys/fs/cgroup` fails with `ENOENT` under
+    /// `nsdelegate`. Mounting `cgroup2` at `/var/lib/cw-metal-worker/cgroup`
+    /// exposes the container's own cgroup namespace root so per-VM slices are
+    /// nested under the Pod's cgroup ceiling.
+    fn resolve_and_prepare_root(&self) -> Result<PathBuf, WorkerError> {
+        let _guard = self
+            .init_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let in_container_cgroup_ns = self.root.starts_with("/sys/fs/cgroup")
+            && Path::new("/sys/fs/cgroup/kubepods").exists()
+            && fs::read_to_string("/proc/self/cgroup")
+                .map(|s| s.trim() == "0::/")
+                .unwrap_or(false);
+
+        let effective_root = if in_container_cgroup_ns {
+            let ns_root = PathBuf::from("/var/lib/cw-metal-worker/cgroup");
+            fs::create_dir_all(&ns_root).map_err(|err| {
+                WorkerError::Cgroup(format!("create {}: {err}", ns_root.display()))
+            })?;
+            if !ns_root.join("cgroup.controllers").exists() {
+                let status = Command::new("mount")
+                    .args(["-t", "cgroup2", "none"])
+                    .arg(&ns_root)
+                    .status()
+                    .map_err(|err| {
+                        WorkerError::Cgroup(format!(
+                            "mount cgroup2 at {}: {err}",
+                            ns_root.display()
+                        ))
+                    })?;
+                if !status.success() {
+                    return Err(WorkerError::Cgroup(format!(
+                        "`mount -t cgroup2 none {}` exited with {status}",
+                        ns_root.display()
+                    )));
+                }
+            }
+            // Linux cgroup v2 forbids enabling subtree_control while processes
+            // sit directly in the root cgroup; evacuate them into `supervisor`.
+            let supervisor = ns_root.join("supervisor");
+            fs::create_dir_all(&supervisor).map_err(|err| {
+                WorkerError::Cgroup(format!("create {}: {err}", supervisor.display()))
+            })?;
+            if let Ok(procs) = fs::read_to_string(ns_root.join("cgroup.procs")) {
+                for pid in procs.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    // Best-effort per PID: short-lived child processes may exit
+                    // between reading `cgroup.procs` and migrating them.
+                    let _ = fs::write(supervisor.join("cgroup.procs"), format!("{pid}\n"));
+                }
+            }
+            ns_root
+        } else {
+            fs::create_dir_all(&self.root).map_err(|err| {
+                WorkerError::Cgroup(format!("create {}: {err}", self.root.display()))
+            })?;
+            self.root.clone()
+        };
+
+        let subtree_control = effective_root.join("cgroup.subtree_control");
         if subtree_control.exists() {
             let current = fs::read_to_string(&subtree_control).unwrap_or_default();
             let controllers: Vec<&str> = current.split_whitespace().collect();
@@ -157,10 +219,22 @@ impl CgroupManager for LinuxCgroupV2Manager {
                 || !controllers.contains(&"memory")
                 || !controllers.contains(&"pids")
             {
-                write_cgroup_file(&self.root, "cgroup.subtree_control", "+cpu +memory +pids\n")?;
+                write_cgroup_file(
+                    &effective_root,
+                    "cgroup.subtree_control",
+                    "+cpu +memory +pids\n",
+                )?;
             }
         }
-        let dir = self.root.join(format!("vm-{vm_id}"));
+        Ok(effective_root)
+    }
+}
+
+impl CgroupManager for LinuxCgroupV2Manager {
+    fn create(&self, vm_id: &str, resources: VmResources) -> Result<CgroupHandle, WorkerError> {
+        resources.validate().map_err(WorkerError::InvalidRequest)?;
+        let effective_root = self.resolve_and_prepare_root()?;
+        let dir = effective_root.join(format!("vm-{vm_id}"));
         fs::create_dir_all(&dir)
             .map_err(|err| WorkerError::Cgroup(format!("create {}: {err}", dir.display())))?;
 
