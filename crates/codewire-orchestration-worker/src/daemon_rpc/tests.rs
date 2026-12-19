@@ -859,3 +859,64 @@ async fn daemon_channel_pool_caches_ready_capabilities_and_evicts_on_ttl_or_inva
         "cached capabilities must expire at idle TTL"
     );
 }
+
+#[tokio::test]
+async fn evict_daemon_channels_on_upstream_error_evicts_only_on_upstream_failures() {
+    let env_id = "env-evict-test-unique";
+    let endpoint = "http://10.42.0.55:7777";
+    let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+
+    daemon_channel_pool().insert_at(
+        env_id,
+        endpoint,
+        DaemonRequestBudget::Control,
+        channel.clone(),
+        Instant::now(),
+    );
+    assert!(has_cached_daemon_channel(
+        env_id,
+        endpoint,
+        DaemonRequestBudget::Control
+    ));
+
+    // Ok and non-transport errors must retain the healthy pooled channel.
+    let ok_res = evict_daemon_channels_on_upstream_error(env_id, Ok::<_, AppError>(42));
+    assert_eq!(ok_res.unwrap(), 42);
+    assert!(has_cached_daemon_channel(
+        env_id,
+        endpoint,
+        DaemonRequestBudget::Control
+    ));
+
+    let not_found_res = evict_daemon_channels_on_upstream_error(
+        env_id,
+        Err::<(), _>(AppError::NotFound("gone".into())),
+    );
+    assert!(matches!(not_found_res, Err(AppError::NotFound(_))));
+    assert!(has_cached_daemon_channel(
+        env_id,
+        endpoint,
+        DaemonRequestBudget::Control
+    ));
+
+    // Upstream transport/timeout errors must evict the pooled channel immediately.
+    let upstream_res = evict_daemon_channels_on_upstream_error(
+        env_id,
+        Err::<(), _>(AppError::Upstream(
+            "environment daemon is unavailable".into(),
+        )),
+    );
+    assert!(matches!(upstream_res, Err(AppError::Upstream(_))));
+    assert!(
+        !has_cached_daemon_channel(env_id, endpoint, DaemonRequestBudget::Control),
+        "upstream failure must evict the pooled channel immediately"
+    );
+}
+
+#[test]
+fn daemon_http2_keepalive_detects_dead_connections_well_within_idle_ttl() {
+    assert!(
+        DAEMON_HTTP2_KEEP_ALIVE_INTERVAL + DAEMON_HTTP2_KEEP_ALIVE_TIMEOUT
+            < DAEMON_CHANNEL_IDLE_TTL / 2
+    );
+}

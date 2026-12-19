@@ -250,7 +250,8 @@ pub async fn environment_daemon_status_for_worker_at_pod_ip(
         DaemonRequestBudget::Control,
     )
     .await?;
-    query_daemon(channel, token, "").await
+    let result = query_daemon(channel, token, "").await;
+    evict_daemon_channels_on_upstream_error(environment_id, result)
 }
 
 /// The CLI's name for a daemon state, as `cw` renders the public
@@ -280,13 +281,17 @@ pub async fn list_environment_daemon_sessions_for_worker(
         daemon_channel_for_runtime(pool, runtime, session_secret, namespace, environment_id)
             .await?;
     let mut client = v1::daemon_service_client::DaemonServiceClient::new(channel);
-    require_ready_daemon(&mut client, &token, &[DAEMON_CAPABILITY_SESSIONS]).await?;
-    Ok(client
-        .list_sessions(authorize(v1::ListSessionsRequest {}, &token)?)
-        .await
-        .map_err(daemon_session_error)?
-        .into_inner()
-        .sessions)
+    let result = async {
+        require_ready_daemon(&mut client, &token, &[DAEMON_CAPABILITY_SESSIONS]).await?;
+        Ok(client
+            .list_sessions(authorize(v1::ListSessionsRequest {}, &token)?)
+            .await
+            .map_err(daemon_session_error)?
+            .into_inner()
+            .sessions)
+    }
+    .await;
+    evict_daemon_channels_on_upstream_error(environment_id, result)
 }
 
 pub async fn stop_environment_daemon_session_for_worker(
@@ -301,19 +306,23 @@ pub async fn stop_environment_daemon_session_for_worker(
         daemon_channel_for_runtime(pool, runtime, session_secret, namespace, environment_id)
             .await?;
     let mut client = v1::daemon_service_client::DaemonServiceClient::new(channel);
-    require_ready_daemon(&mut client, &token, &[DAEMON_CAPABILITY_SESSIONS]).await?;
-    client
-        .stop_session(authorize(
-            v1::StopSessionRequest {
-                session_id: session_id.to_string(),
-            },
-            &token,
-        )?)
-        .await
-        .map_err(daemon_session_error)?
-        .into_inner()
-        .session
-        .ok_or_else(|| AppError::InternalMsg("environment daemon returned no session".into()))
+    let result = async {
+        require_ready_daemon(&mut client, &token, &[DAEMON_CAPABILITY_SESSIONS]).await?;
+        client
+            .stop_session(authorize(
+                v1::StopSessionRequest {
+                    session_id: session_id.to_string(),
+                },
+                &token,
+            )?)
+            .await
+            .map_err(daemon_session_error)?
+            .into_inner()
+            .session
+            .ok_or_else(|| AppError::InternalMsg("environment daemon returned no session".into()))
+    }
+    .await;
+    evict_daemon_channels_on_upstream_error(environment_id, result)
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -633,8 +642,8 @@ async fn resolve_daemon_credential(
 
 const MAX_DAEMON_CHANNELS: usize = 1024;
 const DAEMON_CHANNEL_IDLE_TTL: Duration = Duration::from_secs(60);
-const DAEMON_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
-const DAEMON_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const DAEMON_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DaemonChannelKey {
@@ -806,6 +815,40 @@ fn daemon_channel_pool() -> &'static DaemonChannelPool {
 /// or recycled Pods never reuse a stale connection.
 pub fn invalidate_daemon_channels_for_environment(environment_id: &str) {
     daemon_channel_pool().invalidate_environment(environment_id);
+}
+
+/// Evicts all pooled HTTP/2 daemon channels for `environment_id` when a daemon
+/// RPC fails with an upstream transport or timeout error so callers never stay
+/// pinned to a dead pooled connection until `DAEMON_CHANNEL_IDLE_TTL` expires.
+pub fn evict_daemon_channels_on_upstream_error<T>(
+    environment_id: &str,
+    result: AppResult<T>,
+) -> AppResult<T> {
+    if matches!(result, Err(AppError::Upstream(_))) {
+        invalidate_daemon_channels_for_environment(environment_id);
+    }
+    result
+}
+
+/// Returns `true` when `DaemonChannelPool` currently holds a live, unexpired
+/// channel for `(environment_id, endpoint, budget)`.
+pub fn has_cached_daemon_channel(
+    environment_id: &str,
+    endpoint: &str,
+    budget: DaemonRequestBudget,
+) -> bool {
+    let key = DaemonChannelKey {
+        environment_id: environment_id.to_owned(),
+        endpoint: endpoint.to_owned(),
+        budget,
+    };
+    let entries = daemon_channel_pool()
+        .entries
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.get(&key).is_some_and(|entry| {
+        Instant::now().saturating_duration_since(entry.last_used_at) < DAEMON_CHANNEL_IDLE_TTL
+    })
 }
 
 /// Returns recently verified `Ready` daemon capabilities cached on the pooled

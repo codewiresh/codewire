@@ -196,7 +196,7 @@ pub(crate) async fn open_environment_metrics_stream(
     let target = resolve_running_target(state, user, org_id, environment_id)
         .await
         .map_err(|(status, message)| huma_error(status, message))?;
-    let (channel, token) = daemon_channel(state, target, DaemonRequestBudget::Stream).await?;
+    let (channel, token) = daemon_channel(state, &target, DaemonRequestBudget::Stream).await?;
     let mut client = daemon_v1::daemon_service_client::DaemonServiceClient::new(channel);
     let request = daemon_v1::StreamMetricsRequest {
         window: window.to_daemon() as i32,

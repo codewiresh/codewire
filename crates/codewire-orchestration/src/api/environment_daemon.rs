@@ -163,12 +163,12 @@ pub async fn list_environment_daemon_sessions_core(
         DaemonRequestBudget::Control,
     )
     .await?;
-    Ok(client
+    let result = client
         .list_sessions(authorize(v1::ListSessionsRequest {}, &token)?)
         .await
-        .map_err(daemon_session_error)?
-        .into_inner()
-        .sessions)
+        .map_err(daemon_session_error)
+        .map(|reply| reply.into_inner().sessions);
+    crate::daemon_rpc::evict_daemon_channels_on_upstream_error(environment_id, result)
 }
 
 pub async fn get_environment_daemon_session_core(
@@ -187,7 +187,8 @@ pub async fn get_environment_daemon_session_core(
         DaemonRequestBudget::Control,
     )
     .await?;
-    get_daemon_session(&mut client, &token, session_id).await
+    let result = get_daemon_session(&mut client, &token, session_id).await;
+    crate::daemon_rpc::evict_daemon_channels_on_upstream_error(environment_id, result)
 }
 
 pub async fn stop_environment_daemon_session_core(
@@ -419,9 +420,25 @@ pub async fn get_environment_daemon_status_core(
     if let Some(status) = suspended::status(&state.pool, environment_id, &pod_name).await? {
         return Ok(status);
     }
-    let (channel, token) =
-        session_client::daemon_channel(state, target, DaemonRequestBudget::Control).await?;
-    query_daemon(channel, token, &pod_name).await
+    let mut allow_stale_retry =
+        session_client::daemon_channel_is_cached(state, &target, DaemonRequestBudget::Control);
+    loop {
+        let (channel, token) =
+            session_client::daemon_channel(state, &target, DaemonRequestBudget::Control).await?;
+        match query_daemon(channel, token, &pod_name).await {
+            Ok(status) => return Ok(status),
+            Err(AppError::Upstream(_)) if allow_stale_retry => {
+                crate::daemon_rpc::invalidate_daemon_channels_for_environment(environment_id);
+                allow_stale_retry = false;
+            }
+            Err(error) => {
+                return crate::daemon_rpc::evict_daemon_channels_on_upstream_error(
+                    environment_id,
+                    Err(error),
+                );
+            }
+        }
+    }
 }
 
 pub async fn get_environment_daemon_logs_core(

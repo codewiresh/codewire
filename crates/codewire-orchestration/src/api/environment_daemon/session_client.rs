@@ -47,7 +47,7 @@ pub(crate) async fn connect_running_environment_daemon_bridge_client(
     let target = super::super::proxy::resolve_running_target(state, user, org_id, environment_id)
         .await
         .map_err(|(status, message)| huma_error(status, message))?;
-    let (channel, token) = daemon_channel(state, target, DaemonRequestBudget::Control).await?;
+    let (channel, token) = daemon_channel(state, &target, DaemonRequestBudget::Control).await?;
     DaemonClient::from_channel(channel, token)
         .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
 }
@@ -66,30 +66,68 @@ pub(crate) async fn session_client_for_target(
     let target = super::super::proxy::resolve_running_target(state, user, org_id, environment_id)
         .await
         .map_err(|(status, message)| huma_error(status, message))?;
-    let (channel, token) = daemon_channel(state, target, budget).await?;
-    let mut client = v1::daemon_service_client::DaemonServiceClient::new(channel);
-    // Even a launch-budget channel must prove readiness promptly. Do not let
-    // this pre-dispatch probe inherit the longer process-start deadline.
-    tokio::time::timeout(
-        DAEMON_CONTROL_TIMEOUT,
-        require_ready_daemon(&mut client, &token, required_capabilities),
-    )
-    .await
-    .map_err(|_| AppError::Upstream("environment daemon is unavailable".into()))??;
-    Ok((client, token))
+    let mut allow_stale_retry = daemon_channel_is_cached(state, &target, budget);
+    loop {
+        let (channel, token) = daemon_channel(state, &target, budget).await?;
+        let mut client = v1::daemon_service_client::DaemonServiceClient::new(channel);
+        // Even a launch-budget channel must prove readiness promptly. Do not let
+        // this pre-dispatch probe inherit the longer process-start deadline.
+        let probe = tokio::time::timeout(
+            DAEMON_CONTROL_TIMEOUT,
+            require_ready_daemon(&mut client, &token, required_capabilities),
+        )
+        .await
+        .map_err(|_| AppError::Upstream("environment daemon is unavailable".into()))
+        .and_then(|res| res);
+        match probe {
+            Ok(()) => return Ok((client, token)),
+            Err(AppError::Upstream(_)) if allow_stale_retry => {
+                crate::daemon_rpc::invalidate_daemon_channels_for_environment(environment_id);
+                allow_stale_retry = false;
+            }
+            Err(error) => {
+                return crate::daemon_rpc::evict_daemon_channels_on_upstream_error(
+                    environment_id,
+                    Err(error),
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn daemon_channel_is_cached(
+    state: &ApiState,
+    target: &super::super::proxy::RunningTarget,
+    budget: DaemonRequestBudget,
+) -> bool {
+    match target {
+        super::super::proxy::RunningTarget::Host(_) => false,
+        super::super::proxy::RunningTarget::Sandbox(target) => {
+            let endpoint = state.environment_daemon_endpoints.endpoint_for_pod(
+                &target.namespace,
+                &target.environment_id,
+                Some(&target.pod_ip),
+            );
+            crate::daemon_rpc::has_cached_daemon_channel(&target.environment_id, &endpoint, budget)
+        }
+    }
 }
 
 /// A channel to a running environment's daemon, wherever it runs: in a
 /// sandbox, or on a host through its session's tunnel (#3609).
 pub(super) async fn daemon_channel(
     state: &ApiState,
-    target: super::super::proxy::RunningTarget,
+    target: &super::super::proxy::RunningTarget,
     budget: DaemonRequestBudget,
 ) -> AppResult<(Channel, String)> {
     Ok(match target {
         super::super::proxy::RunningTarget::Host(target) => {
-            super::host_daemon::host_daemon_channel(state.host_tunnels.clone(), target, budget)
-                .await?
+            super::host_daemon::host_daemon_channel(
+                state.host_tunnels.clone(),
+                target.clone(),
+                budget,
+            )
+            .await?
         }
         super::super::proxy::RunningTarget::Sandbox(target) => {
             if state.runtime.is_none() {
