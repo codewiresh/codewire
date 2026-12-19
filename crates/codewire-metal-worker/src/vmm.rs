@@ -376,7 +376,9 @@ impl VmmBackend for CloudHypervisorBackend {
 
             let identity = MetalVmmIdentity::new(spec.uid_slot.uid, spec.uid_slot.gid)
                 .map_err(|err| WorkerError::Vmm(format!("invalid VMM UID/GID: {err}")))?;
-            let mut read_only_files = vec![spec.kernel_path.clone()];
+            // Admit `/dev/urandom` read-only for Cloud Hypervisor's default
+            // `virtio-rng` entropy device.
+            let mut read_only_files = vec![spec.kernel_path.clone(), PathBuf::from("/dev/urandom")];
             if let Some(snap) = &spec.snapshot_dir {
                 read_only_files.push(snap.clone());
             }
