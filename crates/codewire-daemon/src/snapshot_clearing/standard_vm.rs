@@ -12,12 +12,15 @@
 //! forked VM's revalidation.
 
 use std::fs::{self, File};
+use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 
 use codewire_ext4_scrub::files;
-use codewire_ext4_scrub::{SystemTools, Tools, e2fsck, punch_unreadable_blocks};
+use codewire_ext4_scrub::{
+    SystemTools, Tools, e2fsck, punch_unreadable_blocks, wipe_unreadable_blocks,
+};
 
-use super::block::{BlockClearingError, clear_logins_at};
+use super::block::{BlockClearingError, BlockClearingReport, clear_logins_at};
 use super::{ClearingReport, LoginKind};
 
 mod live_checkpoint;
@@ -141,10 +144,45 @@ fn resolve_state_disk(root: &Path) -> Result<PathBuf, BlockClearingError> {
     Ok(path)
 }
 
+/// Clear a raw Block PVC belonging to a `standard` Sandbox (#8023). The raw
+/// block device is the VM's unified ext4 state disk (same guest directory
+/// layout as `state.raw`), so this settles ext4, removes
+/// [`STATE_DISK_LOGIN_DIRECTORIES`] and [`STATE_DISK_ENVIRONMENT_BOUND_TREES`]
+/// through `debugfs` without mounting it, settles ext4 again, and wipes every
+/// block the guest cannot read through the filesystem via `BLKDISCARD` +
+/// zero-write verification.
+pub async fn clear_standard_vm_block_volume(
+    device: &Path,
+) -> Result<BlockClearingReport, BlockClearingError> {
+    let is_block_device = std::fs::metadata(device)
+        .map_err(|_| BlockClearingError::NotBlockDevice)?
+        .file_type()
+        .is_block_device();
+    if !is_block_device {
+        return Err(BlockClearingError::NotBlockDevice);
+    }
+    let (files, _) = clear_state_disk_files(&SystemTools, device).await?;
+    let wipe = wipe_unreadable_blocks(&SystemTools, device)
+        .await
+        .map_err(BlockClearingError::Wipe)?;
+    Ok(BlockClearingReport { files, wipe })
+}
+
 async fn clear_state_disk(
     tools: &impl Tools,
     disk: &Path,
 ) -> Result<ClearingReport, BlockClearingError> {
+    let (report, block_size) = clear_state_disk_files(tools, disk).await?;
+    punch_unreadable_blocks(tools, disk, block_size)
+        .await
+        .map_err(BlockClearingError::Wipe)?;
+    Ok(report)
+}
+
+async fn clear_state_disk_files(
+    tools: &impl Tools,
+    disk: &Path,
+) -> Result<(ClearingReport, u64), BlockClearingError> {
     e2fsck(tools, disk)
         .await
         .map_err(BlockClearingError::Check)?;
@@ -166,10 +204,7 @@ async fn clear_state_disk(
     e2fsck(tools, disk)
         .await
         .map_err(BlockClearingError::Check)?;
-    punch_unreadable_blocks(tools, disk, block_size)
-        .await
-        .map_err(BlockClearingError::Wipe)?;
-    Ok(report)
+    Ok((report, block_size))
 }
 
 fn sync_path(path: &Path) -> Result<(), BlockClearingError> {

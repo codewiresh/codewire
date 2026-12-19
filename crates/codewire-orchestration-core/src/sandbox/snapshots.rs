@@ -143,6 +143,13 @@ pub enum VolumeMode {
     /// checkpoint digests and strips hibernate artifacts without mutating
     /// `state.raw` (`cw __snapshot-clear --standard-vm-live-checkpoint`).
     StandardVmLiveCheckpoint,
+    /// A `standard` runtime raw Block PVC (#8023) whose block device directly
+    /// holds the unified ext4 state disk (`agent-homes/codex`, `home/.codex`,
+    /// `home/.claude`, `home/.gemini/antigravity-cli`, `codewire/cw-runtime`).
+    /// Clearing runs non-root on `runtimeClassName: standard` (since gVisor
+    /// cannot open raw `volumeDevices`) without mounting the device
+    /// (`cw __snapshot-clear --standard-vm-block`).
+    StandardVmBlock,
 }
 
 impl VolumeMode {
@@ -152,6 +159,7 @@ impl VolumeMode {
             Self::Block => "Block",
             Self::StandardVm => "StandardVm",
             Self::StandardVmLiveCheckpoint => "StandardVmLiveCheckpoint",
+            Self::StandardVmBlock => "StandardVmBlock",
         }
     }
 
@@ -163,8 +171,14 @@ impl VolumeMode {
             Some("Block") => Some(Self::Block),
             Some("StandardVm") => Some(Self::StandardVm),
             Some("StandardVmLiveCheckpoint") => Some(Self::StandardVmLiveCheckpoint),
+            Some("StandardVmBlock") => Some(Self::StandardVmBlock),
             Some(_) => None,
         }
+    }
+
+    /// Whether this mode restores into a raw `volumeMode: Block` PVC.
+    pub fn is_raw_block(self) -> bool {
+        matches!(self, Self::Block | Self::StandardVmBlock)
     }
 }
 
@@ -269,6 +283,35 @@ pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Val
                 "terminationMessagePath": CLEARING_REPORT_PATH,
             }),
         ),
+        VolumeMode::StandardVmBlock => (
+            json!([
+                SUPPORT_IMAGE_CW,
+                CLEARING_COMMAND,
+                "--standard-vm-block",
+                CLEARING_DEVICE_PATH,
+                "--report",
+                CLEARING_REPORT_PATH
+            ]),
+            json!({
+                "volumeDevices": [{ "name": "workspace", "devicePath": CLEARING_DEVICE_PATH }],
+                "terminationMessagePath": CLEARING_REPORT_PATH,
+            }),
+        ),
+    };
+    let container_security_context = if opts.volume_mode == VolumeMode::StandardVmBlock {
+        json!({
+            "allowPrivilegeEscalation": false,
+            "readOnlyRootFilesystem": true,
+            "capabilities": { "drop": ["ALL"] },
+            "seccompProfile": { "type": "RuntimeDefault" },
+        })
+    } else {
+        json!({
+            "allowPrivilegeEscalation": false,
+            "readOnlyRootFilesystem": true,
+            "capabilities": { "drop": ["ALL"], "add": ["DAC_OVERRIDE", "FOWNER"] },
+            "seccompProfile": { "type": "RuntimeDefault" },
+        })
     };
     let mut container = json!({
         "name": "clear",
@@ -278,25 +321,33 @@ pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Val
             "requests": { "cpu": "250m", "memory": "256Mi" },
             "limits": { "cpu": "1", "memory": "512Mi" },
         },
-        "securityContext": {
-            "allowPrivilegeEscalation": false,
-            "readOnlyRootFilesystem": true,
-            "capabilities": { "drop": ["ALL"], "add": ["DAC_OVERRIDE", "FOWNER"] },
-            "seccompProfile": { "type": "RuntimeDefault" },
-        },
+        "securityContext": container_security_context,
     });
     for (key, value) in storage.as_object().expect("an object") {
         container[key] = value.clone();
     }
+    let pod_security_context = if opts.volume_mode == VolumeMode::StandardVmBlock {
+        // Non-root with fsGroup 1000 so kubelet grants group RW on the raw
+        // Block device without root or Linux capabilities (#8023).
+        json!({
+            "runAsUser": 1000,
+            "runAsGroup": 1000,
+            "runAsNonRoot": true,
+            "fsGroup": 1000,
+            "seccompProfile": { "type": "RuntimeDefault" },
+        })
+    } else {
+        // Root, because a tenant's files may have any mode, with only the
+        // capabilities that needs. No fsGroup: the kubelet changes nothing on
+        // the volume.
+        json!({ "runAsUser": 0, "runAsGroup": 0 })
+    };
     let mut pod_spec = json!({
         "restartPolicy": "Never",
         "serviceAccountName": SANDBOX_SERVICE_ACCOUNT,
         "automountServiceAccountToken": false,
         "enableServiceLinks": false,
-        // Root, because a tenant's files may have any mode, with only the
-        // capabilities that needs. No fsGroup: the kubelet changes nothing on
-        // the volume.
-        "securityContext": { "runAsUser": 0, "runAsGroup": 0 },
+        "securityContext": pod_security_context,
         "containers": [container],
     });
     if !opts.runtime_class.is_empty() {
@@ -312,7 +363,7 @@ pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Val
             "name": raw_capture_name(opts.kind, opts.snapshot_id),
         },
     });
-    if opts.volume_mode == VolumeMode::Block {
+    if opts.volume_mode.is_raw_block() {
         claim_spec["volumeMode"] = "Block".into();
     }
     json!({
@@ -645,6 +696,15 @@ mod tests {
             VolumeMode::from_label(Some("StandardVmLiveCheckpoint")),
             Some(VolumeMode::StandardVmLiveCheckpoint)
         );
+        assert_eq!(
+            VolumeMode::from_label(Some("StandardVmBlock")),
+            Some(VolumeMode::StandardVmBlock)
+        );
+        assert!(VolumeMode::Block.is_raw_block());
+        assert!(VolumeMode::StandardVmBlock.is_raw_block());
+        assert!(!VolumeMode::Filesystem.is_raw_block());
+        assert!(!VolumeMode::StandardVm.is_raw_block());
+        assert!(!VolumeMode::StandardVmLiveCheckpoint.is_raw_block());
         // A raw snapshot from a release before the label.
         assert_eq!(VolumeMode::from_label(None), Some(VolumeMode::Filesystem));
         assert_eq!(VolumeMode::from_label(Some("block")), None);
@@ -739,6 +799,61 @@ mod tests {
             json!([{ "name": "workspace", "mountPath": "/workspace" }])
         );
         assert!(container.get("volumeDevices").is_none());
+    }
+
+    #[test]
+    fn a_standard_vm_block_restore_uses_non_root_block_device_and_standard_vm_block_flag() {
+        let template = render_clearing_template(
+            "dev-sandboxes",
+            &ClearingOpts {
+                runtime_class: "standard",
+                storage_class: "linstor-standard-block",
+                volume_mode: VolumeMode::StandardVmBlock,
+                ..opts()
+            },
+        );
+        let claim = &template["spec"]["volumeClaimTemplates"][0]["spec"];
+        assert_eq!(claim["volumeMode"], "Block");
+        assert_eq!(claim["storageClassName"], "linstor-standard-block");
+        assert_eq!(claim["dataSource"]["name"], raw_snapshot_name(ID));
+        assert_eq!(claim["resources"]["requests"]["storage"], "80Gi");
+
+        let pod = &template["spec"]["podTemplate"]["spec"];
+        assert_eq!(pod["runtimeClassName"], "standard");
+        assert!(pod.get("hostUsers").is_none());
+        assert_eq!(
+            pod["securityContext"],
+            json!({
+                "runAsUser": 1000,
+                "runAsGroup": 1000,
+                "runAsNonRoot": true,
+                "fsGroup": 1000,
+                "seccompProfile": { "type": "RuntimeDefault" },
+            })
+        );
+        let container = &pod["containers"][0];
+        assert_eq!(
+            container["command"],
+            json!([
+                "/usr/local/bin/cw",
+                "__snapshot-clear",
+                "--standard-vm-block",
+                "/dev/codewire-clearing",
+                "--report",
+                "/dev/termination-log"
+            ])
+        );
+        assert_eq!(container["terminationMessagePath"], "/dev/termination-log");
+        assert_eq!(
+            container["volumeDevices"],
+            json!([{ "name": "workspace", "devicePath": "/dev/codewire-clearing" }])
+        );
+        assert!(container.get("volumeMounts").is_none());
+        let security = &container["securityContext"];
+        assert_eq!(security["capabilities"], json!({ "drop": ["ALL"] }));
+        assert_eq!(security["allowPrivilegeEscalation"], false);
+        assert_eq!(security["readOnlyRootFilesystem"], true);
+        assert!(security.get("privileged").is_none());
     }
 
     #[test]

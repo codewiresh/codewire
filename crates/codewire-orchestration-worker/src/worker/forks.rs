@@ -471,7 +471,10 @@ pub async fn run_clearing(ctx: &WorkerContext, fork_id: &str) -> anyhow::Result<
         kind: CaptureKind::EphemeralFork,
         snapshot_id: fork_id,
         support_image: cfg.support_image(),
-        runtime_class: clearing_runtime_class(&profile.runtime_class_name),
+        runtime_class: clearing_runtime_class(
+            &profile.runtime_class_name,
+            VolumeMode::StandardVmLiveCheckpoint,
+        ),
         storage_class: &storage_class,
         restore_size: &restore_size,
         volume_mode: VolumeMode::StandardVmLiveCheckpoint,

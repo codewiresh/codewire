@@ -594,3 +594,99 @@ async fn verifies_unified_live_checkpoint_without_mutating_state_raw() {
     let disk_sha_after = format!("{:x}", Sha256::digest(fs::read(&disk).unwrap()));
     assert_eq!(disk_sha_before, disk_sha_after);
 }
+
+#[tokio::test]
+async fn clear_standard_vm_block_volume_refuses_non_block_file() {
+    let scratch = tempfile::tempdir().unwrap();
+    let regular = scratch.path().join("not-a-block-device.raw");
+    fs::write(&regular, b"not a block device").unwrap();
+    assert!(matches!(
+        clear_standard_vm_block_volume(&regular).await,
+        Err(BlockClearingError::NotBlockDevice)
+    ));
+}
+
+#[tokio::test]
+async fn standard_vm_block_file_clearing_removes_state_disk_logins_and_trees() {
+    let scratch = tempfile::tempdir().unwrap();
+    let disk = scratch.path().join("block-state.raw");
+    File::create(&disk)
+        .unwrap()
+        .set_len(32 * 1024 * 1024)
+        .unwrap();
+    let status = Command::new(tool("mkfs.ext4"))
+        .args(["-q", "-F", "-b", "4096", "-E", "nodiscard"])
+        .arg(&disk)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    for dir in [
+        "agent-homes",
+        "agent-homes/codex",
+        "home",
+        "home/.codex",
+        "home/.claude",
+        "home/.gemini",
+        "home/.gemini/antigravity-cli",
+        "home/.codewire",
+        "home/.codewire/daemon",
+        "home/.codewire/daemon/sessions",
+        "codewire",
+        "codewire/cw-runtime",
+        "workspace",
+    ] {
+        debugfs_setup(&disk, &format!("mkdir {dir}"));
+    }
+    plant(
+        &disk,
+        scratch.path(),
+        "agent-homes/codex/auth.json",
+        &codex_login(),
+    );
+    plant(
+        &disk,
+        scratch.path(),
+        "home/.codex/auth.json",
+        &codex_login(),
+    );
+    plant(
+        &disk,
+        scratch.path(),
+        "home/.claude/.credentials.json",
+        &claude_login(),
+    );
+    plant(
+        &disk,
+        scratch.path(),
+        "home/.gemini/antigravity-cli/antigravity-oauth-token",
+        &antigravity_login(),
+    );
+    plant(
+        &disk,
+        scratch.path(),
+        "home/.codewire/daemon/sessions/s1.log",
+        "session-output",
+    );
+    plant(
+        &disk,
+        scratch.path(),
+        "codewire/cw-runtime/state.json",
+        "{}",
+    );
+    plant(&disk, scratch.path(), "workspace/keep.txt", "keep-me");
+
+    let (report, block_size) = clear_state_disk_files(&SystemTools, &disk).await.unwrap();
+    assert_eq!(block_size, 4096);
+    assert_eq!(report.logins_removed, 4);
+    assert_eq!(report.trees_removed, 2);
+    assert!(!holds_token(&disk));
+    assert!(matches!(
+        files::lookup_directory(&SystemTools, &disk, &["workspace"])
+            .await
+            .unwrap(),
+        Lookup::Directory(entries) if entries.iter().any(|e| e.name.as_deref() == Some("keep.txt"))
+    ));
+}

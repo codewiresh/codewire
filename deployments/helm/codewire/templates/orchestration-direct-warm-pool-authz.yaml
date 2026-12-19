@@ -739,6 +739,7 @@ spec:
         has(c.command) &&
         (c.command == ['/usr/local/bin/cw', '__snapshot-clear', '/workspace'] ||
         c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--block', '/dev/codewire-clearing', '--report', '/dev/termination-log'] ||
+        c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm-block', '/dev/codewire-clearing', '--report', '/dev/termination-log'] ||
         c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm', '/workspace', '--report', '/dev/termination-log'] ||
         c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm-live-checkpoint', '/workspace', '--report', '/dev/termination-log']) &&
         has(c.securityContext) &&
@@ -747,7 +748,8 @@ spec:
         has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem &&
         has(c.securityContext.capabilities) &&
         has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop == ['ALL'] &&
-        has(c.securityContext.capabilities.add) && c.securityContext.capabilities.add == ['DAC_OVERRIDE', 'FOWNER'] &&
+        ((!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) ||
+        c.securityContext.capabilities.add == ['DAC_OVERRIDE', 'FOWNER']) &&
         (!has(c.volumeDevices) || (size(c.volumeDevices) == 1 && c.volumeDevices[0].name == 'workspace' && c.volumeDevices[0].devicePath == '/dev/codewire-clearing'))))
       message: a direct clearing Pod runs one clear container with cw __snapshot-clear from the support image inside a VM RuntimeClass with readOnlyRootFilesystem, no privilege escalation, and only its workspace PVC
     # Exact mount-workspace script and volume state mode (new* in pool mode, existing* in start mode).

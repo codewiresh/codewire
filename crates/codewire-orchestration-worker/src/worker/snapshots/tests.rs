@@ -60,6 +60,15 @@ fn a_block_clearing_has_time_to_overwrite_its_volume_and_never_outlives_its_acti
         clearing_timeout(VolumeMode::StandardVmLiveCheckpoint, None),
         CLEARING_TIMEOUT
     );
+    assert_eq!(
+        clearing_timeout(VolumeMode::StandardVmBlock, Some(80 * GIB)),
+        CLEARING_TIMEOUT
+            + Duration::from_secs((80 * GIB) / BLOCK_CLEARING_PLANNED_BYTES_PER_SECOND)
+    );
+    assert_eq!(
+        clearing_timeout(VolumeMode::StandardVmBlock, None),
+        BLOCK_CLEARING_TIMEOUT_CAP
+    );
     assert!(BLOCK_CLEARING_TIMEOUT_CAP < Duration::from_secs(30 * 60));
 }
 
@@ -86,8 +95,12 @@ fn standard_sources_record_standard_vm_mode_and_clear_on_gvisor() {
         VolumeMode::Block
     );
     assert_eq!(
+        source_volume_mode(true, "standard", false),
+        VolumeMode::StandardVmBlock
+    );
+    assert_eq!(
         source_volume_mode(true, "standard", true),
-        VolumeMode::Block
+        VolumeMode::StandardVmBlock
     );
 
     // Clearing mode only selects `--standard-vm-live-checkpoint` when BOTH the
@@ -110,6 +123,10 @@ fn standard_sources_record_standard_vm_mode_and_clear_on_gvisor() {
         VolumeMode::StandardVm
     );
     assert_eq!(
+        effective_clearing_volume_mode(VolumeMode::StandardVmBlock, true),
+        VolumeMode::StandardVmBlock
+    );
+    assert_eq!(
         effective_clearing_volume_mode(VolumeMode::Block, true),
         VolumeMode::Block
     );
@@ -118,10 +135,30 @@ fn standard_sources_record_standard_vm_mode_and_clear_on_gvisor() {
         VolumeMode::Filesystem
     );
 
-    assert_eq!(clearing_runtime_class("standard"), "gvisor");
-    assert_eq!(clearing_runtime_class("gvisor"), "gvisor");
-    assert_eq!(clearing_runtime_class("runc"), "runc");
-    assert_eq!(clearing_runtime_class(""), "");
+    assert_eq!(
+        clearing_runtime_class("standard", VolumeMode::StandardVm),
+        "gvisor"
+    );
+    assert_eq!(
+        clearing_runtime_class("standard", VolumeMode::StandardVmLiveCheckpoint),
+        "gvisor"
+    );
+    // Raw Block standard restores cannot run under gVisor (`runsc` rejects
+    // host `volumeDevices` with ENXIO -> e2fsck exit 8), so they run non-root
+    // on `standard` (#8023).
+    assert_eq!(
+        clearing_runtime_class("standard", VolumeMode::StandardVmBlock),
+        "standard"
+    );
+    assert_eq!(
+        clearing_runtime_class("gvisor", VolumeMode::Filesystem),
+        "gvisor"
+    );
+    assert_eq!(
+        clearing_runtime_class("runc", VolumeMode::StandardVmBlock),
+        "runc"
+    );
+    assert_eq!(clearing_runtime_class("", VolumeMode::StandardVmBlock), "");
 
     assert_eq!(
         parse_standard_vm_report("cleared logins=2 trees=3 ms=415\n"),

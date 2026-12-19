@@ -74,10 +74,11 @@ pub fn run_snapshot_clear_from(arguments: impl Iterator<Item = std::ffi::OsStrin
             }
         }
         [flag, device, rest @ ..]
-            if flag == "--block"
+            if (flag == "--block" || flag == "--standard-vm-block")
                 && matches!(rest, [] | [_, _])
                 && rest.first().is_none_or(|flag| flag == "--report") =>
         {
+            let standard_vm_block = flag == "--standard-vm-block";
             let report_path = rest.get(1).map(Path::new);
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -90,7 +91,14 @@ pub fn run_snapshot_clear_from(arguments: impl Iterator<Item = std::ffi::OsStrin
                 }
             };
             let started = std::time::Instant::now();
-            match runtime.block_on(block::clear_block_volume(Path::new(device))) {
+            let result = if standard_vm_block {
+                runtime.block_on(standard_vm::clear_standard_vm_block_volume(Path::new(
+                    device,
+                )))
+            } else {
+                runtime.block_on(block::clear_block_volume(Path::new(device)))
+            };
+            match result {
                 Ok(report) => {
                     let ms = started.elapsed().as_millis();
                     let wipe = report.wipe;
@@ -136,7 +144,7 @@ pub fn run_snapshot_clear_from(arguments: impl Iterator<Item = std::ffi::OsStrin
         }
         _ => {
             eprintln!(
-                "usage: cw __snapshot-clear ROOT | --standard-vm ROOT [--report PATH] | --standard-vm-live-checkpoint ROOT [--report PATH] | --block DEVICE [--report PATH]"
+                "usage: cw __snapshot-clear ROOT | --standard-vm ROOT [--report PATH] | --standard-vm-live-checkpoint ROOT [--report PATH] | --standard-vm-block DEVICE [--report PATH] | --block DEVICE [--report PATH]"
             );
             2
         }

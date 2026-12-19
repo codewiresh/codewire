@@ -498,7 +498,10 @@ pub async fn run_clearing(
         kind: CaptureKind::Checkpoint,
         snapshot_id: checkpoint_id,
         support_image: cfg.support_image(),
-        runtime_class: clearing_runtime_class(&profile.runtime_class_name),
+        runtime_class: clearing_runtime_class(
+            &profile.runtime_class_name,
+            VolumeMode::StandardVmLiveCheckpoint,
+        ),
         storage_class: &storage_class,
         restore_size: &restore_size,
         volume_mode: VolumeMode::StandardVmLiveCheckpoint,

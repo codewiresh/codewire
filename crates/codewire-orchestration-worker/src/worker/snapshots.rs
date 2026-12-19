@@ -195,19 +195,24 @@ async fn capturing_source(pool: &PgPool, snapshot_id: &str) -> anyhow::Result<Op
     .await?)
 }
 
-/// The clearing layout recorded on a raw snapshot. A Block PVC is always a
-/// commodity guest-formatted disk; a Filesystem PVC belonging to a `standard`
-/// environment holds `state.raw` and uses `--standard-vm-live-checkpoint` ONLY
-/// when an intercepted live source produced a verified Cloud Hypervisor
-/// `vm.snapshot` checkpoint (#7242), otherwise `--standard-vm` offline
-/// clearing (#5602).
+/// The clearing layout recorded on a raw snapshot. A raw Block PVC on a
+/// `standard` environment holds the VM's unified ext4 state disk directly and
+/// uses `--standard-vm-block` (#8023); a non-standard Block PVC uses `--block`;
+/// a Filesystem PVC belonging to a `standard` environment holds `state.raw`
+/// and uses `--standard-vm-live-checkpoint` ONLY when an intercepted live
+/// source produced a verified Cloud Hypervisor `vm.snapshot` checkpoint
+/// (#7242), otherwise `--standard-vm` offline clearing (#5602).
 fn source_volume_mode(
     raw_block: bool,
     runtime_profile: &str,
     verified_live_checkpoint: bool,
 ) -> VolumeMode {
     if raw_block {
-        VolumeMode::Block
+        if runtime_profile == RUNTIME_PROFILE_STANDARD {
+            VolumeMode::StandardVmBlock
+        } else {
+            VolumeMode::Block
+        }
     } else if runtime_profile == RUNTIME_PROFILE_STANDARD {
         if verified_live_checkpoint {
             VolumeMode::StandardVmLiveCheckpoint
@@ -235,13 +240,25 @@ fn effective_clearing_volume_mode(
     }
 }
 
-/// The RuntimeClass a clearing Pod runs under. `standard` only admits
-/// `pod-runtime`, whereas a clearing Pod runs the support image inside a
-/// gVisor (`runsc`) sandbox so untrusted guest filesystems are never parsed
+/// The RuntimeClass a clearing Pod runs under.
+///
+/// Filesystem `standard` restores (`StandardVm`, `StandardVmLiveCheckpoint`)
+/// run inside gVisor (`runsc`) so untrusted guest filesystems are never parsed
 /// directly on the host kernel (Kata `commodity` was retired in #7506).
-pub(super) fn clearing_runtime_class(profile_runtime_class: &str) -> &str {
+///
+/// Raw Block `standard` restores (`StandardVmBlock`, #8023) cannot run under
+/// gVisor because `runsc` does not support raw Kubernetes `volumeDevices`
+/// (`open("/dev/codewire-clearing", O_RDWR)` returns `ENXIO`, causing `e2fsck`
+/// to exit with operational error 8). They run non-root (`1000:1000`,
+/// `capabilities: drop=[ALL]`, `readOnlyRootFilesystem`, zero network, no
+/// mount) on `standard` (`runc`).
+pub(super) fn clearing_runtime_class(profile_runtime_class: &str, volume_mode: VolumeMode) -> &str {
     if profile_runtime_class == RUNTIME_CLASS_STANDARD {
-        RUNTIME_CLASS_GVISOR
+        if volume_mode == VolumeMode::StandardVmBlock {
+            RUNTIME_CLASS_STANDARD
+        } else {
+            RUNTIME_CLASS_GVISOR
+        }
     } else {
         profile_runtime_class
     }
@@ -1037,7 +1054,7 @@ pub async fn run_clearing(
         kind: crate::runtime::CaptureKind::Snapshot,
         snapshot_id,
         support_image: cfg.support_image(),
-        runtime_class: clearing_runtime_class(&profile.runtime_class_name),
+        runtime_class: clearing_runtime_class(&profile.runtime_class_name, volume_mode),
         storage_class: &storage_class,
         restore_size: &restore_size,
         volume_mode,
@@ -1072,7 +1089,7 @@ pub async fn run_clearing(
         VolumeMode::Filesystem | VolumeMode::StandardVmLiveCheckpoint => {
             anyhow::anyhow!("clearing did not finish in time")
         }
-        VolumeMode::Block | VolumeMode::StandardVm => anyhow::anyhow!(
+        VolumeMode::Block | VolumeMode::StandardVm | VolumeMode::StandardVmBlock => anyhow::anyhow!(
             "clearing a {restore_size} {} restore did not finish within {} s, planned at {} MiB/s of writes beyond {} s",
             volume_mode.as_str(),
             timeout.as_secs(),
@@ -1089,7 +1106,7 @@ pub async fn run_clearing(
 fn clearing_timeout(volume_mode: VolumeMode, restore_bytes: Option<u64>) -> Duration {
     match volume_mode {
         VolumeMode::Filesystem | VolumeMode::StandardVmLiveCheckpoint => CLEARING_TIMEOUT,
-        VolumeMode::Block | VolumeMode::StandardVm => restore_bytes
+        VolumeMode::Block | VolumeMode::StandardVm | VolumeMode::StandardVmBlock => restore_bytes
             .map(|bytes| {
                 CLEARING_TIMEOUT
                     + Duration::from_secs(bytes / BLOCK_CLEARING_PLANNED_BYTES_PER_SECOND)
@@ -1157,7 +1174,7 @@ pub(super) fn log_clearing_report(
             );
             return;
         }
-        VolumeMode::Block => {}
+        VolumeMode::Block | VolumeMode::StandardVmBlock => {}
     }
     let Some(report) = report else {
         tracing::warn!(
