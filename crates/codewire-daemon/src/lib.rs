@@ -47,6 +47,8 @@ pub mod identity_bridge;
 pub mod identity_files;
 #[cfg(unix)]
 pub mod identity_socket;
+#[cfg(unix)]
+pub mod import_hydrate;
 pub mod java_trust;
 mod launch;
 mod lifecycle;

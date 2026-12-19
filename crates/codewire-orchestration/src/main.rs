@@ -1362,6 +1362,10 @@ async fn serve_orchestration() -> anyhow::Result<()> {
             connect_auth.clone(),
         )
         .with_unary_connect_routes_auth(
+            codewire_orchestration::connect::environment_import::router(api_state.clone()),
+            connect_auth.clone(),
+        )
+        .with_unary_connect_routes_auth(
             codewire_orchestration::connect::checkpoints::router(api_state.clone()),
             connect_auth.clone(),
         )

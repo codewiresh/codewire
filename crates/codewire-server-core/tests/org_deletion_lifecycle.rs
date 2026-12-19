@@ -2086,6 +2086,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // Ephemeral live-fork captures hold transient VolumeSnapshot objects
             // and must settle before the organization goes (0099, #6819).
             "environment_fork_captures:no_action",
+            // Local-to-cloud archive import tracking goes with its organization (0143).
+            "environment_imports:cascade",
             // Inbound channel bindings go with their organization (0089, #6875).
             "environment_inbound_channels:cascade",
             "environment_presets:no_action",
@@ -2183,6 +2185,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // with it (0050 #4663, 0121 #7467).
             "environment_identity_group_grants:cascade",
             "environment_identity_groups:cascade",
+            // Local-to-cloud archive import tracking goes with its Sandbox (0143).
+            "environment_imports:cascade",
             "environment_inbound_channels:cascade",
             "environment_lifecycle_journal:cascade",
             "environment_logs:cascade",
