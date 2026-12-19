@@ -455,10 +455,41 @@ impl Provider {
             ));
         }
 
-        // Rotation: consume the presented token atomically.
+        // Non-destructively inspect the grant first so client_id mismatches,
+        // invalid scope narrowing, and token-preparation failures never
+        // consume a live refresh token.
+        if let Some(grant) = self.tokens().get_refresh(refresh_token).await? {
+            if grant.client_id != client_id {
+                return Err(OAuthError::invalid_grant(
+                    "refresh token was issued to another client",
+                ));
+            }
+            let scopes = narrow_refresh_scopes(grant.scopes, requested_scope)?;
+            // No nonce on a refresh-issued id_token (OIDC §12.2); auth_time is
+            // not re-asserted on refresh. The sign-in carries over; a token
+            // from before sign-ins were kept starts one here.
+            let sign_in = grant.sign_in.unwrap_or_else(token::mint_sign_in_id);
+            let prepared = self
+                .prepare_tokens(&client, grant.subject, scopes, None, None, sign_in)
+                .await?;
+            let rotated = self
+                .tokens()
+                .rotate_refresh(refresh_token, client_id, prepared.rotation)
+                .await?;
+            if !rotated {
+                return Err(OAuthError::invalid_grant(
+                    "invalid or expired refresh token",
+                ));
+            }
+            return Ok(prepared.response);
+        }
+
+        // Either the token is unknown/expired/already-consumed (which the
+        // store's consume_refresh handles for replay detection / grace window
+        // / reuse revocation), or the store relies on the default get_refresh.
         let grant = self
             .tokens()
-            .consume_refresh(refresh_token)
+            .consume_refresh(refresh_token, client_id)
             .await?
             .ok_or_else(|| OAuthError::invalid_grant("invalid or expired refresh token"))?;
         if grant.client_id != client_id {
@@ -466,25 +497,7 @@ impl Provider {
                 "refresh token was issued to another client",
             ));
         }
-
-        // Scope may only be narrowed.
-        let scopes = match requested_scope {
-            Some(s) if !s.trim().is_empty() => {
-                let requested = Scopes::parse(s);
-                if let Some(bad) = requested.0.iter().find(|sc| !grant.scopes.contains(sc)) {
-                    return Err(OAuthError::new(
-                        crate::ErrorCode::InvalidScope,
-                        format!("scope exceeds the original grant: {bad}"),
-                    ));
-                }
-                requested
-            }
-            _ => grant.scopes,
-        };
-
-        // No nonce on a refresh-issued id_token (OIDC §12.2); auth_time is
-        // not re-asserted on refresh. The sign-in carries over; a token from
-        // before sign-ins were kept starts one here.
+        let scopes = narrow_refresh_scopes(grant.scopes, requested_scope)?;
         let sign_in = grant.sign_in.unwrap_or_else(token::mint_sign_in_id);
         self.issue_tokens(&client, grant.subject, scopes, None, None, sign_in)
             .await
@@ -516,10 +529,9 @@ impl Provider {
         }
     }
 
-    /// Mint the access token, sign the id_token, and (when allowed) issue a
-    /// refresh token, all belonging to `sign_in`. Shared by the code,
-    /// refresh, and device grants.
-    pub(crate) async fn issue_tokens(
+    /// Mint the access token, sign the id_token, and (when allowed) prepare a
+    /// refresh token in memory without persisting them yet.
+    async fn prepare_tokens(
         &self,
         client: &Client,
         subject: Subject,
@@ -527,7 +539,7 @@ impl Provider {
         nonce: Option<String>,
         auth_time: Option<i64>,
         sign_in: String,
-    ) -> Result<TokenResponse, OAuthError> {
+    ) -> Result<PreparedTokens, OAuthError> {
         let now = Utc::now().timestamp();
         // Per-client clock-skew tolerance, applied to the id_token's validity
         // window so RPs with a slightly-off clock still accept a fresh token
@@ -537,18 +549,12 @@ impl Provider {
 
         // Opaque access token.
         let access_token = token::mint_opaque_token();
-        self.tokens()
-            .store_access(
-                &access_token,
-                AccessGrant {
-                    subject: subject.clone(),
-                    client_id: client.id.clone(),
-                    scopes: scopes.clone(),
-                    sign_in: Some(sign_in.clone()),
-                },
-                client.access_token_lifetime_secs,
-            )
-            .await?;
+        let access_grant = AccessGrant {
+            subject: subject.clone(),
+            client_id: client.id.clone(),
+            scopes: scopes.clone(),
+            sign_in: Some(sign_in.clone()),
+        };
 
         // id_token (only for openid requests).
         let id_token = if scopes.contains("openid") {
@@ -582,34 +588,89 @@ impl Provider {
         // one unless the request asked for offline access.
         let wants_refresh = scopes.contains("offline_access")
             && client.grant_types.contains(&GrantType::RefreshToken);
-        let refresh_token = match (wants_refresh, client.refresh_token_lifetime_secs) {
-            (true, Some(ttl)) => {
-                let rt = token::mint_opaque_token();
-                self.tokens()
-                    .store_refresh(
-                        &rt,
-                        RefreshGrant {
-                            subject,
-                            client_id: client.id.clone(),
-                            scopes: scopes.clone(),
-                            sign_in: Some(sign_in),
-                        },
-                        ttl,
-                    )
-                    .await?;
-                Some(rt)
-            }
+        let refresh = match (wants_refresh, client.refresh_token_lifetime_secs) {
+            (true, Some(ttl)) => Some(crate::store::IssuedRefreshToken {
+                token: token::mint_opaque_token(),
+                grant: RefreshGrant {
+                    subject,
+                    client_id: client.id.clone(),
+                    scopes: scopes.clone(),
+                    sign_in: Some(sign_in),
+                },
+                expires_in_secs: ttl,
+            }),
             _ => None,
         };
 
-        Ok(TokenResponse {
-            access_token,
+        let response = TokenResponse {
+            access_token: access_token.clone(),
             token_type: "Bearer".into(),
             expires_in: client.access_token_lifetime_secs,
             id_token,
-            refresh_token,
+            refresh_token: refresh.as_ref().map(|r| r.token.clone()),
             scope: scopes.to_space_delimited(),
-        })
+        };
+        let rotation = crate::store::RefreshRotation {
+            access_token,
+            access_grant,
+            access_expires_in_secs: client.access_token_lifetime_secs,
+            refresh,
+        };
+        Ok(PreparedTokens { rotation, response })
+    }
+
+    /// Mint the access token, sign the id_token, and (when allowed) issue a
+    /// refresh token, all belonging to `sign_in`. Shared by the code,
+    /// refresh, and device grants.
+    pub(crate) async fn issue_tokens(
+        &self,
+        client: &Client,
+        subject: Subject,
+        scopes: Scopes,
+        nonce: Option<String>,
+        auth_time: Option<i64>,
+        sign_in: String,
+    ) -> Result<TokenResponse, OAuthError> {
+        let prepared = self
+            .prepare_tokens(client, subject, scopes, nonce, auth_time, sign_in)
+            .await?;
+        self.tokens()
+            .store_access(
+                &prepared.rotation.access_token,
+                prepared.rotation.access_grant,
+                prepared.rotation.access_expires_in_secs,
+            )
+            .await?;
+        if let Some(refresh) = prepared.rotation.refresh {
+            self.tokens()
+                .store_refresh(&refresh.token, refresh.grant, refresh.expires_in_secs)
+                .await?;
+        }
+        Ok(prepared.response)
+    }
+}
+
+struct PreparedTokens {
+    rotation: crate::store::RefreshRotation,
+    response: TokenResponse,
+}
+
+fn narrow_refresh_scopes(
+    granted: Scopes,
+    requested_scope: Option<&str>,
+) -> Result<Scopes, OAuthError> {
+    match requested_scope {
+        Some(s) if !s.trim().is_empty() => {
+            let requested = Scopes::parse(s);
+            if let Some(bad) = requested.0.iter().find(|sc| !granted.contains(sc)) {
+                return Err(OAuthError::new(
+                    crate::ErrorCode::InvalidScope,
+                    format!("scope exceeds the original grant: {bad}"),
+                ));
+            }
+            Ok(requested)
+        }
+        _ => Ok(granted),
     }
 }
 

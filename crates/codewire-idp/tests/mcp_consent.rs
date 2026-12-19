@@ -159,8 +159,17 @@ impl TokenStore for InMemoryIdpStore {
     async fn get_refresh(&self, tok: &str) -> StoreResult<Option<RefreshGrant>> {
         Ok(self.refresh.lock().unwrap().get(tok).cloned())
     }
-    async fn consume_refresh(&self, tok: &str) -> StoreResult<Option<RefreshGrant>> {
-        Ok(self.refresh.lock().unwrap().remove(tok))
+    async fn consume_refresh(
+        &self,
+        tok: &str,
+        client_id: &str,
+    ) -> StoreResult<Option<RefreshGrant>> {
+        let mut refresh = self.refresh.lock().unwrap();
+        if refresh.get(tok).is_some_and(|g| g.client_id == client_id) {
+            Ok(refresh.remove(tok))
+        } else {
+            Ok(None)
+        }
     }
     async fn revoke(&self, tok: &str) -> StoreResult<()> {
         self.access.lock().unwrap().remove(tok);

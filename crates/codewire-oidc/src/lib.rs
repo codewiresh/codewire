@@ -60,8 +60,9 @@ pub use registration::{
     validate_cimd_client_id_url, validate_public_registration, validate_redirect_uri,
 };
 pub use store::{
-    AuthorizationStore, ClientRegistrar, ClientStore, DeviceAuthorizationStore, KeyStore,
-    TokenCustomizer, TokenStore, UserAuthenticator, UserTokenIssue, UserTokenStore,
+    AuthorizationStore, ClientRegistrar, ClientStore, DeviceAuthorizationStore, IssuedRefreshToken,
+    KeyStore, RefreshRotation, TokenCustomizer, TokenStore, UserAuthenticator, UserTokenIssue,
+    UserTokenStore,
 };
 pub use types::{
     AccessGrant, ApplicationType, AuthCodeGrant, AuthMethod, AuthOutcome, AuthRequestId,

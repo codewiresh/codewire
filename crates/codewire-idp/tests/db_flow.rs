@@ -7063,7 +7063,7 @@ async fn refresh_reuse(pool: PgPool) {
         .unwrap();
     assert!(
         detecting
-            .consume_refresh("reuse-detect-1")
+            .consume_refresh("reuse-detect-1", CLIENT)
             .await
             .unwrap()
             .is_some()
@@ -7074,7 +7074,7 @@ async fn refresh_reuse(pool: PgPool) {
         .unwrap();
     assert!(
         detecting
-            .consume_refresh("reuse-detect-1")
+            .consume_refresh("reuse-detect-1", CLIENT)
             .await
             .unwrap()
             .is_none()
@@ -7121,8 +7121,72 @@ async fn refresh_reuse(pool: PgPool) {
         .await
         .unwrap();
 
+    // Presenting another client's live refresh token is refused without
+    // consuming or damaging the owner's token.
+    assert!(
+        tokens
+            .consume_refresh("reuse-desktop-1", IOS_CLIENT)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        tokens
+            .get_refresh("reuse-desktop-1")
+            .await
+            .unwrap()
+            .is_some(),
+        "client_id mismatch must leave the owner's refresh token live"
+    );
+
+    // Atomic rotation rollback: if persisting the replacement token fails
+    // (here a duplicate access token hash), the transaction rolls back and the
+    // old refresh token remains live and unconsumed.
+    let rollback_err = tokens
+        .rotate_refresh(
+            "reuse-desktop-1",
+            CLIENT,
+            codewire_oidc::RefreshRotation {
+                access_token: "reuse-desktop-access-1".into(),
+                access_grant: access(CLIENT),
+                access_expires_in_secs: 3600,
+                refresh: Some(codewire_oidc::IssuedRefreshToken {
+                    token: "reuse-desktop-rollback-next".into(),
+                    grant: refresh(CLIENT),
+                    expires_in_secs: 3600,
+                }),
+            },
+        )
+        .await;
+    assert!(
+        rollback_err.is_err(),
+        "duplicate access token hash must fail the rotation transaction"
+    );
+    assert!(
+        tokens
+            .get_refresh("reuse-desktop-1")
+            .await
+            .unwrap()
+            .is_some(),
+        "failed rotate_refresh must roll back consumption of the old refresh token"
+    );
+    let consumed_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM oidc_consumed_refresh_tokens WHERE token_hash = $1",
+    )
+    .bind(hash_oauth_token("reuse-desktop-1"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        consumed_count, 0,
+        "failed rotate_refresh must not record the token as consumed"
+    );
+
     // Ordinary rotation: the token is exchanged once, and its successor works.
-    let grant = tokens.consume_refresh("reuse-desktop-1").await.unwrap();
+    let grant = tokens
+        .consume_refresh("reuse-desktop-1", CLIENT)
+        .await
+        .unwrap();
     assert_eq!(grant.map(|grant| grant.client_id).as_deref(), Some(CLIENT));
     tokens
         .store_refresh("reuse-desktop-2", refresh(CLIENT), 3600)
@@ -7140,10 +7204,46 @@ async fn refresh_reuse(pool: PgPool) {
             .is_some()
     );
 
-    // The rotated token again: refused, and the desktop client's tokens go.
+    // Replay within the concurrent-refresh grace window: refused, but does NOT
+    // revoke the user's live tokens or grant.
     assert!(
         tokens
-            .consume_refresh("reuse-desktop-1")
+            .consume_refresh("reuse-desktop-1", CLIENT)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        tokens
+            .get_refresh("reuse-desktop-2")
+            .await
+            .unwrap()
+            .is_some(),
+        "in-grace-window replay must not revoke the rotated successor"
+    );
+    assert!(
+        tokens
+            .get_access("reuse-desktop-access-2")
+            .await
+            .unwrap()
+            .is_some(),
+        "in-grace-window replay must not revoke active access tokens"
+    );
+
+    // Once past the grace window, presenting the rotated token again revokes
+    // the desktop client's tokens.
+    sqlx::query(
+        "UPDATE oidc_consumed_refresh_tokens \
+         SET consumed_at = NOW() - interval '60 seconds' \
+         WHERE token_hash = $1",
+    )
+    .bind(hash_oauth_token("reuse-desktop-1"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        tokens
+            .consume_refresh("reuse-desktop-1", CLIENT)
             .await
             .unwrap()
             .is_none()
@@ -7197,7 +7297,7 @@ async fn refresh_reuse(pool: PgPool) {
         .unwrap();
     assert!(
         tokens
-            .consume_refresh("reuse-desktop-3")
+            .consume_refresh("reuse-desktop-3", CLIENT)
             .await
             .unwrap()
             .is_none()
@@ -7223,7 +7323,7 @@ async fn refresh_reuse(pool: PgPool) {
     .unwrap();
     assert!(
         tokens
-            .consume_refresh("reuse-forever")
+            .consume_refresh("reuse-forever", CLIENT)
             .await
             .unwrap()
             .is_some()
@@ -7301,7 +7401,7 @@ async fn sign_in_revoke(pool: PgPool) {
     // A rotation hands the consumed token's sign-in on, and the new refresh
     // token is stored under it.
     let consumed = tokens
-        .consume_refresh("sign-in-refresh-one")
+        .consume_refresh("sign-in-refresh-one", CLIENT)
         .await
         .unwrap()
         .expect("live refresh token");
@@ -7371,7 +7471,7 @@ async fn sign_in_revoke(pool: PgPool) {
     // A token from before sign-ins were kept ends alone.
     tokens.revoke("sign-in-access-old").await.unwrap();
     let old = tokens
-        .consume_refresh("sign-in-refresh-old")
+        .consume_refresh("sign-in-refresh-old", CLIENT)
         .await
         .unwrap()
         .expect("a token from before keeps its refresh token");
@@ -7471,7 +7571,8 @@ async fn refresh_grants_counted(pool: &PgPool) {
         .unwrap_err();
     assert_eq!(refresh_grants(IOS).await, ios);
 
-    // With revocation on, a replay is revoked, once, and not also replayed.
+    // With revocation on, a concurrent replay within the grace window is
+    // refused and counted as replayed without revoking the client's tokens.
     let revoking = build_provider(
         pool.clone(),
         &refresh_config(true),
@@ -7481,12 +7582,48 @@ async fn refresh_grants_counted(pool: &PgPool) {
     .await
     .unwrap();
     ios_token("count-ios-2").await;
-    revoking
-        .exchange_refresh_token(IOS, None, "count-ios-2", None)
-        .await
-        .unwrap();
+    let (r1, r2) = tokio::join!(
+        revoking.exchange_refresh_token(IOS, None, "count-ios-2", None),
+        revoking.exchange_refresh_token(IOS, None, "count-ios-2", None),
+    );
+    let winner = match (r1, r2) {
+        (Ok(ok), Err(err)) | (Err(err), Ok(ok)) => {
+            assert_eq!(err.code, ErrorCode::InvalidGrant);
+            ok
+        }
+        other => panic!("expected exactly one concurrent refresh winner, got {other:?}"),
+    };
     ios[0] += 1;
-    assert_eq!(refresh_grants(IOS).await, ios);
+    ios[1] += 1;
+    assert_eq!(
+        refresh_grants(IOS).await,
+        ios,
+        "concurrent refresh within grace window counts as 1 rotated + 1 replayed"
+    );
+    assert!(
+        store
+            .get_access(&winner.access_token)
+            .await
+            .unwrap()
+            .is_some(),
+        "winner's access token must survive a concurrent refresh within the grace window"
+    );
+    assert!(
+        store.get_refresh("count-ios-live").await.unwrap().is_some(),
+        "other live tokens must survive a concurrent refresh within the grace window"
+    );
+
+    // Past the grace window, replaying the rotated token revokes the client's
+    // tokens and counts as revoked, once, and not also replayed.
+    sqlx::query(
+        "UPDATE oidc_consumed_refresh_tokens \
+         SET consumed_at = NOW() - interval '60 seconds' \
+         WHERE token_hash = $1",
+    )
+    .bind(hash_oauth_token("count-ios-2"))
+    .execute(pool)
+    .await
+    .unwrap();
     revoking
         .exchange_refresh_token(IOS, None, "count-ios-2", None)
         .await
@@ -7495,9 +7632,16 @@ async fn refresh_grants_counted(pool: &PgPool) {
     assert_eq!(
         refresh_grants(IOS).await,
         ios,
-        "a revoking replay is revoked"
+        "a revoking replay after grace window is revoked"
     );
     assert!(store.get_refresh("count-ios-live").await.unwrap().is_none());
+    assert!(
+        store
+            .get_access(&winner.access_token)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Any other registered client counts as `other`; its id is never a label.
     sqlx::query(
@@ -8570,18 +8714,48 @@ async fn user_token_ends(pool: PgPool) {
     assert!(bearer(&pool, &second).await.is_none());
     assert!(bearer(&pool, &other).await.is_none());
 
-    // A rotated refresh token presented again ends all of the user's user
-    // tokens, whichever sign-in made them.
+    // A rotated refresh token presented again past the grace window ends all
+    // of the user's user tokens, whichever sign-in made them.
     cw_sign_in(&tokens, "d", Some("sign-in-d")).await;
     cw_sign_in(&tokens, "e", Some("sign-in-e")).await;
     let from_d = issue("d-access").await.unwrap().access_token;
     let from_e = issue("e-access").await.unwrap().access_token;
-    let rotated = tokens.consume_refresh("d-refresh").await.unwrap().unwrap();
+    let rotated = tokens
+        .consume_refresh("d-refresh", "codewire-cli")
+        .await
+        .unwrap()
+        .unwrap();
     tokens
         .store_refresh("d-refresh-2", rotated, 3600)
         .await
         .unwrap();
-    assert!(tokens.consume_refresh("d-refresh").await.unwrap().is_none());
+    // Within the grace window, user tokens survive.
+    assert!(
+        tokens
+            .consume_refresh("d-refresh", "codewire-cli")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(bearer(&pool, &from_d).await.is_some());
+    assert!(bearer(&pool, &from_e).await.is_some());
+    // Past the grace window, all of the user's user tokens end.
+    sqlx::query(
+        "UPDATE oidc_consumed_refresh_tokens \
+         SET consumed_at = NOW() - interval '60 seconds' \
+         WHERE token_hash = $1",
+    )
+    .bind(hash_oauth_token("d-refresh"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        tokens
+            .consume_refresh("d-refresh", "codewire-cli")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(bearer(&pool, &from_d).await.is_none());
     assert!(bearer(&pool, &from_e).await.is_none());
 

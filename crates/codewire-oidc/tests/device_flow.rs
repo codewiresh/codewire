@@ -60,8 +60,20 @@ impl TokenStore for Mem {
         self.0.lock().unwrap().refresh.insert(t.into(), g);
         Ok(())
     }
-    async fn consume_refresh(&self, t: &str) -> StoreResult<Option<RefreshGrant>> {
-        Ok(self.0.lock().unwrap().refresh.remove(t))
+    async fn get_refresh(&self, t: &str) -> StoreResult<Option<RefreshGrant>> {
+        Ok(self.0.lock().unwrap().refresh.get(t).cloned())
+    }
+    async fn consume_refresh(&self, t: &str, client_id: &str) -> StoreResult<Option<RefreshGrant>> {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .refresh
+            .get(t)
+            .is_some_and(|g| g.client_id == client_id)
+        {
+            Ok(state.refresh.remove(t))
+        } else {
+            Ok(None)
+        }
     }
     async fn revoke(&self, _: &str) -> StoreResult<()> {
         Ok(())

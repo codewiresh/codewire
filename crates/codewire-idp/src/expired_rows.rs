@@ -12,7 +12,7 @@
 //! ([`crate::oauth::sweep_expired_states`]): a sign-in start writes nothing, so
 //! no write is frequent enough to carry the removal.
 
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 
 /// Expired rows one write may remove. Each write adds one row, so removing
 /// up to this many keeps the expired backlog from growing.
@@ -54,23 +54,31 @@ pub(crate) async fn device_authorizations(pool: &PgPool) -> Result<(), sqlx::Err
     .map(|_| ())
 }
 
-pub(crate) async fn access_tokens(pool: &PgPool, user_id: &str) -> Result<(), sqlx::Error> {
+pub(crate) async fn access_tokens<'e>(
+    executor: impl PgExecutor<'e>,
+    user_id: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM oidc_access_tokens WHERE user_id = $1 AND expires_at <= NOW()")
         .bind(user_id)
-        .execute(pool)
+        .execute(executor)
         .await
         .map(|_| ())
 }
 
-pub(crate) async fn refresh_tokens(pool: &PgPool, user_id: &str) -> Result<(), sqlx::Error> {
+pub(crate) async fn refresh_tokens<'e>(
+    executor: impl PgExecutor<'e>,
+    user_id: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM oidc_refresh_tokens WHERE user_id = $1 AND expires_at <= NOW()")
         .bind(user_id)
-        .execute(pool)
+        .execute(executor)
         .await
         .map(|_| ())
 }
 
-pub(crate) async fn consumed_refresh_tokens(pool: &PgPool) -> Result<(), sqlx::Error> {
+pub(crate) async fn consumed_refresh_tokens<'e>(
+    executor: impl PgExecutor<'e>,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"
         DELETE FROM oidc_consumed_refresh_tokens
@@ -83,7 +91,7 @@ pub(crate) async fn consumed_refresh_tokens(pool: &PgPool) -> Result<(), sqlx::E
         "#,
     )
     .bind(BATCH)
-    .execute(pool)
+    .execute(executor)
     .await
     .map(|_| ())
 }

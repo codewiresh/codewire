@@ -40,6 +40,30 @@ pub trait AuthorizationStore: Send + Sync {
     async fn delete(&self, id: &AuthRequestId) -> StoreResult<()>;
 }
 
+/// One newly minted refresh token to persist during an atomic rotation.
+#[derive(Debug, Clone)]
+pub struct IssuedRefreshToken {
+    /// Raw opaque refresh token value.
+    pub token: String,
+    /// Grant metadata bound to the new refresh token.
+    pub grant: RefreshGrant,
+    /// Lifetime of the new refresh token in seconds.
+    pub expires_in_secs: u64,
+}
+
+/// Newly minted tokens to persist atomically alongside consuming a refresh token.
+#[derive(Debug, Clone)]
+pub struct RefreshRotation {
+    /// Raw opaque access token value.
+    pub access_token: String,
+    /// Grant metadata bound to the new access token.
+    pub access_grant: AccessGrant,
+    /// Lifetime of the new access token in seconds.
+    pub access_expires_in_secs: u64,
+    /// Optional replacement refresh token when offline access rotation applies.
+    pub refresh: Option<IssuedRefreshToken>,
+}
+
 /// Persistence for issued tokens — authorization codes, opaque access
 /// tokens, and refresh tokens.
 ///
@@ -91,14 +115,54 @@ pub trait TokenStore: Send + Sync {
         expires_in_secs: u64,
     ) -> StoreResult<()>;
 
-    /// Atomically consume a refresh token (rotation), returning its grant if
-    /// valid (and deleting it). A replayed refresh token returns `None`.
+    /// Atomically consume a refresh token (rotation) owned by `client_id`,
+    /// returning its grant if valid (and deleting it). A replayed refresh token
+    /// or one issued to a different `client_id` returns `None` without
+    /// consuming another client's live token.
     ///
     /// Hardening (recommended, OAuth 2.1 / RFC 9700 §4.14.2): treat the replay
-    /// of an already-consumed token as a breach signal and revoke the whole
-    /// token family for that subject+client. The library cannot do this — it
-    /// has no family graph — so the choice lives with the store.
-    async fn consume_refresh(&self, token: &str) -> StoreResult<Option<RefreshGrant>>;
+    /// of an already-consumed token past any short concurrent-refresh grace
+    /// window as a breach signal and revoke the whole token family for that
+    /// subject+client. The library cannot do this — it has no family graph — so
+    /// the choice lives with the store.
+    async fn consume_refresh(
+        &self,
+        token: &str,
+        client_id: &str,
+    ) -> StoreResult<Option<RefreshGrant>>;
+
+    /// Atomically consume `refresh_token` for `client_id` and persist the
+    /// replacement tokens in [`RefreshRotation`]. Returns `Ok(true)` when the
+    /// rotation succeeded, or `Ok(false)` when `refresh_token` was invalid,
+    /// expired, belonged to another client, or was already consumed.
+    ///
+    /// Database-backed stores should override this to run consumption and
+    /// token inserts in a single transaction so a failure while storing the
+    /// new tokens rolls back consumption of the old refresh token.
+    async fn rotate_refresh(
+        &self,
+        refresh_token: &str,
+        client_id: &str,
+        rotation: RefreshRotation,
+    ) -> StoreResult<bool> {
+        let Some(grant) = self.consume_refresh(refresh_token, client_id).await? else {
+            return Ok(false);
+        };
+        if grant.client_id != client_id {
+            return Ok(false);
+        }
+        self.store_access(
+            &rotation.access_token,
+            rotation.access_grant,
+            rotation.access_expires_in_secs,
+        )
+        .await?;
+        if let Some(refresh) = rotation.refresh {
+            self.store_refresh(&refresh.token, refresh.grant, refresh.expires_in_secs)
+                .await?;
+        }
+        Ok(true)
+    }
 
     /// Revoke an access or refresh token (RFC 7009). Revoking an unknown
     /// token is a no-op success.

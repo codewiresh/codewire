@@ -77,8 +77,17 @@ impl TokenStore for Mem {
         self.0.lock().unwrap().refresh.insert(t.into(), g);
         Ok(())
     }
-    async fn consume_refresh(&self, t: &str) -> StoreResult<Option<RefreshGrant>> {
-        Ok(self.0.lock().unwrap().refresh.remove(t))
+    async fn consume_refresh(&self, t: &str, client_id: &str) -> StoreResult<Option<RefreshGrant>> {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .refresh
+            .get(t)
+            .is_some_and(|g| g.client_id == client_id)
+        {
+            Ok(state.refresh.remove(t))
+        } else {
+            Ok(None)
+        }
     }
     async fn get_refresh(&self, t: &str) -> StoreResult<Option<RefreshGrant>> {
         Ok(self.0.lock().unwrap().refresh.get(t).cloned())
@@ -1107,4 +1116,114 @@ async fn revoke_other_clients_token_is_a_noop() {
 async fn revoke_unknown_token_succeeds() {
     let p = provider(Auth::Ok("u"));
     assert!(p.revoke("pub", None, "nope", None).await.is_ok());
+}
+
+#[tokio::test]
+async fn refresh_client_id_mismatch_preserves_owners_token() {
+    // Token issued to "pub"; "conf" presenting it must fail with invalid_grant
+    // without consuming "pub"'s live refresh token.
+    let p = provider(Auth::Ok("user_mismatch"));
+    let rt = issue_via_code(&p).await.refresh_token.unwrap();
+
+    let err = p
+        .exchange_refresh_token("conf", Some("s3cr3t"), &rt, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codewire_oidc::ErrorCode::InvalidGrant);
+
+    // "pub" can still rotate its untouched refresh token.
+    let refreshed = p
+        .exchange_refresh_token("pub", None, &rt, None)
+        .await
+        .expect("owner must still be able to refresh after another client's mismatch");
+    assert!(refreshed.refresh_token.is_some());
+}
+
+#[tokio::test]
+async fn refresh_invalid_scope_preserves_token() {
+    let p = provider(Auth::Ok("user_scope"));
+    let rt = issue_via_code(&p).await.refresh_token.unwrap();
+
+    let err = p
+        .exchange_refresh_token("pub", None, &rt, Some("openid email"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codewire_oidc::ErrorCode::InvalidScope);
+
+    // Original refresh token is still valid after an invalid_scope rejection.
+    let refreshed = p
+        .exchange_refresh_token("pub", None, &rt, None)
+        .await
+        .expect("invalid_scope must not consume the refresh token");
+    assert!(refreshed.refresh_token.is_some());
+}
+
+#[tokio::test]
+async fn refresh_issue_failure_preserves_token() {
+    struct FailOnceCustomizer(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl codewire_oidc::TokenCustomizer for FailOnceCustomizer {
+        async fn extra_claims(
+            &self,
+            _subject: &Subject,
+            _scopes: &Scopes,
+            _client: &Client,
+        ) -> StoreResult<std::collections::BTreeMap<String, serde_json::Value>> {
+            if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(codewire_oidc::StoreError::new(std::io::Error::other(
+                    "transient customizer failure",
+                )));
+            }
+            Ok(Default::default())
+        }
+    }
+
+    let mem = Mem::default();
+    let clients = Clients {
+        public: client("pub", AuthMethod::None, ApplicationType::UserAgent),
+        confidential: client("conf", AuthMethod::ClientSecretBasic, ApplicationType::Web),
+        code_only: {
+            let mut c = client("codeonly", AuthMethod::None, ApplicationType::UserAgent);
+            c.grant_types = vec![GrantType::AuthorizationCode];
+            c.refresh_token_lifetime_secs = None;
+            c
+        },
+        confidential_secret: "s3cr3t".into(),
+    };
+    let customizer = Arc::new(FailOnceCustomizer(std::sync::atomic::AtomicBool::new(
+        false,
+    )));
+    let p = Provider::builder(ProviderConfig {
+        issuer: Issuer("https://idp.example".into()),
+        paths: Default::default(),
+        scopes_supported: vec!["openid".into(), "profile".into(), "email".into()],
+    })
+    .auth_requests(Arc::new(mem.clone()))
+    .tokens(Arc::new(mem.clone()))
+    .clients(Arc::new(clients))
+    .keys(Arc::new(Keys(signing_key())))
+    .authenticator(Arc::new(Auth::Ok("user_fail_once")))
+    .customizer(customizer.clone())
+    .build()
+    .unwrap();
+
+    let rt = issue_via_code(&p).await.refresh_token.unwrap();
+    // Arm the failure for the next refresh attempt.
+    customizer
+        .0
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let err = p
+        .exchange_refresh_token("pub", None, &rt, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codewire_oidc::ErrorCode::ServerError);
+
+    // Retry must still succeed because the failed issue did not consume `rt`.
+    let refreshed = p
+        .exchange_refresh_token("pub", None, &rt, None)
+        .await
+        .expect("transient issue failure must not consume the refresh token");
+    assert!(refreshed.refresh_token.is_some());
 }

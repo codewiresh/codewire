@@ -89,8 +89,24 @@ impl TokenStore for Memory {
             .insert(token.to_owned(), grant);
         Ok(())
     }
-    async fn consume_refresh(&self, token: &str) -> StoreResult<Option<RefreshGrant>> {
-        Ok(self.0.lock().unwrap().refresh.remove(token))
+    async fn get_refresh(&self, token: &str) -> StoreResult<Option<RefreshGrant>> {
+        Ok(self.0.lock().unwrap().refresh.get(token).cloned())
+    }
+    async fn consume_refresh(
+        &self,
+        token: &str,
+        client_id: &str,
+    ) -> StoreResult<Option<RefreshGrant>> {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .refresh
+            .get(token)
+            .is_some_and(|g| g.client_id == client_id)
+        {
+            Ok(state.refresh.remove(token))
+        } else {
+            Ok(None)
+        }
     }
     async fn revoke(&self, token: &str) -> StoreResult<()> {
         let mut s = self.0.lock().unwrap();

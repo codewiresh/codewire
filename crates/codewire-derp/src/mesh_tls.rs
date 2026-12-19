@@ -6,7 +6,8 @@
 //! without a valid client certificate before the DERP handshake begins, and
 //! rejects any mTLS peer that does not also prove `DERP_MESH_KEY`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -30,7 +31,7 @@ use crate::{
 pub const DEFAULT_MESH_TLS_PORT: u16 = 8444;
 
 /// One peer discovery target for cross-region or multi-replica mTLS DERP mesh.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MeshPeer {
     pub host: String,
     pub port: u16,
@@ -237,6 +238,11 @@ fn spawn_mesh_tls_connection(
     });
 }
 
+struct ActiveMeshPeer {
+    peer: MeshPeer,
+    task: tokio::task::JoinHandle<()>,
+}
+
 /// Periodically resolves all configured mesh peer hostnames and maintains an
 /// outbound mTLS mesh session to every resolved address other than `self_ip`.
 pub async fn serve_mesh_discovery_tls(
@@ -245,55 +251,96 @@ pub async fn serve_mesh_discovery_tls(
     tls: MeshTlsFiles,
     self_ip: Option<IpAddr>,
 ) -> Result<()> {
-    let mut active: HashMap<SocketAddr, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut active: HashMap<SocketAddr, ActiveMeshPeer> = HashMap::new();
     let mut interval = tokio::time::interval(Duration::from_secs(30));
 
     loop {
         interval.tick().await;
-        let mut seen: HashMap<SocketAddr, String> = HashMap::new();
-        for peer in &peers {
-            match lookup_host((peer.host.as_str(), peer.port)).await {
-                Ok(addrs) => {
-                    for addr in addrs {
-                        if Some(addr.ip()) == self_ip {
-                            continue;
-                        }
-                        seen.entry(addr).or_insert_with(|| peer.host.clone());
-                    }
+        reconcile_mesh_tls_peers(
+            &mut active,
+            &peers,
+            self_ip,
+            |peer| {
+                let host = peer.host.clone();
+                let port = peer.port;
+                async move {
+                    lookup_host((host.as_str(), port))
+                        .await
+                        .map(Iterator::collect)
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        error = ?err,
-                        host = %peer.host,
-                        port = peer.port,
-                        "derp mesh tls dns lookup failed"
-                    );
-                }
-            }
-        }
-
-        active.retain(|addr, task| {
-            let keep = seen.contains_key(addr) && !task.is_finished();
-            if !keep {
-                task.abort();
-            }
-            keep
-        });
-
-        for (addr, host) in seen {
-            if active.contains_key(&addr) {
-                continue;
-            }
-            tracing::info!(%addr, %host, "derp mesh tls peer discovered");
-            let relay = relay.clone();
-            let tls = tls.clone();
-            active.insert(
-                addr,
+            },
+            |addr, peer| {
+                let relay = relay.clone();
+                let host = peer.host.clone();
+                let tls = tls.clone();
                 tokio::spawn(async move {
                     run_mesh_tls_peer_loop(relay, addr, host, tls).await;
-                }),
-            );
+                })
+            },
+        )
+        .await;
+    }
+}
+
+async fn reconcile_mesh_tls_peers<F, Fut, S>(
+    active: &mut HashMap<SocketAddr, ActiveMeshPeer>,
+    peers: &[MeshPeer],
+    self_ip: Option<IpAddr>,
+    mut resolve: F,
+    mut spawn_peer: S,
+) where
+    F: FnMut(&MeshPeer) -> Fut,
+    Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
+    S: FnMut(SocketAddr, &MeshPeer) -> tokio::task::JoinHandle<()>,
+{
+    let mut seen: HashMap<SocketAddr, MeshPeer> = HashMap::new();
+    let mut succeeded_peers: HashSet<MeshPeer> = HashSet::new();
+    for peer in peers {
+        match resolve(peer).await {
+            Ok(addrs) => {
+                succeeded_peers.insert(peer.clone());
+                for addr in addrs {
+                    if Some(addr.ip()) == self_ip {
+                        continue;
+                    }
+                    seen.entry(addr).or_insert_with(|| peer.clone());
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = ?err,
+                    host = %peer.host,
+                    port = peer.port,
+                    "derp mesh tls dns lookup failed"
+                );
+            }
         }
+    }
+
+    // Only prune active tunnels for peers whose lookup succeeded on this tick,
+    // so a transient DNS failure retains existing live mesh tunnels.
+    active.retain(|addr, entry| {
+        if entry.task.is_finished() {
+            return false;
+        }
+        if let Some(peer) = seen.get(addr) {
+            entry.peer = peer.clone();
+            return true;
+        }
+        if !succeeded_peers.contains(&entry.peer) {
+            return true;
+        }
+        entry.task.abort();
+        false
+    });
+
+    for (addr, peer) in seen {
+        if active.contains_key(&addr) {
+            continue;
+        }
+        tracing::info!(%addr, host = %peer.host, "derp mesh tls peer discovered");
+        let task = spawn_peer(addr, &peer);
+        active.insert(addr, ActiveMeshPeer { peer, task });
     }
 }
 
@@ -372,4 +419,179 @@ fn load_cert_chain(cert_file: &Path) -> Result<Vec<CertificateDer<'static>>> {
 fn load_private_key(key_file: &Path) -> Result<PrivateKeyDer<'static>> {
     let bytes = Zeroizing::new(std::fs::read(key_file).map_err(|err| Error::Tls(err.to_string()))?);
     PrivateKeyDer::from_pem_slice(&bytes).map_err(|err| Error::Tls(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn spawn_tracked() -> (tokio::task::JoinHandle<()>, Arc<AtomicBool>) {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(aborted.clone());
+        let handle = tokio::spawn(async move {
+            let _flag = flag;
+            std::future::pending::<()>().await;
+        });
+        (handle, aborted)
+    }
+
+    fn peer(host: &str) -> MeshPeer {
+        MeshPeer {
+            host: host.to_owned(),
+            port: DEFAULT_MESH_TLS_PORT,
+        }
+    }
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(a, b, c, d),
+            DEFAULT_MESH_TLS_PORT,
+        ))
+    }
+
+    #[tokio::test]
+    async fn transient_dns_failure_retains_live_tunnels_until_valid_update() {
+        let peer_a = peer("region-a.mesh.internal");
+        let peer_b = peer("region-b.mesh.internal");
+        let peers = vec![peer_a.clone(), peer_b.clone()];
+        let addr_a1 = v4(10, 0, 1, 1);
+        let addr_b1 = v4(10, 0, 2, 1);
+        let addr_b2 = v4(10, 0, 2, 2);
+
+        let mut active: HashMap<SocketAddr, ActiveMeshPeer> = HashMap::new();
+        let mut drop_flags: HashMap<SocketAddr, Arc<AtomicBool>> = HashMap::new();
+
+        // Tick 1: both peers resolve cleanly.
+        reconcile_mesh_tls_peers(
+            &mut active,
+            &peers,
+            None,
+            |p| {
+                let res = if p == &peer_a {
+                    Ok(vec![addr_a1])
+                } else {
+                    Ok(vec![addr_b1])
+                };
+                async move { res }
+            },
+            |addr, _| {
+                let (handle, flag) = spawn_tracked();
+                drop_flags.insert(addr, flag);
+                handle
+            },
+        )
+        .await;
+        assert_eq!(active.len(), 2);
+        assert!(active.contains_key(&addr_a1));
+        assert!(active.contains_key(&addr_b1));
+
+        // Tick 2: transient DNS failure for peer_a; peer_b updates from b1 -> b2.
+        // peer_a's live tunnel must be preserved; peer_b's old tunnel must be pruned.
+        reconcile_mesh_tls_peers(
+            &mut active,
+            &peers,
+            None,
+            |p| {
+                let res = if p == &peer_a {
+                    Err(io::Error::other("temporary dns failure"))
+                } else {
+                    Ok(vec![addr_b2])
+                };
+                async move { res }
+            },
+            |addr, _| {
+                let (handle, flag) = spawn_tracked();
+                drop_flags.insert(addr, flag);
+                handle
+            },
+        )
+        .await;
+        tokio::task::yield_now().await;
+
+        assert!(
+            active.contains_key(&addr_a1),
+            "peer_a tunnel should stay active across a transient DNS failure"
+        );
+        assert!(
+            !drop_flags[&addr_a1].load(Ordering::SeqCst),
+            "peer_a tunnel task must not be aborted on DNS failure"
+        );
+        assert!(
+            !active.contains_key(&addr_b1),
+            "removed peer_b address should be pruned after a successful lookup"
+        );
+        assert!(
+            drop_flags[&addr_b1].load(Ordering::SeqCst),
+            "removed peer_b tunnel task should be aborted"
+        );
+        assert!(
+            active.contains_key(&addr_b2),
+            "new peer_b address should be spawned"
+        );
+
+        // Tick 3: all peers fail DNS — every live tunnel must survive.
+        reconcile_mesh_tls_peers(
+            &mut active,
+            &peers,
+            None,
+            |_| async { Err(io::Error::other("coredns hiccup")) },
+            |addr, _| {
+                let (handle, flag) = spawn_tracked();
+                drop_flags.insert(addr, flag);
+                handle
+            },
+        )
+        .await;
+        tokio::task::yield_now().await;
+
+        assert!(active.contains_key(&addr_a1));
+        assert!(active.contains_key(&addr_b2));
+        assert!(!drop_flags[&addr_a1].load(Ordering::SeqCst));
+        assert!(!drop_flags[&addr_b2].load(Ordering::SeqCst));
+
+        // Tick 4: peer_a recovers with an empty address list -> old tunnel is pruned.
+        reconcile_mesh_tls_peers(
+            &mut active,
+            &peers,
+            None,
+            |p| {
+                let res = if p == &peer_a {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![addr_b2])
+                };
+                async move { res }
+            },
+            |addr, _| {
+                let (handle, flag) = spawn_tracked();
+                drop_flags.insert(addr, flag);
+                handle
+            },
+        )
+        .await;
+        tokio::task::yield_now().await;
+
+        assert!(
+            !active.contains_key(&addr_a1),
+            "peer_a tunnel should be pruned once a valid lookup omits it"
+        );
+        assert!(drop_flags[&addr_a1].load(Ordering::SeqCst));
+        assert!(active.contains_key(&addr_b2));
+        assert!(!drop_flags[&addr_b2].load(Ordering::SeqCst));
+
+        for (_, entry) in active {
+            entry.task.abort();
+        }
+    }
 }

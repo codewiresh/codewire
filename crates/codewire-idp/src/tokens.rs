@@ -6,10 +6,13 @@
 //! - **authorization codes** reuse `oidc_auth_requests`. The raw code is
 //!   returned once; only its digest is stored, and `consume_code` is an atomic
 //!   `DELETE … RETURNING` by digest.
-//! - **refresh tokens** live in `oidc_refresh_tokens`; `consume_refresh`
-//!   rotates via `DELETE … RETURNING` and records the digest in
-//!   `oidc_consumed_refresh_tokens`, so a rotated token presented again is
-//!   recognised and refused, and with reuse revocation on also revokes that
+//! - **refresh tokens** live in `oidc_refresh_tokens`; `rotate_refresh`
+//!   atomically deletes the presented token for its `client_id`, records its
+//!   digest in `oidc_consumed_refresh_tokens`, and inserts the replacement
+//!   access/refresh tokens in a single transaction. A rotated token presented
+//!   again within [`DEFAULT_REFRESH_REUSE_GRACE_WINDOW`] is refused without
+//!   revoking the client's tokens so concurrent refreshes do not log users out;
+//!   past the grace window, reuse revocation (when enabled) revokes that
 //!   user's tokens for the client. Each outcome is counted in
 //!   `crate::refresh_metrics`. `get_refresh` reads non-destructively.
 //! - **access tokens** are the source of truth in `oidc_access_tokens`
@@ -29,21 +32,28 @@ use crate::refresh_metrics::{RefreshOutcome, refresh_grant};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use codewire_oidc::{
-    AccessGrant, AuthCodeGrant, RefreshGrant, Scopes, StoreError, StoreResult, Subject, TokenStore,
+    AccessGrant, AuthCodeGrant, RefreshGrant, RefreshRotation, Scopes, StoreError, StoreResult,
+    Subject, TokenStore,
 };
 use codewire_server_core::auth::hash_oauth_token;
 use rand::RngCore;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
+use std::time::Duration;
 
 /// How long a consumed refresh token that never expires is remembered: the
 /// native clients' refresh lifetime.
 const CONSUMED_WITHOUT_EXPIRY: &str = "2160 hours";
+
+/// Grace window after a refresh token is rotated during which a concurrent
+/// replay from the same client is refused without triggering reuse revocation.
+pub const DEFAULT_REFRESH_REUSE_GRACE_WINDOW: Duration = Duration::from_secs(20);
 
 /// `TokenStore` backed by Postgres.
 #[derive(Clone)]
 pub struct PgTokenStore {
     pool: PgPool,
     revoke_reused: bool,
+    reuse_grace_window: Duration,
 }
 
 impl PgTokenStore {
@@ -52,14 +62,161 @@ impl PgTokenStore {
         Self {
             pool,
             revoke_reused: false,
+            reuse_grace_window: DEFAULT_REFRESH_REUSE_GRACE_WINDOW,
         }
     }
 
-    /// Whether a rotated refresh token presented again revokes the user's
-    /// tokens for its client, rather than only being refused and logged.
+    /// Whether a rotated refresh token presented again (past the concurrent
+    /// refresh grace window) revokes the user's tokens for its client, rather
+    /// than only being refused and logged.
     pub fn with_reuse_revocation(mut self, revoke: bool) -> Self {
         self.revoke_reused = revoke;
         self
+    }
+
+    /// Override the concurrent-refresh grace window before a replayed refresh
+    /// token triggers reuse revocation.
+    pub fn with_reuse_grace_window(mut self, window: Duration) -> Self {
+        self.reuse_grace_window = window;
+        self
+    }
+
+    async fn consume_refresh_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        token_hash: &str,
+        client_id: &str,
+    ) -> StoreResult<Option<RefreshGrant>> {
+        // Rotation: atomic single-use delete-and-return of a still-valid token
+        // scoped to `client_id` so a mismatched client never consumes it.
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            String,
+            Vec<String>,
+            Option<DateTime<Utc>>,
+            Option<String>,
+        )> = sqlx::query_as(
+            r#"
+            DELETE FROM oidc_refresh_tokens AS token
+            USING users AS user_account
+            WHERE token.token_hash = $1
+              AND token.client_id = $2
+              AND (token.expires_at IS NULL OR token.expires_at > NOW())
+              AND token.user_id = user_account.id
+              AND user_account.enabled
+            RETURNING token.client_id, token.user_id, token.scopes, token.expires_at,
+                      token.sign_in_id
+            "#,
+        )
+        .bind(token_hash)
+        .bind(client_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(StoreError::new)?;
+
+        let Some((client_id, user_id, scopes, expires_at, sign_in)) = row else {
+            return Ok(None);
+        };
+
+        // Remembered until the token would have expired; one with no
+        // expiry, as long as the native clients' refresh lifetime.
+        sqlx::query(
+            r#"
+            INSERT INTO oidc_consumed_refresh_tokens
+                (token_hash, client_id, user_id, expires_at)
+            VALUES ($1, $2, $3, COALESCE($4, NOW() + $5::interval))
+            ON CONFLICT (token_hash) DO NOTHING
+            "#,
+        )
+        .bind(token_hash)
+        .bind(&client_id)
+        .bind(&user_id)
+        .bind(expires_at)
+        .bind(CONSUMED_WITHOUT_EXPIRY)
+        .execute(&mut **tx)
+        .await
+        .map_err(StoreError::new)?;
+
+        Ok(Some(RefreshGrant {
+            subject: Subject(user_id),
+            client_id,
+            scopes: Scopes(scopes),
+            sign_in,
+        }))
+    }
+
+    async fn handle_consumed_refresh_replay_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        token_hash: &str,
+        client_id: &str,
+    ) -> StoreResult<Option<(String, RefreshOutcome)>> {
+        // Not a live token for this client. If it was rotated before for this
+        // client, refuse it; past the concurrent-refresh grace window, revoke
+        // the user's tokens for that client when reuse revocation is enabled
+        // (RFC 9700 section 4.14.2).
+        let grace_secs = i64::try_from(self.reuse_grace_window.as_secs()).unwrap_or(i64::MAX);
+        let rotated: Option<(String, String, i64, bool)> = sqlx::query_as(
+            "SELECT client_id, user_id, \
+                    EXTRACT(EPOCH FROM NOW() - consumed_at)::bigint, \
+                    (NOW() - consumed_at) < ($3::bigint * interval '1 second') \
+             FROM oidc_consumed_refresh_tokens \
+             WHERE token_hash = $1 \
+               AND client_id = $2 \
+               AND expires_at > NOW()",
+        )
+        .bind(token_hash)
+        .bind(client_id)
+        .bind(grace_secs)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(StoreError::new)?;
+
+        let Some((client_id, user_id, rotated_secs_ago, within_grace)) = rotated else {
+            return Ok(None);
+        };
+
+        let should_revoke = self.revoke_reused && !within_grace;
+        if should_revoke {
+            // The grant's own revocation ends streams its access tokens
+            // admitted even where those tokens have since expired
+            // (AUTH-POLICY "Account access revocation", #3586).
+            for statement in [
+                "DELETE FROM oidc_refresh_tokens WHERE user_id = $1 AND client_id = $2",
+                "DELETE FROM oidc_access_tokens WHERE user_id = $1 AND client_id = $2",
+                "SELECT codewire_revoke_oauth_grant($1, $2)",
+            ] {
+                sqlx::query(statement)
+                    .bind(&user_id)
+                    .bind(&client_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(StoreError::new)?;
+            }
+            // Every user token of the user, whichever sign-in made it
+            // (#5688): the holder of a copied refresh token may have
+            // exchanged an access token it got.
+            sqlx::query("DELETE FROM oidc_user_tokens WHERE user_id = $1")
+                .bind(&user_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(StoreError::new)?;
+        }
+        tracing::warn!(
+            %user_id,
+            %client_id,
+            rotated_secs_ago,
+            within_grace,
+            revoked = should_revoke,
+            "a rotated refresh token was presented again"
+        );
+        let outcome = if should_revoke {
+            RefreshOutcome::Revoked
+        } else {
+            RefreshOutcome::Replayed
+        };
+        Ok(Some((client_id, outcome)))
     }
 }
 
@@ -254,121 +411,104 @@ impl TokenStore for PgTokenStore {
         Ok(())
     }
 
-    async fn consume_refresh(&self, token: &str) -> StoreResult<Option<RefreshGrant>> {
+    async fn consume_refresh(
+        &self,
+        token: &str,
+        client_id: &str,
+    ) -> StoreResult<Option<RefreshGrant>> {
         let token_hash = hash_oauth_token(token);
         let mut tx = self.pool.begin().await.map_err(StoreError::new)?;
-        // Rotation: atomic single-use delete-and-return of a still-valid token.
-        #[allow(clippy::type_complexity)]
-        let row: Option<(
-            String,
-            String,
-            Vec<String>,
-            Option<DateTime<Utc>>,
-            Option<String>,
-        )> = sqlx::query_as(
-            r#"
-            DELETE FROM oidc_refresh_tokens AS token
-            USING users AS user_account
-            WHERE token.token_hash = $1
-              AND (token.expires_at IS NULL OR token.expires_at > NOW())
-              AND token.user_id = user_account.id
-              AND user_account.enabled
-            RETURNING token.client_id, token.user_id, token.scopes, token.expires_at,
-                      token.sign_in_id
-            "#,
-        )
-        .bind(&token_hash)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(StoreError::new)?;
-        if let Some((client_id, user_id, scopes, expires_at, sign_in)) = row {
-            // Remembered until the token would have expired; one with no
-            // expiry, as long as the native clients' refresh lifetime.
-            sqlx::query(
-                r#"
-                INSERT INTO oidc_consumed_refresh_tokens
-                    (token_hash, client_id, user_id, expires_at)
-                VALUES ($1, $2, $3, COALESCE($4, NOW() + $5::interval))
-                ON CONFLICT (token_hash) DO NOTHING
-                "#,
-            )
-            .bind(&token_hash)
-            .bind(&client_id)
-            .bind(&user_id)
-            .bind(expires_at)
-            .bind(CONSUMED_WITHOUT_EXPIRY)
-            .execute(&mut *tx)
-            .await
-            .map_err(StoreError::new)?;
+        if let Some(grant) = self
+            .consume_refresh_in_tx(&mut tx, &token_hash, client_id)
+            .await?
+        {
             tx.commit().await.map_err(StoreError::new)?;
-            refresh_grant(RefreshOutcome::Rotated, &client_id);
-            return Ok(Some(RefreshGrant {
-                subject: Subject(user_id),
-                client_id,
-                scopes: Scopes(scopes),
-                sign_in,
-            }));
+            refresh_grant(RefreshOutcome::Rotated, &grant.client_id);
+            return Ok(Some(grant));
         }
-        // Not a live token. If it was rotated before, this is a copy of it.
-        // It is refused either way; with revocation on, every token the user
-        // holds for that client goes too (RFC 9700 section 4.14.2), since the
-        // legitimate holder can't be told apart.
-        let rotated: Option<(String, String, i64)> = sqlx::query_as(
-            "SELECT client_id, user_id, EXTRACT(EPOCH FROM NOW() - consumed_at)::bigint \
-             FROM oidc_consumed_refresh_tokens \
-             WHERE token_hash = $1 AND expires_at > NOW()",
-        )
-        .bind(&token_hash)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(StoreError::new)?;
-        let replayed_client = if let Some((client_id, user_id, rotated_secs_ago)) = rotated {
-            if self.revoke_reused {
-                // The grant's own revocation ends streams its access tokens
-                // admitted even where those tokens have since expired
-                // (AUTH-POLICY "Account access revocation", #3586).
-                for statement in [
-                    "DELETE FROM oidc_refresh_tokens WHERE user_id = $1 AND client_id = $2",
-                    "DELETE FROM oidc_access_tokens WHERE user_id = $1 AND client_id = $2",
-                    "SELECT codewire_revoke_oauth_grant($1, $2)",
-                ] {
-                    sqlx::query(statement)
-                        .bind(&user_id)
-                        .bind(&client_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(StoreError::new)?;
-                }
-                // Every user token of the user, whichever sign-in made it
-                // (#5688): the holder of a copied refresh token may have
-                // exchanged an access token it got.
-                sqlx::query("DELETE FROM oidc_user_tokens WHERE user_id = $1")
-                    .bind(&user_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(StoreError::new)?;
-            }
-            tracing::warn!(
-                %user_id,
-                %client_id,
-                rotated_secs_ago,
-                revoked = self.revoke_reused,
-                "a rotated refresh token was presented again"
-            );
-            Some(client_id)
-        } else {
-            None
-        };
+        let replayed = self
+            .handle_consumed_refresh_replay_in_tx(&mut tx, &token_hash, client_id)
+            .await?;
         tx.commit().await.map_err(StoreError::new)?;
-        if let Some(client_id) = replayed_client {
-            let outcome = if self.revoke_reused {
-                RefreshOutcome::Revoked
-            } else {
-                RefreshOutcome::Replayed
-            };
+        if let Some((client_id, outcome)) = replayed {
             refresh_grant(outcome, &client_id);
         }
         Ok(None)
+    }
+
+    async fn rotate_refresh(
+        &self,
+        refresh_token: &str,
+        client_id: &str,
+        rotation: RefreshRotation,
+    ) -> StoreResult<bool> {
+        let token_hash = hash_oauth_token(refresh_token);
+        let mut tx = self.pool.begin().await.map_err(StoreError::new)?;
+        if self
+            .consume_refresh_in_tx(&mut tx, &token_hash, client_id)
+            .await?
+            .is_none()
+        {
+            let replayed = self
+                .handle_consumed_refresh_replay_in_tx(&mut tx, &token_hash, client_id)
+                .await?;
+            tx.commit().await.map_err(StoreError::new)?;
+            if let Some((client_id, outcome)) = replayed {
+                refresh_grant(outcome, &client_id);
+            }
+            return Ok(false);
+        }
+
+        crate::expired_rows::access_tokens(&mut *tx, &rotation.access_grant.subject.0)
+            .await
+            .map_err(StoreError::new)?;
+        sqlx::query(
+            r#"
+            INSERT INTO oidc_access_tokens
+                (token_hash, client_id, user_id, scopes, expires_at, sign_in_id)
+            VALUES ($1, $2, $3, $4, NOW() + ($5::bigint * interval '1 second'), $6)
+            "#,
+        )
+        .bind(hash_oauth_token(&rotation.access_token))
+        .bind(&rotation.access_grant.client_id)
+        .bind(&rotation.access_grant.subject.0)
+        .bind(&rotation.access_grant.scopes.0)
+        .bind(rotation.access_expires_in_secs as i64)
+        .bind(&rotation.access_grant.sign_in)
+        .execute(&mut *tx)
+        .await
+        .map_err(StoreError::new)?;
+
+        if let Some(refresh) = rotation.refresh {
+            crate::expired_rows::refresh_tokens(&mut *tx, &refresh.grant.subject.0)
+                .await
+                .map_err(StoreError::new)?;
+            crate::expired_rows::consumed_refresh_tokens(&mut *tx)
+                .await
+                .map_err(StoreError::new)?;
+            sqlx::query(
+                r#"
+                INSERT INTO oidc_refresh_tokens
+                    (id, token_hash, client_id, user_id, scopes, auth_time, expires_at, sign_in_id)
+                VALUES ($1, $2, $3, $4, $5, NOW(),
+                        NOW() + ($6::bigint * interval '1 second'), $7)
+                "#,
+            )
+            .bind(hex_id())
+            .bind(hash_oauth_token(&refresh.token))
+            .bind(&refresh.grant.client_id)
+            .bind(&refresh.grant.subject.0)
+            .bind(&refresh.grant.scopes.0)
+            .bind(refresh.expires_in_secs as i64)
+            .bind(&refresh.grant.sign_in)
+            .execute(&mut *tx)
+            .await
+            .map_err(StoreError::new)?;
+        }
+
+        tx.commit().await.map_err(StoreError::new)?;
+        refresh_grant(RefreshOutcome::Rotated, client_id);
+        Ok(true)
     }
 
     async fn get_refresh(&self, token: &str) -> StoreResult<Option<RefreshGrant>> {
