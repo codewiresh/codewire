@@ -41,7 +41,6 @@ fn pool_opts() -> TemplateOpts {
         memory_mib: 4096,
         disk_gib: 10,
         workspace_storage_class: "linstor-local".into(),
-        kata_agent_policy_enabled: true,
         ..Default::default()
     }
 }

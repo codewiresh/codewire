@@ -38,7 +38,6 @@ fn fixture(name: &str, support: &str, storage: &str) -> anyhow::Result<Value> {
         memory_mib: 4096,
         disk_gib: 8,
         workspace_storage_class: storage.into(),
-        kata_agent_policy_enabled: true,
         ..Default::default()
     };
     let template = render_sandbox_template("dev-sandboxes", &opts);

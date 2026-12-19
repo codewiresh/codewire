@@ -556,7 +556,6 @@ async fn a_render_that_cant_be_made_sends_no_patch_and_refuses_the_start() {
         measured_binding_roots: "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n"
             .into(),
         confidential_storage_manifest_uri: "kbs:///default/codewire-storage-manifests/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
-        kata_coco_init_data_enabled: true,
         kata_coco_kbs_url: "https://kbs.example.test".into(),
         ..opts(true)
     };

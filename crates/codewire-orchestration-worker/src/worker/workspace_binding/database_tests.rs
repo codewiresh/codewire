@@ -1919,7 +1919,6 @@ fn pool_cfg() -> SandboxWorkerCfg {
         docker_mode: crate::sandbox::template::DOCKER_MODE_PROFILE_DEFAULT.into(),
         workspace_storage_class: "linstor-local".into(),
         network_policy_management: "Managed".into(),
-        kata_agent_policy_enabled: true,
         api_base_url: "https://codewire-dev.sh".into(),
         coordinator_url: "http://codewire-coordinator.dev.svc.cluster.local:8090".into(),
         pod_namespace: "dev".into(),

@@ -840,7 +840,6 @@ EOF
       STUN_HOST: "stun.example.invalid",
       STUN_PORT: "3478",
       CODEWIRE_UDP_RELAY_ADVERTISE_ADDRS: "192.0.2.20:41641",
-      SANDBOX_KATA_AGENT_POLICY_ENABLED: "true",
       SANDBOX_DAEMON_IMAGE: "registry.example.invalid/codewire/daemon:test",
       CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON: ({zones: [{
         name: "zone-a", runtime_region: "region-a",

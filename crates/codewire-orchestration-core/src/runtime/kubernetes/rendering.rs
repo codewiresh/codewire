@@ -86,14 +86,9 @@ pub struct KubernetesRenderConfig {
     pub cpu_sharing_ratio: CpuSharingRatio,
     pub memory_sharing_ratio: crate::sandbox::template::MemorySharingRatio,
     pub network_policy_management: String,
-    pub kata_agent_policy_enabled: bool,
-    pub kata_coco_init_data_enabled: bool,
     pub kata_coco_kbs_url: String,
     pub kata_coco_kbs_ca_pem: String,
     pub kata_coco_kbs_peer: Option<crate::sandbox::template::KbsPeer>,
-    pub kata_coco_image_registry_auth_uri: String,
-    pub kata_coco_test_resource_uri: String,
-    pub kata_coco_test_resource_path: String,
     pub debug_tailnet: bool,
 }
 
@@ -835,14 +830,9 @@ impl KubernetesRenderConfig {
             },
             network_policy_management: self.network_policy_management.clone(),
             dind_enabled: runtime_spec.docker_mode == DOCKER_MODE_LOCAL_DIND_DIRECT,
-            kata_agent_policy_enabled: self.kata_agent_policy_enabled,
-            kata_coco_init_data_enabled: self.kata_coco_init_data_enabled,
             kata_coco_kbs_url: self.kata_coco_kbs_url.clone(),
             kata_coco_kbs_ca_pem: self.kata_coco_kbs_ca_pem.clone(),
             kata_coco_kbs_peer: self.kata_coco_kbs_peer.clone(),
-            kata_coco_image_registry_auth_uri: self.kata_coco_image_registry_auth_uri.clone(),
-            kata_coco_test_resource_uri: self.kata_coco_test_resource_uri.clone(),
-            kata_coco_test_resource_path: self.kata_coco_test_resource_path.clone(),
             debug_tailnet: self.debug_tailnet,
         }
     }

@@ -4212,12 +4212,7 @@ mod tests {
             api_base_url: "https://api".into(),
             derp_port: "".into(),
             stun_port: "".into(),
-            kata_agent_policy_enabled: true,
             kata_coco_kbs_url: "https://kbs.codewire-dev.sh".into(),
-            kata_coco_image_registry_auth_uri: "kbs:///default/containers/auth".into(),
-            kata_coco_test_resource_uri: "kbs:///default/codewire/runtime-test-resource".into(),
-            kata_coco_test_resource_path:
-                "/run/confidential-containers/cdh/kbs/codewire/runtime-test-resource".into(),
             ..Default::default()
         };
         let env = EnvironmentRow {
@@ -4260,20 +4255,7 @@ mod tests {
         assert_eq!(opts.operation_generation, 7);
         assert_eq!(opts.derp_port, 443);
         assert_eq!(opts.stun_port, 3478);
-        assert!(opts.kata_agent_policy_enabled);
         assert_eq!(opts.kata_coco_kbs_url, "https://kbs.codewire-dev.sh");
-        assert_eq!(
-            opts.kata_coco_image_registry_auth_uri,
-            "kbs:///default/containers/auth"
-        );
-        assert_eq!(
-            opts.kata_coco_test_resource_uri,
-            "kbs:///default/codewire/runtime-test-resource"
-        );
-        assert_eq!(
-            opts.kata_coco_test_resource_path,
-            "/run/confidential-containers/cdh/kbs/codewire/runtime-test-resource"
-        );
         // Custom image: sleep infinity + preset-derived name.
         let opts =
             environment_template_opts(&cfg, "ghcr.io/acme/img:1", "preset-base", &env, 7).unwrap();
@@ -4346,7 +4328,6 @@ mod tests {
             },
             standard_runtime: Some(runtime),
             confidential_cw_runtime_catalog_sha256: Some("6".repeat(64)),
-            kata_agent_policy_enabled: true,
             kata_coco_kbs_url: "https://10.44.0.45:8080".into(),
             kata_coco_kbs_ca_pem: pem.into(),
             kata_coco_kbs_peer: Some(

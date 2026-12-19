@@ -293,8 +293,6 @@ fn confidential_pod_runtime_validation_refuses_unsafe_or_incomplete_inputs() {
     // Missing catalog SHA must fail closed (no legacy Kata fallback).
     let mut missing_sha = base.clone();
     missing_sha.confidential_cw_runtime_catalog_sha256 = None;
-    missing_sha.kata_agent_policy_enabled = true;
-    missing_sha.kata_coco_init_data_enabled = true;
     assert!(missing_sha.validate_confidential_pod_runtime().is_err());
     assert!(confidential_init_data(&missing_sha).is_err());
 
@@ -303,13 +301,9 @@ fn confidential_pod_runtime_validation_refuses_unsafe_or_incomplete_inputs() {
     bad_sha.confidential_cw_runtime_catalog_sha256 = Some("not-hex".into());
     assert!(bad_sha.validate_confidential_pod_runtime().is_err());
 
-    // Even with legacy Kata flags set, confidential rendering never emits Kata
-    // init-data, kernel_params, or confidential-volume annotations.
-    let mut with_legacy_flags = base;
-    with_legacy_flags.kata_agent_policy_enabled = true;
-    with_legacy_flags.kata_coco_init_data_enabled = true;
-    with_legacy_flags.kata_coco_image_registry_auth_uri = "kbs:///default/containers/auth".into();
-    let rendered = render_sandbox_template("dev-sandboxes", &with_legacy_flags);
+    // Confidential rendering never emits Kata init-data, kernel_params,
+    // or confidential-volume annotations.
+    let rendered = render_sandbox_template("dev-sandboxes", &base);
     let annotations = &rendered["spec"]["podTemplate"]["metadata"]["annotations"];
     assert!(
         annotations

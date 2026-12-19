@@ -629,7 +629,6 @@ fn confidential_pod_and_sandbox() -> (Pod, DynamicObject) {
             "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n".into(),
         confidential_storage_manifest_uri: "kbs:///default/codewire-storage-manifests/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
         disk_gib: 20,
-        kata_coco_init_data_enabled: true,
         kata_coco_kbs_url: "https://kbs.example.test".into(),
         server_namespace: "dev".into(),
         ..Default::default()

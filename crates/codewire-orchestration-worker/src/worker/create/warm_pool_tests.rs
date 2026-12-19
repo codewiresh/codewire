@@ -25,7 +25,6 @@ fn dev_cfg() -> SandboxWorkerCfg {
         docker_mode: crate::sandbox::template::DOCKER_MODE_PROFILE_DEFAULT.into(),
         workspace_storage_class: "linstor-local".into(),
         network_policy_management: "Managed".into(),
-        kata_agent_policy_enabled: true,
         api_base_url: "https://codewire-dev.sh".into(),
         coordinator_url: "http://codewire-coordinator.dev.svc.cluster.local:8090".into(),
         pod_namespace: "dev".into(),
@@ -125,11 +124,8 @@ fn environment_opts(cfg: &SandboxWorkerCfg, env: &EnvironmentRow) -> TemplateOpt
 #[test]
 fn confidential_tier_settings_leave_commodity_pools_unchanged() {
     let confidential_enabled = SandboxWorkerCfg {
-        kata_coco_init_data_enabled: true,
         kata_coco_kbs_url: "https://codewire-trustee-kbs.codewire-trustee.svc.cluster.local:8080"
             .into(),
-        kata_coco_image_registry_auth_uri: "kbs:///default/containers/auth".into(),
-        kata_coco_test_resource_uri: "kbs:///default/codewire/runtime-test-resource".into(),
         confidential_workspace_storage_class: "linstor-confidential".into(),
         ..dev_cfg()
     };

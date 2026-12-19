@@ -157,28 +157,15 @@ guest before the workload starts, by one init container, `hosted-egress-tun`.
   daemon's uid. What a Sandbox can reach is still decided outside the guest,
   by `cw-egress` and the cluster's fence.
 
-## Kata Agent Policy Init Data
+## Confidential Key Broker & Measured Init Data
 
-The retired `commodity` profile renders Codewire-owned Kata init-data on the
-SandboxTemplate pod template when `SANDBOX_KATA_AGENT_POLICY_ENABLED=true`:
-
-```text
-io.katacontainers.config.hypervisor.cc_init_data=<gzip+base64 init-data TOML>
-```
-
-This carries only `policy.rego`.
-The base policy keeps the Codewire lifecycle, logs, exec, guest Docker, and
-tailnet paths working while denying host-driven policy replacement,
-diagnostic-data collection, and tracing requests:
-
-- `default SetPolicyRequest := false`
-- `default GetDiagnosticDataRequest := false`
-- `default StartTracingRequest := false`
-- `default StopTracingRequest := false`
-
-`confidential` workspaces never use Kata agent policy or Kata CoCo kernel
-parameters; they run exclusively on Cloud Hypervisor AMD SEV-SNP `pod-runtime`
-with measured `codewire.sh/confidential-init-data` TOML bound into `HOST_DATA`.
+Legacy Kata agent policy and Kata CoCo confidential fallback flags
+(`SANDBOX_KATA_AGENT_POLICY_ENABLED`, `SANDBOX_KATA_COCO_INIT_DATA_ENABLED`,
+`SANDBOX_KATA_COCO_IMAGE_REGISTRY_AUTH_URI`,
+`SANDBOX_KATA_COCO_TEST_RESOURCE_URI`, `SANDBOX_KATA_COCO_TEST_RESOURCE_PATH`)
+are retired. `confidential` workspaces run exclusively on Cloud Hypervisor
+AMD SEV-SNP `pod-runtime` with measured `codewire.sh/confidential-init-data`
+TOML bound into `HOST_DATA`.
 
 The workspace's network policy admits the key broker on the URL's port. By
 default the peer is the namespace in the URL's Service name.
@@ -188,11 +175,9 @@ address names no namespace, and a policy rule on a Service address never
 matches after the address is translated, so such a URL requires the peer, and
 orchestration refuses to start without it.
 
-The guest-components plus Trustee/KBS test resource must be
-public/non-sensitive until SNP/TDX attestation is part of the release path;
-it proves wiring, not secrecy. Confidential proof runs use Agent-only CDH/KBS
-operations plus a negative workload port-8006 check through reviewed probe
-Jobs; no local script patches the active runtime ConfigMap.
+Trustee topology differs by environment:
+- **Dev:** single AMD SEV-SNP Trustee node (`codewire-trustee`); no 3rd/off-site AWS witness is required or deployed.
+- **Production:** 2+1 AMD SEV-SNP Trustee quorum (2 bare-metal SEV-SNP Trustee nodes + 1 off-site AWS EC2 SEV-SNP witness).
 
 ## Resource Accounting
 

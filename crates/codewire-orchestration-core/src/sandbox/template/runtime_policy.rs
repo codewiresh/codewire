@@ -281,13 +281,6 @@ fn resolve_docker_mode(profile: &str, docker_mode: &str, dind_enabled: bool) -> 
     }
 }
 
-pub(super) fn uses_kata_policy_init_data(
-    opts: &TemplateOpts,
-    runtime_spec: &RuntimeProfileSpec,
-) -> bool {
-    opts.kata_agent_policy_enabled && runtime_spec.profile == RUNTIME_PROFILE_COMMODITY
-}
-
 /// The StorageClass of this workspace's claim. The create path chooses it
 /// per environment: the confidential class for a confidential environment,
 /// otherwise the commodity class.

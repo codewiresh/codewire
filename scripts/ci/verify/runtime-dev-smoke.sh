@@ -26,7 +26,7 @@ EXPECTED_RUNTIME_TRANSPORT_REGION="${EXPECTED_RUNTIME_TRANSPORT_REGION:-}"
 SMOKE_DERP_FALLBACK="${SMOKE_DERP_FALLBACK:-1}"
 SMOKE_PEER_RELAY_MATRIX="${SMOKE_PEER_RELAY_MATRIX:-1}"
 SMOKE_SKIP_KUBE="${SMOKE_SKIP_KUBE:-0}"
-EXPECTED_KATA_AGENT_POLICY_ANNOTATION="${EXPECTED_KATA_AGENT_POLICY_ANNOTATION:-1}"
+EXPECTED_KATA_AGENT_POLICY_ANNOTATION="${EXPECTED_KATA_AGENT_POLICY_ANNOTATION:-0}"
 EXPECTED_KATA_COCO_INIT_DATA_ANNOTATION="${EXPECTED_KATA_COCO_INIT_DATA_ANNOTATION:-0}"
 EXPECTED_KATA_COCO_KBS_URL="${EXPECTED_KATA_COCO_KBS_URL:-}"
 EXPECTED_KATA_COCO_IMAGE_REGISTRY_AUTH_URI="${EXPECTED_KATA_COCO_IMAGE_REGISTRY_AUTH_URI:-}"
@@ -130,7 +130,6 @@ if [[ "$SMOKE_SKIP_KUBE" != "1" ]]; then
   udp_relay_allocator_url="$(jq -r '.data.CODEWIRE_UDP_RELAY_ALLOCATOR_URL // empty' "$config_json")"
   udp_relay_bind_addrs="$(jq -r '.data.CODEWIRE_UDP_RELAY_BIND_ADDRS // empty' "$config_json")"
   runtime_transport_zones_json="$(jq -r '.data.CODEWIRE_RUNTIME_TRANSPORT_ZONES_JSON // empty' "$config_json")"
-  kata_agent_policy_enabled="$(jq -r '.data.SANDBOX_KATA_AGENT_POLICY_ENABLED // "false"' "$config_json")"
 
   [[ "$runtime_profile" == "commodity" ]] || die "SANDBOX_RUNTIME_PROFILE=$runtime_profile, want commodity"
   if [[ -n "$configured_sandbox_namespace" && "$configured_sandbox_namespace" != "$SANDBOX_NAMESPACE" ]]; then
@@ -165,10 +164,6 @@ if [[ "$SMOKE_SKIP_KUBE" != "1" ]]; then
         | select(.direct_udp.vip == $direct_ip)' \
       <<<"$runtime_transport_zones_json" >/dev/null || \
       die "runtime transport-zone registry does not contain expected $EXPECTED_TAILNET_DIRECT_UDP_TRANSPORT_ZONE direct UDP and UDP relay capability"
-  fi
-  if [[ "$EXPECTED_KATA_AGENT_POLICY_ANNOTATION" == "1" ]]; then
-    [[ "$kata_agent_policy_enabled" == "true" ]] || \
-      die "SANDBOX_KATA_AGENT_POLICY_ENABLED=$kata_agent_policy_enabled, want true for commodity policy smoke"
   fi
 
   # The workspace daemon's support image (SANDBOX_DAEMON_IMAGE).

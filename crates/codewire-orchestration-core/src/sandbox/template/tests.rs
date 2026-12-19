@@ -1,10 +1,6 @@
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
-
-    use base64::Engine;
-    use flate2::read::GzDecoder;
     use serde_json::Value;
     const CONTENT_ADDRESSED_MANIFEST_URI: &str = "kbs:///default/codewire-storage-manifests/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -99,16 +95,6 @@ mod tests {
         let shadow = render_sandbox_shadow_pool("dev-sandboxes", "shadow", &opts.name, "env-test");
         assert_eq!(shadow["metadata"]["labels"][LABEL_ENV_ID], "env-test");
         assert_eq!(shadow["spec"]["sandboxTemplateRef"]["name"], opts.name);
-    }
-
-    fn decode_gzip_base64(encoded: &str) -> String {
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .unwrap();
-        let mut decoder = GzDecoder::new(&raw[..]);
-        let mut decoded = String::new();
-        decoder.read_to_string(&mut decoded).unwrap();
-        decoded
     }
 
     /// A commodity Pod spec's init containers are `mount-workspace`, which
@@ -699,7 +685,6 @@ mod tests {
     #[test]
     fn extracted_template_modules_keep_one_way_dependencies() {
         let leaves = [
-            ("encoding", include_str!("encoding.rs")),
             ("naming", include_str!("naming.rs")),
             ("runtime_policy", include_str!("runtime_policy.rs")),
         ];
@@ -1936,76 +1921,13 @@ mod tests {
     }
 
     #[test]
-    fn commodity_template_agent_policy_init_data_when_enabled() {
+    fn commodity_template_never_emits_kata_policy_init_data() {
         let rendered = render_sandbox_template(
             "codewire-runtime",
             &TemplateOpts {
                 name: "tmpl-commodity".into(),
                 image: "ghcr.io/codewiresh/workspace:golden".into(),
                 runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
-                kata_agent_policy_enabled: true,
-                ..Default::default()
-            },
-        );
-
-        let pod_template = &rendered["spec"]["podTemplate"];
-        let annotations = pod_template["metadata"]["annotations"].as_object().unwrap();
-        let decoded = decode_gzip_base64(
-            annotations
-                .get(KATA_COCO_INIT_DATA_ANNOTATION_KEY)
-                .unwrap()
-                .as_str()
-                .unwrap(),
-        );
-        for want in [
-            "package agent_policy",
-            "default ExecProcessRequest := true",
-            "default ReadStreamRequest := true",
-            "default WriteStreamRequest := true",
-            "default GetDiagnosticDataRequest := false",
-            "default SetPolicyRequest := false",
-            "default StartTracingRequest := false",
-            "default StopTracingRequest := false",
-        ] {
-            assert!(decoded.contains(want), "missing {want:?} in {decoded}");
-        }
-    }
-
-    #[test]
-    fn commodity_agent_policy_init_data_never_names_trustee() {
-        let rendered = render_sandbox_template(
-            "codewire-runtime",
-            &TemplateOpts {
-                name: "tmpl-commodity".into(),
-                image: "ghcr.io/codewiresh/workspace:golden".into(),
-                runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
-                kata_agent_policy_enabled: true,
-                kata_coco_init_data_enabled: true,
-                kata_coco_kbs_url: "https://kbs.codewire-dev.sh".into(),
-                ..Default::default()
-            },
-        );
-        let decoded = decode_gzip_base64(
-            rendered["spec"]["podTemplate"]["metadata"]["annotations"]
-                [KATA_COCO_INIT_DATA_ANNOTATION_KEY]
-                .as_str()
-                .unwrap(),
-        );
-        assert!(decoded.contains("package agent_policy"));
-        for absent in ["aa.toml", "cdh.toml", "kbs.codewire-dev.sh"] {
-            assert!(!decoded.contains(absent), "{absent:?} in {decoded}");
-        }
-    }
-
-    #[test]
-    fn commodity_template_ignores_coco_only_init_data_flag() {
-        let rendered = render_sandbox_template(
-            "codewire-runtime",
-            &TemplateOpts {
-                name: "tmpl-commodity".into(),
-                image: "ghcr.io/codewiresh/workspace:golden".into(),
-                runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
-                kata_coco_init_data_enabled: true,
                 ..Default::default()
             },
         );
@@ -2015,7 +1937,7 @@ mod tests {
         assert!(!annotations.contains_key(KATA_COCO_INIT_DATA_ANNOTATION_KEY));
         assert!(
             pod_template["metadata"]["labels"]["codewire.sh/isolation-tier"].is_null(),
-            "ordinary Kata templates must not gain the confidential NetworkPolicy label"
+            "ordinary templates must not gain the confidential NetworkPolicy label"
         );
     }
 
@@ -2037,13 +1959,6 @@ mod tests {
     }
 
     #[test]
-    fn gzip_base64_uses_deterministic_stored_blocks() {
-        let want = "H4sIAAAAAAAA/wEFAPr/aGVsbG+GphA2BQAAAA==";
-        assert_eq!(gzip_base64("hello"), want);
-        assert_eq!(decode_gzip_base64(want), "hello");
-    }
-
-    #[test]
     fn template_allows_cluster_local_kbs_egress() {
         let rendered = render_sandbox_template(
             "codewire-runtime",
@@ -2054,11 +1969,8 @@ mod tests {
                 runtime_profile: RUNTIME_PROFILE_CONFIDENTIAL.into(),
                 workspace_binding_url: MEASURED_BINDING_URL.into(),
                 measured_binding_roots: MEASURED_BINDING_ROOTS.into(),
-                kata_coco_init_data_enabled: true,
                 kata_coco_kbs_url:
                     "http://codewire-trustee-kbs.codewire-trustee.svc.cluster.local:8080".into(),
-                kata_coco_test_resource_uri: "kbs:///default/codewire/runtime-test-resource".into(),
-                kata_coco_test_resource_path: DEFAULT_KATA_COCO_TEST_RESOURCE_PATH.into(),
                 api_base_url: "https://codewire-dev.sh".into(),
                 server_namespace: "dev".into(),
                 derp_host: "derp.codewire-dev.sh".into(),
@@ -2851,7 +2763,6 @@ mod tests {
         });
         // The commodity Kata agent policy init-data is shape configuration.
         variants.push(TemplateOpts {
-            kata_agent_policy_enabled: true,
             ..identity_free_opts()
         });
         // Every managed client selected.

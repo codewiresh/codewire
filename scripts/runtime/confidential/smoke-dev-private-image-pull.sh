@@ -354,25 +354,55 @@ if [[ "$IMAGE_ROLE" == "product" ]]; then
   registry_egress_yaml+=$'    - toFQDNs:\n        - matchName: '"$IMAGE_REGISTRY"$'\n      toPorts:\n        - ports:\n            - port: "443"\n              protocol: TCP\n'
 fi
 
-policy_source="$ROOT/crates/codewire-orchestration-core/src/sandbox/template/encoding.rs"
-policy_rego="$(awk '
-  /^const CODEWIRE_KATA_AGENT_POLICY_REGO: &str = r#"/ {
-    sub(/^.*r#"/, "")
-    print
-    found = 1
-    next
-  }
-  found && /^"#;$/ { ended = 1; exit }
-  found { print }
-  END { if (!found || !ended) exit 1 }
-' "$policy_source")" || die "could not extract the canonical Kata agent policy"
+policy_rego='package agent_policy
+
+default AddARPNeighborsRequest := true
+default AddSwapPathRequest := true
+default AddSwapRequest := true
+default CloseStdinRequest := true
+default CopyFileRequest := true
+default CreateSandboxRequest := true
+default DestroySandboxRequest := true
+default ExecProcessRequest := true
+default GetDiagnosticDataRequest := false
+default GetIPTablesRequest := true
+default GetMetricsRequest := true
+default GetOOMEventRequest := true
+default GuestDetailsRequest := true
+default ListInterfacesRequest := true
+default ListRoutesRequest := true
+default MemAgentCompactConfig := true
+default MemAgentMemcgConfig := true
+default MemHotplugByProbeRequest := true
+default OnlineCPUMemRequest := true
+default PauseContainerRequest := true
+default PullImageRequest := true
+default ReadStreamRequest := true
+default RemoveContainerRequest := true
+default RemoveStaleVirtiofsShareMountsRequest := true
+default ReseedRandomDevRequest := true
+default ResizeVolumeRequest := true
+default ResumeContainerRequest := true
+default SetGuestDateTimeRequest := true
+default SetIPTablesRequest := true
+default SetPolicyRequest := false
+default SignalProcessRequest := true
+default StartContainerRequest := true
+default StartTracingRequest := false
+default StatsContainerRequest := true
+default StopTracingRequest := false
+default TtyWinResizeRequest := true
+default UpdateContainerRequest := true
+default UpdateEphemeralMountsRequest := true
+default UpdateInterfaceRequest := true
+default UpdateRoutesRequest := true
+default VolumeStatsRequest := true
+default WaitProcessRequest := true
+default WriteStreamRequest := true
+default CreateContainerRequest := true
+'
 [[ "$policy_rego" == package\ agent_policy* ]] || die "canonical Kata agent policy has an unexpected header"
 [[ "$policy_rego" != *"'''"* ]] || die "canonical Kata agent policy cannot be TOML-embedded"
-# The shared Rust constant is only the policy preamble. Production appends a
-# CreateContainerRequest rule for the selected storage contract. This probe has
-# no confidential workspace block volume, so mirror production's no-storage
-# branch.
-policy_rego+=$'\ndefault CreateContainerRequest := true\n'
 
 toml_quote() {
   jq -Rs .

@@ -286,14 +286,9 @@ fn before_shape_template_opts(
         },
         network_policy_management: cfg.network_policy_management.clone(),
         dind_enabled: runtime_spec.docker_mode == DOCKER_MODE_LOCAL_DIND_DIRECT,
-        kata_agent_policy_enabled: cfg.kata_agent_policy_enabled,
-        kata_coco_init_data_enabled: cfg.kata_coco_init_data_enabled,
         kata_coco_kbs_url: cfg.kata_coco_kbs_url.clone(),
         kata_coco_kbs_ca_pem: cfg.kata_coco_kbs_ca_pem.clone(),
         kata_coco_kbs_peer: cfg.kata_coco_kbs_peer.clone(),
-        kata_coco_image_registry_auth_uri: cfg.kata_coco_image_registry_auth_uri.clone(),
-        kata_coco_test_resource_uri: cfg.kata_coco_test_resource_uri.clone(),
-        kata_coco_test_resource_path: cfg.kata_coco_test_resource_path.clone(),
         debug_tailnet: cfg.debug_tailnet,
     }
 }
@@ -350,7 +345,6 @@ fn base_cfg() -> SandboxWorkerCfg {
         docker_mode: crate::sandbox::template::DOCKER_MODE_PROFILE_DEFAULT.into(),
         workspace_storage_class: "linstor-local".into(),
         network_policy_management: "Managed".into(),
-        kata_agent_policy_enabled: true,
         api_base_url: "https://codewire-dev.sh".into(),
         coordinator_url: "http://codewire-coordinator.dev.svc.cluster.local:8090".into(),
         pod_namespace: "dev".into(),
@@ -405,16 +399,12 @@ fn confidential_cfg() -> SandboxWorkerCfg {
         },
         standard_runtime: Some(runtime),
         confidential_cw_runtime_catalog_sha256: Some("a".repeat(64)),
-        kata_coco_init_data_enabled: true,
         kata_coco_kbs_url: "https://10.44.0.45:8080".into(),
         kata_coco_kbs_ca_pem: "-----BEGIN CERTIFICATE-----\nkbs\n-----END CERTIFICATE-----\n"
             .into(),
         kata_coco_kbs_peer: Some(
             crate::sandbox::template::KbsPeer::parse("kbs-ns:app=kbs").expect("peer parses"),
         ),
-        kata_coco_image_registry_auth_uri: "kbs:///default/containers/auth".into(),
-        kata_coco_test_resource_uri: "kbs:///default/codewire/runtime-test-resource".into(),
-        kata_coco_test_resource_path: "/run/test-resource".into(),
         confidential_workspace_storage_class: "linstor-confidential".into(),
         confidential_binding_roots_pem:
             "-----BEGIN CERTIFICATE-----\nroots\n-----END CERTIFICATE-----\n".into(),
@@ -471,7 +461,6 @@ fn configurations() -> Vec<(&'static str, SandboxWorkerCfg)> {
                 egress_bandwidth: "100M".into(),
                 cpu_sharing_ratio: CpuSharingRatio::parse(Some("4")).unwrap(),
                 network_policy_management: "Unmanaged".into(),
-                kata_agent_policy_enabled: false,
                 debug_tailnet: true,
                 ..confidential_cfg()
             },

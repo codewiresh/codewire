@@ -2,23 +2,22 @@
 
 use serde_json::{Map, Value, json};
 
-use super::encoding::kata_policy_init_data_annotation;
 use super::hosted_egress;
 use super::naming::{workspace_daemon_service_name, workspace_selector, workspace_template_labels};
 use super::network::template_network_policy;
 use super::runtime_policy::{
     DOCKER_MODE_GUEST_DIND, DOCKER_MODE_LOCAL_DIND_DIRECT, RUNTIME_PROFILE_COMMODITY,
     RUNTIME_PROFILE_CONFIDENTIAL, RuntimeProfileSpec, dind_image, dind_memory_limit_gib,
-    docker_data_size_gib, uses_kata_policy_init_data, workspace_storage_class,
+    docker_data_size_gib, workspace_storage_class,
 };
 use super::workspace_flush::{BLOCK_WORKSPACE_GRACE_SECONDS, workspace_flush_container};
 use codewire_daemon_proto::{WORKSPACE_BINDING_URL_ENV, WORKSPACE_POD_UID_ENV};
 
 use super::{
     CONFIDENTIAL_WORKSPACE_READY_TIMEOUT, DIND_SOCKET_PATH, EXTENSIONS_API_VERSION, HOME_ROOT,
-    KATA_COCO_INIT_DATA_ANNOTATION_KEY, SANDBOX_SERVICE_ACCOUNT, TemplateOpts,
-    WORKSPACE_ANNOTATION_KEY, WORKSPACE_DAEMON_LISTEN_ADDR, WORKSPACE_DAEMON_PORT,
-    WORKSPACE_DISK_GIB_ANNOTATION_KEY, WORKSPACE_EPHEMERAL_STORAGE_GI, WORKSPACE_READY_TIMEOUT,
+    SANDBOX_SERVICE_ACCOUNT, TemplateOpts, WORKSPACE_ANNOTATION_KEY, WORKSPACE_DAEMON_LISTEN_ADDR,
+    WORKSPACE_DAEMON_PORT, WORKSPACE_DISK_GIB_ANNOTATION_KEY, WORKSPACE_EPHEMERAL_STORAGE_GI,
+    WORKSPACE_READY_TIMEOUT,
 };
 
 /// Copies the daemon from the support image into `codewire-bin` where the
@@ -314,18 +313,12 @@ pub(super) fn build_template_spec(opts: &TemplateOpts, mut pod_spec: Value) -> V
             format!("{}", opts.disk_gib).into(),
         );
     }
-    if let Some((runtime, _egress, catalog_sha)) = opts.confidential_pod() {
-        if let Ok(init_data) = super::confidential::build_init_data_toml(opts, runtime, catalog_sha)
-        {
-            annotations.insert(
-                super::confidential::CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY.into(),
-                init_data.into(),
-            );
-        }
-    } else if uses_kata_policy_init_data(opts, &runtime_spec) {
+    if let Some((runtime, _egress, catalog_sha)) = opts.confidential_pod()
+        && let Ok(init_data) = super::confidential::build_init_data_toml(opts, runtime, catalog_sha)
+    {
         annotations.insert(
-            KATA_COCO_INIT_DATA_ANNOTATION_KEY.into(),
-            kata_policy_init_data_annotation().into(),
+            super::confidential::CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY.into(),
+            init_data.into(),
         );
     }
 

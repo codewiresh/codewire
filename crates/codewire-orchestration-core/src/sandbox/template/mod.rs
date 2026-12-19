@@ -20,7 +20,6 @@ pub use confidential::{
 mod confidential_tests;
 mod credentials;
 mod dind;
-mod encoding;
 mod gvisor;
 #[cfg(test)]
 mod gvisor_tests;
@@ -63,8 +62,6 @@ mod workspace_flush;
 pub use credentials::{CredentialRuntimeTemplateConfig, MANAGED_CREDENTIAL_CLIENTS_ENV};
 pub use kbs::{KbsPeer, KbsSettings};
 
-#[cfg(test)]
-use encoding::gzip_base64;
 pub use naming::{
     SANDBOX_UID_LABEL, direct_udp_service_name, warm_member_daemon_bridge_name,
     workspace_daemon_network_policy_name, workspace_daemon_service_addr,
@@ -191,8 +188,6 @@ pub const SANDBOX_PRIORITY_CLASS_NAME: &str = "codewire-sandbox";
 pub const DIND_SOCKET_PATH: &str = "/var/run/docker/docker.sock";
 pub const KATA_COCO_INIT_DATA_ANNOTATION_KEY: &str =
     "io.katacontainers.config.hypervisor.cc_init_data";
-pub const DEFAULT_KATA_COCO_TEST_RESOURCE_PATH: &str =
-    "/run/confidential-containers/cdh/kbs/codewire/runtime-test-resource";
 /// The StorageClass commodity workspace volumes use. It has no default; see
 /// [`required_workspace_storage_class`].
 pub const WORKSPACE_STORAGE_CLASS_ENV: &str = "SANDBOX_WORKSPACE_STORAGE_CLASS";
@@ -475,17 +470,12 @@ pub struct TemplateOpts {
     pub vm_restore_generation: Option<u64>,
     pub network_policy_management: String,
     pub dind_enabled: bool,
-    pub kata_agent_policy_enabled: bool,
-    pub kata_coco_init_data_enabled: bool,
     pub kata_coco_kbs_url: String,
     pub kata_coco_kbs_ca_pem: String,
     /// The key broker's Pods (`SANDBOX_KATA_COCO_KBS_PEER`). Set, a
     /// confidential workspace's KBS rule names them instead of a namespace
     /// read from the URL; an address URL requires it (#4000).
     pub kata_coco_kbs_peer: Option<KbsPeer>,
-    pub kata_coco_image_registry_auth_uri: String,
-    pub kata_coco_test_resource_uri: String,
-    pub kata_coco_test_resource_path: String,
     pub debug_tailnet: bool,
     /// Set when hosted egress is on (#4000): the workspace's traffic leaves
     /// through a TUN to the cw-egress on its node, and the template renders
@@ -626,11 +616,6 @@ impl fmt::Debug for TemplateOpts {
             .field("workspace_storage_class", &self.workspace_storage_class)
             .field("network_policy_management", &self.network_policy_management)
             .field("dind_enabled", &self.dind_enabled)
-            .field("kata_agent_policy_enabled", &self.kata_agent_policy_enabled)
-            .field(
-                "kata_coco_init_data_enabled",
-                &self.kata_coco_init_data_enabled,
-            )
             .field("kata_coco_kbs_url", &self.kata_coco_kbs_url)
             .field("kata_coco_kbs_peer", &self.kata_coco_kbs_peer)
             .field(
@@ -640,18 +625,6 @@ impl fmt::Debug for TemplateOpts {
                 } else {
                     "<configured>"
                 },
-            )
-            .field(
-                "kata_coco_image_registry_auth_uri",
-                &self.kata_coco_image_registry_auth_uri,
-            )
-            .field(
-                "kata_coco_test_resource_uri",
-                &self.kata_coco_test_resource_uri,
-            )
-            .field(
-                "kata_coco_test_resource_path",
-                &self.kata_coco_test_resource_path,
             )
             .field("debug_tailnet", &self.debug_tailnet)
             .field("standard_runtime", &self.standard_runtime)
