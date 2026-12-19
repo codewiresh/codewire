@@ -26,9 +26,9 @@ const CLAIM_WAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
 /// Starting at 50 ms recovers ~200 ms earlier on a first-attempt drop and backs
 /// off to [`CLAIM_WAKE_ATTEMPT_TIMEOUT`] on later attempts.
 const CLAIM_WAKE_ATTEMPT_TIMEOUT_STEPS: [Duration; 4] = [
-    Duration::from_millis(50),
-    Duration::from_millis(80),
-    Duration::from_millis(120),
+    Duration::from_millis(35),
+    Duration::from_millis(60),
+    Duration::from_millis(100),
     CLAIM_WAKE_ATTEMPT_TIMEOUT,
 ];
 /// Interval between follow-up claim wake knocks while a create is still
@@ -59,9 +59,9 @@ impl Drop for ClaimWakeGuard {
 /// program) so transient claim-time races retry promptly instead of leaving the
 /// VM paused (codewire#7825).
 const CLAIM_WAKE_ERROR_BACKOFF_STEPS: [Duration; 3] = [
-    Duration::from_millis(15),
-    Duration::from_millis(25),
-    Duration::from_millis(50),
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(40),
 ];
 
 fn claim_wake_attempt_timeout(attempt_index: u32, max_timeout: Duration) -> Duration {
@@ -431,15 +431,15 @@ mod tests {
     fn claim_wake_adaptive_ladders_start_fast_and_cap_at_bounds() {
         assert_eq!(
             claim_wake_attempt_timeout(0, CLAIM_WAKE_ATTEMPT_TIMEOUT),
-            Duration::from_millis(50)
+            Duration::from_millis(35)
         );
         assert_eq!(
             claim_wake_attempt_timeout(1, CLAIM_WAKE_ATTEMPT_TIMEOUT),
-            Duration::from_millis(80)
+            Duration::from_millis(60)
         );
         assert_eq!(
             claim_wake_attempt_timeout(2, CLAIM_WAKE_ATTEMPT_TIMEOUT),
-            Duration::from_millis(120)
+            Duration::from_millis(100)
         );
         assert_eq!(
             claim_wake_attempt_timeout(3, CLAIM_WAKE_ATTEMPT_TIMEOUT),
@@ -451,13 +451,13 @@ mod tests {
         );
         // Never exceeds a smaller caller-provided cap.
         assert_eq!(
-            claim_wake_attempt_timeout(0, Duration::from_millis(30)),
-            Duration::from_millis(30)
+            claim_wake_attempt_timeout(0, Duration::from_millis(25)),
+            Duration::from_millis(25)
         );
-        assert_eq!(claim_wake_error_backoff(0), Duration::from_millis(15));
-        assert_eq!(claim_wake_error_backoff(1), Duration::from_millis(25));
-        assert_eq!(claim_wake_error_backoff(2), Duration::from_millis(50));
-        assert_eq!(claim_wake_error_backoff(9), Duration::from_millis(50));
+        assert_eq!(claim_wake_error_backoff(0), Duration::from_millis(10));
+        assert_eq!(claim_wake_error_backoff(1), Duration::from_millis(20));
+        assert_eq!(claim_wake_error_backoff(2), Duration::from_millis(40));
+        assert_eq!(claim_wake_error_backoff(9), Duration::from_millis(40));
     }
 
     #[test]

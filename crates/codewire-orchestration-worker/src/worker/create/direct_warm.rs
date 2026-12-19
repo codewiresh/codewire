@@ -778,12 +778,17 @@ async fn notify_precommitted_binding_and_prove(
         notifications.notify(&slot.pod_uid);
     }
     // Wake any BindWorkspace long-poll parked on another orchestration replica
-    // without opening a TX2 transaction or locking environments FOR UPDATE.
-    let _ = sqlx::query("SELECT pg_notify($1, $2)")
-        .bind(crate::workspace_binding::WORKSPACE_BINDINGS_CHANNEL)
-        .bind(&slot.pod_uid)
-        .execute(authority.pool())
-        .await;
+    // concurrently without blocking wake_bound_standard_pod_until_ready,
+    // DirectDaemonRead, or prove_direct_warm_access on a DB round-trip.
+    let notify_pool = authority.pool().clone();
+    let notify_pod_uid = slot.pod_uid.clone();
+    tokio::spawn(async move {
+        let _ = sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(crate::workspace_binding::WORKSPACE_BINDINGS_CHANNEL)
+            .bind(&notify_pod_uid)
+            .execute(&notify_pool)
+            .await;
+    });
 
     let _wake_guard = wake_bound_standard_pod_until_ready(
         WriteOutcome::Recorded,

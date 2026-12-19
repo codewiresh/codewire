@@ -25,8 +25,10 @@ use super::{SandboxClient, workspace_binding};
 
 /// Maximum concurrent paced pre-bind Kubernetes mutations across a burst,
 /// leaving APF headroom for concurrent `TokenReview` and Pod reads from waking
-/// guests.
-const K8S_MUTATION_MAX_IN_FLIGHT: usize = 32;
+/// guests. Direct warm creates now issue only a single `PATCH Pod` pre-bind
+/// (deferring `cw-tailnet-udp-<env>` and `cw-daemon-<env>` post-`running`), so
+/// 64 permits remove burst queueing without saturating APF.
+const K8S_MUTATION_MAX_IN_FLIGHT: usize = 64;
 /// Dedicated concurrency lane for synchronous post-bind access fallback
 /// (`cw-daemon-<env>` Service and `cw-daemon-net-<env>` NetworkPolicy when
 /// `cw-direct-warm-claimed` is absent) so already-bound Sandboxes finishing

@@ -61,9 +61,9 @@ pub(super) async fn prove_direct_warm_access(
 /// freshly claimed Pod's BPF policy would otherwise stall for Linux's 1 s SYN
 /// RTO under the default 5 s `DAEMON_CONNECT_TIMEOUT`.
 const DIRECT_DAEMON_CONNECT_TIMEOUT_STEPS: [Duration; 5] = [
+    Duration::from_millis(35),
     Duration::from_millis(60),
-    Duration::from_millis(80),
-    Duration::from_millis(120),
+    Duration::from_millis(100),
     Duration::from_millis(250),
     Duration::from_millis(500),
 ];
@@ -746,9 +746,9 @@ mod tests {
 
     #[test]
     fn direct_daemon_connect_timeout_ladder_starts_fast_and_caps() {
-        assert_eq!(direct_daemon_connect_timeout(0), Duration::from_millis(60));
-        assert_eq!(direct_daemon_connect_timeout(1), Duration::from_millis(80));
-        assert_eq!(direct_daemon_connect_timeout(2), Duration::from_millis(120));
+        assert_eq!(direct_daemon_connect_timeout(0), Duration::from_millis(35));
+        assert_eq!(direct_daemon_connect_timeout(1), Duration::from_millis(60));
+        assert_eq!(direct_daemon_connect_timeout(2), Duration::from_millis(100));
         assert_eq!(direct_daemon_connect_timeout(3), Duration::from_millis(250));
         assert_eq!(direct_daemon_connect_timeout(4), Duration::from_millis(500));
         assert_eq!(direct_daemon_connect_timeout(9), Duration::from_millis(500));

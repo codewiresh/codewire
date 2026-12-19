@@ -94,25 +94,12 @@ pub const FALLBACK_QUOTA_DEFAULTS: OrgQuota = OrgQuota {
 /// quota (#3583), or [`FALLBACK_QUOTA_DEFAULTS`] when no row is stored. A
 /// failed read is an error: admission refuses rather than guess (#3256).
 pub async fn quota_defaults(pool: &PgPool) -> Result<OrgQuota, sqlx::Error> {
-    quota_defaults_executor(pool).await
-}
-
-pub(crate) async fn quota_defaults_in(
-    transaction: &mut Transaction<'_, Postgres>,
-) -> Result<OrgQuota, sqlx::Error> {
-    quota_defaults_executor(&mut **transaction).await
-}
-
-async fn quota_defaults_executor<'e, E>(executor: E) -> Result<OrgQuota, sqlx::Error>
-where
-    E: sqlx::Executor<'e, Database = Postgres>,
-{
     Ok(sqlx::query_as::<_, (i32, i32, i32, i32)>(
         r#"SELECT max_concurrent_environments, max_concurrent_sandbox,
                   max_cpu_millicores, max_memory_mb
            FROM environment_quota_defaults WHERE singleton"#,
     )
-    .fetch_optional(executor)
+    .fetch_optional(pool)
     .await?
     .map_or(FALLBACK_QUOTA_DEFAULTS, |(envs, sandbox, cpu, mem)| {
         OrgQuota {

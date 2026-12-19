@@ -36,9 +36,9 @@ const ACCESS_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 /// earlier on a first-attempt drop and backs off to
 /// [`ACCESS_DIRECT_CONNECT_TIMEOUT`] on later attempts.
 const ACCESS_DIRECT_CONNECT_TIMEOUT_STEPS: [Duration; 4] = [
+    Duration::from_millis(35),
     Duration::from_millis(60),
-    Duration::from_millis(80),
-    Duration::from_millis(120),
+    Duration::from_millis(100),
     ACCESS_DIRECT_CONNECT_TIMEOUT,
 ];
 /// For this long an access readiness attempt connects over the Pod network

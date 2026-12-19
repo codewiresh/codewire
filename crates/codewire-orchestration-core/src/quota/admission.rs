@@ -365,8 +365,9 @@ pub fn sharded_bucket_admits(
 }
 
 /// Organization admission state loaded from `organizations`,
-/// `environment_quotas`, `org_subscriptions`, and `billing_plan_definitions`
-/// in one round trip.
+/// `environment_quotas`, `environment_quota_defaults`, `org_subscriptions`,
+/// `billing_plan_definitions`, `billing_credit_balances`, and
+/// `billing_plan_allowances` in one round trip.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct OrgQuotaState {
     suspended: bool,
@@ -384,6 +385,12 @@ pub struct OrgQuotaState {
     quota_max_sandbox: Option<i32>,
     quota_max_cpu_millicores: Option<i32>,
     quota_max_memory_mb: Option<i32>,
+    default_max_environments: Option<i32>,
+    default_max_sandbox: Option<i32>,
+    default_max_cpu_millicores: Option<i32>,
+    default_max_memory_mb: Option<i32>,
+    credit_balance_nano_eur: i64,
+    allowance_remaining_nano_usd: i64,
     dedicated_cpu: bool,
     systemd_environments_enabled: bool,
 }
@@ -424,17 +431,13 @@ impl OrgQuotaState {
         self.systemd_environments_enabled
     }
 
-    /// Resolves the organization's fresh effective [`OrgQuota`] from the
-    /// already-locked `organizations` / `environment_quotas` /
-    /// `org_subscriptions` / `billing_plan_definitions` state inside
-    /// `transaction` (consulting `environment_quota_defaults` only when
-    /// needed). Never relies on stale pre-transaction quota snapshots.
-    pub async fn resolve_effective_quota_in(
-        &self,
-        transaction: &mut Transaction<'_, Postgres>,
-    ) -> Result<OrgQuota, sqlx::Error> {
+    /// Resolves the organization's fresh effective [`OrgQuota`] purely in
+    /// memory from the already-locked `organizations` / `environment_quotas` /
+    /// `environment_quota_defaults` / `org_subscriptions` /
+    /// `billing_plan_definitions` state loaded in TX1 (zero extra DB RTTs).
+    pub fn resolve_effective_quota(&self) -> OrgQuota {
         if self.rate_card == UNLIMITED_RATE_CARD {
-            return Ok(NO_QUOTA);
+            return NO_QUOTA;
         }
         if let (Some(envs), Some(sandbox), Some(cpu), Some(mem)) = (
             self.quota_max_environments,
@@ -442,13 +445,27 @@ impl OrgQuotaState {
             self.quota_max_cpu_millicores,
             self.quota_max_memory_mb,
         ) {
-            return Ok(OrgQuota {
+            return OrgQuota {
                 max_concurrent_environments: envs,
                 max_concurrent_sandbox: sandbox,
                 max_cpu_millicores: cpu,
                 max_memory_mb: mem,
-            });
+            };
         }
+        let defaults = match (
+            self.default_max_environments,
+            self.default_max_sandbox,
+            self.default_max_cpu_millicores,
+            self.default_max_memory_mb,
+        ) {
+            (Some(envs), Some(sandbox), Some(cpu), Some(mem)) => OrgQuota {
+                max_concurrent_environments: envs,
+                max_concurrent_sandbox: sandbox,
+                max_cpu_millicores: cpu,
+                max_memory_mb: mem,
+            },
+            _ => FALLBACK_QUOTA_DEFAULTS,
+        };
         let active_plan = self.plan_key.is_some()
             && matches!(
                 self.sub_status.as_deref(),
@@ -456,17 +473,20 @@ impl OrgQuotaState {
             );
         if active_plan {
             let Some(concurrent) = self.max_concurrent_sandboxes else {
-                return Ok(NO_QUOTA);
+                return NO_QUOTA;
             };
-            let defaults = quota_defaults_in(transaction).await?;
-            return Ok(resolve_plan_quota(
-                concurrent,
-                self.max_vcpu,
-                self.max_memory_gib,
-                defaults,
-            ));
+            return resolve_plan_quota(concurrent, self.max_vcpu, self.max_memory_gib, defaults);
         }
-        quota_defaults_in(transaction).await
+        defaults
+    }
+
+    /// Evaluates compute credit & active plan allowance purely in memory from
+    /// the balance and allowance already loaded in TX1 (zero extra DB RTTs).
+    pub fn evaluate_loaded_credit(&self) -> Result<(), AppError> {
+        if self.allowance_remaining_nano_usd > 0 {
+            return Ok(());
+        }
+        evaluate_credit(&self.rate_card, self.credit_balance_nano_eur)
     }
 
     /// Combines the resolved effective quota and any active plan concurrency
@@ -548,12 +568,32 @@ const ORG_QUOTA_STATE_SELECT: &str = r#"SELECT o.suspended_at IS NOT NULL AS sus
                   q.max_concurrent_sandbox AS quota_max_sandbox,
                   q.max_cpu_millicores AS quota_max_cpu_millicores,
                   q.max_memory_mb AS quota_max_memory_mb,
+                  qd.max_concurrent_environments AS default_max_environments,
+                  qd.max_concurrent_sandbox AS default_max_sandbox,
+                  qd.max_cpu_millicores AS default_max_cpu_millicores,
+                  qd.max_memory_mb AS default_max_memory_mb,
+                  COALESCE(b.balance_nano_eur, 0)::bigint AS credit_balance_nano_eur,
+                  CASE
+                      WHEN os.status IN ('active', 'trialing', 'past_due')
+                      THEN COALESCE((
+                          SELECT GREATEST(a.granted_nano_usd - a.drawn_nano_usd, 0)
+                            FROM billing_plan_allowances a
+                           WHERE a.organization_id = o.id
+                             AND a.period_start <= now()
+                             AND a.period_end > now()
+                           ORDER BY a.period_end DESC, a.id DESC
+                           LIMIT 1
+                      ), 0)::bigint
+                      ELSE 0::bigint
+                  END AS allowance_remaining_nano_usd,
                   o.dedicated_cpu,
                   o.systemd_environments_enabled
            FROM organizations o
            LEFT JOIN environment_quotas q ON q.org_id = o.id
+           LEFT JOIN environment_quota_defaults qd ON qd.singleton
            LEFT JOIN org_subscriptions os ON os.org_id = o.id
-           LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan"#;
+           LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
+           LEFT JOIN billing_credit_balances b ON b.organization_id = o.id"#;
 
 /// Acquires the per-organization transaction-scoped quota admission advisory
 /// lock so concurrent finite-quota creates, starts, and resizes serialize
@@ -659,6 +699,12 @@ struct CombinedCreateAdmissionRow {
     quota_max_sandbox: Option<i32>,
     quota_max_cpu_millicores: Option<i32>,
     quota_max_memory_mb: Option<i32>,
+    default_max_environments: Option<i32>,
+    default_max_sandbox: Option<i32>,
+    default_max_cpu_millicores: Option<i32>,
+    default_max_memory_mb: Option<i32>,
+    credit_balance_nano_eur: Option<i64>,
+    allowance_remaining_nano_usd: Option<i64>,
     dedicated_cpu: Option<bool>,
     systemd_environments_enabled: Option<bool>,
 }
@@ -700,12 +746,32 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                       q.max_concurrent_sandbox AS quota_max_sandbox,
                       q.max_cpu_millicores AS quota_max_cpu_millicores,
                       q.max_memory_mb AS quota_max_memory_mb,
+                      qd.max_concurrent_environments AS default_max_environments,
+                      qd.max_concurrent_sandbox AS default_max_sandbox,
+                      qd.max_cpu_millicores AS default_max_cpu_millicores,
+                      qd.max_memory_mb AS default_max_memory_mb,
+                      COALESCE(b.balance_nano_eur, 0)::bigint AS credit_balance_nano_eur,
+                      CASE
+                          WHEN os.status IN ('active', 'trialing', 'past_due')
+                          THEN COALESCE((
+                              SELECT GREATEST(a.granted_nano_usd - a.drawn_nano_usd, 0)
+                                FROM billing_plan_allowances a
+                               WHERE a.organization_id = o.id
+                                 AND a.period_start <= now()
+                                 AND a.period_end > now()
+                               ORDER BY a.period_end DESC, a.id DESC
+                               LIMIT 1
+                          ), 0)::bigint
+                          ELSE 0::bigint
+                      END AS allowance_remaining_nano_usd,
                       o.dedicated_cpu,
                       o.systemd_environments_enabled
                  FROM organizations o
                  LEFT JOIN environment_quotas q ON q.org_id = o.id
+                 LEFT JOIN environment_quota_defaults qd ON qd.singleton
                  LEFT JOIN org_subscriptions os ON os.org_id = o.id
                  LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
+                 LEFT JOIN billing_credit_balances b ON b.organization_id = o.id
                 WHERE o.id = $1
                   AND o.deletion_state = 'active'
                   AND EXISTS (SELECT 1 FROM user_lock WHERE active)
@@ -760,6 +826,12 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                   o.quota_max_sandbox,
                   o.quota_max_cpu_millicores,
                   o.quota_max_memory_mb,
+                  o.default_max_environments,
+                  o.default_max_sandbox,
+                  o.default_max_cpu_millicores,
+                  o.default_max_memory_mb,
+                  o.credit_balance_nano_eur,
+                  o.allowance_remaining_nano_usd,
                   o.dedicated_cpu,
                   o.systemd_environments_enabled
              FROM (SELECT 1) AS _one
@@ -795,6 +867,12 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
             quota_max_sandbox: row.quota_max_sandbox,
             quota_max_cpu_millicores: row.quota_max_cpu_millicores,
             quota_max_memory_mb: row.quota_max_memory_mb,
+            default_max_environments: row.default_max_environments,
+            default_max_sandbox: row.default_max_sandbox,
+            default_max_cpu_millicores: row.default_max_cpu_millicores,
+            default_max_memory_mb: row.default_max_memory_mb,
+            credit_balance_nano_eur: row.credit_balance_nano_eur.unwrap_or(0),
+            allowance_remaining_nano_usd: row.allowance_remaining_nano_usd.unwrap_or(0),
             dedicated_cpu: row.dedicated_cpu.unwrap_or(false),
             systemd_environments_enabled: row.systemd_environments_enabled.unwrap_or(false),
         })
@@ -970,10 +1048,7 @@ pub async fn check_sharded_quota_with_org_state_in(
             "this organization is waiting for cloud activation while we scale up capacity; local sandboxes stay free: cw create --local",
         ));
     }
-    let effective_quota = org_state
-        .resolve_effective_quota_in(transaction)
-        .await
-        .map_err(|error| quota_unavailable(org_id, &error))?;
+    let effective_quota = org_state.resolve_effective_quota();
     if request.backend.platform_compute() {
         let plan_row = org_state.as_plan_row();
         if plan_row.rate_card != UNLIMITED_RATE_CARD {
@@ -990,7 +1065,7 @@ pub async fn check_sharded_quota_with_org_state_in(
         && request.credit_enforcement.is_on()
         && org_state.rate_card != UNLIMITED_RATE_CARD;
     if needs_credit_check {
-        check_credit_in(transaction, org_id).await?;
+        org_state.evaluate_loaded_credit()?;
     }
     let caps = org_state.sharded_caps(effective_quota, request.env_type, request.backend);
     if caps.max_total < 0
@@ -1142,7 +1217,10 @@ pub async fn check_quota_with_org_state_in(
         && request.credit_enforcement.is_on()
         && org_state.is_none_or(|row| row.rate_card != UNLIMITED_RATE_CARD);
     if needs_credit_check {
-        check_credit_in(transaction, org_id).await?;
+        match org_state {
+            Some(row) => row.evaluate_loaded_credit()?,
+            None => check_credit_in(transaction, org_id).await?,
+        }
     }
     evaluate_quota(
         request.quota,
@@ -1187,6 +1265,12 @@ mod tests {
             quota_max_sandbox: None,
             quota_max_cpu_millicores: None,
             quota_max_memory_mb: None,
+            default_max_environments: None,
+            default_max_sandbox: None,
+            default_max_cpu_millicores: None,
+            default_max_memory_mb: None,
+            credit_balance_nano_eur: 0,
+            allowance_remaining_nano_usd: 0,
             dedicated_cpu: false,
             systemd_environments_enabled: false,
         }
@@ -1395,5 +1479,35 @@ mod tests {
         };
         let caps = state.sharded_caps(tighter_quota, "sandbox", RuntimeBackend::Kubernetes);
         assert_eq!(caps.max_sandbox, 24);
+    }
+
+    #[test]
+    fn org_quota_state_in_memory_credit_and_defaults_resolution() {
+        let mut state = base_org_state("regular");
+        assert!(state.evaluate_loaded_credit().is_err());
+
+        state.allowance_remaining_nano_usd = 1_000;
+        assert!(state.evaluate_loaded_credit().is_ok());
+
+        state.allowance_remaining_nano_usd = 0;
+        state.credit_balance_nano_eur = 500;
+        assert!(state.evaluate_loaded_credit().is_ok());
+
+        state.default_max_environments = Some(25);
+        state.default_max_sandbox = Some(25);
+        state.default_max_cpu_millicores = Some(64_000);
+        state.default_max_memory_mb = Some(131_072);
+        let resolved = state.resolve_effective_quota();
+        assert_eq!(resolved.max_concurrent_environments, 25);
+        assert_eq!(resolved.max_cpu_millicores, 64_000);
+
+        let unlimited = base_org_state(UNLIMITED_RATE_CARD);
+        assert!(unlimited.evaluate_loaded_credit().is_ok());
+        assert_eq!(
+            unlimited
+                .resolve_effective_quota()
+                .max_concurrent_environments,
+            -1
+        );
     }
 }
