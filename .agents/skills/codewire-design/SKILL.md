@@ -413,3 +413,109 @@ Simplified Chinese is incomplete.
   updated in `en.toml`, `ja.toml`, and `zh-CN.toml` (or in all three locales of
   the JS string table); no new user-facing template hardcodes `lang="en"`;
   `i18n::tests` passes.
+
+## 12. Visual craft, restraint and motion
+
+- **Flat hairline lists with zero overhang:** render repeated rows (messages,
+  networks, peers, automations, artifacts, settings items) directly on
+  `--bg-base` with hairline `--border-subtle` dividers and uniform inside
+  horizontal padding rather than wrapping groups in extra bordered cards. Keep
+  hover and selected states strictly inside the list's horizontal hairlines
+  (subtle fill or an `inset 2px 0 0` bar); never extend a highlighted row past
+  its hairlines with negative horizontal margins.
+- **Lists inside modals and dialogs:** separate items with internal dividers
+  only (`row + row`). Omit outer top and bottom borders and omit redundant top
+  padding on the first row and bottom padding on the last row, because the
+  dialog header divider and body padding already frame the list.
+- **Single close affordance on read-only dialogs:** an informational modal uses
+  its top-right `×` icon button (plus `Escape` and backdrop dismiss). Never add
+  a duplicate `Close` button in the footer. Focus the `<dialog>` container
+  (`tabindex="-1"`, `outline: none`) on open so the browser does not paint an
+  unintended focus ring on the first action button.
+- **Consistent chevrons and symmetric dropdown padding:** use one uniform
+  chevron glyph and size (`var(--icon-size)`, `16px`) across every sidebar
+  switcher, disclosure toggle and `<select>` dropdown; never mix smaller and
+  larger chevrons on adjacent controls. Keep all left-sidebar chevrons aligned
+  to the trailing anchor column (`--sidebar-end-control`). Style native
+  `<select>` elements with `appearance: none` and an explicit chevron position
+  so the label has clear left padding and the chevron has matching optical
+  right padding (never flush against the right border).
+- **Toolbar restraint and progressive disclosure:** keep one primary action per
+  view or toolbar. Universal secondary toolbar actions (Back, Details, Share,
+  Download) use `16px` icon buttons with tooltips rather than a row of bordered
+  text pills. Inside a focused detail viewer (such as an Artifact viewer), use
+  a plain back arrow button (`#icon-arrow-left`) rather than repeating
+  workspace breadcrumbs. On list rows, show status, at most one quick icon
+  action, and a compact `⋯` menu (`cw-menu`) instead of repeating inline
+  `Remove` or `Delete` text buttons on every row.
+- **Canonical privacy indicators:** express visibility consistently across
+  Sandboxes, Artifacts and settings with `#icon-eye` (`Organization`) and
+  `#icon-eye-off` (`Private`), never ad-hoc labels such as `"Only me"` or
+  `"<org> members"`. In compact toolbars where privacy is secondary metadata,
+  show the icon alone with a tooltip.
+- **Monochrome-first hierarchy:** build surfaces and chrome on the neutral
+  monochrome palette (`#09090a` dark / `#ffffff` light) and reserve chromatic
+  accents strictly for real attention states (`blocked`, `waiting`) and primary
+  interactive affordances.
+- **Tactile craft, typography and motion:**
+  - Use custom `ease-out` curves (`cubic-bezier(0.23, 1, 0.32, 1)`) for UI
+    transitions (`120ms–200ms`); avoid default `ease` or `linear` on interface
+    controls.
+  - Apply subtle press feedback (`transform: scale(0.97)` on `:active`) to
+    buttons and interactive controls.
+  - Open keyboard command palettes (`⌘K`) instantaneously (`0ms`).
+  - Use instant-after-first tooltips: show after a brief hover delay on the
+    first trigger, then `0ms` while moving across adjacent toolbar icons.
+  - Constrain long reading copy to `~65ch`, use `font-variant-numeric:
+    tabular-nums` on counts, durations, sizes and timestamps, and disable all
+    motion under `prefers-reduced-motion: reduce`.
+  - Use one uniform `text-box: trim-both cap alphabetic` trim across all
+    single-line sidebar rows, buttons, tabs and selects; never mix `ex
+    alphabetic` and `cap alphabetic` on adjacent rows, which shifts baselines
+    visibly relative to neighboring controls.
+  - Keep every sidebar navigation and rail label on one uniform font size
+    (`--text-secondary`, `13px`), expressing hierarchy through weight and
+    foreground contrast rather than mixing adjacent text sizes.
+- **Uniform dropdown menus:** every dropdown menu (organization switcher,
+  network scope, filter, account menu, row `⋯` menus) shares one `.cw-menu-panel`
+  primitive (`6px` padding, `12px` outer radius, `8px` concentric item radius,
+  `32px` item height, `10px` item horizontal padding, `--text-secondary` `13px`
+  type and `16px` icons). Never style one dropdown's text or dividers
+  differently from another.
+- **Rounded inputs and equal-padding containers:** single-line inputs,
+  `<select>` controls, inline reply fields and compose bars use rounded pill
+  geometry (`--radius-pill`; multiline `<textarea>` uses `14px`) instead of
+  sharp rectangles mixed beside pills. Any container wrapping nested pill
+  controls (such as a compose bar or sidebar header) uses equal top, bottom,
+  left and right padding so nested pills sit concentrically inside the outer
+  radius.
+- **Mirror-symmetric sidebar icon through-lines:** center every leading
+  sidebar icon (left-locked collapse toggle, scope selector icon, create `+`,
+  session icons, leftmost dock icon and account badge) on one left vertical
+  anchor line, and center every trailing control (organization chevrons, scope
+  chevron, filter icon, VM expand chevron, session indicator / close `×`,
+  rightmost dock icon and account chevrons) on the mirror-symmetric right
+  anchor line. Subtract `--border-width` on bordered triggers (and never on
+  borderless ones) so every icon hits `0px` variance. Align text-only rows
+  (VM headers) flush with the icon left edge and all icon+text labels on one
+  vertical text column.
+- **Creation button icons and `16px` icon legibility:** primary creation buttons
+  and creation menu items lead with the real SVG `#icon-plus` (never a raw `+`
+  text character), sized at `var(--icon-size)` (`16px`) rather than `12px` so
+  plus glyphs remain crisp beside neighboring `16px` icons and `.cw-button`'s
+  symmetric icon-edge / `π/2` text-edge padding applies automatically. Prefer
+  open silhouettes over dense crossing paths that blur at `16px`.
+- **Animated sidebar collapse without stacking-context bugs:** animate sidebar
+  width and main margin together (`220ms cubic-bezier(0.23, 1, 0.32, 1)`), lock
+  inner expanded content width to prevent text wrapping mid-transition, and
+  match the collapsed rail width to `--console-header` (`52px`) so the
+  left-locked toggle button never shifts horizontally. Keep resting
+  `transform: none` on expanded sidebar sections and elevate
+  `:has(details[open])` so open dropdown menus always paint above sibling
+  sections.
+- **Chrome restraint and opt-in feature visibility:** keep global utility
+  actions (`Search ⌘K`, `Settings ⌘,`, `Admin`, `Theme`, inline language flags)
+  inside the account footer menu rather than floating utility buttons in the
+  top-right workspace corner. Optional domain chrome (such as Agent Mesh &
+  Messages) hides cleanly behind a single Organization toggle without leaving
+  broken rails or empty gaps.
