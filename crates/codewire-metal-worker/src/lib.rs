@@ -13,6 +13,7 @@ pub mod nvme_cache;
 pub mod overlay;
 pub mod server;
 pub mod session;
+pub mod tap_ebpf;
 pub mod types;
 pub mod uffd;
 pub mod uffd_bridge;

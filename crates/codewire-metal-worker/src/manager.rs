@@ -31,6 +31,7 @@ use crate::netns::{GUEST_DAEMON_PORT, GUEST_SSH_PORT, NetnsHandle, NetnsManager}
 use crate::overlay::{
     InMemoryOverlayDataplane, OverlayDataplane, OverlayRouteEntry, derive_tenant_vni,
 };
+use crate::tap_ebpf::{TapIsolationConfig, TapIsolationEnforcer};
 use crate::types::{
     AttestRequest, AttestResponse, CreateVmRequest, LaunchMode, NodeCapacity, SnapshotVmRequest,
     SnapshotVmResponse, VmPhase, VmRecord, validate_vm_id,
@@ -96,6 +97,7 @@ pub struct MetalVmManager {
     netns: Arc<dyn NetnsManager>,
     vmm: Arc<dyn VmmBackend>,
     admission: Arc<VmAdmissionGate>,
+    tap_ebpf: Arc<TapIsolationEnforcer>,
     shards: Vec<Mutex<HashMap<String, ShardSlot>>>,
     /// Per-VM highest locally fenced epoch so a fenced source VM can never be
     /// resumed, attested, or replayed at a stale epoch on this node.
@@ -148,6 +150,9 @@ impl MetalVmManager {
         let admission = Arc::new(VmAdmissionGate::new(
             VmAdmissionPolicy::from_worker_config(&config, vmm.requires_existing_artifact_paths()),
         )?);
+        let tap_ebpf = Arc::new(TapIsolationEnforcer::new(TapIsolationConfig::for_node(
+            &config.node_name,
+        ))?);
         Ok(Self {
             config,
             uid_pool,
@@ -155,6 +160,7 @@ impl MetalVmManager {
             netns,
             vmm,
             admission,
+            tap_ebpf,
             shards,
             fenced_epochs: Mutex::new(HashMap::new()),
             epoch_verifier,
@@ -184,9 +190,24 @@ impl MetalVmManager {
         &self.admission
     }
 
-    /// Encode Prometheus telemetry registered on this worker.
+    /// Override the TAP eBPF isolation enforcer (used in tests to inject
+    /// custom policies or in-memory audit sinks).
+    pub fn with_tap_isolation(mut self, tap_ebpf: Arc<TapIsolationEnforcer>) -> Self {
+        self.tap_ebpf = tap_ebpf;
+        self
+    }
+
+    pub fn tap_isolation(&self) -> &Arc<TapIsolationEnforcer> {
+        &self.tap_ebpf
+    }
+
+    /// Encode Prometheus telemetry registered on this worker (admission gate +
+    /// TAP eBPF isolation counters and conntrack gauges).
     pub fn render_metrics(&self) -> Result<String, WorkerError> {
-        self.admission.metrics().render_prometheus()
+        let mut out = self.admission.metrics().render_prometheus()?;
+        let tap_metrics = self.tap_ebpf.metrics().render_prometheus()?;
+        out.push_str(&tap_metrics);
+        Ok(out)
     }
 
     /// Configure the bearer token presented when fetching snapshot manifests
@@ -577,9 +598,35 @@ impl MetalVmManager {
             return Err((err, resources));
         }
 
+        let tenant_vni = req
+            .tenant_vni
+            .unwrap_or_else(|| derive_tenant_vni(&req.organization_id));
+        let guest_ip_v4: Ipv4Addr = netns
+            .guest_ip
+            .parse()
+            .unwrap_or(Ipv4Addr::new(100, 64, 1, 1));
+        let virtual_ip = req.virtual_ip.unwrap_or(guest_ip_v4);
+        if let Err(err) = self.tap_ebpf.attach_vm(
+            &req.vm_id,
+            &req.organization_id,
+            tenant_vni,
+            guest_ip_v4,
+            virtual_ip,
+        ) {
+            if let Some(session) = &uffd_session {
+                session.cancel_and_abort();
+            }
+            let _ = self.netns.destroy(&netns);
+            let _ = self.cgroups.destroy(&cgroup);
+            credentials.wipe();
+            let _ = fs::remove_dir_all(&vm_state_dir);
+            return Err((err, resources));
+        }
+
         let vmm_handle = match self.vmm.launch(&launch_spec).await {
             Ok(handle) => handle,
             Err(err) => {
+                self.tap_ebpf.detach_vm(&req.vm_id);
                 if let Some(session) = &uffd_session {
                     session.cancel_and_abort();
                 }
@@ -592,6 +639,7 @@ impl MetalVmManager {
         };
 
         if let Err(err) = self.cgroups.attach_pid(&cgroup, vmm_handle.pid) {
+            self.tap_ebpf.detach_vm(&req.vm_id);
             if let Some(session) = &uffd_session {
                 session.cancel_and_abort();
             }
@@ -603,15 +651,6 @@ impl MetalVmManager {
             return Err((err, resources));
         }
 
-        let tenant_vni = req
-            .tenant_vni
-            .unwrap_or_else(|| derive_tenant_vni(&req.organization_id));
-        let virtual_ip = req.virtual_ip.unwrap_or_else(|| {
-            netns
-                .guest_ip
-                .parse()
-                .unwrap_or(Ipv4Addr::new(100, 96, 0, 1))
-        });
         let migration_epoch = req.migration_epoch.unwrap_or(INITIAL_MIGRATION_EPOCH);
         let daemon_addr = if req.virtual_ip.is_some() {
             format!("{virtual_ip}:{GUEST_DAEMON_PORT}")
@@ -1158,7 +1197,8 @@ impl MetalVmManager {
             // Best-effort VMM termination during destroy.
             let _ = self.vmm.destroy(vm_id, &handle).await;
         }
-        // Best-effort cgroup, netns, credential, and directory teardown.
+        // Best-effort TAP eBPF, cgroup, netns, credential, and directory teardown.
+        self.tap_ebpf.detach_vm(vm_id);
         let _ = self.cgroups.destroy(&managed.cgroup);
         let _ = self.netns.destroy(&managed.netns);
         managed.credentials.wipe();
@@ -1483,6 +1523,7 @@ impl MetalVmManager {
 
         // Permanently fence this epoch on the source node BEFORE returning
         // the fence receipt so source cannot replay or attest post-cutover.
+        self.tap_ebpf.detach_vm(vm_id);
         let _ = self.cgroups.destroy(&managed.cgroup);
         let _ = self.netns.destroy(&managed.netns);
         managed.credentials.wipe();
