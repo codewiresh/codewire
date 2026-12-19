@@ -212,13 +212,13 @@ async function organizationApiKeys(page: Page, slug: string): Promise<void> {
   await fits(page);
 }
 
-// The console sidebar links Updates just above Documentation, and that link
-// opens the public page (#5324, docs/journeys/updates.md U1 step 2). A miss
-// prints not-held and does not fail the walk.
+// The console sidebar's account menu links Updates just above Documentation,
+// and that link opens the public page (#5324, docs/journeys/updates.md U1
+// step 2). A miss prints not-held and does not fail the walk.
 async function updatesLink(page: Page): Promise<void> {
   const started = Date.now();
   // The mobile drawer holds a second copy of the sidebar; read the desktop one.
-  const links = page.locator(".cw-sidebar-slot nav.cw-console-sidebar a.cw-nav-link");
+  const links = page.locator(".cw-sidebar-slot nav.cw-console-sidebar .cw-account-menu .cw-menu-panel a.cw-menu-item");
   if (await holds("updates-link", [
     ["sidebar-link", async () => {
       await visit(page, "/dashboard/");
@@ -284,7 +284,7 @@ async function credentialLink(page: Page, slug: string): Promise<void> {
     }],
     ["dialog-open", async () => {
       await link.click();
-      const leave = page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true });
+      const leave = page.getByRole("dialog", { name: "Leave Create Machine?", exact: true });
       await Promise.race([page.waitForURL(/\/settings\/credentials\//), leave.waitFor()]);
       if (await leave.isVisible()) await button(leave, "Save draft and leave").click();
       await expect(page).toHaveURL(/\/settings\/credentials\/\?creation_draft=/);
@@ -749,7 +749,7 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
       await openSandboxSection(page, name);
       await expect(sandboxBack(page)).toBeVisible();
       await expect(card.locator("[data-drawer-close]")).toBeHidden();
-      await expect(button(page, "Create Sandbox")).toBeHidden();
+      await expect(button(page, "Create Machine")).toBeHidden();
       await expect(card.getByRole("button", { name: "Done", exact: true })).toHaveCount(0);
       await expect(page.locator("#create-repositories-title")).toBeHidden();
       if (name === "Preset") {
@@ -780,7 +780,7 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
     await openSandboxSection(page, "More settings");
     await expect(sandboxBack(page)).toBeVisible();
     await expect(card.locator("[data-drawer-close]")).toBeHidden();
-    await expect(button(page, "Create Sandbox")).toBeHidden();
+    await expect(button(page, "Create Machine")).toBeHidden();
     await fits(page, card);
     const moreSections = await moreSectionsInOrder(page);
     for (const name of moreSections) {
@@ -788,15 +788,15 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
       await expect(card.getByRole("heading", { name: SANDBOX_SECTION_SPECS[name].heading, exact: true, level: 2 })).toBeVisible();
       await expect(sandboxBack(page)).toBeVisible();
       await expect(card.locator("[data-drawer-close]")).toBeHidden();
-      await expect(button(page, "Create Sandbox")).toBeHidden();
+      await expect(button(page, "Create Machine")).toBeHidden();
       await fits(page, card);
       await sandboxBack(page).click();
       await expect(sandboxSection(page, name)).toBeFocused();
     }
     await returnToSandboxOverview(page, "More settings");
-    await expect(card.getByRole("heading", { name: "Create Sandbox", exact: true, level: 2 })).toBeVisible();
+    await expect(card.getByRole("heading", { name: "Create Machine", exact: true, level: 2 })).toBeVisible();
     await expect(card.locator("[data-drawer-close]")).toBeVisible();
-    await expect(button(page, "Create Sandbox")).toBeVisible();
+    await expect(button(page, "Create Machine")).toBeVisible();
   });
   await stage(`create-github-${width}`, async () => {
     const picker = await openRepositoryPicker(page);
@@ -931,7 +931,7 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
       // A dirty form asks before leaving; the saved draft is kept.
       // Personal Settings carry no organization; the draft handle alone returns.
       const destinationUrl = `${ORIGIN}/settings/${destination}/?creation_draft=${draft}`;
-      const leave = page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true });
+      const leave = page.getByRole("dialog", { name: "Leave Create Machine?", exact: true });
       await Promise.race([page.waitForURL(destinationUrl), leave.waitFor()]);
       if (await leave.isVisible()) await button(leave, "Save draft and leave").click();
       await expect(page).toHaveURL(destinationUrl);
@@ -954,21 +954,21 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
   if (width === 1440) await credentialLink(page, slug);
 }
 
-// What each theme paints for the default Slate Cream palette. The terminal
-// keeps its own dark surface and text in both modes, so the surface holding its
-// text is what shows the output stays readable.
+// What each theme paints for the default Pure Neutral Black palette. The
+// terminal keeps its own dark surface and text in both modes, so the surface
+// holding its text is what shows the output stays readable.
 const THEMES = {
   light: {
-    background: "rgb(248, 249, 251)",
-    text: "rgb(43, 49, 61)",
-    terminalBackground: "rgb(14, 16, 20)",
-    terminalText: "rgb(230, 232, 238)",
+    background: "rgb(255, 255, 255)",
+    text: "rgb(24, 24, 27)",
+    terminalBackground: "rgb(9, 9, 10)",
+    terminalText: "rgb(228, 228, 231)",
   },
   dark: {
-    background: "rgb(17, 19, 23)",
-    text: "rgb(228, 230, 236)",
-    terminalBackground: "rgb(13, 15, 18)",
-    terminalText: "rgb(230, 232, 238)",
+    background: "rgb(9, 9, 10)",
+    text: "rgb(212, 212, 216)",
+    terminalBackground: "rgb(9, 9, 10)",
+    terminalText: "rgb(228, 228, 231)",
   },
 } as const;
 
@@ -1096,7 +1096,7 @@ async function createFailingSetup(page: Page, slug: string, owned: OwnedUxSandbo
     await row.getByLabel("Mount path", { exact: true }).fill("missing");
   }
   owned.beforeCreate();
-  await button(page, "Create Sandbox").click();
+  await button(page, "Create Machine").click();
   // Create redirects to ?message=environment-created, which terminal-readiness
   // strips with history.replaceState on mount (#7010).
   await expect(page).toHaveURL(/\/[0-9a-f-]{36}\/(?:\?message=environment-created)?$/);
@@ -1320,7 +1320,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
           // Personal pages visited directly carry no organization context, so
           // start from organization-scoped Settings, where Create is offered.
           await visit(page, `/settings/?org=${slug}`);
-          await page.getByRole("link", { name: "Create Sandbox", exact: true }).first().click();
+          await page.getByRole("link", { name: "Create Machine", exact: true }).first().click();
           const form = page.locator("[data-environment-form]");
           await expect(form).toHaveAttribute("data-create-draft-actor", userId);
           await expect(form).toHaveAttribute("data-create-draft-organization", orgId);
@@ -1374,7 +1374,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
   await stage("create-submit", async () => {
     owned.beforeCreate();
     submitted = Date.now();
-    await button(page, "Create Sandbox").click();
+    await button(page, "Create Machine").click();
     // Create lands on the new Sandbox's page; terminal-readiness strips the
     // one-shot ?message=environment-created query parameter on mount (#7010).
     await expect(page).toHaveURL(/\/[0-9a-f-]{36}\/(?:\?message=environment-created)?$/);
@@ -1674,11 +1674,11 @@ export async function runDevUxWalkthrough(page: Page, options: {
   await stage("ports-preview-add", async () => {
     await button(page, "Edit").click();
     await expect(editDialog).toBeVisible();
-    // Edit Sandbox shares Create's fixed header, close button, and row order,
-    // with no bottom Done bar (#7385).
-    await expect(editTitle).toHaveText("Edit Sandbox");
+    // Edit Machine shares Create Machine's fixed header, close button, top pill
+    // bar (Resources & Privacy), and row order, with no bottom Done bar (#7385).
+    await expect(editTitle).toHaveText("Edit Machine");
     await expect(editBack).toBeHidden();
-    await expect(button(editDialog, "Close Edit Sandbox")).toBeVisible();
+    await expect(button(editDialog, "Close Edit Machine")).toBeVisible();
     await expect(editDialog.locator("footer.cw-dialog-actions")).toHaveCount(0);
     await expect(editRow("ports")).toContainText("No preview ports");
     await expect(editRow("resources")).toContainText("1 vCPU · 2 GiB · 10 GiB");
@@ -1688,8 +1688,12 @@ export async function runDevUxWalkthrough(page: Page, options: {
       const origin = body ? body.getBoundingClientRect().top - body.scrollTop : 0;
       return node.getBoundingClientRect().top - origin;
     });
-    const editOrder: number[] = [];
-    for (const key of ["resources", "sources", "privacy", "network", "ports"]) {
+    const editLaunchBar = editDialog.locator("[data-launch-bar]");
+    for (const key of ["resources", "privacy"]) {
+      await expect(editLaunchBar.locator(`[data-workspace-detail-open="${key}"]`)).toBeVisible();
+    }
+    const editOrder: number[] = [await editTop(editLaunchBar)];
+    for (const key of ["sources", "network", "ports"]) {
       await expect(editRow(key)).toBeVisible();
       editOrder.push(await editTop(editRow(key)));
     }
@@ -1707,8 +1711,8 @@ export async function runDevUxWalkthrough(page: Page, options: {
     await expect(editDialog.locator('[data-workspace-detail="sources"] footer.cw-sandbox-inline-actions [name="allow_restart"]')).toBeVisible();
     await expect(button(editDialog, "Save sources")).toBeVisible();
     await editBack.click();
-    await expect(editTitle).toHaveText("Edit Sandbox");
-    // Drill into Resources: embedded Resize mounts inside Edit Sandbox with
+    await expect(editTitle).toHaveText("Edit Machine");
+    // Drill into Resources: embedded Resize mounts inside Edit Machine with
     // current resources selected and no duplicate Cancel bar, then detaches on Back.
     await editRow("resources").click();
     await expect(editTitle).toHaveText("Resources");
@@ -1722,14 +1726,14 @@ export async function runDevUxWalkthrough(page: Page, options: {
     await expect(editResources.locator("[data-resize-cancel]")).toBeHidden();
     await expect(editResources.locator("[data-resize-review]")).toBeVisible();
     await editBack.click();
-    await expect(editTitle).toHaveText("Edit Sandbox");
+    await expect(editTitle).toHaveText("Edit Machine");
     // Ports follow Network policy and open their own screen with Back and Close
     // in the fixed header.
     await editRow("ports").click();
     await expect(editTitle).toHaveText("Ports");
     await expect(editBack).toBeVisible();
     await expect(editDialog.locator('[data-workspace-detail="ports"] .cw-sandbox-subpage-header')).toBeHidden();
-    await expect(button(editDialog, "Close Edit Sandbox")).toBeVisible();
+    await expect(button(editDialog, "Close Edit Machine")).toBeVisible();
     await expect(editDialog.getByLabel("Internal port", { exact: true })).toBeVisible();
     await editDialog.getByLabel("Internal port", { exact: true }).fill("8080");
     await editDialog.getByLabel("Preview label", { exact: true }).fill("ux-preview");
@@ -1796,9 +1800,9 @@ export async function runDevUxWalkthrough(page: Page, options: {
   }
   await stage("ports-close", async () => {
     await editBack.click();
-    await expect(editTitle).toHaveText("Edit Sandbox");
+    await expect(editTitle).toHaveText("Edit Machine");
     await expect(editRow("ports")).toContainText("No preview ports");
-    await button(editDialog, "Close Edit Sandbox").click();
+    await button(editDialog, "Close Edit Machine").click();
     await expect(editDialog).toBeHidden();
     expect(page.url()).toBe(before);
     // The dialog must leave the live terminal intact. Check its latest
