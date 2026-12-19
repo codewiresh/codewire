@@ -340,3 +340,92 @@ async fn racing_duplicate_creates_never_clobber_live_vm_state() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn sparse_snapshot_and_cow_fork_restore_isolates_disks_and_shares_memory_inode() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use codewire_metal_worker::types::SnapshotVmRequest;
+
+    let (dir, manager, _cgroups, _netns) = test_manager(16);
+
+    let mut source_req = sample_create_req(1);
+    source_req.vm_id = "vm-snap-src".into();
+    source_req.launch_mode = LaunchMode::ColdBoot;
+    let src = manager.create_vm(source_req).await.expect("create source");
+    assert_eq!(src.phase, VmPhase::Running);
+
+    // Snapshot requires the VM to be paused.
+    assert!(
+        manager
+            .snapshot_vm(
+                "vm-snap-src",
+                SnapshotVmRequest {
+                    snapshot_id: "snap-sparse-1".into(),
+                },
+            )
+            .await
+            .is_err()
+    );
+
+    let paused = manager.suspend_vm("vm-snap-src").await.expect("suspend");
+    assert_eq!(paused.phase, VmPhase::Paused);
+    let resumed = manager.resume_vm("vm-snap-src").await.expect("resume");
+    assert_eq!(resumed.phase, VmPhase::Running);
+    manager.suspend_vm("vm-snap-src").await.expect("re-suspend");
+
+    let snap = manager
+        .snapshot_vm(
+            "vm-snap-src",
+            SnapshotVmRequest {
+                snapshot_id: "snap-sparse-1".into(),
+            },
+        )
+        .await
+        .expect("snapshot paused VM");
+    assert!(snap.sparse, "expected sparse memory-ranges: {snap:?}");
+    assert!(snap.memory_allocated_bytes < snap.memory_nominal_bytes);
+
+    // Destroy source VM before forking to prove the published golden snapshot
+    // is self-contained.
+    manager
+        .destroy_vm("vm-snap-src")
+        .await
+        .expect("destroy src");
+
+    let mut fork_req = sample_create_req(2);
+    fork_req.vm_id = "vm-snap-fork".into();
+    fork_req.launch_mode = LaunchMode::GoldenSnapshotFork {
+        snapshot_id: "snap-sparse-1".into(),
+    };
+    let forked = manager.create_vm(fork_req).await.expect("fork from snap");
+    assert_eq!(forked.phase, VmPhase::Running);
+
+    // Verify per-VM restore config rewrites disk path to the forked VM's own
+    // disk.raw and hardlinks memory-ranges to the golden inode.
+    let fork_dir = dir.path().join("vms/vm-snap-fork");
+    let restore_cfg_raw = std::fs::read(fork_dir.join("restore/config.json")).expect("read cfg");
+    let restore_cfg: serde_json::Value =
+        serde_json::from_slice(&restore_cfg_raw).expect("parse cfg");
+    let expected_disk = fork_dir.join("disk.raw").display().to_string();
+    assert_eq!(restore_cfg["disks"][0]["path"], expected_disk);
+    assert!(fork_dir.join("disk.raw").exists());
+
+    let golden_mem_ino =
+        std::fs::metadata(dir.path().join("snapshots/snap-sparse-1/memory-ranges"))
+            .expect("golden mem meta")
+            .ino();
+    let fork_mem_ino = std::fs::metadata(fork_dir.join("restore/memory-ranges"))
+        .expect("fork mem meta")
+        .ino();
+    assert_eq!(golden_mem_ino, fork_mem_ino);
+
+    manager
+        .destroy_vm("vm-snap-fork")
+        .await
+        .expect("destroy fork");
+    manager
+        .delete_snapshot("snap-sparse-1")
+        .expect("delete snapshot");
+    assert!(!dir.path().join("snapshots/snap-sparse-1").exists());
+}

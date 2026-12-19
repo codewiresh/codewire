@@ -8,8 +8,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash as _, Hasher as _};
 use std::net::Ipv4Addr;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -31,8 +31,8 @@ use crate::overlay::{
     InMemoryOverlayDataplane, OverlayDataplane, OverlayRouteEntry, derive_tenant_vni,
 };
 use crate::types::{
-    AttestRequest, AttestResponse, CreateVmRequest, LaunchMode, NodeCapacity, VmPhase, VmRecord,
-    validate_vm_id,
+    AttestRequest, AttestResponse, CreateVmRequest, LaunchMode, NodeCapacity, SnapshotVmRequest,
+    SnapshotVmResponse, VmPhase, VmRecord, validate_vm_id,
 };
 use crate::uffd::{ChunkManifest, ChunkSource, InMemoryChunkStore, UffdPagerStats};
 use crate::uffd_peer::{
@@ -434,10 +434,38 @@ impl MetalVmManager {
             }
         };
 
+        let disk_path = vm_state_dir.join("disk.raw");
         let snapshot_dir = match &req.launch_mode {
             LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => None,
-            LaunchMode::GoldenSnapshotFork { snapshot_id }
-            | LaunchMode::UffdLazyWake { snapshot_id, .. } => {
+            LaunchMode::GoldenSnapshotFork { snapshot_id } => {
+                if validate_vm_id(snapshot_id).is_err() {
+                    let _ = self.netns.destroy(&netns);
+                    let _ = self.cgroups.destroy(&cgroup);
+                    credentials.wipe();
+                    let _ = fs::remove_dir_all(&vm_state_dir);
+                    return Err((
+                        WorkerError::InvalidRequest(format!("invalid snapshot_id {snapshot_id:?}")),
+                        resources,
+                    ));
+                }
+                let golden_dir = self.config.snapshot_root.join(snapshot_id);
+                if golden_dir.join("config.json").exists() {
+                    match prepare_cow_restore_dir(&golden_dir, &vm_state_dir, &disk_path, uid_slot)
+                    {
+                        Ok(restore_dir) => Some(restore_dir),
+                        Err(err) => {
+                            let _ = self.netns.destroy(&netns);
+                            let _ = self.cgroups.destroy(&cgroup);
+                            credentials.wipe();
+                            let _ = fs::remove_dir_all(&vm_state_dir);
+                            return Err((err, resources));
+                        }
+                    }
+                } else {
+                    Some(golden_dir)
+                }
+            }
+            LaunchMode::UffdLazyWake { snapshot_id, .. } => {
                 if validate_vm_id(snapshot_id).is_err() {
                     let _ = self.netns.destroy(&netns);
                     let _ = self.cgroups.destroy(&cgroup);
@@ -466,7 +494,6 @@ impl MetalVmManager {
             }
         };
 
-        let disk_path = vm_state_dir.join("disk.raw");
         if matches!(req.launch_mode, LaunchMode::ColdBoot) && !disk_path.exists() {
             const DEFAULT_SPARSE_DISK_BYTES: u64 = 64 * 1024 * 1024;
             let init_disk = fs::OpenOptions::new()
@@ -921,6 +948,122 @@ impl MetalVmManager {
         };
         vm.record.phase = VmPhase::Running;
         Ok(vm.record.clone())
+    }
+
+    /// Capture a sparse `shared=off` Cloud Hypervisor snapshot of a paused VM
+    /// into `snapshot_root/{snapshot_id}` and report nominal vs disk-allocated
+    /// memory bytes.
+    pub async fn snapshot_vm(
+        &self,
+        vm_id: &str,
+        req: SnapshotVmRequest,
+    ) -> Result<SnapshotVmResponse, WorkerError> {
+        validate_vm_id(&req.snapshot_id).map_err(WorkerError::InvalidRequest)?;
+        let target_dir = self.config.snapshot_root.join(&req.snapshot_id);
+        if target_dir.exists() {
+            return Err(WorkerError::AlreadyExists(format!(
+                "snapshot {}",
+                req.snapshot_id
+            )));
+        }
+
+        let (handle, vm_state_dir, uid_slot, memory_mib) = {
+            let shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let vm = match shard.get(vm_id) {
+                Some(ShardSlot::Ready(vm)) => vm,
+                _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+            };
+            if vm.record.phase != VmPhase::Paused {
+                return Err(WorkerError::InvalidStateTransition {
+                    from: vm.record.phase.as_str(),
+                    action: "snapshot",
+                });
+            }
+            let handle = vm.vmm.clone().ok_or_else(|| {
+                WorkerError::Vmm(format!("VM {vm_id} has no active VMM handle to snapshot"))
+            })?;
+            (
+                handle,
+                vm.vm_state_dir.clone(),
+                vm.uid_slot,
+                vm.record.resources.memory_mib,
+            )
+        };
+
+        // Stage inside the VM's Landlock-admitted state directory so the
+        // confined VMM can write snapshot files without widening Landlock.
+        let staging_parent = vm_state_dir.join("snapshots");
+        fs::create_dir_all(&staging_parent).map_err(WorkerError::Io)?;
+        fs::set_permissions(&staging_parent, fs::Permissions::from_mode(0o700))
+            .map_err(WorkerError::Io)?;
+        chown_if_root(&staging_parent, uid_slot.uid, uid_slot.gid)?;
+
+        let staging_dir = staging_parent.join(&req.snapshot_id);
+        if staging_dir.exists() {
+            fs::remove_dir_all(&staging_dir).map_err(WorkerError::Io)?;
+        }
+        fs::create_dir(&staging_dir).map_err(WorkerError::Io)?;
+        fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))
+            .map_err(WorkerError::Io)?;
+        chown_if_root(&staging_dir, uid_slot.uid, uid_slot.gid)?;
+
+        if let Err(err) = self.vmm.snapshot(vm_id, &handle, &staging_dir).await {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        let (memory_nominal_bytes, memory_allocated_bytes) =
+            measure_snapshot_memory(&staging_dir, memory_mib)?;
+
+        // Copy the VM's disk image into the golden snapshot directory so
+        // subsequent CoW forks are self-contained even after the source VM is
+        // destroyed.
+        let source_disk = vm_state_dir.join("disk.raw");
+        let staged_disk = staging_dir.join("disk.raw");
+        if source_disk.exists() && !staged_disk.exists() {
+            fs::copy(&source_disk, &staged_disk).map_err(WorkerError::Io)?;
+        }
+
+        // Seal snapshot files read-only so any unprivileged VM UID slot can
+        // CoW-restore from them without being able to mutate golden state.
+        seal_snapshot_dir_readonly(&staging_dir)?;
+
+        fs::create_dir_all(&self.config.snapshot_root).map_err(WorkerError::Io)?;
+        fs::set_permissions(
+            &self.config.snapshot_root,
+            fs::Permissions::from_mode(0o755),
+        )
+        .map_err(WorkerError::Io)?;
+        if let Err(err) = fs::rename(&staging_dir, &target_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(WorkerError::Io(err));
+        }
+
+        Ok(SnapshotVmResponse {
+            vm_id: vm_id.to_owned(),
+            snapshot_id: req.snapshot_id,
+            snapshot_dir: target_dir.display().to_string(),
+            memory_nominal_bytes,
+            memory_allocated_bytes,
+            sparse: memory_allocated_bytes < memory_nominal_bytes,
+        })
+    }
+
+    /// Delete a published golden snapshot directory from `snapshot_root`.
+    pub fn delete_snapshot(&self, snapshot_id: &str) -> Result<(), WorkerError> {
+        validate_vm_id(snapshot_id).map_err(WorkerError::InvalidRequest)?;
+        let target_dir = self.config.snapshot_root.join(snapshot_id);
+        if !target_dir.exists() {
+            return Err(WorkerError::NotFound(format!("snapshot {snapshot_id}")));
+        }
+        // Snapshot files are sealed read-only (`0o444`/`0o555`); restore write
+        // permission on the directory before recursive removal.
+        let _ = fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755));
+        fs::remove_dir_all(&target_dir).map_err(WorkerError::Io)?;
+        Ok(())
     }
 
     pub async fn destroy_vm(&self, vm_id: &str) -> Result<(), WorkerError> {
@@ -1461,4 +1604,117 @@ impl MetalVmManager {
             custom_kernel_modules: false,
         }
     }
+}
+
+fn measure_snapshot_memory(
+    snapshot_dir: &Path,
+    memory_mib: u32,
+) -> Result<(u64, u64), WorkerError> {
+    let mem_path = snapshot_dir.join("memory-ranges");
+    if mem_path.exists() {
+        let meta = fs::metadata(&mem_path).map_err(WorkerError::Io)?;
+        return Ok((meta.len(), meta.blocks().saturating_mul(512)));
+    }
+    let mut nominal = 0_u64;
+    let mut allocated = 0_u64;
+    for entry in fs::read_dir(snapshot_dir).map_err(WorkerError::Io)? {
+        let entry = entry.map_err(WorkerError::Io)?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("memory-range") {
+            let meta = entry.metadata().map_err(WorkerError::Io)?;
+            nominal = nominal.saturating_add(meta.len());
+            allocated = allocated.saturating_add(meta.blocks().saturating_mul(512));
+        }
+    }
+    if nominal > 0 {
+        return Ok((nominal, allocated));
+    }
+    let fallback = u64::from(memory_mib).saturating_mul(1024 * 1024);
+    Ok((fallback, fallback))
+}
+
+fn seal_snapshot_dir_readonly(dir: &Path) -> Result<(), WorkerError> {
+    for entry in fs::read_dir(dir).map_err(WorkerError::Io)? {
+        let entry = entry.map_err(WorkerError::Io)?;
+        let path = entry.path();
+        if entry.file_type().map_err(WorkerError::Io)?.is_file() {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
+                .map_err(WorkerError::Io)?;
+        }
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).map_err(WorkerError::Io)?;
+    Ok(())
+}
+
+/// Prepare an isolated per-VM restore directory under `vm_state_dir/restore`
+/// that hardlinks read-only golden memory/state files (preserving zero-copy
+/// `MAP_PRIVATE` CoW page-cache sharing across forks) while giving the forked
+/// VM its own private `disk.raw` and rewritten `config.json`.
+fn prepare_cow_restore_dir(
+    golden_dir: &Path,
+    vm_state_dir: &Path,
+    disk_path: &Path,
+    uid_slot: UidSlot,
+) -> Result<PathBuf, WorkerError> {
+    let restore_dir = vm_state_dir.join("restore");
+    fs::create_dir_all(&restore_dir).map_err(WorkerError::Io)?;
+    fs::set_permissions(&restore_dir, fs::Permissions::from_mode(0o700))
+        .map_err(WorkerError::Io)?;
+    chown_if_root(&restore_dir, uid_slot.uid, uid_slot.gid)?;
+
+    let golden_disk = golden_dir.join("disk.raw");
+    if golden_disk.exists() {
+        fs::copy(&golden_disk, disk_path).map_err(WorkerError::Io)?;
+        fs::set_permissions(disk_path, fs::Permissions::from_mode(0o600))
+            .map_err(WorkerError::Io)?;
+        chown_if_root(disk_path, uid_slot.uid, uid_slot.gid)?;
+    }
+
+    for entry in fs::read_dir(golden_dir).map_err(WorkerError::Io)? {
+        let entry = entry.map_err(WorkerError::Io)?;
+        if !entry.file_type().map_err(WorkerError::Io)?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "disk.raw" {
+            continue;
+        }
+        let src = entry.path();
+        let dst = restore_dir.join(&name);
+        if name_str == "config.json" {
+            let raw = fs::read(&src).map_err(WorkerError::Io)?;
+            let mut value: serde_json::Value = serde_json::from_slice(&raw)
+                .map_err(|err| WorkerError::Vmm(format!("parse snapshot config.json: {err}")))?;
+            if let Some(disks) = value
+                .get_mut("disks")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                let target_disk = disk_path.display().to_string();
+                for disk in disks {
+                    if let Some(obj) = disk.as_object_mut()
+                        && obj.contains_key("path")
+                    {
+                        obj.insert(
+                            "path".to_owned(),
+                            serde_json::Value::String(target_disk.clone()),
+                        );
+                    }
+                }
+            }
+            let encoded = serde_json::to_vec(&value)
+                .map_err(|err| WorkerError::Vmm(format!("encode restore config.json: {err}")))?;
+            fs::write(&dst, encoded).map_err(WorkerError::Io)?;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o400))
+                .map_err(WorkerError::Io)?;
+            chown_if_root(&dst, uid_slot.uid, uid_slot.gid)?;
+        } else if fs::hard_link(&src, &dst).is_err() {
+            fs::copy(&src, &dst).map_err(WorkerError::Io)?;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o400))
+                .map_err(WorkerError::Io)?;
+            chown_if_root(&dst, uid_slot.uid, uid_slot.gid)?;
+        }
+    }
+
+    Ok(restore_dir)
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 
 use crate::credentials::constant_time_token_eq;
@@ -18,7 +18,10 @@ use crate::migration::{
     TransferMigrationRequest, TransferMigrationResponse,
 };
 use crate::overlay::OverlayRouteEntry;
-use crate::types::{AttestRequest, AttestResponse, CreateVmRequest, NodeCapacity, VmRecord};
+use crate::types::{
+    AttestRequest, AttestResponse, CreateVmRequest, NodeCapacity, SnapshotVmRequest,
+    SnapshotVmResponse, VmRecord,
+};
 use crate::uffd::{CHUNK_SHA256_HEADER, ChunkManifest, SNAPSHOT_ORG_HEADER, UffdPagerStats};
 use crate::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
 
@@ -39,6 +42,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/vms/{vm_id}/start", post(start_vm))
         .route("/v1/vms/{vm_id}/suspend", post(suspend_vm))
         .route("/v1/vms/{vm_id}/resume", post(resume_vm))
+        .route("/v1/vms/{vm_id}/snapshot", post(snapshot_vm))
         .route("/v1/vms/{vm_id}/uffd/stats", get(get_vm_uffd_stats))
         .route("/v1/vms/{vm_id}/uffd/fault", post(post_vm_uffd_fault))
         .route("/v1/vms/{vm_id}/migrate/prepare", post(prepare_migration))
@@ -54,6 +58,7 @@ pub fn build_router(state: ServerState) -> Router {
             get(list_overlay_routes).post(sync_overlay_route),
         )
         .route("/v1/overlay/routes/remove", post(remove_overlay_route))
+        .route("/v1/snapshots/{snapshot_id}", delete(delete_snapshot))
         .route(
             "/v1/snapshots/{snapshot_id}/manifest",
             get(get_snapshot_manifest),
@@ -153,6 +158,27 @@ async fn resume_vm(
 ) -> Result<Json<VmRecord>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     Ok(Json(state.manager.resume_vm(&vm_id).await?))
+}
+
+async fn snapshot_vm(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<SnapshotVmRequest>,
+) -> Result<(StatusCode, Json<SnapshotVmResponse>), WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    let resp = state.manager.snapshot_vm(&vm_id, req).await?;
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+async fn delete_snapshot(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(snapshot_id): Path<String>,
+) -> Result<StatusCode, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    state.manager.delete_snapshot(&snapshot_id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_vm_uffd_stats(

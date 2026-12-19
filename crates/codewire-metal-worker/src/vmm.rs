@@ -324,6 +324,12 @@ pub trait VmmBackend: Send + Sync {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError>;
     async fn pause(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     async fn resume(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
+    async fn snapshot(
+        &self,
+        vm_id: &str,
+        handle: &VmmHandle,
+        destination_dir: &Path,
+    ) -> Result<(), WorkerError>;
     async fn receive_migration(
         &self,
         vm_id: &str,
@@ -457,6 +463,20 @@ impl VmmBackend for CloudHypervisorBackend {
         ch_api::vm_resume(&handle.api_socket).await
     }
 
+    async fn snapshot(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+        destination_dir: &Path,
+    ) -> Result<(), WorkerError> {
+        ch_api::vm_snapshot(
+            &handle.api_socket,
+            destination_dir,
+            DEFAULT_CH_MIGRATION_TIMEOUT,
+        )
+        .await
+    }
+
     async fn receive_migration(
         &self,
         _vm_id: &str,
@@ -575,6 +595,43 @@ impl VmmBackend for InProcessVmmBackend {
     }
 
     async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    async fn snapshot(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+        destination_dir: &Path,
+    ) -> Result<(), WorkerError> {
+        std::fs::create_dir_all(destination_dir).map_err(WorkerError::Io)?;
+        let disk_path = handle
+            .api_socket
+            .parent()
+            .map(|p| p.join("disk.raw"))
+            .unwrap_or_else(|| destination_dir.join("disk.raw"));
+        let config = serde_json::json!({
+            "disks": [{ "path": disk_path.display().to_string() }]
+        });
+        std::fs::write(
+            destination_dir.join("config.json"),
+            serde_json::to_vec(&config)
+                .map_err(|err| WorkerError::Vmm(format!("encode mock config.json: {err}")))?,
+        )
+        .map_err(WorkerError::Io)?;
+        std::fs::write(destination_dir.join("state.json"), b"{}").map_err(WorkerError::Io)?;
+        // Write a 256 MiB sparse memory-ranges file with only a single 4 KiB
+        // populated page at offset 0 so sparse-byte assertions exercise real
+        // filesystem block accounting.
+        let mem_path = destination_dir.join("memory-ranges");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&mem_path)
+            .map_err(WorkerError::Io)?;
+        std::io::Write::write_all(&mut &file, &[0xA5_u8; 4096]).map_err(WorkerError::Io)?;
+        file.set_len(256 * 1024 * 1024).map_err(WorkerError::Io)?;
         Ok(())
     }
 

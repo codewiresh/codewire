@@ -283,14 +283,7 @@ async fn put_json_inner(
         ))
     })?;
 
-    let mut raw = Vec::new();
-    let mut limited = stream.take(u64::try_from(MAX_CH_RESPONSE_BYTES).unwrap_or(u64::MAX));
-    limited.read_to_end(&mut raw).await.map_err(|err| {
-        WorkerError::Vmm(format!(
-            "read Cloud Hypervisor API {path} response on {}: {err}",
-            api_socket.display()
-        ))
-    })?;
+    let raw = read_http_response(&mut stream, api_socket, path).await?;
 
     let status = parse_http_status(&raw)?;
     if (200..300).contains(&status) {
@@ -300,6 +293,76 @@ async fn put_json_inner(
     Err(WorkerError::Vmm(format!(
         "Cloud Hypervisor API {path} returned HTTP {status}: {body_preview}"
     )))
+}
+
+/// Read a single HTTP/1.1 response from Cloud Hypervisor's `micro_http` UDS
+/// server without waiting for EOF on persistent keep-alive connections.
+async fn read_http_response(
+    stream: &mut UnixStream,
+    api_socket: &Path,
+    path: &str,
+) -> Result<Vec<u8>, WorkerError> {
+    let mut raw = Vec::with_capacity(256);
+    let mut buf = [0_u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut expected_total: Option<usize> = None;
+
+    loop {
+        if let Some(target) = expected_total
+            && raw.len() >= target
+        {
+            raw.truncate(target);
+            break;
+        }
+        if raw.len() >= MAX_CH_RESPONSE_BYTES {
+            break;
+        }
+        let max_read = (MAX_CH_RESPONSE_BYTES - raw.len()).min(buf.len());
+        let n = stream.read(&mut buf[..max_read]).await.map_err(|err| {
+            WorkerError::Vmm(format!(
+                "read Cloud Hypervisor API {path} response on {}: {err}",
+                api_socket.display()
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+
+        if header_end.is_none()
+            && let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let body_start = idx + 4;
+            header_end = Some(body_start);
+            let status = parse_http_status(&raw[..idx])?;
+            if (100..200).contains(&status) || status == 204 || status == 304 {
+                expected_total = Some(body_start);
+            } else if let Some(content_len) = parse_content_length(&raw[..idx])? {
+                let total = body_start.saturating_add(content_len);
+                expected_total = Some(total.min(MAX_CH_RESPONSE_BYTES));
+            }
+        }
+    }
+
+    Ok(raw)
+}
+
+fn parse_content_length(headers: &[u8]) -> Result<Option<usize>, WorkerError> {
+    let text = std::str::from_utf8(headers)
+        .map_err(|_| WorkerError::Vmm("non-UTF-8 Cloud Hypervisor HTTP response headers".into()))?;
+    for line in text.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            let len = value.trim().parse::<usize>().map_err(|_| {
+                WorkerError::Vmm(format!(
+                    "invalid Cloud Hypervisor Content-Length header: {value:?}"
+                ))
+            })?;
+            return Ok(Some(len));
+        }
+    }
+    Ok(None)
 }
 
 fn parse_http_status(raw: &[u8]) -> Result<u16, WorkerError> {
@@ -475,5 +538,55 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn ch_api_client_returns_immediately_on_keepalive_uds_without_eof() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch-keepalive.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock ch.sock");
+
+        // Simulate Cloud Hypervisor's micro_http keep-alive behavior: write the
+        // HTTP/1.1 response and intentionally keep the UDS connection open
+        // without sending EOF.
+        let server = tokio::spawn(async move {
+            let mut held_conns = Vec::new();
+            let responses = [
+                b"HTTP/1.1 204 No Content\r\nServer: Cloud Hypervisor API\r\n\r\n".as_slice(),
+                b"HTTP/1.1 200 OK\r\nServer: Cloud Hypervisor API\r\nContent-Length: 2\r\n\r\n{}"
+                    .as_slice(),
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 16\r\n\r\nmigration failed"
+                    .as_slice(),
+            ];
+            for resp in responses {
+                let (mut conn, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0_u8; 4096];
+                let _ = conn.read(&mut buf).await.expect("read request");
+                conn.write_all(resp).await.expect("write response");
+                conn.flush().await.expect("flush response");
+                held_conns.push(conn);
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(held_conns);
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), vm_pause(&sock_path))
+            .await
+            .expect("204 keep-alive must not block on EOF")
+            .expect("vm_pause 204");
+
+        tokio::time::timeout(Duration::from_secs(2), vm_resume(&sock_path))
+            .await
+            .expect("200 Content-Length keep-alive must not block on EOF")
+            .expect("vm_resume 200");
+
+        let err = tokio::time::timeout(Duration::from_secs(2), vm_shutdown(&sock_path))
+            .await
+            .expect("500 Content-Length keep-alive must not block on EOF")
+            .expect_err("500 response must fail");
+        assert!(err.to_string().contains("HTTP 500"));
+        assert!(err.to_string().contains("migration failed"));
+
+        server.abort();
     }
 }

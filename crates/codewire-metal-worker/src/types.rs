@@ -209,6 +209,26 @@ pub struct AttestResponse {
     pub record: VmRecord,
 }
 
+/// Request sent to `POST /v1/vms/{vm_id}/snapshot` to capture a sparse
+/// `shared=off` Cloud Hypervisor snapshot of a paused VM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotVmRequest {
+    pub snapshot_id: String,
+}
+
+/// Telemetry returned by `POST /v1/vms/{vm_id}/snapshot`, including the
+/// nominal guest RAM size vs actual disk-allocated sparse bytes produced by
+/// `/proc/self/pagemap`-backed `vm.snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotVmResponse {
+    pub vm_id: String,
+    pub snapshot_id: String,
+    pub snapshot_dir: String,
+    pub memory_nominal_bytes: u64,
+    pub memory_allocated_bytes: u64,
+    pub sparse: bool,
+}
+
 /// Validate a VM identifier so it is safe in cgroup, netns, and state paths.
 pub fn validate_vm_id(vm_id: &str) -> Result<(), String> {
     if vm_id.is_empty() || vm_id.len() > 64 {
