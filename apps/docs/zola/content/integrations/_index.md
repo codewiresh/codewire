@@ -48,7 +48,7 @@ Compare cross-provider cold and burst timings on the [ComputeSDK benchmarks lead
 Bring cloud sandboxes and local VMs into your terminal multiplexer, workspace manager, editor, or remote cloud browser.
 
 {{ card_grid(
-  titles=["Rex", "Orca", "herdr", "Anchor Browser", "SSH & VS Code"],
-  hrefs=["/docs/integrations/rex", "/docs/integrations/orca", "/docs/integrations/herdr", "/docs/integrations/anchor-browser", "/docs/access/ssh-and-vscode"],
-  descriptions=["Run a persistent Rex server inside any environment over SSH, or drive cw from Rex's command palette.", "Give each Orca worktree its own Codewire local VM or cloud sandbox with the Orca plugin.", "Open durable shells and Claude Code tabs in Codewire environments from herdr.", "Pair a locked Codewire sandbox with an Anchor Browser cloud session over HTTPS, CDP, or MCP.", "Connect OpenSSH, VS Code Remote, Cursor, SFTP, and SCP directly to any environment."]
+  titles=["T3 Code", "Rex", "Orca", "herdr", "Anchor Browser", "SSH & VS Code"],
+  hrefs=["/docs/integrations/t3-code", "/docs/integrations/rex", "/docs/integrations/orca", "/docs/integrations/herdr", "/docs/integrations/anchor-browser", "/docs/access/ssh-and-vscode"],
+  descriptions=["Connect T3 Code Desktop or Mobile to any cloud sandbox or local VM over SSH, T3 Connect, or Preview URLs.", "Run a persistent Rex server inside any environment over SSH, or drive cw from Rex's command palette.", "Give each Orca worktree its own Codewire local VM or cloud sandbox with the Orca plugin.", "Open durable shells and Claude Code tabs in Codewire environments from herdr.", "Pair a locked Codewire sandbox with an Anchor Browser cloud session over HTTPS, CDP, or MCP.", "Connect OpenSSH, VS Code Remote, Cursor, SFTP, and SCP directly to any environment."]
 ) }}

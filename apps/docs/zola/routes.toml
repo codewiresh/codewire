@@ -200,6 +200,12 @@ source = "content/integrations/rivet.md"
 output = "integrations/rivet/index.html"
 
 [[routes]]
+canonical = "/docs/integrations/t3-code"
+redirect_from = "/docs/integrations/t3-code/"
+source = "content/integrations/t3-code.md"
+output = "integrations/t3-code/index.html"
+
+[[routes]]
 canonical = "/docs/organizations"
 redirect_from = "/docs/organizations/"
 source = "content/organizations/_index.md"

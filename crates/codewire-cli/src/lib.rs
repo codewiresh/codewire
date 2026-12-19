@@ -373,6 +373,11 @@ enum Command {
     )]
     Vscode(VscodeArgs),
     #[command(
+        about = "Connect a running environment to T3 Code",
+        long_about = "Prepare a running cloud sandbox or local VM for T3 Code over OpenSSH (`cw-cloud-<id>`, `cw-host-<host>-<id>`, or `cw-local-<id>`). Ensures your managed SSH config is up to date and prints the SSH host alias for T3 Code's Settings -> Environments -> Add environment -> SSH.\n\nExamples:\n  cw t3 app\n  cw --local t3 my-vm\n  cw t3 app --print-host"
+    )]
+    T3(T3Args),
+    #[command(
         about = "Show an environment's graphical desktop",
         long_about = "Start the environment's graphical desktop if it is not running, connect to it through OpenSSH, and open it in this computer's VNC viewer. Programs started in the environment while the desktop runs draw on it.\n\nExamples:\n  cw desktop app\n  cw desktop app --no-open\n  cw desktop app --status\n  cw desktop app --stop\n\nCtrl-C closes the connection and leaves the desktop running; --stop ends it. On macOS the built-in viewer opens without asking. Elsewhere cw prints a password for the viewer to ask for."
     )]
@@ -1019,6 +1024,7 @@ where
         Command::Current(args) => handle_current_command(&globals, args).await,
         Command::Init(args) => handle_init_command(&globals, args).await,
         Command::Vscode(args) => handle_vscode_command(&globals, args).await,
+        Command::T3(args) => handle_t3_command(&globals, args).await,
         Command::Desktop(args) => handle_desktop_command(&globals, args).await,
         Command::Browser(args) => handle_browser_command(&globals, args).await,
         Command::Shell(args) => {

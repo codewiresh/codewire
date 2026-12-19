@@ -77,6 +77,12 @@ pub(crate) fn should_delegate(cli: &Cli, placement: Option<EnvironmentPlacement>
             .or(args.in_environment.as_deref())
             .and_then(SshAlias::parse)
             .is_some_and(|alias| alias.placement == AliasPlacement::Local),
+        Command::T3(args) => args
+            .environment
+            .as_deref()
+            .or(args.in_environment.as_deref())
+            .and_then(SshAlias::parse)
+            .is_some_and(|alias| alias.placement == AliasPlacement::Local),
         _ => false,
     }
 }

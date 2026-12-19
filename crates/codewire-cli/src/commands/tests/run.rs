@@ -20,6 +20,26 @@ fn vscode_command_parser_accepts_folder_and_org() {
 }
 
 #[test]
+fn t3_command_parser_accepts_env_print_host_and_org() {
+    let cli = Cli::try_parse_from([
+        "cw",
+        "t3",
+        "cw-cloud-app",
+        "--print-host",
+        "--org",
+        "acme",
+    ])
+    .unwrap();
+
+    let Command::T3(args) = cli.command else {
+        panic!("expected t3 command");
+    };
+    assert_eq!(args.environment.as_deref(), Some("cw-cloud-app"));
+    assert!(args.print_host);
+    assert_eq!(args.org.as_deref(), Some("acme"));
+}
+
+#[test]
 fn vscode_uri_helpers_use_environment_ids() {
     let plain = |environment_ref| SshAlias {
         placement: AliasPlacement::Plain,

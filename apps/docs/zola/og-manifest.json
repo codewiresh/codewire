@@ -202,6 +202,12 @@
       "title": "Rivet sandbox-agent",
       "description": "Connect Rivet Actors and sandbox-agent to Codewire cloud microVMs using the stateless @codewire/rivet-sandbox provider adapter."
     },
+    "/docs/integrations/t3-code": {
+      "file": "og/integrations-t3-code.234c38c57d.jpg",
+      "hash": "234c38c57d",
+      "title": "T3 Code",
+      "description": "Connect T3 Code Desktop to any Codewire cloud sandbox or local VM over SSH, or run a persistent T3 Code server inside an environment for mobile and T3 Connect access."
+    },
     "/docs/organizations": {
       "file": "og/organizations.ba68beffe9.jpg",
       "hash": "ba68beffe9",

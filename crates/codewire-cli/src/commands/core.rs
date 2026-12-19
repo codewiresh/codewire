@@ -371,12 +371,15 @@ pub(crate) async fn resolve_platform_context(
     ))
 }
 
-pub(crate) async fn handle_vscode_command(
+async fn resolve_ssh_host_for_client(
     globals: &Globals,
-    args: VscodeArgs,
-) -> anyhow::Result<()> {
+    command_name: &str,
+    environment: Option<String>,
+    in_environment: Option<String>,
+    org: Option<&str>,
+) -> anyhow::Result<(String, String)> {
     let environment =
-        super::flat::select_environment("vscode", args.environment, args.in_environment, &[])?;
+        super::flat::select_environment(command_name, environment, in_environment, &[])?;
     let alias = environment.as_deref().and_then(SshAlias::parse);
     if let Some(alias) = alias {
         alias.check_placement(globals.placement)?;
@@ -385,7 +388,7 @@ pub(crate) async fn handle_vscode_command(
         globals.placement == Some(EnvironmentPlacement::Local),
         |alias| alias.is_local(globals.placement),
     );
-    // The editor connects through the placement-qualified alias, by ID.
+    // Remote clients connect through the placement-qualified alias, by ID.
     let (host, shown) = if local {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -393,7 +396,7 @@ pub(crate) async fn handle_vscode_command(
                 Some(alias) => local_ssh_target(alias).await?,
                 None => super::native::native_ssh_target(None).await?,
             };
-            // Refused here, not as an opaque Remote-SSH failure in the editor.
+            // Refused here, not as an opaque SSH failure in the client.
             super::native::ensure_native_running(&environment)?;
             super::native::ensure_native_ssh().await?;
             (
@@ -403,7 +406,7 @@ pub(crate) async fn handle_vscode_command(
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         anyhow::bail!(
-            "local VMs run inside WSL2 on Windows; use `cw --local vscode` or connect from WSL2"
+            "local VMs run inside WSL2 on Windows; use `cw --local {command_name}` or connect from WSL2"
         )
     } else {
         let env = OsEnv;
@@ -414,7 +417,7 @@ pub(crate) async fn handle_vscode_command(
             .list_orgs()
             .await
             .context("list orgs")?;
-        let org_id = resolve_org_id(&platform, &orgs, args.org.as_deref())?;
+        let org_id = resolve_org_id(&platform, &orgs, org)?;
         let environment_id =
             resolve_alias_or_selected(&environment_client, &org_id, &paths.mesh_data_dir, alias)
                 .await?;
@@ -422,7 +425,7 @@ pub(crate) async fn handle_vscode_command(
             || environment_id.clone(),
             |alias| alias.environment_ref.to_owned(),
         );
-        // Refused here, not as an opaque Remote-SSH failure in the editor.
+        // Refused here, not as an opaque SSH failure in the client.
         let environment = environment_client
             .get_environment(&org_id, &environment_id)
             .await
@@ -436,9 +439,24 @@ pub(crate) async fn handle_vscode_command(
         (ssh_host, shown)
     };
 
-    // Keeps the managed SSH section current, silently: the link below
-    // connects through it.
+    // Keeps the managed SSH section current, silently: the client connects through it.
     install_default_managed_ssh_config().context("update ssh config")?;
+
+    Ok((host, shown))
+}
+
+pub(crate) async fn handle_vscode_command(
+    globals: &Globals,
+    args: VscodeArgs,
+) -> anyhow::Result<()> {
+    let (host, shown) = resolve_ssh_host_for_client(
+        globals,
+        "vscode",
+        args.environment,
+        args.in_environment,
+        args.org.as_deref(),
+    )
+    .await?;
 
     let uri = vscode_remote_uri(&host, &args.folder);
     let style =
@@ -453,6 +471,51 @@ pub(crate) async fn handle_vscode_command(
         )
     );
     open_browser(&uri)
+}
+
+pub(crate) async fn handle_t3_command(globals: &Globals, args: T3Args) -> anyhow::Result<()> {
+    let (host, shown) = resolve_ssh_host_for_client(
+        globals,
+        "t3",
+        args.environment,
+        args.in_environment,
+        args.org.as_deref(),
+    )
+    .await?;
+
+    if args.print_host {
+        println!("{host}");
+        return Ok(());
+    }
+
+    let style =
+        crate::output::Capabilities::from_process(crate::output::OutputMode::Text).stderr_style();
+    eprintln!(
+        "{} Ready for T3 Code: {}",
+        style.status(crate::output::Status::Done),
+        terminal_text(&shown)
+    );
+    eprintln!();
+    eprintln!("  SSH host: {host}");
+    eprintln!(
+        "  {}",
+        style.paint(
+            crate::output::Role::Dim,
+            "In T3 Code Desktop: Settings -> Environments -> Add environment -> SSH"
+        )
+    );
+    eprintln!();
+    eprintln!(
+        "  {}",
+        style.paint(
+            crate::output::Role::Dim,
+            "Or run T3 Code as a background service inside the environment (for mobile / T3 Connect):"
+        )
+    );
+    eprintln!(
+        "    ssh {host} 'sh -lc \"curl -fsSL https://t3.codes/install.sh | sh && t3 service install && t3 connect\"'"
+    );
+    Ok(())
 }
 
 pub(crate) async fn handle_shell_stdio(

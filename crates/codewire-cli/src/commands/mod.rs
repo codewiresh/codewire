@@ -664,6 +664,28 @@ pub(crate) struct VscodeArgs {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct T3Args {
+    #[arg(
+        value_name = "ENV",
+        help = "Environment name or ID; defaults to the selected environment"
+    )]
+    pub(crate) environment: Option<String>,
+    #[arg(
+        long = "in",
+        value_name = "ENV",
+        help = "Environment name or ID (same as ENV)"
+    )]
+    pub(crate) in_environment: Option<String>,
+    #[arg(long, help = "Organization ID or slug")]
+    pub(crate) org: Option<String>,
+    #[arg(
+        long,
+        help = "Print only the SSH host alias (useful for scripts or copying)"
+    )]
+    pub(crate) print_host: bool,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct EnvironmentShellArgs {
     #[arg(
         long,
