@@ -8,7 +8,9 @@
 //!   election, local Temporal worker/client, and inbound mTLS dispatch listener.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use codewire_orchestration_core::cell_control::{
@@ -17,17 +19,33 @@ use codewire_orchestration_core::cell_control::{
     MtlsCellDispatcher, PgCellControlStore, cell_control_app, cell_dispatch_app,
 };
 use codewire_orchestration_core::drain::{DRAIN_WINDOW, Drain};
+use codewire_orchestration_core::egress;
 use codewire_orchestration_core::runtime::kubernetes::KubernetesDriver;
 use codewire_orchestration_core::runtime::routing::build_runtime_driver_from_env;
 use codewire_orchestration_core::sandbox::direct_pool::cell_pool_db::ensure_cell_pool_schema;
+use codewire_orchestration_core::workspace_binding::{
+    self, AccessSettings, BindingNotifications, HostKeyNotifications, HttpDiscoKeyAdmission,
+    HttpRelayAllocator, InterceptionNotifications, PgBindingStore, RelayAllocatorTls,
+    WorkspaceBindingState, WorkspaceBindingTls,
+};
 use codewire_orchestration_worker::temporal::{
     DEFAULT_TASK_QUEUE, TemporalTrigger, spawn_temporal_worker_for_role,
 };
 use codewire_orchestration_worker::worker;
 use codewire_server_core::AppBuilder;
-use codewire_tls::{PeerTlsListener, ServerTlsFiles, TlsPeer};
+use codewire_tls::{PeerTlsListener, ServerTlsFiles, TlsListener, TlsPeer};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
+
+const ORCHESTRATION_INTERNAL_TLS_PORT_ENV: &str = "ORCHESTRATION_INTERNAL_TLS_PORT";
+const ORCHESTRATION_INTERNAL_TLS_CERT_FILE_ENV: &str = "ORCHESTRATION_INTERNAL_TLS_CERT_FILE";
+const ORCHESTRATION_INTERNAL_TLS_KEY_FILE_ENV: &str = "ORCHESTRATION_INTERNAL_TLS_KEY_FILE";
+const UDP_RELAY_ALLOCATOR_ROOTS_FILE_ENV: &str = "CODEWIRE_UDP_RELAY_ALLOCATOR_ROOTS_FILE";
+const UDP_RELAY_ALLOCATOR_CLIENT_CERT_FILE_ENV: &str =
+    "CODEWIRE_UDP_RELAY_ALLOCATOR_CLIENT_CERT_FILE";
+const UDP_RELAY_ALLOCATOR_CLIENT_KEY_FILE_ENV: &str =
+    "CODEWIRE_UDP_RELAY_ALLOCATOR_CLIENT_KEY_FILE";
+const PEER_RELAY_ADMISSION_URL_ENV: &str = "CODEWIRE_PEER_RELAY_ADMISSION_URL";
 
 /// Builds the primary control plane's outbound mTLS dispatcher when remote
 /// execution cells are configured in `CODEWIRE_REMOTE_CELLS_JSON`.
@@ -167,14 +185,149 @@ impl BoundCellDispatchListener {
     }
 }
 
-fn parse_execution_bind_addr() -> anyhow::Result<SocketAddr> {
-    let raw = std::env::var("BIND_ADDR")
-        .ok()
-        .map(|s| s.trim().to_owned())
+/// Resolved listener bind addresses and internal TLS identity for an execution
+/// cell (`:8084` health+preview, `:8087` workspace binding, `:8088` internal
+/// TLS / egress).
+#[derive(Debug)]
+pub(crate) struct ExecutionListenerConfig {
+    pub(crate) public_addr: SocketAddr,
+    pub(crate) workspace_binding_addr: SocketAddr,
+    pub(crate) internal_tls_addr: Option<SocketAddr>,
+    pub(crate) internal_tls: Option<ServerTlsFiles>,
+}
+
+fn parse_port_env(
+    public_addr: SocketAddr,
+    env_name: &str,
+    raw: Option<&str>,
+    default_port: u16,
+) -> anyhow::Result<SocketAddr> {
+    let port = match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => value
+            .parse::<u16>()
+            .with_context(|| format!("invalid {env_name} '{value}'"))?,
+        None => default_port,
+    };
+    anyhow::ensure!(port != 0, "{env_name} must be non-zero");
+    Ok(SocketAddr::new(public_addr.ip(), port))
+}
+
+pub(crate) fn parse_execution_listener_config(
+    getenv: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<ExecutionListenerConfig> {
+    let public_addr = match getenv("BIND_ADDR")
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "0.0.0.0:8084".to_owned());
-    raw.parse::<SocketAddr>()
-        .with_context(|| format!("invalid BIND_ADDR '{raw}'"))
+    {
+        Some(raw) => raw
+            .parse::<SocketAddr>()
+            .with_context(|| format!("invalid BIND_ADDR '{raw}'"))?,
+        None => {
+            let port = match getenv("ORCHESTRATION_PORT")
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => raw
+                    .parse::<u16>()
+                    .with_context(|| format!("invalid ORCHESTRATION_PORT '{raw}'"))?,
+                None => 8084,
+            };
+            SocketAddr::from(([0, 0, 0, 0], port))
+        }
+    };
+
+    let workspace_binding_addr = parse_port_env(
+        public_addr,
+        workspace_binding::ORCHESTRATION_WORKSPACE_BINDING_PORT_ENV,
+        getenv(workspace_binding::ORCHESTRATION_WORKSPACE_BINDING_PORT_ENV).as_deref(),
+        codewire_daemon_proto::WORKSPACE_BINDING_PORT,
+    )?;
+
+    let cert = getenv(ORCHESTRATION_INTERNAL_TLS_CERT_FILE_ENV)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let key = getenv(ORCHESTRATION_INTERNAL_TLS_KEY_FILE_ENV)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let internal_tls = match (cert, key) {
+        (None, None) => None,
+        (Some(cert_file), Some(key_file)) => Some(
+            ServerTlsFiles::new(cert_file.into(), key_file.into())
+                .context("execution-cell internal TLS cert/key paths")?,
+        ),
+        _ => anyhow::bail!(
+            "{ORCHESTRATION_INTERNAL_TLS_CERT_FILE_ENV} and \
+             {ORCHESTRATION_INTERNAL_TLS_KEY_FILE_ENV} must be set together"
+        ),
+    };
+
+    let in_cluster = getenv("KUBERNETES_SERVICE_HOST")
+        .as_deref()
+        .is_some_and(|h| !h.trim().is_empty());
+    if in_cluster && internal_tls.is_none() {
+        anyhow::bail!(
+            "execution cell in cluster requires {ORCHESTRATION_INTERNAL_TLS_CERT_FILE_ENV} \
+             and {ORCHESTRATION_INTERNAL_TLS_KEY_FILE_ENV}"
+        );
+    }
+
+    let internal_tls_addr = internal_tls
+        .as_ref()
+        .map(|_| {
+            parse_port_env(
+                public_addr,
+                ORCHESTRATION_INTERNAL_TLS_PORT_ENV,
+                getenv(ORCHESTRATION_INTERNAL_TLS_PORT_ENV).as_deref(),
+                codewire_daemon_proto::ORCHESTRATION_INTERNAL_TLS_PORT,
+            )
+        })
+        .transpose()?;
+
+    Ok(ExecutionListenerConfig {
+        public_addr,
+        workspace_binding_addr,
+        internal_tls_addr,
+        internal_tls,
+    })
+}
+
+fn execution_relay_allocator(
+    getenv: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<HttpRelayAllocator> {
+    let file = |name: &str| {
+        getenv(name)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let allocator = HttpRelayAllocator::new();
+    match (
+        file(UDP_RELAY_ALLOCATOR_ROOTS_FILE_ENV),
+        file(UDP_RELAY_ALLOCATOR_CLIENT_CERT_FILE_ENV),
+        file(UDP_RELAY_ALLOCATOR_CLIENT_KEY_FILE_ENV),
+    ) {
+        (None, None, None) => Ok(allocator),
+        (Some(roots), Some(cert_chain), Some(key)) => {
+            anyhow::ensure!(
+                roots.is_absolute()
+                    && cert_chain.is_absolute()
+                    && key.is_absolute()
+                    && cert_chain != key,
+                "the UDP relay allocator TLS files must be distinct absolute paths"
+            );
+            Ok(allocator.with_tls(RelayAllocatorTls {
+                roots,
+                cert_chain,
+                key,
+            }))
+        }
+        _ => anyhow::bail!(
+            "{UDP_RELAY_ALLOCATOR_ROOTS_FILE_ENV}, {UDP_RELAY_ALLOCATOR_CLIENT_CERT_FILE_ENV} and \
+             {UDP_RELAY_ALLOCATOR_CLIENT_KEY_FILE_ENV} must be set together"
+        ),
+    }
 }
 
 fn parse_execution_loops() -> Vec<String> {
@@ -191,6 +344,130 @@ fn parse_execution_loops() -> Vec<String> {
     }
 }
 
+fn build_execution_public_app(
+    pool_db: PgPool,
+    ctx: &worker::WorkerContext,
+    temporal_trigger: Arc<TemporalTrigger>,
+    drain: &Drain,
+    session_secret: String,
+    frontend_url: String,
+    network_policy_flags: crate::api::network_policies::NetworkPolicyFlags,
+) -> anyhow::Result<axum::Router> {
+    let health_app = AppBuilder::new("codewire-orchestration-cell")
+        .with_health_and_db_probe(pool_db.clone(), || async { true })
+        .into_router();
+    if ctx.preview_base_domain.trim().is_empty() {
+        return Ok(health_app);
+    }
+    let preview_state = crate::api::ApiState {
+        credit_enforcement: Default::default(),
+        idle_stop: Default::default(),
+        pool: pool_db.clone(),
+        preview_base_domain: ctx.preview_base_domain.clone(),
+        regions: crate::api::regions::RegionRegistry::default_single(&ctx.preview_base_domain),
+        local_cell_id: ctx.cell_id.clone(),
+        cell_dispatcher: None,
+        frontend_url,
+        http_client: crate::api::preview::http_client()?,
+        preview_upstream: crate::api::preview::PreviewUpstream::new(
+            pool_db.clone(),
+            ctx.runtime.clone(),
+            session_secret.clone(),
+            Default::default(),
+        ),
+        temporal_trigger,
+        secrets: ctx.secrets.clone(),
+        auth: codewire_server_core::auth::AuthState { pool: pool_db },
+        kube: ctx.kube.clone(),
+        runtime: ctx.runtime.clone(),
+        environment_daemon_endpoints: Default::default(),
+        session_secret,
+        terminal_ticket_replays: Arc::default(),
+        org_slugs: Arc::new(crate::api::preview::OrgSlugCache::new(Duration::from_secs(
+            5,
+        ))),
+        sandbox_cfg: ctx.sandbox_cfg.clone(),
+        confidential_storage_flags: crate::confidential_storage::FeatureFlags { enabled: false },
+        network_policy_flags,
+        environment_logs: crate::api::log_notifications::EnvironmentLogNotifications::new(1),
+        live: crate::api::live::LiveNotifications::new(
+            crate::api::live::MAX_WATCHES_PER_ACCOUNT,
+            crate::api::live::MAX_WATCHES_PER_PROCESS,
+        ),
+        host_tunnels: crate::api::host_tunnels::HostTunnels::new(),
+        local_mesh_peers: Arc::new(crate::api::mesh_peer::LocalMeshPeerHub::new()),
+        drain: drain.clone(),
+        cw_runtime_staging: crate::api::cw_runtime::staging::Staging::from_env()?,
+        revocation: codewire_server_core::revocation::Fence::new(),
+        inline_worker: None,
+        lease_owner: crate::lease_owner::LeaseOwner::none(),
+        agent_mesh_enabled: false,
+        mesh_network_admission: None,
+        artifact_store: None,
+    };
+    Ok(crate::api::preview::mount_outside(
+        health_app,
+        preview_state,
+    ))
+}
+
+struct ExecutionWorkspaceBindingInputs<'a> {
+    ctx: &'a worker::WorkerContext,
+    binding_store: Arc<PgBindingStore>,
+    binding_notifications: Arc<BindingNotifications>,
+    host_key_notifications: Arc<HostKeyNotifications>,
+    interception_notifications: Arc<InterceptionNotifications>,
+    egress_settings: egress::settings::EgressSettings,
+    session_secret: &'a str,
+    frontend_url: &'a str,
+}
+
+fn build_execution_workspace_binding_app(
+    inputs: ExecutionWorkspaceBindingInputs<'_>,
+) -> anyhow::Result<axum::Router> {
+    let ExecutionWorkspaceBindingInputs {
+        ctx,
+        binding_store,
+        binding_notifications,
+        host_key_notifications,
+        interception_notifications,
+        egress_settings,
+        session_secret,
+        frontend_url,
+    } = inputs;
+    let disco_admission = Arc::new(HttpDiscoKeyAdmission::new(
+        std::env::var(PEER_RELAY_ADMISSION_URL_ENV).ok().as_deref(),
+    )?);
+    let state = Arc::new(
+        WorkspaceBindingState::new(
+            ctx.runtime.clone(),
+            binding_store,
+            binding_notifications,
+            &ctx.sandbox_cfg.sandbox_namespace,
+            session_secret,
+        )
+        .with_access(
+            AccessSettings {
+                coordinator_url: workspace_binding::public_coordinator_url(
+                    &ctx.sandbox_cfg.api_base_url,
+                ),
+                mesh_url: ctx.sandbox_cfg.mesh_public_url.clone(),
+            },
+            Arc::new(execution_relay_allocator(|name| std::env::var(name).ok())?),
+        )
+        .with_disco_admission(disco_admission)
+        .with_host_key_notifications(host_key_notifications)
+        .with_interception_notifications(interception_notifications)
+        .with_egress(egress_settings)
+        .with_reserved_hosts(ctx.secrets.reserved_hosts().clone())
+        .with_server_url(frontend_url)
+        .with_sandbox_api_auth(codewire_server_core::sandbox_api_token::enabled_from_env()),
+    );
+    Ok(workspace_binding::app(
+        workspace_binding::workspace_binding_router(state),
+    ))
+}
+
 /// Standalone execution-cell entrypoint (`CODEWIRE_CELL_ROLE=execution`).
 ///
 /// Guarantees **zero** SQL access to EU `codewire-db`:
@@ -200,13 +477,21 @@ fn parse_execution_loops() -> Vec<String> {
 /// - Connects to local Temporal (`TEMPORAL_HOST_PORT`) and registers only
 ///   cell-local workflows
 /// - Talks to EU exclusively via mTLS `ConnectCellControlClient`
-/// - Serves `/healthz` / `/readyz` and inbound mTLS EU -> US dispatch listener
+/// - Serves `/healthz` / `/readyz` + preview (`:8084`), workspace binding
+///   (`:8087`), internal TLS / egress (`:8088`), and inbound mTLS EU -> US
+///   dispatch listener
 pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()> {
     anyhow::ensure!(
         cell_config.role == CellRole::Execution,
         "serve_execution_cell requires CODEWIRE_CELL_ROLE=execution"
     );
-    let bind_addr = parse_execution_bind_addr()?;
+    let listeners = parse_execution_listener_config(|name| std::env::var(name).ok())?;
+    if let Some(files) = &listeners.internal_tls {
+        files
+            .validate()
+            .await
+            .context("validate execution-cell internal TLS listener identity")?;
+    }
     let pool_db_url = cell_config
         .cell_pool_database_url
         .as_deref()
@@ -220,12 +505,13 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
     tracing::info!(
         cell_id = %cell_config.cell_id,
         role = cell_config.role.as_str(),
-        bind_addr = %bind_addr,
+        bind_addr = %listeners.public_addr,
+        workspace_binding_addr = %listeners.workspace_binding_addr,
+        internal_tls_addr = ?listeners.internal_tls_addr,
         "starting codewire-orchestration in execution-cell mode (zero EU SQL)"
     );
 
     codewire_orchestration_core::sandbox::runtime_images::init().map_err(anyhow::Error::msg)?;
-
     ensure_cell_pool_schema(&pool_db_url)
         .await
         .context("initialize local cell-pool-db schema")?;
@@ -274,11 +560,18 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
             None
         }
     };
-    let sandbox_cfg = worker::create::SandboxWorkerCfg::from_env_for_cluster(kube.is_some());
+    let mut sandbox_cfg = worker::create::SandboxWorkerCfg::from_env_for_cluster(kube.is_some());
+    let egress_settings =
+        egress::startup::configure(&mut sandbox_cfg, kube.as_ref(), &pool_db).await?;
+    let network_policy_flags = crate::api::network_policies::NetworkPolicyFlags::from_env()?
+        .with_hosted_egress(egress_settings.enabled);
     let secrets = Arc::new(worker::secrets::SecretStore::from_env_with_kube(
         pool_db.clone(),
         kube.clone(),
     )?);
+    let binding_notifications = Arc::new(BindingNotifications::default());
+    let host_key_notifications = Arc::new(HostKeyNotifications::default());
+    let interception_notifications = Arc::new(InterceptionNotifications::default());
 
     let ram_blob_store =
         codewire_orchestration_core::ram_blob::RamBlobRuntimeStore::from_env(kube.clone())?;
@@ -288,6 +581,7 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
         cell_id: cell_config.cell_id.clone(),
         cell_role: CellRole::Execution,
         cell_control: Some(cell_control),
+        cell_dispatcher: None,
         cloudflare: worker::cloudflare::CloudflareClient::from_env(),
         preview_base_domain: std::env::var("PREVIEW_BASE_DOMAIN").unwrap_or_default(),
         kube: kube.clone(),
@@ -302,12 +596,13 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
         idle_stop: worker::idle_stop::IdleStop::from_env()?,
         unverified_signup_purge: Default::default(),
         front_doors: None,
-        binding_notifications: None,
-        host_key_notifications: None,
+        binding_notifications: Some(binding_notifications.clone()),
+        host_key_notifications: Some(host_key_notifications.clone()),
         synthetic_user_ids: Arc::default(),
         storage_replica_sync: worker::migrate::HttpStorageReplicaSyncClient::from_env()?,
         ram_blob_store,
     });
+    let policies_reapplied = worker::egress_reapply::start(&ctx);
 
     let drain = Drain::default();
     {
@@ -325,7 +620,7 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
     let requested_loops = parse_execution_loops();
     let leader_handle = worker::loops::start_loops_for_cell(
         ctx.clone(),
-        pool_db_url,
+        pool_db_url.clone(),
         cell_config.advisory_lock_id(),
         CellRole::Execution,
         &requested_loops,
@@ -334,7 +629,7 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
     .map(|started| started.leader_handle);
 
     let temporal_handle = spawn_temporal_worker_for_role(
-        ctx,
+        ctx.clone(),
         temporal_host_port,
         temporal_namespace,
         temporal_task_queue,
@@ -342,17 +637,90 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
         drain.begun(),
     );
 
-    let public_listener = TcpListener::bind(bind_addr)
+    let session_secret = std::env::var("SESSION_SECRET").unwrap_or_default();
+    let frontend_url =
+        std::env::var("FRONTEND_URL").unwrap_or_else(|_| "https://codewire.sh".to_owned());
+    let public_listener = TcpListener::bind(listeners.public_addr)
         .await
-        .with_context(|| format!("bind execution-cell health listener on {bind_addr}"))?;
-    let health_app = AppBuilder::new("codewire-orchestration-cell")
-        .with_health_and_db_probe(pool_db, || async { true })
-        .into_router();
+        .with_context(|| {
+            format!(
+                "bind execution-cell public listener on {}",
+                listeners.public_addr
+            )
+        })?;
+    let public_app = build_execution_public_app(
+        pool_db.clone(),
+        &ctx,
+        temporal_trigger.clone(),
+        &drain,
+        session_secret.clone(),
+        frontend_url.clone(),
+        network_policy_flags,
+    )?;
+
+    let binding_store = Arc::new(PgBindingStore::connect_lazy(&pool_db_url)?);
+    let workspace_binding_listener = TcpListener::bind(listeners.workspace_binding_addr)
+        .await
+        .with_context(|| {
+            format!(
+                "bind execution-cell workspace-binding listener on {}",
+                listeners.workspace_binding_addr
+            )
+        })?;
+    let workspace_binding_app =
+        build_execution_workspace_binding_app(ExecutionWorkspaceBindingInputs {
+            ctx: &ctx,
+            binding_store: binding_store.clone(),
+            binding_notifications,
+            host_key_notifications,
+            interception_notifications: interception_notifications.clone(),
+            egress_settings,
+            session_secret: &session_secret,
+            frontend_url: &frontend_url,
+        })?;
+    let workspace_binding_tls = listeners.internal_tls.clone().map(WorkspaceBindingTls);
+
+    let internal_tls_server = match (listeners.internal_tls_addr, listeners.internal_tls) {
+        (Some(addr), Some(files)) => {
+            let tcp = TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("bind execution-cell internal TLS listener on {addr}"))?;
+            let internal_app = egress::mount(
+                AppBuilder::new("codewire-orchestration-cell-internal"),
+                egress::EgressMountContext {
+                    broker_enabled: ctx.sandbox_cfg.hosted_egress.broker.is_some(),
+                    runtime: ctx.runtime.clone(),
+                    pool: pool_db,
+                    pod_namespace: &ctx.sandbox_cfg.pod_namespace,
+                    sandbox_namespace: &ctx.sandbox_cfg.sandbox_namespace,
+                    network_policies: network_policy_flags.enabled,
+                    credential_broker: ctx
+                        .sandbox_cfg
+                        .credential_runtime
+                        .as_ref()
+                        .map(|runtime| runtime.broker_https_origin()),
+                    draining: drain.begun(),
+                    kube: ctx.kube.clone(),
+                    bindings: Some(binding_store),
+                },
+                &pool_db_url,
+                egress_settings,
+                ctx.front_doors.clone(),
+                policies_reapplied,
+                Some(interception_notifications),
+            )?;
+            Some((
+                TlsListener::new(tcp, files).context("execution-cell internal TLS listener")?,
+                internal_app,
+            ))
+        }
+        _ => None,
+    };
 
     let dispatch_listener = match cell_config.cell_dispatch_server.as_ref() {
         Some(cfg) => Some(
             BoundCellDispatchListener::bind(
-                bind_addr,
+                listeners.public_addr,
                 cell_config.cell_id.clone(),
                 cfg,
                 temporal_trigger,
@@ -363,7 +731,27 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
     };
 
     let served = tokio::try_join!(
-        codewire_server_core::serve_with_listener(health_app, public_listener),
+        codewire_server_core::serve_with_listener(public_app, public_listener),
+        async {
+            match workspace_binding_tls {
+                Some(tls) => {
+                    codewire_server_core::bounded_http1::serve_bounded_http1_upgraded(
+                        workspace_binding_app,
+                        workspace_binding_listener,
+                        workspace_binding::LISTENER_LIMITS,
+                        tls,
+                    )
+                    .await
+                }
+                None => Ok(()),
+            }
+        },
+        async {
+            let Some((listener, app)) = internal_tls_server else {
+                return Ok(());
+            };
+            codewire_server_core::serve_with_axum_listener(app, listener).await
+        },
         async {
             let Some(listener) = dispatch_listener else {
                 return Ok(());
@@ -455,6 +843,61 @@ mod tests {
                 ),
                 ("us-1".to_owned(), "env-us-1".to_owned(), "stop".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn parse_execution_listener_config_defaults_and_in_cluster_tls_requirement() {
+        let lookup = |entries: &[(&str, &str)]| {
+            let map: std::collections::BTreeMap<String, String> = entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        let cfg = super::parse_execution_listener_config(lookup(&[
+            ("ORCHESTRATION_INTERNAL_TLS_CERT_FILE", "/run/tls/tls.crt"),
+            ("ORCHESTRATION_INTERNAL_TLS_KEY_FILE", "/run/tls/tls.key"),
+            ("KUBERNETES_SERVICE_HOST", "10.96.0.1"),
+        ]))
+        .expect("valid in-cluster execution listener config");
+        assert_eq!(cfg.public_addr.port(), 8084);
+        assert_eq!(cfg.workspace_binding_addr.port(), 8087);
+        assert_eq!(cfg.internal_tls_addr.map(|a| a.port()), Some(8088));
+        assert!(cfg.internal_tls.is_some());
+
+        let custom = super::parse_execution_listener_config(lookup(&[
+            ("ORCHESTRATION_PORT", "18084"),
+            ("ORCHESTRATION_WORKSPACE_BINDING_PORT", "18087"),
+            ("ORCHESTRATION_INTERNAL_TLS_PORT", "18088"),
+            ("ORCHESTRATION_INTERNAL_TLS_CERT_FILE", "/run/tls/tls.crt"),
+            ("ORCHESTRATION_INTERNAL_TLS_KEY_FILE", "/run/tls/tls.key"),
+        ]))
+        .expect("custom execution listener ports");
+        assert_eq!(custom.public_addr.port(), 18084);
+        assert_eq!(custom.workspace_binding_addr.port(), 18087);
+        assert_eq!(custom.internal_tls_addr.map(|a| a.port()), Some(18088));
+
+        let err = super::parse_execution_listener_config(lookup(&[(
+            "KUBERNETES_SERVICE_HOST",
+            "10.96.0.1",
+        )]))
+        .expect_err("in-cluster execution cell without internal TLS must fail closed");
+        assert!(
+            err.to_string()
+                .contains("ORCHESTRATION_INTERNAL_TLS_CERT_FILE"),
+            "unexpected error: {err}"
+        );
+
+        let half = super::parse_execution_listener_config(lookup(&[(
+            "ORCHESTRATION_INTERNAL_TLS_CERT_FILE",
+            "/run/tls/tls.crt",
+        )]))
+        .expect_err("cert without key must fail closed");
+        assert!(
+            half.to_string().contains("must be set together"),
+            "unexpected error: {half}"
         );
     }
 }

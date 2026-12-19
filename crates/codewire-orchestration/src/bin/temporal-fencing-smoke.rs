@@ -1539,6 +1539,7 @@ mod enabled {
             .expect("default primary cell id"),
             cell_role: codewire_orchestration::cell_control::CellRole::Primary,
             cell_control: None,
+            cell_dispatcher: None,
             cloudflare: None,
             preview_base_domain: String::new(),
             kube: Some(kube.clone()),

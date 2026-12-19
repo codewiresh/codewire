@@ -1110,11 +1110,7 @@ async fn enqueue_environment_create(
     env_id: &str,
     reason: &str,
 ) -> anyhow::Result<()> {
-    if let Err(e) = ctx
-        .temporal_trigger
-        .trigger_environment(env_id, "create")
-        .await
-    {
+    if let Err(e) = ctx.trigger_environment(env_id, "create").await {
         tracing::error!(environment_id = env_id, reason, error = %e, "reconciler: trigger environment create failed");
         return Err(e);
     }
@@ -1148,11 +1144,7 @@ pub(super) async fn enqueue_environment_reconcile(
     recovery: bool,
     reason: &str,
 ) -> anyhow::Result<()> {
-    if let Err(e) = ctx
-        .temporal_trigger
-        .trigger_environment(env_id, "reconcile")
-        .await
-    {
+    if let Err(e) = ctx.trigger_environment(env_id, "reconcile").await {
         tracing::error!(environment_id = env_id, reason, recovery, error = %e, "reconciler: trigger environment reconcile failed");
         return Err(e);
     }

@@ -128,8 +128,7 @@ pub async fn destroy_organization_environments(
         } else {
             "destroy"
         };
-        ctx.temporal_trigger
-            .trigger_environment(&environment.id, action)
+        ctx.trigger_environment(&environment.id, action)
             .await
             .map_err(|error| {
                 tracing::warn!(

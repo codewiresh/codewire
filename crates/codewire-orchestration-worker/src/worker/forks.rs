@@ -597,8 +597,7 @@ pub async fn trigger_target_create(
     ctx: &WorkerContext,
     target_environment_id: &str,
 ) -> anyhow::Result<()> {
-    ctx.temporal_trigger
-        .trigger_environment(target_environment_id, "create")
+    ctx.trigger_environment(target_environment_id, "create")
         .await
 }
 

@@ -852,12 +852,15 @@ async fn serve_orchestration() -> anyhow::Result<()> {
             .ok()
             .as_deref(),
     )?);
+    let cell_dispatcher =
+        codewire_orchestration::api::cell_server::build_primary_cell_dispatcher(&cell_config)?;
     let ctx = Arc::new(worker::WorkerContext {
         pool: pool.clone(),
         pool_db: pool.clone(),
         cell_id: cell_config.cell_id.clone(),
         cell_role: cell_config.role,
         cell_control: None,
+        cell_dispatcher: cell_dispatcher.clone(),
         cloudflare: CloudflareClient::from_env(),
         preview_base_domain: std::env::var("PREVIEW_BASE_DOMAIN").unwrap_or_default(),
         kube: kube.clone(),
@@ -992,8 +995,6 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     let preview_base_domain = std::env::var("PREVIEW_BASE_DOMAIN").unwrap_or_default();
     let regions =
         codewire_orchestration::api::regions::RegionRegistry::from_env(&preview_base_domain)?;
-    let cell_dispatcher =
-        codewire_orchestration::api::cell_server::build_primary_cell_dispatcher(&cell_config)?;
     let cell_control_listener = match cell_config.cell_control_server.as_ref() {
         Some(cc_cfg) => Some(
             codewire_orchestration::api::cell_server::BoundCellControlListener::bind(

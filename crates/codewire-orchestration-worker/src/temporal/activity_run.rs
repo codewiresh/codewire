@@ -5,7 +5,119 @@ use super::*;
 use temporalio_common::protos::temporal::api::enums::v1::WorkflowExecutionStatus;
 use temporalio_common::protos::temporal::api::workflowservice::v1::DescribeWorkflowExecutionResponse;
 
+/// Verifies that an environment's owning `cell_id` matches the local worker's
+/// `local_cell_id`. Empty `env_cell_id` (legacy single-cell rows) is treated as
+/// local; any other mismatch returns an error so local Temporal activities
+/// never claim or mutate an environment owned by a remote execution cell.
+pub(crate) fn check_local_cell_ownership(
+    local_cell_id: &codewire_orchestration_core::cell_control::CellId,
+    env_cell_id: &str,
+    environment_id: &str,
+) -> Result<(), String> {
+    let trimmed = env_cell_id.trim();
+    if !trimmed.is_empty() && trimmed != local_cell_id.as_str() {
+        return Err(format!(
+            "refusing local lifecycle activity for environment '{environment_id}': \
+             owned by remote cell '{trimmed}', not local cell '{}'",
+            local_cell_id.as_str()
+        ));
+    }
+    Ok(())
+}
+
 impl EnvironmentActivities {
+    /// Rejects local Temporal lifecycle execution in [`CellRole::Primary`] mode
+    /// when the environment belongs to a remote execution cell (`e.cell_id !=
+    /// ctx.cell_id`). Defense-in-depth against cross-region split-brain even if
+    /// a workflow signal reaches local Temporal out of band.
+    pub(super) async fn ensure_local_cell_owner(
+        &self,
+        environment_id: &str,
+    ) -> Result<(), ActivityError> {
+        if self.wctx.cell_role.is_execution() {
+            return Ok(());
+        }
+        let env_cell_id: Option<String> =
+            sqlx::query_scalar("SELECT cell_id FROM environments WHERE id = $1")
+                .bind(environment_id)
+                .fetch_optional(&self.wctx.pool)
+                .await
+                .map_err(|error| {
+                    ActivityError::from(anyhow::anyhow!(
+                        "load cell_id for environment '{environment_id}': {error}"
+                    ))
+                })?;
+        if let Some(env_cell_id) = env_cell_id
+            && let Err(reason) =
+                check_local_cell_ownership(&self.wctx.cell_id, &env_cell_id, environment_id)
+        {
+            tracing::error!(
+                environment_id,
+                env_cell_id,
+                local_cell_id = %self.wctx.cell_id,
+                "refusing local Temporal lifecycle activity for remote-cell environment"
+            );
+            return Err(ActivityError::application(
+                ApplicationFailure::non_retryable(reason),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reports the lifecycle activity outcome back to EU primary via mTLS
+    /// `CellControlClient` when running in [`CellRole::Execution`] mode.
+    pub(super) async fn report_execution_cell_outcome<T>(
+        &self,
+        environment_id: &str,
+        operation_generation: i64,
+        success_state: codewire_orchestration_core::cell_control::CellEnvironmentState,
+        result: &Result<T, ActivityError>,
+    ) -> Result<(), ActivityError> {
+        if !self.wctx.cell_role.is_execution() {
+            return Ok(());
+        }
+        match result {
+            Ok(_) => {
+                self.wctx
+                    .report_cell_environment_state(
+                        environment_id,
+                        success_state,
+                        operation_generation,
+                        None,
+                        true,
+                    )
+                    .await
+                    .map_err(|error| {
+                        ActivityError::from(anyhow::anyhow!(
+                            "report execution-cell state '{}' for environment '{environment_id}': {error}",
+                            success_state.as_db_str()
+                        ))
+                    })?;
+            }
+            Err(ActivityError::Cancelled { .. }) => {}
+            Err(error) => {
+                if let Err(report_err) = self
+                    .wctx
+                    .report_cell_environment_state(
+                        environment_id,
+                        codewire_orchestration_core::cell_control::CellEnvironmentState::Error,
+                        operation_generation,
+                        Some(format!("{error:?}")),
+                        true,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        environment_id,
+                        error = %report_err,
+                        "execution-cell error state report to EU primary failed"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The authority of an activity in this run: the command's generation,
     /// whose claim row must name this activity's own run (#6103).
     pub(super) async fn run_authority(
@@ -30,6 +142,7 @@ impl EnvironmentActivities {
         cmd: &EnvironmentActivityCommand,
         desired_state: &str,
     ) -> Result<Option<ActivityAuthority>, ActivityError> {
+        self.ensure_local_cell_owner(&cmd.environment_id).await?;
         match self.run_authority(ctx, cmd).await {
             Ok(authority) if authority.desired_state() == desired_state => Ok(Some(authority)),
             Ok(_) => Ok(None),
@@ -468,5 +581,19 @@ mod tests {
             described_status(Ok(DescribeWorkflowExecutionResponse::default())).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn check_local_cell_ownership_rejects_remote_cell_and_allows_local_or_empty() {
+        let eu = codewire_orchestration_core::cell_control::CellId::parse("eu-1").expect("eu-1");
+        assert!(super::check_local_cell_ownership(&eu, "eu-1", "env-eu-1").is_ok());
+        assert!(super::check_local_cell_ownership(&eu, "", "env-legacy").is_ok());
+        assert!(super::check_local_cell_ownership(&eu, "  ", "env-legacy").is_ok());
+
+        let err = super::check_local_cell_ownership(&eu, "cw-prod-us-1", "env-us-live")
+            .expect_err("EU local Temporal must reject US-owned environment");
+        assert!(err.contains("env-us-live"), "missing env id: {err}");
+        assert!(err.contains("cw-prod-us-1"), "missing remote cell: {err}");
+        assert!(err.contains("eu-1"), "missing local cell: {err}");
     }
 }

@@ -277,6 +277,7 @@ impl EnvironmentActivities {
             &ctx,
         );
         async move {
+            self.ensure_local_cell_owner(&input.environment_id).await?;
             let claim = activity_run::ClaimRun::of(&ctx)?;
             run_claim_activity(
                 ctx,
@@ -313,6 +314,7 @@ impl EnvironmentActivities {
             &ctx,
         );
         async move {
+            self.ensure_local_cell_owner(&input.environment_id).await?;
             let (workflow_run_id, scheduled_at_unix_nanos) = claim_authority_metadata(&ctx)?;
             // A create a request finished or handed back (#6790) keeps its
             // generation, so its bound Pod stays current; any other holder is
@@ -399,7 +401,7 @@ impl EnvironmentActivities {
             if host::ran(&self.wctx, &ctx, &authority, host::Step::Create).await? {
                 return Ok(());
             }
-            run_environment_activity(
+            let result = run_environment_activity(
                 ctx,
                 create::handle_environment_create_without_setup_publish(
                     &self.wctx,
@@ -408,7 +410,15 @@ impl EnvironmentActivities {
                 ),
             )
             .await
-            .map(|_| ())
+            .map(|_| ());
+            self.report_execution_cell_outcome(
+                &cmd.environment_id,
+                cmd.operation_generation,
+                codewire_orchestration_core::cell_control::CellEnvironmentState::Running,
+                &result,
+            )
+            .await?;
+            result
         }
         .instrument(span)
         .await
@@ -477,7 +487,7 @@ impl EnvironmentActivities {
             {
                 return Ok(());
             }
-            run_cleanup_aware_environment_activity(
+            let result = run_cleanup_aware_environment_activity(
                 ctx.clone(),
                 lifecycle::handle_environment_start(
                     &self.wctx,
@@ -487,7 +497,15 @@ impl EnvironmentActivities {
                     ctx,
                 ),
             )
-            .await
+            .await;
+            self.report_execution_cell_outcome(
+                &cmd.environment_id,
+                cmd.operation_generation,
+                codewire_orchestration_core::cell_control::CellEnvironmentState::Running,
+                &result,
+            )
+            .await?;
+            result
         }
         .instrument(span)
         .await
@@ -519,7 +537,7 @@ impl EnvironmentActivities {
             {
                 return Ok(());
             }
-            run_environment_activity(
+            let result = run_environment_activity(
                 ctx,
                 lifecycle::handle_environment_stop(
                     &self.wctx,
@@ -527,7 +545,15 @@ impl EnvironmentActivities {
                     &authority,
                 ),
             )
-            .await
+            .await;
+            self.report_execution_cell_outcome(
+                &cmd.environment_id,
+                cmd.operation_generation,
+                codewire_orchestration_core::cell_control::CellEnvironmentState::Stopped,
+                &result,
+            )
+            .await?;
+            result
         }
         .instrument(span)
         .await
@@ -595,7 +621,7 @@ impl EnvironmentActivities {
             {
                 return Ok(());
             }
-            run_environment_activity(
+            let result = run_environment_activity(
                 ctx,
                 lifecycle::handle_environment_destroy(
                     &self.wctx,
@@ -603,7 +629,15 @@ impl EnvironmentActivities {
                     &authority,
                 ),
             )
-            .await
+            .await;
+            self.report_execution_cell_outcome(
+                &cmd.environment_id,
+                cmd.operation_generation,
+                codewire_orchestration_core::cell_control::CellEnvironmentState::Destroyed,
+                &result,
+            )
+            .await?;
+            result
         }
         .instrument(span)
         .await
@@ -706,6 +740,7 @@ impl EnvironmentActivities {
             &ctx,
         );
         async move {
+            self.ensure_local_cell_owner(&cmd.environment_id).await?;
             let authority = match self.run_authority(&ctx, &cmd).await {
                 Ok(authority) => authority,
                 // This workflow run's cached generation or claim row has been
