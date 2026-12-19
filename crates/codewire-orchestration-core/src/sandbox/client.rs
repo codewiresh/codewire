@@ -3620,24 +3620,37 @@ impl SandboxClient {
             }
         }
 
-        for pvc in self
+        let deadline = tokio::time::Instant::now() + timeout;
+        let pvcs = self
             .environment_persistent_volume_claims(env_id, &sandbox_names, recorded_pvc_uid)
-            .await?
-        {
-            match self
-                .persistent_volume_claims()
-                .delete(&pvc, &DeleteParams::default())
+            .await?;
+        let _pvc_delete_permit = if pvcs.is_empty() {
+            None
+        } else {
+            let permit = rate_pace::acquire_pvc_delete_permit(deadline)
                 .await
-            {
-                Ok(_) => {}
-                Err(kube::Error::Api(error)) if error.code == 404 => {}
-                Err(error) => {
-                    return Err(anyhow::anyhow!(
-                        "delete PersistentVolumeClaim {pvc}: {error}"
-                    ));
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "timeout waiting for PVC delete concurrency slot for environment {env_id}"
+                    )
+                })?;
+            for pvc in pvcs {
+                match self
+                    .persistent_volume_claims()
+                    .delete(&pvc, &DeleteParams::default())
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(kube::Error::Api(error)) if error.code == 404 => {}
+                    Err(error) => {
+                        return Err(anyhow::anyhow!(
+                            "delete PersistentVolumeClaim {pvc}: {error}"
+                        ));
+                    }
                 }
             }
-        }
+            Some(permit)
+        };
 
         let shadow_hint = per_environment_template.map(super::shadow_warm_pool_name);
         for (kind, api, hint) in [
@@ -3662,7 +3675,6 @@ impl SandboxClient {
             }
         }
 
-        let deadline = tokio::time::Instant::now() + timeout;
         let mut residue_state = TeardownResidueState::with_discovered_sandbox_names(sandbox_names);
         loop {
             let final_tick = tokio::time::Instant::now() + Duration::from_millis(250) >= deadline;

@@ -50,11 +50,14 @@ pub const BLANK_PVC_SIZE_LABEL: &str = "codewire.sh/blank-pvc-size-gib";
 /// `WaitForFirstConsumer` StorageClasses for the selected runtime node.
 pub const SELECTED_NODE_ANNOTATION: &str = "volume.kubernetes.io/selected-node";
 
-const MAX_BLANK_PVC_CREATES_PER_PASS: usize = 4;
-const MAX_CONCURRENT_PROVISIONING: usize = 8;
+const MAX_BLANK_PVC_CREATES_PER_PASS: usize = 8;
+const CSI_BUSY_MAX_BLANK_PVC_CREATES_PER_PASS: usize = 2;
+const MAX_CONCURRENT_PROVISIONING: usize = 12;
 const MAX_TARGET_PER_SIZE: usize = 64;
 const MAX_SIZE_GIB: i32 = 4096;
-const PROVISIONING_STUCK_AGE: Duration = Duration::from_secs(3 * 60);
+/// Exceeds two 3-minute CSI CreateVolume attempts so burst storage retries
+/// finish instead of triggering a blank-PVC create/delete thrash loop.
+const PROVISIONING_STUCK_AGE: Duration = Duration::from_secs(8 * 60);
 const ORPHAN_GRACE: Duration = Duration::from_secs(60);
 
 static BLANK_PVC_POOL_SLOTS: OnceLock<IntGaugeVec> = OnceLock::new();
@@ -313,6 +316,7 @@ pub async fn reconcile_blank_pvc_pool(
     namespace: &str,
     nodes_by_name: &BTreeMap<String, Node>,
     draining: bool,
+    csi_busy: bool,
 ) -> anyhow::Result<bool> {
     let targets = if draining {
         BTreeMap::new()
@@ -511,74 +515,66 @@ pub async fn reconcile_blank_pvc_pool(
         return Ok(wrote);
     }
 
-    let mut created = 0usize;
-    for (&size_gib, &target) in &targets {
-        let mut have = kept_per_size.get(&size_gib).copied().unwrap_or(0);
-        while have < target
-            && created < MAX_BLANK_PVC_CREATES_PER_PASS
-            && concurrent_provisioning < MAX_CONCURRENT_PROVISIONING
-        {
-            let node_name = pick_least_loaded_node(&fit_nodes, &active_per_node);
-            let pvc_name = generate_blank_pvc_name(size_gib)?;
-            let pvc_obj = render_blank_pvc_for_layout(
-                namespace,
-                storage_class,
-                size_gib,
-                &node_name,
-                &pvc_name,
-                layout,
-            )?;
-            match pvcs_api.create(&PostParams::default(), &pvc_obj).await {
-                Ok(created_pvc) => {
-                    let Some(pvc_uid) = created_pvc.metadata.uid.filter(|u| !u.is_empty()) else {
-                        tracing::warn!(pvc = %pvc_name, "created blank PVC missing UID");
-                        break;
-                    };
-                    if let Err(err) = insert_provisioning_pvc(
-                        pool,
-                        &NewBlankPvcSlot {
-                            pvc_uid: &pvc_uid,
-                            namespace,
-                            pvc_name: &pvc_name,
-                            storage_class,
-                            size_gib,
-                            node_name: &node_name,
-                        },
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            pvc = %pvc_name,
-                            error = %err,
-                            "blank pvc pool: failed to record provisioning slot; deleting PVC"
-                        );
-                        // Best-effort rollback of unrecorded PVC; orphan sweep cleans up if delete fails.
-                        let _ = delete_pvc_with_uid(&pvcs_api, &pvc_name, &pvc_uid).await;
-                        break;
-                    }
-                    tracing::info!(
-                        pvc = %pvc_name,
+    let create_budget = blank_pvc_create_budget(concurrent_provisioning, csi_busy);
+    let planned_sizes = plan_fair_blank_pvc_sizes(&targets, &kept_per_size, create_budget);
+    for size_gib in planned_sizes {
+        let node_name = pick_least_loaded_node(&fit_nodes, &active_per_node);
+        let pvc_name = generate_blank_pvc_name(size_gib)?;
+        let pvc_obj = render_blank_pvc_for_layout(
+            namespace,
+            storage_class,
+            size_gib,
+            &node_name,
+            &pvc_name,
+            layout,
+        )?;
+        match pvcs_api.create(&PostParams::default(), &pvc_obj).await {
+            Ok(created_pvc) => {
+                let Some(pvc_uid) = created_pvc.metadata.uid.filter(|u| !u.is_empty()) else {
+                    tracing::warn!(pvc = %pvc_name, "created blank PVC missing UID");
+                    break;
+                };
+                if let Err(err) = insert_provisioning_pvc(
+                    pool,
+                    &NewBlankPvcSlot {
+                        pvc_uid: &pvc_uid,
+                        namespace,
+                        pvc_name: &pvc_name,
+                        storage_class,
                         size_gib,
-                        node = %node_name,
-                        "blank pvc pool: created pre-provisioned PVC"
-                    );
-                    have += 1;
-                    created += 1;
-                    wrote = true;
-                    concurrent_provisioning += 1;
-                    *provisioning_per_size.entry(size_gib).or_default() += 1;
-                    *active_per_node.entry(node_name).or_default() += 1;
-                }
-                Err(err) => {
+                        node_name: &node_name,
+                    },
+                )
+                .await
+                {
                     tracing::warn!(
                         pvc = %pvc_name,
-                        size_gib,
-                        node = %node_name,
                         error = %err,
-                        "blank pvc pool: failed to create PVC"
+                        "blank pvc pool: failed to record provisioning slot; deleting PVC"
                     );
+                    // Best-effort rollback of unrecorded PVC; orphan sweep cleans up if delete fails.
+                    let _ = delete_pvc_with_uid(&pvcs_api, &pvc_name, &pvc_uid).await;
                     break;
                 }
+                tracing::info!(
+                    pvc = %pvc_name,
+                    size_gib,
+                    node = %node_name,
+                    "blank pvc pool: created pre-provisioned PVC"
+                );
+                wrote = true;
+                *provisioning_per_size.entry(size_gib).or_default() += 1;
+                *active_per_node.entry(node_name).or_default() += 1;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    pvc = %pvc_name,
+                    size_gib,
+                    node = %node_name,
+                    error = %err,
+                    "blank pvc pool: failed to create PVC"
+                );
+                break;
             }
         }
     }
@@ -606,6 +602,64 @@ pub async fn reconcile_blank_pvc_pool(
     }
 
     Ok(wrote)
+}
+
+/// Compute the number of blank PVCs to create in this pass, throttling down
+/// when the direct warm pool or CSI delete queue is actively busy.
+fn blank_pvc_create_budget(concurrent_provisioning: usize, csi_busy: bool) -> usize {
+    let per_pass = if csi_busy {
+        CSI_BUSY_MAX_BLANK_PVC_CREATES_PER_PASS
+    } else {
+        MAX_BLANK_PVC_CREATES_PER_PASS
+    };
+    MAX_CONCURRENT_PROVISIONING
+        .saturating_sub(concurrent_provisioning)
+        .min(per_pass)
+}
+
+/// Distribute `budget` blank PVC creates fairly across configured sizes:
+/// empty sizes first, then lowest fill ratio (`planned / target`), then
+/// smallest target, then smallest `size_gib` for determinism.
+fn plan_fair_blank_pvc_sizes(
+    targets: &BTreeMap<i32, usize>,
+    kept_per_size: &BTreeMap<i32, usize>,
+    budget: usize,
+) -> Vec<i32> {
+    if budget == 0 || targets.is_empty() {
+        return Vec::new();
+    }
+    let entries: Vec<(i32, usize)> = targets.iter().map(|(&s, &t)| (s, t)).collect();
+    let mut planned: Vec<usize> = entries
+        .iter()
+        .map(|(size_gib, _)| kept_per_size.get(size_gib).copied().unwrap_or(0))
+        .collect();
+    let mut queue = Vec::with_capacity(budget);
+    for _ in 0..budget {
+        let best = entries
+            .iter()
+            .enumerate()
+            .filter(|&(idx, &(_, target))| planned[idx] < target)
+            .min_by(|&(ia, &(sa, ta)), &(ib, &(sb, tb))| {
+                let pa = planned[ia];
+                let pb = planned[ib];
+                (pa > 0)
+                    .cmp(&(pb > 0))
+                    .then_with(|| {
+                        (pa as u128)
+                            .saturating_mul(tb as u128)
+                            .cmp(&(pb as u128).saturating_mul(ta as u128))
+                    })
+                    .then_with(|| ta.cmp(&tb))
+                    .then_with(|| sa.cmp(&sb))
+            })
+            .map(|(idx, _)| idx);
+        let Some(idx) = best else {
+            break;
+        };
+        planned[idx] += 1;
+        queue.push(entries[idx].0);
+    }
+    queue
 }
 
 pub(crate) fn node_eligible_for_blank_pvc(
@@ -991,5 +1045,46 @@ mod tests {
             &backend_uids,
             now
         ));
+    }
+
+    #[test]
+    fn blank_pvc_create_budget_throttles_when_csi_is_busy() {
+        assert_eq!(
+            blank_pvc_create_budget(0, false),
+            MAX_BLANK_PVC_CREATES_PER_PASS
+        );
+        assert_eq!(
+            blank_pvc_create_budget(0, true),
+            CSI_BUSY_MAX_BLANK_PVC_CREATES_PER_PASS
+        );
+        assert_eq!(
+            blank_pvc_create_budget(MAX_CONCURRENT_PROVISIONING - 1, false),
+            1
+        );
+        assert_eq!(
+            blank_pvc_create_budget(MAX_CONCURRENT_PROVISIONING, false),
+            0
+        );
+        assert_eq!(PROVISIONING_STUCK_AGE, Duration::from_secs(8 * 60));
+    }
+
+    #[test]
+    fn plan_fair_blank_pvc_sizes_refills_empty_and_lowest_fill_ratio_first() {
+        let targets = BTreeMap::from([(122, 32), (125, 24), (129, 16), (151, 4)]);
+        // Cold start: every configured size gets at least one PVC in the first wave
+        // instead of 122 GiB starving 125/129/151 GiB.
+        let cold = plan_fair_blank_pvc_sizes(&targets, &BTreeMap::new(), 8);
+        assert_eq!(cold.len(), 8);
+        for size in [122, 125, 129, 151] {
+            assert!(
+                cold.contains(&size),
+                "cold refill must include size {size}Gi: {cold:?}"
+            );
+        }
+
+        // Burst drain on 122 GiB (0/32) while others are full: all budget goes to 122 GiB.
+        let kept = BTreeMap::from([(122, 0), (125, 24), (129, 16), (151, 4)]);
+        let burst = plan_fair_blank_pvc_sizes(&targets, &kept, 8);
+        assert_eq!(burst, vec![122; 8]);
     }
 }

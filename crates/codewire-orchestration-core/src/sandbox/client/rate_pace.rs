@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use kube::api::{Api, DynamicObject, PostParams};
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::super::template::{
     TemplateOpts, direct_udp_service_name, render_direct_udp_service,
@@ -36,6 +36,14 @@ const K8S_POST_BIND_MUTATION_MAX_IN_FLIGHT: usize = 16;
 /// Low-concurrency lane for deferred post-`running` `cw-daemon-<env>` Service
 /// writes so background completion never competes with burst creates or reads.
 const K8S_BACKGROUND_MUTATION_MAX_IN_FLIGHT: usize = 8;
+/// Default concurrency cap for environment PVC teardowns per orchestration
+/// replica. Holding a permit from PVC `DELETE` until the PVC disappears keeps
+/// mass sandbox deletion from filling all CSI `csi-provisioner` worker threads
+/// with `DeleteVolume` RPCs and starving concurrent `CreateVolume` calls into
+/// gRPC timeouts.
+const K8S_PVC_DELETE_MAX_IN_FLIGHT_DEFAULT: usize = 4;
+const K8S_PVC_DELETE_MAX_IN_FLIGHT_MAX: usize = 32;
+const K8S_PVC_DELETE_MAX_IN_FLIGHT_ENV: &str = "CODEWIRE_K8S_PVC_DELETE_MAX_IN_FLIGHT";
 
 const K8S_429_RETRY_BASE_DELAYS: [Duration; 4] = [
     Duration::from_millis(50),
@@ -44,6 +52,14 @@ const K8S_429_RETRY_BASE_DELAYS: [Duration; 4] = [
     Duration::from_millis(700),
 ];
 const K8S_429_JITTER_MAX_MS: u64 = 40;
+
+fn parse_pvc_delete_max_in_flight(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&limit| limit > 0)
+        .map_or(K8S_PVC_DELETE_MAX_IN_FLIGHT_DEFAULT, |limit| {
+            limit.min(K8S_PVC_DELETE_MAX_IN_FLIGHT_MAX)
+        })
+}
 
 fn k8s_mutation_semaphore() -> &'static Arc<Semaphore> {
     static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -58,6 +74,40 @@ fn k8s_post_bind_mutation_semaphore() -> &'static Arc<Semaphore> {
 fn k8s_background_mutation_semaphore() -> &'static Arc<Semaphore> {
     static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(K8S_BACKGROUND_MUTATION_MAX_IN_FLIGHT)))
+}
+
+fn k8s_pvc_delete_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| {
+        let limit = parse_pvc_delete_max_in_flight(
+            std::env::var(K8S_PVC_DELETE_MAX_IN_FLIGHT_ENV)
+                .ok()
+                .as_deref(),
+        );
+        Arc::new(Semaphore::new(limit))
+    })
+}
+
+/// Acquires a bounded PVC-teardown permit before issuing PVC `DELETE` calls and
+/// waiting for CSI `DeleteVolume` completion, returning `None` if `deadline`
+/// expires before a slot opens.
+pub(super) async fn acquire_pvc_delete_permit(
+    deadline: tokio::time::Instant,
+) -> Option<OwnedSemaphorePermit> {
+    acquire_pvc_delete_permit_from(k8s_pvc_delete_semaphore(), deadline).await
+}
+
+async fn acquire_pvc_delete_permit_from(
+    semaphore: &Arc<Semaphore>,
+    deadline: tokio::time::Instant,
+) -> Option<OwnedSemaphorePermit> {
+    if let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() {
+        return Some(permit);
+    }
+    tokio::time::timeout_at(deadline, Arc::clone(semaphore).acquire_owned())
+        .await
+        .ok()
+        .and_then(Result::ok)
 }
 
 /// Whether `error` is a Kubernetes API `429 TooManyRequests` throttling status.
@@ -550,5 +600,75 @@ mod tests {
                 workspace_daemon_service_name(&opts.environment_id),
             )]
         );
+    }
+
+    #[test]
+    fn parse_pvc_delete_max_in_flight_clamps_and_defaults() {
+        assert_eq!(
+            parse_pvc_delete_max_in_flight(None),
+            K8S_PVC_DELETE_MAX_IN_FLIGHT_DEFAULT
+        );
+        assert_eq!(
+            parse_pvc_delete_max_in_flight(Some("")),
+            K8S_PVC_DELETE_MAX_IN_FLIGHT_DEFAULT
+        );
+        assert_eq!(
+            parse_pvc_delete_max_in_flight(Some("0")),
+            K8S_PVC_DELETE_MAX_IN_FLIGHT_DEFAULT
+        );
+        assert_eq!(
+            parse_pvc_delete_max_in_flight(Some("invalid")),
+            K8S_PVC_DELETE_MAX_IN_FLIGHT_DEFAULT
+        );
+        assert_eq!(parse_pvc_delete_max_in_flight(Some(" 6 ")), 6);
+        assert_eq!(
+            parse_pvc_delete_max_in_flight(Some("999")),
+            K8S_PVC_DELETE_MAX_IN_FLIGHT_MAX
+        );
+    }
+
+    #[tokio::test]
+    async fn pvc_delete_permit_caps_concurrency_and_isolates_create_lane() {
+        let sem = Arc::new(Semaphore::new(2));
+        let far_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let p1 = acquire_pvc_delete_permit_from(&sem, far_deadline)
+            .await
+            .expect("first permit");
+        let p2 = acquire_pvc_delete_permit_from(&sem, far_deadline)
+            .await
+            .expect("second permit");
+
+        // Third concurrent PVC delete must time out when the lane is full.
+        let short_deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+        assert!(
+            acquire_pvc_delete_permit_from(&sem, short_deadline)
+                .await
+                .is_none(),
+            "third concurrent PVC delete must wait behind the semaphore cap"
+        );
+
+        // Create mutations use an independent semaphore and proceed immediately
+        // even while the PVC delete lane is saturated.
+        let create_ok = retry_paced_k8s_mutation("create", "burst-slot", || async {
+            Ok::<_, kube::Error>(42usize)
+        })
+        .await
+        .expect("create lane must not block on saturated PVC delete lane");
+        assert_eq!(create_ok, 42);
+
+        // Releasing one PVC delete permit immediately unblocks the next waiter.
+        let waiter_sem = Arc::clone(&sem);
+        let waiter = tokio::spawn(async move {
+            acquire_pvc_delete_permit_from(
+                &waiter_sem,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .is_some()
+        });
+        tokio::task::yield_now().await;
+        drop(p1);
+        assert!(waiter.await.unwrap());
+        drop(p2);
     }
 }

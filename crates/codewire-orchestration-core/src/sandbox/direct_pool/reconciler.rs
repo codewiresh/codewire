@@ -59,20 +59,43 @@ use crate::sandbox::{
 };
 use crate::worker_config::SandboxWorkerCfg;
 
-/// Maximum new direct warm-Pod slots created per reconcile pass.
+/// Maximum new direct warm-Pod slots created per reconcile pass in steady state.
 const MAX_CREATES_PER_PASS: usize = 16;
 
 /// Maximum direct warm-Pod slots allowed in `warming` state concurrently across
-/// passes so large pool refills (e.g. 100-slot bursts) do not saturate CSI
-/// volume provisioning and trigger the 5-minute `WARMING_STUCK_AGE` reap loop
-/// (#7140).
+/// passes during steady-state and rolling updates so rollouts stay within the
+/// `+16` surge headroom budget (#7140, #7979).
 const MAX_CONCURRENT_WARMING: usize = 16;
 
+/// Burst-aware surge warming cap when a pool is severely depleted (empty or
+/// high total deficit with low fill ratio) and neither a rollout, node
+/// scheduling pressure, nor a storage delete storm is active.
+const SURGE_CONCURRENT_WARMING: usize = 32;
+
+/// Maximum new direct warm-Pod slots created per reconcile pass during burst surge.
+const SURGE_CREATES_PER_PASS: usize = 32;
+
+/// Minimum target size for a pool to trigger burst-aware surge refill.
+const BURST_REFILL_MIN_POOL_TARGET: usize = 4;
+
+/// Total deficit across all pools required (alongside a <25% pool) to trigger
+/// burst-aware surge refill when no pool is completely empty.
+const BURST_REFILL_TOTAL_DEFICIT_THRESHOLD: usize = 24;
+
 /// Concurrency for parallel PVC+Pod creation during pool refill.
-const CREATE_CONCURRENCY: usize = 8;
+const CREATE_CONCURRENCY: usize = 12;
 
 /// Maximum draining/orphan teardowns initiated per pass.
 const MAX_TEARDOWNS_PER_PASS: usize = 16;
+
+/// Maximum pool PVCs allowed in `Terminating` concurrently before the
+/// reconciler defers further pool PVC deletes so CSI `DeleteVolume` RPCs do
+/// not starve concurrent `CreateVolume` RPCs.
+const MAX_TERMINATING_POOL_PVCS: usize = 8;
+
+/// Stricter pool PVC termination cap while burst refill is actively recovering
+/// depleted pools, reserving CSI worker capacity for `CreateVolume`.
+const MAX_TERMINATING_POOL_PVCS_DURING_BURST: usize = 4;
 
 /// A warming slot that never becomes Ready within this window is drained and replaced.
 const WARMING_STUCK_AGE: Duration = Duration::from_secs(5 * 60);
@@ -587,8 +610,40 @@ pub async fn reconcile_once(
             }
         }
     }
+    let demands: Vec<(usize, usize)> = rendered
+        .iter()
+        .zip(allowed_targets.iter().copied())
+        .map(|(pool_def, target)| {
+            let target = usize::try_from(target.max(0)).unwrap_or(0);
+            let key = (
+                pool_def.shape.clone(),
+                pool_def.profile.clone(),
+                pool_def.desired.objects.name.clone(),
+            );
+            let current = active_by_key.get(&key).map_or(0, Vec::len);
+            (current, target)
+        })
+        .collect();
+    let terminating_pvcs = live_pvcs
+        .values()
+        .filter(|p| p.metadata.deletion_timestamp.is_some())
+        .count();
+    let burst_refill_active = !wanted.draining && is_burst_refill_demands(&demands);
+    let mut remaining_pvc_delete_budget =
+        pool_pvc_delete_budget(terminating_pvcs, burst_refill_active);
+
     for slot in teardown_owned.iter().take(MAX_TEARDOWNS_PER_PASS) {
-        if teardown_slot(&pods_api, &pvcs_api, pool, slot, &live_pods, &live_pvcs).await? {
+        if teardown_slot(
+            &pods_api,
+            &pvcs_api,
+            pool,
+            slot,
+            &live_pods,
+            &live_pvcs,
+            &mut remaining_pvc_delete_budget,
+        )
+        .await?
+        {
             wrote = true;
         }
     }
@@ -606,6 +661,7 @@ pub async fn reconcile_once(
         &live_pvcs,
         now,
         cell_pool_only,
+        &mut remaining_pvc_delete_budget,
     )
     .await?
     {
@@ -625,28 +681,26 @@ pub async fn reconcile_once(
     }
 
     // 5. Refill deficits behind the image-cache gate (and broker lockdown gate when enabled).
-    // Allocate the shared warming budget fairly (lowest active slot count first, then lowest
+    // Allocate the shared warming budget fairly (empty pools first, then lowest
     // fill ratio) so a large pool (e.g. 100-slot burst pool) cannot starve smaller pools (#7979).
     // Count in-flight draining slots of active pools against the surge budget so a completed
     // wave's terminating Pods finish freeing node capacity before the next surge wave launches.
+    let has_stale_rollout = !compatible_stale_by_current_key.is_empty();
+    let has_unschedulable_warming = unschedulable_warming_by_key.values().any(|&c| c > 0);
+    let (max_warming, max_creates) = effective_warming_limits(
+        &demands,
+        has_stale_rollout,
+        has_unschedulable_warming,
+        terminating_pvcs,
+    );
     let in_flight_pool_draining: usize = draining_by_current_key.values().sum();
-    let create_budget =
-        refill_create_budget_with_draining(in_flight_warming, in_flight_pool_draining);
+    let create_budget = refill_create_budget_with_limits(
+        in_flight_warming,
+        in_flight_pool_draining,
+        max_warming,
+        max_creates,
+    );
     if !wanted.draining && cache_warm && direct_pool_policy_ok && create_budget > 0 {
-        let demands: Vec<(usize, usize)> = rendered
-            .iter()
-            .zip(allowed_targets.iter().copied())
-            .map(|(pool_def, target)| {
-                let target = usize::try_from(target.max(0)).unwrap_or(0);
-                let key = (
-                    pool_def.shape.clone(),
-                    pool_def.profile.clone(),
-                    pool_def.desired.objects.name.clone(),
-                );
-                let current = active_by_key.get(&key).map_or(0, Vec::len);
-                (current, target)
-            })
-            .collect();
         let create_queue: Vec<&RenderedDirectPool> =
             plan_fair_refill_indices(&demands, create_budget)
                 .into_iter()
@@ -723,6 +777,9 @@ pub async fn reconcile_once(
     }
 
     // 6. Reconcile opt-in pre-provisioned blank workspace PVCs for direct cold creates (#7414).
+    let blank_pvc_csi_busy = in_flight_warming >= MAX_CONCURRENT_WARMING
+        || burst_refill_active
+        || terminating_pvcs > MAX_TERMINATING_POOL_PVCS_DURING_BURST;
     match super::blank_pvc::reconcile_blank_pvc_pool(
         client,
         pool,
@@ -730,6 +787,7 @@ pub async fn reconcile_once(
         namespace,
         &nodes,
         wanted.draining,
+        blank_pvc_csi_busy,
     )
     .await
     {
@@ -1193,6 +1251,7 @@ async fn teardown_slot(
     slot: &WarmPoolSlotRow,
     live_pods: &BTreeMap<String, Pod>,
     live_pvcs: &BTreeMap<String, PersistentVolumeClaim>,
+    remaining_pvc_delete_budget: &mut usize,
 ) -> anyhow::Result<bool> {
     let mut wrote = false;
     // Step 1: ensure Pod with exact UID is deleted and absent before deleting PVC.
@@ -1212,6 +1271,8 @@ async fn teardown_slot(
     }
 
     // Step 2: Pod is absent; ensure PVC with exact UID is deleted and absent.
+    // Pace new PVC deletions so CSI DeleteVolume RPCs do not saturate worker
+    // threads needed by concurrent CreateVolume calls.
     let pvc_still_present = live_pvcs
         .get(&slot.workspace_pvc_name)
         .is_some_and(|p| p.metadata.uid.as_deref() == Some(slot.workspace_pvc_uid.as_str()));
@@ -1219,8 +1280,9 @@ async fn teardown_slot(
         let pvc_deleting = live_pvcs
             .get(&slot.workspace_pvc_name)
             .is_some_and(|p| p.metadata.deletion_timestamp.is_some());
-        if !pvc_deleting {
+        if !pvc_deleting && *remaining_pvc_delete_budget > 0 {
             delete_with_uid(pvcs_api, &slot.workspace_pvc_name, &slot.workspace_pvc_uid).await?;
+            *remaining_pvc_delete_budget -= 1;
             wrote = true;
         }
         return Ok(wrote);
@@ -1242,6 +1304,7 @@ async fn sweep_unrecorded_orphans(
     live_pvcs: &BTreeMap<String, PersistentVolumeClaim>,
     now: Timestamp,
     cell_pool_only: bool,
+    remaining_pvc_delete_budget: &mut usize,
 ) -> anyhow::Result<bool> {
     let slot_pod_uids: BTreeSet<&str> = slots.iter().map(|s| s.pod_uid.as_str()).collect();
     let slot_pvc_uids: BTreeSet<&str> =
@@ -1387,6 +1450,9 @@ async fn sweep_unrecorded_orphans(
         wrote = true;
     }
     for pvc in candidate_pvcs.into_iter().take(MAX_TEARDOWNS_PER_PASS) {
+        if *remaining_pvc_delete_budget == 0 {
+            break;
+        }
         let name = pvc.metadata.name.as_deref().unwrap_or_default();
         let uid = pvc.metadata.uid.as_deref().unwrap_or_default();
         if known_pvc_uids.contains(uid) {
@@ -1398,6 +1464,7 @@ async fn sweep_unrecorded_orphans(
             "direct warm pool: sweeping unrecorded orphan PVC"
         );
         delete_with_uid(pvcs_api, name, uid).await?;
+        *remaining_pvc_delete_budget -= 1;
         wrote = true;
     }
     Ok(wrote)
@@ -1760,13 +1827,71 @@ fn pvc_older_than(pvc: &PersistentVolumeClaim, now: Timestamp, max_age: Duration
     age >= max_age
 }
 
+fn is_burst_refill_demands(demands: &[(usize, usize)]) -> bool {
+    let any_burst_pool_empty = demands
+        .iter()
+        .any(|&(active, target)| target >= BURST_REFILL_MIN_POOL_TARGET && active == 0);
+    if any_burst_pool_empty {
+        return true;
+    }
+    let total_deficit: usize = demands
+        .iter()
+        .map(|&(active, target)| target.saturating_sub(active))
+        .sum();
+    let any_low_headroom = demands.iter().any(|&(active, target)| {
+        target >= BURST_REFILL_MIN_POOL_TARGET && active.saturating_mul(4) < target
+    });
+    total_deficit >= BURST_REFILL_TOTAL_DEFICIT_THRESHOLD && any_low_headroom
+}
+
+fn pool_pvc_delete_budget(terminating_pvcs: usize, burst_refill_active: bool) -> usize {
+    let limit = if burst_refill_active {
+        MAX_TERMINATING_POOL_PVCS_DURING_BURST
+    } else {
+        MAX_TERMINATING_POOL_PVCS
+    };
+    limit.saturating_sub(terminating_pvcs)
+}
+
+fn effective_warming_limits(
+    demands: &[(usize, usize)],
+    has_stale_rollout: bool,
+    has_unschedulable_warming: bool,
+    terminating_pvcs: usize,
+) -> (usize, usize) {
+    if !has_stale_rollout
+        && !has_unschedulable_warming
+        && terminating_pvcs <= MAX_TERMINATING_POOL_PVCS_DURING_BURST
+        && is_burst_refill_demands(demands)
+    {
+        (SURGE_CONCURRENT_WARMING, SURGE_CREATES_PER_PASS)
+    } else {
+        (MAX_CONCURRENT_WARMING, MAX_CREATES_PER_PASS)
+    }
+}
+
+fn refill_create_budget_with_limits(
+    in_flight_warming: usize,
+    in_flight_draining: usize,
+    max_concurrent_warming: usize,
+    max_creates_per_pass: usize,
+) -> usize {
+    max_concurrent_warming
+        .saturating_sub(in_flight_warming.saturating_add(in_flight_draining))
+        .min(max_creates_per_pass)
+}
+
+#[cfg(test)]
 fn refill_create_budget_with_draining(
     in_flight_warming: usize,
     in_flight_draining: usize,
 ) -> usize {
-    MAX_CONCURRENT_WARMING
-        .saturating_sub(in_flight_warming.saturating_add(in_flight_draining))
-        .min(MAX_CREATES_PER_PASS)
+    refill_create_budget_with_limits(
+        in_flight_warming,
+        in_flight_draining,
+        MAX_CONCURRENT_WARMING,
+        MAX_CREATES_PER_PASS,
+    )
 }
 
 fn warming_slot_stuck_age(pod: &Pod, pvc: &PersistentVolumeClaim) -> Duration {
@@ -2112,6 +2237,72 @@ mod tests {
         assert_eq!(
             warming_slot_stuck_age(&running_pod, &bound_pvc),
             WARMING_STUCK_AGE
+        );
+    }
+
+    #[test]
+    fn effective_warming_limits_surges_on_burst_depletion_and_backs_off_under_pressure() {
+        // Empty 50-slot browser pool or 100-slot burst pool triggers surge (32/32).
+        assert_eq!(
+            effective_warming_limits(&[(0, 100), (50, 50)], false, false, 0),
+            (SURGE_CONCURRENT_WARMING, SURGE_CREATES_PER_PASS)
+        );
+        // High total deficit (>=24) with <25% fill ratio triggers surge.
+        assert_eq!(
+            effective_warming_limits(&[(10, 100), (10, 50)], false, false, 4),
+            (SURGE_CONCURRENT_WARMING, SURGE_CREATES_PER_PASS)
+        );
+        // Small steady-state deficit stays at normal 16/16 cap.
+        assert_eq!(
+            effective_warming_limits(&[(90, 100), (45, 50)], false, false, 0),
+            (MAX_CONCURRENT_WARMING, MAX_CREATES_PER_PASS)
+        );
+        // Tiny pool (target < 4) empty alone does not trigger surge.
+        assert_eq!(
+            effective_warming_limits(&[(0, 2), (100, 100)], false, false, 0),
+            (MAX_CONCURRENT_WARMING, MAX_CREATES_PER_PASS)
+        );
+        // Active rollout keeps +16 headroom cap to preserve node memory bounds.
+        assert_eq!(
+            effective_warming_limits(&[(0, 100)], true, false, 0),
+            (MAX_CONCURRENT_WARMING, MAX_CREATES_PER_PASS)
+        );
+        // Any Unschedulable warming Pod immediately backs off surge to 16/16.
+        assert_eq!(
+            effective_warming_limits(&[(0, 100)], false, true, 0),
+            (MAX_CONCURRENT_WARMING, MAX_CREATES_PER_PASS)
+        );
+        // Elevated terminating PVCs back off surge so CSI deletes clear first.
+        assert_eq!(
+            effective_warming_limits(
+                &[(0, 100)],
+                false,
+                false,
+                MAX_TERMINATING_POOL_PVCS_DURING_BURST + 1
+            ),
+            (MAX_CONCURRENT_WARMING, MAX_CREATES_PER_PASS)
+        );
+    }
+
+    #[test]
+    fn pool_pvc_delete_budget_paces_terminations_stricter_during_burst() {
+        assert_eq!(pool_pvc_delete_budget(0, false), MAX_TERMINATING_POOL_PVCS);
+        assert_eq!(
+            pool_pvc_delete_budget(5, false),
+            MAX_TERMINATING_POOL_PVCS - 5
+        );
+        assert_eq!(pool_pvc_delete_budget(MAX_TERMINATING_POOL_PVCS, false), 0);
+        assert_eq!(
+            pool_pvc_delete_budget(0, true),
+            MAX_TERMINATING_POOL_PVCS_DURING_BURST
+        );
+        assert_eq!(
+            pool_pvc_delete_budget(MAX_TERMINATING_POOL_PVCS_DURING_BURST, true),
+            0
+        );
+        assert_eq!(
+            pool_pvc_delete_budget(MAX_TERMINATING_POOL_PVCS_DURING_BURST + 3, true),
+            0
         );
     }
 
