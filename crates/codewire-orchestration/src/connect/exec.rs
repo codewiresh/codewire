@@ -132,21 +132,21 @@ impl ExecBackend for PlatformExecBackend {
                 .await
                 .map_err(|error| render(&error, request_id(ctx)))?;
         // Access is already granted by `resolve_environment_daemon_target`;
-        // overlap the Exec audit fold with daemon connect + credential lookup.
-        let (client, access_guard) = tokio::join!(
-            connect_environment_daemon_bridge_client(&self.state, &target),
-            super::audit::open_access_for_org(
-                &self.state,
-                codewire_server_core::connect::auth_context(ctx).ok(),
-                &user,
-                ctx.headers(),
-                &org_id,
-                &environment_id,
-                crate::audit::Surface::Exec,
-            ),
+        // record the best-effort Exec audit fold on the bounded background lane
+        // so Exec/StreamExec never stall on synchronous audit DB round-trips.
+        super::audit::spawn_exec_access_for_org(
+            self.state.clone(),
+            codewire_server_core::connect::auth_context(ctx)
+                .ok()
+                .cloned(),
+            user,
+            ctx.headers().clone(),
+            org_id,
+            environment_id,
         );
-        drop(access_guard);
-        client.map_err(|error| render(&error, request_id(ctx)))
+        connect_environment_daemon_bridge_client(&self.state, &target)
+            .await
+            .map_err(|error| render(&error, request_id(ctx)))
     }
 }
 

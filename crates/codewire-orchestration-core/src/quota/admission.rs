@@ -542,6 +542,14 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                   AND m.org_id = $1
                   AND EXISTS (SELECT 1 FROM org_row)
                   FOR SHARE OF m
+           ),
+           quota_lock AS MATERIALIZED (
+               SELECT pg_advisory_xact_lock(
+                          hashtextextended('org-quota-admission:' || $1, 0)
+                      ) AS locked
+                WHERE $5::boolean
+                  AND EXISTS (SELECT 1 FROM org_row)
+                  AND (NOT $3::boolean OR EXISTS (SELECT 1 FROM member_lock))
            )
            SELECT (SELECT active FROM user_lock) AS user_active,
                   (o.rate_card IS NOT NULL) AS org_found,
@@ -549,6 +557,7 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                   CASE
                       WHEN $4::text IS NOT NULL AND o.rate_card IS NOT NULL
                            AND (NOT $3::boolean OR EXISTS (SELECT 1 FROM member_lock))
+                           AND (NOT $5::boolean OR EXISTS (SELECT 1 FROM quota_lock))
                       THEN pg_try_advisory_xact_lock(
                           hashtextextended('environment-name:' || length($1)::text || ':' || $1 || ':' || $4, 0)
                       )
@@ -572,12 +581,14 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                   o.dedicated_cpu,
                   o.systemd_environments_enabled
              FROM (SELECT 1) AS _one
-             LEFT JOIN org_row o ON true"#,
+             LEFT JOIN org_row o ON true
+             LEFT JOIN quota_lock ON true"#,
     )
     .bind(org_id)
     .bind(user_id)
     .bind(lock_member)
     .bind(candidate_generated_name)
+    .bind(lock_mode == OrgLockMode::Update)
     .fetch_one(&mut **transaction)
     .await?;
 
@@ -604,10 +615,6 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
     } else {
         None
     };
-
-    if org_state.is_some() && lock_mode == OrgLockMode::Update {
-        lock_org_quota_advisory_in(transaction, org_id).await?;
-    }
 
     Ok(CreateOwnersAdmission {
         user_active: row.user_active,

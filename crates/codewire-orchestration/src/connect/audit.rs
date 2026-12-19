@@ -498,21 +498,50 @@ pub(crate) fn pending_created_audit(
     ))
 }
 
-/// Records `Created` after `create_environment_core` unless direct-create
-/// `TX3` already committed it atomically.
-pub(crate) async fn record_created_if_needed(
-    pool: &PgPool,
-    credential: Option<&codewire_server_core::auth::CredentialContext>,
-    user: &codewire_server_core::auth::AuthUser,
-    org_id: &str,
-    environment: &crate::api::environments::Environment,
+/// Caps concurrent detached background audit writes (`Exec` access folds and
+/// fallback `Created` lifecycle rows) so a 100-way burst never piles up
+/// background tasks on the Postgres pool.
+const BACKGROUND_AUDIT_MAX_IN_FLIGHT: usize = 32;
+
+fn background_audit_semaphore() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEMAPHORE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SEMAPHORE.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(BACKGROUND_AUDIT_MAX_IN_FLIGHT))
+    })
+}
+
+/// Detached best-effort `Created` audit recorder for the Connect create
+/// response path: returns immediately when direct-create `TX3` already
+/// recorded `Created`, and otherwise schedules the audit write on a bounded
+/// background lane so non-inline creates never stall behind extra Postgres
+/// round-trips.
+pub(crate) fn spawn_created_if_needed(
+    pool: PgPool,
+    credential: Option<codewire_server_core::auth::CredentialContext>,
+    user: codewire_server_core::auth::AuthUser,
+    org_id: String,
+    environment_id: String,
+    preset_id: Option<String>,
     already_recorded: Option<&std::sync::atomic::AtomicBool>,
 ) {
     if already_recorded.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
         return;
     }
-    let created = created(pool, environment.preset_id.as_deref()).await;
-    record_action(pool, credential, user, org_id, &environment.id, created).await;
+    let semaphore = std::sync::Arc::clone(background_audit_semaphore());
+    tokio::spawn(async move {
+        let _permit = semaphore.acquire().await.ok();
+        let what = created(&pool, preset_id.as_deref()).await;
+        record_action(
+            &pool,
+            credential.as_ref(),
+            &user,
+            &org_id,
+            &environment_id,
+            what,
+        )
+        .await;
+    });
 }
 
 /// `Created`, with the preset's name when it had one.
@@ -701,6 +730,36 @@ pub(crate) async fn open_access_for_org(
         pool: state.pool.clone(),
         session,
     }
+}
+
+/// Detached best-effort `Surface::Exec` audit fold for `ExecService` after
+/// caller authorization and target resolution have succeeded. Because `Exec`
+/// folds into `sandbox_audit_pending` without holding an open session guard,
+/// running it on the bounded background audit lane removes two synchronous
+/// Postgres round-trips from every `Exec` and `StreamExec` RPC.
+pub(crate) fn spawn_exec_access_for_org(
+    state: crate::api::ApiState,
+    credential: Option<codewire_server_core::auth::CredentialContext>,
+    user: codewire_server_core::auth::AuthUser,
+    headers: axum::http::HeaderMap,
+    org_id: String,
+    environment_id: String,
+) {
+    let semaphore = std::sync::Arc::clone(background_audit_semaphore());
+    tokio::spawn(async move {
+        let _permit = semaphore.acquire().await.ok();
+        let guard = open_access_for_org(
+            &state,
+            credential.as_ref(),
+            &user,
+            &headers,
+            &org_id,
+            &environment_id,
+            crate::audit::Surface::Exec,
+        )
+        .await;
+        drop(guard);
+    });
 }
 
 #[cfg(test)]

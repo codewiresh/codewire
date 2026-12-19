@@ -255,15 +255,15 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         let environment = Box::pin(create_environment_core(&self.state, &user, &org_id, body))
             .await
             .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
-        super::audit::record_created_if_needed(
-            &self.state.pool,
-            credential,
-            &user,
-            &org_id,
-            &environment,
+        super::audit::spawn_created_if_needed(
+            self.state.pool.clone(),
+            credential.cloned(),
+            user,
+            org_id,
+            environment.id.clone(),
+            environment.preset_id.clone(),
             audit_done.as_deref(),
-        )
-        .await;
+        );
         connectrpc::Response::ok(proto::CreateEnvironmentResponse {
             environment: Some(
                 proto_environment(

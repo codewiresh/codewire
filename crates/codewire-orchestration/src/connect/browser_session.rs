@@ -483,15 +483,15 @@ async fn create_browser_session_core(
             "browser session sandbox provisioned"
         );
     }
-    super::audit::record_created_if_needed(
-        &state.pool,
-        Some(credential),
-        user,
-        &request.org_id,
-        &environment,
+    super::audit::spawn_created_if_needed(
+        state.pool.clone(),
+        Some(credential.clone()),
+        user.clone(),
+        request.org_id.clone(),
+        environment.id.clone(),
+        environment.preset_id.clone(),
         audit_done.as_deref(),
-    )
-    .await;
+    );
 
     insert_browser_session_row(
         &state.pool,
