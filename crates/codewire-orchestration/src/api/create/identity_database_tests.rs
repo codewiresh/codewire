@@ -85,6 +85,7 @@ async fn fork(db: &TestDatabase, actor: &str, snapshot_id: &str, name: &str) -> 
             standard_runtime: None,
             region: crate::api::regions::DEFAULT_REGION,
             cell_id: crate::api::regions::DEFAULT_CELL_ID,
+            import_spec: None,
         },
     );
     let environment = tokio::time::timeout(std::time::Duration::from_secs(60), create)

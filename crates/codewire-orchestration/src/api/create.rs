@@ -60,6 +60,18 @@ pub(crate) fn hosted_disk_limit_exceeded(field: &str, disk_gib: u64) -> AppError
 
 // ── Shared body types (environment_types.go) ────────────────────────────
 
+/// Raw import specification carried on `CreateEnvironmentRequest` before
+/// effective disk size and isolation tier validation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateImportSpec {
+    pub archive_sha256: String,
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub entry_count: u32,
+    pub include_home: bool,
+    pub source_arch: String,
+}
+
 /// Placement envelope plus the sole canonical workspace configuration.
 #[derive(Debug, Clone, Default)]
 pub struct CreateEnvironmentBody {
@@ -124,6 +136,9 @@ pub struct CreateEnvironmentBody {
     /// Internal-only: when true, inline direct warm create targets a
     /// `preload: "browser"` warm pool (`BrowserSessionService` only, #7566).
     pub prewarm_browser: bool,
+    /// Optional local-to-cloud VM archive import specification
+    /// (`docs/journeys/local-vm-export.md`).
+    pub import_spec: Option<CreateImportSpec>,
 }
 
 /// Mirrors `api.Preset` (the slice the create flow consumes).
@@ -864,6 +879,7 @@ struct InsertEnvironmentParams<'a> {
     standard_runtime: Option<&'a crate::sandbox::template::StandardRuntime>,
     region: &'a str,
     cell_id: &'a str,
+    import_spec: Option<&'a super::environment_import::ValidatedImportSpec>,
 }
 
 impl InsertEnvironmentParams<'_> {
@@ -1563,6 +1579,16 @@ async fn insert_environment_attempt(
             .await?;
         (scan_environment(&row)?, None)
     };
+    if let Some(spec) = p.import_spec {
+        super::environment_import::insert_import_in(
+            &mut transaction,
+            p.org_id,
+            &p.user.user_id,
+            &environment.id,
+            spec,
+        )
+        .await?;
+    }
     if let Some(lease) = org_mutation_lease {
         lease.mark_admitted();
     }
@@ -2071,6 +2097,29 @@ pub(crate) async fn create_environment_core(
                         isolation_tier,
                         &state.sandbox_cfg.volume_snapshot_class,
                     )?;
+                    let validated_import_spec = if let Some(raw_import) = body.import_spec.as_ref()
+                    {
+                        if body.placement_host.is_some() {
+                            return Err(coded(
+                                StatusCode::BAD_REQUEST,
+                                "import_unsupported_placement",
+                                "importing a local VM archive into a placed host is not supported",
+                            ));
+                        }
+                        Some(super::environment_import::validate_import_spec(
+                            &raw_import.archive_sha256,
+                            raw_import.compressed_bytes,
+                            raw_import.uncompressed_bytes,
+                            raw_import.entry_count,
+                            raw_import.include_home,
+                            &raw_import.source_arch,
+                            disk_gib,
+                            isolation_tier,
+                            body.source_snapshot_id.is_some(),
+                        )?)
+                    } else {
+                        None
+                    };
                     let resolved_region = state.regions.resolve_placement(
                         body.region.as_deref(),
                         body.placement_host.as_deref(),
@@ -2088,7 +2137,7 @@ pub(crate) async fn create_environment_core(
                         .as_ref()
                         .and_then(|p| p.sandbox_template_config.clone());
                     let is_local_cell = resolved_region.cell_id == state.local_cell_id.as_str();
-                    let direct_warm = if is_local_cell {
+                    let direct_warm = if is_local_cell && validated_import_spec.is_none() {
                         inline_warm::prepare_direct_warm_insert(
                             state,
                             &body,
@@ -2120,6 +2169,7 @@ pub(crate) async fn create_environment_core(
                             standard_runtime: state.sandbox_cfg.standard_runtime.as_ref(),
                             region: &resolved_region.id,
                             cell_id: &resolved_region.cell_id,
+                            import_spec: validated_import_spec.as_ref(),
                         },
                         direct_warm.as_ref(),
                         Some(org_mutation_lease.as_ref()),
@@ -3102,6 +3152,7 @@ credentials: {profile: user/work}
                 standard_runtime: None,
                 region: crate::api::regions::DEFAULT_REGION,
                 cell_id: crate::api::regions::DEFAULT_CELL_ID,
+                import_spec: None,
             },
         )
         .await
@@ -3948,6 +3999,7 @@ credentials: {profile: user/work}
                     standard_runtime: None,
                     region: crate::api::regions::DEFAULT_REGION,
                     cell_id: crate::api::regions::DEFAULT_CELL_ID,
+                    import_spec: None,
                 },
             )
             .await
@@ -4914,6 +4966,7 @@ credentials: {profile: user/work}
                         standard_runtime: None,
                         region: crate::api::regions::DEFAULT_REGION,
                         cell_id: crate::api::regions::DEFAULT_CELL_ID,
+                        import_spec: None,
                     },
                 )
                 .await
@@ -5059,6 +5112,7 @@ credentials: {profile: user/work}
                 standard_runtime: None,
                 region: crate::api::regions::DEFAULT_REGION,
                 cell_id: crate::api::regions::DEFAULT_CELL_ID,
+                import_spec: None,
             },
             None,
             None,

@@ -316,7 +316,7 @@ pub(crate) fn local_export(
 
 /// The supervisor's canonical spec, verified against its digest.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn saved_local_spec(
+pub(crate) fn saved_local_spec(
     environment: &codewire_local_vmm::control::v1::Environment,
 ) -> anyhow::Result<codewire_project::ProjectSpec> {
     let json = &environment.project_spec_json;

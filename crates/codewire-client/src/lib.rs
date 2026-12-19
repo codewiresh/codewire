@@ -33,7 +33,9 @@ use std::sync::Arc;
 pub use codewire::*;
 
 use codewire_proto::codewire::console::v1::BillingServiceClient;
-use codewire_proto::codewire::v1::{ArtifactServiceClient, MeshPeerServiceClient};
+use codewire_proto::codewire::v1::{
+    ArtifactServiceClient, EnvironmentImportServiceClient, MeshPeerServiceClient,
+};
 
 #[cfg(feature = "desktop-keyring")]
 pub use auth::KeyringCredentialStore;
@@ -52,16 +54,18 @@ pub use codewire_proto::codewire::console::v1::{
     UsageSummary,
 };
 pub use codewire_proto::codewire::v1::{
-    AbortArtifactUploadRequest, AbortArtifactUploadResponse, AckSelfInboxRequest,
-    AckSelfInboxResponse, BeginArtifactUploadRequest, BeginArtifactUploadResponse, CacheOidcRule,
-    CacheOrgConfig, CompleteArtifactUploadRequest, CompleteArtifactUploadResponse,
+    AbortArtifactUploadRequest, AbortArtifactUploadResponse, AbortImportRequest,
+    AbortImportResponse, AckSelfInboxRequest, AckSelfInboxResponse, BeginArtifactUploadRequest,
+    BeginArtifactUploadResponse, CacheOidcRule, CacheOrgConfig, CompleteArtifactUploadRequest,
+    CompleteArtifactUploadResponse, CompleteImportRequest, CompleteImportResponse,
     CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse,
     CreateCacheOidcRuleRequest, CreateCacheOidcRuleResponse, DeleteCacheOidcRuleRequest,
     DeleteCacheOidcRuleResponse, DownloadArtifactVersionRequest, DownloadArtifactVersionResponse,
     EnvironmentBoundSecretsRequest, EnvironmentBoundSecretsResponse,
     EnvironmentCredentialPlaceholder, EnvironmentCredentialPlaceholdersRequest,
-    EnvironmentCredentialPlaceholdersResponse, ExecMeshPeerCommandRequest,
-    ExecMeshPeerCommandResponse, GetCacheConfigRequest, GetCacheConfigResponse,
+    EnvironmentCredentialPlaceholdersResponse, EnvironmentImportSpec, EnvironmentImportState,
+    EnvironmentImportStatus, ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse,
+    GetCacheConfigRequest, GetCacheConfigResponse, GetImportStatusRequest, GetImportStatusResponse,
     GetMeshMessageRequest, GetMeshMessageResponse, GetMeshNetworkPolicyRequest,
     GetMeshNetworkPolicyResponse, HeartbeatLocalMeshPeerRequest, HeartbeatLocalMeshPeerResponse,
     LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse, ListArtifactsRequest,
@@ -79,8 +83,9 @@ pub use codewire_proto::codewire::v1::{
     SendMeshMessageRequest, SendMeshMessageResponse, UpdateArtifactVisibilityRequest,
     UpdateArtifactVisibilityResponse, UpdateCacheConfigRequest, UpdateCacheConfigResponse,
     UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse, UploadArtifactChunkRequest,
-    UploadArtifactChunkResponse, WaitMeshEventsRequest, WaitMeshEventsResponse,
-    complete_local_mesh_peer_task_request, local_mesh_peer_task,
+    UploadArtifactChunkResponse, UploadImportPartRequest, UploadImportPartResponse,
+    WaitMeshEventsRequest, WaitMeshEventsResponse, complete_local_mesh_peer_task_request,
+    local_mesh_peer_task,
 };
 pub use coordinator::{
     COORDINATOR_SETUP_TIMEOUT, CoordinatorPeerSession, Error as CoordinatorError,
@@ -186,6 +191,59 @@ impl CodewireClient {
             self.sdk.transport(),
             self.sdk.config().connect_config()?,
         ))
+    }
+
+    fn environment_import_client(
+        &self,
+    ) -> Result<EnvironmentImportServiceClient<ReqwestConnectTransport>, ClientError> {
+        Ok(EnvironmentImportServiceClient::new(
+            self.sdk.transport(),
+            self.sdk.config().connect_config()?,
+        ))
+    }
+
+    pub async fn get_import_status(
+        &self,
+        request: GetImportStatusRequest,
+    ) -> Result<GetImportStatusResponse, ClientError> {
+        self.environment_import_client()?
+            .get_import_status_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn upload_import_part(
+        &self,
+        request: UploadImportPartRequest,
+    ) -> Result<UploadImportPartResponse, ClientError> {
+        self.environment_import_client()?
+            .upload_import_part_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn complete_import(
+        &self,
+        request: CompleteImportRequest,
+    ) -> Result<CompleteImportResponse, ClientError> {
+        self.environment_import_client()?
+            .complete_import_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn abort_import(
+        &self,
+        request: AbortImportRequest,
+    ) -> Result<AbortImportResponse, ClientError> {
+        self.environment_import_client()?
+            .abort_import_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
     }
 
     pub fn auth(&self) -> AuthClient {

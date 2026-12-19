@@ -625,6 +625,22 @@ pub struct CreateEnvironmentRequest {
     /// Optional managed userspace Tailscale selection to start on boot (#5741, #8033).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<CreateEnvironmentTailscale>,
+    /// Optional local-to-cloud archive import specification
+    /// (`docs/journeys/local-vm-export.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_spec: Option<CreateEnvironmentImportSpec>,
+}
+
+/// Local-to-cloud VM archive import specification attached to
+/// `CreateEnvironmentRequest`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CreateEnvironmentImportSpec {
+    pub archive_sha256: String,
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub entry_count: u32,
+    pub include_home: bool,
+    pub source_arch: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]

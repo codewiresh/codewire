@@ -81,6 +81,16 @@ pub(super) fn create_body(
         )?,
         inline_created_audit: None,
         prewarm_browser: false,
+        import_spec: request.import_spec.into_option().map(|spec| {
+            crate::api::create::CreateImportSpec {
+                archive_sha256: spec.archive_sha256,
+                compressed_bytes: spec.compressed_bytes,
+                uncompressed_bytes: spec.uncompressed_bytes,
+                entry_count: spec.entry_count,
+                include_home: spec.include_home,
+                source_arch: spec.source_arch,
+            }
+        }),
     })
 }
 

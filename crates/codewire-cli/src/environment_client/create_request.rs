@@ -57,6 +57,19 @@ pub(super) fn proto_create_environment_request(
             .as_ref()
             .map(proto_create_tailscale)
             .into(),
+        import_spec: request
+            .import_spec
+            .as_ref()
+            .map(|spec| rpc::EnvironmentImportSpec {
+                archive_sha256: spec.archive_sha256.clone(),
+                compressed_bytes: spec.compressed_bytes,
+                uncompressed_bytes: spec.uncompressed_bytes,
+                entry_count: spec.entry_count,
+                include_home: spec.include_home,
+                source_arch: spec.source_arch.clone(),
+                ..Default::default()
+            })
+            .into(),
         ..Default::default()
     }
 }
@@ -117,6 +130,17 @@ pub(super) fn create_environment_request_from_proto(
             .tailscale
             .into_option()
             .and_then(create_tailscale_from_proto),
+        import_spec: value
+            .import_spec
+            .into_option()
+            .map(|spec| CreateEnvironmentImportSpec {
+                archive_sha256: spec.archive_sha256,
+                compressed_bytes: spec.compressed_bytes,
+                uncompressed_bytes: spec.uncompressed_bytes,
+                entry_count: spec.entry_count,
+                include_home: spec.include_home,
+                source_arch: spec.source_arch,
+            }),
     })
 }
 

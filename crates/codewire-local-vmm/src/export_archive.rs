@@ -13,9 +13,10 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use codewire_vmm_guest_probe::DEFAULT_MAX_EXPORT_UNCOMPRESSED_BYTES;
 use codewire_vmm_guest_probe::{
-    DEFAULT_MAX_EXPORT_UNCOMPRESSED_BYTES, ExportCaptureError, ExportCaptureSummary,
-    FRAME_TAG_ERROR, FRAME_TAG_SUMMARY, FRAME_TAG_TAR_CHUNK, read_frame,
+    ExportCaptureError, ExportCaptureSummary, FRAME_TAG_ERROR, FRAME_TAG_SUMMARY,
+    FRAME_TAG_TAR_CHUNK, read_frame,
 };
 use ruzstd::encoding::{CompressionLevel, FrameCompressor};
 use serde::{Deserialize, Serialize};
@@ -25,8 +26,52 @@ use uuid::Uuid;
 
 use crate::fs_clone::{CloneMode, clone_or_copy};
 
+#[cfg(target_os = "linux")]
+mod capture_linux;
+#[cfg(target_os = "macos")]
+mod capture_macos;
+
+#[cfg(target_os = "linux")]
+pub use capture_linux::capture_local_vm_archive;
+#[cfg(target_os = "macos")]
+pub use capture_macos::capture_local_vm_archive;
+
 /// Default cap on the compressed `tar.zst` archive size (20 GiB).
 pub const DEFAULT_MAX_EXPORT_COMPRESSED_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+/// Directory under `state_root` where staged `.tar.zst` archives, `.json`
+/// manifests, and disposable capture scratch directories live.
+pub fn exports_dir(state_root: &Path) -> PathBuf {
+    state_root.join("exports")
+}
+
+/// Path to a local VM's persistent `state.raw` disk under `state_root`.
+pub fn local_vm_state_disk_path(state_root: &Path, vm_id: Uuid) -> PathBuf {
+    state_root
+        .join("engine")
+        .join("vms")
+        .join(vm_id.to_string())
+        .join("disks")
+        .join("state.raw")
+}
+
+/// Parameters for running a read-only local capture boot and staging its
+/// compressed archive into `exports_dir`.
+#[derive(Debug, Clone)]
+pub struct CaptureLocalVmRequest<'a> {
+    pub state_root: &'a Path,
+    pub artifact_root: &'a Path,
+    pub artifact_lock: &'a Path,
+    pub exports_dir: &'a Path,
+    pub source_state_disk: &'a Path,
+    pub operation_id: Uuid,
+    pub source_environment_id: Uuid,
+    pub source_arch: &'a str,
+    pub include_home: bool,
+    pub exclude_ssh_private_keys: bool,
+    pub max_compressed_bytes: u64,
+    pub max_uncompressed_bytes: u64,
+}
 
 /// Durable manifest written beside `<operation_id>.tar.zst` so an interrupted
 /// upload can resume without re-capturing.
@@ -65,6 +110,12 @@ pub enum ExportArchiveError {
     Capture(#[from] ExportCaptureError),
     #[error("invalid export archive manifest: {0}")]
     InvalidManifest(#[from] serde_json::Error),
+    #[error("local VM runtime artifacts unavailable: {0}")]
+    Artifact(String),
+    #[error("local VM capture runtime failed: {0}")]
+    Runtime(String),
+    #[error("local VM archive capture is not yet supported on this platform")]
+    UnsupportedPlatform,
     #[error("I/O error in export archive builder: {0}")]
     Io(#[from] io::Error),
 }
