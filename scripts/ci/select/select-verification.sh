@@ -2179,6 +2179,7 @@ if [ "$event_selected" = false ]; then
       crates/codewire-orchestration-core/src/confidential_storage.rs|\
       crates/codewire-orchestration-core/src/ram_blob/*|\
       crates/codewire-orchestration-core/src/sandbox/direct_pool/cell_pool_db.rs|\
+      crates/codewire-orchestration-core/src/sleep_lock.rs|\
       crates/codewire-orchestration-worker/src/worker/abandoned_leases.rs|\
       crates/codewire-orchestration/src/api/abandoned_leases.rs|\
       crates/codewire-orchestration/src/api/audit_read.rs|\

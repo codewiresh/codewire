@@ -46,7 +46,7 @@ use codewire_server_core::connect::ConnectAuthLayer;
 use codewire_server_core::http::AppBuilder;
 use codewire_tls::{ServerTlsFiles, TlsIncoming};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{ConnectOptions, Connection as _, PgPool};
+use sqlx::{ConnectOptions, PgPool};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -319,7 +319,8 @@ fn database_pool_options_reproving_after(reprove_after_idle: Duration) -> PgPool
         .before_acquire(move |connection, metadata| {
             Box::pin(async move {
                 // A rejected connection is closed without logging the error.
-                Ok(metadata.idle_for < reprove_after_idle || connection.ping().await.is_ok())
+                Ok(metadata.idle_for < reprove_after_idle
+                    || codewire_server_core::db::is_writable_primary(connection).await)
             })
         })
 }

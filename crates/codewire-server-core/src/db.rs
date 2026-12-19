@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use prometheus::{IntGaugeVec, Opts, register_int_gauge_vec};
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnection, PgPoolOptions};
+use sqlx::postgres::{PgConnection, PgListener, PgNotification, PgPoolOptions};
 
 /// How a service pool proves its connections are live.
 ///
@@ -66,30 +66,145 @@ impl Default for PoolHealth {
 /// as the backup dump, keep their own behaviour.
 const IDLE_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(60);
 
-async fn bound_idle_transactions(
+/// Default per-statement execution timeout for pooled service connections.
+/// Bounds runaway queries and prevents a half-open TCP socket from stalling a
+/// connection indefinitely during a CNPG failover.
+pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Upper bound on `after_connect` primary verification and session setup.
+const CONNECT_INIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on a `before_acquire` primary probe so a dead TCP socket is
+/// evicted promptly instead of hanging for the Linux retransmission window.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Server-side TCP keepalive parameters applied to every pooled session so
+/// Postgres detects dead clients/links within ~60s (30s + 3 * 10s).
+const TCP_KEEPALIVES_IDLE_SECS: u32 = 30;
+const TCP_KEEPALIVES_INTERVAL_SECS: u32 = 10;
+const TCP_KEEPALIVES_COUNT: u32 = 3;
+
+/// Default idle interval before a [`PgListener`] probes its connection to
+/// detect silent TCP blackholes or standby demotion on a CNPG failover.
+pub const LISTENER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Upper bound on a [`PgListener`] heartbeat probe before declaring the
+/// listener connection lost and reconnecting.
+pub const LISTENER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// SQL query returning `true` when the session is attached to a writable
+/// primary (not a hot standby in recovery and not a read-only session).
+const WRITABLE_PRIMARY_QUERY: &str = "SELECT NOT pg_is_in_recovery() \
+    AND current_setting('default_transaction_read_only') <> 'on'";
+
+/// Returns `true` when `connection` responds within [`PROBE_TIMEOUT`] and is
+/// attached to a writable primary. A connection on a demoted standby
+/// (SQLSTATE `25006`) or a blackholed socket returns `false` so the pool
+/// closes and replaces it.
+pub async fn is_writable_primary(connection: &mut PgConnection) -> bool {
+    matches!(
+        tokio::time::timeout(
+            PROBE_TIMEOUT,
+            sqlx::query_scalar::<_, bool>(WRITABLE_PRIMARY_QUERY)
+                .persistent(false)
+                .fetch_one(connection),
+        )
+        .await,
+        Ok(Ok(true))
+    )
+}
+
+/// Waits for the next notification on `listener`, probing the connection every
+/// `heartbeat_interval` of silence with a bounded writable-primary check
+/// (`probe_timeout`).
+///
+/// Returns `Ok(None)` when the connection was lost, the heartbeat probe timed
+/// out or failed, or the backend is no longer a writable primary. Callers
+/// should drop `listener`, reconnect, and resync.
+pub async fn recv_with_heartbeat(
+    listener: &mut PgListener,
+    heartbeat_interval: Duration,
+    probe_timeout: Duration,
+) -> Result<Option<PgNotification>, sqlx::Error> {
+    loop {
+        match tokio::time::timeout(heartbeat_interval, listener.try_recv()).await {
+            Ok(Ok(Some(notification))) => return Ok(Some(notification)),
+            Ok(Ok(None)) => return Ok(None),
+            Ok(Err(error)) => return Err(error),
+            Err(_elapsed) => {
+                // Any notification that arrives while the probe executes is
+                // buffered by sqlx and returned by the next `try_recv()`.
+                let alive = matches!(
+                    tokio::time::timeout(
+                        probe_timeout,
+                        sqlx::query_scalar::<_, bool>(WRITABLE_PRIMARY_QUERY)
+                            .persistent(false)
+                            .fetch_one(&mut *listener),
+                    )
+                    .await,
+                    Ok(Ok(true))
+                );
+                if !alive {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+async fn configure_primary_connection(
     connection: &mut PgConnection,
-    timeout: Duration,
+    idle_transaction_timeout: Duration,
+    statement_timeout: Duration,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SET idle_in_transaction_session_timeout = '{}ms'",
-        timeout.as_millis()
-    )))
-    .execute(connection)
-    .await?;
-    Ok(())
+    tokio::time::timeout(CONNECT_INIT_TIMEOUT, async {
+        let writable_primary: bool = sqlx::query_scalar(WRITABLE_PRIMARY_QUERY)
+            .persistent(false)
+            .fetch_one(&mut *connection)
+            .await?;
+        if !writable_primary {
+            return Err(sqlx::Error::Protocol(
+                "refusing read-only or standby PostgreSQL connection".into(),
+            ));
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET idle_in_transaction_session_timeout = '{}ms'; \
+             SET statement_timeout = '{}ms'; \
+             SET tcp_keepalives_idle = {TCP_KEEPALIVES_IDLE_SECS}; \
+             SET tcp_keepalives_interval = {TCP_KEEPALIVES_INTERVAL_SECS}; \
+             SET tcp_keepalives_count = {TCP_KEEPALIVES_COUNT};",
+            idle_transaction_timeout.as_millis(),
+            statement_timeout.as_millis(),
+        )))
+        .execute(&mut *connection)
+        .await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| {
+        sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "PostgreSQL connection initialization timed out",
+        ))
+    })?
 }
 
-/// `PgPoolOptions` for every long-running service pool: Postgres ends a
-/// transaction left idle for `IDLE_TRANSACTION_TIMEOUT`.
+/// `PgPoolOptions` for every long-running service pool: rejects read-only /
+/// standby backends on connect and bounds idle transactions, statement
+/// execution time, and TCP keepalives.
 pub fn checked_pool_options() -> PgPoolOptions {
-    checked_pool_options_bounding(IDLE_TRANSACTION_TIMEOUT)
+    checked_pool_options_with_timeouts(IDLE_TRANSACTION_TIMEOUT, STATEMENT_TIMEOUT)
 }
 
-fn checked_pool_options_bounding(idle_transaction_timeout: Duration) -> PgPoolOptions {
+fn checked_pool_options_with_timeouts(
+    idle_transaction_timeout: Duration,
+    statement_timeout: Duration,
+) -> PgPoolOptions {
     PgPoolOptions::new().after_connect(move |connection, _| {
-        Box::pin(bound_idle_transactions(
+        Box::pin(configure_primary_connection(
             connection,
             idle_transaction_timeout,
+            statement_timeout,
         ))
     })
 }
@@ -169,8 +284,7 @@ pub fn pool_options(health: PoolHealth) -> PgPoolOptions {
             Box::pin(async move {
                 // A rejected connection is closed and replaced; the error is
                 // not logged, as sqlx's own liveness check does not log it.
-                Ok(metadata.idle_for < reprove_after_idle
-                    || sqlx::Connection::ping(connection).await.is_ok())
+                Ok(metadata.idle_for < reprove_after_idle || is_writable_primary(connection).await)
             })
         })
 }
@@ -778,8 +892,11 @@ mod tests {
         #[ignore = "requires TEST_DATABASE_URL"]
         async fn an_idle_transaction_past_the_bound_is_ended() -> Result<()> {
             let mut admin = PgConnection::connect_with(&database_options()?).await?;
-            let pool =
-                one_connection_pool(checked_pool_options_bounding(Duration::from_secs(1))).await?;
+            let pool = one_connection_pool(checked_pool_options_with_timeouts(
+                Duration::from_secs(1),
+                STATEMENT_TIMEOUT,
+            ))
+            .await?;
             let backend = database_backend(&pool).await?;
             let table = format!("pool_idle_transaction_{backend}");
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -821,6 +938,285 @@ mod tests {
                 .await?;
             pool.close().await;
             admin.close().await?;
+            Ok(())
+        }
+
+        /// A loopback TCP proxy with an instant blackhole switch that drops
+        /// all forwarding without sending FIN/RST, simulating an abrupt CNPG
+        /// primary node crash.
+        async fn blackhole_link(
+            upstream: std::net::SocketAddr,
+            blackhole: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> Result<std::net::SocketAddr> {
+            use std::sync::atomic::Ordering;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            tokio::spawn(async move {
+                while let Ok((client, _)) = listener.accept().await {
+                    let Ok(server) = TcpStream::connect(upstream).await else {
+                        continue;
+                    };
+                    let (mut client_read, mut client_write) = client.into_split();
+                    let (mut server_read, mut server_write) = server.into_split();
+                    let blackhole_c2s = std::sync::Arc::clone(&blackhole);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 16 * 1024];
+                        while let Ok(read) = client_read.read(&mut buf).await {
+                            if read == 0 {
+                                break;
+                            }
+                            if blackhole_c2s.load(Ordering::Relaxed) {
+                                // Keep the socket open without forwarding.
+                                std::future::pending::<()>().await;
+                            }
+                            if server_write.write_all(&buf[..read]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let blackhole_s2c = std::sync::Arc::clone(&blackhole);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 16 * 1024];
+                        while let Ok(read) = server_read.read(&mut buf).await {
+                            if read == 0 {
+                                break;
+                            }
+                            if blackhole_s2c.load(Ordering::Relaxed) {
+                                std::future::pending::<()>().await;
+                            }
+                            if client_write.write_all(&buf[..read]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            Ok(address)
+        }
+
+        /// `after_connect` rejects read-only / standby connections so a CNPG
+        /// switchover never poisons `PgPool` with SQLSTATE `25006` sessions.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "requires TEST_DATABASE_URL"]
+        async fn checked_pool_rejects_read_only_connections() -> Result<()> {
+            let options = database_options()?.options([("default_transaction_read_only", "on")]);
+            let result = checked_pool_options()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect_with(options)
+                .await;
+            ensure!(
+                result.is_err(),
+                "checked_pool_options must reject read-only/standby connections"
+            );
+            Ok(())
+        }
+
+        /// `before_acquire` evicts a pooled connection that became read-only
+        /// and replaces it with a fresh writable primary connection.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "requires TEST_DATABASE_URL"]
+        async fn before_acquire_evicts_read_only_connection() -> Result<()> {
+            let pool = pool_options(PoolHealth {
+                reprove_after_idle: Duration::ZERO,
+            })
+            .max_connections(1)
+            .connect_with(database_options()?)
+            .await?;
+            let poisoned_pid: i32 = {
+                let mut conn = pool.acquire().await?;
+                let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *conn)
+                    .await?;
+                sqlx::query("SET default_transaction_read_only = on")
+                    .execute(&mut *conn)
+                    .await?;
+                pid
+            };
+            database_connection_released(&pool).await?;
+
+            let mut fresh = pool.acquire().await?;
+            let fresh_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *fresh)
+                .await?;
+            let ro: String = sqlx::query_scalar("SHOW default_transaction_read_only")
+                .fetch_one(&mut *fresh)
+                .await?;
+            ensure!(
+                fresh_pid != poisoned_pid && ro == "off",
+                "expected read-only connection {poisoned_pid} to be evicted, got {fresh_pid} (ro={ro})"
+            );
+            drop(fresh);
+            pool.close().await;
+            Ok(())
+        }
+
+        /// Every service pool bounds `statement_timeout` and server-side TCP
+        /// keepalives, and Postgres cancels statements that exceed the bound.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "requires TEST_DATABASE_URL"]
+        async fn service_connections_bound_statement_timeout_and_keepalives() -> Result<()> {
+            for options in [pool_options(PoolHealth::default()), checked_pool_options()] {
+                let pool = one_connection_pool(options).await?;
+                let statement_timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+                    .fetch_one(&pool)
+                    .await?;
+                let keepalives_idle: String = sqlx::query_scalar("SHOW tcp_keepalives_idle")
+                    .fetch_one(&pool)
+                    .await?;
+                let keepalives_interval: String =
+                    sqlx::query_scalar("SHOW tcp_keepalives_interval")
+                        .fetch_one(&pool)
+                        .await?;
+                let keepalives_count: String = sqlx::query_scalar("SHOW tcp_keepalives_count")
+                    .fetch_one(&pool)
+                    .await?;
+                ensure!(
+                    statement_timeout == "30s",
+                    "statement_timeout is {statement_timeout}"
+                );
+                ensure!(
+                    keepalives_idle == "30"
+                        && keepalives_interval == "10"
+                        && keepalives_count == "3",
+                    "keepalives are idle={keepalives_idle} interval={keepalives_interval} count={keepalives_count}"
+                );
+                pool.close().await;
+            }
+
+            let tight_pool = one_connection_pool(checked_pool_options_with_timeouts(
+                IDLE_TRANSACTION_TIMEOUT,
+                Duration::from_millis(200),
+            ))
+            .await?;
+            let started = Instant::now();
+            let err = sqlx::query("SELECT pg_sleep(2)")
+                .execute(&tight_pool)
+                .await
+                .expect_err("statement past statement_timeout must be canceled");
+            ensure!(
+                started.elapsed() < Duration::from_secs(2),
+                "statement_timeout took too long: {:?}",
+                started.elapsed()
+            );
+            let sqlstate = err
+                .as_database_error()
+                .and_then(|db_err| db_err.code())
+                .map(|code| code.into_owned());
+            ensure!(
+                sqlstate.as_deref() == Some("57014"),
+                "expected query_canceled (57014), got {sqlstate:?} ({err})"
+            );
+            tight_pool.close().await;
+            Ok(())
+        }
+
+        /// `recv_with_heartbeat` delivers notifications across idle heartbeat
+        /// probes and returns `Ok(None)` promptly when the TCP link is
+        /// blackholed without FIN/RST.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "requires TEST_DATABASE_URL"]
+        async fn listener_heartbeat_detects_blackholed_connection() -> Result<()> {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let base_options = database_options()?;
+            let upstream =
+                tokio::net::lookup_host((base_options.get_host(), base_options.get_port()))
+                    .await?
+                    .next()
+                    .context("database address")?;
+            let blackhole = Arc::new(AtomicBool::new(false));
+            let proxy_addr = blackhole_link(upstream, Arc::clone(&blackhole)).await?;
+            let proxy_options = base_options
+                .clone()
+                .host(&proxy_addr.ip().to_string())
+                .port(proxy_addr.port())
+                .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+
+            let listener_pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(proxy_options)
+                .await?;
+            let mut notifier = PgConnection::connect_with(&base_options).await?;
+
+            let mut listener = PgListener::connect_with(&listener_pool).await?;
+            listener.eager_reconnect(false);
+            let channel = "codewire_heartbeat_blackhole_test";
+            listener.listen(channel).await?;
+
+            // Let at least one idle heartbeat probe succeed, then send a
+            // notification and verify it is still delivered.
+            let notify_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                sqlx::query("SELECT pg_notify($1, 'alive')")
+                    .bind(channel)
+                    .execute(&mut notifier)
+                    .await?;
+                Ok::<_, sqlx::Error>(notifier)
+            });
+            let notice = recv_with_heartbeat(
+                &mut listener,
+                Duration::from_millis(100),
+                Duration::from_millis(500),
+            )
+            .await?
+            .context("expected live notification after idle heartbeat")?;
+            ensure!(notice.payload() == "alive", "unexpected payload");
+            let notifier = notify_task.await??;
+
+            // Blackhole the socket (no FIN/RST) and verify heartbeat detects it.
+            blackhole.store(true, Ordering::Relaxed);
+            let started = Instant::now();
+            let lost = recv_with_heartbeat(
+                &mut listener,
+                Duration::from_millis(100),
+                Duration::from_millis(200),
+            )
+            .await?;
+            ensure!(
+                lost.is_none(),
+                "expected Ok(None) on blackholed listener connection"
+            );
+            ensure!(
+                started.elapsed() < Duration::from_secs(2),
+                "blackhole detection took too long: {:?}",
+                started.elapsed()
+            );
+
+            notifier.close().await?;
+            Ok(())
+        }
+
+        /// `recv_with_heartbeat` returns `Ok(None)` when the listener session
+        /// becomes read-only (demoted standby).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "requires TEST_DATABASE_URL"]
+        async fn listener_heartbeat_detects_read_only_demotion() -> Result<()> {
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(database_options()?)
+                .await?;
+            let mut listener = PgListener::connect_with(&pool).await?;
+            listener.eager_reconnect(false);
+            listener.listen("codewire_heartbeat_ro_test").await?;
+            sqlx::query("SET default_transaction_read_only = on")
+                .execute(&mut listener)
+                .await?;
+
+            let lost = recv_with_heartbeat(
+                &mut listener,
+                Duration::from_millis(50),
+                Duration::from_millis(500),
+            )
+            .await?;
+            ensure!(
+                lost.is_none(),
+                "expected Ok(None) when listener session is read-only"
+            );
+            drop(listener);
+            pool.close().await;
             Ok(())
         }
     }

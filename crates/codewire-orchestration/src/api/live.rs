@@ -383,6 +383,7 @@ pub fn spawn_live_listener(
 
 async fn listen(pool: &PgPool, notifications: &LiveNotifications) -> anyhow::Result<()> {
     let mut listener = PgListener::connect_with(pool).await?;
+    listener.eager_reconnect(false);
     listener
         .listen_all([
             ENVIRONMENT_CHANGES_CHANNEL,
@@ -396,9 +397,16 @@ async fn listen(pool: &PgPool, notifications: &LiveNotifications) -> anyhow::Res
         .await?;
     notifications.resync();
     loop {
-        // `None` is a lost connection. Reconnect here rather than inside
-        // sqlx, so the resync above always follows the new subscription.
-        let Some(notice) = listener.try_recv().await? else {
+        // `None` is a lost connection, failed/timed-out heartbeat probe, or
+        // demoted standby. Reconnect here rather than inside sqlx, so the
+        // resync above always follows the new subscription.
+        let Some(notice) = codewire_server_core::db::recv_with_heartbeat(
+            &mut listener,
+            codewire_server_core::db::LISTENER_HEARTBEAT_INTERVAL,
+            codewire_server_core::db::LISTENER_PROBE_TIMEOUT,
+        )
+        .await?
+        else {
             anyhow::bail!("live change listener connection lost");
         };
         notifications.notify(notice.channel(), notice.payload());

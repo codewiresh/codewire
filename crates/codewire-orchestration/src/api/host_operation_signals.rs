@@ -78,12 +78,20 @@ pub fn spawn_host_operation_listener(
 
 async fn listen(pool: &PgPool, signals: &HostOperationSignals) -> anyhow::Result<()> {
     let mut listener = PgListener::connect_with(pool).await?;
+    listener.eager_reconnect(false);
     listener.listen(OPERATION_CHANNEL).await?;
     signals.resync();
     loop {
-        // `None` is a lost connection: reconnect here, so the resync above
-        // always follows the new subscription.
-        let Some(notification) = listener.try_recv().await? else {
+        // `None` is a lost connection, failed/timed-out heartbeat probe, or
+        // demoted standby: reconnect here, so the resync above always follows
+        // the new subscription.
+        let Some(notification) = codewire_server_core::db::recv_with_heartbeat(
+            &mut listener,
+            codewire_server_core::db::LISTENER_HEARTBEAT_INTERVAL,
+            codewire_server_core::db::LISTENER_PROBE_TIMEOUT,
+        )
+        .await?
+        else {
             anyhow::bail!("host operation listener connection lost");
         };
         signals.notify(notification.payload());

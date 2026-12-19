@@ -157,12 +157,20 @@ pub fn spawn_environment_log_listener(
 
 async fn listen(pool: &PgPool, notifications: &EnvironmentLogNotifications) -> anyhow::Result<()> {
     let mut listener = PgListener::connect_with(pool).await?;
+    listener.eager_reconnect(false);
     listener.listen(ENVIRONMENT_LOGS_CHANNEL).await?;
     notifications.resync();
     loop {
-        // `None` is a lost connection. Reconnect here rather than inside
-        // sqlx, so the resync above always follows the new subscription.
-        let Some(notification) = listener.try_recv().await? else {
+        // `None` is a lost connection, failed/timed-out heartbeat probe, or
+        // demoted standby. Reconnect here rather than inside sqlx, so the
+        // resync above always follows the new subscription.
+        let Some(notification) = codewire_server_core::db::recv_with_heartbeat(
+            &mut listener,
+            codewire_server_core::db::LISTENER_HEARTBEAT_INTERVAL,
+            codewire_server_core::db::LISTENER_PROBE_TIMEOUT,
+        )
+        .await?
+        else {
             anyhow::bail!("environment log listener connection lost");
         };
         notifications.notify(notification.payload());

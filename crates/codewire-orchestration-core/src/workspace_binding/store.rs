@@ -2000,11 +2000,20 @@ async fn listen(
     interception: &InterceptionNotifications,
 ) -> anyhow::Result<()> {
     let mut listener = PgListener::connect_with(pool).await?;
+    listener.eager_reconnect(false);
     listener.listen(WORKSPACE_BINDINGS_CHANNEL).await?;
     listener.listen(WORKSPACE_HOST_KEYS_CHANNEL).await?;
     listener.listen(WORKSPACE_INTERCEPTION_CHANNEL).await?;
     loop {
-        let notification = listener.recv().await?;
+        let Some(notification) = codewire_server_core::db::recv_with_heartbeat(
+            &mut listener,
+            codewire_server_core::db::LISTENER_HEARTBEAT_INTERVAL,
+            codewire_server_core::db::LISTENER_PROBE_TIMEOUT,
+        )
+        .await?
+        else {
+            anyhow::bail!("workspace binding notification listener connection lost");
+        };
         let payload = notification.payload();
         if super::authorize::canonical_uid(payload) {
             match notification.channel() {

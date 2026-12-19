@@ -89,9 +89,16 @@ pub fn spawn_environment_wake_listener(pool: PgPool) -> tokio::task::JoinHandle<
 
 async fn listen(pool: &PgPool, queue: &mpsc::Sender<String>) -> anyhow::Result<()> {
     let mut listener = PgListener::connect_with(pool).await?;
+    listener.eager_reconnect(false);
     listener.listen(CHANNEL).await?;
     loop {
-        let Some(notification) = listener.try_recv().await? else {
+        let Some(notification) = codewire_server_core::db::recv_with_heartbeat(
+            &mut listener,
+            codewire_server_core::db::LISTENER_HEARTBEAT_INTERVAL,
+            codewire_server_core::db::LISTENER_PROBE_TIMEOUT,
+        )
+        .await?
+        else {
             anyhow::bail!("environment wake listener connection lost");
         };
         enqueue(queue, notification.payload());

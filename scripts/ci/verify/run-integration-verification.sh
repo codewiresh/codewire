@@ -1165,6 +1165,12 @@ database_lane_orchestration_workspaces() {
   counted_suite "server-core pool health matrix" server-core-pool-health \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test -p codewire-server-core --lib db:: -- --ignored --nocapture --test-threads=1
+
+  counted_suite "environment sleep guard idle-timeout retention" environment-sleep-guard \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration-core --lib \
+      'sleep_lock::tests::database::' \
+      -- --ignored --nocapture --test-threads=1
 }
 
 # Split from orchestration-workspaces (codewire#5311): as one lane its 41 suites
