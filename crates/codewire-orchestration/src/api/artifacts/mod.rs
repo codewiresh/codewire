@@ -28,6 +28,7 @@ use sqlx::{PgPool, Row};
 use crate::api::ApiState;
 use crate::api::environment_daemon::environment_daemon_bridge_client_core;
 use crate::api::organizations::resolve_create_organization;
+use crate::worker::loops::Leadership;
 
 use self::classify::{
     ArtifactRenderKind, ArtifactVisibility, DEFAULT_ORG_QUOTA_BYTES, MAX_ARTIFACT_BYTES,
@@ -1080,8 +1081,12 @@ pub async fn send_to_sandbox_core(
     })
 }
 
-/// Aborts `uploading` rows older than `max_age_seconds` and removes their
-/// orphaned staged objects from object storage.
+/// Aborts `uploading` rows older than `max_age_seconds` after all of their
+/// staged objects have been removed from object storage.
+///
+/// If any `delete_object` call fails (e.g. during an R2 outage), the row is
+/// left in `'uploading'` so a later sweep retries once object storage recovers
+/// instead of permanently orphaning blobs in R2.
 pub async fn cleanup_stale_uploads_core(
     pool: &PgPool,
     store: &Arc<dyn ArtifactStore>,
@@ -1092,6 +1097,7 @@ pub async fn cleanup_stale_uploads_core(
            FROM artifact_versions
            WHERE state = 'uploading'
              AND created_at < NOW() - make_interval(secs => $1)
+           ORDER BY created_at ASC
            LIMIT 200"#,
     )
     .bind(max_age_seconds as f64)
@@ -1108,12 +1114,32 @@ pub async fn cleanup_stale_uploads_core(
         let size_bytes: i64 = row.try_get("size_bytes").map_err(AppError::from)?;
         let object_key: String = row.try_get("object_key").map_err(AppError::from)?;
         let part_count = (size_bytes.max(0) as usize).div_ceil(MAX_CHUNK_BYTES);
+        let mut all_deleted = true;
         for idx in 0..part_count {
-            let _ = store
-                .delete_object(&part_object_key(&object_key, idx))
-                .await;
+            let part_key = part_object_key(&object_key, idx);
+            if let Err(error) = store.delete_object(&part_key).await {
+                tracing::warn!(
+                    version_id = %id,
+                    object_key = %part_key,
+                    error = %error,
+                    "artifacts: failed to delete stale upload part; deferring abort"
+                );
+                all_deleted = false;
+                break;
+            }
         }
-        let _ = store.delete_object(&object_key).await;
+        if all_deleted && let Err(error) = store.delete_object(&object_key).await {
+            tracing::warn!(
+                version_id = %id,
+                object_key = %object_key,
+                error = %error,
+                "artifacts: failed to delete stale upload object; deferring abort"
+            );
+            all_deleted = false;
+        }
+        if !all_deleted {
+            continue;
+        }
         let updated = sqlx::query(
             "UPDATE artifact_versions SET state = 'aborted' WHERE id = $1 AND state = 'uploading'",
         )
@@ -1129,6 +1155,24 @@ pub async fn cleanup_stale_uploads_core(
         }
     }
     Ok(cleaned)
+}
+
+/// Runs one stale-upload sweep pass only while this replica holds leadership.
+///
+/// Returns `Ok(None)` when another replica leads (or leadership has stepped
+/// down), and `Ok(Some(cleaned))` after a leader-owned sweep finishes.
+pub async fn cleanup_stale_uploads_if_leader(
+    pool: &PgPool,
+    store: &Arc<dyn ArtifactStore>,
+    leadership: &Arc<Leadership>,
+    max_age_seconds: i64,
+) -> AppResult<Option<usize>> {
+    let Some(_pass) = leadership.pass() else {
+        return Ok(None);
+    };
+    cleanup_stale_uploads_core(pool, store, max_age_seconds)
+        .await
+        .map(Some)
 }
 
 async fn load_artifact_summary(

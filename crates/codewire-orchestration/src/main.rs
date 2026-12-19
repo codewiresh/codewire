@@ -1079,26 +1079,35 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         .preview_upstream
         .spawn_target_cache_invalidation(&api_state.live);
 
-    if let Some(store) = artifact_store {
+    // Leader-gated artifacts stale-upload GC: only the elected leader sweeps
+    // incomplete uploads so concurrent replicas never race R2 deletes or DB
+    // state transitions, and draining waits for any active pass via `LeaderPass`.
+    if let (Some(store), Some(leadership)) = (artifact_store, leadership.clone()) {
         let sweep_pool = pool.clone();
+        let drain_token = drain.begun();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                interval.tick().await;
-                match codewire_orchestration::api::artifacts::cleanup_stale_uploads_core(
-                    &sweep_pool,
-                    &store,
-                    3600,
-                )
-                .await
-                {
-                    Ok(0) => {}
-                    Ok(cleaned) => {
-                        tracing::info!(cleaned, "artifacts: cleaned stale incomplete uploads");
-                    }
-                    Err(error) => {
-                        tracing::warn!(error = ?error, "artifacts: stale upload sweep failed");
+                tokio::select! {
+                    _ = drain_token.cancelled() => break,
+                    _ = interval.tick() => {
+                        match codewire_orchestration::api::artifacts::cleanup_stale_uploads_if_leader(
+                            &sweep_pool,
+                            &store,
+                            &leadership,
+                            3600,
+                        )
+                        .await
+                        {
+                            Ok(None) | Ok(Some(0)) => {}
+                            Ok(Some(cleaned)) => {
+                                tracing::info!(cleaned, "artifacts: cleaned stale incomplete uploads");
+                            }
+                            Err(error) => {
+                                tracing::warn!(error = ?error, "artifacts: stale upload sweep failed");
+                            }
+                        }
                     }
                 }
             }

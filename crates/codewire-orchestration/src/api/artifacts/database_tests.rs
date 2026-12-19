@@ -1,18 +1,21 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
+use async_trait::async_trait;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::sandbox_api_token::{SandboxCapabilities, SandboxPrincipal};
 
 use super::classify::ArtifactVisibility;
-use super::storage::{ArtifactStore, InMemoryArtifactStore};
+use super::storage::{ArtifactStore, InMemoryArtifactStore, StorageError};
 use super::{
     BeginUploadInput, PublishCaller, begin_upload_core, cleanup_stale_uploads_core,
-    complete_upload_core, download_version_core, get_version_core, hex_sha256, list_artifacts_core,
-    update_visibility_core, upload_chunk_core,
+    cleanup_stale_uploads_if_leader, complete_upload_core, download_version_core, get_version_core,
+    hex_sha256, list_artifacts_core, part_object_key, update_visibility_core, upload_chunk_core,
 };
 use crate::api::admin::set_organization_artifacts_core;
 use crate::test_database_support::TestDatabase;
+use crate::worker::loops::Leadership;
 
 fn auth_user(user_id: &str) -> AuthUser {
     AuthUser {
@@ -326,6 +329,240 @@ async fn artifacts_org_gate_versioning_sharing_disable_reenable_and_interrupted_
         )
         .await?;
         ensure!(v4 == 4);
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[derive(Default)]
+struct FaultyDeleteArtifactStore {
+    inner: InMemoryArtifactStore,
+    failing_deletes: Mutex<HashSet<String>>,
+}
+
+impl FaultyDeleteArtifactStore {
+    fn fail_delete(&self, key: &str) {
+        self.failing_deletes.lock().unwrap().insert(key.to_owned());
+    }
+
+    fn clear_fail_delete(&self, key: &str) {
+        self.failing_deletes.lock().unwrap().remove(key);
+    }
+}
+
+#[async_trait]
+impl ArtifactStore for FaultyDeleteArtifactStore {
+    async fn put_object(&self, key: &str, body: Vec<u8>) -> Result<(), StorageError> {
+        self.inner.put_object(key, body).await
+    }
+
+    async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.get_object(key).await
+    }
+
+    async fn delete_object(&self, key: &str) -> Result<(), StorageError> {
+        if self.failing_deletes.lock().unwrap().contains(key) {
+            return Err(StorageError::Backend(format!(
+                "simulated R2 delete outage for {key}"
+            )));
+        }
+        self.inner.delete_object(key).await
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn stale_upload_gc_defers_abort_on_r2_delete_failure_and_requires_leadership() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        let faulty = Arc::new(FaultyDeleteArtifactStore::default());
+        let store: Arc<dyn ArtifactStore> = faulty.clone();
+
+        let org_id = "org-art-gc";
+        let admin = "user-art-gc-admin";
+        let creator = "user-art-gc-creator";
+
+        for (id, email) in [
+            (admin, "art-gc-admin@example.test"),
+            (creator, "art-gc-creator@example.test"),
+        ] {
+            sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+                .bind(id)
+                .bind(email)
+                .execute(pool)
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, 'Art GC', 'art-gc', $2)",
+        )
+        .bind(org_id)
+        .bind(admin)
+        .execute(pool)
+        .await?;
+        add_org_member(pool, org_id, admin, "owner").await?;
+        add_org_member(pool, org_id, creator, "member").await?;
+        set_organization_artifacts_core(pool, admin, org_id, true)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let caller = PublishCaller::User(auth_user(creator));
+
+        // 1. Stale upload whose part delete fails during an R2 outage.
+        let part_fail = begin_upload_core(
+            pool,
+            Some(&store),
+            &caller,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: String::new(),
+                filename: "part-fail.txt".into(),
+                title: "Part fail".into(),
+                expected_size_bytes: 16,
+                publisher_label: "Test".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        upload_chunk_core(
+            pool,
+            Some(&store),
+            &caller,
+            &part_fail.upload_id,
+            0,
+            b"part-fail-bytes!".to_vec(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        // 2. Stale upload whose final object delete fails during an R2 outage.
+        let final_fail = begin_upload_core(
+            pool,
+            Some(&store),
+            &caller,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: String::new(),
+                filename: "final-fail.txt".into(),
+                title: "Final fail".into(),
+                expected_size_bytes: 16,
+                publisher_label: "Test".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        upload_chunk_core(
+            pool,
+            Some(&store),
+            &caller,
+            &final_fail.upload_id,
+            0,
+            b"final-fail-byte!".to_vec(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        // 3. Healthy stale upload in the same batch (must still be cleaned).
+        let healthy = begin_upload_core(
+            pool,
+            Some(&store),
+            &caller,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: String::new(),
+                filename: "healthy.txt".into(),
+                title: "Healthy".into(),
+                expected_size_bytes: 16,
+                publisher_label: "Test".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        upload_chunk_core(
+            pool,
+            Some(&store),
+            &caller,
+            &healthy.upload_id,
+            0,
+            b"healthy-upload!!".to_vec(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let part_fail_key: String =
+            sqlx::query_scalar("SELECT object_key FROM artifact_versions WHERE id = $1")
+                .bind(&part_fail.upload_id)
+                .fetch_one(pool)
+                .await?;
+        let final_fail_key: String =
+            sqlx::query_scalar("SELECT object_key FROM artifact_versions WHERE id = $1")
+                .bind(&final_fail.upload_id)
+                .fetch_one(pool)
+                .await?;
+        let healthy_key: String =
+            sqlx::query_scalar("SELECT object_key FROM artifact_versions WHERE id = $1")
+                .bind(&healthy.upload_id)
+                .fetch_one(pool)
+                .await?;
+
+        // Non-leader replica must not sweep anything or touch R2.
+        let non_leader = Arc::new(Leadership::default());
+        let skipped = cleanup_stale_uploads_if_leader(pool, &store, &non_leader, -1)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(skipped.is_none());
+        ensure!(faulty.inner.contains(&part_object_key(&healthy_key, 0)));
+
+        // Inject R2 delete errors: part 0 on upload 1, final object on upload 2.
+        let part_fail_part0 = part_object_key(&part_fail_key, 0);
+        faulty.fail_delete(&part_fail_part0);
+        faulty.fail_delete(&final_fail_key);
+
+        let cleaned = cleanup_stale_uploads_core(pool, &store, -1)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(cleaned == 1, "only healthy upload should be aborted, got {cleaned}");
+
+        // Healthy upload is aborted and its part removed; failing uploads remain 'uploading'.
+        for (id, expected_state) in [
+            (&part_fail.upload_id, "uploading"),
+            (&final_fail.upload_id, "uploading"),
+            (&healthy.upload_id, "aborted"),
+        ] {
+            let state: String =
+                sqlx::query_scalar("SELECT state FROM artifact_versions WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await?;
+            ensure!(
+                state == expected_state,
+                "upload {id}: expected state {expected_state}, got {state}"
+            );
+        }
+        ensure!(faulty.inner.contains(&part_fail_part0));
+        ensure!(!faulty.inner.contains(&part_object_key(&healthy_key, 0)));
+
+        // Once R2 recovers, the next sweep deletes remaining objects and aborts both rows.
+        faulty.clear_fail_delete(&part_fail_part0);
+        faulty.clear_fail_delete(&final_fail_key);
+        let recovered = cleanup_stale_uploads_core(pool, &store, -1)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(recovered == 2, "expected 2 recovered uploads, got {recovered}");
+        for id in [&part_fail.upload_id, &final_fail.upload_id] {
+            let state: String =
+                sqlx::query_scalar("SELECT state FROM artifact_versions WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await?;
+            ensure!(state == "aborted");
+        }
+        ensure!(faulty.inner.is_empty());
 
         Ok(())
     }

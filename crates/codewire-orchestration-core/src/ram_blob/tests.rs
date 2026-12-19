@@ -199,14 +199,47 @@ async fn openbao_transit_wrapper_binds_context_on_wrap_and_unwrap() {
 #[derive(Default)]
 struct SpyDeleter {
     deleted: Mutex<Vec<String>>,
+    failing_keys: Mutex<std::collections::HashSet<String>>,
+}
+
+impl SpyDeleter {
+    fn fail_key(&self, object_key: &str) {
+        self.failing_keys
+            .lock()
+            .unwrap()
+            .insert(object_key.to_owned());
+    }
+
+    fn clear_failing_key(&self, object_key: &str) {
+        self.failing_keys.lock().unwrap().remove(object_key);
+    }
 }
 
 #[async_trait]
 impl RamBlobObjectDeleter for SpyDeleter {
     async fn delete_object(&self, object_key: &str) -> Result<(), RamBlobStoreError> {
+        if self.failing_keys.lock().unwrap().contains(object_key) {
+            return Err(RamBlobStoreError::StorageBackend(format!(
+                "simulated R2 delete failure for {object_key}"
+            )));
+        }
         self.deleted.lock().unwrap().push(object_key.to_owned());
         Ok(())
     }
+}
+
+#[test]
+fn gc_backoff_secs_doubles_and_caps_at_one_hour() {
+    assert_eq!(gc_backoff_secs(0), 30);
+    assert_eq!(gc_backoff_secs(-5), 30);
+    assert_eq!(gc_backoff_secs(1), 30);
+    assert_eq!(gc_backoff_secs(2), 60);
+    assert_eq!(gc_backoff_secs(3), 120);
+    assert_eq!(gc_backoff_secs(4), 240);
+    assert_eq!(gc_backoff_secs(7), 1920);
+    assert_eq!(gc_backoff_secs(8), 3600);
+    assert_eq!(gc_backoff_secs(20), 3600);
+    assert_eq!(gc_backoff_secs(i32::MAX), 3600);
 }
 
 #[tokio::test]
@@ -352,6 +385,155 @@ async fn orphan_blob_gc_sweeps_expired_deleting_and_missing_env_blobs() -> anyho
             .fetch_one(pool)
             .await?;
         assert_eq!(remaining, 2);
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn sweep_orphan_ram_blobs_backs_off_failing_blob_without_head_of_line_stall()
+-> anyhow::Result<()> {
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        let now = chrono::Utc::now();
+
+        // Insert an older failing blob and a newer healthy blob, both orphaned
+        // (no environment row). With limit = 1, a failing blob without backoff
+        // would permanently head-of-line stall sweeping the newer blob.
+        let failing_key = RamBlobObjectKey::new("org-hol", "env-gone", Uuid::new_v4(), 1)?;
+        let failing_id = register_ram_blob_upload(
+            pool,
+            &failing_key,
+            "vault:v1:fail",
+            now + chrono::Duration::minutes(10),
+        )
+        .await?;
+        assert!(mark_ram_blob_ready(pool, failing_id, 4096, 4000).await?);
+        sqlx::query(
+            "UPDATE checkpoint_ram_blobs SET created_at = now() - interval '10 minutes' WHERE id = $1",
+        )
+        .bind(failing_id)
+        .execute(pool)
+        .await?;
+
+        let healthy_key = RamBlobObjectKey::new("org-hol", "env-gone", Uuid::new_v4(), 2)?;
+        let healthy_id = register_ram_blob_upload(
+            pool,
+            &healthy_key,
+            "vault:v1:ok",
+            now + chrono::Duration::minutes(10),
+        )
+        .await?;
+        assert!(mark_ram_blob_ready(pool, healthy_id, 4096, 4000).await?);
+
+        let deleter = SpyDeleter::default();
+        deleter.fail_key(failing_key.as_str());
+
+        // Pass 1 (limit = 1): picks the older failing blob, records gc_attempts = 1
+        // and defers gc_next_attempt_at into the future.
+        let first = sweep_orphan_ram_blobs(pool, &deleter, 1).await?;
+        assert_eq!(
+            first,
+            OrphanSweepSummary {
+                inspected: 1,
+                deleted: 0,
+                failed: 1,
+            }
+        );
+        let (attempts_1, remaining_secs_1): (i32, f64) = sqlx::query_as(
+            "SELECT gc_attempts, EXTRACT(EPOCH FROM (gc_next_attempt_at - now()))::double precision \
+             FROM checkpoint_ram_blobs WHERE id = $1",
+        )
+        .bind(failing_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(attempts_1, 1);
+        assert!(
+            remaining_secs_1 > 10.0 && remaining_secs_1 <= 35.0,
+            "expected ~30s first backoff, got {remaining_secs_1}s"
+        );
+
+        // Pass 2 (limit = 1): skips the backed-off failing blob and sweeps the newer
+        // healthy blob cleanly, proving no head-of-line stall.
+        let second = sweep_orphan_ram_blobs(pool, &deleter, 1).await?;
+        assert_eq!(
+            second,
+            OrphanSweepSummary {
+                inspected: 1,
+                deleted: 1,
+                failed: 0,
+            }
+        );
+        assert_eq!(
+            deleter.deleted.lock().unwrap().as_slice(),
+            &[healthy_key.as_str().to_owned()]
+        );
+
+        // Pass 3 (limit = 1): nothing eligible while the failing blob is still in backoff.
+        let third = sweep_orphan_ram_blobs(pool, &deleter, 1).await?;
+        assert_eq!(
+            third,
+            OrphanSweepSummary {
+                inspected: 0,
+                deleted: 0,
+                failed: 0,
+            }
+        );
+
+        // Once backoff expires while R2 still fails, gc_attempts increments to 2
+        // and backoff doubles (~60s).
+        sqlx::query(
+            "UPDATE checkpoint_ram_blobs SET gc_next_attempt_at = now() - interval '1 second' WHERE id = $1",
+        )
+        .bind(failing_id)
+        .execute(pool)
+        .await?;
+        let fourth = sweep_orphan_ram_blobs(pool, &deleter, 1).await?;
+        assert_eq!(
+            fourth,
+            OrphanSweepSummary {
+                inspected: 1,
+                deleted: 0,
+                failed: 1,
+            }
+        );
+        let (attempts_2, remaining_secs_2): (i32, f64) = sqlx::query_as(
+            "SELECT gc_attempts, EXTRACT(EPOCH FROM (gc_next_attempt_at - now()))::double precision \
+             FROM checkpoint_ram_blobs WHERE id = $1",
+        )
+        .bind(failing_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(attempts_2, 2);
+        assert!(
+            remaining_secs_2 > 40.0 && remaining_secs_2 <= 65.0,
+            "expected ~60s second backoff, got {remaining_secs_2}s"
+        );
+
+        // Once R2 recovers and backoff expires, the failing blob is deleted cleanly.
+        deleter.clear_failing_key(failing_key.as_str());
+        sqlx::query(
+            "UPDATE checkpoint_ram_blobs SET gc_next_attempt_at = now() - interval '1 second' WHERE id = $1",
+        )
+        .bind(failing_id)
+        .execute(pool)
+        .await?;
+        let fifth = sweep_orphan_ram_blobs(pool, &deleter, 1).await?;
+        assert_eq!(
+            fifth,
+            OrphanSweepSummary {
+                inspected: 1,
+                deleted: 1,
+                failed: 0,
+            }
+        );
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkpoint_ram_blobs")
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(remaining, 0);
         Ok(())
     }
     .await;

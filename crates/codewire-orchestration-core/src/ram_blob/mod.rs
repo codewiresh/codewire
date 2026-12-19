@@ -53,6 +53,10 @@ pub const MAX_MULTIPART_PARTS: u32 = 10_000;
 /// Grace buffer after `expires_at` before sweeping `'uploading'` rows so
 /// in-flight `confirm_hibernate_upload` calls never race with GC.
 pub const UPLOAD_EXPIRY_GC_GRACE_SECS: i64 = 300;
+/// Initial exponential backoff delay after the first failed R2 delete attempt.
+pub const GC_BACKOFF_BASE_SECS: i64 = 30;
+/// Maximum exponential backoff delay between retries for a persistently failing blob.
+pub const GC_BACKOFF_MAX_SECS: i64 = 3600;
 /// Default OpenBao Transit key name for RAM blob DEK wrapping.
 pub const DEFAULT_RAM_BLOB_TRANSIT_KEY: &str = "sandbox-ram-blob-kek";
 pub const RAM_BLOB_R2_ENDPOINT_ENV: &str = "CODEWIRE_RAM_BLOB_R2_ENDPOINT";
@@ -886,6 +890,17 @@ impl RamBlobKeyWrapper for OpenBaoTransitRamBlobKeyWrapper {
 pub struct OrphanRamBlobRow {
     pub id: Uuid,
     pub object_key: String,
+    pub gc_attempts: i32,
+}
+
+/// Computes the exponential backoff delay in seconds after `next_attempts`
+/// failed R2 deletion attempts (1-indexed: 30s, 60s, 120s, ..., capped at 1h).
+pub fn gc_backoff_secs(next_attempts: i32) -> i64 {
+    let shift = next_attempts.saturating_sub(1).clamp(0, 16) as u32;
+    let factor = 1_i64.checked_shl(shift).unwrap_or(i64::MAX);
+    GC_BACKOFF_BASE_SECS
+        .saturating_mul(factor)
+        .min(GC_BACKOFF_MAX_SECS)
 }
 
 /// Summary of one orphan-blob GC sweep pass.
@@ -1039,28 +1054,34 @@ pub async fn mark_checkpoint_ram_blobs_deleting(
 ///   in-flight `confirm_hibernate_upload` calls never race with GC.
 /// - Rows referenced by active `hosted_snapshots` or `environment_checkpoints`
 ///   are never swept solely because their source `environments` row was deleted.
+/// - Rows whose R2 delete fails are deferred with exponential backoff
+///   (`gc_attempts` / `gc_next_attempt_at`) so a persistent failure on one blob
+///   cannot head-of-line stall sweeping subsequent orphan blobs.
 pub async fn sweep_orphan_ram_blobs(
     pool: &PgPool,
     deleter: &dyn RamBlobObjectDeleter,
     limit: i64,
 ) -> Result<OrphanSweepSummary, RamBlobStoreError> {
     let candidates: Vec<OrphanRamBlobRow> = sqlx::query_as(
-        "SELECT b.id, b.object_key \
+        "SELECT b.id, b.object_key, b.gc_attempts \
          FROM checkpoint_ram_blobs AS b \
-         WHERE b.state = 'deleting' \
-            OR (b.state = 'uploading' AND b.expires_at <= now() - make_interval(secs => $2)) \
-            OR ( \
-                NOT EXISTS (SELECT 1 FROM environments AS e WHERE e.id = b.environment_id) \
-                AND NOT EXISTS ( \
-                    SELECT 1 FROM hosted_snapshots AS s \
-                    WHERE s.id = b.checkpoint_id::text AND s.state <> 'deleting' \
-                ) \
-                AND NOT EXISTS ( \
-                    SELECT 1 FROM environment_checkpoints AS c \
-                    WHERE c.id = b.checkpoint_id::text AND c.state <> 'deleting' \
-                ) \
-            ) \
-         ORDER BY b.created_at ASC \
+         WHERE (b.gc_next_attempt_at IS NULL OR b.gc_next_attempt_at <= now()) \
+           AND ( \
+               b.state = 'deleting' \
+               OR (b.state = 'uploading' AND b.expires_at <= now() - make_interval(secs => $2)) \
+               OR ( \
+                   NOT EXISTS (SELECT 1 FROM environments AS e WHERE e.id = b.environment_id) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM hosted_snapshots AS s \
+                       WHERE s.id = b.checkpoint_id::text AND s.state <> 'deleting' \
+                   ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM environment_checkpoints AS c \
+                       WHERE c.id = b.checkpoint_id::text AND c.state <> 'deleting' \
+                   ) \
+               ) \
+           ) \
+         ORDER BY COALESCE(b.gc_next_attempt_at, b.created_at) ASC, b.created_at ASC \
          LIMIT $1",
     )
     .bind(limit.max(1))
@@ -1082,7 +1103,29 @@ pub async fn sweep_orphan_ram_blobs(
                     .await?;
                 summary.deleted += 1;
             }
-            Err(_) => {
+            Err(error) => {
+                let next_attempts = row.gc_attempts.saturating_add(1);
+                let backoff_secs = gc_backoff_secs(next_attempts);
+                tracing::warn!(
+                    blob_id = %row.id,
+                    object_key = %row.object_key,
+                    gc_attempts = next_attempts,
+                    backoff_secs,
+                    %error,
+                    "ram_blob: R2 delete failed during orphan sweep; backing off"
+                );
+                sqlx::query(
+                    "UPDATE checkpoint_ram_blobs \
+                     SET gc_attempts = $2, \
+                         gc_next_attempt_at = now() + make_interval(secs => $3), \
+                         updated_at = now() \
+                     WHERE id = $1",
+                )
+                .bind(row.id)
+                .bind(next_attempts)
+                .bind(backoff_secs as f64)
+                .execute(pool)
+                .await?;
                 summary.failed += 1;
             }
         }
