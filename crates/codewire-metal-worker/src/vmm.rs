@@ -170,13 +170,18 @@ impl CloudHypervisorArgs {
             "--seccomp".to_owned(),
             "true".to_owned(),
             "--landlock".to_owned(),
-            "--landlock-rules".to_owned(),
-            format!("path={},access=rw", spec.vm_state_dir.display()),
         ];
 
         match &spec.launch_mode {
             LaunchMode::ColdBoot => {
+                // Cloud Hypervisor's `--landlock-rules` belongs to the
+                // `vm-config` CLI group (which requires `--kernel`/payload).
+                // Restore modes carry rewritten per-VM `landlock_rules` in
+                // `restore/config.json`, and all modes also apply `pre_exec`
+                // Landlock confinement before exec.
                 args.extend([
+                    "--landlock-rules".to_owned(),
+                    format!("path={},access=rw", spec.vm_state_dir.display()),
                     "--cpus".to_owned(),
                     format!("boot={}", spec.resources.vcpus),
                     "--memory".to_owned(),
@@ -790,8 +795,40 @@ mod tests {
         )
         .expect("build fork args");
 
+        assert!(built.args.iter().any(|a| a == "--landlock"));
+        assert!(!built.args.iter().any(|a| a == "--landlock-rules"));
         assert!(built.args.iter().any(|a| a
             == "source_url=file:///var/lib/cw-metal-worker/golden/std-v1,prefault=off,memory_restore_mode=copyonwrite,resume=true"));
+    }
+
+    #[test]
+    fn landlock_rules_cli_arg_is_cold_boot_only() {
+        let cold = CloudHypervisorArgs::build(
+            Path::new("/usr/bin/cloud-hypervisor"),
+            &sample_spec(LaunchMode::ColdBoot),
+        )
+        .expect("build cold-boot args");
+        assert!(cold.args.iter().any(|a| a == "--landlock"));
+        assert!(cold.args.iter().any(|a| a == "--landlock-rules"));
+
+        for mode in [
+            LaunchMode::GoldenSnapshotFork {
+                snapshot_id: "std-v1".into(),
+            },
+            LaunchMode::UffdLazyWake {
+                snapshot_id: "std-v1".into(),
+                peer_worker_url: None,
+            },
+            LaunchMode::ReceiveMigration,
+        ] {
+            let built = CloudHypervisorArgs::build(
+                Path::new("/usr/bin/cloud-hypervisor"),
+                &sample_spec(mode),
+            )
+            .expect("build non-cold-boot args");
+            assert!(built.args.iter().any(|a| a == "--landlock"));
+            assert!(!built.args.iter().any(|a| a == "--landlock-rules"));
+        }
     }
 
     #[test]
