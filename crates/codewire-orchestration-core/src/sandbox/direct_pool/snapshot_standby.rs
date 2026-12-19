@@ -28,7 +28,7 @@ use super::snapshot_standby_store::{
 use super::{cold_pool_name, generate_slot_name, render_direct_slot_objects};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::sandbox::DIRECT_WARM_POOL_LABEL;
-use crate::sandbox::template::render_sandbox_template;
+use crate::sandbox::template::{StandardStorageLayout, render_sandbox_template};
 use crate::sandbox::warm_pool::{WorkspaceShape, pool_revision};
 use crate::worker_config::SandboxWorkerCfg;
 
@@ -123,6 +123,7 @@ pub struct StageSnapshotStandbyInput {
     pub image: String,
     pub systemd_workspace: bool,
     pub dedicated_cpu: bool,
+    pub storage_layout: StandardStorageLayout,
     pub restore_size_gib: i64,
     pub vm_restore_generation: Option<u64>,
 }
@@ -164,6 +165,7 @@ pub async fn stage_standby_pvcs_for_snapshot(
         input.vm_restore_generation,
         input.systemd_workspace,
         input.dedicated_cpu,
+        input.storage_layout,
     )?;
     let template = render_sandbox_template(&input.namespace, &opts);
     let revision = pool_revision(&template["spec"]);
@@ -451,6 +453,8 @@ mod tests {
             runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
             standard_runtime: runtime,
             workspace_storage_class: "linstor-local".into(),
+            standard_block_storage_class: "linstor-standard-block".into(),
+            standard_storage_layout: StandardStorageLayout::Block,
             hosted_egress: crate::egress::own_mode::HostedEgress::on(
                 crate::sandbox::template::HostedEgressTemplate {
                     stream_addr: "10.44.0.89:8089".into(),
@@ -480,7 +484,14 @@ mod tests {
         };
         let snap_id = "11111111-2222-3333-4444-555555555555";
 
-        for (vm_gen, dedicated_cpu) in [(None, false), (Some(3), false), (Some(7), true)] {
+        for (vm_gen, dedicated_cpu, snap_layout) in [
+            (None, false, StandardStorageLayout::Filesystem),
+            (Some(3), false, StandardStorageLayout::Filesystem),
+            (Some(7), true, StandardStorageLayout::Filesystem),
+            (None, false, StandardStorageLayout::Block),
+            (Some(3), false, StandardStorageLayout::Block),
+            (Some(7), true, StandardStorageLayout::Block),
+        ] {
             let intent = RenderingIntent {
                 image: canonical.to_owned(),
                 template_base: "workspace".to_owned(),
@@ -488,7 +499,7 @@ mod tests {
                 dedicated_cpu,
                 systemd_workspace: false,
                 runtime_profile: RUNTIME_PROFILE_STANDARD.to_owned(),
-                standard_storage_layout: Default::default(),
+                standard_storage_layout: snap_layout,
                 systemd_opted_in: false,
                 prewarm_browser: false,
                 shape,
@@ -520,6 +531,7 @@ mod tests {
                     vm_gen,
                     false,
                     dedicated_cpu,
+                    snap_layout,
                 )
                 .unwrap();
             let standby_tpl = render_sandbox_template("sandboxes", &standby_opts);
@@ -528,9 +540,15 @@ mod tests {
 
             assert_eq!(
                 standby_rev, env_rev,
-                "standby pool_revision must equal restore environment pool_revision (vm_gen={vm_gen:?}, dedicated_cpu={dedicated_cpu})"
+                "standby pool_revision must equal restore environment pool_revision (vm_gen={vm_gen:?}, dedicated_cpu={dedicated_cpu}, layout={snap_layout:?})"
             );
             assert_eq!(standby_pool, env_pool);
+            let expected_sc = match snap_layout {
+                StandardStorageLayout::Block => "linstor-standard-block",
+                StandardStorageLayout::Filesystem => "linstor-local",
+            };
+            assert_eq!(standby_opts.workspace_storage_class, expected_sc);
+            assert_eq!(standby_opts.standard_storage_layout, snap_layout);
         }
     }
 }

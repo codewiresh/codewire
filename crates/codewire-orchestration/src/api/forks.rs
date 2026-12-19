@@ -75,6 +75,7 @@ struct ForkSourceRow {
     isolation_tier: String,
     dedicated_cpu: bool,
     runtime_profile: String,
+    storage_layout: String,
     cpu_millicores: i32,
     memory_mb: i32,
     disk_gb: i32,
@@ -217,6 +218,7 @@ async fn load_and_check_fork_source_in(
                 e.isolation_tier,
                 e.dedicated_cpu,
                 e.runtime_profile,
+                e.storage_layout,
                 e.cpu_millicores,
                 e.memory_mb,
                 e.disk_gb,
@@ -359,12 +361,12 @@ async fn insert_fork_target_in(
                 cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
                 shutdown_at, project_spec, source_snapshot_id,
                 runtime_backend, host_id, create_request_id, idle_stop_seconds,
-                systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
+                systemd_workspace, runtime_profile, storage_layout, idle_suspend_seconds, idle_hibernate_seconds,
                 labels, visibility, region, cell_id, dedicated_cpu)
             VALUES ($1, $2, NULL, 'sandbox', $3, $4, $5, $6, 'standard', $7,
                 CASE WHEN $8::int IS NOT NULL THEN NOW() + make_interval(secs => $8::int) END,
-                $9, NULL, 'kubernetes', NULL, $10, $11, $12, 'standard', $13, $14, $15, $16,
-                $17, $18, $19)
+                $9, NULL, 'kubernetes', NULL, $10, $11, $12, 'standard', $13, $14, $15, $16, $17,
+                $18, $19, $20)
             RETURNING id"#,
     )
     .bind(p.org_id)
@@ -379,6 +381,7 @@ async fn insert_fork_target_in(
     .bind(p.input.request_id.as_deref())
     .bind(p.idle_stop_seconds)
     .bind(p.source.systemd_workspace)
+    .bind(&p.source.storage_layout)
     .bind(p.idle_suspend_seconds)
     .bind(p.idle_hibernate_seconds)
     .bind(sqlx::types::Json(&p.input.labels))

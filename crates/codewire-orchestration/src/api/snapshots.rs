@@ -156,15 +156,16 @@ async fn insert_snapshot(
     let inserted = sqlx::query_as::<_, SnapshotRow>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO hosted_snapshots
              (org_id, created_by, source_environment_id, name, idle_stop_seconds,
-              idle_suspend_seconds, idle_hibernate_seconds, region, cell_id)
-         -- The source's idle stop, suspend, hibernate, and immutable (region, cell_id)
-         -- as they are now (#3384, #5529, #6647, #7668).
+              idle_suspend_seconds, idle_hibernate_seconds, region, cell_id, storage_layout)
+         -- The source's idle stop, suspend, hibernate, immutable (region, cell_id),
+         -- and workspace storage_layout as they are now (#3384, #5529, #6647, #7668, #8023).
          VALUES ($1, $2, $3, $4,
                  (SELECT idle_stop_seconds FROM environments WHERE id = $3),
                  (SELECT idle_suspend_seconds FROM environments WHERE id = $3),
                  (SELECT idle_hibernate_seconds FROM environments WHERE id = $3),
                  COALESCE((SELECT region FROM environments WHERE id = $3), 'eu'),
-                 COALESCE((SELECT cell_id FROM environments WHERE id = $3), 'eu-1'))
+                 COALESCE((SELECT cell_id FROM environments WHERE id = $3), 'eu-1'),
+                 COALESCE((SELECT storage_layout FROM environments WHERE id = $3), 'filesystem'))
          ON CONFLICT (org_id, created_by, name) DO NOTHING
          RETURNING {COLUMNS}"
     )))
@@ -2440,6 +2441,116 @@ mod tests {
         }
 
         sqlx::query("DELETE FROM hosted_snapshots WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+            .bind(vec![creator, other])
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_insert_snapshot_preserves_source_environment_storage_layout() {
+        let database_url =
+            std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url)
+            .await
+            .unwrap();
+        codewire_server_core::migrate::ensure_schema(&database_url)
+            .await
+            .unwrap();
+        let (creator, other, org) = seed(&pool).await;
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let block_env = format!("env-blk-{suffix}");
+        let fs_env = format!("env-fs-{suffix}");
+        for (env_id, name, layout) in [
+            (&block_env, format!("blk-{suffix}"), "block"),
+            (&fs_env, format!("fs-{suffix}"), "filesystem"),
+        ] {
+            sqlx::query(
+                "INSERT INTO environments
+                     (id, org_id, created_by, type, name, project_spec, storage_layout)
+                 VALUES ($1, $2, $3, 'sandbox', $4, '{}'::jsonb, $5)",
+            )
+            .bind(env_id)
+            .bind(&org)
+            .bind(&creator)
+            .bind(&name)
+            .bind(layout)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let block_snap = insert_snapshot(
+            &pool,
+            CreditEnforcement::Off,
+            &creator,
+            &org,
+            &block_env,
+            "block-snap",
+        )
+        .await
+        .unwrap();
+        let fs_snap = insert_snapshot(
+            &pool,
+            CreditEnforcement::Off,
+            &creator,
+            &org,
+            &fs_env,
+            "fs-snap",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            crate::api::create::source_snapshot::source_snapshot_storage_layout(
+                &pool,
+                &org,
+                &block_snap.id
+            )
+            .await
+            .unwrap(),
+            crate::sandbox::template::StandardStorageLayout::Block
+        );
+        assert_eq!(
+            crate::api::create::source_snapshot::source_snapshot_storage_layout(
+                &pool,
+                &org,
+                &fs_snap.id
+            )
+            .await
+            .unwrap(),
+            crate::sandbox::template::StandardStorageLayout::Filesystem
+        );
+        assert_eq!(
+            crate::api::create::source_snapshot::source_snapshot_storage_layout(
+                &pool,
+                &org,
+                "missing-snapshot-id"
+            )
+            .await
+            .unwrap(),
+            crate::sandbox::template::StandardStorageLayout::Filesystem
+        );
+
+        sqlx::query("DELETE FROM hosted_snapshots WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environments WHERE org_id = $1")
             .bind(&org)
             .execute(&pool)
             .await

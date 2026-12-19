@@ -69,6 +69,29 @@ pub(super) async fn source_snapshot_is_systemd(
     .unwrap_or(false))
 }
 
+/// The workspace storage layout recorded on `hosted_snapshots` when
+/// `snapshot_id` was captured (#8023). Restoring a `Block` VolumeSnapshot
+/// requires a `Block` PVC (and vice versa for `Filesystem`) regardless of the
+/// cluster's current `SANDBOX_STANDARD_STORAGE_LAYOUT` default.
+pub(crate) async fn source_snapshot_storage_layout(
+    pool: &PgPool,
+    org_id: &str,
+    snapshot_id: &str,
+) -> AppResult<crate::sandbox::template::StandardStorageLayout> {
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT storage_layout FROM hosted_snapshots WHERE id = $1 AND org_id = $2",
+    )
+    .bind(snapshot_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await?;
+    match raw {
+        Some(value) => crate::sandbox::template::StandardStorageLayout::parse(&value)
+            .map_err(|err| AppError::Internal(anyhow::anyhow!("{err}"))),
+        None => Ok(crate::sandbox::template::StandardStorageLayout::Filesystem),
+    }
+}
+
 /// The image recorded on `snapshot_id`'s source environment when the caller
 /// owns the ready snapshot, falling back to the canonical workspace image if
 /// the source environment row is gone. Used when a snapshot fork omits

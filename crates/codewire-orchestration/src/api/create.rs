@@ -736,11 +736,15 @@ async fn admit_runtime_create(
         .as_ref()
         .is_some_and(|sr| sr.uses_oci_pull(image));
     let storage_layout = if profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
-        && body.source_snapshot_id.is_none()
         && body.placement_host.is_none()
-        && !uses_oci_pull
     {
-        state.sandbox_cfg.standard_storage_layout
+        if let Some(snapshot_id) = body.source_snapshot_id.as_deref() {
+            source_snapshot_storage_layout(&state.pool, org_id, snapshot_id).await?
+        } else if !uses_oci_pull {
+            state.sandbox_cfg.standard_storage_layout
+        } else {
+            crate::sandbox::template::StandardStorageLayout::Filesystem
+        }
     } else {
         crate::sandbox::template::StandardStorageLayout::Filesystem
     };
@@ -2234,7 +2238,7 @@ pub(crate) use source_snapshot::{
 };
 use source_snapshot::{
     apply_source_snapshot_live_shape, fit_disk_to_source_snapshot, source_snapshot_image,
-    source_snapshot_is_systemd, validate_source_snapshot_request,
+    source_snapshot_is_systemd, source_snapshot_storage_layout, validate_source_snapshot_request,
 };
 
 #[cfg(test)]

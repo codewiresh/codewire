@@ -356,6 +356,7 @@ impl KubernetesRenderConfig {
         vm_restore_generation: Option<u64>,
         systemd_workspace: bool,
         dedicated_cpu: bool,
+        storage_layout: crate::sandbox::template::StandardStorageLayout,
     ) -> anyhow::Result<TemplateOpts> {
         let configured = runtime_profile_spec(
             RUNTIME_PROFILE_STANDARD,
@@ -367,6 +368,18 @@ impl KubernetesRenderConfig {
             runtime_spec.profile == RUNTIME_PROFILE_STANDARD,
             "standby snapshot PVCs require standard runtime profile"
         );
+        anyhow::ensure!(
+            storage_layout != crate::sandbox::template::StandardStorageLayout::Block
+                || !self.standard_block_storage_class.is_empty(),
+            "standard raw Block workspace storage has no StorageClass: set {}",
+            crate::sandbox::template::STANDARD_BLOCK_STORAGE_CLASS_ENV,
+        );
+        let workspace_storage_class =
+            if storage_layout == crate::sandbox::template::StandardStorageLayout::Block {
+                self.standard_block_storage_class.clone()
+            } else {
+                self.workspace_storage_class.clone()
+            };
         let opts = TemplateOpts {
             codex_login_check_period_seconds: self.codex_login_check_period_seconds,
             workspace_source_snapshot: Some(crate::sandbox::snapshots::kept_capture_name(
@@ -376,6 +389,8 @@ impl KubernetesRenderConfig {
             workspace_source_snapshot_min_gib: Some(restore_size_gib),
             vm_restore_generation,
             systemd_workspace,
+            standard_storage_layout: storage_layout,
+            workspace_storage_class,
             ..self.shape(image, &runtime_spec, shape)
         };
         let opts = if dedicated_cpu {

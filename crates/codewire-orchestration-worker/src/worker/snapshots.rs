@@ -877,6 +877,7 @@ async fn stage_standby_pvcs_after_direct_keep(
         image: image_ref,
         systemd_workspace: env.systemd_workspace,
         dedicated_cpu: env.dedicated_cpu,
+        storage_layout: env.storage_layout,
         restore_size_gib,
         vm_restore_generation,
     };
