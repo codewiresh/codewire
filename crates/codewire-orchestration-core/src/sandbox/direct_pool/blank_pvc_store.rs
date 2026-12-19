@@ -50,6 +50,7 @@ pub struct BlankPvcSlotRow {
     pub node_name: String,
     pub state: String,
     pub claimed_environment_id: Option<String>,
+    pub claimed_environment_terminal: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -180,11 +181,14 @@ pub async fn list_blank_pvc_slots(
     namespace: &str,
 ) -> anyhow::Result<Vec<BlankPvcSlotRow>> {
     let rows = sqlx::query_as(
-        r#"SELECT pvc_uid, namespace, pvc_name, storage_class, size_gib, node_name,
-                  state, claimed_environment_id, created_at, updated_at
-             FROM blank_pvc_slots
-            WHERE namespace = $1
-            ORDER BY created_at ASC"#,
+        r#"SELECT b.pvc_uid, b.namespace, b.pvc_name, b.storage_class, b.size_gib, b.node_name,
+                  b.state, b.claimed_environment_id,
+                  COALESCE(e.state IN ('destroyed', 'error'), FALSE) AS claimed_environment_terminal,
+                  b.created_at, b.updated_at
+             FROM blank_pvc_slots b
+             LEFT JOIN environments e ON e.id = b.claimed_environment_id
+            WHERE b.namespace = $1
+            ORDER BY b.created_at ASC"#,
     )
     .bind(namespace)
     .fetch_all(pool)
@@ -207,4 +211,93 @@ pub async fn list_backend_pvc_uids(pool: &PgPool, namespace: &str) -> anyhow::Re
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn list_blank_pvc_slots_flags_terminal_and_live_claimed_envs() -> anyhow::Result<()> {
+        let base_url = std::env::var("TEST_DATABASE_URL")?;
+        let mut parsed = url::Url::parse(&base_url)?;
+        let temp_db = format!("cw_bpool_test_{}", uuid::Uuid::new_v4().simple());
+
+        let admin_pool = PgPool::connect(&base_url).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{temp_db}\""
+        )))
+        .execute(&admin_pool)
+        .await?;
+        parsed.set_path(&format!("/{temp_db}"));
+        let test_url = parsed.to_string();
+
+        let result = async {
+            codewire_server_core::migrate::ensure_schema(&test_url).await?;
+            let pool = PgPool::connect(&test_url).await?;
+
+            sqlx::query("INSERT INTO users (id, email) VALUES ('u1', 'u1@example.test')")
+                .execute(&pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO organizations (id, name, slug, created_by) \
+                 VALUES ('o1', 'Org 1', 'org-1', 'u1')",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO environments \
+                 (id, org_id, created_by, name, type, state, desired_state, project_spec, runtime_profile) \
+                 VALUES ('env-live', 'o1', 'u1', 'live', 'sandbox', 'running', 'started', '{}'::jsonb, 'standard'), \
+                        ('env-dead', 'o1', 'u1', 'dead', 'sandbox', 'destroyed', 'destroyed', '{}'::jsonb, 'standard')",
+            )
+            .execute(&pool)
+            .await?;
+
+            let uid_live = "11111111-1111-4111-8111-111111111111";
+            let uid_dead = "22222222-2222-4222-8222-222222222222";
+            for (uid, name, env_id) in [
+                (uid_live, "cw-bpool-120gi-11111111-workspace", "env-live"),
+                (uid_dead, "cw-bpool-120gi-22222222-workspace", "env-dead"),
+            ] {
+                insert_provisioning_pvc(
+                    &pool,
+                    &NewBlankPvcSlot {
+                        pvc_uid: uid,
+                        namespace: "sandboxes",
+                        pvc_name: name,
+                        storage_class: "linstor-local",
+                        size_gib: 120,
+                        node_name: "node-1",
+                    },
+                )
+                .await?;
+                assert!(promote_blank_pvc_ready(&pool, uid).await?);
+                let leased = lease_ready_blank_pvc(&pool, "sandboxes", "linstor-local", 120, env_id)
+                    .await?;
+                assert_eq!(leased.as_ref().map(|l| l.pvc_uid.as_str()), Some(uid));
+            }
+
+            let rows = list_blank_pvc_slots(&pool, "sandboxes").await?;
+            let live_row = rows.iter().find(|r| r.pvc_uid == uid_live).expect("live row");
+            let dead_row = rows.iter().find(|r| r.pvc_uid == uid_dead).expect("dead row");
+            assert_eq!(live_row.claimed_environment_id.as_deref(), Some("env-live"));
+            assert!(!live_row.claimed_environment_terminal);
+            assert_eq!(dead_row.claimed_environment_id.as_deref(), Some("env-dead"));
+            assert!(dead_row.claimed_environment_terminal);
+
+            pool.close().await;
+            anyhow::Ok(())
+        }
+        .await;
+
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{temp_db}\" WITH (FORCE)"
+        )))
+        .execute(&admin_pool)
+        .await;
+        admin_pool.close().await;
+        result
+    }
 }

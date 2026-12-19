@@ -35,7 +35,7 @@ use crate::sandbox::direct_pool::attest::{
 use crate::sandbox::direct_pool::blank_pvc::SELECTED_NODE_ANNOTATION;
 use crate::sandbox::direct_pool::snapshot_prebind::{
     annotate_pvc_selected_node, pick_storage_node_for_snapshot_pvc, pvc_has_snapshot_data_source,
-    wait_for_snapshot_pvc_bound,
+    set_pod_storage_node_affinity, wait_for_snapshot_pvc_bound,
 };
 use crate::sandbox::direct_pool::{
     DIRECT_SLOT_PREFIX, StartIdentity, cold_pool_name, direct_claim_name, generate_slot_name,
@@ -57,6 +57,7 @@ pub(super) async fn stage_and_wait_restored_direct_slot(
     env: &EnvironmentRow,
     op: &ActiveRestoreOperation,
     intent: &RenderingIntent,
+    preferred_storage_node: Option<&str>,
     authority: &ActivityAuthority,
 ) -> anyhow::Result<StagedRestoreIncarnation> {
     let env_id = env.id.as_str();
@@ -92,7 +93,7 @@ pub(super) async fn stage_and_wait_restored_direct_slot(
         record_planned_direct_staged_slot(authority, &op.id, &slot_name, &pvc_name).await?;
     }
 
-    let objects = render_direct_cold_slot_objects(
+    let mut objects = render_direct_cold_slot_objects(
         ns,
         &pool_name,
         &revision,
@@ -105,14 +106,27 @@ pub(super) async fn stage_and_wait_restored_direct_slot(
         },
     )?;
 
+    let pinned_snapshot_node = preferred_storage_node
+        .map(str::trim)
+        .filter(|node| !node.is_empty() && pvc_has_snapshot_data_source(&objects.pvc));
+    if let Some(node) = pinned_snapshot_node {
+        set_pod_storage_node_affinity(&mut objects.pod, node);
+    }
+
     let pods_api: Api<Pod> = Api::namespaced(kube.clone(), ns);
     let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(kube.clone(), ns);
     let ready_timeout = ready_timeout_for_environment(&ctx.sandbox_cfg, env);
     let require_kvm = ctx.sandbox_cfg.runtime_profile == RUNTIME_PROFILE_STANDARD
         || ctx.sandbox_cfg.standard_runtime.is_some();
     let ((pvc_uid, prebind), ()) = await_external_mutation(async {
-        let pvc_fut =
-            ensure_staged_direct_pvc(kube, &pvcs_api, &pvc_name, &objects.pvc, require_kvm);
+        let pvc_fut = ensure_staged_direct_pvc(
+            kube,
+            &pvcs_api,
+            &pvc_name,
+            &objects.pvc,
+            pinned_snapshot_node,
+            require_kvm,
+        );
         let access_fut = async {
             runtime.ensure_access(placement, intent).await?;
             Ok::<_, anyhow::Error>(())
@@ -231,6 +245,7 @@ async fn ensure_staged_direct_pvc(
     pvcs_api: &Api<PersistentVolumeClaim>,
     pvc_name: &str,
     pvc_template: &PersistentVolumeClaim,
+    pinned_snapshot_node: Option<&str>,
     require_kvm: bool,
 ) -> anyhow::Result<(String, bool)> {
     match pvcs_api.get_opt(pvc_name).await? {
@@ -241,7 +256,9 @@ async fn ensure_staged_direct_pvc(
                 .as_ref()
                 .and_then(|a| a.get(SELECTED_NODE_ANNOTATION))
                 .is_some_and(|v| !v.trim().is_empty());
-            let should_wait = has_selected_node && pvc_has_snapshot_data_source(&existing);
+            let should_wait = pinned_snapshot_node.is_none()
+                && has_selected_node
+                && pvc_has_snapshot_data_source(&existing);
             let uid = existing
                 .metadata
                 .uid
@@ -253,7 +270,12 @@ async fn ensure_staged_direct_pvc(
         }
         None => {
             let mut pvc_to_create = pvc_template.clone();
-            let should_wait = if pvc_has_snapshot_data_source(&pvc_to_create)
+            let should_wait = if let Some(node) = pinned_snapshot_node {
+                // Pin PVC + Pod to the checkpoint's recorded local LINSTOR
+                // storage node and let kube-scheduler + CSI bind concurrently.
+                annotate_pvc_selected_node(&mut pvc_to_create, node);
+                false
+            } else if pvc_has_snapshot_data_source(&pvc_to_create)
                 && let Some(node) = pick_storage_node_for_snapshot_pvc(kube, require_kvm).await
             {
                 annotate_pvc_selected_node(&mut pvc_to_create, &node);

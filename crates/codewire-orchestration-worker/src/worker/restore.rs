@@ -99,6 +99,7 @@ struct CheckpointRestoreSource {
     name: String,
     state: String,
     live_checkpoint_record: Option<serde_json::Value>,
+    storage_node: Option<String>,
 }
 
 #[derive(Debug)]
@@ -314,6 +315,7 @@ pub(super) async fn execute_environment_restore_with(
         &image_ref,
         &template_base,
         planned_live_gen,
+        checkpoint.storage_node.as_deref(),
         authority,
     )
     .await?;
@@ -392,6 +394,7 @@ async fn stage_and_wait_restored_claim(
     image_ref: &str,
     template_base: &str,
     planned_live_gen: Option<u64>,
+    preferred_storage_node: Option<&str>,
     authority: &ActivityAuthority,
 ) -> anyhow::Result<StagedRestoreIncarnation> {
     let environment_id = env.id.as_str();
@@ -410,7 +413,15 @@ async fn stage_and_wait_restored_claim(
         && super::create::direct_cold::can_direct_cold_create(sandbox_cfg, env, &intent)
     {
         return super::restore_direct::stage_and_wait_restored_direct_slot(
-            ctx, kube, runtime, placement, env, op, &intent, authority,
+            ctx,
+            kube,
+            runtime,
+            placement,
+            env,
+            op,
+            &intent,
+            preferred_storage_node,
+            authority,
         )
         .await;
     }
@@ -534,7 +545,7 @@ async fn load_ready_checkpoint(
     op: &ActiveRestoreOperation,
 ) -> anyhow::Result<CheckpointRestoreSource> {
     let row: Option<CheckpointRestoreSource> = sqlx::query_as(
-        "SELECT name, state, live_checkpoint_record
+        "SELECT name, state, live_checkpoint_record, storage_node
            FROM environment_checkpoints
           WHERE id = $1 AND environment_id = $2 AND org_id = $3",
     )

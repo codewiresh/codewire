@@ -392,6 +392,13 @@ pub async fn ensure_cell_pool_schema_on_pool(pool: &PgPool) -> anyhow::Result<()
         "v4 (warm_pool_slots.storage_layout)",
     )
     .await?;
+    apply_cell_pool_migration_if_missing(
+        &mut tx,
+        5,
+        CELL_POOL_SCHEMA_V5_SQL,
+        "v5 (oci_image_cache_entries.storage_node)",
+    )
+    .await?;
 
     tx.commit().await?;
     Ok(())
@@ -627,6 +634,23 @@ ALTER TABLE ONLY public.warm_pool_slots
         CHECK (storage_layout = ANY (ARRAY['filesystem'::text, 'block'::text]));
 "#;
 
+/// Schema DDL for `cell-pool-db` migration 5: `oci_image_cache_entries`
+/// `storage_node` and `refresh_storage_node` parity with
+/// `0146_oci_cache_and_checkpoint_storage_node.sql`.
+pub const CELL_POOL_SCHEMA_V5_SQL: &str = r#"
+ALTER TABLE ONLY public.oci_image_cache_entries
+    ADD COLUMN IF NOT EXISTS storage_node text,
+    ADD COLUMN IF NOT EXISTS refresh_storage_node text;
+
+ALTER TABLE ONLY public.oci_image_cache_entries
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_storage_node_check,
+    ADD CONSTRAINT oci_image_cache_entries_storage_node_check
+        CHECK (storage_node IS NULL OR length(btrim(storage_node)) > 0),
+    DROP CONSTRAINT IF EXISTS oci_image_cache_entries_refresh_storage_node_check,
+    ADD CONSTRAINT oci_image_cache_entries_refresh_storage_node_check
+        CHECK (refresh_storage_node IS NULL OR length(btrim(refresh_storage_node)) > 0);
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,6 +800,7 @@ mod tests {
             CELL_POOL_SCHEMA_V2_SQL,
             CELL_POOL_SCHEMA_V3_SQL,
             CELL_POOL_SCHEMA_V4_SQL,
+            CELL_POOL_SCHEMA_V5_SQL,
         ]
         .join("\n");
 

@@ -26,7 +26,7 @@ use super::oci_cache_store::{OciCacheEntryRow, OciCacheState, list_oci_cache_ent
 use super::orphan_sweeper::{CELL_ORPHAN_SWEEP_GRACE, select_orphan_leased_slots};
 use super::snapshot_prebind::{
     SNAPSHOT_PREBIND_MAX_WAIT, annotate_pvc_selected_node, pick_storage_node_for_snapshot_pvc,
-    wait_for_snapshot_pvc_bound,
+    set_pod_storage_node_affinity, wait_for_snapshot_pvc_bound,
 };
 use super::store::{
     DirectSlotState, NewWarmPoolSlot, WarmPoolSlotRow, delete_slot_row, insert_warming_slot,
@@ -126,6 +126,8 @@ struct RenderedDirectPool {
     /// Optional ready OCI image cache `VolumeSnapshot` (`cw-ocicache-<16hex>`)
     /// used as the PVC `dataSource` for seeded custom-OCI warm-Pod slots.
     source_snapshot_name: Option<String>,
+    /// Recorded LINSTOR storage node hosting `source_snapshot_name`, when known.
+    source_snapshot_storage_node: Option<String>,
 }
 
 /// Run one leader reconciliation pass for direct warm-Pod pools.
@@ -796,6 +798,7 @@ fn render_wanted_pools(
             opts,
             expected_runtime,
             source_snapshot_name: None,
+            source_snapshot_storage_node: None,
         });
     }
     Ok(out)
@@ -899,6 +902,7 @@ fn render_seeded_oci_warm_pools_from_entries(
             opts,
             expected_runtime,
             source_snapshot_name: Some(entry.snapshot_name.clone()),
+            source_snapshot_storage_node: entry.storage_node.clone(),
         });
     }
     rendered
@@ -1588,7 +1592,16 @@ async fn create_one_slot(
                 name: snapshot_name.to_owned(),
             });
         }
-        if let Some(selected_node) = pick_storage_node_for_snapshot_pvc(client, true).await {
+        if let Some(pinned_node) = pool_def
+            .source_snapshot_storage_node
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            annotate_pvc_selected_node(&mut objects.pvc, pinned_node);
+            set_pod_storage_node_affinity(&mut objects.pod, pinned_node);
+            false
+        } else if let Some(selected_node) = pick_storage_node_for_snapshot_pvc(client, true).await {
             annotate_pvc_selected_node(&mut objects.pvc, &selected_node);
             true
         } else {
@@ -2751,6 +2764,7 @@ mod tests {
                 storage_class: storage_class.to_owned(),
                 size_gib: 20,
                 snapshot_name: snap.to_owned(),
+                storage_node: Some("node-2".to_owned()),
                 builder_pod_name: None,
                 builder_pvc_name: None,
                 state: state.to_owned(),
@@ -2761,6 +2775,7 @@ mod tests {
                 updated_at: now,
                 refresh_state: None,
                 refresh_snapshot_name: None,
+                refresh_storage_node: None,
                 refresh_pod_name: None,
                 refresh_pvc_name: None,
                 refresh_started_at: None,
@@ -2797,6 +2812,10 @@ mod tests {
         assert_eq!(
             rendered[0].source_snapshot_name.as_deref(),
             Some("cw-ocicache-1111111111111111")
+        );
+        assert_eq!(
+            rendered[0].source_snapshot_storage_node.as_deref(),
+            Some("node-2")
         );
         assert_eq!(rendered[0].opts.workspace_storage_class, "linstor-local");
         assert_eq!(

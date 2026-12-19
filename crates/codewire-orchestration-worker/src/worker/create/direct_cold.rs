@@ -175,21 +175,24 @@ pub(super) async fn create_or_resume_direct_cold(
     let mut opts = render_cfg.environment(intent)?;
     let is_resume = has_resumable_direct_cold_slot(backend);
     let has_credentials = oci_cache_blocked_by_credentials(&env.project_spec);
-    let oci_cache_hit = if !is_resume
-        && let Some(cached_snapshot) =
+    let oci_cache_hit_entry = if !is_resume
+        && let Some(hit) =
             resolve_oci_image_cache_snapshot(&ctx.pool_db, ns, &opts, has_credentials).await
     {
         tracing::info!(
             env = env_id,
             image = %opts.image,
-            snapshot = %cached_snapshot,
+            snapshot = %hit.snapshot_name,
+            storage_node = ?hit.storage_node,
             "create: direct cold OCI image cache hit"
         );
-        opts.workspace_source_snapshot = Some(cached_snapshot);
-        true
+        opts.workspace_source_snapshot = Some(hit.snapshot_name.clone());
+        Some(hit)
     } else {
-        false
+        None
     };
+    let oci_cache_hit = oci_cache_hit_entry.is_some();
+    let oci_cache_storage_node = oci_cache_hit_entry.and_then(|hit| hit.storage_node);
     if !oci_cache_hit && opts.workspace_source_snapshot.is_some() {
         let mut sandbox_client = SandboxClient::new(kube.clone(), ns);
         if let Some(standard) = ctx.sandbox_cfg.standard_runtime.as_ref() {
@@ -235,6 +238,7 @@ pub(super) async fn create_or_resume_direct_cold(
             profile,
             cold_reason,
             oci_cache_hit,
+            oci_cache_storage_node,
             require_kvm,
             ready_timeout,
             started,
@@ -493,6 +497,7 @@ async fn create_fresh_direct_cold_slot(
     profile: crate::start_metrics::StartProfile,
     cold_reason: Option<ColdStartReason>,
     oci_cache_hit: bool,
+    oci_cache_storage_node: Option<String>,
     require_kvm: bool,
     ready_timeout: Duration,
     started: std::time::Instant,
@@ -595,7 +600,7 @@ async fn create_fresh_direct_cold_slot(
                     }
                 }
             }
-            None => None,
+            None => oci_cache_storage_node,
         };
         let (pvc_name, pvc_uid, pod_uid, leased_blank) = provision_direct_cold_slot_objects(
             kube,
@@ -893,7 +898,7 @@ async fn provision_direct_cold_slot_objects(
         set_pod_storage_node_affinity(&mut objects.pod, node);
     }
 
-    let ((pvc_name, pvc_uid, leased_blank, prebind), ()) = await_external_mutation(async {
+    let (pvc_name, pvc_uid, leased_blank, prebind) = await_external_mutation(async {
         let pvc_fut = acquire_direct_cold_pvc(
             kube,
             authority.pool(),
@@ -909,7 +914,21 @@ async fn provision_direct_cold_slot_objects(
             runtime.ensure_access(placement, intent).await?;
             Ok::<_, anyhow::Error>(())
         };
-        tokio::try_join!(pvc_fut, access_fut)
+        let (pvc_res, access_res) = tokio::join!(pvc_fut, access_fut);
+        match (pvc_res, access_res) {
+            (Ok(pvc), Ok(())) => Ok(pvc),
+            (Ok((pvc_name, pvc_uid, leased_blank, _prebind)), Err(access_err)) => {
+                // Best-effort rollback of the acquired PVC so a failed ensure_access
+                // never leaks a cw-bpool-* or fresh PVC or leaves claimed_environment_id
+                // blocking retries.
+                let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
+                if leased_blank {
+                    let _ = delete_blank_pvc_row(authority.pool(), &pvc_uid).await;
+                }
+                Err(access_err)
+            }
+            (Err(pvc_err), _) => Err(pvc_err),
+        }
     })
     .await?;
 

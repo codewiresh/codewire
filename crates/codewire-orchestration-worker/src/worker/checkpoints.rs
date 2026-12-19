@@ -31,7 +31,8 @@ use crate::runtime::{
     CaptureKind, CaptureStage, ClearingOpts, ClearingProgress, KeptSnapshot, Placement,
     RuntimeDriver, SnapshotCreateOutcome, VolumeMode,
 };
-use crate::sandbox::snapshots::quantity_bytes;
+use crate::sandbox::direct_pool::snapshot_prebind::resolve_pvc_storage_node;
+use crate::sandbox::snapshots::{clearing_capture_volume_name, quantity_bytes};
 use crate::sandbox::template::{runtime_profile_spec, standard_vcpus_for_millicores};
 use crate::snapshot_records::LiveCheckpointMetadata;
 
@@ -149,8 +150,9 @@ pub async fn capture_raw(
         runtime.clone(),
         ctx.sandbox_cfg.session_secret.clone(),
     ));
-    capture_raw_with(
+    capture_raw_with_kube(
         &ctx.pool,
+        ctx.kube.as_ref(),
         runtime.as_ref(),
         quiescer,
         RawCheckpointOpts {
@@ -164,8 +166,10 @@ pub async fn capture_raw(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn capture_raw_locked(
     pool: &PgPool,
+    kube: Option<&kube::Client>,
     runtime: &dyn RuntimeDriver,
     quiescer: &dyn LiveQuiescer,
     environment_id: &str,
@@ -284,6 +288,10 @@ async fn capture_raw_locked(
                 }
             },
         };
+        let storage_node = match kube {
+            Some(kube) => resolve_pvc_storage_node(kube, &pod_namespace, &source.pvc_name).await,
+            None => None,
+        };
         let sizing = SourceDiskSizingRow {
             runtime_profile: row.runtime_profile.clone(),
             disk_gb: row.disk_gb,
@@ -291,18 +299,24 @@ async fn capture_raw_locked(
         let size_bytes = snapshot_recorded_size_bytes(Some(&sizing), quantity_bytes(&restore_size));
         sqlx::query(
             "UPDATE environment_checkpoints
-                SET state = 'ready', size_bytes = $2, live_checkpoint_record = $3, updated_at = now()
+                SET state = 'ready',
+                    size_bytes = $2,
+                    live_checkpoint_record = $3,
+                    storage_node = COALESCE($4, storage_node),
+                    updated_at = now()
               WHERE id = $1 AND state = 'capturing'",
         )
         .bind(opts.checkpoint_id)
         .bind(size_bytes)
         .bind(live_json)
+        .bind(storage_node.as_deref())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         tracing::info!(
             checkpoint_id = opts.checkpoint_id,
             environment_id,
+            storage_node = ?storage_node,
             "hosted checkpoint: direct-kept host-verified live checkpoint without clearing Pod"
         );
         return Ok(None);
@@ -355,8 +369,19 @@ async fn capture_raw_locked(
     Ok(None)
 }
 
+#[cfg(test)]
 pub(super) async fn capture_raw_with(
     pool: &PgPool,
+    runtime: &dyn RuntimeDriver,
+    quiescer: Arc<dyn LiveQuiescer>,
+    opts: RawCheckpointOpts<'_>,
+) -> anyhow::Result<Option<String>> {
+    capture_raw_with_kube(pool, None, runtime, quiescer, opts).await
+}
+
+async fn capture_raw_with_kube(
+    pool: &PgPool,
+    kube: Option<&kube::Client>,
     runtime: &dyn RuntimeDriver,
     quiescer: Arc<dyn LiveQuiescer>,
     opts: RawCheckpointOpts<'_>,
@@ -385,6 +410,7 @@ pub(super) async fn capture_raw_with(
         capture_timeout,
         capture_raw_locked(
             pool,
+            kube,
             runtime,
             &*quiescer,
             &environment_id,
@@ -550,11 +576,31 @@ pub async fn run_clearing(
 pub async fn keep_and_finish(ctx: &WorkerContext, checkpoint_id: &str) -> anyhow::Result<()> {
     let (runtime, placement) = require_runtime(ctx)?;
     let class = snapshot_class(ctx)?;
-    keep_cleared(&ctx.pool, runtime, &placement, class, checkpoint_id).await
+    keep_cleared_with_kube(
+        &ctx.pool,
+        ctx.kube.as_ref(),
+        runtime,
+        &placement,
+        class,
+        checkpoint_id,
+    )
+    .await
 }
 
+#[cfg(test)]
 pub(super) async fn keep_cleared(
     pool: &PgPool,
+    runtime: &dyn RuntimeDriver,
+    placement: &Placement,
+    class: &str,
+    checkpoint_id: &str,
+) -> anyhow::Result<()> {
+    keep_cleared_with_kube(pool, None, runtime, placement, class, checkpoint_id).await
+}
+
+async fn keep_cleared_with_kube(
+    pool: &PgPool,
+    kube: Option<&kube::Client>,
     runtime: &dyn RuntimeDriver,
     placement: &Placement,
     class: &str,
@@ -590,6 +636,11 @@ pub(super) async fn keep_cleared(
             OBJECT_TIMEOUT,
         )
         .await?;
+    let clearing_pvc = clearing_capture_volume_name(CaptureKind::Checkpoint, checkpoint_id);
+    let storage_node = match kube {
+        Some(kube) => resolve_pvc_storage_node(kube, &placement.namespace, &clearing_pvc).await,
+        None => None,
+    };
     runtime
         .delete_capture_for(
             placement,
@@ -608,11 +659,15 @@ pub(super) async fn keep_cleared(
         snapshot_recorded_size_bytes(source_sizing.as_ref(), quantity_bytes(&restore_size));
     sqlx::query(
         "UPDATE environment_checkpoints
-            SET state = 'ready', size_bytes = $2, updated_at = now()
+            SET state = 'ready',
+                size_bytes = $2,
+                storage_node = COALESCE($3, storage_node),
+                updated_at = now()
           WHERE id = $1 AND state = 'capturing'",
     )
     .bind(checkpoint_id)
     .bind(size_bytes)
+    .bind(storage_node.as_deref())
     .execute(pool)
     .await?;
     Ok(())

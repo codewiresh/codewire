@@ -1601,6 +1601,18 @@ database_lane_orchestration_admin() {
       'sandbox::direct_pool::cell_pool_db::tests::cell_pool_db_schema_' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "blank PVC slot store terminal claim detection" blank-pvc-store \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration-core --lib \
+      'sandbox::direct_pool::blank_pvc_store::tests::' \
+      -- --ignored --nocapture --test-threads=1
+
+  counted_suite "OCI image cache store storage_node lifecycle" oci-cache-store \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration-core --lib \
+      'sandbox::direct_pool::oci_cache_store::tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "first-bind bound secrets" first-bind-bound-secrets \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration-worker --lib \

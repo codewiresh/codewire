@@ -84,6 +84,7 @@ pub struct OciCacheEntryRow {
     pub storage_class: String,
     pub size_gib: i32,
     pub snapshot_name: String,
+    pub storage_node: Option<String>,
     pub builder_pod_name: Option<String>,
     pub builder_pvc_name: Option<String>,
     pub state: String,
@@ -94,10 +95,19 @@ pub struct OciCacheEntryRow {
     pub updated_at: DateTime<Utc>,
     pub refresh_state: Option<String>,
     pub refresh_snapshot_name: Option<String>,
+    pub refresh_storage_node: Option<String>,
     pub refresh_pod_name: Option<String>,
     pub refresh_pvc_name: Option<String>,
     pub refresh_started_at: Option<DateTime<Utc>>,
     pub retiring_snapshot_name: Option<String>,
+}
+
+/// Ready cached OCI image `VolumeSnapshot` and its recorded LINSTOR storage
+/// node (when known).
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct ReadyOciCacheHit {
+    pub snapshot_name: String,
+    pub storage_node: Option<String>,
 }
 
 impl OciCacheEntryRow {
@@ -335,8 +345,8 @@ pub async fn lookup_ready_oci_cache(
     storage_class: &str,
     max_size_gib: i32,
     canonical_image: &str,
-) -> anyhow::Result<Option<String>> {
-    let snapshot: Option<String> = sqlx::query_scalar(
+) -> anyhow::Result<Option<ReadyOciCacheHit>> {
+    let hit: Option<ReadyOciCacheHit> = sqlx::query_as(
         r#"UPDATE oci_image_cache_entries
               SET last_used_at = now(), updated_at = now()
             WHERE cache_key = (
@@ -350,7 +360,7 @@ pub async fn lookup_ready_oci_cache(
                  ORDER BY size_gib ASC, built_at DESC NULLS LAST
                  LIMIT 1
             )
-           RETURNING snapshot_name"#,
+           RETURNING snapshot_name, storage_node"#,
     )
     .bind(namespace)
     .bind(storage_class)
@@ -358,7 +368,7 @@ pub async fn lookup_ready_oci_cache(
     .bind(max_size_gib)
     .fetch_optional(pool)
     .await?;
-    Ok(snapshot)
+    Ok(hit)
 }
 
 /// Record demand for a public OCI image so the background reconciler builds and
@@ -397,10 +407,11 @@ pub async fn list_oci_cache_entries(
 ) -> anyhow::Result<Vec<OciCacheEntryRow>> {
     let rows = sqlx::query_as(
         r#"SELECT cache_key, namespace, canonical_image, storage_class, size_gib,
-                  snapshot_name, builder_pod_name, builder_pvc_name, state,
+                  snapshot_name, storage_node, builder_pod_name, builder_pvc_name, state,
                   last_used_at, built_at, failure_count, created_at, updated_at,
-                  refresh_state, refresh_snapshot_name, refresh_pod_name,
-                  refresh_pvc_name, refresh_started_at, retiring_snapshot_name
+                  refresh_state, refresh_snapshot_name, refresh_storage_node,
+                  refresh_pod_name, refresh_pvc_name, refresh_started_at,
+                  retiring_snapshot_name
              FROM oci_image_cache_entries
             WHERE namespace = $1
             ORDER BY last_used_at DESC, created_at ASC"#,
@@ -433,15 +444,22 @@ pub async fn mark_oci_cache_building(
     Ok(res.rows_affected() == 1)
 }
 
-pub async fn mark_oci_cache_snapshotting(pool: &PgPool, cache_key: &str) -> anyhow::Result<bool> {
+pub async fn mark_oci_cache_snapshotting(
+    pool: &PgPool,
+    cache_key: &str,
+    storage_node: Option<&str>,
+) -> anyhow::Result<bool> {
+    let normalized_node = storage_node.map(str::trim).filter(|s| !s.is_empty());
     let res = sqlx::query(
         r#"UPDATE oci_image_cache_entries
               SET state = 'snapshotting',
+                  storage_node = $2,
                   builder_pod_name = NULL,
                   updated_at = now()
             WHERE cache_key = $1 AND state = 'building'"#,
     )
     .bind(cache_key)
+    .bind(normalized_node)
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)
@@ -468,6 +486,7 @@ pub async fn mark_oci_cache_retry_pending(pool: &PgPool, cache_key: &str) -> any
     let res = sqlx::query(
         r#"UPDATE oci_image_cache_entries
               SET state = 'pending',
+                  storage_node = NULL,
                   builder_pod_name = NULL,
                   builder_pvc_name = NULL,
                   failure_count = failure_count + 1,
@@ -530,10 +549,15 @@ pub async fn mark_oci_cache_refresh_building(
 pub async fn mark_oci_cache_refresh_snapshotting(
     pool: &PgPool,
     cache_key: &str,
+    refresh_storage_node: Option<&str>,
 ) -> anyhow::Result<bool> {
+    let normalized_node = refresh_storage_node
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let res = sqlx::query(
         r#"UPDATE oci_image_cache_entries
               SET refresh_state = 'snapshotting',
+                  refresh_storage_node = $2,
                   refresh_pod_name = NULL,
                   refresh_started_at = now(),
                   updated_at = now()
@@ -542,6 +566,7 @@ pub async fn mark_oci_cache_refresh_snapshotting(
               AND refresh_state = 'building'"#,
     )
     .bind(cache_key)
+    .bind(normalized_node)
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)
@@ -557,10 +582,12 @@ pub async fn swap_oci_cache_refresh_ready(
         r#"UPDATE oci_image_cache_entries
               SET retiring_snapshot_name = snapshot_name,
                   snapshot_name = refresh_snapshot_name,
+                  storage_node = refresh_storage_node,
                   built_at = now(),
                   failure_count = 0,
                   refresh_state = NULL,
                   refresh_snapshot_name = NULL,
+                  refresh_storage_node = NULL,
                   refresh_pod_name = NULL,
                   refresh_pvc_name = NULL,
                   refresh_started_at = NULL,
@@ -584,6 +611,7 @@ pub async fn abort_oci_cache_refresh(pool: &PgPool, cache_key: &str) -> anyhow::
         r#"UPDATE oci_image_cache_entries
               SET refresh_state = NULL,
                   refresh_snapshot_name = NULL,
+                  refresh_storage_node = NULL,
                   refresh_pod_name = NULL,
                   refresh_pvc_name = NULL,
                   refresh_started_at = NULL,
@@ -687,5 +715,108 @@ mod tests {
         assert!(is_oci_cache_build_pod_name(&pod));
         let pvc = oci_cache_build_pvc_name(&pod);
         assert!(is_oci_cache_build_pvc_name(&pvc));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn storage_node_persists_through_build_lookup_refresh_swap_and_abort()
+    -> anyhow::Result<()> {
+        let base_url = std::env::var("TEST_DATABASE_URL")?;
+        let mut parsed = url::Url::parse(&base_url)?;
+        let temp_db = format!("cw_ocicache_test_{}", uuid::Uuid::new_v4().simple());
+
+        let admin_pool = PgPool::connect(&base_url).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{temp_db}\""
+        )))
+        .execute(&admin_pool)
+        .await?;
+        parsed.set_path(&format!("/{temp_db}"));
+        let test_url = parsed.to_string();
+
+        let result = async {
+            codewire_server_core::migrate::ensure_schema(&test_url).await?;
+            let pool = PgPool::connect(&test_url).await?;
+
+            let ns = "sandboxes";
+            let sc = "linstor-local";
+            let img = "docker.io/library/ubuntu:24.04";
+            let key = oci_cache_key(ns, sc, 20, img);
+            let snap = oci_cache_snapshot_name(&key);
+            let pod = generate_oci_cache_build_pod_name(&key)?;
+            let pvc = oci_cache_build_pvc_name(&pod);
+
+            record_oci_cache_demand(&pool, ns, sc, 20, img).await?;
+            assert!(mark_oci_cache_building(&pool, &key, &pod, &pvc).await?);
+            assert!(mark_oci_cache_snapshotting(&pool, &key, Some("node-2")).await?);
+            assert!(mark_oci_cache_ready(&pool, &key).await?);
+
+            let hit = lookup_ready_oci_cache(&pool, ns, sc, 20, img)
+                .await?
+                .expect("ready cache hit");
+            assert_eq!(hit.snapshot_name, snap);
+            assert_eq!(hit.storage_node.as_deref(), Some("node-2"));
+
+            // Blue-green refresh abort clears refresh_storage_node while preserving active storage_node.
+            let refresh_snap_1 = generate_oci_cache_refresh_snapshot_name(&snap);
+            let refresh_pod_1 = generate_oci_cache_build_pod_name(&key)?;
+            let refresh_pvc_1 = oci_cache_build_pvc_name(&refresh_pod_1);
+            assert!(
+                mark_oci_cache_refresh_building(
+                    &pool,
+                    &key,
+                    &refresh_snap_1,
+                    &refresh_pod_1,
+                    &refresh_pvc_1,
+                )
+                .await?
+            );
+            assert!(mark_oci_cache_refresh_snapshotting(&pool, &key, Some("node-3")).await?);
+            assert!(abort_oci_cache_refresh(&pool, &key).await?);
+
+            let rows = list_oci_cache_entries(&pool, ns).await?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].storage_node.as_deref(), Some("node-2"));
+            assert_eq!(rows[0].refresh_storage_node, None);
+
+            // Blue-green refresh swap atomically promotes refresh_storage_node -> storage_node.
+            let refresh_snap_2 = generate_oci_cache_refresh_snapshot_name(&snap);
+            let refresh_pod_2 = generate_oci_cache_build_pod_name(&key)?;
+            let refresh_pvc_2 = oci_cache_build_pvc_name(&refresh_pod_2);
+            assert!(
+                mark_oci_cache_refresh_building(
+                    &pool,
+                    &key,
+                    &refresh_snap_2,
+                    &refresh_pod_2,
+                    &refresh_pvc_2,
+                )
+                .await?
+            );
+            assert!(mark_oci_cache_refresh_snapshotting(&pool, &key, Some("node-4")).await?);
+            let retired = swap_oci_cache_refresh_ready(&pool, &key).await?;
+            assert_eq!(retired.as_deref(), Some(snap.as_str()));
+
+            let hit_after = lookup_ready_oci_cache(&pool, ns, sc, 20, img)
+                .await?
+                .expect("swapped cache hit");
+            assert_eq!(hit_after.snapshot_name, refresh_snap_2);
+            assert_eq!(hit_after.storage_node.as_deref(), Some("node-4"));
+
+            let rows_after = list_oci_cache_entries(&pool, ns).await?;
+            assert_eq!(rows_after[0].refresh_storage_node, None);
+
+            pool.close().await;
+            anyhow::Ok(())
+        }
+        .await;
+
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{temp_db}\" WITH (FORCE)"
+        )))
+        .execute(&admin_pool)
+        .await;
+        admin_pool.close().await;
+        result
     }
 }

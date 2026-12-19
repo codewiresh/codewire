@@ -283,6 +283,27 @@ fn pvc_matches_layout(pvc: &PersistentVolumeClaim, layout: StandardStorageLayout
     }
 }
 
+/// Whether a `'claimed'` blank PVC slot row is an orphan eligible for teardown:
+/// past [`ORPHAN_GRACE`] and either never recorded on
+/// `sandbox_environment_backend` (e.g. crash or failed `ensure_access` after
+/// lease) or owned by an environment in a terminal (`destroyed` / `error`)
+/// state. Does not require `claimed_environment_id.is_none()` because
+/// environments are soft-deleted.
+pub(crate) fn should_sweep_claimed_blank_pvc(
+    row: &BlankPvcSlotRow,
+    backend_uid_set: &BTreeSet<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let updated_age = now
+        .signed_duration_since(row.updated_at)
+        .to_std()
+        .unwrap_or_default();
+    if updated_age < ORPHAN_GRACE {
+        return false;
+    }
+    !backend_uid_set.contains(&row.pvc_uid) || row.claimed_environment_terminal
+}
+
 /// Reconcile pre-provisioned blank PVCs for `namespace` on the leader tick.
 /// Returns `true` when any blank PVC was created, promoted, or torn down.
 pub async fn reconcile_blank_pvc_pool(
@@ -440,14 +461,7 @@ pub async fn reconcile_blank_pvc_pool(
                 }
             }
             BlankPvcState::Claimed => {
-                let updated_age = now
-                    .signed_duration_since(row.updated_at)
-                    .to_std()
-                    .unwrap_or_default();
-                if row.claimed_environment_id.is_none()
-                    && !backend_uid_set.contains(&row.pvc_uid)
-                    && updated_age >= ORPHAN_GRACE
-                {
+                if should_sweep_claimed_blank_pvc(row, &backend_uid_set, now) {
                     if let Some(pvc) = live {
                         if pvc.metadata.deletion_timestamp.is_none() {
                             // Best-effort orphan teardown; next reconcile pass retries if still present.
@@ -910,5 +924,72 @@ mod tests {
         );
         assert!(node_eligible_for_blank_pvc(&runtime, &[], &kata_sel, true));
         assert!(!node_eligible_for_blank_pvc(&worker, &[], &kata_sel, false));
+    }
+
+    #[test]
+    fn should_sweep_claimed_blank_pvc_handles_soft_deleted_and_unrecorded_claims() {
+        use chrono::TimeDelta;
+
+        let now = chrono::Utc::now();
+        let make_row =
+            |pvc_uid: &str, env_id: Option<&str>, terminal: bool, age_secs: i64| BlankPvcSlotRow {
+                pvc_uid: pvc_uid.to_owned(),
+                namespace: "sandboxes".to_owned(),
+                pvc_name: "cw-bpool-120gi-01234567-workspace".to_owned(),
+                storage_class: "linstor-local".to_owned(),
+                size_gib: 120,
+                node_name: "node-1".to_owned(),
+                state: BlankPvcState::Claimed.as_str().to_owned(),
+                claimed_environment_id: env_id.map(str::to_owned),
+                claimed_environment_terminal: terminal,
+                created_at: now - TimeDelta::seconds(age_secs + 10),
+                updated_at: now - TimeDelta::seconds(age_secs),
+            };
+
+        let mut backend_uids = BTreeSet::new();
+        backend_uids.insert("uid-live".to_owned());
+        backend_uids.insert("uid-destroyed".to_owned());
+
+        // Within ORPHAN_GRACE: never swept even when not yet recorded in backend.
+        let fresh_unrecorded = make_row("uid-fresh", Some("env-creating"), false, 30);
+        assert!(!should_sweep_claimed_blank_pvc(
+            &fresh_unrecorded,
+            &backend_uids,
+            now
+        ));
+
+        // Past ORPHAN_GRACE and missing from backend (e.g. crash/ensure_access error
+        // after lease): swept even though claimed_environment_id is still Some.
+        let stale_unrecorded = make_row("uid-leaked", Some("env-creating"), false, 61);
+        assert!(should_sweep_claimed_blank_pvc(
+            &stale_unrecorded,
+            &backend_uids,
+            now
+        ));
+
+        // Past ORPHAN_GRACE and present in backend for a live env: preserved.
+        let live_claimed = make_row("uid-live", Some("env-running"), false, 600);
+        assert!(!should_sweep_claimed_blank_pvc(
+            &live_claimed,
+            &backend_uids,
+            now
+        ));
+
+        // Past ORPHAN_GRACE and env soft-deleted (destroyed/error): swept even if
+        // claimed_environment_id is Some and backend row was not cleared.
+        let terminal_claimed = make_row("uid-destroyed", Some("env-destroyed"), true, 65);
+        assert!(should_sweep_claimed_blank_pvc(
+            &terminal_claimed,
+            &backend_uids,
+            now
+        ));
+
+        // Past ORPHAN_GRACE and hard-deleted env (claimed_environment_id = None): swept.
+        let hard_deleted = make_row("uid-hard-deleted", None, false, 65);
+        assert!(should_sweep_claimed_blank_pvc(
+            &hard_deleted,
+            &backend_uids,
+            now
+        ));
     }
 }

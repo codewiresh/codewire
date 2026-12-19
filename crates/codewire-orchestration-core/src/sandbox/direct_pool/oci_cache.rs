@@ -15,26 +15,30 @@
 //! registry credentials clone their own fresh writable PVC from `cw-ocicache-<16hex>`
 //! copy-on-write, skipping the entire Phase 1 download + unpack.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use chrono::Utc;
 use codewire_daemon_proto::POD_RUNTIME_OCI_PULL_ONLY_ENV;
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
-use kube::api::{Api, DeleteParams, DynamicObject, GroupVersionKind, PostParams};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+use k8s_openapi::jiff::Timestamp;
+use kube::api::{Api, DeleteParams, DynamicObject, GroupVersionKind, ListParams, PostParams};
 use kube::discovery::ApiResource;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use super::oci_cache_store::{
-    OciCacheEntryRow, OciCacheRefreshState, OciCacheState, abort_oci_cache_refresh,
-    clear_oci_cache_retiring_snapshot, delete_oci_cache_row, generate_oci_cache_build_pod_name,
-    generate_oci_cache_refresh_snapshot_name, is_oci_cache_build_pod_name, is_oci_cache_key,
-    list_oci_cache_entries, mark_oci_cache_building, mark_oci_cache_evicting, mark_oci_cache_ready,
-    mark_oci_cache_refresh_building, mark_oci_cache_refresh_snapshotting,
-    mark_oci_cache_retry_pending, mark_oci_cache_snapshotting, normalize_public_oci_image,
-    oci_cache_build_pvc_name, record_oci_cache_demand, swap_oci_cache_refresh_ready,
+    OCI_CACHE_PREFIX, OciCacheEntryRow, OciCacheRefreshState, OciCacheState, ReadyOciCacheHit,
+    abort_oci_cache_refresh, clear_oci_cache_retiring_snapshot, delete_oci_cache_row,
+    generate_oci_cache_build_pod_name, generate_oci_cache_refresh_snapshot_name,
+    is_oci_cache_build_pod_name, is_oci_cache_key, list_oci_cache_entries, mark_oci_cache_building,
+    mark_oci_cache_evicting, mark_oci_cache_ready, mark_oci_cache_refresh_building,
+    mark_oci_cache_refresh_snapshotting, mark_oci_cache_retry_pending, mark_oci_cache_snapshotting,
+    normalize_public_oci_image, oci_cache_build_pvc_name, record_oci_cache_demand,
+    swap_oci_cache_refresh_ready,
 };
+use super::snapshot_prebind::resolve_pvc_storage_node;
 use super::{
     EGRESS_MODE_LABEL, MANAGED_BY_CODEWIRE, MANAGED_BY_LABEL, attach_workspace_pvc_volume,
     strip_workspace_pool_revision_env,
@@ -67,6 +71,7 @@ const MAX_CONCURRENT_BUILDS: usize = 2;
 const MAX_FAILURE_COUNT: i32 = 3;
 const BUILD_STUCK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const SNAPSHOT_STUCK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const OCI_CACHE_ORPHAN_GRACE: Duration = Duration::from_secs(60);
 
 /// Parsed opt-in OCI image cache configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,15 +267,16 @@ pub fn render_seeded_oci_warm_pool_opts(
     Ok(opts)
 }
 
-/// Look up a ready cached `VolumeSnapshot` (`cw-ocicache-<16hex>`) for a public
-/// `standard` `oci-pull` direct cold create, recording background build demand
-/// on cache miss. Never caches or serves entries when `has_credentials` is true.
+/// Look up a ready cached `VolumeSnapshot` (`cw-ocicache-<16hex>`) and its
+/// recorded storage node for a public `standard` `oci-pull` direct cold create,
+/// recording background build demand on cache miss. Never caches or serves
+/// entries when `has_credentials` is true.
 pub async fn resolve_oci_image_cache_snapshot(
     pool: &PgPool,
     namespace: &str,
     opts: &crate::sandbox::template::TemplateOpts,
     has_credentials: bool,
-) -> Option<String> {
+) -> Option<ReadyOciCacheHit> {
     if has_credentials || opts.workspace_source_snapshot.is_some() {
         return None;
     }
@@ -299,7 +305,7 @@ pub async fn resolve_oci_image_cache_snapshot(
     )
     .await
     {
-        Ok(Some(snapshot)) => Some(snapshot),
+        Ok(Some(hit)) => Some(hit),
         Ok(None) => {
             if let Err(err) = record_oci_cache_demand(
                 pool,
@@ -568,6 +574,217 @@ pub(crate) fn plan_ready_entry_refresh(
     }
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct RecordedOciCacheNames {
+    pub pods: BTreeSet<String>,
+    pub pvcs: BTreeSet<String>,
+    pub snapshots: BTreeSet<String>,
+}
+
+pub(crate) fn collect_recorded_oci_cache_names(rows: &[OciCacheEntryRow]) -> RecordedOciCacheNames {
+    let mut recorded = RecordedOciCacheNames::default();
+    for row in rows {
+        if let Some(pod) = row.builder_pod_name.as_deref() {
+            recorded.pods.insert(pod.to_owned());
+        }
+        if let Some(pod) = row.refresh_pod_name.as_deref() {
+            recorded.pods.insert(pod.to_owned());
+        }
+        if let Some(pvc) = row.builder_pvc_name.as_deref() {
+            recorded.pvcs.insert(pvc.to_owned());
+        }
+        if let Some(pvc) = row.refresh_pvc_name.as_deref() {
+            recorded.pvcs.insert(pvc.to_owned());
+        }
+        recorded.snapshots.insert(row.snapshot_name.clone());
+        if let Some(snap) = row.refresh_snapshot_name.as_deref() {
+            recorded.snapshots.insert(snap.to_owned());
+        }
+        if let Some(snap) = row.retiring_snapshot_name.as_deref() {
+            recorded.snapshots.insert(snap.to_owned());
+        }
+    }
+    recorded
+}
+
+pub(crate) fn is_unrecorded_oci_cache_orphan(
+    name: &str,
+    labels: Option<&BTreeMap<String, String>>,
+    deleting: bool,
+    creation_ts: Option<&Time>,
+    recorded: &BTreeSet<String>,
+    now: Timestamp,
+) -> bool {
+    if deleting || !name.starts_with(OCI_CACHE_PREFIX) || recorded.contains(name) {
+        return false;
+    }
+    let Some(labels) = labels else {
+        return false;
+    };
+    let managed = labels.get(MANAGED_BY_LABEL).map(String::as_str) == Some(MANAGED_BY_CODEWIRE)
+        && labels.get(LABEL_TYPE).map(String::as_str) == Some(OCI_CACHE_BUILD_TYPE);
+    if !managed {
+        return false;
+    }
+    creation_ts
+        .and_then(|ts| now.duration_since(ts.0).try_into().ok())
+        .is_some_and(|age: Duration| age >= OCI_CACHE_ORPHAN_GRACE)
+}
+
+async fn resolve_builder_storage_node(
+    client: &kube::Client,
+    namespace: &str,
+    pvc_name: &str,
+    pod: Option<&Pod>,
+) -> Option<String> {
+    if let Some(node) = resolve_pvc_storage_node(client, namespace, pvc_name).await {
+        return Some(node);
+    }
+    pod.and_then(|p| p.spec.as_ref())
+        .and_then(|s| s.node_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn evict_oci_cache_entry(
+    pool: &PgPool,
+    pods_api: &Api<Pod>,
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    snaps_api: &Api<DynamicObject>,
+    row: &OciCacheEntryRow,
+) -> anyhow::Result<()> {
+    if let Some(pod_name) = row.builder_pod_name.as_deref() {
+        delete_if_present(pods_api, pod_name).await?;
+    }
+    if let Some(pvc_name) = row.builder_pvc_name.as_deref() {
+        delete_if_present(pvcs_api, pvc_name).await?;
+    }
+    if let Some(pod_name) = row.refresh_pod_name.as_deref() {
+        delete_if_present(pods_api, pod_name).await?;
+    }
+    if let Some(pvc_name) = row.refresh_pvc_name.as_deref() {
+        delete_if_present(pvcs_api, pvc_name).await?;
+    }
+    if let Some(snap_name) = row.refresh_snapshot_name.as_deref() {
+        delete_if_present(snaps_api, snap_name).await?;
+    }
+    if let Some(snap_name) = row.retiring_snapshot_name.as_deref() {
+        delete_if_present(snaps_api, snap_name).await?;
+    }
+    delete_if_present(snaps_api, &row.snapshot_name).await?;
+    delete_oci_cache_row(pool, &row.cache_key).await?;
+    Ok(())
+}
+
+async fn sweep_unrecorded_oci_cache_orphans(
+    pods_api: &Api<Pod>,
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    snaps_api: &Api<DynamicObject>,
+    recorded: &RecordedOciCacheNames,
+) -> bool {
+    let selector = ListParams::default().labels(&format!(
+        "{MANAGED_BY_LABEL}={MANAGED_BY_CODEWIRE},{LABEL_TYPE}={OCI_CACHE_BUILD_TYPE}"
+    ));
+    let now_ts = Timestamp::now();
+    let mut swept = false;
+
+    match pods_api.list(&selector).await {
+        Ok(list) => {
+            for pod in &list.items {
+                let Some(name) = pod.metadata.name.as_deref() else {
+                    continue;
+                };
+                if is_unrecorded_oci_cache_orphan(
+                    name,
+                    pod.metadata.labels.as_ref(),
+                    pod.metadata.deletion_timestamp.is_some(),
+                    pod.metadata.creation_timestamp.as_ref(),
+                    &recorded.pods,
+                    now_ts,
+                ) {
+                    tracing::info!(
+                        pod = name,
+                        "oci image cache: deleting unrecorded orphan Pod"
+                    );
+                    if let Err(err) = delete_if_present(pods_api, name).await {
+                        tracing::warn!(pod = name, error = %err, "oci image cache: failed to delete orphan Pod");
+                    } else {
+                        swept = true;
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "oci image cache: failed to list Pods for orphan sweep");
+        }
+    }
+
+    match pvcs_api.list(&selector).await {
+        Ok(list) => {
+            for pvc in &list.items {
+                let Some(name) = pvc.metadata.name.as_deref() else {
+                    continue;
+                };
+                if is_unrecorded_oci_cache_orphan(
+                    name,
+                    pvc.metadata.labels.as_ref(),
+                    pvc.metadata.deletion_timestamp.is_some(),
+                    pvc.metadata.creation_timestamp.as_ref(),
+                    &recorded.pvcs,
+                    now_ts,
+                ) {
+                    tracing::info!(
+                        pvc = name,
+                        "oci image cache: deleting unrecorded orphan PVC"
+                    );
+                    if let Err(err) = delete_if_present(pvcs_api, name).await {
+                        tracing::warn!(pvc = name, error = %err, "oci image cache: failed to delete orphan PVC");
+                    } else {
+                        swept = true;
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "oci image cache: failed to list PVCs for orphan sweep");
+        }
+    }
+
+    match snaps_api.list(&selector).await {
+        Ok(list) => {
+            for snap in &list.items {
+                let Some(name) = snap.metadata.name.as_deref() else {
+                    continue;
+                };
+                if is_unrecorded_oci_cache_orphan(
+                    name,
+                    snap.metadata.labels.as_ref(),
+                    snap.metadata.deletion_timestamp.is_some(),
+                    snap.metadata.creation_timestamp.as_ref(),
+                    &recorded.snapshots,
+                    now_ts,
+                ) {
+                    tracing::info!(
+                        snapshot = name,
+                        "oci image cache: deleting unrecorded orphan VolumeSnapshot"
+                    );
+                    if let Err(err) = delete_if_present(snaps_api, name).await {
+                        tracing::warn!(snapshot = name, error = %err, "oci image cache: failed to delete orphan VolumeSnapshot");
+                    } else {
+                        swept = true;
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "oci image cache: failed to list VolumeSnapshots for orphan sweep");
+        }
+    }
+
+    swept
+}
+
 /// One leader reconcile pass over `oci_image_cache_entries` in `namespace`.
 /// Returns `Ok(true)` if any Kubernetes or DB mutation occurred.
 pub async fn reconcile_oci_image_cache(
@@ -577,8 +794,26 @@ pub async fn reconcile_oci_image_cache(
     namespace: &str,
     draining: bool,
 ) -> anyhow::Result<bool> {
-    let Some(cache_cfg) = configured_oci_cache_config() else {
-        return Ok(false);
+    let cache_cfg = configured_oci_cache_config();
+    let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
+    let snaps_api = volume_snapshots_api(client, namespace);
+
+    let Some(cache_cfg) = cache_cfg else {
+        let rows = list_oci_cache_entries(pool, namespace).await?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        for row in &rows {
+            if row.entry_state().ok() != Some(OciCacheState::Evicting) {
+                mark_oci_cache_evicting(pool, &row.cache_key).await?;
+            }
+            evict_oci_cache_entry(pool, &pods_api, &pvcs_api, &snaps_api, row).await?;
+        }
+        let remaining = list_oci_cache_entries(pool, namespace).await?;
+        let recorded = collect_recorded_oci_cache_names(&remaining);
+        sweep_unrecorded_oci_cache_orphans(&pods_api, &pvcs_api, &snaps_api, &recorded).await;
+        return Ok(true);
     };
     if cfg.volume_snapshot_class.trim().is_empty()
         || cfg.standard_runtime.is_none()
@@ -588,9 +823,6 @@ pub async fn reconcile_oci_image_cache(
     }
 
     let mut wrote = false;
-    let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
-    let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
-    let snaps_api = volume_snapshots_api(client, namespace);
     let now = Utc::now();
 
     // 1. Seed configured public images when not draining.
@@ -640,8 +872,11 @@ pub async fn reconcile_oci_image_cache(
                     .to_std()
                     .unwrap_or_default();
                 if phase == Some("Succeeded") {
-                    delete_if_present(&pods_api, pod_name).await?;
                     if let Some(pvc_name) = row.builder_pvc_name.as_deref() {
+                        let storage_node =
+                            resolve_builder_storage_node(client, namespace, pvc_name, pod.as_ref())
+                                .await;
+                        delete_if_present(&pods_api, pod_name).await?;
                         let snap = render_cache_volume_snapshot(
                             namespace,
                             &row.snapshot_name,
@@ -654,14 +889,18 @@ pub async fn reconcile_oci_image_cache(
                             Err(kube::Error::Api(err)) if err.code == 409 => {}
                             Err(err) => return Err(err.into()),
                         }
-                        mark_oci_cache_snapshotting(pool, &row.cache_key).await?;
+                        mark_oci_cache_snapshotting(pool, &row.cache_key, storage_node.as_deref())
+                            .await?;
                         wrote = true;
                         tracing::info!(
                             cache_key = %row.cache_key,
                             image = %row.canonical_image,
                             snapshot = %row.snapshot_name,
+                            storage_node = ?storage_node,
                             "oci image cache: builder Pod succeeded; snapshotting volume"
                         );
+                    } else {
+                        delete_if_present(&pods_api, pod_name).await?;
                     }
                 } else if phase == Some("Failed") || pod.is_none() || age > BUILD_STUCK_TIMEOUT {
                     tracing::warn!(
@@ -675,6 +914,7 @@ pub async fn reconcile_oci_image_cache(
                     if let Some(pvc_name) = row.builder_pvc_name.as_deref() {
                         delete_if_present(&pvcs_api, pvc_name).await?;
                     }
+                    delete_if_present(&snaps_api, &row.snapshot_name).await?;
                     if row.failure_count + 1 >= MAX_FAILURE_COUNT {
                         mark_oci_cache_evicting(pool, &row.cache_key).await?;
                     } else {
@@ -755,6 +995,12 @@ pub async fn reconcile_oci_image_cache(
                     ReadyRefreshAction::AdvanceRefreshBuilding => {
                         active_builds += 1;
                         let Some(pod_name) = row.refresh_pod_name.as_deref() else {
+                            if let Some(pvc_name) = row.refresh_pvc_name.as_deref() {
+                                delete_if_present(&pvcs_api, pvc_name).await?;
+                            }
+                            if let Some(snap_name) = row.refresh_snapshot_name.as_deref() {
+                                delete_if_present(&snaps_api, snap_name).await?;
+                            }
                             abort_oci_cache_refresh(pool, &row.cache_key).await?;
                             wrote = true;
                             continue;
@@ -770,11 +1016,18 @@ pub async fn reconcile_oci_image_cache(
                             .to_std()
                             .unwrap_or_default();
                         if phase == Some("Succeeded") {
-                            delete_if_present(&pods_api, pod_name).await?;
                             if let (Some(pvc_name), Some(refresh_snap_name)) = (
                                 row.refresh_pvc_name.as_deref(),
                                 row.refresh_snapshot_name.as_deref(),
                             ) {
+                                let storage_node = resolve_builder_storage_node(
+                                    client,
+                                    namespace,
+                                    pvc_name,
+                                    pod.as_ref(),
+                                )
+                                .await;
+                                delete_if_present(&pods_api, pod_name).await?;
                                 let snap = render_cache_volume_snapshot(
                                     namespace,
                                     refresh_snap_name,
@@ -787,15 +1040,23 @@ pub async fn reconcile_oci_image_cache(
                                     Err(kube::Error::Api(err)) if err.code == 409 => {}
                                     Err(err) => return Err(err.into()),
                                 }
-                                mark_oci_cache_refresh_snapshotting(pool, &row.cache_key).await?;
+                                mark_oci_cache_refresh_snapshotting(
+                                    pool,
+                                    &row.cache_key,
+                                    storage_node.as_deref(),
+                                )
+                                .await?;
                                 wrote = true;
                                 tracing::info!(
                                     cache_key = %row.cache_key,
                                     image = %row.canonical_image,
                                     active_snapshot = %row.snapshot_name,
                                     refresh_snapshot = %refresh_snap_name,
+                                    storage_node = ?storage_node,
                                     "oci image cache: blue-green refresh builder succeeded; snapshotting replacement"
                                 );
+                            } else {
+                                delete_if_present(&pods_api, pod_name).await?;
                             }
                         } else if phase == Some("Failed")
                             || pod.is_none()
@@ -812,6 +1073,9 @@ pub async fn reconcile_oci_image_cache(
                             if let Some(pvc_name) = row.refresh_pvc_name.as_deref() {
                                 delete_if_present(&pvcs_api, pvc_name).await?;
                             }
+                            if let Some(snap_name) = row.refresh_snapshot_name.as_deref() {
+                                delete_if_present(&snaps_api, snap_name).await?;
+                            }
                             abort_oci_cache_refresh(pool, &row.cache_key).await?;
                             wrote = true;
                         }
@@ -819,6 +1083,9 @@ pub async fn reconcile_oci_image_cache(
                     ReadyRefreshAction::AdvanceRefreshSnapshotting => {
                         active_builds += 1;
                         let Some(refresh_snap_name) = row.refresh_snapshot_name.as_deref() else {
+                            if let Some(pvc_name) = row.refresh_pvc_name.as_deref() {
+                                delete_if_present(&pvcs_api, pvc_name).await?;
+                            }
                             abort_oci_cache_refresh(pool, &row.cache_key).await?;
                             wrote = true;
                             continue;
@@ -865,26 +1132,7 @@ pub async fn reconcile_oci_image_cache(
                 }
             }
             OciCacheState::Evicting => {
-                if let Some(pod_name) = row.builder_pod_name.as_deref() {
-                    delete_if_present(&pods_api, pod_name).await?;
-                }
-                if let Some(pvc_name) = row.builder_pvc_name.as_deref() {
-                    delete_if_present(&pvcs_api, pvc_name).await?;
-                }
-                if let Some(pod_name) = row.refresh_pod_name.as_deref() {
-                    delete_if_present(&pods_api, pod_name).await?;
-                }
-                if let Some(pvc_name) = row.refresh_pvc_name.as_deref() {
-                    delete_if_present(&pvcs_api, pvc_name).await?;
-                }
-                if let Some(snap_name) = row.refresh_snapshot_name.as_deref() {
-                    delete_if_present(&snaps_api, snap_name).await?;
-                }
-                if let Some(snap_name) = row.retiring_snapshot_name.as_deref() {
-                    delete_if_present(&snaps_api, snap_name).await?;
-                }
-                delete_if_present(&snaps_api, &row.snapshot_name).await?;
-                delete_oci_cache_row(pool, &row.cache_key).await?;
+                evict_oci_cache_entry(pool, &pods_api, &pvcs_api, &snaps_api, row).await?;
                 wrote = true;
             }
             OciCacheState::Pending => {
@@ -948,7 +1196,14 @@ pub async fn reconcile_oci_image_cache(
                     error = %err,
                     "oci image cache: failed to create builder Pod"
                 );
-                let _ = delete_if_present(&pvcs_api, &objects.pvc_name).await;
+                if let Err(del_err) = delete_if_present(&pvcs_api, &objects.pvc_name).await {
+                    tracing::warn!(
+                        cache_key = %row.cache_key,
+                        pvc = %objects.pvc_name,
+                        error = %del_err,
+                        "oci image cache: failed to delete builder PVC after Pod create error; orphan sweeper will retry"
+                    );
+                }
                 mark_oci_cache_retry_pending(pool, &row.cache_key).await?;
                 wrote = true;
                 continue;
@@ -1010,7 +1265,14 @@ pub async fn reconcile_oci_image_cache(
                     error = %err,
                     "oci image cache: failed to create blue-green refresh builder Pod"
                 );
-                let _ = delete_if_present(&pvcs_api, &objects.pvc_name).await;
+                if let Err(del_err) = delete_if_present(&pvcs_api, &objects.pvc_name).await {
+                    tracing::warn!(
+                        cache_key = %row.cache_key,
+                        pvc = %objects.pvc_name,
+                        error = %del_err,
+                        "oci image cache: failed to delete blue-green refresh PVC after Pod create error; orphan sweeper will retry"
+                    );
+                }
                 abort_oci_cache_refresh(pool, &row.cache_key).await?;
                 wrote = true;
                 continue;
@@ -1027,6 +1289,19 @@ pub async fn reconcile_oci_image_cache(
                 "oci image cache: started blue-green replacement builder Pod"
             );
         }
+    }
+
+    // 5. Sweep unrecorded orphaned cw-ocicache-* Pods, PVCs, and VolumeSnapshots
+    // older than OCI_CACHE_ORPHAN_GRACE (e.g. crash between K8s create and DB
+    // update, or transient delete failure during rollback).
+    let current_rows = if wrote {
+        list_oci_cache_entries(pool, namespace).await?
+    } else {
+        rows
+    };
+    let recorded = collect_recorded_oci_cache_names(&current_rows);
+    if sweep_unrecorded_oci_cache_orphans(&pods_api, &pvcs_api, &snaps_api, &recorded).await {
+        wrote = true;
     }
 
     Ok(wrote)
@@ -1556,6 +1831,7 @@ mod tests {
             storage_class: "linstor-local".to_owned(),
             size_gib: 20,
             snapshot_name: format!("cw-ocicache-{cache_key}"),
+            storage_node: Some("node-2".to_owned()),
             builder_pod_name: None,
             builder_pvc_name: None,
             state: OciCacheState::Ready.as_str().to_owned(),
@@ -1566,6 +1842,7 @@ mod tests {
             updated_at: built_at,
             refresh_state: None,
             refresh_snapshot_name: None,
+            refresh_storage_node: None,
             refresh_pod_name: None,
             refresh_pvc_name: None,
             refresh_started_at: None,
@@ -1643,5 +1920,106 @@ mod tests {
             plan_ready_entry_refresh(&digest_pinned, 6, now).unwrap(),
             ReadyRefreshAction::KeepReady
         );
+    }
+
+    #[test]
+    fn collect_recorded_names_and_unrecorded_orphan_predicate() {
+        let now = Utc::now();
+        let mut row = ready_row_fixture("0000000000000001", "docker.io/library/ubuntu:24.04", now);
+        row.builder_pod_name = Some("cw-ocicache-0000000000000001-build-aaaaaaaa".to_owned());
+        row.builder_pvc_name =
+            Some("cw-ocicache-0000000000000001-build-aaaaaaaa-workspace".to_owned());
+        row.refresh_pod_name = Some("cw-ocicache-0000000000000001-build-bbbbbbbb".to_owned());
+        row.refresh_pvc_name =
+            Some("cw-ocicache-0000000000000001-build-bbbbbbbb-workspace".to_owned());
+        row.refresh_snapshot_name = Some("cw-ocicache-ffffffffffffffff".to_owned());
+        row.retiring_snapshot_name = Some("cw-ocicache-eeeeeeeeeeeeeeee".to_owned());
+
+        let recorded = collect_recorded_oci_cache_names(&[row]);
+        assert!(
+            recorded
+                .pods
+                .contains("cw-ocicache-0000000000000001-build-aaaaaaaa")
+        );
+        assert!(
+            recorded
+                .pods
+                .contains("cw-ocicache-0000000000000001-build-bbbbbbbb")
+        );
+        assert!(
+            recorded
+                .pvcs
+                .contains("cw-ocicache-0000000000000001-build-aaaaaaaa-workspace")
+        );
+        assert!(
+            recorded
+                .pvcs
+                .contains("cw-ocicache-0000000000000001-build-bbbbbbbb-workspace")
+        );
+        assert!(recorded.snapshots.contains("cw-ocicache-0000000000000001"));
+        assert!(recorded.snapshots.contains("cw-ocicache-ffffffffffffffff"));
+        assert!(recorded.snapshots.contains("cw-ocicache-eeeeeeeeeeeeeeee"));
+
+        let now_ts = Timestamp::now();
+        let old_ts = Time(now_ts - k8s_openapi::jiff::SignedDuration::from_secs(65));
+        let fresh_ts = Time(now_ts - k8s_openapi::jiff::SignedDuration::from_secs(15));
+        let labels = BTreeMap::from([
+            (MANAGED_BY_LABEL.to_owned(), MANAGED_BY_CODEWIRE.to_owned()),
+            (LABEL_TYPE.to_owned(), OCI_CACHE_BUILD_TYPE.to_owned()),
+        ]);
+
+        // Unrecorded cw-ocicache-* object past grace with matching labels -> orphan.
+        assert!(is_unrecorded_oci_cache_orphan(
+            "cw-ocicache-0000000000000001-build-cccccccc-workspace",
+            Some(&labels),
+            false,
+            Some(&old_ts),
+            &recorded.pvcs,
+            now_ts,
+        ));
+        // Recorded object -> never swept.
+        assert!(!is_unrecorded_oci_cache_orphan(
+            "cw-ocicache-0000000000000001-build-aaaaaaaa-workspace",
+            Some(&labels),
+            false,
+            Some(&old_ts),
+            &recorded.pvcs,
+            now_ts,
+        ));
+        // Within 60s grace -> never swept.
+        assert!(!is_unrecorded_oci_cache_orphan(
+            "cw-ocicache-0000000000000001-build-cccccccc-workspace",
+            Some(&labels),
+            false,
+            Some(&fresh_ts),
+            &recorded.pvcs,
+            now_ts,
+        ));
+        // Already deleting -> never swept again.
+        assert!(!is_unrecorded_oci_cache_orphan(
+            "cw-ocicache-0000000000000001-build-cccccccc-workspace",
+            Some(&labels),
+            true,
+            Some(&old_ts),
+            &recorded.pvcs,
+            now_ts,
+        ));
+        // Non-ocicache prefix or missing/wrong labels -> never swept.
+        assert!(!is_unrecorded_oci_cache_orphan(
+            "cw-snap-0000000000000001",
+            Some(&labels),
+            false,
+            Some(&old_ts),
+            &recorded.snapshots,
+            now_ts,
+        ));
+        assert!(!is_unrecorded_oci_cache_orphan(
+            "cw-ocicache-9999999999999999",
+            None,
+            false,
+            Some(&old_ts),
+            &recorded.snapshots,
+            now_ts,
+        ));
     }
 }

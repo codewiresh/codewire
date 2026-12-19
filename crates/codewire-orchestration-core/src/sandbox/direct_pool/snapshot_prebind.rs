@@ -182,22 +182,28 @@ pub async fn resolve_pvc_storage_node(
         .filter(|s| !s.is_empty())
 }
 
-/// Choose a deterministic eligible storage node from `nodes`, or `None` when no
-/// node satisfies the runtime scheduling/KVM constraints (e.g. non-KVM Kind
-/// clusters, which keep the simultaneous PVC+Pod create path).
+/// Choose an eligible storage node from `nodes` only when the cluster has a
+/// single eligible node. On multi-node clusters, an unpinned `VolumeSnapshot`
+/// may reside on any node, so stamping `.min()` would skew 100% of restores to
+/// one node and fail local snapshot restores hosted on other nodes; returning
+/// `None` falls back to simultaneous PVC+Pod creation so `kube-scheduler` and
+/// CSI topology bind on the snapshot's actual node.
 pub fn select_snapshot_storage_node(
     nodes: &[Node],
     tolerations: &[Toleration],
     node_selector: &BTreeMap<String, String>,
     require_kvm: bool,
 ) -> Option<String> {
-    nodes
+    let mut eligible = nodes
         .iter()
         .filter(|node| node_eligible_for_blank_pvc(node, tolerations, node_selector, require_kvm))
         .filter_map(|node| node.metadata.name.as_deref())
-        .filter(|name| !name.is_empty())
-        .min()
-        .map(str::to_owned)
+        .filter(|name| !name.is_empty());
+    let first = eligible.next()?;
+    if eligible.next().is_some() {
+        return None;
+    }
+    Some(first.to_owned())
 }
 
 /// Query cluster nodes and `RuntimeClass/standard` to pick an eligible storage
@@ -430,16 +436,27 @@ mod tests {
     }
 
     #[test]
-    fn select_snapshot_storage_node_picks_deterministic_kvm_node_or_none_on_kind() {
+    fn select_snapshot_storage_node_pins_only_single_node_and_avoids_multi_node_min_skew() {
         let selector = BTreeMap::from([("node-role".to_owned(), "sandbox".to_owned())]);
-        let nodes = vec![
+        let single_eligible = vec![
+            make_node("worker-0", None, &[]),
+            make_node("runtime-b", Some("100"), &[("node-role", "sandbox")]),
+        ];
+        assert_eq!(
+            select_snapshot_storage_node(&single_eligible, &[], &selector, true).as_deref(),
+            Some("runtime-b")
+        );
+
+        // Multi-node clusters must return None for unpinned snapshots rather than
+        // always stamping `.min()` and failing/skewing restores on other nodes.
+        let multi_eligible = vec![
             make_node("worker-0", None, &[]),
             make_node("runtime-b", Some("100"), &[("node-role", "sandbox")]),
             make_node("runtime-a", Some("100"), &[("node-role", "sandbox")]),
         ];
         assert_eq!(
-            select_snapshot_storage_node(&nodes, &[], &selector, true).as_deref(),
-            Some("runtime-a")
+            select_snapshot_storage_node(&multi_eligible, &[], &selector, true),
+            None
         );
 
         // Kind / non-KVM nodes return None when require_kvm is true.
