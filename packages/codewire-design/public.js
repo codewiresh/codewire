@@ -121,15 +121,18 @@ void main() {
   vec3 rd = normalize(fw + (uv.x * rt + uv.y * up) * uTan), ro = uCam;
   mat2 R = rot(uRoll); ro.xy = R * ro.xy; rd.xy = R * rd.xy;      // the rope lies at an angle across the page
   float pix = 2.0 * uTan / uRes.y;
-  vec3 bg = uBg;
+  vec3 rainCol = vec3(0.0);
+  float rainA = 0.0;
   if (uRain > 0.0) {
-    // painted into the paper, so it reads on light and dark alike; the colour's alpha is its strength
     vec3 r = rainLayer(vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y), uRainT);
-    bg = mix(bg, uRainC, clamp(r.x, 0.0, 1.0) * uRain);
-    bg = mix(bg, uRainH, clamp(r.y, 0.0, 1.0) * uRain);
-    bg = mix(bg, uRainH, clamp(r.z, 0.0, 1.0) * clamp(uRain * 1.5 + 0.1, 0.0, 0.55));   // the pointer's trail, a little above the rain's own strength
+    float a1 = clamp(r.x, 0.0, 1.0) * uRain;
+    float a2 = clamp(r.y, 0.0, 1.0) * uRain;
+    float a3 = clamp(r.z, 0.0, 1.0) * clamp(uRain * 1.5 + 0.1, 0.0, 0.55);
+    rainA = clamp(max(max(a1, a2), a3), 0.0, 1.0);
+    rainCol = mix(uRainC, uRainH, clamp((a2 + a3) / max(rainA, 0.001), 0.0, 1.0));
   }
-  vec3 col = bg;
+  vec3 outRgb = rainCol * rainA;
+  float outA = rainA;
   float Rb = RS0 * uSpread + RSTR * uWS + 0.35 + max(uHov.y, 0.0) * (RS0 * 0.36 + RSTR * 0.18);
   float a = dot(rd.yz, rd.yz), b = dot(ro.yz, rd.yz), c = dot(ro.yz, ro.yz) - Rb * Rb, disc = b * b - a * c;
   if (disc > 0.0 && uFade < 0.995) {
@@ -168,10 +171,13 @@ void main() {
       float fog = 1.0 - exp(-max(t - 4.0, 0.0) * 0.035);
       // the rain is the back layer: the wire covers it, and only lets it through as the wire itself fades out
       float fd = clamp(fog + uFade, 0.0, 1.0);
-      col = mix(cc, mix(uBg, bg, fd * fd * fd), fd);
+      float wireA = 1.0 - fd;
+      float bgRainA = rainA * (fd * fd * fd);
+      outRgb = cc * wireA + rainCol * bgRainA * (1.0 - wireA);
+      outA = wireA + bgRainA * (1.0 - wireA);
     }
   }
-  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor = vec4(outRgb, outA);
 }
 `;
 
@@ -240,6 +246,65 @@ void main() {
     applyLook();
   });
   applyLook();
+
+  /* ---------- pointer-reactive liquid-chrome button sheen (disabled on flat-button public pages) ---------- */
+  if (!reduce && document.body.dataset.route !== 'home' && document.body.dataset.route !== 'pricing' && document.body.dataset.route !== 'clusters') {
+    const CHROME_SEL = '.pill, .float-nav .nav-cta, .hero-install-bar .mini-copy, .cw-hero-arrow';
+    const tracked = new Map();
+    let raf = 0;
+    const ensure = (el) => {
+      let s = tracked.get(el);
+      if (!s) {
+        s = { x: 26, y: 18, tx: 26, ty: 18 };
+        tracked.set(el, s);
+      }
+      return s;
+    };
+    const tick = () => {
+      raf = 0;
+      let moving = false;
+      tracked.forEach((s, el) => {
+        s.x += (s.tx - s.x) * 0.26;
+        s.y += (s.ty - s.y) * 0.26;
+        el.style.setProperty('--mx', `${s.x.toFixed(1)}%`);
+        el.style.setProperty('--my', `${s.y.toFixed(1)}%`);
+        if (Math.abs(s.tx - s.x) > 0.15 || Math.abs(s.ty - s.y) > 0.15) moving = true;
+      });
+      if (moving) raf = requestAnimationFrame(tick);
+    };
+    const kick = () => { if (!raf) raf = requestAnimationFrame(tick); };
+    document.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch') return;
+      const btn = e.target instanceof Element ? e.target.closest(CHROME_SEL) : null;
+      if (btn) {
+        const r = btn.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          const s = ensure(btn);
+          s.tx = Math.max(0, Math.min(100, ((e.clientX - r.left) / r.width) * 100));
+          s.ty = Math.max(0, Math.min(100, ((e.clientY - r.top) / r.height) * 100));
+          kick();
+        }
+      }
+      tracked.forEach((s, el) => {
+        if (el !== btn) {
+          const r = el.getBoundingClientRect();
+          const pad = 110;
+          if (e.clientX >= r.left - pad && e.clientX <= r.right + pad && e.clientY >= r.top - pad && e.clientY <= r.bottom + pad && r.width > 0 && r.height > 0) {
+            s.tx = Math.max(-20, Math.min(120, ((e.clientX - r.left) / r.width) * 100));
+            s.ty = Math.max(-20, Math.min(120, ((e.clientY - r.top) / r.height) * 100));
+          } else {
+            s.tx = 26;
+            s.ty = 18;
+          }
+          kick();
+        }
+      });
+    }, { passive: true });
+    document.addEventListener('pointerleave', () => {
+      tracked.forEach((s) => { s.tx = 26; s.ty = 18; });
+      kick();
+    });
+  }
 
   /* ---------- floating nav scroll state, mobile menu & monumental footer wordmark ---------- */
   const floatNav = $('#floatNav');
@@ -445,6 +510,38 @@ void main() {
     }
   }
 
+  /* ---------- 1080p desktop demo video controls (replay + fullscreen + visibility autoplay) ---------- */
+  {
+    const heroVideo = $('#heroDesktopVideo');
+    const videoReplayBtn = $('#heroVideoReplay');
+    const fsBtn = $('#heroVideoFullscreen');
+    if (heroVideo) {
+      let videoVis = false;
+      const syncVideo = () => {
+        if (reduce) {
+          heroVideo.removeAttribute('autoplay');
+          heroVideo.pause();
+          return;
+        }
+        if (videoVis && !document.hidden) heroVideo.play().catch(() => {});
+        else heroVideo.pause();
+      };
+      videoReplayBtn?.addEventListener('click', () => {
+        heroVideo.currentTime = 0;
+        heroVideo.play().catch(() => {});
+      });
+      fsBtn?.addEventListener('click', () => {
+        if (heroVideo.requestFullscreen) heroVideo.requestFullscreen().catch(() => {});
+        else if (heroVideo.webkitEnterFullscreen) heroVideo.webkitEnterFullscreen();
+      });
+      new IntersectionObserver((es) => {
+        videoVis = lastEntry(es).isIntersecting;
+        syncVideo();
+      }, { threshold: 0.1 }).observe(heroVideo);
+      document.addEventListener('visibilitychange', syncVideo);
+    }
+  }
+
   /* ---------- local / cloud mini terminal fade ---------- */
   {
     const miniTerm = $('.mini-term[data-where]');
@@ -511,7 +608,13 @@ void main() {
         if (manual) wbManualUntil = performance.now() + 18000;
         const activeSlide = wbSlides[wbIndex];
         const k = activeSlide.dataset.wb;
-        wbSlides.forEach((sl, i) => sl.classList.toggle('active', i === wbIndex));
+        wbSlides.forEach((sl, i) => {
+          const on = i === wbIndex;
+          sl.classList.toggle('active', on);
+          if (sl.getAttribute('role') === 'tab') sl.setAttribute('aria-selected', String(on));
+          const barFill = $('.ca-wb-bar-fill', sl);
+          if (barFill) barFill.style.height = (on && (reduce || manual)) ? '100%' : '0%';
+        });
         wbDots.forEach((dot, i) => {
           const on = i === wbIndex;
           dot.classList.toggle('active', on);
@@ -533,13 +636,17 @@ void main() {
         if (!wbVis || document.hidden) { wbLast = 0; return; }
         const dt = wbLast ? Math.max(0, Math.min(100, now - wbLast)) : 0;
         wbLast = now;
-        const activeFill = $('.wb-dot-fill', wbDots[wbIndex]);
+        const activeFill = wbDots[wbIndex] ? $('.wb-dot-fill', wbDots[wbIndex]) : null;
+        const activeBar = wbSlides[wbIndex] ? $('.ca-wb-bar-fill', wbSlides[wbIndex]) : null;
         if (!wbHover && now > wbManualUntil) {
           wbElapsed += dt;
-          if (activeFill) activeFill.style.width = Math.min(100, (wbElapsed / WB_DURATION) * 100).toFixed(1) + '%';
+          const pct = Math.min(100, (wbElapsed / WB_DURATION) * 100).toFixed(1) + '%';
+          if (activeFill) activeFill.style.width = pct;
+          if (activeBar) activeBar.style.height = pct;
           if (wbElapsed >= WB_DURATION) setWorkbench(wbIndex + 1, false);
-        } else if (activeFill && now <= wbManualUntil) {
-          activeFill.style.width = '100%';
+        } else if (now <= wbManualUntil) {
+          if (activeFill) activeFill.style.width = '100%';
+          if (activeBar) activeBar.style.height = '100%';
         }
         wbRaf = requestAnimationFrame(wbTick);
       };
@@ -549,6 +656,11 @@ void main() {
         if (!reduce && wbVis && !document.hidden) wbRaf = requestAnimationFrame(wbTick);
       };
 
+      wbSlides.forEach((sl, idx) => {
+        if (sl.matches('button, [role="tab"]')) {
+          sl.addEventListener('click', () => { setWorkbench(idx, true); syncWb(); });
+        }
+      });
       wbDots.forEach((dot, idx) => {
         dot.addEventListener('click', () => { setWorkbench(idx, true); syncWb(); });
       });
@@ -559,8 +671,10 @@ void main() {
       addEventListener('pageshow', syncWb);
 
       if (reduce) {
-        const fill = $('.wb-dot-fill', wbDots[wbIndex]);
+        const fill = wbDots[wbIndex] ? $('.wb-dot-fill', wbDots[wbIndex]) : null;
         if (fill) fill.style.width = '100%';
+        const bar = wbSlides[wbIndex] ? $('.ca-wb-bar-fill', wbSlides[wbIndex]) : null;
+        if (bar) bar.style.height = '100%';
       }
 
       let previewCount = 3;
@@ -681,12 +795,47 @@ void main() {
       stack.forEach((item) => { if (!used.has(item)) item.copies.forEach((copy) => { copy.style.opacity = '0'; }); });
     };
 
+    const hostBtns = $$('.cw-egress-host', sec);
+    let activeAllowBtn = hostBtns.find((b) => b.dataset.egressAllow === 'true') || null;
+    let activeDenyBtn = hostBtns.find((b) => b.dataset.egressAllow === 'false') || null;
+    const setHostLabel = (node, host, port) => {
+      if (!node) return;
+      const pEl = document.createElement('i');
+      pEl.textContent = ':' + port;
+      node.replaceChildren(document.createTextNode(host), pEl);
+    };
+    const applyHost = (btn, jump) => {
+      const host = btn.dataset.egressHost || '';
+      const port = btn.dataset.egressPort || '443';
+      const allow = btn.dataset.egressAllow === 'true';
+      const hp = host + ':' + port;
+      if (allow) {
+        activeAllowBtn = btn;
+        setHostLabel($('[data-egress-allow-label]', sec), host, port);
+        $$('[data-egress-allow-hp]', sec).forEach((n) => { n.textContent = hp; });
+        if (jump) elapsed = 0;
+      } else {
+        activeDenyBtn = btn;
+        setHostLabel($('[data-egress-deny-label]', sec), host, port);
+        $$('[data-egress-deny-hp]', sec).forEach((n) => { n.textContent = hp; });
+        const msg = $('[data-egress-deny-msg]', sec);
+        if (msg) msg.textContent = 'Refused: ' + hp + ' (name not allowed)';
+        if (jump) elapsed = ALLOWED_RUN;
+      }
+      if (jump) { last = 0; paint(); }
+    };
+    hostBtns.forEach((btn) => btn.addEventListener('click', () => applyHost(btn, true)));
+
     const paint = () => {
       const second = elapsed >= ALLOWED_RUN, at = second ? elapsed - ALLOWED_RUN : elapsed, judged = at >= TIMES[1][1];
       const tone = judged ? (second ? 'no' : 'ok') : '';
       const step = Math.max(0, Math.min(second ? 1 : events.length - 1, TIMES.filter(([start]) => at >= start).length - 1));
       figure.dataset.proxyPhase = (second ? 'b' : 'a') + (judged ? 1 : 0);
       figure.dataset.proxyTone = tone;
+      if (hostBtns.length) {
+        const curBtn = second ? activeDenyBtn : activeAllowBtn;
+        hostBtns.forEach((b) => b.classList.toggle('is-active', b === curBtn));
+      }
       if (step !== focused) {
         focused = step;
         list.style.setProperty('--proxy-focus-y', events[step].li.offsetTop + 'px');
@@ -1413,8 +1562,18 @@ void main() {
   onLook.push(() => { drawNet(performance.now()); netDrawn = true; });
   }
 
-  /* ---------- exploded isolation diagram (#isoc) ---------- */
-  const IT = {}; const isoTok = () => { const cs = getComputedStyle(document.body); ['paper', 'ink', 'grey', 'signal'].forEach((k) => (IT[k] = cs.getPropertyValue('--' + k).trim())); IT.paper = cs.getPropertyValue('--bento-card-solid').trim() || IT.paper; IT.sans = cs.getPropertyValue('--f-sans'); IT.mono = cs.getPropertyValue('--f-mono'); };
+  /* ---------- exploded isolation diagram (#isoc) & sizing trays (#szc) ---------- */
+  const IT = {};
+  const readTok = (el) => {
+    const cs = getComputedStyle(el || document.body);
+    const tok = {};
+    ['paper', 'ink', 'grey', 'signal'].forEach((k) => (tok[k] = cs.getPropertyValue('--' + k).trim()));
+    tok.paper = cs.getPropertyValue('--bento-card-solid').trim() || tok.paper;
+    tok.sans = cs.getPropertyValue('--f-sans');
+    tok.mono = cs.getPropertyValue('--f-mono');
+    return tok;
+  };
+  const isoTok = (el) => Object.assign(IT, readTok(el || $('#isoc') || document.body));
   isoTok();
   const rgbT = (c) => { c = String(c).trim(); if (c[0] === '#') { const n = parseInt(c.slice(1, 7), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; } const m = c.match(/[\d.]+/g); return m ? m.slice(0, 3).map(Number) : [0, 0, 0]; };
   const mixT = (a, b, t) => { const A = rgbT(a), B = rgbT(b); return `rgb(${A.map((v, i) => Math.round(v + (B[i] - v) * t)).join(',')})`; };
@@ -1467,6 +1626,7 @@ void main() {
   const isoDraw = (now) => {
     const g = ig, { w, h } = ISOC;
     if (!w || !h) return;
+    isoTok(isoCv);
     const t = reduce ? 0 : now / 1000, dt = Math.max(0, Math.min(0.1, (now - (ISOC.last || now)) / 1000)); ISOC.last = now;
     const Cc = Math.cos(Math.PI / 6), Sn = Math.sin(Math.PI / 6);
     const bt = reduce || ISOC.t0 == null ? 99 : Math.max(0, t - ISOC.t0), built = bt > 4.4;
@@ -1688,6 +1848,7 @@ void main() {
     const draw = (now) => {
       const { w, h } = Z;
       if (!w || !h) return;
+      isoTok(cv);
       const t = reduce ? 0 : now / 1000, bt = reduce || Z.t0 == null ? (reduce ? 99 : 0) : Math.max(0, t - Z.t0);
       if (Z.hT == null && bt > 3) Z.hT = t;
       let lt = Z.hT == null || reduce ? 2.5 : t - Z.hT; if (lt > 9) { Z.hT = t; Z.hk = (Z.hk + 1) % 6; lt = 0; }
@@ -1743,19 +1904,20 @@ void main() {
   /* ---------- the wire behind the page ---------- */
   const canvas = $('#wire');
   if (!canvas) return;
-  const gl = webgl(canvas, { antialias: false, alpha: false, powerPreference: 'high-performance' });
+  const gl = webgl(canvas, { antialias: false, alpha: true, premultipliedAlpha: true, powerPreference: 'high-performance' });
   if (!gl) { canvas.remove(); return; }
   const ST = {
     top:       { cam: [-0.8, 0.0, 7.2],  tgt: [0.2, 0.0, 0],    roll: -0.14,  spread: 1.0, twist: 1.0,  fade: 0.0,  fov: 40, ws: 1.0 },
     speed:     { cam: [4.2, 0.9, 5.8],   tgt: [-0.4, 0.0, 0],   roll: 0.52,   spread: 1.6, twist: 0.6,  fade: 0.18, fov: 42, ws: 1.0 },
-    sessions:  { cam: [5.0, 1.1, 4.8],   tgt: [-0.6, 0.0, 0],   roll: 0.40,   spread: 1.85, twist: 0.45, fade: 0.16, fov: 42, ws: 1.0 },
+    where:     { cam: [3.6, 0.7, 6.4],   tgt: [-0.4, 0.0, 0],   roll: 0.36,   spread: 1.45, twist: 0.7, fade: 0.22, fov: 42, ws: 1.0 },
+    choose:    { cam: [1.4, 0.2, 7.8],   tgt: [0.0, 0.0, 0],    roll: 0.92,   spread: 1.15, twist: 0.9, fade: 0.16, fov: 43, ws: 1.0 },
+    sessions:  { cam: [5.0, 1.1, 4.8],   tgt: [-0.6, 0.0, 0],   roll: 0.40,   spread: 1.85, twist: 0.45, fade: 0.24, fov: 42, ws: 1.0 },
     workbench: { cam: [2.2, 0.6, 7.4],   tgt: [-0.2, 0.0, 0],   roll: 1.05,   spread: 1.25, twist: 0.85, fade: 0.14, fov: 43, ws: 1.0 },
     safety:    { cam: [0.0, 0.0, 8.6],   tgt: [0.0, 0.0, 0],    roll: 1.52,   spread: 1.05, twist: 1.0,  fade: 0.12, fov: 44, ws: 1.0 },
-    mesh:      { cam: [-1.0, 1.2, 13.5], tgt: [0.6, -0.3, 0],   roll: 0.32,   spread: 4.6, twist: 0.34, fade: 0.16, fov: 44, ws: 2.4 },
+    mesh:      { cam: [-1.0, 1.2, 13.5], tgt: [0.6, -0.3, 0],   roll: 0.32,   spread: 4.6, twist: 0.34, fade: 0.22, fov: 44, ws: 2.4 },
     tools:     { cam: [2.8, 1.2, 5.4],   tgt: [-1.1, -0.2, 0],  roll: -0.48,  spread: 1.05, twist: 1.0,  fade: 0.18, fov: 42, ws: 1.0 },
     open:      { cam: [0.0, 0.0, 10.2],  tgt: [0.0, 1.2, 0],    roll: 0.08,   spread: 1.0, twist: 1.0,  fade: 0.22, fov: 44, ws: 1.0 },
-    infrastructure: { cam: [-1.6, 0.5, 8.4], tgt: [0.4, 0.5, 0], roll: 0.28,  spread: 1.15, twist: 0.94, fade: 0.14, fov: 42, ws: 1.0 },
-    end:       { cam: [0.0, 0.0, 7.2],   tgt: [0.0, 1.15, 0],   roll: -0.10,  spread: 1.0, twist: 1.0,  fade: 0.06, fov: 40, ws: 1.0 },
+    end:       { cam: [0.0, 0.0, 7.2],   tgt: [0.0, 1.15, 0],   roll: -0.10,  spread: 1.0, twist: 1.0,  fade: 0.10, fov: 40, ws: 1.0 },
   };
   const glyphAtlas = (() => {
     const N = 8, S2 = 64, cv = document.createElement('canvas'); cv.width = cv.height = N * S2;
@@ -1783,7 +1945,8 @@ void main() {
     if (!wireReady || wireLost || gl.isContextLost()) return;
     const pa = rgb(c.paper), st = rgb(c.steel), sa = a01(c.steel), ra = a01(c.rim);
     gl.uniform3f(U.uBg, ...pa); gl.uniform3f(U.uSteel, ...st.map((v, i) => pa[i] + (v - pa[i]) * sa)); gl.uniform3f(U.uSig, ...rgb(c.signal)); gl.uniform3f(U.uRim, ...rgb(c.rim).map((v) => v * ra));
-    const rc = rgb(c.rain), hc = resolved() === 'dark' ? rc.map((v) => v + (1 - v) * 0.6) : rc.map((v, i) => v + (rgb(c.ink)[i] - v) * 0.45);
+    const darkSurface = resolved() === 'dark';
+    const rc = rgb(c.rain), hc = darkSurface ? rc.map((v) => v + (1 - v) * 0.6) : rc.map((v, i) => v + (rgb(c.ink)[i] - v) * 0.45);
     gl.uniform3f(U.uRainH, ...hc); gl.uniform3f(U.uRainC, ...rc); gl.uniform1f(U.uRain, LOOK.fx.rain ? a01(c.rain) : 0);
     if (reduce) requestAnimationFrame(frame);
   };
@@ -1929,4 +2092,1134 @@ void main() {
   document.addEventListener('visibilitychange', syncWire);
   addEventListener('pageshow', syncWire);
   await initWireGl();
+})();
+
+/* ---------- contentarchitecture.dev x Codewire interactive animation engine (v2) ---------- */
+(() => {
+  if (document.body.dataset.route !== 'home' && document.body.dataset.route !== 'pricing' && document.body.dataset.route !== 'clusters') return;
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const ss = (a, b, x) => {
+    const t = clamp((x - a) / (b - a), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const cssVar = (name, fallback) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+
+  /* Smooth anchor jumps */
+  document.querySelectorAll('[data-ca-jump]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      const target = document.querySelector(btn.dataset.caJump || '');
+      if (target) {
+        e.preventDefault();
+        target.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+      }
+    });
+  });
+
+  /* 1. Hero Right-Hand Live Typing Terminal + TRUE Transparent Circular Iris Portal into Room 2 (Image 1) */
+  const TERM_SCRIPT = [
+    { txt: '$ cw create --local --name api --repo github.com/acme/api', tone: 'cmd' },
+    { txt: '✓ KVM microVM bound · 140 ms · 2 vCPU · 8 GiB RAM · 120 GiB disk', tone: 'ok' },
+    { txt: '  guest kernel 6.12 · systemd · docker · 1080p desktop ready', tone: 'dim' },
+    { txt: '', tone: 'dim' },
+    { txt: '$ cw run claude --in api -- "fix idempotency bug and add tests"', tone: 'cmd' },
+    { txt: '✓ Session api/claude active · credential proxy attached', tone: 'ok' },
+    { txt: '  proxy -> POST api.anthropic.com/v1/messages [header swapped outside VM]', tone: 'acc' },
+    { txt: '  egress -> registry.npmjs.org:443 ALLOWED', tone: 'ok' },
+    { txt: '  egress -> pastebin.com:443       REFUSED (policy: npm-only)', tone: 'warn' },
+    { txt: '  ▸ editing server.js · running vitest across 14 suites…', tone: 'dim' },
+    { txt: '  ✓ 14/14 passed in 1.2s', tone: 'ok' },
+    { txt: '', tone: 'dim' },
+    { txt: '$ cw desktop api', tone: 'cmd' },
+    { txt: '✓ 1920x1080 XFCE desktop live · Chromium + terminal + files', tone: 'ok' },
+    { txt: '', tone: 'dim' },
+    { txt: '$ cw mesh send auth --session codex "verify token ttl on /orders"', tone: 'cmd' },
+    { txt: '✓ encrypted mesh packet -> auth (1.8 ms RTT · ed25519 verified)', tone: 'ok' },
+    { txt: '  [auth/codex] verified · expiry edge case fixed in commit 9c2e1f', tone: 'dim' },
+    { txt: '', tone: 'dim' },
+    { txt: '$ cw fork api --name api-a --name api-b', tone: 'cmd' },
+    { txt: '✓ checkpointed memory + disk in 140 ms (api kept running)', tone: 'ok' },
+    { txt: '  api-a  ready · 4.9 ms wake · fresh mesh identity', tone: 'acc' },
+    { txt: '  api-b  ready · 5.1 ms wake · fresh mesh identity', tone: 'acc' },
+    { txt: '', tone: 'dim' },
+    { txt: '$ cw ports api --publish 3000 --label web', tone: 'cmd' },
+    { txt: '✓ HTTPS preview: https://web-28b97-acme.cwpreview.sh', tone: 'ok' },
+    { txt: '$ cw suspend api', tone: 'cmd' },
+    { txt: '✓ suspended in 56 ms · 0% CPU · wakes on first packet in 2 ms', tone: 'ok' },
+  ];
+
+  const heroCanvas = document.getElementById('caHeroTermCanvas');
+  const returnVortex = document.getElementById('caReturnVortex');
+  const diveTrack = document.querySelector('[data-ca-dive-track]');
+  const diveSticky = document.querySelector('[data-ca-dive-sticky]');
+  const diveRight = document.querySelector('[data-ca-dive-right]');
+  const diveBody = document.querySelector('[data-ca-dive-body]');
+  const diveCue = document.querySelector('[data-ca-dive-cue]');
+  const diveBadge = document.querySelector('[data-ca-dive-badge]');
+  let diveExpand = 0, diveWrap = 0, diveIris = 0, heroVisible = true, retVisible = false, heroRaf = 0;
+
+  const drawHeroTerminalPortal = (canvas, t, wrapP, irisP) => {
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return;
+    const dpr = Math.min(2, devicePixelRatio || 1);
+    const W = Math.round(rect.width * dpr);
+    const H = Math.round(rect.height * dpr);
+    if (canvas.width !== W || canvas.height !== H) {
+      canvas.width = W;
+      canvas.height = H;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const bg = cssVar('--ca-void-elev', '#111114');
+    const ink = cssVar('--ca-void-ink', '#F5F5F4');
+    const dim = cssVar('--ca-void-grey', '#94949B');
+    const ok = cssVar('--ca-void-ok', '#7EE787');
+    const acc = cssVar('--ca-void-signal', '#4D9BFF');
+    const warn = cssVar('--ca-warn', '#F2CC60');
+
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    const cx = W * 0.5;
+    const cy = H * 0.5;
+    const maxR = Math.hypot(W, H) * 0.54;
+    const irisR = irisP > 0.005 ? Math.pow(irisP, 1.15) * Math.hypot(W, H) * 0.68 : 0;
+
+    // Subtle concentric orbital guide rings that materialize as the terminal text wraps around
+    if (wrapP > 0.02) {
+      ctx.save();
+      ctx.strokeStyle = ink;
+      ctx.globalAlpha = clamp(wrapP * 0.16, 0, 0.16);
+      ctx.lineWidth = Math.max(1, dpr);
+      ctx.setLineDash([dpr * 1.5, dpr * 10]);
+      for (let r = 0; r < 9; r++) {
+        const baseRad = (0.13 + r * 0.088) * maxR;
+        const rad = Math.max(baseRad * (1 + irisP * 1.35), irisR + (20 + r * 36) * dpr);
+        if (rad > Math.hypot(W, H) * 0.78) continue;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Compute live typing terminal lines anchored in the right half on desktop (canvas never resizes on scroll)
+    const isDesktopSplit = innerWidth > 900;
+    const termW = isDesktopSplit ? W * 0.5 : W;
+    const padX = Math.round(clamp(termW * 0.06, 22 * dpr, 56 * dpr));
+    const termOriginX = (isDesktopSplit ? W * 0.5 : 0) + padX;
+    const padY = Math.round((isDesktopSplit ? 104 : 36) * dpr);
+    const fs = Math.round(clamp(termW / (isDesktopSplit ? 54 : 50), (isDesktopSplit ? 11.5 : 9.5) * dpr, 14.5 * dpr));
+    const lh = Math.round(fs * 1.66);
+    const charW = fs * 0.61;
+    const maxRows = Math.max(10, Math.floor((H - padY - 56 * dpr) / lh));
+
+    const totalChars = TERM_SCRIPT.reduce((accN, l) => accN + l.txt.length + 14, 0);
+    const typed = reduce ? totalChars : Math.floor((540 + t * 50) % (totalChars + 140));
+
+    const rendered = [];
+    let rem = typed;
+    let cursorLine = 0;
+    for (let i = 0; i < TERM_SCRIPT.length; i++) {
+      const line = TERM_SCRIPT[i];
+      if (rem <= 0) break;
+      const take = Math.min(line.txt.length, rem);
+      rendered.push({ txt: line.txt.slice(0, take), tone: line.tone });
+      cursorLine = rendered.length - 1;
+      rem -= line.txt.length + 14;
+    }
+
+    const startRow = Math.max(0, rendered.length - maxRows);
+    const visibleLines = rendered.slice(startRow);
+
+    // Every single non-empty line gets its OWN dedicated concentric ring (zero overlapping characters!)
+    const nonEmptyEntries = [];
+    visibleLines.forEach((item, row) => {
+      if (item.txt.trim().length > 0) nonEmptyEntries.push({ item, row });
+    });
+    const NUM_RINGS = Math.min(12, Math.max(1, nonEmptyEntries.length));
+    const ringEntries = nonEmptyEntries.slice(-NUM_RINGS);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    const lineCount = Math.max(1, visibleLines.length);
+
+    for (let ringIdx = 0; ringIdx < ringEntries.length; ringIdx++) {
+      const { item, row } = ringEntries[ringIdx];
+      const txt = item.txt;
+
+      const baseR = (0.12 + ringIdx * 0.072) * maxR;
+      const ringR = Math.max(baseR * (1 + irisP * 1.38), irisR + (26 + ringIdx * 36) * dpr);
+      const ringFs = Math.round(fs + wrapP * (1.0 + ringIdx * 0.72) * dpr);
+      const dir = ringIdx % 2 === 0 ? 1 : -1;
+      const ringRot = (t * (0.05 + (NUM_RINGS - ringIdx) * 0.008) + wrapP * 1.35 + irisP * 1.55) * dir + ringIdx * 0.85;
+      const toneColor = item.tone === 'ok' ? ok : item.tone === 'acc' ? acc : item.tone === 'warn' ? warn : item.tone === 'cmd' ? ink : dim;
+
+      const useBoneColor = wrapP > 0.72 && item.tone !== 'ok' && item.tone !== 'acc';
+      ctx.font = `500 ${ringFs}px "Geist Mono", ui-monospace, monospace`;
+
+      const slotCount = Math.max(txt.length + 8, Math.floor((Math.PI * 2 * ringR) / (ringFs * 0.76)));
+
+      for (let col = 0; col < txt.length; col++) {
+        const ch = txt[col];
+        if (ch === ' ') continue;
+
+        const tx = termOriginX + col * charW + charW * 0.5;
+        const ty = padY + row * lh + fs * 0.5;
+
+        const angle = ringRot + (col / slotCount) * Math.PI * 2;
+        const ox = cx + Math.cos(angle) * ringR;
+        const oy = cy + Math.sin(angle) * ringR;
+        const oa = angle + Math.PI * 0.5;
+
+        const stagger = (row / lineCount) * 0.18 + (col / Math.max(1, txt.length)) * 0.14;
+        const u = ss(stagger, stagger + 0.64, wrapP);
+
+        if (u <= 0.001) {
+          ctx.fillStyle = toneColor;
+          ctx.globalAlpha = 0.96;
+          ctx.fillText(ch, tx, ty);
+        } else {
+          const mx = tx + (ox - tx) * u;
+          const my = ty + (oy - ty) * u;
+          const dx = ox - tx;
+          const dy = oy - ty;
+          const arc = Math.sin(u * Math.PI) * 0.22 * dir;
+          const px = mx - dy * arc;
+          const py = my + dx * arc;
+          if (px < -40 || px > W + 40 || py < -40 || py > H + 40) continue;
+
+          const normOa = Math.atan2(Math.sin(oa), Math.cos(oa));
+          const rot = normOa * u;
+
+          ctx.fillStyle = useBoneColor ? ink : toneColor;
+          ctx.globalAlpha = clamp(0.95 - ringIdx * 0.025 * u, 0.54, 0.96);
+          ctx.save();
+          ctx.translate(px, py);
+          ctx.rotate(rot);
+          ctx.fillText(ch, 0, 0);
+          ctx.restore();
+        }
+      }
+
+      // Echo remaining arc on this SAME dedicated ring cleanly (never overlapping the live line!)
+      if (wrapP > 0.38 && slotCount > txt.length + 4 && ringR <= Math.hypot(W, H) * 0.8) {
+        const echoAlpha = ss(0.38, 0.82, wrapP);
+        ctx.fillStyle = ink;
+        ctx.globalAlpha = echoAlpha * clamp(0.32 + (ringIdx / NUM_RINGS) * 0.34, 0.26, 0.66);
+        const padPhrase = '  ·  ' + txt + '  ·  CODEWIRE  ';
+        for (let k = txt.length + 2; k < slotCount - 2; k++) {
+          if (Math.sin(k * 9.7 + ringIdx * 4.3) < -0.42) continue;
+          const ch = padPhrase[(k - txt.length) % padPhrase.length];
+          if (ch === ' ') continue;
+          const a = ringRot + (k / slotCount) * Math.PI * 2;
+          const x = cx + Math.cos(a) * ringR;
+          const y = cy + Math.sin(a) * ringR;
+          if (x < -40 || x > W + 40 || y < -40 || y > H + 40) continue;
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.rotate(a + Math.PI * 0.5);
+          ctx.fillText(ch, 0, 0);
+          ctx.restore();
+        }
+      }
+    }
+
+    // Blinking terminal cursor (fades cleanly as text wraps into orbit)
+    if (wrapP < 0.35 && visibleLines.length && (reduce || Math.floor(t * 2.4) % 2 === 0)) {
+      const curRow = cursorLine - startRow;
+      if (curRow >= 0 && curRow < visibleLines.length) {
+        const curLen = visibleLines[curRow].txt.length;
+        ctx.fillStyle = ink;
+        ctx.globalAlpha = clamp(1 - wrapP * 3.5, 0, 1);
+        ctx.fillRect(termOriginX + curLen * charW + 3 * dpr, padY + curRow * lh + 1 * dpr, fs * 0.56, fs * 1.08);
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // TRUE TRANSPARENT CIRCULAR CUTOUT — opens right through the wrapped terminal vortex into Room 2!
+    if (irisR > 1) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.beginPath();
+      ctx.arc(cx, cy, irisR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  };
+
+  const drawReturnVortex = (canvas, t) => {
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return;
+    const dpr = Math.min(2, devicePixelRatio || 1);
+    const W = Math.round(rect.width * dpr);
+    const H = Math.round(rect.height * dpr);
+    if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const ink = cssVar('--ca-void-ink', '#F5F5F4');
+    ctx.clearRect(0, 0, W, H);
+    const cx = W * 0.5, cy = H * 1.18, maxR = Math.hypot(W, H) * 0.65;
+    const phrase = 'CODEWIRE · PERSONAL COMPUTERS FOR AI AGENTS · LOCAL & CLOUD KVM · 1080P DESKTOP · ';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i < 7; i++) {
+      const r = (0.14 + i * 0.11) * maxR;
+      const fs = Math.round((11 + i * 1.4) * dpr);
+      ctx.font = `500 ${fs}px "Geist Mono", ui-monospace, monospace`;
+      ctx.fillStyle = ink;
+      ctx.globalAlpha = 0.35 + (i / 7) * 0.52;
+      const rot = t * (0.04 + i * 0.008) * (i % 2 === 0 ? 1 : -1) + i;
+      const count = Math.max(20, Math.floor((Math.PI * 2 * r) / (fs * 0.76)));
+      for (let k = 0; k < count; k++) {
+        if (Math.sin(k * 11.7 + i * 5.2) < -0.52) continue;
+        const ch = phrase[(k + i * 9) % phrase.length];
+        if (ch === ' ') continue;
+        const a = rot + (k / count) * Math.PI * 2;
+        const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+        if (y > H + 30 || y < -30) continue;
+        ctx.save(); ctx.translate(x, y); ctx.rotate(a + Math.PI * 0.5); ctx.fillText(ch, 0, 0); ctx.restore();
+      }
+    }
+    ctx.globalAlpha = 1;
+  };
+
+  const updateDiveScroll = () => {
+    if (!diveTrack || !diveSticky) return;
+    if (innerWidth <= 900) {
+      diveExpand = 0; diveWrap = 0; diveIris = 0;
+      if (diveRight) diveRight.style.clipPath = 'none';
+      if (diveBody) { diveBody.style.opacity = ''; diveBody.style.transform = ''; }
+      if (diveCue) { diveCue.style.opacity = ''; diveCue.style.transform = ''; }
+      if (diveBadge) diveBadge.style.opacity = '';
+      diveSticky.dataset.diveExpanded = 'false';
+      diveTrack.dataset.diveDone = 'false';
+      return;
+    }
+    const rect = diveTrack.getBoundingClientRect();
+    const span = Math.max(1, diveTrack.offsetHeight - innerHeight);
+    const p = clamp(-rect.top / span, 0, 1);
+    diveExpand = ss(0.01, 0.34, p);
+    diveWrap = ss(0.02, 0.54, p);
+    diveIris = ss(0.56, 0.98, p);
+    if (diveRight) {
+      const leftPct = (50 * (1 - diveExpand)).toFixed(2);
+      diveRight.style.clipPath = `inset(0 0 0 ${leftPct}%)`;
+    }
+    const leftOpacity = clamp(1 - diveExpand * 1.55, 0, 1).toFixed(3);
+    const leftShift = `translate3d(${(-diveExpand * 14).toFixed(2)}%, 0, 0)`;
+    if (diveBody) { diveBody.style.opacity = leftOpacity; diveBody.style.transform = leftShift; }
+    if (diveCue) { diveCue.style.opacity = leftOpacity; diveCue.style.transform = leftShift; }
+    if (diveBadge) diveBadge.style.opacity = clamp(1 - diveExpand * 2.2, 0, 1).toFixed(3);
+    diveSticky.dataset.diveExpanded = diveExpand > 0.98 ? 'true' : 'false';
+    diveTrack.dataset.diveDone = diveIris > 0.94 ? 'true' : 'false';
+  };
+
+  let lastHeroTick = 0;
+  const tickHero = (now) => {
+    heroRaf = 0;
+    if (document.hidden) return;
+    const heroActive = heroVisible && heroCanvas && diveIris < 0.99;
+    const retActive = retVisible && returnVortex;
+    if (!heroActive && !retActive) return;
+    const t = reduce ? 0 : now * 0.001;
+    // Cap idle typing animation at ~30fps when not actively scrolling the portal
+    const minInterval = (diveWrap > 0.005 && diveIris < 0.99) ? 14 : 32;
+    if (now - lastHeroTick >= minInterval || lastHeroTick === 0) {
+      lastHeroTick = now;
+      if (heroActive) drawHeroTerminalPortal(heroCanvas, t, diveWrap, diveIris);
+      if (retActive) drawReturnVortex(returnVortex, t);
+    }
+    if (!reduce && (heroActive || retActive)) heroRaf = requestAnimationFrame(tickHero);
+  };
+  const ensureHero = () => { if (!heroRaf) heroRaf = requestAnimationFrame(tickHero); };
+
+  if (heroCanvas) {
+    new IntersectionObserver((es) => { heroVisible = es[0].isIntersecting; if (heroVisible) ensureHero(); }, { rootMargin: '120px 0px' }).observe(heroCanvas);
+  }
+  if (returnVortex) {
+    new IntersectionObserver((es) => { retVisible = es[0].isIntersecting; if (retVisible) ensureHero(); }, { rootMargin: '120px 0px' }).observe(returnVortex);
+  }
+  updateDiveScroll();
+  ensureHero();
+  addEventListener('scroll', () => {
+    const prevIris = diveIris;
+    updateDiveScroll();
+    if (heroVisible && (diveIris < 0.99 || prevIris < 0.99)) ensureHero();
+  }, { passive: true });
+  addEventListener('resize', () => { updateDiveScroll(); lastHeroTick = 0; ensureHero(); });
+
+  /* 5. Room 5: Dedicated CLI & SDK Workbench Quick-Select Rail Sync */
+  const wbRailBtns = [...document.querySelectorAll('[data-wb-jump]')];
+  const wbDots = [...document.querySelectorAll('[data-wb-dot]')];
+  if (wbRailBtns.length && wbDots.length) {
+    const syncWbRail = () => {
+      const activeDot = wbDots.find((d) => d.classList.contains('active'));
+      const key = activeDot ? activeDot.dataset.wbDot : 'create';
+      wbRailBtns.forEach((b) => {
+        const on = b.dataset.wbJump === key;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', String(on));
+      });
+    };
+    wbRailBtns.forEach((b) => {
+      b.addEventListener('click', () => {
+        const targetDot = wbDots.find((d) => d.dataset.wbDot === b.dataset.wbJump);
+        if (targetDot) targetDot.click();
+        syncWbRail();
+      });
+    });
+    const wbMo = new MutationObserver(syncWbRail);
+    wbDots.forEach((d) => wbMo.observe(d, { attributes: true, attributeFilter: ['class'] }));
+    syncWbRail();
+  }
+
+  /* 6. Room 6: REAL DANCING AMP, ORCA, REX & PI LOGOS IN LIVE ASCII HALFTONE ART */
+  const halftones = [...document.querySelectorAll('.ca-halftone-canvas')];
+  if (halftones.length) {
+    const RAMP_BG = ' .:-=';
+    const RAMP_FG = '=+*#%@';
+
+    // Exact logo SVG paths + real Rex PNG sampled 1:1 with the real icon layered underneath
+    const buildLogoMask = (seed, cols, rows, W, H, cw, ch, cardEl, onReady) => {
+      const off = document.createElement('canvas');
+      off.width = cols;
+      off.height = rows;
+      const octx = off.getContext('2d');
+      if (!octx) return;
+
+      const sample = () => {
+        const data = octx.getImageData(0, 0, cols, rows).data;
+        const mask = new Float32Array(cols * rows);
+        for (let i = 0; i < cols * rows; i++) {
+          const r = data[i * 4] / 255;
+          const g = data[i * 4 + 1] / 255;
+          const b = data[i * 4 + 2] / 255;
+          const a = data[i * 4 + 3] / 255;
+          if (seed === 'rex') {
+            // Isolate Rex's pale spiked dinosaur silhouette and cleanly punch out the dark eye & mouth
+            const mxC = Math.max(r, g, b);
+            const mnC = Math.min(r, g, b);
+            const sat = mxC > 0 ? (mxC - mnC) / mxC : 0;
+            const lum = r * 0.299 + g * 0.587 + b * 0.114;
+            const isEyeOrMouth = lum < 0.48 && a > 0.4;
+            const isDino = a > 0.4 && !isEyeOrMouth && lum > 0.68 && sat < 0.34;
+            mask[i] = isDino ? a : 0;
+          } else {
+            mask[i] = a;
+          }
+        }
+        onReady(mask);
+      };
+
+      // Convert pixel dimensions to grid cell coordinates so the ASCII halftone aligns 1:1 with .ca-eco-real-layer
+      const fitBox = (pxW, pxH) => {
+        const rw = Math.min(pxW, W * 0.78);
+        const rh = Math.min(pxH, H * 0.74);
+        const sc = Math.min(rw / pxW, rh / pxH);
+        return { gw: (pxW * sc) / cw, gh: (pxH * sc) / ch };
+      };
+
+      if (seed === 'rex') {
+        const cvEl = cardEl ? cardEl.querySelector('.ca-halftone-canvas') : null;
+        const imgEl = cardEl ? cardEl.querySelector('.ca-eco-real-img') : null;
+        const drawRex = (srcImg) => {
+          const { gw, gh } = fitBox(148, 148);
+          octx.drawImage(srcImg, (cols - gw) * 0.5, (rows - gh) * 0.5, gw, gh);
+          sample();
+        };
+        if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
+          drawRex(imgEl);
+          return;
+        }
+        const img = new Image();
+        img.onload = () => drawRex(img);
+        img.src = (cvEl && cvEl.dataset.rexSrc) || (imgEl && imgEl.getAttribute('src')) || '/assets/codewire/tools/rex-v1.png';
+        return;
+      }
+
+      octx.fillStyle = '#FFFFFF';
+      if (seed === 'amp') {
+        const { gw, gh } = fitBox(144, 144);
+        octx.save();
+        octx.translate((cols - gw) * 0.5, (rows - gh) * 0.5);
+        octx.scale(gw / 24, gh / 24);
+        [
+          'M15.087 23.18L12.03 24l-2.097-7.823-5.738 5.738-2.251-2.251 5.718-5.719-7.769-2.082.82-3.057 11.294 3.08 3.08 11.295z',
+          'M19.505 18.762l-3.057.82-2.564-9.573-9.572-2.564.819-3.057 11.295 3.079 3.08 11.295z',
+          'M23.893 14.374l-3.057.82-2.565-9.572L8.7 3.057 9.52 0l11.295 3.08 3.079 11.294z',
+        ].forEach((d) => octx.fill(new Path2D(d)));
+        octx.restore();
+      } else if (seed === 'orca') {
+        const { gw, gh } = fitBox(204, 130);
+        octx.save();
+        octx.translate((cols - gw) * 0.5, (rows - gh) * 0.5);
+        octx.scale(gw / 318.6, gh / 202.7);
+        octx.translate(-6.6667, -70.6667);
+        octx.fill(new Path2D('m 177.81311,248.33334 c 23.82304,-41.29793 40.54045,-66.84626 49.51207,-75.66667 6.81685,-6.70196 10.07373,-8.7374 20.07265,-12.54475 34.57822,-13.16655 61.04674,-26.78733 72.37222,-37.24295 9.62924,-8.88966 9.34286,-9.01142 -23.43671,-9.964 -35.71756,-1.03796 -43.72989,0.42119 -62.17546,11.323 -16.72118,9.88265 -34.20103,30.11225 -42.74704,49.47157 -2.57353,5.82985 -14.81294,44.3056 -27.96399,87.90747 -2.86036,9.48343 -3.02466,11.71633 -0.86213,11.71633 0.44382,0 7.29659,-11.25 15.22839,-25 z m -65.14644,-8.32267 C 120,239.3326 130.5,237.50979 136,235.95998 c 5.5,-1.5498 12.25,-3.13783 15,-3.52895 2.75,-0.39111 5,-0.95485 5,-1.25275 0,-0.29789 2.15135,-7.58487 4.78078,-16.19328 8.49209,-27.80201 12.21334,-40.41629 21.13747,-71.65166 4.81891,-16.86667 11.23502,-39.185 14.25802,-49.596301 5.12803,-17.66103 5.74763,-23.07037 2.64253,-23.07037 -1.84887,0 -4.07048,6.908293 -16.72243,52.000001 -21.78975,77.65896 -20.80806,74.74393 -26.84794,79.72251 -7.5925,6.25838 -25.03916,14.82524 -36.10856,17.73044 -17.0947,4.48656 -33.410599,3.86724 -53.116765,-2.01622 -18.569242,-5.54403 -23.142662,-5.80284 -33.639754,-1.9037 -5.875424,2.18242 -9.864152,5.04363 -16.716684,11.99127 -4.95,5.0187 -9.0000001,10.02884 -9.0000001,11.13364 0,1.75174 5.9276921,2.00299 46.3333351,1.96383 25.483334,-0.0247 52.333338,-0.59969 59.666668,-1.27777 z M 252.69513,104.63708 c 12.18267,-3.48651 15.77304,-7.895503 9.63821,-11.835773 -10.19296,-6.546726 -36.19849,-1.77301 -41.19436,7.561863 -1.2556,2.3461 -0.98698,3.2037 1.68353,5.375 2.69471,2.19098 4.59991,2.47691 12.53928,1.88189 5.14899,-0.3859 12.94899,-1.72824 17.33334,-2.98298 z'));
+        octx.restore();
+      } else {
+        const { gw, gh } = fitBox(132, 132);
+        octx.save();
+        octx.translate((cols - gw) * 0.5, (rows - gh) * 0.5);
+        octx.scale(gw / 4, gh / 4);
+        octx.fillRect(0, 0, 3, 1);
+        octx.fillRect(2, 1, 1, 1);
+        octx.fillRect(0, 1, 1, 3);
+        octx.fillRect(1, 2, 1, 1);
+        octx.fillRect(3, 2, 1, 2);
+        octx.restore();
+      }
+      sample();
+    };
+
+    const cellNoise = (c, r) => {
+      const n = Math.sin(c * 91.7 + r * 213.3) * 43758.5453;
+      return n - Math.floor(n);
+    };
+
+    const states = halftones.map((cv) => ({
+      cv,
+      wrap: cv.closest('.ca-halftone-wrap'),
+      seed: cv.dataset.halftone || 'amp',
+      card: cv.closest('.ca-eco-card'),
+      cols: 0,
+      rows: 0,
+      mask: null,
+      loading: false,
+      visible: false,
+      hover: false,
+      reveal: 0,
+      px: 0.5,
+      py: 0.5,
+    }));
+
+    const ensureMask = (st, cols, rows, W, H, cw, ch) => {
+      if (st.cols === cols && st.rows === rows && (st.mask || st.loading)) return;
+      st.cols = cols;
+      st.rows = rows;
+      st.loading = true;
+      buildLogoMask(st.seed, cols, rows, W, H, cw, ch, st.card, (m) => {
+        st.mask = m;
+        st.loading = false;
+        ensureHt();
+      });
+    };
+
+    const renderLogoHalftone = (st, now, dt) => {
+      const rect = st.cv.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) return;
+      const dpr = 1;
+      const W = Math.round(rect.width * dpr);
+      const H = Math.round(rect.height * dpr);
+      if (st.cv.width !== W || st.cv.height !== H) { st.cv.width = W; st.cv.height = H; }
+      const ctx = st.cv.getContext('2d');
+      if (!ctx) return;
+
+      // Smoothly dissolve the ASCII overlay outward from the pointer on graphic hover
+      const targetReveal = st.hover ? 1 : 0;
+      if (reduce) st.reveal = targetReveal;
+      else st.reveal += (targetReveal - st.reveal) * clamp(dt * 8.5, 0.12, 1);
+      if (Math.abs(st.reveal - targetReveal) < 0.008) st.reveal = targetReveal;
+
+      ctx.clearRect(0, 0, W, H);
+      if (st.reveal >= 0.995) return;
+
+      const ink = cssVar('--ca-void-ink', '#F5F5F4');
+      const amber = cssVar('--ca-void-signal', '#4D9BFF');
+
+      const cw = Math.round(7.5 * dpr);
+      const ch = Math.round(9.5 * dpr);
+      const cols = Math.max(16, Math.floor(W / cw));
+      const rows = Math.max(12, Math.floor(H / ch));
+      ensureMask(st, cols, rows, W, H, cw, ch);
+
+      ctx.font = `600 ${Math.round(9 * dpr)}px "Geist Mono", ui-monospace, monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      const t = reduce ? 0 : now * 0.0018;
+      const ox = (W - cols * cw) * 0.5;
+      const oy = (H - rows * ch) * 0.5;
+      const fadeAll = 1 - st.reveal;
+
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const m = st.mask ? st.mask[r * cols + c] : 0;
+          const nx = (c + 0.5) / cols;
+          const ny = (r + 0.5) / rows;
+          const distP = Math.hypot(nx - st.px, ny - st.py);
+          const n = cellNoise(c, r);
+          // Radial dissolve expanding outward from the pointer across the graphic
+          const wave = distP * 0.65 + n * 0.25;
+          const cellKeep = st.reveal <= 0.005 ? 1 : clamp((wave - st.reveal * 1.12 + 0.34) / 0.34, 0, 1);
+          if (cellKeep <= 0.02) continue;
+
+          const dance = Math.sin(c * 0.32 + r * 0.24 - t * 2.1) * 0.5 + 0.5;
+          const shimmer = Math.cos(c * 0.65 - r * 0.45 + t * 1.6) * 0.5 + 0.5;
+          const x = ox + (c + 0.5) * cw;
+          const y = oy + (r + 0.5) * ch;
+
+          if (m > 0.18) {
+            const level = clamp(m * 0.65 + dance * 0.28 + shimmer * 0.14, 0, 1);
+            const gi = clamp(Math.floor(level * (RAMP_FG.length - 1)), 0, RAMP_FG.length - 1);
+            ctx.fillStyle = (st.reveal > 0.05 && dance > 0.78) ? amber : ink;
+            ctx.globalAlpha = clamp(0.62 + level * 0.38, 0.5, 1) * cellKeep * fadeAll;
+            ctx.fillText(RAMP_FG[gi], x, y);
+          } else {
+            const bgVal = dance * 0.55 + shimmer * 0.45;
+            if (bgVal < 0.34) continue;
+            const bi = clamp(Math.floor((bgVal - 0.34) * 1.5 * (RAMP_BG.length - 1)), 0, RAMP_BG.length - 1);
+            const glyph = RAMP_BG[bi];
+            if (glyph === ' ') continue;
+            ctx.fillStyle = ink;
+            ctx.globalAlpha = (0.09 + bgVal * 0.11) * cellKeep * fadeAll;
+            ctx.fillText(glyph, x, y);
+          }
+        }
+      }
+      ctx.globalAlpha = 1;
+    };
+
+    let htRaf = 0, lastHt = 0;
+    const tickHalftones = (now) => {
+      htRaf = 0;
+      if (document.hidden) return;
+      let any = false;
+      const dt = lastHt ? Math.min(0.1, (now - lastHt) * 0.001) : 0.05;
+      const fastDissolve = states.some((st) => st.visible && ((st.hover && st.reveal < 0.99) || (!st.hover && st.reveal > 0.01)));
+      const shouldDraw = (now - lastHt >= (fastDissolve ? 24 : 55)) || lastHt === 0;
+      states.forEach((st) => {
+        if (st.visible) {
+          any = true;
+          if (shouldDraw) renderLogoHalftone(st, now, dt);
+        }
+      });
+      if (shouldDraw) lastHt = now;
+      if (!reduce && any) htRaf = requestAnimationFrame(tickHalftones);
+    };
+    const ensureHt = () => { if (!htRaf) htRaf = requestAnimationFrame(tickHalftones); };
+
+    const htIo = new IntersectionObserver((es) => {
+      es.forEach((e) => {
+        const st = states.find((x) => x.cv === e.target);
+        if (st) st.visible = e.isIntersecting;
+      });
+      ensureHt();
+    }, { rootMargin: '120px 0px' });
+
+    states.forEach((st) => {
+      htIo.observe(st.cv);
+      const setPtr = (e) => {
+        const r = st.cv.getBoundingClientRect();
+        if (r.width > 1 && r.height > 1) {
+          st.px = clamp((e.clientX - r.left) / r.width, 0, 1);
+          st.py = clamp((e.clientY - r.top) / r.height, 0, 1);
+        }
+      };
+      if (st.wrap) {
+        st.wrap.addEventListener('pointerenter', (e) => { setPtr(e); st.hover = true; ensureHt(); });
+        st.wrap.addEventListener('pointermove', setPtr, { passive: true });
+        st.wrap.addEventListener('pointerleave', (e) => { setPtr(e); st.hover = false; ensureHt(); });
+      }
+      if (st.card) {
+        st.card.addEventListener('focusin', () => { st.px = 0.5; st.py = 0.5; st.hover = true; ensureHt(); });
+        st.card.addEventListener('focusout', () => { st.hover = false; ensureHt(); });
+      }
+    });
+    addEventListener('resize', () => {
+      states.forEach((st) => { st.cols = 0; st.rows = 0; st.mask = null; });
+      ensureHt();
+    });
+    document.addEventListener('codewire:themechange', () => { lastHt = 0; ensureHt(); });
+  }
+
+  /* 6B. Room 5: Frameless Full-Mesh WireGuard Tailnet Canvas with Full MagicDNS URLs */
+  let redrawTailnetMesh = () => {};
+  const tailnetCanvas = document.getElementById('tailnetMesh');
+  if (tailnetCanvas) {
+    const PEERS = [
+      { host: 'api-vm.acme.ts.net', primary: true, ang: -112 },
+      { host: 'postgres.acme.ts.net', primary: false, ang: -68 },
+      { host: 'staging.acme.ts.net', primary: false, ang: -24 },
+      { host: 'k8s-prod.acme.ts.net', primary: false, ang: 24 },
+      { host: 'vault.acme.ts.net', primary: false, ang: 68 },
+      { host: 'registry.acme.ts.net', primary: false, ang: 112 },
+      { host: 'build-01.acme.ts.net', primary: false, ang: 156 },
+      { host: 'laptop.acme.ts.net', primary: false, ang: -156 },
+    ];
+    const EDGES = [];
+    for (let i = 0; i < PEERS.length; i++) {
+      for (let j = i + 1; j < PEERS.length; j++) EDGES.push([i, j]);
+    }
+    const PULSES = [
+      { a: 0, b: 1, spd: 0.24, off: 0.0 },
+      { a: 0, b: 2, spd: 0.19, off: 0.35 },
+      { a: 0, b: 4, spd: 0.21, off: 0.68 },
+      { a: 7, b: 0, spd: 0.26, off: 0.18 },
+      { a: 3, b: 5, spd: 0.17, off: 0.52 },
+    ];
+    let tmVis = false, tmRaf = 0, tmLast = 0;
+
+    const roundPill = (ctx, x, y, w, h, r) => {
+      const rr = Math.min(r, w * 0.5, h * 0.5);
+      ctx.beginPath();
+      ctx.moveTo(x + rr, y);
+      ctx.lineTo(x + w - rr, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+      ctx.lineTo(x + w, y + h - rr);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+      ctx.lineTo(x + rr, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+      ctx.lineTo(x, y + rr);
+      ctx.quadraticCurveTo(x, y, x + rr, y);
+      ctx.closePath();
+    };
+
+    const drawTailnetMesh = (now) => {
+      const rect = tailnetCanvas.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) return;
+      const dpr = Math.min(2, devicePixelRatio || 1);
+      const W = Math.round(rect.width * dpr);
+      const H = Math.round(rect.height * dpr);
+      if (tailnetCanvas.width !== W || tailnetCanvas.height !== H) {
+        tailnetCanvas.width = W;
+        tailnetCanvas.height = H;
+      }
+      const ctx = tailnetCanvas.getContext('2d');
+      if (!ctx) return;
+
+      const lineCol = cssVar('--ca-ts-mesh-line', 'rgba(96, 150, 255, .64)');
+      const pillBg = cssVar('--ca-ts-mesh-pill', '#1C1C22');
+      const pillHiBg = cssVar('--ca-ts-mesh-pill-hi', '#223557');
+      const pillBorder = cssVar('--ca-ts-mesh-pill-border', 'rgba(255, 255, 255, .18)');
+      const pillHiBorder = cssVar('--ca-ts-mesh-pill-hi-border', 'rgba(77, 155, 255, .65)');
+      const textCol = cssVar('--ca-ts-mesh-text', '#F5F5F4');
+      const sigCol = cssVar('--ca-void-signal', '#4D9BFF');
+      const okCol = cssVar('--ca-void-ok', '#7EE787');
+
+      ctx.clearRect(0, 0, W, H);
+
+      let fs = Math.round(clamp(rect.width * 0.0175, 8.8, 12) * dpr);
+      let padX = Math.round(clamp(rect.width * 0.015, 6.5, 10.5) * dpr);
+      const minGap = Math.round(clamp(rect.width * 0.032, 10, 26) * dpr);
+
+      const measurePills = () => {
+        ctx.font = `500 ${fs}px "Geist Mono", ui-monospace, monospace`;
+        const pillH = Math.round(fs * 2.2);
+        return PEERS.map((p) => {
+          const tw = ctx.measureText(p.host).width;
+          const dotSpace = p.primary ? Math.round(10 * dpr) : 0;
+          const w = Math.ceil(tw + padX * 2 + dotSpace);
+          return { ...p, w, h: pillH, dotSpace };
+        });
+      };
+
+      let pills = measurePills();
+      // Ensure paired top/bottom rows never touch or clip even on narrow mobile viewports
+      const pairMax = Math.max(pills[0].w + pills[1].w, pills[4].w + pills[5].w) + minGap + 12 * dpr;
+      if (pairMax > W) {
+        const shrink = (W - 12 * dpr - minGap) / Math.max(1, pairMax - 12 * dpr - minGap);
+        fs = Math.max(7.5 * dpr, Math.floor(fs * shrink));
+        padX = Math.max(5 * dpr, Math.floor(padX * shrink));
+        pills = measurePills();
+      }
+
+      const rad = Math.round(7 * dpr);
+      const pillH = pills[0].h;
+      const cx = W * 0.5;
+      const cy = H * 0.5;
+      const ry = Math.max(40 * dpr, H * 0.5 - pillH * 0.5 - 12 * dpr);
+      const margin = 6 * dpr;
+      const innerGap = Math.round(clamp(W * 0.05, minGap, 44 * dpr));
+
+      // Symmetric K_8 layout: guaranteed non-overlapping top/bottom pairs + wide outer flanks
+      const placePair = (leftP, rightP, yPos) => {
+        const halfSpread = Math.max((leftP.w + rightP.w) * 0.25 + innerGap * 0.5, W * 0.16);
+        const lx = clamp(cx - Math.max(halfSpread, leftP.w * 0.5 + innerGap * 0.5), leftP.w * 0.5 + margin, cx - leftP.w * 0.5 - innerGap * 0.5);
+        const rx2 = clamp(cx + Math.max(halfSpread, rightP.w * 0.5 + innerGap * 0.5), cx + rightP.w * 0.5 + innerGap * 0.5, W - rightP.w * 0.5 - margin);
+        return [
+          { ...leftP, x: lx, y: yPos },
+          { ...rightP, x: rx2, y: yPos },
+        ];
+      };
+      const placeFlank = (leftP, rightP, yPos) => [
+        { ...leftP, x: leftP.w * 0.5 + margin, y: yPos },
+        { ...rightP, x: W - rightP.w * 0.5 - margin, y: yPos },
+      ];
+
+      const [pTopL, pTopR] = placePair(pills[0], pills[1], cy - ry);
+      const [pMidUL, pMidUR] = placeFlank(pills[7], pills[2], cy - ry * 0.35);
+      const [pMidLL, pMidLR] = placeFlank(pills[6], pills[3], cy + ry * 0.35);
+      const [pBotL, pBotR] = placePair(pills[5], pills[4], cy + ry);
+      const pts = [pTopL, pTopR, pMidUR, pMidLR, pBotR, pBotL, pMidLL, pMidUL];
+
+      // Full-mesh K_8 WireGuard chords connecting every peer to every peer
+      ctx.lineWidth = Math.max(1.1, 1.35 * dpr);
+      ctx.strokeStyle = lineCol;
+      ctx.beginPath();
+      for (let i = 0; i < EDGES.length; i++) {
+        const A = pts[EDGES[i][0]];
+        const B = pts[EDGES[i][1]];
+        ctx.moveTo(A.x, A.y);
+        ctx.lineTo(B.x, B.y);
+      }
+      ctx.stroke();
+
+      // Subtle animated WireGuard packets moving along active peer edges
+      if (!reduce) {
+        const t = now * 0.001;
+        for (let i = 0; i < PULSES.length; i++) {
+          const P = PULSES[i];
+          const A = pts[P.a], B = pts[P.b];
+          const f = (t * P.spd + P.off) % 1;
+          const px = A.x + (B.x - A.x) * f;
+          const py = A.y + (B.y - A.y) * f;
+          ctx.fillStyle = sigCol;
+          ctx.beginPath();
+          ctx.arc(px, py, 2.7 * dpr, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // Crisp rounded peer pills displaying each node's full Tailscale MagicDNS URL
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        const x0 = Math.round(p.x - p.w * 0.5);
+        const y0 = Math.round(p.y - p.h * 0.5);
+
+        roundPill(ctx, x0, y0, p.w, p.h, rad);
+        ctx.fillStyle = p.primary ? pillHiBg : pillBg;
+        ctx.fill();
+        ctx.lineWidth = Math.max(1, dpr);
+        ctx.strokeStyle = p.primary ? pillHiBorder : pillBorder;
+        ctx.stroke();
+
+        let tx = x0 + padX;
+        if (p.primary) {
+          ctx.fillStyle = okCol;
+          ctx.beginPath();
+          ctx.arc(tx + 3 * dpr, p.y, 2.8 * dpr, 0, Math.PI * 2);
+          ctx.fill();
+          tx += p.dotSpace;
+        }
+        ctx.fillStyle = textCol;
+        ctx.fillText(p.host, tx, p.y + 0.5 * dpr);
+      }
+    };
+
+    const tickTm = (now) => {
+      tmRaf = 0;
+      if (document.hidden || !tmVis) return;
+      if (now - tmLast >= 32 || tmLast === 0) {
+        tmLast = now;
+        drawTailnetMesh(now);
+      }
+      if (!reduce && tmVis) tmRaf = requestAnimationFrame(tickTm);
+    };
+    const ensureTm = () => {
+      if (!tmRaf && tmVis) tmRaf = requestAnimationFrame(tickTm);
+      else if (reduce) drawTailnetMesh(0);
+    };
+    redrawTailnetMesh = () => { tmLast = 0; drawTailnetMesh(performance.now()); };
+
+    new IntersectionObserver((es) => {
+      tmVis = es[0].isIntersecting;
+      if (tmVis) ensureTm();
+    }, { rootMargin: '120px 0px' }).observe(tailnetCanvas);
+    addEventListener('resize', redrawTailnetMesh);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(redrawTailnetMesh);
+    document.addEventListener('codewire:themechange', redrawTailnetMesh);
+  }
+
+  /* 7. Room 4B: Interactive SPIFFE + OIDC Audience Claim Switcher */
+  const spiffeCard = document.querySelector('[data-spiffe-card]');
+  if (spiffeCard) {
+    const audBtns = [...spiffeCard.querySelectorAll('[data-id-aud]')];
+    const cmdAud = spiffeCard.querySelector('[data-id-cmd-aud]');
+    const audVal = spiffeCard.querySelector('[data-id-aud-val]');
+    const grpVal = spiffeCard.querySelector('[data-id-group-val]');
+    const verifierEl = spiffeCard.querySelector('[data-id-verifier]');
+    const AUDS = {
+      aws: {
+        aud: 'https://sts.amazonaws.com',
+        group: 'org_acme:deploy-staging',
+        verifier: 'Verified by AWS STS · /.well-known/openid-configuration',
+      },
+      k8s: {
+        aud: 'https://k8s.prod.acme.internal',
+        group: 'org_acme:k8s-readonly',
+        verifier: 'Verified by Kubernetes OIDC · /.well-known/openid-configuration',
+      },
+      vault: {
+        aud: 'https://vault.acme.internal/v1/auth/jwt',
+        group: 'org_acme:ci-builders',
+        verifier: 'Verified by OpenBao / Vault · /.well-known/openid-configuration',
+      },
+    };
+    audBtns.forEach((b) => {
+      b.addEventListener('click', () => {
+        const cfg = AUDS[b.dataset.idAud] || AUDS.aws;
+        audBtns.forEach((x) => {
+          const on = x === b;
+          x.classList.toggle('active', on);
+          x.setAttribute('aria-selected', String(on));
+        });
+        if (cmdAud) cmdAud.textContent = cfg.aud;
+        if (audVal) audVal.textContent = '"' + cfg.aud + '"';
+        if (grpVal) grpVal.textContent = '"' + cfg.group + '"';
+        if (verifierEl) verifierEl.textContent = cfg.verifier;
+      });
+    });
+  }
+
+  /* 8. White Cutout 4: Embedded Cloud & Coding Plan Picker */
+  const pricingWrap = document.querySelector('[data-ca-pricing]');
+  if (pricingWrap) {
+    const planBtns = [...pricingWrap.querySelectorAll('[data-plan-key]')];
+    const multBox = pricingWrap.querySelector('[data-plan-mult]');
+    const paidEl = pricingWrap.querySelector('[data-plan-paid]');
+    const allowEl = pricingWrap.querySelector('[data-plan-allowance]');
+    const paygNote = pricingWrap.querySelector('[data-plan-payg-note]');
+    const specItems = [...pricingWrap.querySelectorAll('[data-plan-specs] li')];
+    const ctaLink = pricingWrap.querySelector('[data-plan-cta]');
+    const ctaLabel = pricingWrap.querySelector('[data-plan-cta-label]');
+    const PLANS = {
+      payg: {
+        mult: false,
+        specs: [
+          'Up to 10 concurrent sandboxes',
+          'Up to 8 vCPU · 16 GB RAM · 120 GB disk',
+          '20 creates/min · 200/hr burst rate',
+          'No monthly fee & instant HTTPS previews',
+        ],
+        href: '/signup?plan=payg',
+        cta: 'Start with Pay as you go',
+      },
+      pro: {
+        mult: true,
+        paid: '$40 paid',
+        allowance: '$100 cloud compute · 2.5× allowance',
+        specs: [
+          'Up to 50 concurrent sandboxes',
+          'Up to 8 vCPU · 16 GB RAM · 120 GB disk',
+          '120 creates/min · 1,200/hr burst rate',
+          'Up to 5 teammates & instant HTTPS previews',
+        ],
+        href: '/signup?plan=pro',
+        cta: 'Choose Pro ($40/mo)',
+      },
+      max: {
+        mult: true,
+        paid: '$100 paid',
+        allowance: '$250 cloud compute · 2.5× allowance',
+        specs: [
+          'Unlimited concurrent sandboxes',
+          'Up to 16 vCPU · 32 GB RAM · 200 GB disk',
+          '360 creates/min · 4,500/hr burst rate',
+          'Unlimited teammates & instant HTTPS previews',
+        ],
+        href: '/signup?plan=max',
+        cta: 'Choose Max ($100/mo)',
+      },
+      ultra: {
+        mult: true,
+        paid: '$500 paid',
+        allowance: '$1,250 cloud compute · 2.5× allowance',
+        specs: [
+          'Unlimited concurrent sandboxes',
+          'Up to 16 vCPU · 32 GB RAM · 200 GB disk',
+          '720 creates/min · 15,000/hr burst rate',
+          'Unlimited teammates & instant HTTPS previews',
+        ],
+        href: '/signup?plan=ultra',
+        cta: 'Choose Ultra ($500/mo)',
+      },
+    };
+    planBtns.forEach((b) => {
+      b.addEventListener('click', () => {
+        const key = b.dataset.planKey;
+        const cfg = PLANS[key] || PLANS.max;
+        planBtns.forEach((x) => {
+          const on = x === b;
+          x.classList.toggle('is-active', on);
+          x.setAttribute('aria-selected', String(on));
+        });
+        if (multBox) multBox.hidden = !cfg.mult;
+        if (paygNote) paygNote.hidden = cfg.mult;
+        if (cfg.mult) {
+          if (paidEl) paidEl.textContent = cfg.paid;
+          if (allowEl) allowEl.textContent = cfg.allowance;
+        }
+        specItems.forEach((li, idx) => {
+          if (cfg.specs[idx]) li.textContent = cfg.specs[idx];
+        });
+        if (ctaLink) {
+          ctaLink.setAttribute('href', cfg.href);
+          ctaLink.setAttribute('data-umami-event-plan', key);
+        }
+        if (ctaLabel) ctaLabel.textContent = cfg.cta;
+      });
+    });
+  }
+
+  /* 8. Image-3 Upgraded Fractured ASCII Skyline Seams (204px tall, faint dark phrase matrix + floating sky glyphs) */
+  const seams = [...document.querySelectorAll('.ca-seam-canvas')];
+  if (seams.length) {
+    const PHRASES = 'DEDICATED KVM MICROVM · CREDENTIAL PROXY OUTSIDE THE VM · EXACT EGRESS ALLOWLISTS · 1080P DESKTOP · AGENT MESH · LIVE FORK · 1.4MS WAKE · LOCAL & CLOUD · ';
+    const hash = (x, y) => {
+      const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+      return n - Math.floor(n);
+    };
+
+    const drawSeam = (canvas) => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) return;
+      const dpr = Math.min(1.5, devicePixelRatio || 1);
+      const W = Math.round(rect.width * dpr);
+      const H = Math.round(rect.height * dpr);
+      if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const flashGlass = cssVar('--ca-flash-glass', 'rgba(255, 255, 255, .74)');
+      const flashSolid = cssVar('--ca-flash', '#FFFFFF');
+      const voidInk = cssVar('--ca-void', '#09090B');
+      const wireVeil = cssVar('--ca-void-wire-veil', 'rgba(9, 9, 11, .54)');
+      const toDark = canvas.dataset.seam === 'to-dark';
+      const seamHost = canvas.parentElement;
+      const fromOpenHero = !toDark && Boolean(seamHost?.previousElementSibling?.classList.contains('ca-open-hero'));
+
+      // Clear to 100% transparent so the live 3D #wire + Matrix Rain glide seamlessly right behind the fractured code!
+      ctx.clearRect(0, 0, W, H);
+
+      const cellW = Math.round(10.5 * dpr);
+      const cellH = Math.round(14 * dpr);
+      const cols = Math.ceil(W / cellW);
+      const rows = Math.ceil(H / cellH);
+      const scrollPhase = clamp((innerHeight - rect.top) / (innerHeight + rect.height), 0, 1);
+      const shift = reduce ? 0 : scrollPhase * 5.2;
+
+      ctx.font = `500 ${Math.round(9.5 * dpr)}px "Geist Mono", ui-monospace, monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      for (let c = 0; c < cols; c++) {
+        const nx = c / Math.max(1, cols);
+        const ridge = 0.52
+          + 0.18 * Math.sin(nx * 9.5 + shift)
+          + 0.11 * Math.cos(nx * 23.0 - shift * 0.65)
+          + 0.06 * Math.sin(nx * 47.0 + shift * 0.4)
+          + (hash(Math.floor(c / 2), 7) - 0.5) * 0.16;
+        const cutRow = ridge * rows;
+
+        const colH = hash(c, 19);
+        const dripWave = 0.5 + 0.3 * Math.sin(nx * 19.0 + 1.2) + 0.2 * Math.cos(nx * 53.0 - 0.7);
+        const dripLen = 2.0 + dripWave * 3.5 + (colH > 0.72 ? (colH - 0.72) * 26.0 : 0);
+
+        for (let r = 0; r < rows; r++) {
+          const dist = r - cutRow;
+          const x = c * cellW;
+          const y = r * cellH;
+          const ch = PHRASES[(r * 29 + c) % PHRASES.length];
+          const inFlash = toDark ? (dist < 0) : (dist >= 0);
+
+          if (inFlash) {
+            // Translucent white (dark mode) / obsidian (light mode) sitting cleanly on top up to the jagged edge
+            ctx.fillStyle = flashGlass;
+            ctx.fillRect(x, y, cellW, cellH);
+          } else {
+            // Match the adjacent dark/wire readability veil right up to the jagged ridge so there is ZERO horizontal seam line
+            if (!fromOpenHero) {
+              ctx.fillStyle = wireVeil;
+              ctx.fillRect(x, y, cellW, cellH);
+            }
+            if (ch !== ' ') {
+              const wireDist = Math.abs(dist);
+              const edgeSafety = toDark ? clamp((rows - 1 - r) / 2.2, 0, 1) : clamp(r / 2.2, 0, 1);
+              let a = 0;
+              if (wireDist < dripLen) {
+                const tD = 1 - wireDist / dripLen;
+                const tipBoost = Math.abs(wireDist - dripLen) < 1.15 && colH > 0.72 ? 0.22 : 0;
+                a = (tD * tD * 0.42 + tipBoost) * edgeSafety;
+              } else if (wireDist < dripLen + 3.4 && hash(c * 7, r * 11) > 0.93) {
+                a = 0.34 * edgeSafety;
+              }
+              if (a > 0.01) {
+                ctx.fillStyle = flashSolid;
+                ctx.globalAlpha = clamp(a, 0, 0.56);
+                ctx.fillText(ch, x + cellW * 0.5, y + cellH * 0.52);
+                ctx.globalAlpha = 1;
+              }
+            }
+          }
+
+          // Jagged ridge crackle: inverted code blocks right along the skyline
+          const near = Math.abs(dist);
+          if (near < 1.85) {
+            const h = hash(c + Math.floor(shift * 0.5), r);
+            if (h > 0.64) {
+              ctx.clearRect(x, y, cellW, cellH);
+              ctx.fillStyle = inFlash ? voidInk : flashGlass;
+              ctx.fillRect(x, y, cellW, cellH);
+              if (ch !== ' ') {
+                ctx.fillStyle = inFlash ? flashSolid : voidInk;
+                ctx.globalAlpha = 0.95;
+                ctx.fillText(ch, x + cellW * 0.5, y + cellH * 0.52);
+                ctx.globalAlpha = 1;
+              }
+            }
+          } else if (inFlash && near < 6.4) {
+            // Scattered lone glyphs drifting into the translucent side
+            const hf = hash(c * 3 + Math.floor(shift * 0.3), r * 5);
+            if (hf > 0.945 && ch !== ' ') {
+              ctx.fillStyle = voidInk;
+              ctx.globalAlpha = clamp((1 - near / 7) * 0.72, 0.16, 0.72);
+              ctx.fillText(ch, x + cellW * 0.5, y + cellH * 0.52);
+              ctx.globalAlpha = 1;
+            }
+          }
+        }
+      }
+    };
+
+    const visible = new Set();
+    let seamRaf = 0, lastSeamY = -999;
+    const scheduleSeams = () => {
+      if (Math.abs(scrollY - lastSeamY) < 4) return;
+      if (!seamRaf && visible.size) {
+        seamRaf = requestAnimationFrame(() => {
+          seamRaf = 0;
+          lastSeamY = scrollY;
+          visible.forEach(drawSeam);
+        });
+      }
+    };
+    const io = new IntersectionObserver((es) => {
+      es.forEach((e) => {
+        if (e.isIntersecting) { visible.add(e.target); drawSeam(e.target); }
+        else visible.delete(e.target);
+      });
+    }, { rootMargin: '120px 0px' });
+    seams.forEach((c) => io.observe(c));
+
+    addEventListener('scroll', scheduleSeams, { passive: true });
+    addEventListener('resize', () => { lastSeamY = -999; seams.forEach(drawSeam); });
+    const redrawAllTheme = () => {
+      lastSeamY = -999;
+      seams.forEach(drawSeam);
+      ensureHero();
+      redrawTailnetMesh();
+    };
+    new MutationObserver(redrawAllTheme).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    document.addEventListener('codewire:themechange', redrawAllTheme);
+    matchMedia('(prefers-color-scheme: light)').addEventListener('change', redrawAllTheme);
+  }
 })();

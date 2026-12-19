@@ -217,10 +217,10 @@ a desktop belongs to an environment.
 - The daemon stops the desktop as it stops any session, by ending its one
   process. The launcher starts each of its programs so that they end with
   it, and the password file goes with them.
-- The X server runs with `-localhost -nolisten tcp -nolisten local`, at 1600
-  by 1000 and 24 bits, and lets a viewer resize it. X clients reach it
-  through its socket file only. Several viewers share it; a second one never
-  disconnects the first.
+- The X server runs with `-localhost -nolisten tcp -nolisten local`, at 1920
+  by 1080 (1080p) and 24 bits, and lets a viewer resize it via
+  `-AcceptSetDesktopSize`. X clients reach it through its socket file only.
+  Several viewers share it; a second one never disconnects the first.
 - Lifetime: the desktop belongs to one run of the environment. It survives
   every viewer leaving, so an agent keeps working unobserved. It ends when it
   is stopped or the environment stops. After a daemon restart it reads as

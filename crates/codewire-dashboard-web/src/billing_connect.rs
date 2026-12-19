@@ -2167,14 +2167,14 @@ mod tests {
             assert!(!off.contains(promise), "{promise}");
         }
         assert!(off.contains(
-            "<p class=\"pricing-plan-copy\">Pay per second, only while your sandboxes run. Card required.</p>"
+            "<p class=\"pricing-plan-copy\">Pay per second only while your sandboxes run, with zero billing while idle. Card required.</p>"
         ));
         assert!(off.contains("<h2 id=\"access-title\">Start building.</h2>"));
         assert!(off.contains("Local sandboxes are always free."));
 
         let on = render(Some("$20"));
         assert!(on.contains(
-            "Add a card to unlock $20 free compute credit, then pay per second, only while your sandboxes run."
+            "Add a card to unlock $20 free compute credit, then pay per second only while your sandboxes run, with zero billing while idle."
         ));
         assert!(!on.contains("no card required"));
         assert!(!on.contains("Card required."));

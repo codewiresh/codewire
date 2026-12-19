@@ -39,10 +39,10 @@
     const IT = {};
     const readTok = () => {
       const cs = getComputedStyle(document.body);
-      IT.paper = cs.getPropertyValue('--bento-card-solid').trim() || cs.getPropertyValue('--paper').trim() || '#F5F5F3';
-      IT.ink = cs.getPropertyValue('--ink').trim() || '#0C0D0E';
-      IT.grey = cs.getPropertyValue('--grey').trim() || '#5C6066';
-      IT.signal = cs.getPropertyValue('--signal').trim() || '#0048BD';
+      IT.paper = cs.getPropertyValue('--ca-void').trim() || cs.getPropertyValue('--bento-card-solid').trim() || cs.getPropertyValue('--paper').trim() || '#09090B';
+      IT.ink = cs.getPropertyValue('--ca-void-ink').trim() || cs.getPropertyValue('--ink').trim() || '#F5F5F4';
+      IT.grey = cs.getPropertyValue('--ca-void-grey').trim() || cs.getPropertyValue('--grey').trim() || '#B2B2BA';
+      IT.signal = cs.getPropertyValue('--ca-void-signal').trim() || cs.getPropertyValue('--signal').trim() || '#4D9BFF';
       IT.sans = cs.getPropertyValue('--f-sans').trim() || 'sans-serif';
       IT.mono = cs.getPropertyValue('--f-mono').trim() || 'monospace';
     };
@@ -77,9 +77,9 @@
       const bt = isRed || ISOC.t0 == null ? 99 : Math.max(0, t - ISOC.t0);
       const breathe = isRed || ISOC.hover >= 0 ? 0 : 0.065 * Math.sin(t * 1.15);
 
-      const fs = Math.max(11, Math.min(16, Math.round(w / 52)));
+      const fs = Math.max(11, Math.min(15, Math.round(w / 50)));
       const subFs = Math.round(fs * 0.82);
-      const clearance = innerWidth > 900 ? 64 : 16;
+      const clearance = 16;
 
       const callouts = [
         { key: 'vms', title: 'Isolated microVMs', sub: 'Own kernel · Docker · systemd', accent: false },

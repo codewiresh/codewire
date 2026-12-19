@@ -49,6 +49,8 @@
       start: panel.querySelector("[data-desktop-start]"),
       stop: panel.querySelector("[data-desktop-stop]"),
       reconnect: panel.querySelector("[data-desktop-reconnect]"),
+      resize: panel.querySelector("[data-desktop-resize]"),
+      fullscreen: panel.querySelector("[data-desktop-fullscreen]"),
       paste: panel.querySelector("[data-desktop-paste]"),
       copy: panel.querySelector("[data-desktop-copy]"),
       release: panel.querySelector("[data-desktop-release]"),
@@ -57,6 +59,7 @@
     let password = "";
     let rfb = null;
     let desktopText = "";
+    let resizeSession = false;
     let busy = false;
     let retry = null;
 
@@ -86,6 +89,8 @@
       buttons.paste.hidden = !connected;
       buttons.copy.hidden = !connected;
       buttons.release.hidden = !connected;
+      if (buttons.resize) buttons.resize.hidden = !connected;
+      if (buttons.fullscreen) buttons.fullscreen.hidden = !connected || typeof panel.requestFullscreen !== "function";
       screen.hidden = !["connecting", "connected"].includes(state);
       enable();
       document.dispatchEvent(new CustomEvent("codewire:desktop-state", { detail: { environmentId, state } }));
@@ -224,6 +229,7 @@
         return show("unknown");
       }
       viewer.scaleViewport = true;
+      viewer.resizeSession = resizeSession;
       viewer.focusOnClick = true;
       viewer.addEventListener("connect", () => {
         if (rfb === viewer) show("connected");
@@ -309,6 +315,29 @@
         say(messages.noClipboard);
       }
     });
+    if (buttons.resize) {
+      buttons.resize.addEventListener("click", () => {
+        resizeSession = !resizeSession;
+        buttons.resize.setAttribute("aria-pressed", String(resizeSession));
+        if (rfb) rfb.resizeSession = resizeSession;
+      });
+    }
+    if (buttons.fullscreen) {
+      const syncFullscreen = () => {
+        const active = document.fullscreenElement === panel;
+        buttons.fullscreen.textContent = active ? "Exit fullscreen" : "Fullscreen";
+      };
+      buttons.fullscreen.addEventListener("click", async () => {
+        try {
+          if (document.fullscreenElement === panel) await document.exitFullscreen();
+          else await panel.requestFullscreen();
+        } catch {
+          // Browsers reject fullscreen when policy or user gesture disallows it.
+        }
+        syncFullscreen();
+      });
+      document.addEventListener("fullscreenchange", syncFullscreen, { signal: mountSignal });
+    }
     // Readiness pauses the viewer as it pauses the terminals: a Sandbox that
     // stops ends the stream, and one that runs again reads its desktop. An
     // unknown status changes nothing.

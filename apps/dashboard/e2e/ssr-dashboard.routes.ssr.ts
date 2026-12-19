@@ -100,10 +100,10 @@ test.describe("homepage", () => {
     const page = await context.newPage();
     try {
       await page.goto("/");
-      for (const name of ["Size each sandbox for the task.", "Locally, in the cloud, or self-hosted.", "Choose your isolation.", "From dedicated CPUs and 25 Gbps cloud to managed on-premises clusters.", "Give your agents their own computer."]) {
+      for (const name of ["Full Linux machines. Built for real engineering.", "Run Codewire anywhere.", "Built-in 1080p browser desktop.", "On your laptop, your own servers, or our cloud.", "Choose your isolation.", "Give your agents their own computer."]) {
         await expect(page.getByRole("heading", { name })).toBeVisible();
       }
-      await expect(page.locator("#infrastructure").getByRole("link", { name: "Talk to engineering" })).toHaveAttribute("href", "mailto:hello@codewire.sh");
+      await expect(page.locator("#pricing").getByRole("link", { name: /Full pricing/ })).toHaveAttribute("href", "/pricing");
       await expect(page.locator("#end").getByRole("link", { name: /Get started/ })).toHaveAttribute("href", "/signup");
     } finally {
       await context.close();

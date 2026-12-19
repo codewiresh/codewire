@@ -2,6 +2,23 @@ use crate::view::DashboardView;
 use crate::view::PersonalApiKeysPageView;
 use crate::view::PersonalSecretsPageView;
 use askama::Template;
+use chrono::Datelike as _;
+
+pub(crate) fn copyright_year() -> i32 {
+    chrono::Utc::now().year()
+}
+
+macro_rules! impl_copyright_year {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl $ty {
+                pub(crate) fn copyright_year(&self) -> i32 {
+                    copyright_year()
+                }
+            }
+        )+
+    };
+}
 
 #[derive(Template)]
 #[template(path = "home.html")]
@@ -90,6 +107,17 @@ pub(crate) struct UpdatesTemplate {
     pub(crate) posts: Option<std::sync::Arc<Vec<crate::updates_connect::UpdatePost>>>,
     pub(crate) i18n: crate::i18n::I18n,
 }
+
+impl_copyright_year!(
+    HomeTemplate,
+    PricingTemplate,
+    ClustersTemplate,
+    PrivacyTemplate,
+    TermsTemplate,
+    AboutTemplate,
+    ContactTemplate,
+    UpdatesTemplate,
+);
 
 /// The Updates feed rendered inside the signed-in dashboard chrome (#6842).
 #[derive(Template)]

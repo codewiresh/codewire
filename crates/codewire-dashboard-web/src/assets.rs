@@ -97,6 +97,8 @@ pub(crate) const SHARE_IMAGE_PATH: &str = "/assets/codewire/share-1200x630-v2.pn
 /// for iOS/macOS LinkPresentation and Safari.
 pub(crate) const APPLE_TOUCH_ICON_PATH: &str = "/assets/codewire/apple-touch-icon-v1.png";
 const REX_ICON_PATH: &str = "/assets/codewire/tools/rex-v1.png";
+const DESKTOP_DEMO_VIDEO_PATH: &str = "/assets/codewire/desktop-demo-v1.mp4";
+const DESKTOP_DEMO_POSTER_PATH: &str = "/assets/codewire/desktop-demo-poster-v1.jpg";
 pub(crate) const CONSOLE_LOGO_PATH: &str = "/assets/codewire/console-logo-v1.svg";
 pub(crate) const ICONS_PATH: &str = "/assets/codewire/icons-v2.svg";
 pub(crate) const SCHIBSTED_GROTESK_LATIN_PATH: &str =
@@ -224,6 +226,10 @@ const CONSOLE_LOGO: &str =
     include_str!("../../../packages/codewire-design/assets/console-logo.svg");
 const ICONS: &str = include_str!("../../../packages/codewire-design/assets/icons.svg");
 const REX_ICON: &[u8] = include_bytes!("../../../packages/codewire-design/assets/tools/rex.png");
+const DESKTOP_DEMO_VIDEO: &[u8] =
+    include_bytes!("../../../packages/codewire-design/assets/desktop-demo.mp4");
+const DESKTOP_DEMO_POSTER: &[u8] =
+    include_bytes!("../../../packages/codewire-design/assets/desktop-demo-poster.jpg");
 const SHARE_IMAGE: &[u8] =
     include_bytes!("../../../packages/codewire-design/assets/share-1200x630.png");
 const APPLE_TOUCH_ICON: &[u8] =
@@ -414,6 +420,8 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     (CONSOLE_LOGO_PATH, SVG, CONSOLE_LOGO.as_bytes()),
     (ICONS_PATH, SVG, ICONS.as_bytes()),
     (REX_ICON_PATH, "image/png", REX_ICON),
+    (DESKTOP_DEMO_VIDEO_PATH, "video/mp4", DESKTOP_DEMO_VIDEO),
+    (DESKTOP_DEMO_POSTER_PATH, "image/jpeg", DESKTOP_DEMO_POSTER),
     (SHARE_IMAGE_PATH, "image/png", SHARE_IMAGE),
     (APPLE_TOUCH_ICON_PATH, "image/png", APPLE_TOUCH_ICON),
     (
@@ -778,9 +786,15 @@ mod tests {
                 ("assets/apple-touch-icon.png", APPLE_TOUCH_ICON_PATH),
                 ("assets/brand-wordmark.svg", BRAND_WORDMARK_PATH),
                 ("assets/tools/rex.png", REX_ICON_PATH),
+                ("assets/desktop-demo.mp4", DESKTOP_DEMO_VIDEO_PATH),
+                ("assets/desktop-demo-poster.jpg", DESKTOP_DEMO_POSTER_PATH),
             ] {
                 normalized = normalized.replace(&format!("{prefix}{local}"), public);
             }
+            normalized = normalized.replace(
+                "© 2026 Codewire",
+                &format!("© {} Codewire", crate::templates::copyright_year()),
+            );
             assert_eq!(
                 normalized.trim_end(),
                 html,

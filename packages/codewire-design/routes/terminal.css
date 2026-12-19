@@ -487,9 +487,11 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
    control bar. */
 .cw-desktop { display: grid; min-width: 0; min-height: 0; grid-template-rows: auto auto minmax(0, 1fr); background: var(--bg-base); }
 .cw-desktop[hidden] { display: none; }
+.cw-desktop:fullscreen { inline-size: 100%; block-size: 100%; }
 .cw-desktop-bar { display: flex; min-height: var(--tab-bar-height); flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1-5) var(--cw-workspace-gutter); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); }
 .cw-desktop-status { margin: 0; color: var(--fg-secondary); font-size: var(--text-secondary); line-height: var(--leading-body); }
 .cw-desktop-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.cw-desktop-actions [data-desktop-resize][aria-pressed="true"] { border-color: var(--accent); color: var(--accent-text); }
 /* Placed by row: a hidden note must not leave the screen in its auto row. */
 .cw-desktop-note { grid-row: 2; margin: 0; padding: var(--space-1-5) var(--cw-workspace-gutter); border-bottom: var(--border-width) solid var(--border-subtle); color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-body); }
 .cw-desktop-screen { position: relative; grid-row: 3; min-height: 0; overflow: hidden; background: var(--bg-base); }

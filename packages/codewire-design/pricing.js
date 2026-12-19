@@ -105,10 +105,12 @@
   const steps = (n) => (inputs[n].dataset.pricingSteps || '').split(' ').filter(Boolean).map(Number);
   const read = (n) => (steps(n).length ? steps(n)[Number(inputs[n].value)] : Number(inputs[n].value));
   const write = (n, value) => { inputs[n].value = steps(n).length ? String(steps(n).indexOf(value)) : String(value); };
-  const presets = $$('[data-preset-cpu]', form), periods = $$('[data-period]', form), tiers = $$('[data-tier]', form);
+  const presets = $$('[data-preset-cpu]', form), periods = $$('[data-period]', form), tiers = $$('[data-tier]', form), multipliers = $$('[data-multiplier]', form);
   const shape = $('[data-pricing-shape]', form), periodLabel = $('[data-pricing-period-label]', form), cpuRateCell = $('[data-pricing-rate="cpu"]', form);
+  const listTotalEl = $('[data-pricing-list]', form), hoursEl = $('[data-pricing-hours]', form);
   let period = 'hour';
   let tier = 'standard';
+  let multiplier = multipliers.length ? Number((multipliers.find((b) => b.getAttribute('aria-pressed') === 'true') || multipliers[0]).dataset.multiplier) || 1 : 1;
   // the controls need this script; without it the page shows the hourly price of the default size
   $$('[data-pricing-controls]', form).forEach((el) => { el.hidden = false; });
 
@@ -125,21 +127,41 @@
     }
     const size = Object.fromEntries(NAMES.map((n) => [n, read(n)]));
     let total = 0;
+    let hourlyList = 0;
     NAMES.forEach((n) => {
-      const cost = size[n] * rates[n] * HOURS[period];
+      const hrCost = size[n] * rates[n];
+      hourlyList += hrCost;
+      const cost = hrCost * HOURS[period];
       total += cost;
-      $(`[data-pricing-cost="${n}"]`, form).textContent = euros(cost);
+      $(`[data-pricing-cost="${n}"]`, form).textContent = euros(cost / multiplier);
       const shown = size[n] + (n === 'cpu' ? ' vCPU' : ' GB');
       $(`[data-pricing-value="${n}"]`, form).textContent = shown;
       inputs[n].setAttribute('aria-valuetext', shown);
     });
-    $('[data-pricing-cost="total"]', form).textContent = euros(total);
+    const effective = total / multiplier;
+    $('[data-pricing-cost="total"]', form).textContent = euros(effective);
+    if (listTotalEl) {
+      listTotalEl.textContent = euros(total);
+      listTotalEl.hidden = multiplier <= 1;
+    }
+    if (hoursEl) {
+      if (multiplier > 1 && hourlyList > 0) {
+        const proHrs = Math.floor(100 / hourlyList).toLocaleString();
+        const maxHrs = Math.floor(250 / hourlyList).toLocaleString();
+        hoursEl.textContent = `Effective cash cost on 2.5× plans · Pro ($40) includes ~${proHrs} hrs/mo, Max ($100) ~${maxHrs} hrs/mo.`;
+        hoursEl.hidden = false;
+      } else {
+        hoursEl.textContent = 'List pay-as-you-go rate · Switch to 2.5× plans for 60% lower effective cost.';
+        hoursEl.hidden = false;
+      }
+    }
     shape.textContent = `${size.cpu} vCPU · ${size.memory} GB memory · ${size.disk} GB disk`;
     periodLabel.textContent = 'per ' + period;
     press(presets, presets.find((b) => Number(b.dataset.presetCpu) === size.cpu && Number(b.dataset.presetMemory) === size.memory) || null);
   };
   presets.forEach((b) => b.addEventListener('click', () => { write('cpu', Number(b.dataset.presetCpu)); write('memory', Number(b.dataset.presetMemory)); render(); }));
   tiers.forEach((b) => b.addEventListener('click', () => { tier = b.dataset.tier; press(tiers, b); render(); }));
+  multipliers.forEach((b) => b.addEventListener('click', () => { multiplier = Number(b.dataset.multiplier) || 1; press(multipliers, b); render(); }));
   periods.forEach((b) => b.addEventListener('click', () => { period = b.dataset.period; press(periods, b); render(); }));
   NAMES.forEach((n) => inputs[n].addEventListener('input', render));
   render();

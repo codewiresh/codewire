@@ -1,11 +1,11 @@
 ---
 title: Desktop
 description: Start a graphical XFCE desktop with Chromium inside any environment via cw desktop or the dashboard Desktop panel.
-updated: 2026-12-05
+updated: 2026-12-19
 weight: 6
 ---
 
-Every environment on the current workspace image includes an on-demand graphical desktop (XFCE + terminal + file manager + Chromium) for GUI tests, headed browsers, or watching an agent work. Nothing runs until you start it.
+Every environment on the current workspace image includes an on-demand 1080p (`1920×1080`) graphical desktop (XFCE + terminal + file manager + Chromium) for GUI tests, headed browsers, or watching an agent work. Nothing runs until you start it.
 
 ```sh
 cw desktop [ENV]             # start desktop, SSH-forward to 127.0.0.1, open VNC viewer
@@ -23,6 +23,7 @@ Press **Ctrl-C** to close the local forward; the desktop stays running inside th
 
 Open the Sandbox page, switch **Terminal | Desktop** to **Desktop**, and click **Start desktop**:
 
+- **Display & Fullscreen:** starts at `1920×1080` scaled to fit; click **Fit window** to dynamically resize the X display to your browser viewport, or **Fullscreen** to expand the desktop.
 - **Keyboard:** click into the desktop to focus; click **Release keyboard** to return Tab/focus to the browser page.
 - **Clipboard:** manual only via **Paste to desktop** and **Copy from desktop** (no automatic sync).
 - **Viewers:** up to 4 concurrent dashboard viewers (`cw desktop` viewers don't count toward the limit).

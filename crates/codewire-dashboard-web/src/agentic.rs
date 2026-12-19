@@ -398,12 +398,13 @@ cw run claude --in api -- \"add idempotency keys & run docker tests\"\n\
 cw ports api --publish 3000 --label web\n\
 ```\n\n\
 ## Core Capabilities\n\n\
-- **Hardware-isolated KVM microVMs:** Every sandbox runs its own Linux kernel with sub-second creation (~550 ms CLI end-to-end), 2 ms memory resume, and instant VM forking.\n\
-- **Local & cloud parity:** Run free local microVMs (`cw create --local`) or cloud sandboxes with the same commands and `codewire.yaml`.\n\
+- **Isolated Linux VMs:** Every sandbox runs its own Linux kernel with systemd, Docker, sub-second creation, 2 ms memory resume, and live VM forking.\n\
+- **Built-in 1080p desktop:** Open a 1920x1080 Linux desktop with Chromium and DevTools in your browser or via `cw desktop`.\n\
+- **Local, your own servers, or cloud:** Run free local VMs (`cw create --local`), connect your own Linux servers or Macs (`cw host enroll`), or run in Codewire Cloud with the same CLI and `codewire.yaml`.\n\
 - **Credential proxy:** Provider tokens and API keys stay outside sandboxes; Codewire injects them at the proxy boundary.\n\
 - **Egress policies:** Allowlist-based outbound network rules enforced per sandbox.\n\
-- **Agent Mesh:** Private peer-to-peer networking between sandboxes and local machines.\n\
-- **Supported agents:** Claude Code, Codex, Cursor, Kimi, Pi (`pi-durable`), Gemini CLI, and Amp.\n\
+- **Agent Mesh:** Private encrypted messaging between sandboxes on your laptop, servers, and cloud.\n\
+- **Supported agents & Amp Orbs:** Claude Code, Codex, Cursor, Kimi, Pi (`pi-durable`), Gemini CLI, and self-hosted Amp Orbs.\n\
 - **Open source:** Licensed under AGPL-3.0 / MIT.\n\n\
 ## Developer & Agent Resources\n\n\
 - [Documentation]({origin}/docs)\n\

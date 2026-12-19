@@ -928,11 +928,18 @@ test("homepage animations load on scroll and recover from WebGL context loss", {
       return { nonZero, hash };
     };
 
-    // 1. Hero terminal live typing
+    // 1. Hero terminal live typing + 1080p desktop recording in #desktop
     const heroBefore = document.querySelector("#heroTermOut")?.textContent ?? "";
     const heroAfter = await waitUntil(
       () => document.querySelector("#heroTermOut")?.textContent ?? "",
       (v) => v !== heroBefore,
+    );
+    scrollTo("#desktop");
+    const heroVideo = document.querySelector("#heroDesktopVideo") as HTMLVideoElement | null;
+    const heroWidth = await waitUntil(
+      () => heroVideo?.videoWidth ?? 0,
+      (w) => w > 0,
+      5000,
     );
 
     // 2. Speed trio figures animate independently on scroll
@@ -1015,6 +1022,7 @@ test("homepage animations load on scroll and recover from WebGL context loss", {
 
     return {
       heroChanged: heroAfter !== heroBefore,
+      heroLoaded: heroWidth >= 1280,
       startChanged: startAfter !== startBefore,
       sleepChanged: sleepAfter !== sleepBefore,
       forkChanged: forkAfter !== forkBefore,
@@ -1026,6 +1034,7 @@ test("homepage animations load on scroll and recover from WebGL context loss", {
   });
 
   expect(results.heroChanged, "#heroTermOut types live").toBe(true);
+  expect(results.heroLoaded, "#heroDesktopVideo loads 1080p recording").toBe(true);
   expect(results.startChanged, ".cw-start-figure clock advances").toBe(true);
   expect(results.sleepChanged, ".cw-sleep-figure SVG clip advances").toBe(true);
   expect(results.forkChanged, ".cw-fork-figure SVG clip advances").toBe(true);
@@ -1056,9 +1065,11 @@ test("homepage animations honor prefers-reduced-motion", { tag: "@mobile" }, asy
 
   expect(page.viewportSize()!.width).toBeGreaterThan(0);
 
-  // Hero terminal renders complete text and does not re-type.
+  // Hero terminal renders complete text and desktop recording stays paused under reduced motion.
   const heroText = await page.locator("#heroTermOut").textContent();
   expect(heroText).toContain("cw ports api --publish 3000 --label web");
+  const heroPaused = await page.locator("#heroDesktopVideo").evaluate((el) => (el as HTMLVideoElement).paused);
+  expect(heroPaused).toBe(true);
 
   // Speed trio stays at its completed static state.
   await page.locator(".cw-start-figure").scrollIntoViewIfNeeded();
@@ -1230,16 +1241,21 @@ test("Admin Account Access contains its table at phone width and formats Created
   }
 });
 
-// Journey: docs/journeys/public-controls.md ("Inspect the Production & Custom Infrastructure section (#infrastructure) on the homepage").
-test("Homepage Production & Custom Infrastructure section aligns 4-across on desktop and stacks cleanly on phones", { tag: "@mobile" }, async ({ page, isMobile }) => {
+// Journey: docs/journeys/public-controls.md ("Inspect /clusters capabilities and estimator layout").
+test("Clusters page capabilities and estimator align cleanly on desktop and stack on phones", { tag: "@mobile" }, async ({ page, isMobile }) => {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system for fixture checks");
-  await page.goto(`${origin}/reference/fixtures/home.html`);
-  const section = page.locator("#infrastructure");
+  await page.goto(`${origin}/reference/fixtures/clusters.html`);
+  await page.evaluate(() => document.fonts.ready);
+
+  const section = page.locator("#story");
   await section.scrollIntoViewIfNeeded();
-  await expect(section.getByRole("heading", { level: 2, name: "From dedicated CPUs and 25 Gbps cloud to managed on-premises clusters." })).toBeVisible();
-  const demo = section.getByRole("link", { name: "Book a demo" });
-  const talk = section.getByRole("link", { name: "Talk to engineering" });
+  await expect(section.getByRole("heading", { level: 2, name: "Full control without building a virtualization team." })).toBeVisible();
+
+  const pricing = page.locator("#managed-cluster");
+  await pricing.scrollIntoViewIfNeeded();
+  const demo = pricing.getByRole("link", { name: "Book a demo" });
+  const talk = pricing.getByRole("link", { name: "Talk to engineering" });
   await expect(demo).toHaveAttribute("href", "https://cal.com/noel-jackson-m0boi4/codewire-demo");
   await expect(demo).toHaveAttribute("data-demo-trigger", "");
   await expect(talk).toHaveAttribute("href", "mailto:hello@codewire.sh");
@@ -1250,19 +1266,22 @@ test("Homepage Production & Custom Infrastructure section aligns 4-across on des
     await expect.poll(() => talk.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe(talkRestBg);
   }
 
-  const geometry = await section.evaluate((sec) => {
-    const lead = sec.querySelector(".infra-lead")!.getBoundingClientRect();
-    const cards = [...sec.querySelectorAll(".infra-card")].map((el) => el.getBoundingClientRect());
-    const pills = [...sec.querySelectorAll(".pill")].map((el) => ({
+  const geometry = await page.evaluate(() => {
+    const capSection = document.querySelector("#story")!;
+    const cards = [...capSection.querySelectorAll(".ca-cl-cap-item")].map((el) => el.getBoundingClientRect());
+    const pills = [...document.querySelectorAll("#managed-cluster .pill")].map((el) => ({
       height: el.getBoundingClientRect().height,
       radius: parseFloat(getComputedStyle(el).borderTopLeftRadius),
     }));
+    const footerCta = document.querySelector(".ca-footer-room .cta-strip")!.getBoundingClientRect();
+    const footerBar = document.querySelector(".ca-footer-room .site-footer")!.getBoundingClientRect();
     return {
       innerWidth: window.innerWidth,
       docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-      lead: { left: lead.left, right: lead.right },
       cards: cards.map((r) => ({ top: r.top, height: r.height, left: r.left, right: r.right })),
       pills,
+      footerDeltaLeft: Math.abs(footerBar.left - footerCta.left),
+      footerDeltaRight: Math.abs(footerBar.right - footerCta.right),
     };
   });
 
@@ -1271,20 +1290,15 @@ test("Homepage Production & Custom Infrastructure section aligns 4-across on des
   for (const pill of geometry.pills) {
     expect(pill.radius, "pill end-caps stay fully rounded").toBeGreaterThanOrEqual(pill.height / 2 - 1);
   }
+  expect(geometry.footerDeltaLeft, "footer aligns to container left edge").toBeLessThanOrEqual(2);
+  expect(geometry.footerDeltaRight, "footer aligns to container right edge").toBeLessThanOrEqual(2);
   if (geometry.innerWidth >= 1025) {
-    for (const card of geometry.cards) {
-      expect(Math.abs(card.top - geometry.cards[0].top), "desktop cards share one top edge").toBeLessThanOrEqual(1);
-      expect(Math.abs(card.height - geometry.cards[0].height), "desktop cards share equal height").toBeLessThanOrEqual(1);
-    }
-    expect(Math.abs(geometry.cards[0].left - geometry.lead.left), "first card aligns with lead left edge").toBeLessThanOrEqual(1);
-    expect(Math.abs(geometry.cards[3].right - geometry.lead.right), "fourth card aligns with lead right edge").toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.cards[0].top - geometry.cards[1].top), "top-row cards share top edge").toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.cards[2].top - geometry.cards[3].top), "bottom-row cards share top edge").toBeLessThanOrEqual(1);
+    expect(geometry.cards[2].top, "second row sits below first row").toBeGreaterThan(geometry.cards[0].top);
   } else if (geometry.innerWidth <= 560) {
-    for (let i = 0; i < geometry.cards.length; i += 1) {
-      expect(Math.abs(geometry.cards[i].left - geometry.lead.left), "mobile card aligns with lead left edge").toBeLessThanOrEqual(1);
-      expect(Math.abs(geometry.cards[i].right - geometry.lead.right), "mobile card aligns with lead right edge").toBeLessThanOrEqual(1);
-      if (i > 0) {
-        expect(geometry.cards[i].top, "mobile cards stack vertically").toBeGreaterThan(geometry.cards[i - 1].top);
-      }
+    for (let i = 1; i < geometry.cards.length; i += 1) {
+      expect(geometry.cards[i].top, "mobile cards stack vertically").toBeGreaterThan(geometry.cards[i - 1].top);
     }
   }
 });

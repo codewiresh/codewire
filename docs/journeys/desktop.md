@@ -297,6 +297,12 @@ browser sign-in. Production serves the same dashboard image
   2026-11-25, a first start from that image: the wordmark whole at
   1600x1000 on the dark background, the dark panel along the top, and the
   terminal titled "Terminal" in `/workspace`.
+- **1080p default & viewer controls (not yet observed):** Default launch
+  geometry updated to `1920x1080` (`images/workspace/desktop/start` and
+  `wallpaper.svg`); dashboard viewer adds a **Fit window** toggle
+  (`rfb.resizeSession` via `-AcceptSetDesktopSize`) and **Fullscreen** toggle.
+  Walk on a freshly built workspace image and live dashboard to observe
+  `1920x1080` first start, live resize, and fullscreen exit.
 
 ## `desktop-browser`: Chromium runs sandboxed, and an agent can drive it
 

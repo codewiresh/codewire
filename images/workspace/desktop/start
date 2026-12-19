@@ -74,7 +74,7 @@ trap 'exit 143' TERM INT HUP
 "${with_launcher[@]}" Xvnc "$display" \
   -localhost -nolisten tcp -nolisten local -rfbport "$rfb_port" \
   -SecurityTypes VncAuth -PasswordFile "$runtime_dir/vnc-password" \
-  -geometry 1600x1000 -depth 24 -AcceptSetDesktopSize \
+  -geometry 1920x1080 -depth 24 -AcceptSetDesktopSize \
   -AlwaysShared &
 server=$!
 
