@@ -17,8 +17,11 @@ use prometheus::{IntGaugeVec, Opts, register_int_gauge_vec};
 use sqlx::PgPool;
 
 use super::attest::{
-    attest_warming_slot, expected_runtime_facts_from_template, pod_is_ready, pod_terminally_failed,
+    attest_bound_direct_pvc, attest_warming_slot, expected_runtime_facts_from_template,
+    pod_is_ready, pod_terminally_failed,
 };
+use super::blank_pvc::{blank_pvc_lease_key, pvc_matches_layout};
+use super::blank_pvc_store::{delete_blank_pvc_row, lease_ready_blank_pvc_for_warm_slot};
 use super::oci_cache::{
     configured_oci_cache_config, primary_standard_oci_warm_shape, render_seeded_oci_warm_pool_opts,
 };
@@ -33,7 +36,10 @@ use super::store::{
     list_destroyed_leased_slots, list_reconciler_slots, list_stale_leased_slots,
     mark_slot_draining, promote_slot_ready,
 };
-use super::{DIRECT_SLOT_PREFIX, generate_slot_name, render_direct_slot_objects};
+use super::{
+    DIRECT_SLOT_PREFIX, generate_slot_name, render_direct_slot_objects,
+    set_pod_workspace_pvc_claim_name,
+};
 use crate::cell_control::{CellControlClient, MAX_EXISTENCE_LOOKUP_IDS};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::kubernetes::warm_pools::{
@@ -188,8 +194,11 @@ pub async fn reconcile_once(
 
     let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
     let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
-    let label_selector = ListParams::default().labels(DIRECT_WARM_POOL_LABEL);
 
+    // List all namespace PVCs (matching pods_api above) so warm-pool slots
+    // backed by leased `cw-bpool-*` blank PVCs (which do not carry
+    // `codewire.sh/direct-warm-pool`) are visible to `attest_warming_slot` and
+    // teardown. `sweep_unrecorded_orphans` remains gated on `DIRECT_SLOT_PREFIX`.
     let (slots, all_pods_list, live_pvcs_list) = tokio::try_join!(
         list_reconciler_slots(pool, namespace),
         async {
@@ -200,7 +209,7 @@ pub async fn reconcile_once(
         },
         async {
             pvcs_api
-                .list(&label_selector)
+                .list(&ListParams::default())
                 .await
                 .map_err(anyhow::Error::from)
         },
@@ -1690,6 +1699,141 @@ async fn create_one_slot(
         None,
     )?;
 
+    let (pvc_name, pvc_uid, leased_blank) = acquire_warm_slot_pvc(
+        client,
+        pvcs_api,
+        pool,
+        namespace,
+        &slot,
+        pool_def,
+        &mut objects,
+    )
+    .await?;
+
+    let created_pod = match pods_api.create(&PostParams::default(), &objects.pod).await {
+        Ok(pod) => pod,
+        Err(error) => {
+            // Best-effort rollback of the orphan PVC; never return a touched blank PVC to the pool.
+            let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
+            if leased_blank {
+                let _ = delete_blank_pvc_row(pool, &pvc_uid).await;
+            }
+            return Err(error.into());
+        }
+    };
+    let pod_uid = match created_pod.metadata.uid.filter(|u| !u.is_empty()) {
+        Some(uid) => uid,
+        None => {
+            // Best-effort rollback of the orphan PVC; unrecorded-orphan sweep catches retries.
+            let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
+            if leased_blank {
+                let _ = delete_blank_pvc_row(pool, &pvc_uid).await;
+            }
+            anyhow::bail!(
+                "created direct warm-pool Pod {} missing UID",
+                objects.slot_name
+            );
+        }
+    };
+
+    if let Err(error) = insert_warming_slot(
+        pool,
+        &NewWarmPoolSlot {
+            pod_uid: &pod_uid,
+            namespace,
+            pod_name: &objects.slot_name,
+            pod_ip: "",
+            pool_name,
+            pool_revision,
+            rollout_family: &pool_def.rollout_family,
+            shape: &pool_def.shape,
+            runtime_profile: &pool_def.profile,
+            workspace_pvc_name: &pvc_name,
+            workspace_pvc_uid: &pvc_uid,
+            storage_layout: pool_def.opts.standard_storage_layout.as_str(),
+        },
+    )
+    .await
+    {
+        // Best-effort rollback of unrecorded Pod + PVC; orphan sweep cleans up after 60s if this fails.
+        let _ = delete_with_uid(pods_api, &objects.slot_name, &pod_uid).await;
+        let _ = delete_with_uid(pvcs_api, &pvc_name, &pvc_uid).await;
+        if leased_blank {
+            let _ = delete_blank_pvc_row(pool, &pvc_uid).await;
+        }
+        return Err(error);
+    }
+
+    tracing::debug!(
+        slot = %objects.slot_name,
+        pool = %pool_name,
+        shape = %pool_def.shape,
+        profile = %pool_def.profile,
+        pvc = %pvc_name,
+        leased_blank,
+        "direct warm pool: created warming slot"
+    );
+    Ok(())
+}
+
+/// Lease a pre-provisioned `Bound` blank PVC for a non-snapshot warm-pool
+/// refill slot when one is ready and matches `pool_def.opts.standard_storage_layout`;
+/// otherwise create `objects.pvc` on demand. Returns `(pvc_name, pvc_uid, leased_blank)`.
+async fn acquire_warm_slot_pvc(
+    client: &kube::Client,
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    pool: &PgPool,
+    namespace: &str,
+    slot: &str,
+    pool_def: &RenderedDirectPool,
+    objects: &mut super::DirectSlotObjects,
+) -> anyhow::Result<(String, String, bool)> {
+    if pool_def.source_snapshot_name.is_none()
+        && let Some((storage_class, size_gib)) = blank_pvc_lease_key(&objects.pvc)
+    {
+        match lease_ready_blank_pvc_for_warm_slot(pool, namespace, &storage_class, size_gib, slot)
+            .await
+        {
+            Ok(Some(leased)) => {
+                let live_ok = pvcs_api
+                    .get_opt(&leased.pvc_name)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|pvc| {
+                        attest_bound_direct_pvc(&pvc, &leased.pvc_name, &leased.pvc_uid).is_ok()
+                            && pvc_matches_layout(&pvc, pool_def.opts.standard_storage_layout)
+                    });
+                if live_ok {
+                    set_pod_workspace_pvc_claim_name(&mut objects.pod, &leased.pvc_name)?;
+                    tracing::debug!(
+                        slot,
+                        pvc = %leased.pvc_name,
+                        size_gib,
+                        node = %leased.node_name,
+                        "direct warm pool: leased pre-provisioned blank PVC for refill slot"
+                    );
+                    return Ok((leased.pvc_name, leased.pvc_uid, true));
+                }
+                tracing::warn!(
+                    slot,
+                    pvc = %leased.pvc_name,
+                    "direct warm pool: leased blank PVC failed live Bound/layout check; deleting and falling back to fresh PVC"
+                );
+                let _ = delete_with_uid(pvcs_api, &leased.pvc_name, &leased.pvc_uid).await;
+                let _ = delete_blank_pvc_row(pool, &leased.pvc_uid).await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    slot,
+                    error = %err,
+                    "direct warm pool: blank PVC lease failed; falling back to fresh PVC"
+                );
+            }
+        }
+    }
+
     let prebind_snapshot = if let Some(snapshot_name) = pool_def.source_snapshot_name.as_deref() {
         let selected_node = match pool_def
             .source_snapshot_storage_node
@@ -1736,59 +1880,7 @@ async fn create_one_slot(
         return Err(error);
     }
 
-    let created_pod = match pods_api.create(&PostParams::default(), &objects.pod).await {
-        Ok(pod) => pod,
-        Err(error) => {
-            // Best-effort rollback of the orphan PVC; unrecorded-orphan sweep catches retries.
-            let _ = delete_with_uid(pvcs_api, &objects.pvc_name, &pvc_uid).await;
-            return Err(error.into());
-        }
-    };
-    let pod_uid = match created_pod.metadata.uid.filter(|u| !u.is_empty()) {
-        Some(uid) => uid,
-        None => {
-            // Best-effort rollback of the orphan PVC; unrecorded-orphan sweep catches retries.
-            let _ = delete_with_uid(pvcs_api, &objects.pvc_name, &pvc_uid).await;
-            anyhow::bail!(
-                "created direct warm-pool Pod {} missing UID",
-                objects.slot_name
-            );
-        }
-    };
-
-    if let Err(error) = insert_warming_slot(
-        pool,
-        &NewWarmPoolSlot {
-            pod_uid: &pod_uid,
-            namespace,
-            pod_name: &objects.slot_name,
-            pod_ip: "",
-            pool_name,
-            pool_revision,
-            rollout_family: &pool_def.rollout_family,
-            shape: &pool_def.shape,
-            runtime_profile: &pool_def.profile,
-            workspace_pvc_name: &objects.pvc_name,
-            workspace_pvc_uid: &pvc_uid,
-            storage_layout: pool_def.opts.standard_storage_layout.as_str(),
-        },
-    )
-    .await
-    {
-        // Best-effort rollback of unrecorded Pod + PVC; orphan sweep cleans up after 60s if this fails.
-        let _ = delete_with_uid(pods_api, &objects.slot_name, &pod_uid).await;
-        let _ = delete_with_uid(pvcs_api, &objects.pvc_name, &pvc_uid).await;
-        return Err(error);
-    }
-
-    tracing::debug!(
-        slot = %objects.slot_name,
-        pool = %pool_name,
-        shape = %pool_def.shape,
-        profile = %pool_def.profile,
-        "direct warm pool: created warming slot"
-    );
-    Ok(())
+    Ok((objects.pvc_name.clone(), pvc_uid, false))
 }
 
 async fn delete_with_uid<K>(api: &Api<K>, name: &str, uid: &str) -> anyhow::Result<()>
@@ -3401,5 +3493,100 @@ mod tests {
             "unexpected error: {err:#}"
         );
         assert!(rendered.is_empty());
+    }
+
+    #[test]
+    fn warm_pool_blank_pvc_rewiring_and_layout_matching_contract() {
+        use super::super::blank_pvc::render_blank_pvc_for_layout;
+
+        let template = serde_json::json!({
+            "spec": {
+                "podTemplate": {
+                    "metadata": { "labels": {} },
+                    "spec": {
+                        "serviceAccountName": "codewire-sandbox",
+                        "automountServiceAccountToken": false,
+                        "containers": [{ "name": "workspace", "image": "example.invalid/ws@sha256:0000000000000000000000000000000000000000000000000000000000000000" }],
+                        "volumes": [
+                            { "name": "codewire-run", "emptyDir": { "medium": "Memory", "sizeLimit": "16Mi" } }
+                        ]
+                    }
+                },
+                "volumeClaimTemplates": [{
+                    "metadata": { "name": "workspace" },
+                    "spec": {
+                        "accessModes": ["ReadWriteOnce"],
+                        "storageClassName": "linstor-local",
+                        "resources": { "requests": { "storage": "122Gi" } }
+                    }
+                }]
+            }
+        });
+        let pool_name = "cw-pool-1000m-1024mi-120gi-5a2b46c6";
+        let pool_rev = "0".repeat(64);
+        let slot = "cw-dpool-1000m-1024mi-120gi-5a2b46c6-abcdef12";
+        let mut objects =
+            render_direct_slot_objects("sandboxes", pool_name, &pool_rev, slot, &template, None)
+                .expect("render direct slot objects");
+
+        // Fresh non-snapshot warm-pool PVC extracts (storage_class, size_gib) for blank PVC lease.
+        assert_eq!(
+            blank_pvc_lease_key(&objects.pvc),
+            Some(("linstor-local".to_owned(), 122))
+        );
+
+        // Rewiring the workspace volume to a leased cw-bpool-* PVC preserves all other volumes.
+        let leased_name = "cw-bpool-122gi-deadbeef-workspace";
+        set_pod_workspace_pvc_claim_name(&mut objects.pod, leased_name)
+            .expect("rewire workspace claimName");
+        let volumes = objects.pod.spec.as_ref().unwrap().volumes.as_ref().unwrap();
+        assert_eq!(volumes.len(), 2);
+        let ws = volumes.iter().find(|v| v.name == "workspace").unwrap();
+        assert_eq!(
+            ws.persistent_volume_claim.as_ref().unwrap().claim_name,
+            leased_name
+        );
+
+        // Layout check accepts matching Filesystem/Block blank PVCs and rejects mismatched ones.
+        let fs_blank = render_blank_pvc_for_layout(
+            "sandboxes",
+            "linstor-local",
+            122,
+            "node-1",
+            leased_name,
+            StandardStorageLayout::Filesystem,
+        )
+        .expect("render fs blank pvc");
+        let block_blank = render_blank_pvc_for_layout(
+            "sandboxes",
+            "linstor-local",
+            125,
+            "node-1",
+            "cw-bpool-125gi-deadbeef-workspace",
+            StandardStorageLayout::Block,
+        )
+        .expect("render block blank pvc");
+        assert!(pvc_matches_layout(
+            &fs_blank,
+            StandardStorageLayout::Filesystem
+        ));
+        assert!(!pvc_matches_layout(&fs_blank, StandardStorageLayout::Block));
+        assert!(pvc_matches_layout(
+            &block_blank,
+            StandardStorageLayout::Block
+        ));
+        assert!(!pvc_matches_layout(
+            &block_blank,
+            StandardStorageLayout::Filesystem
+        ));
+
+        // A snapshot-seeded PVC (with dataSource) must never lease from the blank PVC pool.
+        let mut snap_pvc = objects.pvc.clone();
+        snap_pvc.spec.as_mut().unwrap().data_source = Some(TypedLocalObjectReference {
+            api_group: Some("snapshot.storage.k8s.io".to_owned()),
+            kind: "VolumeSnapshot".to_owned(),
+            name: "cw-ocicache-deadbeef".to_owned(),
+        });
+        assert_eq!(blank_pvc_lease_key(&snap_pvc), None);
     }
 }

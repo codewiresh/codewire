@@ -152,6 +152,43 @@ pub async fn lease_ready_blank_pvc(
     Ok(leased)
 }
 
+/// Atomically claim one `'ready'` blank PVC matching `(namespace, storage_class,
+/// size_gib)` for a direct warm-pool slot (`cw-dpool-*`). Returns `None` when
+/// the pool has no ready PVC for that size.
+pub async fn lease_ready_blank_pvc_for_warm_slot(
+    pool: &PgPool,
+    namespace: &str,
+    storage_class: &str,
+    size_gib: i32,
+    slot_name: &str,
+) -> anyhow::Result<Option<LeasedBlankPvc>> {
+    let leased: Option<LeasedBlankPvc> = sqlx::query_as(
+        r#"UPDATE blank_pvc_slots
+              SET state = 'claimed',
+                  claimed_slot_name = $4,
+                  updated_at = now()
+            WHERE pvc_uid = (
+                SELECT pvc_uid
+                  FROM blank_pvc_slots
+                 WHERE namespace = $1
+                   AND storage_class = $2
+                   AND size_gib = $3
+                   AND state = 'ready'
+                 ORDER BY created_at ASC, pvc_uid ASC
+                 FOR UPDATE SKIP LOCKED
+                 LIMIT 1
+            )
+           RETURNING pvc_uid, pvc_name, node_name"#,
+    )
+    .bind(namespace)
+    .bind(storage_class)
+    .bind(size_gib)
+    .bind(slot_name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(leased)
+}
+
 /// Mark a `'provisioning'` or `'ready'` blank PVC as `'draining'` so no create
 /// can lease it while the reconciler tears it down.
 pub async fn mark_blank_pvc_draining(pool: &PgPool, pvc_uid: &str) -> anyhow::Result<bool> {
@@ -197,14 +234,20 @@ pub async fn list_blank_pvc_slots(
 }
 
 /// List active `workspace_pvc_uid` values currently bound in
-/// `sandbox_environment_backend` for `namespace` so orphan sweeps never delete
-/// a blank PVC owned by a live environment.
+/// `sandbox_environment_backend` or `warm_pool_slots` for `namespace` so
+/// orphan sweeps never delete a blank PVC owned by a live environment or
+/// warm-pool slot.
 pub async fn list_backend_pvc_uids(pool: &PgPool, namespace: &str) -> anyhow::Result<Vec<String>> {
     let rows: Vec<String> = sqlx::query_scalar(
         r#"SELECT workspace_pvc_uid
              FROM sandbox_environment_backend
             WHERE namespace = $1
               AND workspace_pvc_uid IS NOT NULL
+              AND length(btrim(workspace_pvc_uid)) > 0
+           UNION
+           SELECT workspace_pvc_uid
+             FROM warm_pool_slots
+            WHERE namespace = $1
               AND length(btrim(workspace_pvc_uid)) > 0"#,
     )
     .bind(namespace)

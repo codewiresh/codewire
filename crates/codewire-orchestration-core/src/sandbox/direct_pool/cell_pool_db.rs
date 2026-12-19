@@ -157,10 +157,36 @@ CREATE TABLE IF NOT EXISTS public.blank_pvc_slots (
     node_name              text NOT NULL CHECK (length(btrim(node_name)) > 0),
     state                  text NOT NULL CHECK (state IN ('provisioning', 'ready', 'claimed', 'draining')),
     claimed_environment_id text UNIQUE,
+    claimed_slot_name      text UNIQUE
+                           CHECK (
+                               claimed_slot_name IS NULL
+                               OR claimed_slot_name ~ '^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}$'
+                           ),
     created_at             timestamp with time zone NOT NULL DEFAULT now(),
     updated_at             timestamp with time zone NOT NULL DEFAULT now(),
-    CHECK ((state = 'claimed') OR (claimed_environment_id IS NULL))
+    CHECK ((state = 'claimed') OR (claimed_environment_id IS NULL)),
+    CHECK ((state = 'claimed') OR (claimed_slot_name IS NULL)),
+    CHECK (NOT (claimed_environment_id IS NOT NULL AND claimed_slot_name IS NOT NULL))
 );
+
+ALTER TABLE public.blank_pvc_slots
+    ADD COLUMN IF NOT EXISTS claimed_slot_name text UNIQUE
+        CHECK (
+            claimed_slot_name IS NULL
+            OR claimed_slot_name ~ '^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}$'
+        );
+
+ALTER TABLE public.blank_pvc_slots
+    DROP CONSTRAINT IF EXISTS blank_pvc_slots_claimed_slot_state_check;
+ALTER TABLE public.blank_pvc_slots
+    ADD CONSTRAINT blank_pvc_slots_claimed_slot_state_check
+        CHECK ((state = 'claimed') OR (claimed_slot_name IS NULL));
+
+ALTER TABLE public.blank_pvc_slots
+    DROP CONSTRAINT IF EXISTS blank_pvc_slots_single_claimant_check;
+ALTER TABLE public.blank_pvc_slots
+    ADD CONSTRAINT blank_pvc_slots_single_claimant_check
+        CHECK (NOT (claimed_environment_id IS NOT NULL AND claimed_slot_name IS NOT NULL));
 
 CREATE INDEX IF NOT EXISTS idx_blank_pvc_slots_ready
     ON public.blank_pvc_slots (namespace, storage_class, size_gib, created_at ASC)
@@ -209,10 +235,10 @@ BEGIN
                 ERRCODE = '23514',
                 MESSAGE = 'blank pvc slot may only claim from ready state';
         END IF;
-        IF NEW.claimed_environment_id IS NULL THEN
+        IF NEW.claimed_environment_id IS NULL AND NEW.claimed_slot_name IS NULL THEN
             RAISE EXCEPTION USING
                 ERRCODE = '23514',
-                MESSAGE = 'blank pvc slot claim requires claimed_environment_id';
+                MESSAGE = 'blank pvc slot claim requires claimed_environment_id or claimed_slot_name';
         END IF;
     END IF;
 
@@ -228,6 +254,14 @@ BEGIN
         RAISE EXCEPTION USING
             ERRCODE = '23514',
             MESSAGE = 'blank pvc slot claimed_environment_id is write-once';
+    END IF;
+
+    IF OLD.state = 'claimed'
+       AND NEW.claimed_slot_name IS DISTINCT FROM OLD.claimed_slot_name
+    THEN
+        RAISE EXCEPTION USING
+            ERRCODE = '23514',
+            MESSAGE = 'blank pvc slot claimed_slot_name is write-once';
     END IF;
 
     RETURN NEW;

@@ -268,7 +268,10 @@ pub fn render_blank_pvc_for_layout(
         .map_err(|err| anyhow::anyhow!("deserialize blank pool PVC {pvc_name}: {err}"))
 }
 
-fn pvc_matches_layout(pvc: &PersistentVolumeClaim, layout: StandardStorageLayout) -> bool {
+pub(crate) fn pvc_matches_layout(
+    pvc: &PersistentVolumeClaim,
+    layout: StandardStorageLayout,
+) -> bool {
     let Some(spec) = pvc.spec.as_ref() else {
         return false;
     };

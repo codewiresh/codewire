@@ -157,6 +157,29 @@ pub fn slot_pvc_name(slot: &str) -> String {
     format!("{slot}-workspace")
 }
 
+/// Rewrites the `workspace` PVC volume's `claimName` on a rendered direct
+/// warm-pool Pod so it mounts a leased pre-provisioned `cw-bpool-*` PVC
+/// instead of creating a fresh `<slot>-workspace` PVC.
+pub(crate) fn set_pod_workspace_pvc_claim_name(
+    pod: &mut Pod,
+    claim_name: &str,
+) -> anyhow::Result<()> {
+    let volumes = pod
+        .spec
+        .as_mut()
+        .and_then(|spec| spec.volumes.as_mut())
+        .ok_or_else(|| anyhow::anyhow!("rendered direct warm-pool Pod missing volumes"))?;
+    let pvc_source = volumes
+        .iter_mut()
+        .find(|v| v.name == "workspace")
+        .and_then(|v| v.persistent_volume_claim.as_mut())
+        .ok_or_else(|| {
+            anyhow::anyhow!("rendered direct warm-pool Pod missing workspace PVC volume")
+        })?;
+    pvc_source.claim_name = claim_name.to_owned();
+    Ok(())
+}
+
 /// Identity stamped onto a direct warm-Pod at Start-from-stopped recreation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartIdentity<'a> {
