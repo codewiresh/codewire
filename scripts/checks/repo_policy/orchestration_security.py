@@ -2198,7 +2198,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "v.persistentVolumeClaim.claimName == request.name + '-workspace'",
                 "variables.isStartMode && !variables.confidentialPod && v.persistentVolumeClaim.claimName.matches('^cw-bpool-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-workspace$')",
                 "v.persistentVolumeClaim.claimName == 'workspace-' + request.name",
-                "(variables.gvisorPod || (has(variables.pod.runtimeClassName) ? variables.pod.runtimeClassName : '') in variables.runtimeClasses)",
+                "(variables.gvisorPod || variables.standardPod || (has(variables.pod.runtimeClassName) ? variables.pod.runtimeClassName : '') in variables.runtimeClasses)",
                 "c.command == ['/usr/local/bin/cw', '__snapshot-clear', '/workspace']",
                 "size(variables.volumes.filter(v, has(v.persistentVolumeClaim))) == 1",
                 "variables.pod.serviceAccountName == 'codewire-sandbox'",

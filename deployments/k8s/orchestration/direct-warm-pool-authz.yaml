@@ -533,8 +533,10 @@ spec:
       message: direct Pods run under commodity, standard, gvisor, or identity-labeled confidential (Kind adds diagnostic runtimes); confidential is never pooled
     # Standard Pod shape (pool mode = new + image-disk; identity-labeled direct
     # cold/restore/start = new or existing, with image-disk or oci-pull).
+    # Direct raw-Block clearing Pods on runtimeClassName=standard are validated
+    # by the dedicated isClearing rule below.
     - expression: >-
-        !variables.isCreate || !variables.standardPod || (
+        !variables.isCreate || variables.isClearing || !variables.standardPod || (
         size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'workspace' &&
         !has(variables.pod.initContainers) &&
         (variables.standardOciPull ? (
@@ -661,7 +663,7 @@ spec:
         c.name == 'workspace' && !has(e.valueFrom) && has(e.value) &&
         (variables.standardPod && e.value in ['guest-carried', 'broker'] ||
         variables.confidentialPod && e.value == 'broker'))) &&
-        (!(variables.standardPod || variables.confidentialPod) || variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
+        (!(variables.standardPod || variables.confidentialPod) || variables.isClearing || variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
         c.env.exists_one(e, e.name == 'CODEWIRE_VM_EGRESS_MODE'))))
       message: CODEWIRE_VM_EGRESS_MODE is set only on a standard or confidential direct Pod's workspace container, once, to guest-carried or broker (broker only for confidential)
     # Host isolation: no host namespaces, shareProcessNamespace, hostPath, hostAliases or nodeName.
@@ -729,7 +731,7 @@ spec:
         size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'clear' &&
         size(variables.volumes) == 1 && variables.volumes[0].name == 'workspace' &&
         has(variables.volumes[0].persistentVolumeClaim) &&
-        (variables.gvisorPod || (has(variables.pod.runtimeClassName) ? variables.pod.runtimeClassName : '') in variables.runtimeClasses) &&
+        (variables.gvisorPod || variables.standardPod || (has(variables.pod.runtimeClassName) ? variables.pod.runtimeClassName : '') in variables.runtimeClasses) &&
         variables.pod.containers.all(c,
         !has(c.args) && !has(c.env) && !has(c.envFrom) &&
         (size(variables.daemonRepositories) == 0 || c.image in variables.localImages ||
