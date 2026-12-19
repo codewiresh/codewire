@@ -164,7 +164,7 @@ impl LinuxCgroupV2Manager {
         let in_container_cgroup_ns = self.root.starts_with("/sys/fs/cgroup")
             && Path::new("/sys/fs/cgroup/kubepods").exists()
             && fs::read_to_string("/proc/self/cgroup")
-                .map(|s| s.trim() == "0::/")
+                .map(|s| is_container_cgroup_ns_entry(&s))
                 .unwrap_or(false);
 
         let effective_root = if in_container_cgroup_ns {
@@ -344,5 +344,30 @@ impl CgroupManager for InMemoryCgroupManager {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&handle.path);
         Ok(())
+    }
+}
+
+/// Returns `true` when `/proc/self/cgroup` indicates `cw-metal-worker` runs
+/// inside a private container cgroup namespace — either at the namespace root
+/// (`0::/`) before the first VM create or inside `0::/supervisor` after
+/// `resolve_and_prepare_root` evacuates the supervisor process so
+/// `cgroup.subtree_control` can be enabled.
+fn is_container_cgroup_ns_entry(proc_self_cgroup: &str) -> bool {
+    let trimmed = proc_self_cgroup.trim();
+    trimmed == "0::/" || trimmed == "0::/supervisor"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_container_cgroup_ns_entry;
+
+    #[test]
+    fn container_cgroup_ns_matches_root_and_evacuated_supervisor() {
+        assert!(is_container_cgroup_ns_entry("0::/\n"));
+        assert!(is_container_cgroup_ns_entry("0::/supervisor\n"));
+        assert!(!is_container_cgroup_ns_entry(
+            "0::/kubepods.slice/kubepods-burstable.slice/pod123\n"
+        ));
+        assert!(!is_container_cgroup_ns_entry(""));
     }
 }
