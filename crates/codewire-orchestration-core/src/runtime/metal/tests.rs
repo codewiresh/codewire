@@ -988,3 +988,40 @@ fn metal_driver_config_loads_persistent_epoch_authority_from_hex_and_file() {
         .is_err()
     );
 }
+
+#[test]
+fn metal_driver_config_enforces_tls_and_rejects_plaintext_when_tls_configured() {
+    // 1. CW_METAL_REQUIRE_TLS=true fails closed without mTLS files.
+    let err = MetalDriverConfig::from_env_lookup(|key| match key {
+        CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=https://127.0.0.1:9443".into()),
+        CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
+        CW_METAL_REQUIRE_TLS_ENV => Some("true".into()),
+        _ => None,
+    })
+    .expect_err("require_tls without mTLS paths must fail closed");
+    assert!(err.to_string().contains(CW_METAL_REQUIRE_TLS_ENV));
+
+    // 2. Plaintext http:// endpoint fails closed when TLS config is present.
+    let err = MetalDriverConfig::from_env_lookup(|key| match key {
+        CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=http://127.0.0.1:9443".into()),
+        CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
+        CW_METAL_TLS_CA_CERT_PATH_ENV => Some("/etc/tls/ca.crt".into()),
+        _ => None,
+    })
+    .expect_err("http:// endpoint with TLS config must fail closed");
+    assert!(err.to_string().contains("plaintext http://"));
+
+    // 3. Complete mTLS + https:// succeeds under CW_METAL_REQUIRE_TLS=true.
+    let cfg = MetalDriverConfig::from_env_lookup(|key| match key {
+        CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=https://127.0.0.1:9443".into()),
+        CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
+        CW_METAL_REQUIRE_TLS_ENV => Some("true".into()),
+        CW_METAL_TLS_CA_CERT_PATH_ENV => Some("/etc/tls/ca.crt".into()),
+        CW_METAL_TLS_CLIENT_CERT_PATH_ENV => Some("/etc/tls/client.crt".into()),
+        CW_METAL_TLS_CLIENT_KEY_PATH_ENV => Some("/etc/tls/client.key".into()),
+        _ => None,
+    })
+    .expect("complete mTLS config must succeed")
+    .expect("config present");
+    assert!(cfg.tls.is_some());
+}

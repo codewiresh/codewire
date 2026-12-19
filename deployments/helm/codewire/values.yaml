@@ -1033,7 +1033,10 @@ metalWorker:
   authSecretKey: token
   stateRoot: /var/lib/cw-metal-worker
   cgroupRoot: /sys/fs/cgroup/cw-metal-worker.slice
-  netnsDir: /run/netns
+  netnsDir: /var/lib/cw-metal-worker/netns
+  migrationPortStart: 9444
+  migrationPortEnd: 9460
+  epochVerifierPubkey: ""
   cloudHypervisorBinary: /opt/codewire/runtime/artifacts/cloud-hypervisor
   kernelPath: /opt/codewire/runtime/artifacts/vmlinux
   snapshotRoot: /var/lib/cw-metal-worker/snapshots

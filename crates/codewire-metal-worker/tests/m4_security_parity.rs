@@ -1697,7 +1697,157 @@ async fn m4_auth_middleware_fails_closed_across_all_protected_routes_and_credent
 }
 
 // ============================================================================
-// 6. M4 P0-1, P0-2, P0-7 regression proofs: netns fail-closed, env scrubbing,
+// 6. M4 P0-5 & P0-8 regression proofs: mTLS control API & deterministic cwmig
+//    port-range binding
+// ============================================================================
+
+#[tokio::test]
+async fn m4_p0_5_mtls_server_enforces_client_certificates_and_allows_healthz() {
+    use codewire_metal_worker::server::build_mtls_router;
+    use codewire_tls::test_support::SyntheticPki;
+    use codewire_tls::{PeerTlsListener, TlsPeer};
+
+    let (_dir, manager) = build_worker("metal-mtls-node", None, 4, 8, 16_384);
+    let pki = SyntheticPki::new("localhost");
+    let (client_cert_path, client_key_path) = pki.client_identity("codewire-orchestration");
+    let server_files = pki
+        .files
+        .clone()
+        .with_client_roots(pki.roots.clone())
+        .expect("attach client roots");
+    server_files.validate().await.expect("validate server TLS");
+
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = tcp.local_addr().expect("local_addr");
+    let tls_listener = PeerTlsListener::new(tcp, server_files).expect("PeerTlsListener");
+
+    let state = ServerState {
+        manager,
+        auth_token: Arc::new(TEST_AUTH_TOKEN.to_owned()),
+    };
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            tls_listener,
+            build_mtls_router(state).into_make_service_with_connect_info::<TlsPeer>(),
+        )
+        .await;
+    });
+
+    let ca_pem = fs::read(&pki.roots).expect("read ca");
+    let ca_cert = reqwest::Certificate::from_pem(&ca_pem).expect("parse ca");
+
+    // 1. Client WITHOUT client cert: /v1/healthz succeeds (kubelet probe),
+    //    but protected /v1/capacity MUST be rejected with 401 even with valid bearer token.
+    let no_cert_client = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(ca_cert.clone())
+        .build()
+        .expect("no-cert client");
+    let health_resp = no_cert_client
+        .get(format!("https://localhost:{}/v1/healthz", addr.port()))
+        .send()
+        .await
+        .expect("healthz");
+    assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
+
+    let unauth_resp = no_cert_client
+        .get(format!("https://localhost:{}/v1/capacity", addr.port()))
+        .bearer_auth(TEST_AUTH_TOKEN)
+        .send()
+        .await
+        .expect("capacity without client cert");
+    assert_eq!(
+        unauth_resp.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "mTLS server must reject protected routes without verified client cert"
+    );
+
+    // 2. Client WITH valid CA-signed client cert + bearer token succeeds.
+    let mut combined_pem = fs::read(&client_cert_path).expect("read client cert");
+    combined_pem.push(b'\n');
+    combined_pem.extend_from_slice(&fs::read(&client_key_path).expect("read client key"));
+    let identity = reqwest::Identity::from_pem(&combined_pem).expect("parse client identity");
+    let mtls_client = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(ca_cert)
+        .identity(identity)
+        .build()
+        .expect("mtls client");
+    let ok_resp = mtls_client
+        .get(format!("https://localhost:{}/v1/capacity", addr.port()))
+        .bearer_auth(TEST_AUTH_TOKEN)
+        .send()
+        .await
+        .expect("capacity with mTLS client cert");
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn m4_p0_8_migration_tunnel_binds_strictly_within_configured_port_range() {
+    use std::net::IpAddr;
+
+    use codewire_metal_worker::migration_tunnel::MigrationTunnelServer;
+
+    // Pick a high free 2-port range for deterministic testing.
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("probe");
+    let base_port = probe.local_addr().expect("addr").port();
+    drop(probe);
+    let end_port = base_port.saturating_add(1);
+
+    let first = MigrationTunnelServer::bind_in_port_range(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(10, 240, 0, 5)),
+        base_port,
+        end_port,
+    )
+    .await
+    .expect("bind first port in range");
+    assert_eq!(
+        first.advertise_addr().ip(),
+        IpAddr::V4(Ipv4Addr::new(10, 240, 0, 5))
+    );
+    assert!((base_port..=end_port).contains(&first.advertise_addr().port()));
+
+    // Second concurrent migration skips the occupied port and uses the next port in range.
+    let second = MigrationTunnelServer::bind_in_port_range(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(10, 240, 0, 5)),
+        base_port,
+        end_port,
+    )
+    .await
+    .expect("bind second port in range");
+    assert_ne!(
+        first.advertise_addr().port(),
+        second.advertise_addr().port()
+    );
+    assert!((base_port..=end_port).contains(&second.advertise_addr().port()));
+
+    // Third bind when range is full must fail closed rather than escaping to an ephemeral port.
+    let err = MigrationTunnelServer::bind_in_port_range(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(10, 240, 0, 5)),
+        base_port,
+        end_port,
+    )
+    .await
+    .err()
+    .expect("exhausted port range must fail closed");
+    assert!(
+        err.to_string().contains("are in use"),
+        "unexpected error: {err}"
+    );
+    drop((first, second));
+}
+
+// ============================================================================
+// 7. M4 P0-1, P0-2, P0-7 regression proofs: netns fail-closed, env scrubbing,
 //    and UID slot quarantine on failed cgroup teardown
 // ============================================================================
 

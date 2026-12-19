@@ -33,6 +33,14 @@ spec:
       ports:
         - protocol: TCP
           port: 9443
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cw-metal-worker
+      ports:
+        - protocol: TCP
+          port: 9444
+          endPort: 9460
   egress:
     - to:
         - podSelector:
@@ -41,3 +49,6 @@ spec:
       ports:
         - protocol: TCP
           port: 9443
+        - protocol: TCP
+          port: 9444
+          endPort: 9460

@@ -85,7 +85,11 @@ pub(super) fn build_metal_http_client(
             let cert = reqwest::Certificate::from_pem(&ca_pem).with_context(|| {
                 format!("parse PEM in {CW_METAL_TLS_CA_CERT_PATH_ENV} {:?}", ca_path)
             })?;
-            builder = builder.add_root_certificate(cert);
+            // Disable public WebPKI root certificates when an internal CA is
+            // pinned so only the private cluster CA can authenticate workers.
+            builder = builder
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(cert);
         }
         match (&tls.client_cert_path, &tls.client_key_path) {
             (Some(cert_path), Some(key_path)) => {

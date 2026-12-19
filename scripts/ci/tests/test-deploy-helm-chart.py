@@ -1216,7 +1216,7 @@ class ChartEquivalence(unittest.TestCase):
         )
         self.assertEqual(enabled.returncode, 0, enabled.stderr)
         by_kind = {d["kind"]: d for d in yaml.safe_load_all(enabled.stdout) if d}
-        self.assertEqual(set(by_kind), {"ServiceAccount", "Service", "DaemonSet"})
+        self.assertEqual(set(by_kind), {"ServiceAccount", "Service", "DaemonSet", "NetworkPolicy"})
         self.assertIs(by_kind["ServiceAccount"]["automountServiceAccountToken"], False)
 
         pod_spec = by_kind["DaemonSet"]["spec"]["template"]["spec"]

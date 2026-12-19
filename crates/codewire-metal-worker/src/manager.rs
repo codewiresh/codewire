@@ -106,10 +106,11 @@ pub struct MetalVmManager {
     /// Worker-local eBPF-ready overlay dataplane synced by `MetalDriver` via
     /// Ed25519-signed [`EpochCertificate`]s before target unpause.
     pub(crate) overlay: Option<Arc<dyn OverlayDataplane>>,
-    /// Local bind IP and advertised peer IP for one-shot `cwmig://` migration
-    /// stream tunnels.
+    /// Local bind IP, advertised peer IP, and deterministic port range for
+    /// one-shot `cwmig://` migration stream tunnels (`(0, 0)` = ephemeral).
     pub(crate) migration_bind_ip: IpAddr,
     pub(crate) migration_advertise_ip: IpAddr,
+    pub(crate) migration_port_range: (u16, u16),
     /// Worker-local sparse snapshot chunk store for peer UFFD lazy wakes.
     chunk_store: Arc<InMemoryChunkStore>,
     /// Optional bearer token used when fetching UFFD chunks from peer workers.
@@ -169,6 +170,7 @@ impl MetalVmManager {
             overlay,
             migration_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             migration_advertise_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            migration_port_range: (0, 0),
             chunk_store: Arc::new(InMemoryChunkStore::new()),
             peer_auth_token: None,
             active_vms: AtomicU32::new(0),
@@ -203,6 +205,13 @@ impl MetalVmManager {
     pub fn with_migration_tunnel_addrs(mut self, bind_ip: IpAddr, advertise_ip: IpAddr) -> Self {
         self.migration_bind_ip = bind_ip;
         self.migration_advertise_ip = advertise_ip;
+        self
+    }
+
+    /// Configure the deterministic inclusive TCP port range for `cwmig://`
+    /// listeners (matching NetworkPolicy peer migration rules).
+    pub fn with_migration_tunnel_port_range(mut self, port_start: u16, port_end: u16) -> Self {
+        self.migration_port_range = (port_start, port_end);
         self
     }
 

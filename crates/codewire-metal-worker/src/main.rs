@@ -10,14 +10,18 @@ use clap::Parser;
 use codewire_metal_worker::cgroup::LinuxCgroupV2Manager;
 use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
 use codewire_metal_worker::migration::EpochVerifier;
+use codewire_metal_worker::migration_tunnel::{
+    DEFAULT_MIGRATION_PORT_END, DEFAULT_MIGRATION_PORT_START,
+};
 use codewire_metal_worker::netns::LinuxNetnsManager;
-use codewire_metal_worker::server::{ServerState, build_router};
+use codewire_metal_worker::server::{ServerState, build_mtls_router, build_router};
 use codewire_metal_worker::tap_ebpf::{
     DEFAULT_EGRESS_PROXY_IP, DEFAULT_EGRESS_PROXY_PORT, DEFAULT_NODE_IP, TapIsolationConfig,
     TapIsolationEnforcer,
 };
 use codewire_metal_worker::uid_pool::{DEFAULT_UID_BASE, DEFAULT_UID_REUSE_COOLDOWN};
 use codewire_metal_worker::vmm::CloudHypervisorBackend;
+use codewire_tls::{PeerTlsListener, ServerTlsFiles, TlsListener, TlsPeer};
 
 #[derive(Parser)]
 #[command(name = "cw-metal-worker")]
@@ -78,6 +82,30 @@ struct Cli {
     /// unspecified).
     #[arg(long)]
     migration_advertise_ip: Option<IpAddr>,
+
+    /// Optional separate bearer token for worker-to-worker UFFD chunk fetches.
+    #[arg(long)]
+    peer_auth_token: Option<String>,
+
+    /// Optional PEM server certificate chain path for TLS/mTLS termination.
+    #[arg(long)]
+    tls_cert_path: Option<PathBuf>,
+
+    /// Optional PEM server private key path for TLS/mTLS termination.
+    #[arg(long)]
+    tls_key_path: Option<PathBuf>,
+
+    /// Optional PEM client CA bundle path enabling mandatory mTLS verification.
+    #[arg(long)]
+    tls_client_ca_path: Option<PathBuf>,
+
+    /// Start of inclusive TCP port range for `cwmig://` listeners (default 9444; 0 = ephemeral).
+    #[arg(long)]
+    migration_port_start: Option<u16>,
+
+    /// Inclusive end of TCP port range for `cwmig://` listeners (default 9460).
+    #[arg(long)]
+    migration_port_end: Option<u16>,
 }
 
 impl std::fmt::Debug for Cli {
@@ -102,6 +130,15 @@ impl std::fmt::Debug for Cli {
             .field("epoch_verifier_pubkey", &self.epoch_verifier_pubkey)
             .field("migration_bind_ip", &self.migration_bind_ip)
             .field("migration_advertise_ip", &self.migration_advertise_ip)
+            .field(
+                "peer_auth_token",
+                &self.peer_auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("tls_cert_path", &self.tls_cert_path)
+            .field("tls_key_path", &self.tls_key_path)
+            .field("tls_client_ca_path", &self.tls_client_ca_path)
+            .field("migration_port_start", &self.migration_port_start)
+            .field("migration_port_end", &self.migration_port_end)
             .finish()
     }
 }
@@ -246,6 +283,61 @@ async fn main() -> anyhow::Result<()> {
         default_advertise_ip,
         |s| s.parse().map_err(Into::into),
     )?;
+    let migration_port_start: u16 = env_or(
+        cli.migration_port_start,
+        "CW_METAL_MIGRATION_PORT_START",
+        DEFAULT_MIGRATION_PORT_START,
+        |s| s.parse().map_err(Into::into),
+    )?;
+    let migration_port_end: u16 = env_or(
+        cli.migration_port_end,
+        "CW_METAL_MIGRATION_PORT_END",
+        DEFAULT_MIGRATION_PORT_END,
+        |s| s.parse().map_err(Into::into),
+    )?;
+    let peer_auth_token = env_or(
+        cli.peer_auth_token,
+        "CW_METAL_PEER_AUTH_TOKEN",
+        auth_token.clone(),
+        |s| Ok(s.to_owned()),
+    )?;
+
+    let tls_cert_path = opt_env_path(cli.tls_cert_path, "CW_METAL_TLS_CERT_PATH");
+    let tls_key_path = opt_env_path(cli.tls_key_path, "CW_METAL_TLS_KEY_PATH");
+    let tls_client_ca_path = opt_env_path(cli.tls_client_ca_path, "CW_METAL_TLS_CLIENT_CA_PATH");
+    let tls_files = match (tls_cert_path, tls_key_path, tls_client_ca_path) {
+        (None, None, None) => None,
+        (Some(cert), Some(key), client_ca) => {
+            let mut files =
+                ServerTlsFiles::new(cert, key).context("configure cw-metal-worker server TLS")?;
+            let mtls = if let Some(ca) = client_ca {
+                files = files
+                    .with_client_roots(ca)
+                    .context("configure cw-metal-worker mTLS client CA")?;
+                true
+            } else {
+                false
+            };
+            files
+                .validate()
+                .await
+                .context("validate cw-metal-worker TLS certificate and key files")?;
+            Some((files, mtls))
+        }
+        _ => {
+            anyhow::bail!(
+                "CW_METAL_TLS_CERT_PATH and CW_METAL_TLS_KEY_PATH must both be set when TLS/mTLS is enabled"
+            );
+        }
+    };
+    if tls_files.is_some()
+        && migration_advertise_ip.is_loopback()
+        && !migration_bind_ip.is_loopback()
+    {
+        anyhow::bail!(
+            "CW_METAL_MIGRATION_ADVERTISE_IP must be set to a routable pod/node IP when TLS is enabled on non-loopback listen address {listen_addr}"
+        );
+    }
 
     let tap_node_ip: Ipv4Addr = env_or(None, "CW_METAL_NODE_IP", DEFAULT_NODE_IP, |s| {
         s.parse().map_err(Into::into)
@@ -288,8 +380,9 @@ async fn main() -> anyhow::Result<()> {
             .with_uid_reuse_cooldown(Duration::from_secs(uid_reuse_cooldown_secs))
             .context("configure per-VM UID reuse cooldown")?
             .with_tap_isolation(Arc::clone(&tap_ebpf))
-            .with_peer_auth_token(auth_token.clone())
-            .with_migration_tunnel_addrs(migration_bind_ip, migration_advertise_ip),
+            .with_peer_auth_token(peer_auth_token)
+            .with_migration_tunnel_addrs(migration_bind_ip, migration_advertise_ip)
+            .with_migration_tunnel_port_range(migration_port_start, migration_port_end),
     );
     #[cfg(target_os = "linux")]
     {
@@ -309,21 +402,58 @@ async fn main() -> anyhow::Result<()> {
         pagemap_verified = capacity.pagemap_verified,
         shared_memory_disabled = capacity.shared_memory_disabled,
         listen_addr = %listen_addr,
+        tls_enabled = tls_files.is_some(),
+        mtls_enabled = tls_files.as_ref().is_some_and(|(_, mtls)| *mtls),
+        migration_advertise_ip = %migration_advertise_ip,
+        migration_port_start,
+        migration_port_end,
         "cw-metal-worker ready"
     );
 
-    let router = build_router(ServerState {
+    let state = ServerState {
         manager,
         auth_token: Arc::new(auth_token),
-    });
+    };
     let listener = tokio::net::TcpListener::bind(listen_addr)
         .await
         .with_context(|| format!("bind {listen_addr}"))?;
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("serve cw-metal-worker control API")
+    match tls_files {
+        Some((files, true)) => {
+            let tls_listener = PeerTlsListener::new(listener, files)
+                .context("initialize mTLS control API listener")?;
+            axum::serve(
+                tls_listener,
+                build_mtls_router(state).into_make_service_with_connect_info::<TlsPeer>(),
+            )
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .context("serve cw-metal-worker mTLS control API")
+        }
+        Some((files, false)) => {
+            let tls_listener =
+                TlsListener::new(listener, files).context("initialize TLS control API listener")?;
+            axum::serve(tls_listener, build_router(state))
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+                .context("serve cw-metal-worker TLS control API")
+        }
+        None => axum::serve(listener, build_router(state))
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .context("serve cw-metal-worker control API"),
+    }
+}
+
+fn opt_env_path(cli_value: Option<PathBuf>, env_key: &str) -> Option<PathBuf> {
+    if cli_value.is_some() {
+        return cli_value;
+    }
+    std::env::var(env_key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 async fn shutdown_signal() {

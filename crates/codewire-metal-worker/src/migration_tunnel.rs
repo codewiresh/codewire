@@ -52,6 +52,12 @@ const DIR_TARGET_TO_SOURCE: u8 = 2;
 const CLIENT_HELLO_PAYLOAD: &[u8] = b"cw-mig-client-hello-v1";
 const SERVER_HELLO_PAYLOAD: &[u8] = b"cw-mig-server-hello-v1";
 
+/// Default start of the deterministic TCP port range for `cwmig://` cross-node
+/// migration tunnels (matches `deployments/k8s/metal-worker/network-policy.yaml`).
+pub const DEFAULT_MIGRATION_PORT_START: u16 = 9_444;
+/// Default inclusive end of the deterministic TCP port range for `cwmig://`.
+pub const DEFAULT_MIGRATION_PORT_END: u16 = 9_460;
+
 /// Maximum plaintext payload per AES-256-GCM frame (64 KiB).
 const MAX_FRAME_PLAINTEXT_BYTES: usize = 64 * 1024;
 /// AES-256-GCM authentication tag size (16 bytes).
@@ -453,19 +459,63 @@ impl MigrationTunnelServer {
     /// Bind a one-shot TCP listener on `bind_ip:0` (ephemeral OS port) and
     /// advertise `cwmig://<advertise_ip>:<port>` to `MetalDriver`.
     pub async fn bind(bind_ip: IpAddr, advertise_ip: IpAddr) -> Result<Self, WorkerError> {
-        let listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
-            .await
-            .map_err(|err| {
-                WorkerError::Migration(format!("bind migration tunnel on {bind_ip}:0: {err}"))
-            })?;
-        let local_port = listener
-            .local_addr()
-            .map_err(|err| WorkerError::Migration(format!("read migration tunnel addr: {err}")))?
-            .port();
-        Ok(Self {
-            listener,
-            advertise_addr: SocketAddr::new(advertise_ip, local_port),
-        })
+        Self::bind_in_port_range(bind_ip, advertise_ip, 0, 0).await
+    }
+
+    /// Bind a one-shot TCP listener within `[port_start..=port_end]` (or an
+    /// OS ephemeral port when `port_start == 0`) so cross-node `cwmig://`
+    /// traffic stays strictly inside the NetworkPolicy-allowed port range.
+    pub async fn bind_in_port_range(
+        bind_ip: IpAddr,
+        advertise_ip: IpAddr,
+        port_start: u16,
+        port_end: u16,
+    ) -> Result<Self, WorkerError> {
+        if port_start == 0 {
+            let listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
+                .await
+                .map_err(|err| {
+                    WorkerError::Migration(format!("bind migration tunnel on {bind_ip}:0: {err}"))
+                })?;
+            let local_port = listener
+                .local_addr()
+                .map_err(|err| {
+                    WorkerError::Migration(format!("read migration tunnel addr: {err}"))
+                })?
+                .port();
+            return Ok(Self {
+                listener,
+                advertise_addr: SocketAddr::new(advertise_ip, local_port),
+            });
+        }
+        if port_end < port_start {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid migration tunnel port range {port_start}..={port_end}"
+            )));
+        }
+        let mut last_err = None;
+        for port in port_start..=port_end {
+            match TcpListener::bind(SocketAddr::new(bind_ip, port)).await {
+                Ok(listener) => {
+                    return Ok(Self {
+                        listener,
+                        advertise_addr: SocketAddr::new(advertise_ip, port),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => {
+                    return Err(WorkerError::Migration(format!(
+                        "bind migration tunnel on {bind_ip}:{port}: {err}"
+                    )));
+                }
+            }
+        }
+        Err(WorkerError::Migration(format!(
+            "all migration tunnel ports in {bind_ip}:{port_start}..={port_end} are in use ({last_err:?})"
+        )))
     }
 
     pub fn advertise_addr(&self) -> SocketAddr {
@@ -819,6 +869,7 @@ pub async fn start_target_receive(
     vm_state_dir: PathBuf,
     bind_ip: IpAddr,
     advertise_ip: IpAddr,
+    port_range: (u16, u16),
     stream_key_hex: Option<&str>,
     ctx: MigrationStreamContext,
 ) -> Result<(MigrationTransportUrl, Option<TargetReceiveTask>), WorkerError> {
@@ -839,7 +890,13 @@ pub async fn start_target_receive(
         )
     })?;
     let key = MigrationStreamKey::from_hex(key_hex)?;
-    let server = MigrationTunnelServer::bind(bind_ip, advertise_ip).await?;
+    let server = MigrationTunnelServer::bind_in_port_range(
+        bind_ip,
+        advertise_ip,
+        port_range.0,
+        port_range.1,
+    )
+    .await?;
     let advertise_url = server.advertise_url();
 
     let Some(handle) = handle else {

@@ -19,6 +19,7 @@ axum = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 codewire-confinement = { workspace = true }
+codewire-tls = { workspace = true }
 ed25519-dalek = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }
@@ -37,6 +38,8 @@ zeroize = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
+codewire-tls = { path = "../codewire-tls", features = ["test-support"] }
+reqwest = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }
 codewire-workspace-hack.workspace = true

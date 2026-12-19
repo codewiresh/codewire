@@ -58,6 +58,36 @@ spec:
           operator: Equal
           value: metal-v2
           effect: NoSchedule
+      # Stage signed Cloud Hypervisor + kernel artifacts into a dedicated
+      # emptyDir mounted read-only in cw-metal-worker (eliminates overlapping
+      # hostPath inside RW /var/lib/cw-metal-worker).
+      initContainers:
+        - name: stage-runtime-artifacts
+          image: git.example.com/codewire/pod-runtime
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/cp
+            - -a
+            - /opt/codewire/runtime/artifacts/.
+            - /runtime-artifacts/
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: runtime-artifacts
+              mountPath: /runtime-artifacts
       containers:
         - name: cw-metal-worker
           image: git.example.com/codewire/metal-worker
@@ -71,6 +101,18 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: CW_METAL_NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: CW_METAL_MIGRATION_ADVERTISE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: CW_METAL_MIGRATION_PORT_START
+              value: "9444"
+            - name: CW_METAL_MIGRATION_PORT_END
+              value: "9460"
             - name: CW_METAL_LISTEN_ADDR
               value: "0.0.0.0:9443"
             - name: CW_METAL_STATE_ROOT
@@ -78,7 +120,7 @@ spec:
             - name: CW_METAL_CGROUP_ROOT
               value: "/sys/fs/cgroup/cw-metal-worker.slice"
             - name: CW_METAL_NETNS_DIR
-              value: "/run/netns"
+              value: "/var/lib/cw-metal-worker/netns"
             - name: CW_METAL_CH_BINARY
               value: "/opt/codewire/runtime/artifacts/cloud-hypervisor"
             - name: CW_METAL_KERNEL_PATH
@@ -98,11 +140,19 @@ spec:
                 secretKeyRef:
                   name: cw-metal-worker-auth
                   key: token
-          # Supervisor requires SETUID/SETGID/SETPCAP/NET_ADMIN/SYS_ADMIN to
-          # create per-VM cgroup v2 slices, netns, and drop every VMM child to
-          # its own unprivileged UID/GID + Landlock + seccomp; zero kernel
-          # module loading (CAP_SYS_MODULE is explicitly dropped).
+            - name: CW_METAL_EPOCH_VERIFIER_PUBKEY
+              valueFrom:
+                secretKeyRef:
+                  name: cw-metal-worker-auth
+                  key: epoch_verifier_pubkey
+                  optional: true
+          # Supervisor starts as UID 0 with only the narrow capability set
+          # required to create per-VM cgroup v2 slices, netns, stop VMMs via
+          # CAP_KILL, and drop every VMM child to its own unprivileged UID/GID
+          # + Landlock + seccomp; CAP_SYS_MODULE remains dropped.
           securityContext:
+            runAsUser: 0
+            runAsGroup: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
@@ -114,6 +164,7 @@ spec:
                 - SETPCAP
                 - CHOWN
                 - DAC_OVERRIDE
+                - KILL
                 - NET_ADMIN
                 - SYS_ADMIN
           readinessProbe:
@@ -132,40 +183,28 @@ spec:
             requests:
               cpu: 500m
               memory: 512Mi
+              codewire.sh/kvm: "1"
             limits:
               cpu: "4"
               memory: 4Gi
+              codewire.sh/kvm: "1"
           volumeMounts:
-            - name: dev-kvm
-              mountPath: /dev/kvm
             - name: cgroup
               mountPath: /sys/fs/cgroup
+              readOnly: true
             - name: state
               mountPath: /var/lib/cw-metal-worker
-            - name: netns
-              mountPath: /run/netns
-              mountPropagation: Bidirectional
             - name: runtime-artifacts
               mountPath: /opt/codewire/runtime/artifacts
               readOnly: true
       volumes:
-        - name: dev-kvm
-          hostPath:
-            path: /dev/kvm
-            type: CharDevice
         - name: cgroup
           hostPath:
             path: /sys/fs/cgroup
             type: Directory
         - name: state
-          hostPath:
-            path: /var/lib/cw-metal-worker
-            type: DirectoryOrCreate
-        - name: netns
-          hostPath:
-            path: /run/netns
-            type: DirectoryOrCreate
+          emptyDir:
+            sizeLimit: 16Gi
         - name: runtime-artifacts
-          hostPath:
-            path: /var/lib/cw-metal-worker/runtime
-            type: DirectoryOrCreate
+          emptyDir:
+            sizeLimit: 512Mi

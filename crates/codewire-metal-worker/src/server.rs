@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use codewire_tls::TlsPeer;
 
 use crate::admission::PROMETHEUS_CONTENT_TYPE;
 use crate::credentials::constant_time_token_eq;
@@ -30,6 +32,64 @@ use crate::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
 pub struct ServerState {
     pub manager: Arc<MetalVmManager>,
     pub auth_token: Arc<String>,
+}
+
+/// Build the `cw-metal-worker` HTTP router with mandatory mTLS client
+/// certificate verification on every endpoint except `GET /v1/healthz`
+/// (which kubelet probes without a client certificate).
+pub fn build_mtls_router(state: ServerState) -> Router {
+    let protected = Router::new()
+        .route("/metrics", get(metrics))
+        .route("/v1/capacity", get(capacity))
+        .route("/v1/vms", get(list_vms).post(create_vm))
+        .route("/v1/vms/{vm_id}", get(get_vm).delete(destroy_vm))
+        .route("/v1/vms/{vm_id}/stop", post(stop_vm))
+        .route("/v1/vms/{vm_id}/start", post(start_vm))
+        .route("/v1/vms/{vm_id}/suspend", post(suspend_vm))
+        .route("/v1/vms/{vm_id}/resume", post(resume_vm))
+        .route("/v1/vms/{vm_id}/snapshot", post(snapshot_vm))
+        .route("/v1/vms/{vm_id}/uffd/stats", get(get_vm_uffd_stats))
+        .route("/v1/vms/{vm_id}/uffd/fault", post(post_vm_uffd_fault))
+        .route("/v1/vms/{vm_id}/migrate/prepare", post(prepare_migration))
+        .route("/v1/vms/{vm_id}/migrate/transfer", post(transfer_migration))
+        .route(
+            "/v1/vms/{vm_id}/migrate/quiesce-and-fence",
+            post(quiesce_and_fence_migration),
+        )
+        .route("/v1/vms/{vm_id}/migrate/commit", post(commit_migration))
+        .route("/v1/vms/{vm_id}/migrate/abort", post(abort_migration))
+        .route(
+            "/v1/overlay/routes",
+            get(list_overlay_routes).post(sync_overlay_route),
+        )
+        .route("/v1/overlay/routes/remove", post(remove_overlay_route))
+        .route("/v1/snapshots/{snapshot_id}", delete(delete_snapshot))
+        .route(
+            "/v1/snapshots/{snapshot_id}/manifest",
+            get(get_snapshot_manifest),
+        )
+        .route(
+            "/v1/snapshots/{snapshot_id}/chunks/{chunk_index}",
+            get(get_snapshot_chunk),
+        )
+        .route("/v1/attest", post(attest_vm))
+        .layer(middleware::from_fn(require_verified_mtls_client))
+        .with_state(state);
+
+    Router::new()
+        .route("/v1/healthz", get(healthz))
+        .merge(protected)
+}
+
+async fn require_verified_mtls_client(req: Request, next: Next) -> Response {
+    let has_verified_client = req
+        .extensions()
+        .get::<ConnectInfo<TlsPeer>>()
+        .is_some_and(|ConnectInfo(peer)| peer.client.is_some());
+    if !has_verified_client {
+        return WorkerError::Unauthorized.into_response();
+    }
+    next.run(req).await
 }
 
 /// Build the `cw-metal-worker` HTTP router.

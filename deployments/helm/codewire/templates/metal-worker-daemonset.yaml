@@ -105,6 +105,18 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: CW_METAL_NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: CW_METAL_MIGRATION_ADVERTISE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: CW_METAL_MIGRATION_PORT_START
+              value: {{ .migrationPortStart | default 9444 | quote }}
+            - name: CW_METAL_MIGRATION_PORT_END
+              value: {{ .migrationPortEnd | default 9460 | quote }}
             - name: CW_METAL_LISTEN_ADDR
               value: {{ printf "0.0.0.0:%v" .port | quote }}
             - name: CW_METAL_STATE_ROOT
@@ -132,11 +144,17 @@ spec:
                 secretKeyRef:
                   name: {{ .authSecretName | quote }}
                   key: {{ .authSecretKey | quote }}
-          # Supervisor requires SETUID/SETGID/SETPCAP/NET_ADMIN/SYS_ADMIN to
-          # create per-VM cgroup v2 slices, netns, and drop every VMM child to
-          # its own unprivileged UID/GID + Landlock + seccomp; zero kernel
-          # module loading (CAP_SYS_MODULE is explicitly dropped).
+            {{- if .epochVerifierPubkey }}
+            - name: CW_METAL_EPOCH_VERIFIER_PUBKEY
+              value: {{ .epochVerifierPubkey | quote }}
+            {{- end }}
+          # Supervisor starts as UID 0 with only the narrow capability set
+          # required to create per-VM cgroup v2 slices, netns, stop VMMs via
+          # CAP_KILL, and drop every VMM child to its own unprivileged UID/GID
+          # + Landlock + seccomp; CAP_SYS_MODULE remains dropped.
           securityContext:
+            runAsUser: 0
+            runAsGroup: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
@@ -148,6 +166,7 @@ spec:
                 - SETPCAP
                 - CHOWN
                 - DAC_OVERRIDE
+                - KILL
                 - NET_ADMIN
                 - SYS_ADMIN
           readinessProbe:
@@ -165,31 +184,57 @@ spec:
           resources:
             {{- toYaml .resources | nindent 12 }}
           volumeMounts:
-            - name: dev-kvm
-              mountPath: /dev/kvm
             - name: cgroup
               mountPath: /sys/fs/cgroup
+              readOnly: true
             - name: state
               mountPath: {{ .stateRoot }}
-            - name: netns
-              mountPath: {{ .netnsDir }}
-              mountPropagation: Bidirectional
       volumes:
-        - name: dev-kvm
-          hostPath:
-            path: /dev/kvm
-            type: CharDevice
         - name: cgroup
           hostPath:
             path: /sys/fs/cgroup
             type: Directory
         - name: state
-          hostPath:
-            path: {{ .stateRoot }}
-            type: DirectoryOrCreate
-        - name: netns
-          hostPath:
-            path: {{ .netnsDir }}
-            type: DirectoryOrCreate
+          emptyDir:
+            sizeLimit: 16Gi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cw-metal-worker
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: cw-metal-worker
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-pool: metal-v2
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: cw-metal-worker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        {{- include "codewire.podPeer" (dict "labels" (dict "app.kubernetes.io/name" "codewire" "app.kubernetes.io/component" "orchestration") "from" "metalWorker.networkPolicy.orchestration") | nindent 8 }}
+        {{- include "codewire.podPeer" (dict "labels" (dict "app.kubernetes.io/name" "cw-metal-worker") "from" "metalWorker.networkPolicy.peers") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .port }}
+    - from:
+        {{- include "codewire.podPeer" (dict "labels" (dict "app.kubernetes.io/name" "cw-metal-worker") "from" "metalWorker.networkPolicy.migrationPeers") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .migrationPortStart | default 9444 }}
+          endPort: {{ .migrationPortEnd | default 9460 }}
+  egress:
+    - to:
+        {{- include "codewire.podPeer" (dict "labels" (dict "app.kubernetes.io/name" "cw-metal-worker") "from" "metalWorker.networkPolicy.egressPeers") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .port }}
+        - protocol: TCP
+          port: {{ .migrationPortStart | default 9444 }}
+          endPort: {{ .migrationPortEnd | default 9460 }}
 {{- end }}
 {{- end }}

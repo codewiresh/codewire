@@ -110,6 +110,7 @@ impl MetalVmManager {
             vm_state_dir,
             self.migration_bind_ip,
             self.migration_advertise_ip,
+            self.migration_port_range,
             req.stream_key_hex.as_deref(),
             stream_ctx,
         )

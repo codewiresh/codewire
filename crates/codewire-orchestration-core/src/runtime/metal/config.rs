@@ -31,6 +31,9 @@ pub const CW_METAL_EPOCH_AUTHORITY_SEED_FILE_ENV: &str = "CW_METAL_EPOCH_AUTHORI
 /// Optional inline 64-char hex Ed25519 signing seed for [`EpochAuthority`].
 /// Mutually exclusive with `CW_METAL_EPOCH_AUTHORITY_SEED_FILE`.
 pub const CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV: &str = "CW_METAL_EPOCH_AUTHORITY_SEED_HEX";
+/// When set to `true` (mandatory for Production), requires `https://` worker
+/// endpoints and complete mTLS configuration (CA + client cert + client key).
+pub const CW_METAL_REQUIRE_TLS_ENV: &str = "CW_METAL_REQUIRE_TLS";
 
 const DEFAULT_METAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -107,6 +110,38 @@ impl MetalDriverConfig {
             _ => DEFAULT_METAL_REQUEST_TIMEOUT,
         };
         let tls = MetalTlsConfig::from_env_lookup(&get)?;
+        let require_tls = match get(CW_METAL_REQUIRE_TLS_ENV) {
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "false" | "0" => false,
+                "true" | "1" => true,
+                other => {
+                    bail!("{CW_METAL_REQUIRE_TLS_ENV}: invalid boolean value {other:?}");
+                }
+            },
+            None => false,
+        };
+        if require_tls {
+            let Some(ref tls_cfg) = tls else {
+                bail!(
+                    "{CW_METAL_REQUIRE_TLS_ENV}=true requires mTLS configuration (CA cert, client cert, and client key)"
+                );
+            };
+            anyhow::ensure!(
+                tls_cfg.ca_cert_path.is_some()
+                    && tls_cfg.client_cert_path.is_some()
+                    && tls_cfg.client_key_path.is_some(),
+                "{CW_METAL_REQUIRE_TLS_ENV}=true requires CA cert, client cert, and client key"
+            );
+        }
+        if require_tls || tls.is_some() {
+            for ep in &endpoints {
+                anyhow::ensure!(
+                    ep.base_url.starts_with("https://"),
+                    "{CW_METAL_WORKER_ENDPOINTS_ENV}: plaintext http:// endpoint {:?} is forbidden when TLS/mTLS is configured",
+                    ep.base_url
+                );
+            }
+        }
         let epoch_authority = load_epoch_authority_from_env_lookup(&get)?;
         Ok(Some(Self {
             endpoints,
