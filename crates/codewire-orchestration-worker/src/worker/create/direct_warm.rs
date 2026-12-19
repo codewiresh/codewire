@@ -136,6 +136,11 @@ pub fn match_direct_warm_pool(
     image_ref: &str,
     intent: &RenderingIntent,
 ) -> Option<DirectWarmPoolTarget> {
+    if env.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        || intent.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+    {
+        return None;
+    }
     let namespace = cfg.sandbox_namespace.trim();
     if namespace.is_empty() {
         return None;

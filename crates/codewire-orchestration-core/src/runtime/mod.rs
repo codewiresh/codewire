@@ -324,6 +324,19 @@ pub trait RuntimeLifecycle: Send + Sync {
     /// diagnostic one this deployment allows.
     fn check_runtime_profile(&self, intent: &RenderingIntent) -> Result<(), String>;
 
+    /// Whether a `MetalDriver` backend is configured on this runtime driver
+    /// (#8109). Defaults to `false` for non-metal drivers.
+    fn has_metal_driver(&self) -> bool {
+        false
+    }
+
+    /// Whether `organization_id` is explicitly opted into `metal-v2` on this
+    /// runtime driver (#8109). Always fails closed (`false`) when `MetalDriver`
+    /// is unconfigured or the organization is not allowlisted.
+    fn metal_v2_allowed_for_org(&self, _organization_id: &str) -> bool {
+        false
+    }
+
     /// The init data the runtime for `intent` is measured with, as this
     /// driver renders it; `None` when that runtime isn't measured.
     /// Confidential storage authorizes exactly these bytes before the runtime

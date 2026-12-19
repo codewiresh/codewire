@@ -70,7 +70,8 @@ use crate::sandbox::direct_pool::{
 };
 use crate::sandbox::host_keys::RecordedHostKeys;
 use crate::sandbox::template::{
-    RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_STANDARD, TemplateOpts, render_sandbox_template,
+    RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD, TemplateOpts,
+    render_sandbox_template,
 };
 use crate::sandbox::warm_pool::{POOL_REVISION_ANNOTATION, pool_revision};
 use crate::sandbox::{
@@ -103,9 +104,14 @@ pub(super) struct DirectColdOutcome {
 /// the direct Pod policy.
 pub(crate) fn can_direct_cold_create(
     cfg: &SandboxWorkerCfg,
-    _env: &EnvironmentRow,
+    env: &EnvironmentRow,
     intent: &RenderingIntent,
 ) -> bool {
+    if env.runtime_profile == RUNTIME_PROFILE_METAL_V2
+        || intent.runtime_profile == RUNTIME_PROFILE_METAL_V2
+    {
+        return false;
+    }
     if intent.shape.cpu_millicores <= 0
         || intent.shape.memory_mib <= 0
         || intent.shape.disk_gib <= 0

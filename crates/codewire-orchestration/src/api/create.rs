@@ -30,6 +30,7 @@ use crate::worker::create::SandboxWorkerCfg;
 
 pub(crate) mod environment_name;
 pub mod mesh_admission;
+mod metal_v2;
 mod rate_limits;
 use rate_limits::load_create_org_admission_context;
 #[cfg_attr(not(test), allow(unused_imports))]
@@ -136,6 +137,9 @@ pub struct CreateEnvironmentBody {
     /// Internal-only: when true, inline direct warm create targets a
     /// `preload: "browser"` warm pool (`BrowserSessionService` only, #7566).
     pub prewarm_browser: bool,
+    /// Optional opt-in runtime profile override (only `metal-v2` is accepted,
+    /// org-gated and fail-closed when `MetalDriver` is unconfigured, #8109).
+    pub runtime_profile: Option<String>,
     /// Optional local-to-cloud VM archive import specification
     /// (`docs/journeys/local-vm-export.md`).
     pub import_spec: Option<CreateImportSpec>,
@@ -703,6 +707,20 @@ async fn admit_runtime_create(
     body: &mut CreateEnvironmentBody,
     isolation_tier: &str,
 ) -> AppResult<RecordedRuntime> {
+    if metal_v2::resolve_metal_v2_selection(&metal_v2::MetalV2Selection {
+        runtime: state.runtime.as_deref(),
+        org_id,
+        isolation_tier,
+        placed_on_host: body.placement_host.is_some(),
+        has_source_snapshot: body.source_snapshot_id.is_some(),
+        requested_runtime_profile: body.runtime_profile.as_deref(),
+    })? {
+        return Ok(RecordedRuntime {
+            systemd_workspace: false,
+            profile: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+            storage_layout: crate::sandbox::template::StandardStorageLayout::Filesystem,
+        });
+    }
     if !body.project_spec.image.is_empty() {
         let source_snapshot_systemd = match body.source_snapshot_id.as_deref() {
             Some(snapshot_id) => {
@@ -1982,8 +2000,18 @@ pub(crate) async fn create_environment_core(
         ))
         .await?
     } else {
-        let profile =
-            crate::sandbox::standard_move::create_profile(&state.sandbox_cfg, isolation_tier, "");
+        let profile = if metal_v2::resolve_metal_v2_selection(&metal_v2::MetalV2Selection {
+            runtime: state.runtime.as_deref(),
+            org_id,
+            isolation_tier,
+            placed_on_host: body.placement_host.is_some(),
+            has_source_snapshot: body.source_snapshot_id.is_some(),
+            requested_runtime_profile: body.runtime_profile.as_deref(),
+        })? {
+            crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        } else {
+            crate::sandbox::standard_move::create_profile(&state.sandbox_cfg, isolation_tier, "")
+        };
         let storage_layout = if profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
             && body.source_snapshot_id.is_none()
             && body.placement_host.is_none()
@@ -2141,7 +2169,10 @@ pub(crate) async fn create_environment_core(
                         .as_ref()
                         .and_then(|p| p.sandbox_template_config.clone());
                     let is_local_cell = resolved_region.cell_id == state.local_cell_id.as_str();
-                    let direct_warm = if is_local_cell && validated_import_spec.is_none() {
+                    let direct_warm = if is_local_cell
+                        && validated_import_spec.is_none()
+                        && runtime.profile != crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+                    {
                         inline_warm::prepare_direct_warm_insert(
                             state,
                             &body,

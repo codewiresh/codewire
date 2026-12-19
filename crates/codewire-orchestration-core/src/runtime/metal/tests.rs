@@ -105,6 +105,7 @@ async fn metal_driver_enforces_org_gate_and_drives_full_runtime_driver_lifecycle
         default_golden_snapshot_id: Some("std-v1".into()),
         org_gate: MetalV2OrgGate::parse("org-opted-in").expect("parse gate"),
         request_timeout: Duration::from_secs(5),
+        tls: None,
     })
     .expect("construct MetalDriver");
 
@@ -251,6 +252,7 @@ async fn metal_driver_live_migrates_vm_preserving_stable_vip_and_enforcing_epoch
             default_golden_snapshot_id: Some("std-v1".into()),
             org_gate: MetalV2OrgGate::parse("org-m2").expect("parse gate"),
             request_timeout: Duration::from_secs(5),
+            tls: None,
         },
         authority,
         overlay.clone(),
@@ -400,6 +402,7 @@ async fn metal_driver_rolls_back_cleanly_when_transfer_fails_before_fencing() {
             default_golden_snapshot_id: Some("std-v1".into()),
             org_gate: MetalV2OrgGate::parse("org-rb").expect("parse gate"),
             request_timeout: Duration::from_secs(5),
+            tls: None,
         },
         authority,
         overlay.clone(),
@@ -473,6 +476,7 @@ async fn metal_driver_preserves_active_ssh_and_egress_sessions_across_three_node
             default_golden_snapshot_id: Some("std-v1".into()),
             org_gate: MetalV2OrgGate::parse("org-sess").expect("parse gate"),
             request_timeout: Duration::from_secs(5),
+            tls: None,
         },
         authority,
         overlay.clone(),
@@ -634,6 +638,7 @@ async fn metal_driver_concurrent_multi_tenant_live_migrations_soak() {
                 default_golden_snapshot_id: Some("std-v1".into()),
                 org_gate: MetalV2OrgGate::parse("org-soak-a,org-soak-b").expect("parse gate"),
                 request_timeout: Duration::from_secs(10),
+                tls: None,
             },
             authority,
             overlay.clone(),
@@ -801,6 +806,7 @@ async fn metal_driver_orchestrates_cross_node_uffd_fork_and_enforces_org_gate() 
             default_golden_snapshot_id: None,
             org_gate: MetalV2OrgGate::parse("org-opted-in,org-other-allowed").expect("gate"),
             request_timeout: Duration::from_secs(5),
+            tls: None,
         },
         authority,
         overlay.clone(),

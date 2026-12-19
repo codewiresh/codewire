@@ -725,10 +725,21 @@ impl RuntimeObservations for KubernetesDriver {
 #[async_trait]
 impl RuntimeLifecycle for KubernetesDriver {
     fn check_rendering(&self, intent: &RenderingIntent) -> anyhow::Result<()> {
+        if intent.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2 {
+            anyhow::bail!(
+                "metal-v2 requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+            );
+        }
         self.render(intent).map(drop)
     }
 
     fn check_runtime_profile(&self, intent: &RenderingIntent) -> Result<(), String> {
+        if intent.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2 {
+            return Err(
+                "metal-v2 requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+                    .to_owned(),
+            );
+        }
         self.rendering.check_runtime_profile(intent)
     }
 

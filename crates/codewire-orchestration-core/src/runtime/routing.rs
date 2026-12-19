@@ -263,6 +263,14 @@ impl RuntimeLifecycle for RoutingRuntimeDriver {
         }
     }
 
+    fn has_metal_driver(&self) -> bool {
+        self.metal.has_metal_driver()
+    }
+
+    fn metal_v2_allowed_for_org(&self, organization_id: &str) -> bool {
+        self.metal.metal_v2_allowed_for_org(organization_id)
+    }
+
     fn measured_init_data(&self, intent: &RenderingIntent) -> anyhow::Result<Option<String>> {
         if intent.runtime_profile == RUNTIME_PROFILE_METAL_V2 {
             self.metal.measured_init_data(intent)
@@ -1744,6 +1752,7 @@ mod tests {
             org_gate: crate::sandbox::template::MetalV2OrgGate::parse("org-metal")
                 .expect("org gate"),
             request_timeout: Duration::from_secs(5),
+            tls: None,
         };
         let driver = build_runtime_driver(Some(primary.clone()), Some(metal_cfg))
             .expect("build")
@@ -1823,5 +1832,103 @@ mod tests {
             )
             .await
             .expect("tear_down metal-v2");
+    }
+
+    #[tokio::test]
+    async fn metal_placement_routes_across_fresh_driver_instances_and_supports_cold_boot() {
+        let (_dir, base_url) = spawn_test_metal_worker("tok-restart").await;
+        let make_driver = || {
+            let primary = Arc::new(FakeRuntimeDriver::default());
+            let metal_cfg = MetalDriverConfig {
+                endpoints: vec![MetalWorkerEndpoint {
+                    node_name: "metal-node-b".into(),
+                    base_url: base_url.clone(),
+                }],
+                auth_token: "tok-restart".into(),
+                default_golden_snapshot_id: None, // ColdBoot mode
+                org_gate: crate::sandbox::template::MetalV2OrgGate::parse("org-metal")
+                    .expect("gate"),
+                request_timeout: Duration::from_secs(5),
+                tls: None,
+            };
+            build_runtime_driver(Some(primary), Some(metal_cfg))
+                .expect("build routing driver")
+                .expect("some driver")
+        };
+
+        let metal_placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+        let creator = make_driver();
+        assert!(creator.has_metal_driver());
+        assert!(creator.metal_v2_allowed_for_org("org-metal"));
+        assert!(!creator.metal_v2_allowed_for_org("org-other"));
+
+        let intent = sample_intent("env-cold-1", "org-metal", RUNTIME_PROFILE_METAL_V2);
+        let claim_opts = ClaimOpts {
+            environment_id: "env-cold-1".into(),
+            org_id: "org-metal".into(),
+            operation_generation: 1,
+            cpu_millicores: 4_000,
+            memory_mib: 4_096,
+            disk_gib: 30,
+            ..Default::default()
+        };
+        creator
+            .prepare_cold_claim(&metal_placement, &intent, &claim_opts, None)
+            .await
+            .expect("prepare ColdBoot claim");
+        let created = creator
+            .claim_with_details(&metal_placement, &claim_opts)
+            .await
+            .expect("create ColdBoot VM");
+        assert!(created.freshly_created);
+
+        // Simulate a restarted process or separate replica with empty in-memory
+        // metal_keys: Placement::new("metal-v2") still routes every lifecycle
+        // call straight to MetalDriver.
+        let restarted = make_driver();
+        restarted
+            .wait_ready(&metal_placement, "env-cold-1", Duration::from_secs(5))
+            .await
+            .expect("wait_ready on restarted driver");
+        let probe = restarted
+            .probe_known(&metal_placement, "env-cold-1", &created.claim.name)
+            .await
+            .expect("probe_known on restarted driver");
+        assert!(probe.claim_ready);
+        assert_eq!(probe.launch_type, RUNTIME_PROFILE_METAL_V2);
+        assert_eq!(
+            restarted
+                .claim_readiness(&metal_placement, "env-cold-1")
+                .await
+                .expect("claim_readiness"),
+            ClaimReadiness::Ready
+        );
+        let addr = restarted
+            .member_address(&metal_placement, "env-cold-1")
+            .await
+            .expect("member_address");
+        assert!(!addr.is_empty());
+
+        restarted
+            .tear_down(
+                &metal_placement,
+                &RuntimeTeardown {
+                    environment_id: "env-cold-1",
+                    known_member: &created.claim.name,
+                    per_environment_template: None,
+                    prove_confidential_storage_absent: false,
+                    recorded_volume_uid: None,
+                    timeout: Duration::from_secs(5),
+                },
+            )
+            .await
+            .expect("tear_down on restarted driver");
+        assert_eq!(
+            restarted
+                .claim_readiness(&metal_placement, "env-cold-1")
+                .await
+                .expect("claim_readiness after teardown"),
+            ClaimReadiness::Absent
+        );
     }
 }

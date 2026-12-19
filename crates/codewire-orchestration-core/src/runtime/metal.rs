@@ -47,6 +47,11 @@ use crate::sandbox::{ClaimOpts, claim_name};
 
 mod migration;
 pub use migration::LiveMigrationReceipt;
+mod tls;
+pub use tls::{
+    CW_METAL_TLS_CA_CERT_PATH_ENV, CW_METAL_TLS_CLIENT_CERT_PATH_ENV,
+    CW_METAL_TLS_CLIENT_KEY_PATH_ENV, MetalTlsConfig,
+};
 mod uffd_wake;
 pub use uffd_wake::{UffdLazyWakeReceipt, UffdLazyWakeRequest};
 
@@ -86,6 +91,8 @@ pub struct MetalDriverConfig {
     /// Explicit organization allowlist; empty by default (fail-closed).
     pub org_gate: MetalV2OrgGate,
     pub request_timeout: Duration,
+    /// Optional TLS/mTLS configuration for `cw-metal-worker` connections.
+    pub tls: Option<MetalTlsConfig>,
 }
 
 impl MetalDriverConfig {
@@ -136,12 +143,14 @@ impl MetalDriverConfig {
             }
             _ => DEFAULT_METAL_REQUEST_TIMEOUT,
         };
+        let tls = MetalTlsConfig::from_env_lookup(&get)?;
         Ok(Some(Self {
             endpoints,
             auth_token,
             default_golden_snapshot_id,
             org_gate,
             request_timeout,
+            tls,
         }))
     }
 }
@@ -198,6 +207,7 @@ impl std::fmt::Debug for MetalDriverConfig {
             )
             .field("org_gate", &self.org_gate)
             .field("request_timeout", &self.request_timeout)
+            .field("tls", &self.tls)
             .finish()
     }
 }
@@ -242,10 +252,7 @@ impl MetalDriver {
             !config.auth_token.trim().is_empty(),
             "MetalDriver requires a non-empty auth_token"
         );
-        let client = reqwest::Client::builder()
-            .timeout(config.request_timeout)
-            .build()
-            .context("build MetalDriver HTTP client")?;
+        let client = tls::build_metal_http_client(config.request_timeout, config.tls.as_ref())?;
         Ok(Self {
             client,
             config,
@@ -501,6 +508,41 @@ impl MetalDriver {
             }),
         }
     }
+
+    async fn wait_vm_ready(&self, vm_id: &str, timeout: Duration) -> anyhow::Result<VmRecord> {
+        tls::poll_vm_ready(vm_id, timeout, || async {
+            Ok(self.find_vm(vm_id).await?.map(|(_, rec)| rec))
+        })
+        .await
+    }
+
+    async fn probe_vm_id(&self, vm_id: &str) -> anyhow::Result<RuntimeProbe> {
+        let Some((_, rec)) = self.find_vm(vm_id).await? else {
+            return Ok(RuntimeProbe::default());
+        };
+        let running = rec.phase == VmPhase::Running;
+        Ok(RuntimeProbe {
+            claim_exists: true,
+            claim_ready: running,
+            claim_reason: rec.phase.as_str().to_owned(),
+            replicas: i64::from(running),
+            sandbox_suspended: rec.phase == VmPhase::Stopped,
+            pod_exists: rec.phase != VmPhase::Terminated,
+            pod_phase: if running {
+                "Running".into()
+            } else {
+                rec.phase.as_str().to_owned()
+            },
+            pod_deleting_at: None,
+            node_name: rec.node_name,
+            pod_name: rec.vm_id,
+            pod_uid: rec.claim_uid,
+            pod_ip: rec.virtual_ip.to_string(),
+            pod_timeline: PodStartTimeline::default(),
+            workspace_pvc_name: String::new(),
+            launch_type: "metal-v2".into(),
+        })
+    }
 }
 
 #[async_trait]
@@ -644,6 +686,14 @@ impl RuntimeClaims for MetalDriver {
 
 #[async_trait]
 impl RuntimeLifecycle for MetalDriver {
+    fn has_metal_driver(&self) -> bool {
+        true
+    }
+
+    fn metal_v2_allowed_for_org(&self, organization_id: &str) -> bool {
+        self.config.org_gate.is_allowed(organization_id)
+    }
+
     fn check_rendering(&self, intent: &RenderingIntent) -> anyhow::Result<()> {
         self.require_org_allowed(&intent.identity.organization_id)?;
         if intent.isolation == Isolation::Confidential {
@@ -677,31 +727,35 @@ impl RuntimeLifecycle for MetalDriver {
         environment_id: &str,
     ) -> anyhow::Result<RuntimeProbe> {
         let vm_id = Self::vm_id_for_env(environment_id);
-        let Some((_, rec)) = self.find_vm(&vm_id).await? else {
-            return Ok(RuntimeProbe::default());
+        self.probe_vm_id(&vm_id).await
+    }
+
+    async fn probe_known(
+        &self,
+        _placement: &Placement,
+        environment_id: &str,
+        known_member: &str,
+    ) -> anyhow::Result<RuntimeProbe> {
+        let vm_id = if known_member.trim().is_empty() {
+            Self::vm_id_for_env(environment_id)
+        } else {
+            known_member.to_owned()
         };
-        let running = rec.phase == VmPhase::Running;
-        Ok(RuntimeProbe {
-            claim_exists: true,
-            claim_ready: running,
-            claim_reason: rec.phase.as_str().to_owned(),
-            replicas: i64::from(running),
-            sandbox_suspended: rec.phase == VmPhase::Stopped,
-            pod_exists: rec.phase != VmPhase::Terminated,
-            pod_phase: if running {
-                "Running".into()
-            } else {
-                rec.phase.as_str().to_owned()
-            },
-            pod_deleting_at: None,
-            node_name: rec.node_name,
-            pod_name: rec.vm_id,
-            pod_uid: rec.claim_uid,
-            pod_ip: rec.virtual_ip.to_string(),
-            pod_timeline: PodStartTimeline::default(),
-            workspace_pvc_name: String::new(),
-            launch_type: "metal-v2".into(),
-        })
+        self.probe_vm_id(&vm_id).await
+    }
+
+    async fn probe_claim(
+        &self,
+        _placement: &Placement,
+        environment_id: &str,
+        claim_name: &str,
+    ) -> anyhow::Result<RuntimeProbe> {
+        let vm_id = if claim_name.trim().is_empty() {
+            Self::vm_id_for_env(environment_id)
+        } else {
+            claim_name.to_owned()
+        };
+        self.probe_vm_id(&vm_id).await
     }
 
     async fn list_members(&self, placement: &Placement) -> anyhow::Result<Vec<RuntimeMember>> {
@@ -782,16 +836,12 @@ impl RuntimeLifecycle for MetalDriver {
 
     async fn wait_ready(
         &self,
-        placement: &Placement,
+        _placement: &Placement,
         environment_id: &str,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> anyhow::Result<()> {
-        let probe = self.probe(placement, environment_id).await?;
-        anyhow::ensure!(
-            probe.claim_ready,
-            "metal VM for {environment_id} is not ready ({})",
-            probe.claim_reason
-        );
+        let vm_id = Self::vm_id_for_env(environment_id);
+        let _ = self.wait_vm_ready(&vm_id, timeout).await?;
         Ok(())
     }
 
@@ -1487,14 +1537,11 @@ impl RuntimeAccess for MetalDriver {
         &self,
         _placement: &Placement,
         environment_id: &str,
-        _timeout: Duration,
+        timeout: Duration,
         _host_keys: &dyn HostKeyStore,
     ) -> anyhow::Result<String> {
         let vm_id = Self::vm_id_for_env(environment_id);
-        let (_, rec) = self
-            .find_vm(&vm_id)
-            .await?
-            .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
+        let rec = self.wait_vm_ready(&vm_id, timeout).await?;
         Ok(rec.claim_uid)
     }
 

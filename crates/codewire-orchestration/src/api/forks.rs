@@ -544,6 +544,7 @@ pub(crate) async fn admit_fork_environment(
         visibility: input.visibility,
         inline_created_audit: None,
         prewarm_browser: false,
+        runtime_profile: None,
         import_spec: None,
     };
     timeouts::validate(&synthetic_create_body, RUNTIME_PROFILE_STANDARD)?;

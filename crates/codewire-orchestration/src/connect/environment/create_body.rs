@@ -81,6 +81,7 @@ pub(super) fn create_body(
         )?,
         inline_created_audit: None,
         prewarm_browser: false,
+        runtime_profile: None,
         import_spec: request.import_spec.into_option().map(|spec| {
             crate::api::create::CreateImportSpec {
                 archive_sha256: spec.archive_sha256,

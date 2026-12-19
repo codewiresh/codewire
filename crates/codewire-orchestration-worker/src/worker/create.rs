@@ -39,7 +39,7 @@ use crate::sandbox::client::{
 use crate::sandbox::host_keys::RecordedHostKeys;
 use crate::sandbox::template::{
     CONFIDENTIAL_WORKSPACE_READY_TIMEOUT, OCI_PULL_WORKSPACE_READY_TIMEOUT,
-    RUNTIME_PROFILE_STANDARD, WORKSPACE_READY_TIMEOUT,
+    RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD, WORKSPACE_READY_TIMEOUT,
 };
 #[cfg(test)]
 use crate::sandbox::template::{RUNTIME_PROFILE_CONFIDENTIAL, TemplateOpts};
@@ -75,6 +75,9 @@ pub use template_config::{
 };
 mod warm_bridge;
 pub(super) use warm_bridge::ensure_access_objects_for_intent;
+
+#[cfg(test)]
+mod metal_v2_tests;
 
 #[cfg(test)]
 mod projection_tests;
@@ -280,6 +283,16 @@ pub fn environment_claim_opts(
         template_base
     };
     let template_ref = environment_template_name(template_base, env_id);
+    let (cpu_millicores, memory_mib, disk_gib) = if env.runtime_profile == RUNTIME_PROFILE_METAL_V2
+    {
+        (
+            i64::from(env.cpu_millicores),
+            i64::from(env.memory_mb),
+            i64::from(env.disk_gb),
+        )
+    } else {
+        (0, 0, 0)
+    };
     ClaimOpts {
         environment_id: env_id.to_string(),
         org_id: env.org_id.clone(),
@@ -292,7 +305,27 @@ pub fn environment_claim_opts(
             operation_generation,
             "workspace",
         ),
+        cpu_millicores,
+        memory_mib,
+        disk_gib,
         ..Default::default()
+    }
+}
+
+/// Placement namespace for an environment's runtime backend (#8109).
+///
+/// `metal-v2` environments persist `"metal-v2"` so every subsequent probe,
+/// readiness check, stop/start, and teardown routes deterministically to
+/// `MetalDriver` across worker restarts and replicas; all other profiles keep
+/// the configured Kubernetes sandbox namespace untouched.
+pub(crate) fn target_placement_namespace<'a>(
+    cfg: &'a SandboxWorkerCfg,
+    env: &EnvironmentRow,
+) -> &'a str {
+    if env.runtime_profile == RUNTIME_PROFILE_METAL_V2 {
+        RUNTIME_PROFILE_METAL_V2
+    } else {
+        &cfg.sandbox_namespace
     }
 }
 
@@ -1050,15 +1083,16 @@ async fn run_environment_create(
 
             CreateAction::EnsureNamespace => {
                 emit_create_log(authority, "ensure_namespace", "started", "", None).await?;
+                let namespace = target_placement_namespace(cfg, &env);
                 if let Some(runtime) = &ctx.runtime {
                     authority
                         .run_external_mutation(
                             CREATE_MUTATION_STATES,
-                            runtime.ensure_placement(&Placement::new(&cfg.sandbox_namespace)),
+                            runtime.ensure_placement(&Placement::new(namespace)),
                         )
                         .await?;
                 }
-                upsert_backend_namespace(authority, &cfg.sandbox_namespace).await?;
+                upsert_backend_namespace(authority, namespace).await?;
                 emit_create_log(authority, "ensure_namespace", "completed", "", None).await?;
             }
 
@@ -2878,6 +2912,9 @@ pub(super) async fn reconcile_runtime_identity_for_pod(
         ),
     )
     .await?;
+    if env.runtime_profile == RUNTIME_PROFILE_METAL_V2 {
+        return authority.ensure_for_states(states).await;
+    }
     if let Some(recorded) = bind_workspace_runtime(
         runtime,
         Some(&ctx.sandbox_cfg),
