@@ -216,9 +216,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0149.
+    // (which equals the 41-migration history it replaced), 0002 to 0150.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "17ff30f202eff342566863a739936d98db0a14c47655199e4d69581be1d47fdd";
+        "e0f957e7685a0cbba69444e1662579550d29ce38a090360eb4126aa69082e07c";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -538,6 +538,8 @@ mod tests {
     const APPLIED_BLANK_PVC_WARM_POOL_SLOT_CLAIM_CHECKSUM: &str = "7da10a0ac5b0504e02afd5c8603810e0a4fab47d8955f0f8bb5312688fd6d4a35eaf301d5986e834fa032af736f979fb";
     // SHA-384 of 0149_org_quota_usage_buckets.sql.
     const APPLIED_ORG_QUOTA_USAGE_BUCKETS_CHECKSUM: &str = "379bd0cb8a78f3c687a11456622b27f8c523165bf7147f2220b955b5fec810bf61b6d81c1538bed03dc764a42e05f0b7";
+    // SHA-384 of 0150_metal_v2_runtime_profile.sql (#8109).
+    const APPLIED_METAL_V2_RUNTIME_PROFILE_CHECKSUM: &str = "73cbf644d63d199c13e3840fbe6c4ef0161ac1adf9abd8ea87b866a6c6aa8ec72c6340b915de04614aa53c89693c2c46";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1770,6 +1772,7 @@ mod tests {
             (147, APPLIED_CHECKPOINT_RAM_BLOBS_GC_BACKOFF_CHECKSUM),
             (148, APPLIED_BLANK_PVC_WARM_POOL_SLOT_CLAIM_CHECKSUM),
             (149, APPLIED_ORG_QUOTA_USAGE_BUCKETS_CHECKSUM),
+            (150, APPLIED_METAL_V2_RUNTIME_PROFILE_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1939,8 +1942,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 149
-                    && first.iter().map(|migration| migration.0).eq(1..=149)
+                first.len() == 150
+                    && first.iter().map(|migration| migration.0).eq(1..=150)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(
@@ -2338,6 +2341,79 @@ mod tests {
         })
         .await
         .context("an ordinary update neither finished nor waited on the account lock")?
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn metal_v2_runtime_profile_check_enforces_standard_non_systemd() -> anyhow::Result<()> {
+        let admin_url = std::env::var("TEST_DATABASE_URL")
+            .context("TEST_DATABASE_URL is required for migration tests")?;
+        let test_db = TestDatabase::create(&admin_url).await?;
+        let result = async {
+            ensure_schema(&test_db.url).await?;
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&test_db.url)
+                .await?;
+            sqlx::raw_sql(
+                "INSERT INTO users(id, email) VALUES ('metal-v2-user', 'metal-v2@example.test'); \
+                 INSERT INTO organizations(id, name, slug, created_by) \
+                 VALUES ('metal-v2-org', 'Metal V2', 'metal-v2-org', 'metal-v2-user');",
+            )
+            .execute(&pool)
+            .await?;
+
+            // Standard, non-systemd metal-v2 sandbox succeeds.
+            sqlx::raw_sql(
+                "INSERT INTO environments(id, org_id, created_by, type, isolation_tier, runtime_profile, project_spec) \
+                 VALUES ('metal-v2-env-ok', 'metal-v2-org', 'metal-v2-user', 'sandbox', 'standard', 'metal-v2', '{}'::jsonb);",
+            )
+            .execute(&pool)
+            .await?;
+            let recorded: (String, String) = sqlx::query_as(
+                "SELECT isolation_tier, runtime_profile FROM environments WHERE id = 'metal-v2-env-ok'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(recorded == ("standard".into(), "metal-v2".into()));
+
+            // Confidential, gVisor, and systemd combinations with metal-v2 fail closed (23514).
+            for (label, sql) in [
+                (
+                    "confidential",
+                    "INSERT INTO environments(id, org_id, created_by, type, isolation_tier, runtime_profile, project_spec) \
+                     VALUES ('metal-v2-env-conf', 'metal-v2-org', 'metal-v2-user', 'sandbox', 'confidential', 'metal-v2', '{}'::jsonb);",
+                ),
+                (
+                    "gvisor",
+                    "INSERT INTO environments(id, org_id, created_by, type, isolation_tier, runtime_profile, project_spec) \
+                     VALUES ('metal-v2-env-gv', 'metal-v2-org', 'metal-v2-user', 'sandbox', 'gvisor', 'metal-v2', '{}'::jsonb);",
+                ),
+                (
+                    "systemd",
+                    "INSERT INTO environments(id, org_id, created_by, type, isolation_tier, runtime_profile, systemd_workspace, project_spec) \
+                     VALUES ('metal-v2-env-sysd', 'metal-v2-org', 'metal-v2-user', 'sandbox', 'standard', 'metal-v2', true, '{}'::jsonb);",
+                ),
+            ] {
+                let err = sqlx::raw_sql(sql)
+                    .execute(&pool)
+                    .await
+                    .expect_err(&format!("metal-v2 must reject {label}"));
+                anyhow::ensure!(
+                    err.as_database_error()
+                        .and_then(|e| e.code())
+                        .as_deref()
+                        == Some("23514"),
+                    "expected SQLSTATE 23514 for {label}, got: {err:?}"
+                );
+            }
+
+            pool.close().await;
+            anyhow::Ok(())
+        }
+        .await;
+        let _ = test_db.drop().await;
+        result
     }
 
     async fn wait_for_lock_blocker(pool: &PgPool, waiter: i32, blocker: i32) -> anyhow::Result<()> {
