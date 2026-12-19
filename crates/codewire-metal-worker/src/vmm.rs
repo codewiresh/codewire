@@ -212,12 +212,15 @@ impl CloudHypervisorArgs {
                 let snapshot_dir = spec.snapshot_dir.as_ref().ok_or_else(|| {
                     WorkerError::Vmm("golden snapshot fork requires snapshot_dir".into())
                 })?;
-                // MAP_PRIVATE CoW fork (`prefault=off`) from a `shared=off`
-                // golden snapshot: ~10.65 ms fork latency with zero full-RAM
-                // copy and sparse `pagemap` migration support.
+                // MAP_PRIVATE CoW fork (`prefault=off,memory_restore_mode=copyonwrite,resume=true`)
+                // from a `shared=off` golden snapshot: zero full-RAM copy,
+                // sparse `pagemap` migration support, and immediate resume.
                 args.extend([
                     "--restore".to_owned(),
-                    format!("source_url=file://{},prefault=off", snapshot_dir.display()),
+                    format!(
+                        "source_url=file://{},prefault=off,memory_restore_mode=copyonwrite,resume=true",
+                        snapshot_dir.display()
+                    ),
                 ]);
             }
             LaunchMode::ReceiveMigration => {
@@ -386,6 +389,12 @@ impl VmmBackend for CloudHypervisorBackend {
             // `virtio-rng` entropy device.
             let mut read_only_files = vec![spec.kernel_path.clone(), PathBuf::from("/dev/urandom")];
             if let Some(snap) = &spec.snapshot_dir {
+                if !snap.exists() {
+                    return Err(WorkerError::NotFound(format!(
+                        "snapshot directory {}",
+                        snap.display()
+                    )));
+                }
                 read_only_files.push(snap.clone());
             }
             let fs_domain = prepare_metal_vmm_filesystem_domain(&MetalVmmFilesystemSpec {
@@ -406,6 +415,7 @@ impl VmmBackend for CloudHypervisorBackend {
                 .write(true)
                 .open(&stderr_path)
                 .map_err(WorkerError::Io)?;
+            crate::credentials::chown_if_root(&stderr_path, 0, 0)?;
             std::fs::set_permissions(
                 &stderr_path,
                 std::os::unix::fs::PermissionsExt::from_mode(0o600),
@@ -514,16 +524,45 @@ impl VmmBackend for CloudHypervisorBackend {
         })
     }
 
-    async fn stop(&self, vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
-        if let Some(mut child) = self
+    async fn stop(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+        // Request graceful VMM exit over the Cloud Hypervisor API socket first
+        // so non-privileged `cw-metal-worker` (without `CAP_KILL`) can cleanly
+        // stop UID-dropped VMM processes without cross-UID signaling.
+        let _ = ch_api::vmm_shutdown(&handle.api_socket).await;
+
+        let child = self
             .children
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(vm_id)
-        {
-            // Best-effort termination of the VMM child process on stop.
-            let _ = child.kill();
-            let _ = child.wait();
+            .remove(vm_id);
+        let Some(mut child) = child else {
+            return Ok(());
+        };
+
+        // Reap asynchronously with a bounded deadline so we never stall the
+        // Tokio runtime or health probes if a VMM process ignores shutdown.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) if Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                _ => break,
+            }
+        }
+
+        // Fallback to SIGKILL only if still running; never block on `wait()`
+        // when `kill()` fails (e.g. `EPERM` without `CAP_KILL`).
+        if child.kill().is_ok() {
+            let kill_deadline = Instant::now() + std::time::Duration::from_secs(2);
+            while Instant::now() < kill_deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => return Ok(()),
+                    Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                    Err(_) => break,
+                }
+            }
         }
         Ok(())
     }
@@ -605,13 +644,12 @@ impl VmmBackend for InProcessVmmBackend {
         destination_dir: &Path,
     ) -> Result<(), WorkerError> {
         std::fs::create_dir_all(destination_dir).map_err(WorkerError::Io)?;
-        let disk_path = handle
-            .api_socket
-            .parent()
-            .map(|p| p.join("disk.raw"))
-            .unwrap_or_else(|| destination_dir.join("disk.raw"));
+        let vm_state_dir = handle.api_socket.parent().unwrap_or(destination_dir);
+        let disk_path = vm_state_dir.join("disk.raw");
         let config = serde_json::json!({
-            "disks": [{ "path": disk_path.display().to_string() }]
+            "disks": [{ "path": disk_path.display().to_string() }],
+            "landlock_enable": true,
+            "landlock_rules": [{ "path": vm_state_dir.display().to_string(), "access": "rw" }]
         });
         std::fs::write(
             destination_dir.join("config.json"),
@@ -752,13 +790,8 @@ mod tests {
         )
         .expect("build fork args");
 
-        assert!(
-            built
-                .args
-                .iter()
-                .any(|a| a
-                    == "source_url=file:///var/lib/cw-metal-worker/golden/std-v1,prefault=off")
-        );
+        assert!(built.args.iter().any(|a| a
+            == "source_url=file:///var/lib/cw-metal-worker/golden/std-v1,prefault=off,memory_restore_mode=copyonwrite,resume=true"));
     }
 
     #[test]

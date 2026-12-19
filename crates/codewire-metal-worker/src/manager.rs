@@ -997,6 +997,9 @@ impl MetalVmManager {
         // confined VMM can write snapshot files without widening Landlock.
         let staging_parent = vm_state_dir.join("snapshots");
         fs::create_dir_all(&staging_parent).map_err(WorkerError::Io)?;
+        // Reclaim ownership to root before `chmod` so repeated snapshots of
+        // the same VM succeed without `CAP_FOWNER`.
+        chown_if_root(&staging_parent, 0, 0)?;
         fs::set_permissions(&staging_parent, fs::Permissions::from_mode(0o700))
             .map_err(WorkerError::Io)?;
         chown_if_root(&staging_parent, uid_slot.uid, uid_slot.gid)?;
@@ -1015,32 +1018,41 @@ impl MetalVmManager {
             return Err(err);
         }
 
-        let (memory_nominal_bytes, memory_allocated_bytes) =
-            measure_snapshot_memory(&staging_dir, memory_mib)?;
+        let publish_result: Result<(u64, u64), WorkerError> = (|| {
+            let (memory_nominal_bytes, memory_allocated_bytes) =
+                measure_snapshot_memory(&staging_dir, memory_mib)?;
 
-        // Copy the VM's disk image into the golden snapshot directory so
-        // subsequent CoW forks are self-contained even after the source VM is
-        // destroyed.
-        let source_disk = vm_state_dir.join("disk.raw");
-        let staged_disk = staging_dir.join("disk.raw");
-        if source_disk.exists() && !staged_disk.exists() {
-            fs::copy(&source_disk, &staged_disk).map_err(WorkerError::Io)?;
-        }
+            // Copy the VM's disk image into the golden snapshot directory so
+            // subsequent CoW forks are self-contained even after the source VM
+            // is destroyed.
+            let source_disk = vm_state_dir.join("disk.raw");
+            let staged_disk = staging_dir.join("disk.raw");
+            if source_disk.exists() && !staged_disk.exists() {
+                fs::copy(&source_disk, &staged_disk).map_err(WorkerError::Io)?;
+            }
 
-        // Seal snapshot files read-only so any unprivileged VM UID slot can
-        // CoW-restore from them without being able to mutate golden state.
-        seal_snapshot_dir_readonly(&staging_dir)?;
+            // Seal snapshot files read-only (owned by root) so any unprivileged
+            // VM UID slot can CoW-restore from them without `CAP_FOWNER` and
+            // under `fs.protected_hardlinks=1`.
+            seal_snapshot_dir_readonly(&staging_dir)?;
 
-        fs::create_dir_all(&self.config.snapshot_root).map_err(WorkerError::Io)?;
-        fs::set_permissions(
-            &self.config.snapshot_root,
-            fs::Permissions::from_mode(0o755),
-        )
-        .map_err(WorkerError::Io)?;
-        if let Err(err) = fs::rename(&staging_dir, &target_dir) {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(WorkerError::Io(err));
-        }
+            fs::create_dir_all(&self.config.snapshot_root).map_err(WorkerError::Io)?;
+            fs::set_permissions(
+                &self.config.snapshot_root,
+                fs::Permissions::from_mode(0o755),
+            )
+            .map_err(WorkerError::Io)?;
+            fs::rename(&staging_dir, &target_dir).map_err(WorkerError::Io)?;
+            Ok((memory_nominal_bytes, memory_allocated_bytes))
+        })();
+
+        let (memory_nominal_bytes, memory_allocated_bytes) = match publish_result {
+            Ok(stats) => stats,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(err);
+            }
+        };
 
         Ok(SnapshotVmResponse {
             vm_id: vm_id.to_owned(),
@@ -1638,10 +1650,17 @@ fn seal_snapshot_dir_readonly(dir: &Path) -> Result<(), WorkerError> {
         let entry = entry.map_err(WorkerError::Io)?;
         let path = entry.path();
         if entry.file_type().map_err(WorkerError::Io)?.is_file() {
+            // Reclaim ownership to root before `chmod` so non-privileged
+            // `cw-metal-worker` (which has `CAP_CHOWN` but deliberately lacks
+            // `CAP_FOWNER`) can seal files written by a UID-dropped VMM, and
+            // so `prepare_cow_restore_dir` can hardlink them under
+            // `fs.protected_hardlinks=1`.
+            chown_if_root(&path, 0, 0)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
                 .map_err(WorkerError::Io)?;
         }
     }
+    chown_if_root(dir, 0, 0)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).map_err(WorkerError::Io)?;
     Ok(())
 }
@@ -1658,6 +1677,7 @@ fn prepare_cow_restore_dir(
 ) -> Result<PathBuf, WorkerError> {
     let restore_dir = vm_state_dir.join("restore");
     fs::create_dir_all(&restore_dir).map_err(WorkerError::Io)?;
+    chown_if_root(&restore_dir, 0, 0)?;
     fs::set_permissions(&restore_dir, fs::Permissions::from_mode(0o700))
         .map_err(WorkerError::Io)?;
     chown_if_root(&restore_dir, uid_slot.uid, uid_slot.gid)?;
@@ -1701,6 +1721,16 @@ fn prepare_cow_restore_dir(
                         );
                     }
                 }
+            }
+            if let Some(rules) = value
+                .get_mut("landlock_rules")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                let target_state_dir = vm_state_dir.display().to_string();
+                *rules = vec![serde_json::json!({
+                    "path": target_state_dir,
+                    "access": "rw"
+                })];
             }
             let encoded = serde_json::to_vec(&value)
                 .map_err(|err| WorkerError::Vmm(format!("encode restore config.json: {err}")))?;

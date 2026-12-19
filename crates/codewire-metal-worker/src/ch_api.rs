@@ -142,11 +142,26 @@ pub async fn vm_resume(api_socket: &Path) -> Result<(), WorkerError> {
     .await
 }
 
-/// Gracefully shut down a Cloud Hypervisor VMM (`PUT /api/v1/vm.shutdown`).
+/// Gracefully shut down a Cloud Hypervisor VM (`PUT /api/v1/vm.shutdown`).
 pub async fn vm_shutdown(api_socket: &Path) -> Result<(), WorkerError> {
     put_json(
         api_socket,
         "/api/v1/vm.shutdown",
+        None,
+        DEFAULT_CH_API_TIMEOUT,
+    )
+    .await
+}
+
+/// Gracefully shut down the Cloud Hypervisor VMM process itself
+/// (`PUT /api/v1/vmm.shutdown`).
+///
+/// Preferred over `SIGKILL` when `cw-metal-worker` runs without `CAP_KILL`
+/// and each VMM has dropped to a unique unprivileged UID/GID.
+pub async fn vmm_shutdown(api_socket: &Path) -> Result<(), WorkerError> {
+    put_json(
+        api_socket,
+        "/api/v1/vmm.shutdown",
         None,
         DEFAULT_CH_API_TIMEOUT,
     )
@@ -555,6 +570,7 @@ mod tests {
                 b"HTTP/1.1 204 No Content\r\nServer: Cloud Hypervisor API\r\n\r\n".as_slice(),
                 b"HTTP/1.1 200 OK\r\nServer: Cloud Hypervisor API\r\nContent-Length: 2\r\n\r\n{}"
                     .as_slice(),
+                b"HTTP/1.1 204 No Content\r\nServer: Cloud Hypervisor API\r\n\r\n".as_slice(),
                 b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 16\r\n\r\nmigration failed"
                     .as_slice(),
             ];
@@ -579,6 +595,11 @@ mod tests {
             .await
             .expect("200 Content-Length keep-alive must not block on EOF")
             .expect("vm_resume 200");
+
+        tokio::time::timeout(Duration::from_secs(2), vmm_shutdown(&sock_path))
+            .await
+            .expect("vmm.shutdown 204 keep-alive must not block on EOF")
+            .expect("vmm_shutdown 204");
 
         let err = tokio::time::timeout(Duration::from_secs(2), vm_shutdown(&sock_path))
             .await

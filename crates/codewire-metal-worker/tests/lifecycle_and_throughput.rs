@@ -409,6 +409,11 @@ async fn sparse_snapshot_and_cow_fork_restore_isolates_disks_and_shares_memory_i
         serde_json::from_slice(&restore_cfg_raw).expect("parse cfg");
     let expected_disk = fork_dir.join("disk.raw").display().to_string();
     assert_eq!(restore_cfg["disks"][0]["path"], expected_disk);
+    assert_eq!(
+        restore_cfg["landlock_rules"][0]["path"],
+        fork_dir.display().to_string()
+    );
+    assert_eq!(restore_cfg["landlock_rules"][0]["access"], "rw");
     assert!(fork_dir.join("disk.raw").exists());
 
     let golden_mem_ino =
