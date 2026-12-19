@@ -8,17 +8,19 @@ use codewire_access::HttpProvider;
 #[cfg(feature = "platform")]
 use codewire_access::{
     AMP_API_HOST, ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST,
-    ANTIGRAVITY_PROD_HOST, ANTIGRAVITY_USERINFO_HOST, AvailableGrants, BLOOIO_API_HOST,
-    CapabilitySlot, FRONT_DOOR_HOSTS, GEMINI_API_HOST, GITHUB_HOSTS, GMAIL_API_HOST,
-    GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, LINQ_API_HOST,
-    NOTION_API_HOST, SENDBLUE_API_HOST, SLACK_API_HOST,
+    ANTIGRAVITY_PROD_HOST, ANTIGRAVITY_USERINFO_HOST, AvailableGrants, BIGMODEL_API_HOST,
+    BLOOIO_API_HOST, CapabilitySlot, FRONT_DOOR_HOSTS, GEMINI_API_HOST, GITHUB_HOSTS,
+    GMAIL_API_HOST, GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST,
+    KIMI_API_HOST, KIMI_CN_API_HOST, KIMI_CODING_HOST, KIMI_HOSTS, LINQ_API_HOST, NOTION_API_HOST,
+    SENDBLUE_API_HOST, SLACK_API_HOST, ZAI_API_HOST, ZAI_HOSTS,
 };
 #[cfg(not(feature = "platform"))]
 use codewire_access::{
     AMP_API_HOST, ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST,
-    ANTIGRAVITY_USERINFO_HOST, BLOOIO_API_HOST, GEMINI_API_HOST, GMAIL_API_HOST,
-    GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, LINQ_API_HOST,
-    NOTION_API_HOST, SENDBLUE_API_HOST, SLACK_API_HOST,
+    ANTIGRAVITY_USERINFO_HOST, BIGMODEL_API_HOST, BLOOIO_API_HOST, GEMINI_API_HOST, GMAIL_API_HOST,
+    GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, KIMI_API_HOST,
+    KIMI_CN_API_HOST, KIMI_CODING_HOST, LINQ_API_HOST, NOTION_API_HOST, SENDBLUE_API_HOST,
+    SLACK_API_HOST, ZAI_API_HOST,
 };
 use codewire_egress_policy::intercept::InterceptBinding;
 use futures::StreamExt as _;
@@ -325,6 +327,8 @@ fn slot_hosts(slot: &str) -> &'static [&'static str] {
         "github" => &[GITHUB_API_HOST, GITHUB_GIT_HOST],
         "gemini" => &[GEMINI_API_HOST],
         "amp" => &[AMP_API_HOST],
+        "kimi" => &[KIMI_API_HOST, KIMI_CODING_HOST, KIMI_CN_API_HOST],
+        "zai" => &[ZAI_API_HOST, BIGMODEL_API_HOST],
         "antigravity" => &[
             ANTIGRAVITY_DAILY_HOST,
             ANTIGRAVITY_PROD_HOST,
@@ -723,6 +727,11 @@ fn provider_host(target: &url::Url) -> &'static str {
         Some(GITHUB_GIT_HOST) => GITHUB_GIT_HOST,
         Some(GEMINI_API_HOST) => GEMINI_API_HOST,
         Some(AMP_API_HOST) => AMP_API_HOST,
+        Some(KIMI_API_HOST) => KIMI_API_HOST,
+        Some(KIMI_CODING_HOST) => KIMI_CODING_HOST,
+        Some(KIMI_CN_API_HOST) => KIMI_CN_API_HOST,
+        Some(ZAI_API_HOST) => ZAI_API_HOST,
+        Some(BIGMODEL_API_HOST) => BIGMODEL_API_HOST,
         Some(ANTIGRAVITY_DAILY_HOST) => ANTIGRAVITY_DAILY_HOST,
         Some(ANTIGRAVITY_PROD_HOST) => ANTIGRAVITY_PROD_HOST,
         Some(ANTIGRAVITY_OAUTH_HOST) => ANTIGRAVITY_OAUTH_HOST,
@@ -763,6 +772,11 @@ pub(crate) enum RouteHost {
     SendblueApi,
     NotionApi,
     AmpApi,
+    KimiApi,
+    KimiCoding,
+    KimiCnApi,
+    ZaiApi,
+    BigModelApi,
 }
 
 impl RouteHost {
@@ -790,6 +804,11 @@ impl RouteHost {
             Self::SendblueApi => SENDBLUE_API_HOST,
             Self::NotionApi => NOTION_API_HOST,
             Self::AmpApi => AMP_API_HOST,
+            Self::KimiApi => KIMI_API_HOST,
+            Self::KimiCoding => KIMI_CODING_HOST,
+            Self::KimiCnApi => KIMI_CN_API_HOST,
+            Self::ZaiApi => ZAI_API_HOST,
+            Self::BigModelApi => BIGMODEL_API_HOST,
         }
     }
 
@@ -824,6 +843,8 @@ impl RouteHost {
             ("messaging", "sendblue-api") => &[Self::SendblueApi],
             ("notion", "notion-api") => &[Self::NotionApi],
             ("amp", "amp-api") => &[Self::AmpApi],
+            ("kimi", "kimi-api") => &[Self::KimiApi, Self::KimiCoding, Self::KimiCnApi],
+            ("zai", "zai-api") => &[Self::ZaiApi, Self::BigModelApi],
             _ => &[],
         }
     }
@@ -873,6 +894,8 @@ impl RouteHost {
                     )
                     .chain((host == GEMINI_API_HOST).then_some(host))
                     .chain((host == AMP_API_HOST).then_some(host))
+                    .chain(KIMI_HOSTS.contains(&host).then_some(host))
+                    .chain(ZAI_HOSTS.contains(&host).then_some(host))
                     .chain(ANTIGRAVITY_HOSTS.contains(&host).then_some(host))
             })
             .collect()
@@ -932,6 +955,8 @@ fn selected_hosts(
             HttpProvider::ClaudeSignInEnrollment => &[ANTHROPIC_HOST, CLAUDE_TOKEN_HOST][..],
             HttpProvider::GeminiApiKey => &[GEMINI_API_HOST][..],
             HttpProvider::AmpApiKey => &[AMP_API_HOST][..],
+            HttpProvider::KimiApiKey => &[KIMI_API_HOST, KIMI_CODING_HOST, KIMI_CN_API_HOST][..],
+            HttpProvider::ZaiApiKey => &[ZAI_API_HOST, BIGMODEL_API_HOST][..],
             HttpProvider::AntigravityOAuth => &[
                 ANTIGRAVITY_DAILY_HOST,
                 ANTIGRAVITY_PROD_HOST,
@@ -1027,6 +1052,12 @@ fn validate_target(
         }
         Some(AMP_API_HOST) => {
             selected.contains(&HttpProvider::AmpApiKey) && transparent_method(method)
+        }
+        Some(KIMI_API_HOST | KIMI_CODING_HOST | KIMI_CN_API_HOST) => {
+            selected.contains(&HttpProvider::KimiApiKey) && transparent_method(method)
+        }
+        Some(ZAI_API_HOST | BIGMODEL_API_HOST) => {
+            selected.contains(&HttpProvider::ZaiApiKey) && transparent_method(method)
         }
         Some(ANTIGRAVITY_DAILY_HOST | ANTIGRAVITY_PROD_HOST) => {
             selected.contains(&HttpProvider::AntigravityOAuth) && transparent_method(method)

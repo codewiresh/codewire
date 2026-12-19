@@ -42,9 +42,11 @@ use crate::BrokerCredentialLease as _;
 use crate::amp::ValidatedAmpRequest;
 use crate::anthropic::ValidatedAnthropicRequest;
 use crate::gemini::ValidatedGeminiRequest;
+use crate::kimi::ValidatedKimiRequest;
 use crate::network::RouteHost;
 use crate::openai::ValidatedOpenAiRequest;
 use crate::transparent::without_framing;
+use crate::zai::ValidatedZaiRequest;
 
 /// How long a lease's placeholder is trusted without a new lease. A
 /// placeholder-shaped value that is not this environment's is forwarded
@@ -628,6 +630,252 @@ where
             body,
             None,
             crate::amp::MAX_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    /// A front-door Kimi (Moonshot AI) request under the swap rule.
+    ///
+    /// Accepts `Authorization: Bearer <cwp1_...>` (OpenAI-compatible routes)
+    /// and `x-api-key: <cwp1_...>` (Anthropic-compatible routes) matching this
+    /// environment's `kimi` slot placeholder. Any `cwp1_` tag in a query
+    /// parameter or disallowed header fails closed (`400`); conflicting
+    /// credential headers are refused as `400 credential_conflict`.
+    pub(super) async fn execute_kimi_swap(
+        &self,
+        host: RouteHost,
+        request: ValidatedGuestRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if query_carries_placeholder_tag(request.query.as_deref()) {
+            return Err(BrokerRequestError::InvalidRequest);
+        }
+        let presented = match Presented::of_for(&request.headers, SwapCarrier::Standard) {
+            Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
+            Presented::Conflict => return Ok(credential_conflict_response()),
+            Presented::Foreign => None,
+            Presented::Placeholder(placeholder) => Some(placeholder),
+        };
+        let validated = self
+            .kimi_adapter
+            .validate_request(
+                host.as_str(),
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                request.headers,
+                request.body,
+            )
+            .map_err(map_adapter_error)?;
+        let Some(presented) = presented else {
+            return self.forward_kimi(validated).await;
+        };
+        if self.placeholders.known_foreign(&request.slot, &presented) {
+            return self.forward_kimi(validated).await;
+        }
+        let operation = BrokerOperationId::parse(crate::kimi::OPERATION)
+            .map_err(|_| BrokerRequestError::InvalidRequest)?;
+        let lease = self
+            .leases
+            .lease_operation(
+                request.request_id,
+                request.slot.clone(),
+                operation.clone(),
+                request.route.clone(),
+            )
+            .await
+            .map_err(map_lease_error)?;
+        validate_http_lease_coordinates(&lease, &request.slot, &operation, &request.route)?;
+        if lease.placeholder_failed() {
+            drop(lease);
+            return Err(BrokerRequestError::AuthorityUnavailable);
+        }
+        self.placeholders
+            .remember(&request.slot, lease.placeholder());
+        if !lease
+            .placeholder()
+            .is_some_and(|ours| ours.ct_eq(&presented))
+        {
+            drop(lease);
+            return self.forward_kimi(validated).await;
+        }
+        self.serve_kimi(lease, validated).await
+    }
+
+    async fn serve_kimi(
+        &self,
+        lease: P::Lease,
+        validated: ValidatedKimiRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        let prepared = self
+            .kimi_adapter
+            .prepare_validated(lease, validated)
+            .map_err(map_adapter_error)?;
+        let (method, target, headers, body, policy) = prepared.into_parts();
+        let response = timing::timed(
+            Phase::Provider,
+            self.upstream.execute(BrokerUpstreamRequest {
+                method,
+                target,
+                headers,
+                body,
+                body_stream: None,
+                pinned: None,
+            }),
+        )
+        .await
+        .map_err(map_upstream_error)?;
+        let (status, headers, body) = response.into_parts();
+        if status.is_informational() {
+            return Err(BrokerRequestError::UpstreamFailed);
+        }
+        let (headers, redactor) = policy.begin(&headers).map_err(map_adapter_error)?;
+        Ok(BrokerHttpResponse::new(
+            status,
+            headers,
+            Box::pin(BrokerRedactedBody {
+                upstream: body,
+                redactor: Some(ProviderStreamingResponse::Kimi(redactor)),
+                finished: false,
+            }),
+        ))
+    }
+
+    async fn forward_kimi(
+        &self,
+        validated: ValidatedKimiRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        let (method, target, headers, body) =
+            validated.into_forwarded().map_err(map_adapter_error)?;
+        self.forward(
+            method,
+            target,
+            &headers,
+            body,
+            None,
+            crate::kimi::MAX_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    /// A front-door Z.ai / GLM request under the swap rule.
+    ///
+    /// Accepts `Authorization: Bearer <cwp1_...>` (standard and Coding Plan
+    /// PaaS routes) and `x-api-key: <cwp1_...>` (Anthropic-compatible routes)
+    /// matching this environment's `zai` slot placeholder. Any `cwp1_` tag in
+    /// a query parameter or disallowed header fails closed (`400`);
+    /// conflicting credential headers are refused as `400 credential_conflict`.
+    pub(super) async fn execute_zai_swap(
+        &self,
+        host: RouteHost,
+        request: ValidatedGuestRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if query_carries_placeholder_tag(request.query.as_deref()) {
+            return Err(BrokerRequestError::InvalidRequest);
+        }
+        let presented = match Presented::of_for(&request.headers, SwapCarrier::Standard) {
+            Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
+            Presented::Conflict => return Ok(credential_conflict_response()),
+            Presented::Foreign => None,
+            Presented::Placeholder(placeholder) => Some(placeholder),
+        };
+        let validated = self
+            .zai_adapter
+            .validate_request(
+                host.as_str(),
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                request.headers,
+                request.body,
+            )
+            .map_err(map_adapter_error)?;
+        let Some(presented) = presented else {
+            return self.forward_zai(validated).await;
+        };
+        if self.placeholders.known_foreign(&request.slot, &presented) {
+            return self.forward_zai(validated).await;
+        }
+        let operation = BrokerOperationId::parse(crate::zai::OPERATION)
+            .map_err(|_| BrokerRequestError::InvalidRequest)?;
+        let lease = self
+            .leases
+            .lease_operation(
+                request.request_id,
+                request.slot.clone(),
+                operation.clone(),
+                request.route.clone(),
+            )
+            .await
+            .map_err(map_lease_error)?;
+        validate_http_lease_coordinates(&lease, &request.slot, &operation, &request.route)?;
+        if lease.placeholder_failed() {
+            drop(lease);
+            return Err(BrokerRequestError::AuthorityUnavailable);
+        }
+        self.placeholders
+            .remember(&request.slot, lease.placeholder());
+        if !lease
+            .placeholder()
+            .is_some_and(|ours| ours.ct_eq(&presented))
+        {
+            drop(lease);
+            return self.forward_zai(validated).await;
+        }
+        self.serve_zai(lease, validated).await
+    }
+
+    async fn serve_zai(
+        &self,
+        lease: P::Lease,
+        validated: ValidatedZaiRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        let prepared = self
+            .zai_adapter
+            .prepare_validated(lease, validated)
+            .map_err(map_adapter_error)?;
+        let (method, target, headers, body, policy) = prepared.into_parts();
+        let response = timing::timed(
+            Phase::Provider,
+            self.upstream.execute(BrokerUpstreamRequest {
+                method,
+                target,
+                headers,
+                body,
+                body_stream: None,
+                pinned: None,
+            }),
+        )
+        .await
+        .map_err(map_upstream_error)?;
+        let (status, headers, body) = response.into_parts();
+        if status.is_informational() {
+            return Err(BrokerRequestError::UpstreamFailed);
+        }
+        let (headers, redactor) = policy.begin(&headers).map_err(map_adapter_error)?;
+        Ok(BrokerHttpResponse::new(
+            status,
+            headers,
+            Box::pin(BrokerRedactedBody {
+                upstream: body,
+                redactor: Some(ProviderStreamingResponse::Zai(redactor)),
+                finished: false,
+            }),
+        ))
+    }
+
+    async fn forward_zai(
+        &self,
+        validated: ValidatedZaiRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        let (method, target, headers, body) =
+            validated.into_forwarded().map_err(map_adapter_error)?;
+        self.forward(
+            method,
+            target,
+            &headers,
+            body,
+            None,
+            crate::zai::MAX_RESPONSE_BYTES,
         )
         .await
     }

@@ -3,10 +3,14 @@ ampcode.com
 api.anthropic.com
 api.blooio.com
 api.github.com
+api.kimi.com
 api.linqapp.com
+api.moonshot.ai
+api.moonshot.cn
 api.notion.com
 api.openai.com
 api.sendblue.com
+api.z.ai
 auth.openai.com
 chatgpt.com
 cloudcode-pa.googleapis.com
@@ -16,6 +20,7 @@ generativelanguage.googleapis.com
 github.com
 gmail.googleapis.com
 oauth2.googleapis.com
+open.bigmodel.cn
 platform.claude.com
 sheets.googleapis.com
 slack.com

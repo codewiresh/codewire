@@ -39,11 +39,12 @@ use std::task::{Context, Poll};
 use axum::body::Body;
 use bytes::Bytes;
 use codewire_access::{
-    AMP_API_HOST, ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, BLOOIO_API_HOST, CHATGPT_HOST,
-    CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, GEMINI_API_HOST, GITHUB_HOSTS, GMAIL_API_HOST,
-    GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, LINQ_API_HOST, MANAGED_ANTHROPIC_API_PREFIX,
-    MANAGED_ANTHROPIC_OAUTH_PREFIX, ManagedCredentialClients, NOTION_API_HOST, OPENAI_API_HOST,
-    Refusal, SENDBLUE_API_HOST, SLACK_API_HOST, Unforwarded, UpstreamFailure, one_label_under,
+    AMP_API_HOST, ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, BIGMODEL_API_HOST, BLOOIO_API_HOST,
+    CHATGPT_HOST, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, GEMINI_API_HOST, GITHUB_HOSTS,
+    GMAIL_API_HOST, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, KIMI_API_HOST, KIMI_CN_API_HOST,
+    KIMI_CODING_HOST, LINQ_API_HOST, MANAGED_ANTHROPIC_API_PREFIX, MANAGED_ANTHROPIC_OAUTH_PREFIX,
+    ManagedCredentialClients, NOTION_API_HOST, OPENAI_API_HOST, Refusal, SENDBLUE_API_HOST,
+    SLACK_API_HOST, Unforwarded, UpstreamFailure, ZAI_API_HOST, one_label_under,
 };
 use codewire_credential_bridge::{
     BoundSecretRoute, CredentialBridge, FrontDoorRequestId, MANAGED_GITHUB_GIT_PREFIX,
@@ -336,7 +337,18 @@ impl RouteTable {
             .into_iter()
             .flatten();
         let gemini = gemini
-            .then(|| [GEMINI_API_HOST, AMP_API_HOST].map(HostRoute::by_host))
+            .then(|| {
+                [
+                    GEMINI_API_HOST,
+                    AMP_API_HOST,
+                    KIMI_API_HOST,
+                    KIMI_CODING_HOST,
+                    KIMI_CN_API_HOST,
+                    ZAI_API_HOST,
+                    BIGMODEL_API_HOST,
+                ]
+                .map(HostRoute::by_host)
+            })
             .into_iter()
             .flatten();
         let antigravity = antigravity

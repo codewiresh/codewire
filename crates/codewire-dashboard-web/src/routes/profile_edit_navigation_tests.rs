@@ -173,6 +173,8 @@ async fn post_edit(origin: &str, confirmed: Option<&str>) -> reqwest::Response {
         ("messaging", ""),
         ("notion", ""),
         ("amp", ""),
+        ("kimi", ""),
+        ("zai", ""),
         ("registries_present", "1"),
     ];
     if let Some(ids) = confirmed {

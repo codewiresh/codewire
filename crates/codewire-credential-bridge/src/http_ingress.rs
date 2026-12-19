@@ -12,9 +12,10 @@ use std::net::Ipv6Addr;
 use axum::http::{HeaderMap, Method, Uri, header::HOST, uri::Authority};
 use codewire_access::{
     AMP_API_HOST, ANTIGRAVITY_DAILY_HOST, ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_PROD_HOST,
-    ANTIGRAVITY_USERINFO_HOST, BLOOIO_API_HOST, GEMINI_API_HOST, GMAIL_API_HOST,
-    GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, LINQ_API_HOST, NOTION_API_HOST, Refusal,
-    SENDBLUE_API_HOST, SLACK_API_HOST, Unforwarded,
+    ANTIGRAVITY_USERINFO_HOST, BIGMODEL_API_HOST, BLOOIO_API_HOST, GEMINI_API_HOST, GMAIL_API_HOST,
+    GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, KIMI_API_HOST, KIMI_CN_API_HOST,
+    KIMI_CODING_HOST, LINQ_API_HOST, NOTION_API_HOST, Refusal, SENDBLUE_API_HOST, SLACK_API_HOST,
+    Unforwarded, ZAI_API_HOST,
 };
 
 pub use codewire_access::{
@@ -176,6 +177,8 @@ pub fn intercepted_host_route(host: &str) -> Option<(&'static str, &'static str)
         SENDBLUE_API_HOST => Some(("messaging", "sendblue-api")),
         NOTION_API_HOST => Some(("notion", "notion-api")),
         AMP_API_HOST => Some(("amp", "amp-api")),
+        KIMI_API_HOST | KIMI_CODING_HOST | KIMI_CN_API_HOST => Some(("kimi", "kimi-api")),
+        ZAI_API_HOST | BIGMODEL_API_HOST => Some(("zai", "zai-api")),
         _ => None,
     }
 }

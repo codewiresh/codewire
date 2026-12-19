@@ -453,6 +453,8 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
     ["claude", "add-claude-subscription-token", "Connect Claude (token)"],
     ["gemini", "add-gemini-api-key", "Add Gemini API key"],
     ["amp", "add-amp-api-key", "Add Amp API key"],
+    ["kimi", "add-kimi-api-key", "Add Kimi API key"],
+    ["zai", "add-zai-api-key", "Add Z.ai / GLM API key"],
     ["openai", "add-openai-api-key", "Add OpenAI API key"],
     ["anthropic", "add-anthropic-api-key", "Add Anthropic API key"],
     ["ssh", "add-ssh", "Add SSH key"],
@@ -504,7 +506,7 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
     await button(page, "Create profile").click();
     const profile = dialog(page, "Create profile");
     await expect(profile.getByLabel("Profile name", { exact: true })).toBeFocused();
-    for (const provider of ["Codex", "OpenAI API", "Anthropic", "Antigravity", "Gemini", "Amp", "SSH"]) {
+    for (const provider of ["Codex", "OpenAI API", "Anthropic", "Antigravity", "Gemini", "Amp", "Kimi", "Z.ai / GLM", "SSH"]) {
       await expect(profile.getByLabel(provider, { exact: true })).toBeVisible();
     }
     // GitHub is one account-level connection included in every profile, not a

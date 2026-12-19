@@ -18,7 +18,7 @@ use std::fmt;
 use crate::{AccessError, CapabilitySlot, CredentialPlaceholder};
 
 /// The slots whose placeholders a Sandbox projects, in wire order.
-pub const PROJECTED_PLACEHOLDER_SLOTS: [&str; 9] = [
+pub const PROJECTED_PLACEHOLDER_SLOTS: [&str; 11] = [
     "anthropic",
     "github",
     "gemini",
@@ -28,6 +28,8 @@ pub const PROJECTED_PLACEHOLDER_SLOTS: [&str; 9] = [
     "notion",
     "openai",
     "amp",
+    "kimi",
+    "zai",
 ];
 
 /// One intercepted epoch's projected placeholders, at most one per slot of
@@ -43,6 +45,8 @@ pub struct ProjectedPlaceholders {
     notion: Option<CredentialPlaceholder>,
     openai: Option<CredentialPlaceholder>,
     amp: Option<CredentialPlaceholder>,
+    kimi: Option<CredentialPlaceholder>,
+    zai: Option<CredentialPlaceholder>,
 }
 
 impl ProjectedPlaceholders {
@@ -75,6 +79,10 @@ impl ProjectedPlaceholders {
                 &mut set.openai
             } else if slot == CapabilitySlot::amp().as_str() {
                 &mut set.amp
+            } else if slot == CapabilitySlot::kimi().as_str() {
+                &mut set.kimi
+            } else if slot == CapabilitySlot::zai().as_str() {
+                &mut set.zai
             } else {
                 return Err(invalid);
             };
@@ -201,6 +209,28 @@ impl ProjectedPlaceholders {
         self.amp.as_ref()
     }
 
+    /// The `kimi` slot's placeholder, projected as `MOONSHOT_API_KEY` and
+    /// `KIMI_API_KEY` behind the front door.
+    pub fn with_kimi(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.kimi = Some(placeholder);
+        self
+    }
+
+    pub fn kimi(&self) -> Option<&CredentialPlaceholder> {
+        self.kimi.as_ref()
+    }
+
+    /// The `zai` slot's placeholder, projected as `ZAI_API_KEY` and
+    /// `ZHIPU_API_KEY` behind the front door.
+    pub fn with_zai(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.zai = Some(placeholder);
+        self
+    }
+
+    pub fn zai(&self) -> Option<&CredentialPlaceholder> {
+        self.zai.as_ref()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.anthropic.is_none()
             && self.github.is_none()
@@ -211,6 +241,8 @@ impl ProjectedPlaceholders {
             && self.notion.is_none()
             && self.openai.is_none()
             && self.amp.is_none()
+            && self.kimi.is_none()
+            && self.zai.is_none()
     }
 
     /// Each `(slot, placeholder)`, in wire order.
@@ -225,6 +257,8 @@ impl ProjectedPlaceholders {
             notion,
             openai,
             amp,
+            kimi,
+            zai,
         ] = PROJECTED_PLACEHOLDER_SLOTS;
         self.anthropic
             .iter()
@@ -265,6 +299,8 @@ impl ProjectedPlaceholders {
                     .map(move |placeholder| (openai, placeholder)),
             )
             .chain(self.amp.iter().map(move |placeholder| (amp, placeholder)))
+            .chain(self.kimi.iter().map(move |placeholder| (kimi, placeholder)))
+            .chain(self.zai.iter().map(move |placeholder| (zai, placeholder)))
     }
 
     /// The admission header's one value; [`Self::from_header`] reads it back.
@@ -286,6 +322,9 @@ impl ProjectedPlaceholders {
             & same(&self.messaging, &other.messaging)
             & same(&self.notion, &other.notion)
             & same(&self.openai, &other.openai)
+            & same(&self.amp, &other.amp)
+            & same(&self.kimi, &other.kimi)
+            & same(&self.zai, &other.zai)
     }
 }
 

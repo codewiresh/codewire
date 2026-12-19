@@ -183,6 +183,13 @@ where
             ("gemini", Some(RouteHost::GeminiApi)) => self.execute_gemini_swap(request).await,
             ("amp", Some(RouteHost::AmpApi)) => self.execute_amp_swap(request).await,
             (
+                "kimi",
+                Some(host @ (RouteHost::KimiApi | RouteHost::KimiCoding | RouteHost::KimiCnApi)),
+            ) => self.execute_kimi_swap(host, request).await,
+            ("zai", Some(host @ (RouteHost::ZaiApi | RouteHost::BigModelApi))) => {
+                self.execute_zai_swap(host, request).await
+            }
+            (
                 "gmail",
                 Some(
                     host @ (RouteHost::GmailApi
@@ -253,7 +260,11 @@ pub(super) fn intercepted(
                 && request.capability_slot != "notion"
                 && request.route != crate::notion::ROUTE
                 && request.capability_slot != "amp"
-                && request.route != crate::amp::ROUTE =>
+                && request.route != crate::amp::ROUTE
+                && request.capability_slot != "kimi"
+                && request.route != crate::kimi::ROUTE
+                && request.capability_slot != "zai"
+                && request.route != crate::zai::ROUTE =>
         {
             Ok((None, None))
         }

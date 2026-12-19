@@ -58,6 +58,8 @@ pub(in crate::routes) async fn create_profile_action(
         form.anthropic,
         form.gemini,
         form.amp,
+        form.kimi,
+        form.zai,
         form.antigravity,
         form.gmail,
         form.slack,
@@ -101,6 +103,8 @@ pub(in crate::routes) async fn update_profile_action(
     let retained_anthropic = form.anthropic.clone();
     let retained_gemini = form.gemini.clone();
     let retained_amp = form.amp.clone();
+    let retained_kimi = form.kimi.clone();
+    let retained_zai = form.zai.clone();
     let retained_antigravity = form.antigravity.clone();
     let retained_ssh = form.ssh.clone();
     let retained_registries = form.registries.clone();
@@ -110,6 +114,14 @@ pub(in crate::routes) async fn update_profile_action(
         None => (String::new(), true),
     };
     let (explicit_amp, preserve_amp) = match form.amp {
+        Some(value) => (value, false),
+        None => (String::new(), true),
+    };
+    let (explicit_kimi, preserve_kimi) = match form.kimi {
+        Some(value) => (value, false),
+        None => (String::new(), true),
+    };
+    let (explicit_zai, preserve_zai) = match form.zai {
         Some(value) => (value, false),
         None => (String::new(), true),
     };
@@ -142,6 +154,8 @@ pub(in crate::routes) async fn update_profile_action(
         form.anthropic,
         explicit_gemini,
         explicit_amp,
+        explicit_kimi,
+        explicit_zai,
         explicit_antigravity,
         explicit_gmail,
         explicit_slack,
@@ -155,6 +169,8 @@ pub(in crate::routes) async fn update_profile_action(
     };
     if preserve_gemini
         || preserve_amp
+        || preserve_kimi
+        || preserve_zai
         || preserve_antigravity
         || preserve_gmail
         || preserve_slack
@@ -179,6 +195,13 @@ pub(in crate::routes) async fn update_profile_action(
             return page_error_redirect("profile-invalid", &dialog, &query, &headers);
         }
         if preserve_amp && append_preserved_slot(&existing, "amp", &mut profile_entries).is_err() {
+            return page_error_redirect("profile-invalid", &dialog, &query, &headers);
+        }
+        if preserve_kimi && append_preserved_slot(&existing, "kimi", &mut profile_entries).is_err()
+        {
+            return page_error_redirect("profile-invalid", &dialog, &query, &headers);
+        }
+        if preserve_zai && append_preserved_slot(&existing, "zai", &mut profile_entries).is_err() {
             return page_error_redirect("profile-invalid", &dialog, &query, &headers);
         }
         if preserve_antigravity
@@ -233,6 +256,8 @@ pub(in crate::routes) async fn update_profile_action(
                 anthropic: retained_anthropic,
                 gemini: retained_gemini,
                 amp: retained_amp,
+                kimi: retained_kimi,
+                zai: retained_zai,
                 antigravity: retained_antigravity,
                 ssh: retained_ssh,
                 registries: retained_registries,
@@ -327,6 +352,8 @@ pub(super) fn entries(
     anthropic: String,
     gemini: String,
     amp: String,
+    kimi: String,
+    zai: String,
     antigravity: String,
     gmail: String,
     slack: String,
@@ -342,6 +369,8 @@ pub(super) fn entries(
         ("anthropic", anthropic),
         ("gemini", gemini),
         ("amp", amp),
+        ("kimi", kimi),
+        ("zai", zai),
         ("antigravity", antigravity),
         ("gmail", gmail),
         ("slack", slack),
@@ -406,6 +435,8 @@ fn parse_profile_create_submission(body: &[u8]) -> Result<CredentialProfileCreat
     let mut anthropic = String::new();
     let mut gemini = String::new();
     let mut amp = String::new();
+    let mut kimi = String::new();
+    let mut zai = String::new();
     let mut antigravity = String::new();
     let mut gmail = String::new();
     let mut slack = String::new();
@@ -424,6 +455,8 @@ fn parse_profile_create_submission(body: &[u8]) -> Result<CredentialProfileCreat
             "anthropic" => anthropic = value,
             "gemini" => gemini = value,
             "amp" => amp = value,
+            "kimi" => kimi = value,
+            "zai" => zai = value,
             "antigravity" => antigravity = value,
             "gmail" => gmail = value,
             "slack" => slack = value,
@@ -443,6 +476,8 @@ fn parse_profile_create_submission(body: &[u8]) -> Result<CredentialProfileCreat
         anthropic,
         gemini,
         amp,
+        kimi,
+        zai,
         antigravity,
         gmail,
         slack,
@@ -463,6 +498,8 @@ fn parse_profile_update_submission(body: &[u8]) -> Result<CredentialProfileUpdat
     let mut anthropic = String::new();
     let mut gemini = None;
     let mut amp = None;
+    let mut kimi = None;
+    let mut zai = None;
     let mut antigravity = None;
     let mut gmail = None;
     let mut slack = None;
@@ -487,6 +524,8 @@ fn parse_profile_update_submission(body: &[u8]) -> Result<CredentialProfileUpdat
             "anthropic" => anthropic = value,
             "gemini" => gemini = Some(value),
             "amp" => amp = Some(value),
+            "kimi" => kimi = Some(value),
+            "zai" => zai = Some(value),
             "antigravity" => antigravity = Some(value),
             "gmail" => gmail = Some(value),
             "slack" => slack = Some(value),
@@ -520,6 +559,8 @@ fn parse_profile_update_submission(body: &[u8]) -> Result<CredentialProfileUpdat
         anthropic,
         gemini,
         amp,
+        kimi,
+        zai,
         antigravity,
         gmail,
         slack,

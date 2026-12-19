@@ -228,6 +228,8 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
             messaging,
             notion,
             amp,
+            kimi,
+            zai,
         } = projected_grants(&available, github_bound);
         let mut projected = ProjectedPlaceholders::default();
         if let Some(grant) = anthropic {
@@ -264,6 +266,12 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
         }
         if let Some(grant) = amp {
             projected = projected.with_amp(self.projected_placeholder(placeholders, grant).await?);
+        }
+        if let Some(grant) = kimi {
+            projected = projected.with_kimi(self.projected_placeholder(placeholders, grant).await?);
+        }
+        if let Some(grant) = zai {
+            projected = projected.with_zai(self.projected_placeholder(placeholders, grant).await?);
         }
         Ok(projected)
     }
@@ -313,6 +321,10 @@ struct ProjectedGrants<'a> {
     notion: Option<&'a DerivedGrant>,
     /// The `amp` slot's, projected as `AMP_API_KEY`.
     amp: Option<&'a DerivedGrant>,
+    /// The `kimi` slot's, projected as `MOONSHOT_API_KEY` and `KIMI_API_KEY`.
+    kimi: Option<&'a DerivedGrant>,
+    /// The `zai` slot's, projected as `ZAI_API_KEY` and `ZHIPU_API_KEY`.
+    zai: Option<&'a DerivedGrant>,
 }
 
 /// The projected slots' grants among `available`; `github_bound` says
@@ -336,6 +348,8 @@ fn projected_grants(available: &AvailableGrants, github_bound: bool) -> Projecte
         messaging: granted(CapabilitySlot::messaging()),
         notion: granted(CapabilitySlot::notion()),
         amp: granted(CapabilitySlot::amp()),
+        kimi: granted(CapabilitySlot::kimi()),
+        zai: granted(CapabilitySlot::zai()),
     }
 }
 

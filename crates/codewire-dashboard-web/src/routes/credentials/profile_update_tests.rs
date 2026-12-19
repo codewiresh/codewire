@@ -204,6 +204,8 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         String::new(),
         String::new(),
+        String::new(),
+        String::new(),
         Vec::new(),
     )
     .unwrap();
@@ -215,6 +217,8 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         String::new(),
         id.into(),
+        String::new(),
+        String::new(),
         String::new(),
         String::new(),
         String::new(),
@@ -240,13 +244,57 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         String::new(),
         String::new(),
+        String::new(),
+        String::new(),
         Vec::new(),
     )
     .unwrap();
     assert_eq!(amp_entries.len(), 1);
     assert_eq!(amp_entries[0].capability_slot, "amp");
     assert_eq!(amp_entries[0].credential_id, id);
+    let kimi_entries = entries(
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        id.into(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(kimi_entries.len(), 1);
+    assert_eq!(kimi_entries[0].capability_slot, "kimi");
+    assert_eq!(kimi_entries[0].credential_id, id);
+    let zai_entries = entries(
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        id.into(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(zai_entries.len(), 1);
+    assert_eq!(zai_entries[0].capability_slot, "zai");
+    assert_eq!(zai_entries[0].credential_id, id);
     let antigravity_entries = entries(
+        String::new(),
+        String::new(),
         String::new(),
         String::new(),
         String::new(),
@@ -276,6 +324,8 @@ fn entries_are_closed_and_use_exact_credential_ids() {
         String::new(),
         String::new(),
         String::new(),
+        String::new(),
+        String::new(),
         vec![id.into()],
     )
     .unwrap();
@@ -285,6 +335,8 @@ fn entries_are_closed_and_use_exact_credential_ids() {
     assert!(
         entries(
             "not-an-id".into(),
+            String::new(),
+            String::new(),
             String::new(),
             String::new(),
             String::new(),
@@ -317,6 +369,8 @@ async fn registry_checkboxes_attach_preserve_and_detach_bound_entries() {
             ("codex", CODEX_ID),
             ("gemini", ""),
             ("amp", ""),
+            ("kimi", ""),
+            ("zai", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),
@@ -337,6 +391,8 @@ async fn registry_checkboxes_attach_preserve_and_detach_bound_entries() {
             ("codex", CODEX_ID),
             ("gemini", ""),
             ("amp", ""),
+            ("kimi", ""),
+            ("zai", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),
@@ -354,6 +410,8 @@ async fn registry_checkboxes_attach_preserve_and_detach_bound_entries() {
             ("codex", CODEX_ID),
             ("gemini", ""),
             ("amp", ""),
+            ("kimi", ""),
+            ("zai", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),
@@ -433,6 +491,8 @@ async fn omitting_gemini_field_preserves_existing_binding_while_empty_string_cle
             ("anthropic", ""),
             ("gemini", ""),
             ("amp", ""),
+            ("kimi", ""),
+            ("zai", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),
@@ -512,6 +572,8 @@ fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
             anthropic: String::new(),
             gemini: String::new(),
             amp: String::new(),
+            kimi: String::new(),
+            zai: String::new(),
             antigravity: String::new(),
             gmail: String::new(),
             slack: String::new(),
@@ -532,6 +594,8 @@ fn a_refused_sign_in_edit_asks_and_lists_where_it_goes() {
         anthropic: SIGN_IN.into(),
         gemini: Some(String::new()),
         amp: None,
+        kimi: None,
+        zai: None,
         antigravity: None,
         ssh: String::new(),
         registries: None,
@@ -686,6 +750,8 @@ async fn bound_token_checkboxes_coexist_with_registries_and_detach_cleanly() {
             ("codex", CODEX_ID),
             ("gemini", ""),
             ("amp", ""),
+            ("kimi", ""),
+            ("zai", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),
@@ -709,6 +775,8 @@ async fn bound_token_checkboxes_coexist_with_registries_and_detach_cleanly() {
             ("codex", CODEX_ID),
             ("gemini", ""),
             ("amp", ""),
+            ("kimi", ""),
+            ("zai", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),
@@ -729,6 +797,8 @@ async fn bound_token_checkboxes_coexist_with_registries_and_detach_cleanly() {
             ("codex", CODEX_ID),
             ("gemini", ""),
             ("amp", ""),
+            ("kimi", ""),
+            ("zai", ""),
             ("antigravity", ""),
             ("gmail", ""),
             ("slack", ""),

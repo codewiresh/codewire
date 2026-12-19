@@ -99,7 +99,9 @@ impl Agent {
             | ManagedCredentialClient::Slack
             | ManagedCredentialClient::Messaging
             | ManagedCredentialClient::Notion
-            | ManagedCredentialClient::Amp => None,
+            | ManagedCredentialClient::Amp
+            | ManagedCredentialClient::Kimi
+            | ManagedCredentialClient::Zai => None,
         }
     }
 }

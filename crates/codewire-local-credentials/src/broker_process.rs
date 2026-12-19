@@ -312,6 +312,8 @@ mod tests {
             HttpProvider::AnthropicApiKey,
             HttpProvider::GeminiApiKey,
             HttpProvider::AmpApiKey,
+            HttpProvider::KimiApiKey,
+            HttpProvider::ZaiApiKey,
             HttpProvider::GitHubOAuth,
         ] {
             assert_eq!(HttpProvider::parse(provider.as_str()), Some(provider));

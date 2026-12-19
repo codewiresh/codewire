@@ -114,6 +114,29 @@ pub const MESSAGING_HOSTS: [&str; 3] = [LINQ_API_HOST, BLOOIO_API_HOST, SENDBLUE
 pub const NOTION_API_HOST: &str = "api.notion.com";
 /// Sourcegraph Amp API host (`ampcode.com`), front-door-only.
 pub const AMP_API_HOST: &str = "ampcode.com";
+/// Moonshot AI (Kimi) global Open Platform API host (`api.moonshot.ai`),
+/// front-door-only. Serves both OpenAI-compatible (`/v1/...`) and
+/// Anthropic-compatible (`/anthropic/...`) endpoints.
+pub const KIMI_API_HOST: &str = "api.moonshot.ai";
+/// Moonshot AI Kimi Code API host (`api.kimi.com`), front-door-only.
+pub const KIMI_CODING_HOST: &str = "api.kimi.com";
+/// Moonshot AI (Kimi) China-mainland Open Platform API host
+/// (`api.moonshot.cn`), front-door-only.
+pub const KIMI_CN_API_HOST: &str = "api.moonshot.cn";
+/// Official Moonshot AI (Kimi) API hosts served when the `kimi` slot is
+/// selected.
+pub const KIMI_HOSTS: [&str; 3] = [KIMI_API_HOST, KIMI_CODING_HOST, KIMI_CN_API_HOST];
+/// Z.ai (Zhipu AI / GLM) global API host (`api.z.ai`), front-door-only.
+/// Serves general (`/api/paas/v4/...`), Coding Plan
+/// (`/api/coding/paas/v4/...`), and Anthropic-compatible
+/// (`/api/anthropic/...`) endpoints.
+pub const ZAI_API_HOST: &str = "api.z.ai";
+/// Zhipu AI / BigModel China-mainland API host (`open.bigmodel.cn`),
+/// front-door-only.
+pub const BIGMODEL_API_HOST: &str = "open.bigmodel.cn";
+/// Official Z.ai / Zhipu AI (GLM) API hosts served when the `zai` slot is
+/// selected.
+pub const ZAI_HOSTS: [&str; 2] = [ZAI_API_HOST, BIGMODEL_API_HOST];
 /// Whether GitHub's hosts are served at all. On: a placeholder sent outside
 /// GitHub's route is refused on that route (#5087, #5149), and both
 /// placements deliver the `github` slot's placeholder and trust (#4001). A
@@ -230,6 +253,12 @@ pub fn front_door_hosts(clients: ManagedCredentialClients) -> Vec<FrontDoorHost>
     if clients.contains(ManagedCredentialClient::Amp) {
         hosts.push(exact(AMP_API_HOST));
     }
+    if clients.contains(ManagedCredentialClient::Kimi) {
+        hosts.extend(KIMI_HOSTS.map(exact));
+    }
+    if clients.contains(ManagedCredentialClient::Zai) {
+        hosts.extend(ZAI_HOSTS.map(exact));
+    }
     hosts
 }
 
@@ -291,6 +320,20 @@ pub fn binds_amp(clients: ManagedCredentialClients) -> bool {
         .any(|host| host.host == AMP_API_HOST)
 }
 
+/// Whether the front door serves Kimi's (Moonshot AI) API hosts for `clients`.
+pub fn binds_kimi(clients: ManagedCredentialClients) -> bool {
+    front_door_hosts(clients)
+        .iter()
+        .any(|host| KIMI_HOSTS.contains(&host.host))
+}
+
+/// Whether the front door serves Z.ai / GLM's API hosts for `clients`.
+pub fn binds_zai(clients: ManagedCredentialClients) -> bool {
+    front_door_hosts(clients)
+        .iter()
+        .any(|host| ZAI_HOSTS.contains(&host.host))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +366,8 @@ mod tests {
             "messaging",
             "notion",
             "amp",
+            "kimi",
+            "zai",
         ];
         let mut selections = Vec::new();
         for bits in 0..(1_u16 << slots.len()) {
@@ -388,6 +433,12 @@ mod tests {
         assert_eq!(front_door_hosts(clients(&["amp"])), [exact(AMP_API_HOST)]);
         assert!(binds_amp(clients(&["amp"])));
         assert!(!binds_amp(clients(&["openai"])));
+        assert_eq!(front_door_hosts(clients(&["kimi"])), KIMI_HOSTS.map(exact));
+        assert!(binds_kimi(clients(&["kimi"])));
+        assert!(!binds_kimi(clients(&["openai"])));
+        assert_eq!(front_door_hosts(clients(&["zai"])), ZAI_HOSTS.map(exact));
+        assert!(binds_zai(clients(&["zai"])));
+        assert!(!binds_zai(clients(&["openai"])));
         assert_eq!(
             front_door_hosts(clients(&["antigravity"])),
             ANTIGRAVITY_HOSTS.map(exact)

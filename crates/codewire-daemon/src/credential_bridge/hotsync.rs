@@ -379,6 +379,20 @@ pub(crate) fn apply_epoch_interception(
     }) {
         interception = interception.with_amp(amp.clone());
     }
+    if let Some(kimi) = placeholders.kimi().or_else(|| {
+        (local && clients.contains(ManagedCredentialClient::Kimi))
+            .then(|| base.kimi())
+            .flatten()
+    }) {
+        interception = interception.with_kimi(kimi.clone());
+    }
+    if let Some(zai) = placeholders.zai().or_else(|| {
+        (local && clients.contains(ManagedCredentialClient::Zai))
+            .then(|| base.zai())
+            .flatten()
+    }) {
+        interception = interception.with_zai(zai.clone());
+    }
     Some(interception)
 }
 

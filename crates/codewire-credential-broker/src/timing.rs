@@ -382,6 +382,8 @@ pub(crate) fn slot_label(slot: &str) -> &'static str {
         "messaging" => "messaging",
         "notion" => "notion",
         "amp" => "amp",
+        "kimi" => "kimi",
+        "zai" => "zai",
         _ => "invalid",
     }
 }
@@ -404,6 +406,8 @@ pub(crate) fn route_label(route: &str) -> &'static str {
         "sendblue-api" => "sendblue-api",
         "notion-api" => "notion-api",
         "amp-api" => "amp-api",
+        "kimi-api" => "kimi-api",
+        "zai-api" => "zai-api",
         _ => "invalid",
     }
 }

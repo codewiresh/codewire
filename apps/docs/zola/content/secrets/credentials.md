@@ -1,7 +1,7 @@
 ---
 title: Credentials
 description: Connect Codex, Claude, OpenAI, Anthropic, GitHub, and SSH keys outside your VM, then bundle them into a profile.
-updated: 2026-12-17
+updated: 2026-12-19
 weight: 1
 aliases: ["/guides/credentials"]
 ---
@@ -34,13 +34,13 @@ Every `cw credentials` command names its store before the subcommand: `--cloud` 
 | **Claude (sign-in)** | `cw credentials --cloud connect claude --name NAME` | Full Pro/Max/Team/Enterprise plan + `/usage` support. |
 | **Claude (setup token)** | `claude setup-token` then `cw credentials --cloud connect claude-token --name NAME` | 1-year token; no `/usage` display. |
 | **Antigravity (Google sign-in)** | `cw credentials --cloud connect antigravity --name NAME` | For managed and interactive `agy`. |
-| **OpenAI / Anthropic / Gemini / Amp API key** | `printf '%s' "$API_KEY" \| cw credentials --cloud add openai\|anthropic\|gemini\|amp --name NAME` | Rotate anytime with `cw credentials --cloud rotate NAME`. |
+| **OpenAI / Anthropic / Gemini / Amp / Kimi / Z.ai API key** | `printf '%s' "$API_KEY" \| cw credentials --cloud add openai\|anthropic\|gemini\|amp\|kimi\|zai --name NAME` | Rotate anytime with `cw credentials --cloud rotate NAME`. |
 | **SSH key** | `cw credentials --cloud generate ssh --name NAME` or `add ssh --name NAME --key-file PATH` | Exposed via `SSH_AUTH_SOCK`; private key never enters the VM. |
 | **GitHub** | `cw credentials --cloud connect github --name NAME` | Installs the Codewire GitHub App (**Only select repositories**); included in every profile automatically. |
 
 ## Build and attach a profile
 
-A profile has one slot per provider: `codex`, `openai`, `anthropic`, `antigravity`, `gemini`, `amp`, `ssh`. The first `set` creates the profile; updating a slot creates a new revision (existing environments keep the revision they selected).
+A profile has one slot per provider: `codex`, `openai`, `anthropic`, `antigravity`, `gemini`, `amp`, `kimi`, `zai`, `ssh`. The first `set` creates the profile; updating a slot creates a new revision (existing environments keep the revision they selected).
 
 ```sh
 cw credentials --cloud --profile work get

@@ -1,7 +1,7 @@
 ---
 title: Credential proxy
 description: How Codewire's credential proxy swaps per-environment placeholders on bound HTTPS hosts, redacts responses, and keeps real keys outside the VM.
-updated: 2026-12-17
+updated: 2026-12-19
 weight: 4
 ---
 
@@ -25,6 +25,8 @@ All stored credentials and secrets are write-only in `cw`. Stock CLIs (`claude`,
 | **Anthropic API key** | No | `ANTHROPIC_AUTH_TOKEN` (`sk-ant-oat01-cwp1_…`; `ANTHROPIC_API_KEY` unset) | `cw credentials --cloud add anthropic --name NAME` |
 | **GitHub** | No | `GH_TOKEN` (`cwp1_`) + Git HTTPS helper | `cw credentials --cloud connect github --name NAME` |
 | **OpenAI / Gemini / Amp API key** | No | `OPENAI_API_KEY` / `GEMINI_API_KEY` / `AMP_API_KEY` (`cwp1_…`) | `cw credentials --cloud add openai\|gemini\|amp --name NAME` |
+| **Kimi (Moonshot AI) API key** | No | `MOONSHOT_API_KEY` and `KIMI_API_KEY` (`cwp1_…`) | `cw credentials --cloud add kimi --name NAME` |
+| **Z.ai / GLM (Zhipu AI) API key** | No | `ZAI_API_KEY` and `ZHIPU_API_KEY` (`cwp1_…`) | `cw credentials --cloud add zai --name NAME` |
 | **SSH key** | No | `SSH_AUTH_SOCK` (signatures only) | `cw credentials --cloud generate ssh --name NAME` |
 | **Host-bound app secret** | No | `<prefix>cwp1_` under its key name | `cw secrets --cloud --project NAME set KEY --host HOST` |
 | **Plain app secret** | **Yes** | Real value under its key name | `cw secrets --cloud --project NAME set KEY` |
@@ -37,7 +39,7 @@ Anthropic placeholders keep their form's provider prefix (`sk-ant-oat01-cwp1_…
 
 All three conditions must hold:
 
-1. **HTTPS (TCP 443) to a bound host** (e.g. `api.anthropic.com`, `api.openai.com`, `chatgpt.com`, `github.com`, `api.github.com`, `generativelanguage.googleapis.com`, `ampcode.com`, or your `--host` DNS name).
+1. **HTTPS (TCP 443) to a bound host** (e.g. `api.anthropic.com`, `api.openai.com`, `chatgpt.com`, `github.com`, `api.github.com`, `generativelanguage.googleapis.com`, `ampcode.com`, `api.moonshot.ai`, `api.kimi.com`, `api.moonshot.cn`, `api.z.ai`, `open.bigmodel.cn`, or your `--host` DNS name).
 2. **TLS SNI and HTTP `Host` match** in canonical lowercase (no deeper subdomains, trailing dots, or IDN look-alikes).
 3. **Exact per-environment placeholder in the expected auth header** (derived via HMAC-SHA256 outside the VM; worthless outside this environment).
 

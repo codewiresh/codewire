@@ -204,6 +204,22 @@ pub fn builtin_provider_catalog() -> ProviderCatalog {
             )]),
         },
         ProviderDefinition {
+            id: ProviderId::parse("kimi").expect("built-in Kimi provider ID"),
+            authentication_kinds: BTreeSet::from([CredentialAuthKind::ApiKey]),
+            capabilities: BTreeMap::from([(
+                CapabilitySlot::kimi(),
+                policy(&[CredentialAuthKind::ApiKey], &[("api", "kimi-api")]),
+            )]),
+        },
+        ProviderDefinition {
+            id: ProviderId::parse("zai").expect("built-in Z.ai provider ID"),
+            authentication_kinds: BTreeSet::from([CredentialAuthKind::ApiKey]),
+            capabilities: BTreeMap::from([(
+                CapabilitySlot::zai(),
+                policy(&[CredentialAuthKind::ApiKey], &[("api", "zai-api")]),
+            )]),
+        },
+        ProviderDefinition {
             id: ProviderId::parse("gmail").expect("built-in Gmail provider ID"),
             authentication_kinds: BTreeSet::from([CredentialAuthKind::OAuth]),
             capabilities: BTreeMap::from([(
@@ -367,6 +383,20 @@ mod tests {
                 Some(HttpProvider::AmpApiKey),
             ),
             ("amp", "amp", CredentialAuthKind::OAuth, None),
+            (
+                "kimi",
+                "kimi",
+                CredentialAuthKind::ApiKey,
+                Some(HttpProvider::KimiApiKey),
+            ),
+            ("kimi", "kimi", CredentialAuthKind::OAuth, None),
+            (
+                "zai",
+                "zai",
+                CredentialAuthKind::ApiKey,
+                Some(HttpProvider::ZaiApiKey),
+            ),
+            ("zai", "zai", CredentialAuthKind::OAuth, None),
             ("codex", "github", CredentialAuthKind::OAuth, None),
             ("other", "openai", CredentialAuthKind::ApiKey, None),
         ] {

@@ -1571,7 +1571,7 @@ class ScratchDiskBoundTest(unittest.TestCase):
             "         and target == 'aarch64-unknown-linux-musl')\n"
             "if target == 'aarch64-unknown-linux-musl':\n"
             "    payload = b'ARCH:aarch64-unknown-linux-musl\\n'\n"
-            "    payload += b'\\x00CWGUESTABI\\x00seed=16;cw_catalog=1;net=2\\x00\\n'\n"
+            "    payload += b'\\x00CWGUESTABI\\x00seed=17;cw_catalog=1;net=2\\x00\\n'\n"
             "    if drift:\n"
             "        payload += b'DRIFT\\n'\n"
             "    out_bin.write_bytes(payload)\n"

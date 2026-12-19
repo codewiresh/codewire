@@ -3,13 +3,15 @@
 
 /// The provider ids a credential name is unique within. A reference
 /// `PROVIDER/NAME` names a provider only when its prefix is one of these.
-pub const CREDENTIAL_NAME_PROVIDERS: [&str; 14] = [
+pub const CREDENTIAL_NAME_PROVIDERS: [&str; 16] = [
     "anthropic",
     "openai",
     "github",
     "ssh",
     "google",
     "amp",
+    "kimi",
+    "zai",
     "registry",
     "bound",
     "gmail",
@@ -100,7 +102,7 @@ mod tests {
     fn a_refusal_lists_every_provider_prefix() {
         assert_eq!(
             credential_name_provider_prefixes(),
-            "anthropic/, openai/, github/, ssh/, google/, amp/, registry/, bound/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/"
+            "anthropic/, openai/, github/, ssh/, google/, amp/, kimi/, zai/, registry/, bound/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/"
         );
     }
 }

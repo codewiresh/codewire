@@ -9,8 +9,8 @@ use crate::{
     AMP_API_HOST, ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST, BLOOIO_API_HOST,
     CHATGPT_HOST, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, CredentialAuthKind, GEMINI_API_HOST,
     GITHUB_HOSTS, GMAIL_API_HOST, GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST,
-    GOOGLE_SHEETS_API_HOST, HttpProvider, LINQ_API_HOST, NOTION_API_HOST, OPENAI_API_HOST,
-    SENDBLUE_API_HOST, SLACK_API_HOST,
+    GOOGLE_SHEETS_API_HOST, HttpProvider, KIMI_HOSTS, LINQ_API_HOST, NOTION_API_HOST,
+    OPENAI_API_HOST, SENDBLUE_API_HOST, SLACK_API_HOST, ZAI_HOSTS,
 };
 
 /// What choosing a type runs.
@@ -87,7 +87,7 @@ pub struct CredentialType {
 }
 
 /// Every type, in picker order.
-pub const CREDENTIAL_TYPES: [CredentialType; 18] = [
+pub const CREDENTIAL_TYPES: [CredentialType; 20] = [
     CredentialType {
         word: "codex",
         label: "Codex",
@@ -206,6 +206,36 @@ pub const CREDENTIAL_TYPES: [CredentialType; 18] = [
         agent: AgentHolds::Placeholder("AMP_API_KEY"),
         hosts: &[AMP_API_HOST],
         detail: "paste a key from ampcode.com",
+        how: "API key from stdin",
+    },
+    CredentialType {
+        word: "kimi",
+        label: "Kimi API key",
+        short: "Kimi",
+        provider: "kimi",
+        form: CredentialAuthKind::ApiKey,
+        slots: &["kimi"],
+        verb: CredentialVerb::Add,
+        flow: CredentialFlow::Paste,
+        http: Some(HttpProvider::KimiApiKey),
+        agent: AgentHolds::Placeholder("MOONSHOT_API_KEY"),
+        hosts: &KIMI_HOSTS,
+        detail: "paste a key from platform.moonshot.ai or kimi.com/code",
+        how: "API key from stdin",
+    },
+    CredentialType {
+        word: "zai",
+        label: "Z.ai / GLM API key",
+        short: "Z.ai",
+        provider: "zai",
+        form: CredentialAuthKind::ApiKey,
+        slots: &["zai"],
+        verb: CredentialVerb::Add,
+        flow: CredentialFlow::Paste,
+        http: Some(HttpProvider::ZaiApiKey),
+        agent: AgentHolds::Placeholder("ZAI_API_KEY"),
+        hosts: &ZAI_HOSTS,
+        detail: "paste a key from z.ai or open.bigmodel.cn",
         how: "API key from stdin",
     },
     CredentialType {

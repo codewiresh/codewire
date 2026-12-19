@@ -115,6 +115,14 @@ impl CapabilitySlot {
         Self::parse("amp").expect("canonical Amp capability slot")
     }
 
+    pub fn kimi() -> Self {
+        Self::parse("kimi").expect("canonical Kimi capability slot")
+    }
+
+    pub fn zai() -> Self {
+        Self::parse("zai").expect("canonical Z.ai capability slot")
+    }
+
     pub fn antigravity() -> Self {
         Self::parse("antigravity").expect("canonical Antigravity capability slot")
     }

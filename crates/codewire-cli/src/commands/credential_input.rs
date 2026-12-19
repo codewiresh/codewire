@@ -816,7 +816,7 @@ pub(super) fn add_kind(provider: &str) -> Option<AddKind> {
 /// every word some command takes, the hidden alias, and words none takes.
 /// The picker tests check each placement's acceptance over these (#5446).
 #[cfg(test)]
-pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 16] = [
+pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 18] = [
     "codex",
     "openai",
     "github",
@@ -830,13 +830,15 @@ pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 16] = [
     "mistral",
     "gemini",
     "amp",
+    "kimi",
+    "zai",
     "antigravity",
     "google",
     "unknown",
 ];
 
 /// How a credentials command names one credential.
-pub(super) const SELECTOR_HELP: &str = "Credential name, PROVIDER/NAME (anthropic, openai, github, ssh, google, amp, registry or bound), name:NAME or id:UUID";
+pub(super) const SELECTOR_HELP: &str = "Credential name, PROVIDER/NAME (anthropic, openai, github, ssh, google, amp, kimi, zai, registry or bound), name:NAME or id:UUID";
 
 /// Asks for the value of a credential of `kind` for `provider`, in plain
 /// words: what to paste and where to get it (#4715). The input is hidden.
@@ -866,6 +868,12 @@ pub(super) fn paste_prompt(provider: &str, kind: CredentialAuthKind) -> String {
         }
         ("amp", CredentialAuthKind::ApiKey) => {
             "Paste your Amp API key (from ampcode.com/settings)".to_owned()
+        }
+        ("kimi", CredentialAuthKind::ApiKey) => {
+            "Paste your Kimi API key (from platform.moonshot.ai or kimi.com/code)".to_owned()
+        }
+        ("zai", CredentialAuthKind::ApiKey) => {
+            "Paste your Z.ai / GLM API key (from z.ai or open.bigmodel.cn)".to_owned()
         }
         ("github", CredentialAuthKind::AccessToken) => {
             "Paste your GitHub access token (from github.com/settings/tokens)".to_owned()

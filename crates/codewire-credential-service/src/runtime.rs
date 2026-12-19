@@ -422,6 +422,8 @@ async fn run_connected(
         HttpProvider::AnthropicClaudeSignIn,
         HttpProvider::GeminiApiKey,
         HttpProvider::AmpApiKey,
+        HttpProvider::KimiApiKey,
+        HttpProvider::ZaiApiKey,
         HttpProvider::AntigravityOAuth,
         HttpProvider::GitHubOAuth,
     ]))

@@ -30,6 +30,7 @@ pub mod gmail;
 pub mod host_agent_smoke;
 #[cfg(test)]
 mod http_test_support;
+pub mod kimi;
 #[cfg(test)]
 mod lease_tests;
 pub mod messaging;
@@ -53,6 +54,7 @@ pub mod slack;
 pub mod ssh_agent;
 pub mod timing;
 mod transparent;
+pub mod zai;
 
 pub use antigravity_oauth::{
     AntigravityIssuedTokens, AntigravityOAuthImport, AntigravityOAuthMaterialError,

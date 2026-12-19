@@ -177,6 +177,8 @@ pub enum ManagedCredentialClient {
     Messaging,
     Notion,
     Amp,
+    Kimi,
+    Zai,
 }
 
 impl ManagedCredentialClient {
@@ -194,6 +196,8 @@ impl ManagedCredentialClient {
             Self::Messaging => 2048,
             Self::Notion => 4096,
             Self::Amp => 8192,
+            Self::Kimi => 16384,
+            Self::Zai => 32768,
         }
     }
 
@@ -235,6 +239,8 @@ impl ManagedCredentialClient {
             Self::Messaging => &["CODEWIRE_MESSAGING_TOKEN"],
             Self::Notion => &["CODEWIRE_NOTION_TOKEN"],
             Self::Amp => &["AMP_API_KEY"],
+            Self::Kimi => &["MOONSHOT_API_KEY", "KIMI_API_KEY"],
+            Self::Zai => &["ZAI_API_KEY", "ZHIPU_API_KEY"],
         }
     }
 }
@@ -290,8 +296,6 @@ const ANTHROPIC_SUBSCRIPTION_TOKEN_BIT: u16 = 32;
 /// The Anthropic client's sign-in form, under the same rule, and never with
 /// the subscription-token form.
 const ANTHROPIC_SIGN_IN_BIT: u16 = 64;
-/// Every bit a selection may set.
-const ALL_CLIENT_BITS: u16 = 0x3fff;
 
 mod binding_clients;
 mod v3_tables;
@@ -361,6 +365,8 @@ impl ManagedCredentialClients {
                 "messaging" => ManagedCredentialClient::Messaging.bit(),
                 "notion" => ManagedCredentialClient::Notion.bit(),
                 "amp" => ManagedCredentialClient::Amp.bit(),
+                "kimi" => ManagedCredentialClient::Kimi.bit(),
+                "zai" => ManagedCredentialClient::Zai.bit(),
                 _ => return Err(ProjectionError::InvalidManagedClientSelection),
             };
             if seen & bit != 0 {
@@ -429,9 +435,8 @@ impl ManagedCredentialClients {
     /// channel bits (`>= 0x0200`) use the fixed-width `v4:<4-hex>` bitset.
     pub fn encode(self) -> String {
         debug_assert!(
-            self.0 & !ALL_CLIENT_BITS == 0
-                && (!(self.anthropic_subscription_token() || self.anthropic_sign_in())
-                    || self.contains(ManagedCredentialClient::Anthropic))
+            (!(self.anthropic_subscription_token() || self.anthropic_sign_in())
+                || self.contains(ManagedCredentialClient::Anthropic))
                 && !(self.anthropic_subscription_token() && self.anthropic_sign_in())
         );
         if self.0 > 0x01ff {
@@ -491,7 +496,7 @@ impl ManagedCredentialClients {
             }
             let bits = u16::from_str_radix(hex, 16)
                 .map_err(|_| ProjectionError::InvalidManagedClientSelection)?;
-            if bits <= 0x01ff || bits & !ALL_CLIENT_BITS != 0 {
+            if bits <= 0x01ff {
                 return Err(ProjectionError::InvalidManagedClientSelection);
             }
             let selection = Self(bits);
@@ -603,6 +608,16 @@ impl ManagedCredentialClients {
         Self(self.0 & !ManagedCredentialClient::Amp.bit())
     }
 
+    /// This selection without the Kimi client.
+    pub fn without_kimi(self) -> Self {
+        Self(self.0 & !ManagedCredentialClient::Kimi.bit())
+    }
+
+    /// This selection without the Z.ai client.
+    pub fn without_zai(self) -> Self {
+        Self(self.0 & !ManagedCredentialClient::Zai.bit())
+    }
+
     /// Provider names owned only while their client is selected. Generic
     /// runtime and GitHub names remain their adapters' responsibility.
     pub fn reserved_environment_keys(self) -> BTreeSet<&'static str> {
@@ -619,6 +634,8 @@ impl ManagedCredentialClients {
             ManagedCredentialClient::Messaging,
             ManagedCredentialClient::Notion,
             ManagedCredentialClient::Amp,
+            ManagedCredentialClient::Kimi,
+            ManagedCredentialClient::Zai,
         ]
         .into_iter()
         .filter(|client| self.contains(*client))
@@ -897,6 +914,8 @@ pub struct Interception {
     messaging: Option<CredentialPlaceholder>,
     notion: Option<CredentialPlaceholder>,
     amp: Option<CredentialPlaceholder>,
+    kimi: Option<CredentialPlaceholder>,
+    zai: Option<CredentialPlaceholder>,
     hosted_ca_installed: bool,
     bound_env: Vec<BoundCredentialEnvEntry>,
     bound_git: Vec<BoundCredentialGitEntry>,
@@ -924,6 +943,8 @@ impl Interception {
             messaging: None,
             notion: None,
             amp: None,
+            kimi: None,
+            zai: None,
             hosted_ca_installed: false,
             bound_env: Vec::new(),
             bound_git: Vec::new(),
@@ -948,6 +969,8 @@ impl Interception {
             messaging: self.messaging.clone(),
             notion: self.notion.clone(),
             amp: self.amp.clone(),
+            kimi: self.kimi.clone(),
+            zai: self.zai.clone(),
             hosted_ca_installed: self.hosted_ca_installed,
             bound_env: self.bound_env.clone(),
             bound_git: self.bound_git.clone(),
@@ -1074,6 +1097,26 @@ impl Interception {
         self.amp.as_ref()
     }
 
+    /// The same interception with the `kimi` slot's placeholder.
+    pub fn with_kimi(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.kimi = Some(placeholder);
+        self
+    }
+
+    pub fn kimi(&self) -> Option<&CredentialPlaceholder> {
+        self.kimi.as_ref()
+    }
+
+    /// The same interception with the `zai` slot's placeholder.
+    pub fn with_zai(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.zai = Some(placeholder);
+        self
+    }
+
+    pub fn zai(&self) -> Option<&CredentialPlaceholder> {
+        self.zai.as_ref()
+    }
+
     /// A hosted daemon installed its egress CA before serving (#6072), so
     /// its launches name it. A local guest's PID 1 names its own.
     pub fn with_hosted_ca_installed(mut self) -> Self {
@@ -1100,6 +1143,8 @@ impl PartialEq for Interception {
             && same_placeholder(self.messaging(), other.messaging())
             && same_placeholder(self.notion(), other.notion())
             && same_placeholder(self.amp(), other.amp())
+            && same_placeholder(self.kimi(), other.kimi())
+            && same_placeholder(self.zai(), other.zai())
     }
 }
 
@@ -1171,6 +1216,30 @@ impl ManagedCredentialClients {
                 ManagedCredentialClient::Amp,
                 "AMP_API_KEY",
                 interception.amp(),
+            )
+            .intercepted_channel(
+                self,
+                ManagedCredentialClient::Kimi,
+                "MOONSHOT_API_KEY",
+                interception.kimi(),
+            )
+            .intercepted_channel(
+                self,
+                ManagedCredentialClient::Kimi,
+                "KIMI_API_KEY",
+                interception.kimi(),
+            )
+            .intercepted_channel(
+                self,
+                ManagedCredentialClient::Zai,
+                "ZAI_API_KEY",
+                interception.zai(),
+            )
+            .intercepted_channel(
+                self,
+                ManagedCredentialClient::Zai,
+                "ZHIPU_API_KEY",
+                interception.zai(),
             )
     }
 }
@@ -1480,7 +1549,9 @@ impl CodexProviderProjection {
             | ManagedCredentialClient::Slack
             | ManagedCredentialClient::Messaging
             | ManagedCredentialClient::Notion
-            | ManagedCredentialClient::Amp => return None,
+            | ManagedCredentialClient::Amp
+            | ManagedCredentialClient::Kimi
+            | ManagedCredentialClient::Zai => return None,
         };
         Some(projection.expect("fixed managed HTTP port is unprivileged"))
     }

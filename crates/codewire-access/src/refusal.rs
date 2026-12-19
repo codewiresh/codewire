@@ -97,6 +97,8 @@ pub enum RefusalProvider {
     Messaging,
     Notion,
     Amp,
+    Kimi,
+    Zai,
 }
 
 impl RefusalProvider {
@@ -113,6 +115,8 @@ impl RefusalProvider {
             "messaging" => Some(Self::Messaging),
             "notion" => Some(Self::Notion),
             "amp" => Some(Self::Amp),
+            "kimi" => Some(Self::Kimi),
+            "zai" => Some(Self::Zai),
             _ => None,
         }
     }
@@ -129,6 +133,8 @@ impl RefusalProvider {
             Self::Messaging => "Messaging",
             Self::Notion => "Notion",
             Self::Amp => "Amp",
+            Self::Kimi => "Kimi",
+            Self::Zai => "Z.ai",
         }
     }
 
@@ -144,6 +150,8 @@ impl RefusalProvider {
             Self::Messaging => "a messaging",
             Self::Notion => "a Notion",
             Self::Amp => "an Amp",
+            Self::Kimi => "a Kimi",
+            Self::Zai => "a Z.ai",
         }
     }
 }

@@ -334,6 +334,8 @@ pub(crate) fn boot_placeholders(
                 4 => PlaceholderSlot::GeminiApiKey,
                 5 => PlaceholderSlot::OpenAiApiKey,
                 6 => PlaceholderSlot::AmpApiKey,
+                7 => PlaceholderSlot::KimiApiKey,
+                8 => PlaceholderSlot::ZaiApiKey,
                 _ => return Err(RunnerError::InvalidRequest),
             };
             let placeholder = CredentialPlaceholder::parse(&entry.placeholder)
@@ -389,6 +391,14 @@ pub(crate) fn boot_interception_with_bound_credentials(
         .entries()
         .iter()
         .any(|(slot, _)| *slot == PlaceholderSlot::AmpApiKey);
+    let kimi = placeholders
+        .entries()
+        .iter()
+        .any(|(slot, _)| *slot == PlaceholderSlot::KimiApiKey);
+    let zai = placeholders
+        .entries()
+        .iter()
+        .any(|(slot, _)| *slot == PlaceholderSlot::ZaiApiKey);
     let clients = if github {
         clients
     } else {
@@ -403,6 +413,16 @@ pub(crate) fn boot_interception_with_bound_credentials(
         clients
     } else {
         clients.without_amp()
+    };
+    let clients = if kimi || (intercept && placeholders.is_empty()) {
+        clients
+    } else {
+        clients.without_kimi()
+    };
+    let clients = if zai || (intercept && placeholders.is_empty()) {
+        clients
+    } else {
+        clients.without_zai()
     };
     let clients = if intercept {
         clients
@@ -435,6 +455,18 @@ pub(crate) fn boot_interception_with_bound_credentials(
         codewire_access::INTERCEPT_PORT,
     );
     if amp && !binds_amp {
+        return Err(RunnerError::InvalidRequest);
+    }
+    let binds_kimi = codewire_access::KIMI_HOSTS
+        .iter()
+        .all(|host| intercepts.binds(host, codewire_access::INTERCEPT_PORT));
+    if kimi && !binds_kimi {
+        return Err(RunnerError::InvalidRequest);
+    }
+    let binds_zai = codewire_access::ZAI_HOSTS
+        .iter()
+        .all(|host| intercepts.binds(host, codewire_access::INTERCEPT_PORT));
+    if zai && !binds_zai {
         return Err(RunnerError::InvalidRequest);
     }
     Ok((
@@ -592,9 +624,13 @@ mod tests {
         assert_eq!(openai.entries()[0].0, PlaceholderSlot::OpenAiApiKey);
         let amp = boot_placeholders(true, vec![entry(6, &placeholder())]).unwrap();
         assert_eq!(amp.entries()[0].0, PlaceholderSlot::AmpApiKey);
+        let kimi = boot_placeholders(true, vec![entry(7, &placeholder())]).unwrap();
+        assert_eq!(kimi.entries()[0].0, PlaceholderSlot::KimiApiKey);
+        let zai = boot_placeholders(true, vec![entry(8, &placeholder())]).unwrap();
+        assert_eq!(zai.entries()[0].0, PlaceholderSlot::ZaiApiKey);
         for (intercept, entries) in [
             (false, vec![entry(1, &placeholder())]),
-            (true, vec![entry(7, &placeholder())]),
+            (true, vec![entry(9, &placeholder())]),
             (false, vec![entry(3, &placeholder())]),
             (false, vec![entry(4, &placeholder())]),
             (false, vec![entry(5, &placeholder())]),

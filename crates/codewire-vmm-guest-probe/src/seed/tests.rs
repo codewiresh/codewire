@@ -21,7 +21,7 @@ fn seed_round_trip_is_exact_and_stable() {
     assert_eq!(&encoded[..8], MAGIC);
     assert_eq!(
         format!("{:x}", Sha256::digest(encoded)),
-        "cfcc188e89da7419b3410f8f86156def92a9a062b29b3f93f019072d646c60e3"
+        "39008b791035a67154037066eca81ba8f0d0e327eedfbe4b2c751261e0587ae9"
     );
     assert_eq!(Seed::decode(&encoded).unwrap(), seed);
     assert_eq!(seed.encode(), encoded);
@@ -248,7 +248,7 @@ fn current_seed_binds_one_boot_setup_with_source_compatible_constructor() {
     let encoded = seed.encode();
     assert_eq!(
         format!("{:x}", Sha256::digest(encoded)),
-        "27b905d8022015b542564936ad5a8e4b6d663d60e44111e4eb724944e66de979"
+        "de345248a2bcccac9dc97c1c8ddfadd02c88fbe74ba841229680aa61c7baab33"
     );
     assert_eq!(get_u16(&encoded, VERSION_OFFSET), FORMAT_VERSION);
     assert_eq!(get_u16(&encoded, HEADER_LEN_OFFSET), HEADER_LEN as u16);
@@ -821,9 +821,9 @@ fn a_region_with_an_unknown_slot_code_is_refused() {
         .unwrap()
         .encode();
     let entry = 1 + codewire_access::CREDENTIAL_PLACEHOLDER_LENGTH;
-    // The third entry is GitHub's, code 3; make it an unknown code (codes 4, 5, and 6 are GeminiApiKey, OpenAiApiKey, and AmpApiKey).
+    // The third entry is GitHub's, code 3; make it an unknown code (codes 4–8 are GeminiApiKey, OpenAiApiKey, AmpApiKey, KimiApiKey, and ZaiApiKey).
     assert_eq!(encoded[PLACEHOLDERS_OFFSET + 1 + 2 * entry], 3);
-    for code in [0, 7, u8::MAX] {
+    for code in [0, 9, u8::MAX] {
         encoded[PLACEHOLDERS_OFFSET + 1 + 2 * entry] = code;
         refresh_checksum(&mut encoded);
         assert_eq!(
@@ -876,9 +876,9 @@ fn a_malformed_placeholder_region_is_refused() {
             &(|bytes: &mut [u8; SEED_LEN]| bytes[PLACEHOLDERS_OFFSET] = 6)
                 as &dyn Fn(&mut [u8; SEED_LEN]),
         ),
-        // Code 6 names no slot: decode refuses it rather than skip it.
+        // Code 9 names no slot: decode refuses it rather than skip it.
         ("an unknown kind", &|bytes: &mut [u8; SEED_LEN]| {
-            bytes[PLACEHOLDERS_OFFSET + 1] = 7
+            bytes[PLACEHOLDERS_OFFSET + 1] = 9
         }),
         ("a duplicate kind", &|bytes: &mut [u8; SEED_LEN]| {
             bytes[PLACEHOLDERS_OFFSET + 1 + entry] = bytes[PLACEHOLDERS_OFFSET + 1]

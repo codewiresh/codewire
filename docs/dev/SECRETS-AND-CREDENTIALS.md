@@ -441,6 +441,8 @@ One test fails when:
 | `openai` | OpenAI API key | openai | API key | codex, openai | paste | the `OPENAI_API_KEY` placeholder |
 | `gemini` | Gemini API key | google | API key | gemini | paste | the `GEMINI_API_KEY` placeholder |
 | `amp` | Amp API key | amp | API key | amp | paste | the `AMP_API_KEY` placeholder |
+| `kimi` | Kimi API key | kimi | API key | kimi | paste | the `MOONSHOT_API_KEY` and `KIMI_API_KEY` placeholders |
+| `zai` | Z.ai / GLM API key | zai | API key | zai | paste | the `ZAI_API_KEY` and `ZHIPU_API_KEY` placeholders |
 | `antigravity` | Antigravity | google | OAuth | antigravity | sign-in | a placeholder in the delivered login |
 | `ssh` | SSH key | ssh | SSH key | ssh | generate or import | the SSH agent socket |
 

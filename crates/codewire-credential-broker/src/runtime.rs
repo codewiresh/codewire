@@ -47,10 +47,12 @@ use crate::github_app::{
     GitHubAppAuthorizationError, GitHubAppAuthorizationOwner, GitHubAppRefreshError,
     GitHubAppUserOAuthBundle, GitHubOAuthCredential,
 };
+use crate::kimi::{KimiApiKeyAdapter, KimiStreamingResponse};
 use crate::openai::OpenAiChatGptOAuthAdapter;
 use crate::provider_oauth::{CODEX_OAUTH_CLIENT_ID, OPENAI_TOKEN_URL};
 use crate::refresh_failure::{ProviderRejection, RefreshFailure, rate_limited_refusal};
 use crate::timing::{self, Phase};
+use crate::zai::{ZaiApiKeyAdapter, ZaiStreamingResponse};
 use crate::{
     BrokerCredentialLease, CredentialBrokerError, OpenAiApiKeyAdapter, OpenAiStreamingResponse,
     ValidatedOpenAiRequest,
@@ -884,6 +886,8 @@ pub struct OpenAiBroker<P, U> {
     anthropic_sign_in_adapter: AnthropicClaudeSignInAdapter,
     gemini_adapter: GeminiApiKeyAdapter,
     amp_adapter: AmpApiKeyAdapter,
+    kimi_adapter: KimiApiKeyAdapter,
+    zai_adapter: ZaiApiKeyAdapter,
     gmail_adapter: Box<crate::gmail::GmailOAuthAdapter>,
     slack_adapter: Box<crate::slack::SlackOAuthAdapter>,
     messaging_adapter: Box<crate::messaging::MessagingApiKeyAdapter>,
@@ -1108,6 +1112,8 @@ where
                 .map_err(map_adapter_error)?,
             gemini_adapter: GeminiApiKeyAdapter::new().map_err(map_adapter_error)?,
             amp_adapter: AmpApiKeyAdapter::new().map_err(map_adapter_error)?,
+            kimi_adapter: KimiApiKeyAdapter::new().map_err(map_adapter_error)?,
+            zai_adapter: ZaiApiKeyAdapter::new().map_err(map_adapter_error)?,
             gmail_adapter: Box::new(
                 crate::gmail::GmailOAuthAdapter::new().map_err(map_adapter_error)?,
             ),
@@ -1916,6 +1922,8 @@ enum ProviderStreamingResponse {
     Anthropic(AnthropicStreamingResponse),
     Gemini(GeminiStreamingResponse),
     Amp(AmpStreamingResponse),
+    Kimi(KimiStreamingResponse),
+    Zai(ZaiStreamingResponse),
     Antigravity(AntigravityStreamingResponse),
 }
 impl ProviderStreamingResponse {
@@ -1925,6 +1933,8 @@ impl ProviderStreamingResponse {
             Self::Anthropic(redactor) => redactor.push(chunk),
             Self::Gemini(redactor) => redactor.push(chunk),
             Self::Amp(redactor) => redactor.push(chunk),
+            Self::Kimi(redactor) => redactor.push(chunk),
+            Self::Zai(redactor) => redactor.push(chunk),
             Self::Antigravity(redactor) => redactor.push(chunk),
         }
     }
@@ -1934,6 +1944,8 @@ impl ProviderStreamingResponse {
             Self::Anthropic(redactor) => redactor.finish(),
             Self::Gemini(redactor) => redactor.finish(),
             Self::Amp(redactor) => redactor.finish(),
+            Self::Kimi(redactor) => redactor.finish(),
+            Self::Zai(redactor) => redactor.finish(),
             Self::Antigravity(redactor) => redactor.finish(),
         }
     }
