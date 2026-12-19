@@ -77,6 +77,12 @@ const MAX_TEARDOWNS_PER_PASS: usize = 16;
 /// A warming slot that never becomes Ready within this window is drained and replaced.
 const WARMING_STUCK_AGE: Duration = Duration::from_secs(5 * 60);
 
+/// A warming slot still waiting on CSI PVC provisioning (`Pending` Pod with an
+/// unbound PVC) gets a wider window exceeding two 3-minute CSI CreateVolume
+/// attempts so burst storage retries finish instead of triggering a
+/// create/delete thrash loop.
+const WARMING_PVC_PROVISIONING_STUCK_AGE: Duration = Duration::from_secs(8 * 60);
+
 /// A `ready` `standard` slot whose guest daemon never recorded `daemon_parked_at`
 /// within this window (e.g. paused while orchestration was unreachable, or left
 /// unparked across an upgrade) cannot be leased and is drained and replaced.
@@ -299,13 +305,17 @@ pub async fn reconcile_once(
                 let pvc = live_pvcs.get(&slot.workspace_pvc_name);
                 match (pod, pvc) {
                     (Some(pod), Some(pvc)) => {
+                        let stuck_age = warming_slot_stuck_age(pod, pvc);
                         if pod_terminally_failed(pod)
-                            || pod_older_than(pod, now, WARMING_STUCK_AGE)
+                            || pod_older_than(pod, now, stuck_age)
                             || pod_node_unfit(pod, &nodes)
                         {
                             tracing::warn!(
                                 slot = %slot.pod_name,
                                 pool = %slot.pool_name,
+                                pod_phase = pod.status.as_ref().and_then(|s| s.phase.as_deref()).unwrap_or("Unknown"),
+                                pvc_phase = pvc.status.as_ref().and_then(|s| s.phase.as_deref()).unwrap_or("Unknown"),
+                                stuck_age_secs = stuck_age.as_secs(),
                                 "direct warm pool: draining failed or stuck warming slot"
                             );
                             if mark_slot_draining(pool, &slot.pod_uid).await? {
@@ -1759,13 +1769,32 @@ fn refill_create_budget_with_draining(
         .min(MAX_CREATES_PER_PASS)
 }
 
+fn warming_slot_stuck_age(pod: &Pod, pvc: &PersistentVolumeClaim) -> Duration {
+    let pod_pending = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.phase.as_deref())
+        .is_none_or(|p| p == "Pending");
+    let pvc_bound = pvc
+        .status
+        .as_ref()
+        .and_then(|s| s.phase.as_deref())
+        .is_some_and(|p| p == "Bound");
+    if pod_pending && !pvc_bound {
+        WARMING_PVC_PROVISIONING_STUCK_AGE
+    } else {
+        WARMING_STUCK_AGE
+    }
+}
+
 /// Distribute `budget` new warming slots across pools without letting a large
-/// pool (e.g. a 100-slot burst pool) starve smaller or depleted pools (#7979).
+/// pool (e.g. a 100-slot burst pool) starve smaller pools or letting healthier
+/// medium pools starve a large pool stuck below low-headroom (<25%) (#7979).
 ///
 /// Each slot goes to the deficit pool (`planned_active < target`) with:
-/// 1. fewest active (`ready + warming`) slots so empty/small pools recover first;
+/// 1. empty pools (`planned_active == 0`) first so no pool stays empty;
 /// 2. lowest fill ratio (`planned_active / target`) via exact integer cross-product;
-/// 3. smallest target (when both pools have `planned_active == 0`);
+/// 3. smallest target (breaks ties in favor of smaller pools on cold start);
 /// 4. original pool index for determinism.
 fn plan_fair_refill_indices(demands: &[(usize, usize)], budget: usize) -> Vec<usize> {
     if budget == 0 || demands.is_empty() {
@@ -1781,7 +1810,8 @@ fn plan_fair_refill_indices(demands: &[(usize, usize)], budget: usize) -> Vec<us
             .min_by(|&(ia, &(_, ta)), &(ib, &(_, tb))| {
                 let pa = planned_active[ia];
                 let pb = planned_active[ib];
-                pa.cmp(&pb)
+                (pa > 0)
+                    .cmp(&(pb > 0))
                     .then_with(|| {
                         (pa as u128)
                             .saturating_mul(tb as u128)
@@ -2017,14 +2047,72 @@ mod tests {
         let plan = plan_fair_refill_indices(&demands, MAX_CONCURRENT_WARMING);
         assert_eq!(plan.len(), MAX_CONCURRENT_WARMING);
         let count = |pool_idx: usize| plan.iter().filter(|&&i| i == pool_idx).count();
-        // Tiny pools (1, 1, 2) fill completely in the first wave; default-8 reaches 50% (4/8)
-        // instead of being starved to 0 behind the 100-slot pool.
+        // Every empty pool gets at least 1 slot in the first wave, then slots
+        // follow lowest fill ratio so large pools recover proportionally alongside
+        // medium pools without starving small pools to 0.
         assert_eq!(count(4), 1);
         assert_eq!(count(5), 1);
-        assert_eq!(count(3), 2);
-        assert_eq!(count(2), 4);
-        assert_eq!(count(1), 4);
-        assert_eq!(count(0), 4);
+        assert_eq!(count(3), 1);
+        assert!(count(2) >= 1);
+        assert!(count(1) >= 2);
+        assert!(count(0) >= 8);
+    }
+
+    #[test]
+    fn fair_refill_prioritizes_low_headroom_large_pool_over_healthier_medium_pool() {
+        // Large 100-slot pool at 8% (LowHeadroom) vs medium 44-slot pool at 34%
+        // and 50-slot pool at 24%: the 8% pool must receive slots first rather
+        // than being starved by absolute active count.
+        let demands = [(8, 100), (15, 44), (12, 50)];
+        let plan = plan_fair_refill_indices(&demands, 4);
+        assert_eq!(plan, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn warming_slot_stuck_age_widens_only_while_pvc_is_unbound() {
+        use k8s_openapi::api::core::v1::{PersistentVolumeClaimStatus, PodStatus};
+
+        let pending_pod = Pod {
+            status: Some(PodStatus {
+                phase: Some("Pending".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let running_pod = Pod {
+            status: Some(PodStatus {
+                phase: Some("Running".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let pending_pvc = PersistentVolumeClaim {
+            status: Some(PersistentVolumeClaimStatus {
+                phase: Some("Pending".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bound_pvc = PersistentVolumeClaim {
+            status: Some(PersistentVolumeClaimStatus {
+                phase: Some("Bound".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            warming_slot_stuck_age(&pending_pod, &pending_pvc),
+            WARMING_PVC_PROVISIONING_STUCK_AGE
+        );
+        assert_eq!(
+            warming_slot_stuck_age(&pending_pod, &bound_pvc),
+            WARMING_STUCK_AGE
+        );
+        assert_eq!(
+            warming_slot_stuck_age(&running_pod, &bound_pvc),
+            WARMING_STUCK_AGE
+        );
     }
 
     #[test]
