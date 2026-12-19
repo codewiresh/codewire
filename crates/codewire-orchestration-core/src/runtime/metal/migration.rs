@@ -27,6 +27,7 @@ use codewire_metal_worker::migration::{
     SourceFenceReceipt, SyncOverlayRouteRequest, TransferMigrationRequest,
     TransferMigrationResponse,
 };
+use codewire_metal_worker::migration_tunnel::MigrationStreamKey;
 use codewire_metal_worker::overlay::{
     DEFAULT_GENEVE_PORT, OverlayDataplane, OverlayRouteEntry, OverlayRouteUpdate, SessionIdentity,
 };
@@ -188,7 +189,10 @@ impl MetalDriver {
         })
         .context("initialize migration state machine")?;
 
-        // Step 1: Stage paused receiver VMM on target with identical VIP + VNI.
+        // Step 1: Stage paused receiver VMM on target with identical VIP + VNI
+        // and a fresh per-migration 256-bit AEAD stream key.
+        let stream_key = MigrationStreamKey::generate();
+        let stream_key_hex = zeroize::Zeroizing::new(stream_key.to_hex());
         let prepared = self
             .prepare_target_worker(
                 &target_ep.base_url,
@@ -197,6 +201,7 @@ impl MetalDriver {
                 &migration_id,
                 sm.source_epoch,
                 sm.target_epoch,
+                &stream_key_hex,
             )
             .await?;
         anyhow::ensure!(
@@ -218,6 +223,7 @@ impl MetalDriver {
                 &migration_id,
                 sm.source_epoch,
                 &prepared.receiver_url,
+                &stream_key_hex,
             )
             .await
         {
@@ -333,6 +339,7 @@ impl MetalDriver {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_target_worker(
         &self,
         target_base_url: &str,
@@ -341,6 +348,7 @@ impl MetalDriver {
         migration_id: &str,
         source_epoch: u64,
         target_epoch: u64,
+        stream_key_hex: &str,
     ) -> anyhow::Result<PrepareMigrationResponse> {
         let prepare_req = PrepareMigrationRequest {
             migration_id: migration_id.to_owned(),
@@ -359,6 +367,7 @@ impl MetalDriver {
             daemon_token: Uuid::new_v4().to_string(),
             egress_token: Uuid::new_v4().to_string(),
             image_digest: source_record.image_digest.clone(),
+            stream_key_hex: Some(stream_key_hex.to_owned()),
         };
         let url = format!(
             "{}/v1/vms/{}/migrate/prepare",
@@ -386,6 +395,7 @@ impl MetalDriver {
         migration_id: &str,
         expected_epoch: u64,
         destination_url: &str,
+        stream_key_hex: &str,
     ) -> anyhow::Result<TransferMigrationResponse> {
         let url = format!(
             "{}/v1/vms/{vm_id}/migrate/transfer",
@@ -398,6 +408,7 @@ impl MetalDriver {
                 migration_id: migration_id.to_owned(),
                 expected_epoch,
                 destination_url: destination_url.to_owned(),
+                stream_key_hex: Some(stream_key_hex.to_owned()),
             })
             .send()
             .await

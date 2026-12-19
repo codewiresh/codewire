@@ -398,6 +398,7 @@ async fn worker_blocks_unverified_target_unpause_and_permanently_fences_source_e
             daemon_token: "dst-daemon-secret".into(),
             egress_token: "dst-egress-secret".into(),
             image_digest: None,
+            stream_key_hex: None,
         })
         .await
         .expect("prepare target");
@@ -614,6 +615,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
                 daemon_token: "dst-daemon".into(),
                 egress_token: "dst-egress".into(),
                 image_digest: None,
+                stream_key_hex: None,
             })
             .await,
         Err(WorkerError::Migration(_))
@@ -640,6 +642,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
             daemon_token: "dst-daemon".into(),
             egress_token: "dst-egress".into(),
             image_digest: None,
+            stream_key_hex: None,
         })
         .await
         .expect("prepare target");
@@ -654,6 +657,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
                     migration_id: "mig-fail-tx".into(),
                     expected_epoch: 1,
                     destination_url: prepared.receiver_url.clone(),
+                    stream_key_hex: None,
                 },
             )
             .await,
@@ -1029,6 +1033,7 @@ async fn commit_migration_refuses_unpause_when_local_overlay_lags_behind_target_
             daemon_token: "lag-dst-daemon".into(),
             egress_token: "lag-dst-egress".into(),
             image_digest: None,
+            stream_key_hex: None,
         })
         .await
         .expect("prepare target");
@@ -1039,6 +1044,7 @@ async fn commit_migration_refuses_unpause_when_local_overlay_lags_behind_target_
                 migration_id: "mig-lag-2".into(),
                 expected_epoch: 1,
                 destination_url: prepared.receiver_url,
+                stream_key_hex: None,
             },
         )
         .await
@@ -1120,4 +1126,491 @@ async fn commit_migration_refuses_unpause_when_local_overlay_lags_behind_target_
         }),
         Err(WorkerError::StaleEpoch { .. })
     ));
+}
+
+struct StreamingSocketVmmBackend {
+    next_pid: std::sync::atomic::AtomicU32,
+    tx_payload: Vec<u8>,
+    received_payloads: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+}
+
+impl StreamingSocketVmmBackend {
+    fn new(tx_payload: Vec<u8>) -> Self {
+        Self {
+            next_pid: std::sync::atomic::AtomicU32::new(30_000),
+            tx_payload,
+            received_payloads: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn received_for(&self, vm_id: &str) -> Option<Vec<u8>> {
+        self.received_payloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(vm_id)
+            .cloned()
+    }
+}
+
+#[async_trait::async_trait]
+impl codewire_metal_worker::vmm::VmmBackend for StreamingSocketVmmBackend {
+    async fn launch(
+        &self,
+        spec: &codewire_metal_worker::vmm::VmmLaunchSpec,
+    ) -> Result<codewire_metal_worker::vmm::VmmHandle, WorkerError> {
+        let built = codewire_metal_worker::vmm::CloudHypervisorArgs::build(
+            std::path::Path::new("/usr/bin/cloud-hypervisor"),
+            spec,
+        )?;
+        let pid = self
+            .next_pid
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(codewire_metal_worker::vmm::VmmHandle {
+            pid,
+            api_socket: built.api_socket,
+        })
+    }
+
+    async fn pause(
+        &self,
+        _vm_id: &str,
+        _handle: &codewire_metal_worker::vmm::VmmHandle,
+    ) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    async fn resume(
+        &self,
+        _vm_id: &str,
+        _handle: &codewire_metal_worker::vmm::VmmHandle,
+    ) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    async fn snapshot(
+        &self,
+        _vm_id: &str,
+        _handle: &codewire_metal_worker::vmm::VmmHandle,
+        _destination_dir: &std::path::Path,
+    ) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    async fn receive_migration(
+        &self,
+        vm_id: &str,
+        _handle: &codewire_metal_worker::vmm::VmmHandle,
+        receiver_url: &codewire_metal_worker::ch_api::MigrationTransportUrl,
+    ) -> Result<(), WorkerError> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let codewire_metal_worker::ch_api::MigrationTransportUrl::UnixSocket(path) = receiver_url
+        else {
+            return Err(WorkerError::InvalidRequest(
+                "streaming test VMM expects local unix: socket".into(),
+            ));
+        };
+        if path.exists() {
+            // Clean any stale socket in test state dir.
+            let _ = std::fs::remove_file(path);
+        }
+        let listener = tokio::net::UnixListener::bind(path).map_err(WorkerError::Io)?;
+        let (mut stream, _) = listener.accept().await.map_err(WorkerError::Io)?;
+        let mut received = Vec::new();
+        stream
+            .read_to_end(&mut received)
+            .await
+            .map_err(WorkerError::Io)?;
+        stream
+            .write_all(b"ch-v55-rx-complete")
+            .await
+            .map_err(WorkerError::Io)?;
+        stream.shutdown().await.map_err(WorkerError::Io)?;
+        self.received_payloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(vm_id.to_owned(), received);
+        Ok(())
+    }
+
+    async fn send_migration(
+        &self,
+        _vm_id: &str,
+        _handle: &codewire_metal_worker::vmm::VmmHandle,
+        destination_url: &codewire_metal_worker::ch_api::MigrationTransportUrl,
+    ) -> Result<codewire_metal_worker::vmm::MigrationTransferStats, WorkerError> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let codewire_metal_worker::ch_api::MigrationTransportUrl::UnixSocket(path) =
+            destination_url
+        else {
+            return Err(WorkerError::InvalidRequest(
+                "streaming test VMM expects local unix: socket".into(),
+            ));
+        };
+        let mut stream = tokio::net::UnixStream::connect(path)
+            .await
+            .map_err(WorkerError::Io)?;
+        stream
+            .write_all(&self.tx_payload)
+            .await
+            .map_err(WorkerError::Io)?;
+        stream.shutdown().await.map_err(WorkerError::Io)?;
+        let mut ack = Vec::new();
+        stream
+            .read_to_end(&mut ack)
+            .await
+            .map_err(WorkerError::Io)?;
+        if ack != b"ch-v55-rx-complete" {
+            return Err(WorkerError::Migration("unexpected CH receiver ack".into()));
+        }
+        Ok(codewire_metal_worker::vmm::MigrationTransferStats {
+            // Return 0 just like real CloudHypervisorBackend so the test proves
+            // the encrypted tunnel measures real wire bytes transferred.
+            bytes_transferred: 0,
+            transfer_duration_ms: 1,
+            sparse_pagemap_enabled: true,
+        })
+    }
+
+    async fn stop(
+        &self,
+        _vm_id: &str,
+        _handle: &codewire_metal_worker::vmm::VmmHandle,
+    ) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    async fn destroy(
+        &self,
+        _vm_id: &str,
+        _handle: &codewire_metal_worker::vmm::VmmHandle,
+    ) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+        Ok(true)
+    }
+
+    fn requires_existing_artifact_paths(&self) -> bool {
+        false
+    }
+
+    fn uses_stream_transport(&self) -> bool {
+        true
+    }
+}
+
+fn streaming_test_worker(
+    node_name: &str,
+    verifier: EpochVerifier,
+    vmm: Arc<StreamingSocketVmmBackend>,
+) -> (tempfile::TempDir, Arc<MetalVmManager>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = WorkerConfig {
+        node_name: node_name.to_owned(),
+        state_root: dir.path().to_path_buf(),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus: 64,
+        total_memory_mib: 131_072,
+        max_vms: 256,
+        uid_base: DEFAULT_UID_BASE,
+    };
+    let manager = Arc::new(
+        MetalVmManager::new_with_epoch_verifier(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+            Some(verifier),
+        )
+        .expect("init streaming MetalVmManager"),
+    );
+    (dir, manager)
+}
+
+#[tokio::test]
+async fn encrypted_cross_node_stream_migration_end_to_end_and_nonblocking_prepare() {
+    let authority = EpochAuthority::from_seed([77_u8; 32]);
+    let verifier = authority.verifier();
+    let payload: Vec<u8> = (0..(300 * 1024 + 91))
+        .map(|i| u8::try_from((i * 13) % 251).unwrap_or(0))
+        .collect();
+    let src_vmm = Arc::new(StreamingSocketVmmBackend::new(payload.clone()));
+    let dst_vmm = Arc::new(StreamingSocketVmmBackend::new(Vec::new()));
+
+    let (_dir_src, source) = streaming_test_worker("metal-stream-src", verifier.clone(), src_vmm);
+    let (_dir_dst, target) =
+        streaming_test_worker("metal-stream-dst", verifier, Arc::clone(&dst_vmm));
+
+    let vni = derive_tenant_vni("org-stream");
+    let vip = Ipv4Addr::new(100, 96, 88, 12);
+    source
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-stream-1".into(),
+            environment_id: "env-stream-1".into(),
+            organization_id: "org-stream".into(),
+            claim_uid: "uid-stream-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 1024,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "daemon-stream-tok".into(),
+            egress_token: "egress-stream-tok".into(),
+            image_digest: None,
+            virtual_ip: Some(vip),
+            tenant_vni: Some(vni),
+            migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
+        })
+        .await
+        .expect("create source VM");
+
+    let stream_key = codewire_metal_worker::migration_tunnel::MigrationStreamKey::generate();
+    let stream_key_hex = stream_key.to_hex();
+
+    // prepare_migration_target MUST return immediately without deadlocking on
+    // target VMM's blocking `receive_migration`, advertising `cwmig://`.
+    let prepared = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        target.prepare_migration_target(PrepareMigrationRequest {
+            migration_id: "mig-stream-1".into(),
+            vm_id: "sandbox-stream-1".into(),
+            environment_id: "env-stream-1".into(),
+            organization_id: "org-stream".into(),
+            claim_uid: "uid-stream-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 1024,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ReceiveMigration,
+            source_node: "metal-stream-src".into(),
+            source_epoch: 1,
+            target_epoch: 2,
+            tenant_vni: vni,
+            virtual_ip: vip,
+            daemon_token: "daemon-stream-tok-2".into(),
+            egress_token: "egress-stream-tok-2".into(),
+            image_digest: None,
+            stream_key_hex: Some(stream_key_hex.clone()),
+        }),
+    )
+    .await
+    .expect("prepare must not deadlock on blocking receive_migration")
+    .expect("prepare target");
+    assert!(
+        prepared.receiver_url.starts_with("cwmig://127.0.0.1:"),
+        "expected encrypted cwmig:// URL, got {}",
+        prepared.receiver_url
+    );
+
+    let transfer = source
+        .transfer_migration_source(
+            "sandbox-stream-1",
+            TransferMigrationRequest {
+                migration_id: "mig-stream-1".into(),
+                expected_epoch: 1,
+                destination_url: prepared.receiver_url.clone(),
+                stream_key_hex: Some(stream_key_hex),
+            },
+        )
+        .await
+        .expect("encrypted cross-node transfer");
+    assert_eq!(
+        transfer.bytes_transferred,
+        u64::try_from(payload.len()).unwrap()
+    );
+
+    let fence = source
+        .quiesce_and_fence_source(
+            "sandbox-stream-1",
+            QuiesceAndFenceRequest {
+                migration_id: "mig-stream-1".into(),
+                expected_epoch: 1,
+                target_node: "metal-stream-dst".into(),
+            },
+        )
+        .await
+        .expect("fence source");
+
+    let now = Utc::now().timestamp();
+    let cert = authority
+        .issue_certificate(EpochIssueParams {
+            vm_id: "sandbox-stream-1".into(),
+            organization_id: "org-stream".into(),
+            tenant_vni: vni,
+            virtual_ip: vip,
+            epoch: 2,
+            owner_node: "metal-stream-dst".into(),
+            previous_owner_node: Some("metal-stream-src".into()),
+            migration_id: "mig-stream-1".into(),
+            now_unix_secs: now,
+            ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
+        })
+        .expect("issue epoch 2 cert");
+    target
+        .sync_overlay_route(SyncOverlayRouteRequest {
+            certificate: cert.clone(),
+            owner_node_ip: Ipv4Addr::new(10, 240, 0, 2),
+            geneve_port: DEFAULT_GENEVE_PORT,
+        })
+        .expect("sync target overlay");
+
+    let committed = target
+        .commit_migration_target(
+            "sandbox-stream-1",
+            CommitMigrationRequest {
+                migration_id: "mig-stream-1".into(),
+                certificate: cert,
+                source_fence_receipt: fence,
+            },
+        )
+        .await
+        .expect("commit target after stream completion");
+    assert_eq!(committed.active_epoch, 2);
+    assert_eq!(committed.record.phase, VmPhase::Running);
+    assert_eq!(
+        dst_vmm.received_for("sandbox-stream-1").as_deref(),
+        Some(payload.as_slice()),
+        "target CH must receive bit-for-bit identical payload through AES-256-GCM tunnel"
+    );
+}
+
+#[tokio::test]
+async fn encrypted_stream_migration_fails_closed_on_missing_or_wrong_key_and_aborts_cleanly() {
+    let authority = EpochAuthority::from_seed([78_u8; 32]);
+    let verifier = authority.verifier();
+    let src_vmm = Arc::new(StreamingSocketVmmBackend::new(b"vm-state-bytes".to_vec()));
+    let dst_vmm = Arc::new(StreamingSocketVmmBackend::new(Vec::new()));
+
+    let (_dir_src, source) = streaming_test_worker("metal-fail-src", verifier.clone(), src_vmm);
+    let (_dir_dst, target) = streaming_test_worker("metal-fail-dst", verifier, dst_vmm);
+
+    let vni = derive_tenant_vni("org-fail");
+    let vip = Ipv4Addr::new(100, 96, 89, 5);
+    source
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-fail-1".into(),
+            environment_id: "env-fail-1".into(),
+            organization_id: "org-fail".into(),
+            claim_uid: "uid-fail-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 512,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "tok-d".into(),
+            egress_token: "tok-e".into(),
+            image_digest: None,
+            virtual_ip: Some(vip),
+            tenant_vni: Some(vni),
+            migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
+        })
+        .await
+        .expect("create source VM");
+
+    // 1. Prepare without stream_key_hex must fail closed and leave 0 VMs on target.
+    let missing_key_err = target
+        .prepare_migration_target(PrepareMigrationRequest {
+            migration_id: "mig-nokey".into(),
+            vm_id: "sandbox-fail-1".into(),
+            environment_id: "env-fail-1".into(),
+            organization_id: "org-fail".into(),
+            claim_uid: "uid-fail-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 512,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ReceiveMigration,
+            source_node: "metal-fail-src".into(),
+            source_epoch: 1,
+            target_epoch: 2,
+            tenant_vni: vni,
+            virtual_ip: vip,
+            daemon_token: "tok-d2".into(),
+            egress_token: "tok-e2".into(),
+            image_digest: None,
+            stream_key_hex: None,
+        })
+        .await
+        .expect_err("missing stream_key_hex must fail closed");
+    assert!(matches!(
+        missing_key_err,
+        WorkerError::EpochFencingViolation(_)
+    ));
+    assert_eq!(target.capacity().active_vms, 0);
+
+    // 2. Stage with valid key, then attempt transfer with WRONG key -> source
+    // rolls back to Running and target aborts cleanly with 0 leaked VMs.
+    let target_key = codewire_metal_worker::migration_tunnel::MigrationStreamKey::generate();
+    let wrong_key = codewire_metal_worker::migration_tunnel::MigrationStreamKey::generate();
+    let prepared = target
+        .prepare_migration_target(PrepareMigrationRequest {
+            migration_id: "mig-wrongkey".into(),
+            vm_id: "sandbox-fail-1".into(),
+            environment_id: "env-fail-1".into(),
+            organization_id: "org-fail".into(),
+            claim_uid: "uid-fail-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 512,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ReceiveMigration,
+            source_node: "metal-fail-src".into(),
+            source_epoch: 1,
+            target_epoch: 2,
+            tenant_vni: vni,
+            virtual_ip: vip,
+            daemon_token: "tok-d2".into(),
+            egress_token: "tok-e2".into(),
+            image_digest: None,
+            stream_key_hex: Some(target_key.to_hex()),
+        })
+        .await
+        .expect("stage target");
+
+    let wrong_key_err = source
+        .transfer_migration_source(
+            "sandbox-fail-1",
+            TransferMigrationRequest {
+                migration_id: "mig-wrongkey".into(),
+                expected_epoch: 1,
+                destination_url: prepared.receiver_url,
+                stream_key_hex: Some(wrong_key.to_hex()),
+            },
+        )
+        .await
+        .expect_err("wrong stream key must fail transfer");
+    assert!(matches!(
+        wrong_key_err,
+        WorkerError::EpochFencingViolation(_) | WorkerError::Migration(_)
+    ));
+    assert_eq!(
+        source
+            .get_vm("sandbox-fail-1")
+            .expect("source still present")
+            .phase,
+        VmPhase::Running
+    );
+
+    target
+        .abort_migration_target(
+            "sandbox-fail-1",
+            AbortMigrationRequest {
+                migration_id: "mig-wrongkey".into(),
+            },
+        )
+        .await
+        .expect("abort target cleans receive task");
+    assert_eq!(target.capacity().active_vms, 0);
 }

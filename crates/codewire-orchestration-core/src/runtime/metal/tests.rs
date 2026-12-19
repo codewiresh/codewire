@@ -106,6 +106,7 @@ async fn metal_driver_enforces_org_gate_and_drives_full_runtime_driver_lifecycle
         org_gate: MetalV2OrgGate::parse("org-opted-in").expect("parse gate"),
         request_timeout: Duration::from_secs(5),
         tls: None,
+        epoch_authority: None,
     })
     .expect("construct MetalDriver");
 
@@ -253,6 +254,7 @@ async fn metal_driver_live_migrates_vm_preserving_stable_vip_and_enforcing_epoch
             org_gate: MetalV2OrgGate::parse("org-m2").expect("parse gate"),
             request_timeout: Duration::from_secs(5),
             tls: None,
+            epoch_authority: None,
         },
         authority,
         overlay.clone(),
@@ -403,6 +405,7 @@ async fn metal_driver_rolls_back_cleanly_when_transfer_fails_before_fencing() {
             org_gate: MetalV2OrgGate::parse("org-rb").expect("parse gate"),
             request_timeout: Duration::from_secs(5),
             tls: None,
+            epoch_authority: None,
         },
         authority,
         overlay.clone(),
@@ -477,6 +480,7 @@ async fn metal_driver_preserves_active_ssh_and_egress_sessions_across_three_node
             org_gate: MetalV2OrgGate::parse("org-sess").expect("parse gate"),
             request_timeout: Duration::from_secs(5),
             tls: None,
+            epoch_authority: None,
         },
         authority,
         overlay.clone(),
@@ -639,6 +643,7 @@ async fn metal_driver_concurrent_multi_tenant_live_migrations_soak() {
                 org_gate: MetalV2OrgGate::parse("org-soak-a,org-soak-b").expect("parse gate"),
                 request_timeout: Duration::from_secs(10),
                 tls: None,
+                epoch_authority: None,
             },
             authority,
             overlay.clone(),
@@ -807,6 +812,7 @@ async fn metal_driver_orchestrates_cross_node_uffd_fork_and_enforces_org_gate() 
             org_gate: MetalV2OrgGate::parse("org-opted-in,org-other-allowed").expect("gate"),
             request_timeout: Duration::from_secs(5),
             tls: None,
+            epoch_authority: None,
         },
         authority,
         overlay.clone(),
@@ -918,4 +924,67 @@ async fn metal_driver_orchestrates_cross_node_uffd_fork_and_enforces_org_gate() 
     }
     assert!(completed, "background prefetch must complete");
     assert_eq!(mgr_a.chunk_store().fetch_count(), present.len() as u64);
+}
+
+#[test]
+fn metal_driver_config_loads_persistent_epoch_authority_from_hex_and_file() {
+    let seed_bytes = [0x42_u8; 32];
+    let expected = EpochAuthority::from_seed(seed_bytes);
+    let seed_hex = "42".repeat(32);
+
+    // 1. Load from CW_METAL_EPOCH_AUTHORITY_SEED_HEX.
+    let cfg_hex = MetalDriverConfig::from_env_lookup(|key| match key {
+        CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=http://127.0.0.1:9443".into()),
+        CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
+        CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV => Some(seed_hex.clone()),
+        _ => None,
+    })
+    .expect("parse env with hex seed")
+    .expect("config present");
+    let driver_hex = MetalDriver::new(cfg_hex).expect("construct driver from hex seed");
+    assert_eq!(
+        driver_hex.epoch_verifier().verifying_key_hex(),
+        expected.verifying_key_hex()
+    );
+
+    // 2. Load from CW_METAL_EPOCH_AUTHORITY_SEED_FILE (with trailing newline).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seed_path = dir.path().join("epoch.seed");
+    std::fs::write(&seed_path, format!("{seed_hex}\n")).expect("write seed file");
+    let cfg_file = MetalDriverConfig::from_env_lookup(|key| match key {
+        CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=http://127.0.0.1:9443".into()),
+        CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
+        CW_METAL_EPOCH_AUTHORITY_SEED_FILE_ENV => Some(seed_path.display().to_string()),
+        _ => None,
+    })
+    .expect("parse env with seed file")
+    .expect("config present");
+    let driver_file = MetalDriver::new(cfg_file).expect("construct driver from seed file");
+    assert_eq!(
+        driver_file.epoch_verifier().verifying_key_hex(),
+        expected.verifying_key_hex()
+    );
+
+    // 3. Fail-closed when both FILE and HEX are set simultaneously.
+    assert!(
+        MetalDriverConfig::from_env_lookup(|key| match key {
+            CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=http://127.0.0.1:9443".into()),
+            CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
+            CW_METAL_EPOCH_AUTHORITY_SEED_FILE_ENV => Some(seed_path.display().to_string()),
+            CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV => Some(seed_hex.clone()),
+            _ => None,
+        })
+        .is_err()
+    );
+
+    // 4. Fail-closed on malformed hex seed.
+    assert!(
+        MetalDriverConfig::from_env_lookup(|key| match key {
+            CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=http://127.0.0.1:9443".into()),
+            CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
+            CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV => Some("deadbeef".into()),
+            _ => None,
+        })
+        .is_err()
+    );
 }

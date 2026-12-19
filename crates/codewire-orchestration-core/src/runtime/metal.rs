@@ -40,11 +40,18 @@ use crate::sandbox::client::{PodStartTimeline, RuntimeIdentityObservation};
 use crate::sandbox::host_keys::HostKeyStore;
 use crate::sandbox::snapshots::CaptureKind;
 use crate::sandbox::template::{
-    DOCKER_MODE_NONE, METAL_V2_ALLOWED_ORG_IDS_ENV, MetalV2OrgGate, RUNTIME_PROFILE_METAL_V2,
-    runtime_profile_spec, validate_managed_runtime_profile,
+    DOCKER_MODE_NONE, MetalV2OrgGate, RUNTIME_PROFILE_METAL_V2, runtime_profile_spec,
+    validate_managed_runtime_profile,
 };
 use crate::sandbox::{ClaimOpts, claim_name};
 
+mod config;
+pub use config::{
+    CW_METAL_AUTH_TOKEN_ENV, CW_METAL_DEFAULT_GOLDEN_SNAPSHOT_ID_ENV,
+    CW_METAL_EPOCH_AUTHORITY_SEED_FILE_ENV, CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV,
+    CW_METAL_REQUEST_TIMEOUT_SECS_ENV, CW_METAL_V2_ALLOWED_ORGS_ENV, CW_METAL_WORKER_ENDPOINTS_ENV,
+    MetalDriverConfig, MetalWorkerEndpoint,
+};
 mod migration;
 pub use migration::LiveMigrationReceipt;
 mod tls;
@@ -57,160 +64,6 @@ pub use uffd_wake::{UffdLazyWakeReceipt, UffdLazyWakeRequest};
 
 #[cfg(test)]
 mod tests;
-
-/// Comma-separated list of `cw-metal-worker` endpoints (`node=http://host:9443`
-/// or `http://host:9443`). Unset or blank keeps `MetalDriver` strictly dormant.
-pub const CW_METAL_WORKER_ENDPOINTS_ENV: &str = "CW_METAL_WORKER_ENDPOINTS";
-/// Shared bearer token authenticating `MetalDriver` calls to `cw-metal-worker`.
-/// Required whenever `CW_METAL_WORKER_ENDPOINTS` is set.
-pub const CW_METAL_AUTH_TOKEN_ENV: &str = "CW_METAL_AUTH_TOKEN";
-/// Comma-separated allowlist of organization IDs opted into `metal-v2` (#8109).
-/// Falls back to `METAL_V2_ALLOWED_ORG_IDS` when unset; empty fails closed.
-pub const CW_METAL_V2_ALLOWED_ORGS_ENV: &str = "CW_METAL_V2_ALLOWED_ORGS";
-/// Optional golden snapshot ID for `MAP_PRIVATE` CoW forks (`shared=off`).
-pub const CW_METAL_DEFAULT_GOLDEN_SNAPSHOT_ID_ENV: &str = "CW_METAL_DEFAULT_GOLDEN_SNAPSHOT_ID";
-/// Optional HTTP request timeout (seconds) for `cw-metal-worker` calls.
-pub const CW_METAL_REQUEST_TIMEOUT_SECS_ENV: &str = "CW_METAL_REQUEST_TIMEOUT_SECS";
-
-const DEFAULT_METAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Connection target for one dedicated, tainted `metal-v2` Talos worker node.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MetalWorkerEndpoint {
-    pub node_name: String,
-    pub base_url: String,
-}
-
-/// Configuration for [`MetalDriver`].
-#[derive(Clone)]
-pub struct MetalDriverConfig {
-    pub endpoints: Vec<MetalWorkerEndpoint>,
-    pub auth_token: String,
-    /// Optional golden snapshot ID for `MAP_PRIVATE` CoW forks (`shared=off`).
-    pub default_golden_snapshot_id: Option<String>,
-    /// Explicit organization allowlist; empty by default (fail-closed).
-    pub org_gate: MetalV2OrgGate,
-    pub request_timeout: Duration,
-    /// Optional TLS/mTLS configuration for `cw-metal-worker` connections.
-    pub tls: Option<MetalTlsConfig>,
-}
-
-impl MetalDriverConfig {
-    /// Load `MetalDriver` configuration from process environment variables.
-    ///
-    /// Returns `Ok(None)` when `CW_METAL_WORKER_ENDPOINTS` is unset or blank so
-    /// standard Kubernetes deployments stay strictly dormant and untouched.
-    pub fn from_env() -> anyhow::Result<Option<Self>> {
-        Self::from_env_lookup(|key| std::env::var(key).ok())
-    }
-
-    /// Pure environment parser for unit testing without mutating process env.
-    pub fn from_env_lookup<F>(get: F) -> anyhow::Result<Option<Self>>
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        let raw_endpoints = match get(CW_METAL_WORKER_ENDPOINTS_ENV) {
-            Some(v) if !v.trim().is_empty() => v,
-            _ => return Ok(None),
-        };
-        let endpoints = parse_metal_worker_endpoints(&raw_endpoints)?;
-        let auth_token = get(CW_METAL_AUTH_TOKEN_ENV)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                anyhow!(
-                    "{CW_METAL_AUTH_TOKEN_ENV} must be set when {CW_METAL_WORKER_ENDPOINTS_ENV} is configured"
-                )
-            })?;
-        let raw_orgs = get(CW_METAL_V2_ALLOWED_ORGS_ENV)
-            .or_else(|| get(METAL_V2_ALLOWED_ORG_IDS_ENV))
-            .unwrap_or_default();
-        let org_gate = MetalV2OrgGate::parse(&raw_orgs)
-            .map_err(|msg| anyhow!("{CW_METAL_V2_ALLOWED_ORGS_ENV}: {msg}"))?;
-        let default_golden_snapshot_id = get(CW_METAL_DEFAULT_GOLDEN_SNAPSHOT_ID_ENV)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
-        let request_timeout = match get(CW_METAL_REQUEST_TIMEOUT_SECS_ENV) {
-            Some(raw) if !raw.trim().is_empty() => {
-                let secs: u64 = raw.trim().parse().with_context(|| {
-                    format!("{CW_METAL_REQUEST_TIMEOUT_SECS_ENV} must be a positive integer")
-                })?;
-                anyhow::ensure!(
-                    secs > 0,
-                    "{CW_METAL_REQUEST_TIMEOUT_SECS_ENV} must be greater than zero"
-                );
-                Duration::from_secs(secs)
-            }
-            _ => DEFAULT_METAL_REQUEST_TIMEOUT,
-        };
-        let tls = MetalTlsConfig::from_env_lookup(&get)?;
-        Ok(Some(Self {
-            endpoints,
-            auth_token,
-            default_golden_snapshot_id,
-            org_gate,
-            request_timeout,
-            tls,
-        }))
-    }
-}
-
-fn parse_metal_worker_endpoints(raw: &str) -> anyhow::Result<Vec<MetalWorkerEndpoint>> {
-    let mut endpoints = Vec::new();
-    let mut seen_nodes = std::collections::BTreeSet::new();
-    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let (explicit_name, raw_url) = match entry.split_once('=') {
-            Some((name, url)) => (Some(name.trim()), url.trim()),
-            None => (None, entry),
-        };
-        let parsed = reqwest::Url::parse(raw_url).with_context(|| {
-            format!("{CW_METAL_WORKER_ENDPOINTS_ENV}: invalid endpoint URL {raw_url:?}")
-        })?;
-        anyhow::ensure!(
-            matches!(parsed.scheme(), "http" | "https"),
-            "{CW_METAL_WORKER_ENDPOINTS_ENV}: endpoint URL {raw_url:?} must use http or https"
-        );
-        let host = parsed.host_str().ok_or_else(|| {
-            anyhow!("{CW_METAL_WORKER_ENDPOINTS_ENV}: endpoint URL {raw_url:?} has no host")
-        })?;
-        let node_name = match explicit_name {
-            Some(name) if !name.is_empty() => name.to_owned(),
-            Some(_) => {
-                bail!("{CW_METAL_WORKER_ENDPOINTS_ENV}: empty node name in entry {entry:?}")
-            }
-            None => host.to_owned(),
-        };
-        anyhow::ensure!(
-            seen_nodes.insert(node_name.clone()),
-            "{CW_METAL_WORKER_ENDPOINTS_ENV}: duplicate node name {node_name:?}"
-        );
-        endpoints.push(MetalWorkerEndpoint {
-            node_name,
-            base_url: raw_url.trim_end_matches('/').to_owned(),
-        });
-    }
-    anyhow::ensure!(
-        !endpoints.is_empty(),
-        "{CW_METAL_WORKER_ENDPOINTS_ENV} must contain at least one endpoint"
-    );
-    Ok(endpoints)
-}
-
-impl std::fmt::Debug for MetalDriverConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MetalDriverConfig")
-            .field("endpoints", &self.endpoints)
-            .field("auth_token", &"[REDACTED]")
-            .field(
-                "default_golden_snapshot_id",
-                &self.default_golden_snapshot_id,
-            )
-            .field("org_gate", &self.org_gate)
-            .field("request_timeout", &self.request_timeout)
-            .field("tls", &self.tls)
-            .finish()
-    }
-}
 
 /// [`RuntimeDriver`] talking directly to `cw-metal-worker` DaemonSet nodes
 /// with zero Kubernetes API or kubelet calls on the create hot path.
@@ -234,7 +87,10 @@ pub struct MetalDriver {
 
 impl MetalDriver {
     pub fn new(config: MetalDriverConfig) -> anyhow::Result<Self> {
-        let authority = EpochAuthority::generate();
+        let authority = config
+            .epoch_authority
+            .clone()
+            .unwrap_or_else(EpochAuthority::generate);
         let overlay = Arc::new(InMemoryOverlayDataplane::new(authority.verifier()));
         Self::new_with_overlay(config, authority, overlay)
     }

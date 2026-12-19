@@ -1,6 +1,6 @@
 //! `cw-metal-worker` daemon entrypoint (#8109).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -62,6 +62,17 @@ struct Cli {
     /// before unpausing a live-migrated target VM (Guardrail #4).
     #[arg(long)]
     epoch_verifier_pubkey: Option<String>,
+
+    /// Optional local IP for binding one-shot encrypted `cwmig://` migration
+    /// tunnels (defaults to `listen_addr.ip()`).
+    #[arg(long)]
+    migration_bind_ip: Option<IpAddr>,
+
+    /// Optional peer-routable IP advertised to source workers for `cwmig://`
+    /// migration tunnels (defaults to `migration_bind_ip`, or `127.0.0.1` when
+    /// unspecified).
+    #[arg(long)]
+    migration_advertise_ip: Option<IpAddr>,
 }
 
 impl std::fmt::Debug for Cli {
@@ -84,6 +95,8 @@ impl std::fmt::Debug for Cli {
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("epoch_verifier_pubkey", &self.epoch_verifier_pubkey)
+            .field("migration_bind_ip", &self.migration_bind_ip)
+            .field("migration_advertise_ip", &self.migration_advertise_ip)
             .finish()
     }
 }
@@ -211,13 +224,32 @@ async fn main() -> anyhow::Result<()> {
         )
     };
 
+    let migration_bind_ip: IpAddr = env_or(
+        cli.migration_bind_ip,
+        "CW_METAL_MIGRATION_BIND_IP",
+        listen_addr.ip(),
+        |s| s.parse().map_err(Into::into),
+    )?;
+    let default_advertise_ip = if migration_bind_ip.is_unspecified() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        migration_bind_ip
+    };
+    let migration_advertise_ip: IpAddr = env_or(
+        cli.migration_advertise_ip,
+        "CW_METAL_MIGRATION_ADVERTISE_IP",
+        default_advertise_ip,
+        |s| s.parse().map_err(Into::into),
+    )?;
+
     let cgroups = Arc::new(LinuxCgroupV2Manager::new(cgroup_root));
     let netns = Arc::new(LinuxNetnsManager::new(netns_dir));
     let vmm = Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary));
     let manager = Arc::new(
         MetalVmManager::new_with_epoch_verifier(config, cgroups, netns, vmm, epoch_verifier)
             .context("initialize cw-metal-worker VM manager")?
-            .with_peer_auth_token(auth_token.clone()),
+            .with_peer_auth_token(auth_token.clone())
+            .with_migration_tunnel_addrs(migration_bind_ip, migration_advertise_ip),
     );
     let capacity = manager.capacity();
     tracing::info!(

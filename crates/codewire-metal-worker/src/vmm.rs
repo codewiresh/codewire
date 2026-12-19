@@ -368,6 +368,12 @@ pub trait VmmBackend: Send + Sync {
     fn requires_existing_artifact_paths(&self) -> bool {
         true
     }
+    /// Whether `receive_migration`/`send_migration` speak a real socket stream
+    /// (blocking until EOF) and therefore must be bridged across nodes via the
+    /// encrypted `cwmig://` tunnel with an asynchronous target receive task.
+    fn uses_stream_transport(&self) -> bool {
+        true
+    }
 }
 
 /// Real Linux Cloud Hypervisor `v55.0` backend using `codewire-confinement`.
@@ -746,6 +752,10 @@ impl VmmBackend for InProcessVmmBackend {
     }
 
     fn requires_existing_artifact_paths(&self) -> bool {
+        false
+    }
+
+    fn uses_stream_transport(&self) -> bool {
         false
     }
 }

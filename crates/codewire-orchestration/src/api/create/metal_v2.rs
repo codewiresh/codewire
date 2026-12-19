@@ -151,6 +151,7 @@ mod tests {
             org_gate: MetalV2OrgGate::parse(allowed_orgs).expect("parse allowlist"),
             request_timeout: Duration::from_secs(5),
             tls: None,
+            epoch_authority: None,
         };
         build_runtime_driver(Some(primary), Some(cfg))
             .expect("build routing driver")
@@ -304,6 +305,7 @@ mod tests {
             org_gate: MetalV2OrgGate::parse("org-metal").expect("gate"),
             request_timeout: Duration::from_secs(5),
             tls: None,
+            epoch_authority: None,
         })
         .expect("metal driver");
         assert!(direct.has_metal_driver());

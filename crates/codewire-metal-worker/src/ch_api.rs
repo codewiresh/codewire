@@ -35,6 +35,9 @@ pub enum MigrationTransportUrl {
     UnixSocket(PathBuf),
     /// Direct TCP socket (`tcp:<ip>:<port>`) on an encrypted node overlay.
     Tcp(SocketAddr),
+    /// Authenticated AES-256-GCM worker-to-worker migration stream tunnel
+    /// (`cwmig://<ip>:<port>`), bridged to local Cloud Hypervisor Unix sockets.
+    EncryptedTunnel(SocketAddr),
 }
 
 impl MigrationTransportUrl {
@@ -67,8 +70,16 @@ impl MigrationTransportUrl {
             })?;
             return Ok(Self::Tcp(addr));
         }
+        if let Some(addr_str) = trimmed.strip_prefix("cwmig://") {
+            let addr: SocketAddr = addr_str.parse().map_err(|err| {
+                WorkerError::InvalidRequest(format!(
+                    "invalid cwmig:// migration tunnel address {addr_str:?}: {err}"
+                ))
+            })?;
+            return Ok(Self::EncryptedTunnel(addr));
+        }
         Err(WorkerError::InvalidRequest(format!(
-            "unsupported migration transport URL scheme {trimmed:?}; expected unix: or tcp:"
+            "unsupported migration transport URL scheme {trimmed:?}; expected unix:, tcp:, or cwmig://"
         )))
     }
 
@@ -76,6 +87,7 @@ impl MigrationTransportUrl {
         match self {
             Self::UnixSocket(path) => format!("unix:{}", path.display()),
             Self::Tcp(addr) => format!("tcp:{addr}"),
+            Self::EncryptedTunnel(addr) => format!("cwmig://{addr}"),
         }
     }
 }
@@ -175,6 +187,11 @@ pub async fn vm_receive_migration(
     receiver_url: &MigrationTransportUrl,
     timeout: Duration,
 ) -> Result<(), WorkerError> {
+    if matches!(receiver_url, MigrationTransportUrl::EncryptedTunnel(_)) {
+        return Err(WorkerError::InvalidRequest(
+            "cwmig:// tunnel URL must be bridged to a local unix: socket before calling Cloud Hypervisor".into(),
+        ));
+    }
     let body = serde_json::to_vec(&ReceiveMigrationPayload {
         receiver_url: receiver_url.to_ch_url(),
     })
@@ -196,6 +213,11 @@ pub async fn vm_send_migration(
     local: bool,
     timeout: Duration,
 ) -> Result<(), WorkerError> {
+    if matches!(destination_url, MigrationTransportUrl::EncryptedTunnel(_)) {
+        return Err(WorkerError::InvalidRequest(
+            "cwmig:// tunnel URL must be bridged to a local unix: socket before calling Cloud Hypervisor".into(),
+        ));
+    }
     let body = serde_json::to_vec(&SendMigrationPayload {
         destination_url: destination_url.to_ch_url(),
         local,

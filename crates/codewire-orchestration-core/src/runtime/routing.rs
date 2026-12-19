@@ -1753,6 +1753,7 @@ mod tests {
                 .expect("org gate"),
             request_timeout: Duration::from_secs(5),
             tls: None,
+            epoch_authority: None,
         };
         let driver = build_runtime_driver(Some(primary.clone()), Some(metal_cfg))
             .expect("build")
@@ -1850,6 +1851,7 @@ mod tests {
                     .expect("gate"),
                 request_timeout: Duration::from_secs(5),
                 tls: None,
+                epoch_authority: None,
             };
             build_runtime_driver(Some(primary), Some(metal_cfg))
                 .expect("build routing driver")

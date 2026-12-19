@@ -667,6 +667,7 @@ async fn m4_epoch_fencing_rejects_split_brain_and_stale_replayed_rpcs() {
         daemon_token: daemon_token.clone(),
         egress_token: create_req.egress_token.clone(),
         image_digest: create_req.image_digest.clone(),
+        stream_key_hex: None,
     };
     let prep_resp = dst_app
         .clone()
@@ -1540,6 +1541,7 @@ async fn m4_auth_middleware_fails_closed_across_all_protected_routes_and_credent
         migration_id: "m1".into(),
         expected_epoch: 1,
         destination_url: "unix:/tmp/x".into(),
+        stream_key_hex: None,
     })
     .expect("json");
     let json_qf = serde_json::to_vec(&QuiesceAndFenceRequest {
@@ -1611,6 +1613,7 @@ async fn m4_auth_middleware_fails_closed_across_all_protected_routes_and_credent
         daemon_token: "d".into(),
         egress_token: "e".into(),
         image_digest: None,
+        stream_key_hex: None,
     })
     .expect("json");
     let json_uffd_fault = br#"{"guest_offset":0}"#.to_vec();

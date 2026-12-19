@@ -19,6 +19,7 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, Verifying
 use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use zeroize::Zeroize as _;
 
 use crate::error::WorkerError;
 use crate::overlay::OverlayRouteEntry;
@@ -120,6 +121,26 @@ impl EpochAuthority {
         Self {
             signing_key: SigningKey::from_bytes(&seed),
         }
+    }
+
+    /// Construct an authority from a 64-character hex-encoded 32-byte Ed25519
+    /// seed, zeroizing temporary key buffers before returning.
+    pub fn from_seed_hex(hex_str: &str) -> Result<Self, WorkerError> {
+        let mut decoded = decode_hex(hex_str.trim()).map_err(|err| {
+            WorkerError::EpochFencingViolation(format!("invalid epoch authority seed hex: {err}"))
+        })?;
+        if decoded.len() != 32 {
+            decoded.zeroize();
+            return Err(WorkerError::EpochFencingViolation(
+                "epoch authority seed must be exactly 32 bytes (64 hex chars)".into(),
+            ));
+        }
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&decoded);
+        decoded.zeroize();
+        let authority = Self::from_seed(seed);
+        seed.zeroize();
+        Ok(authority)
     }
 
     /// Export the public [`EpochVerifier`] distributed to workers and the
@@ -578,6 +599,10 @@ pub struct PrepareMigrationRequest {
     pub egress_token: String,
     #[serde(default)]
     pub image_digest: Option<String>,
+    /// Optional hex-encoded 256-bit per-migration secret for the authenticated
+    /// AES-256-GCM cross-node migration stream tunnel (`cwmig://`).
+    #[serde(default)]
+    pub stream_key_hex: Option<String>,
 }
 
 impl std::fmt::Debug for PrepareMigrationRequest {
@@ -594,6 +619,10 @@ impl std::fmt::Debug for PrepareMigrationRequest {
             .field("virtual_ip", &self.virtual_ip)
             .field("daemon_token", &"[REDACTED]")
             .field("egress_token", &"[REDACTED]")
+            .field(
+                "stream_key_hex",
+                &self.stream_key_hex.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -618,11 +647,28 @@ pub struct PrepareMigrationResponse {
 /// Request sent to source `cw-metal-worker` (`POST /v1/vms/{vm_id}/migrate/transfer`)
 /// to stream live VM memory and device state via `PUT /api/v1/vm.send-migration`.
 /// If transfer fails, source cleanly rolls back to `Running` without fencing.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferMigrationRequest {
     pub migration_id: String,
     pub expected_epoch: u64,
     pub destination_url: String,
+    /// Required whenever `destination_url` uses the encrypted `cwmig://` tunnel.
+    #[serde(default)]
+    pub stream_key_hex: Option<String>,
+}
+
+impl std::fmt::Debug for TransferMigrationRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransferMigrationRequest")
+            .field("migration_id", &self.migration_id)
+            .field("expected_epoch", &self.expected_epoch)
+            .field("destination_url", &self.destination_url)
+            .field(
+                "stream_key_hex",
+                &self.stream_key_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Telemetry and digest proof returned once `vm.send-migration` finishes on source.
