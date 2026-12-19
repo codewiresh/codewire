@@ -86,6 +86,7 @@ const NOT_AN_ENVIRONMENT: &[&str] = &[
     // A name being chosen for an environment that does not exist yet.
     "init name",
     "create name",
+    "move name",
     // The kind of environment, not a name.
     "ls environment_type",
     "create environment_type",

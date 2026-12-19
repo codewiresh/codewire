@@ -1261,6 +1261,86 @@ pub(crate) struct ExportArgs {
     pub(crate) force: bool,
 }
 
+/// `cw move [ENV] --to <TARGET>`: move an environment between hosts.
+#[derive(Debug, Args)]
+pub(crate) struct MoveArgs {
+    #[arg(value_name = "ENV", help = "Environment name or ID")]
+    pub(crate) environment: Option<String>,
+    #[arg(
+        long = "in",
+        value_name = "ENV",
+        help = "Environment name or ID (same as ENV)"
+    )]
+    pub(crate) in_environment: Option<String>,
+    #[arg(
+        long,
+        value_name = "TARGET",
+        help = "Destination host or placement: `cloud`, `local`, or `host:<NAME>`"
+    )]
+    pub(crate) to: String,
+    #[arg(long, value_name = "NAME", help = "Destination environment name")]
+    pub(crate) name: Option<String>,
+    #[arg(long, value_name = "ORG", help = "Destination organization")]
+    pub(crate) org: Option<String>,
+    #[arg(long, value_name = "REGION", help = "Destination cloud region")]
+    pub(crate) region: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "no_include_home",
+        help = "Include scrubbed /home/codewire state (default on matching CPU architecture)"
+    )]
+    pub(crate) include_home: bool,
+    #[arg(
+        long,
+        conflicts_with = "include_home",
+        help = "Skip /home/codewire and transfer /workspace only (default on cross-architecture moves)"
+    )]
+    pub(crate) no_include_home: bool,
+    #[arg(
+        long,
+        help = "Include private SSH keys (~/.ssh/id_*); excluded by default"
+    )]
+    pub(crate) include_ssh_keys: bool,
+    #[arg(
+        long,
+        help = "Materialize host-mounted virtiofs folders into /workspace"
+    )]
+    pub(crate) include_mounts: bool,
+    #[arg(long, help = "Stop a running source VM cleanly before capture")]
+    pub(crate) stop: bool,
+    #[arg(
+        long,
+        help = "Show the move plan without stopping the VM or creating a destination"
+    )]
+    pub(crate) dry_run: bool,
+    #[arg(
+        long = "disk",
+        value_name = "GIB",
+        help = "Override destination disk size in GiB"
+    )]
+    pub(crate) disk_gb: Option<u32>,
+    #[arg(
+        long = "cpu",
+        value_name = "MILLICORES",
+        help = "Override destination CPU in millicores"
+    )]
+    pub(crate) cpu_millicores: Option<u32>,
+    #[arg(
+        long = "memory",
+        value_name = "MIB",
+        help = "Override destination memory in MiB"
+    )]
+    pub(crate) memory_mb: Option<u32>,
+    #[arg(long, value_name = "PROFILE", help = "Destination credential profile")]
+    pub(crate) profile: Option<String>,
+    #[arg(long, value_name = "PROJECT", help = "Destination secret project")]
+    pub(crate) secrets: Option<String>,
+    #[arg(long, value_name = "POLICY", help = "Destination network policy")]
+    pub(crate) policy: Option<String>,
+    #[arg(long, value_name = "NETWORK", help = "Destination Mesh network")]
+    pub(crate) network: Option<String>,
+}
+
 /// A `cw ports` request after its environment selector was resolved.
 #[derive(Debug)]
 pub(crate) struct EnvPortTarget {
@@ -2264,6 +2344,7 @@ pub(crate) mod lifecycle_output;
 mod login;
 pub(crate) mod mesh_commands;
 mod message_target;
+mod move_env;
 mod organizations;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod placement_choice;
@@ -2297,6 +2378,7 @@ pub(crate) use login::{LoginArgs, handle_login_command};
 pub use mesh_commands::owner::LocalMeshOwner;
 pub(crate) use mesh_commands::retained::StateDir as MeshStateDir;
 pub(crate) use mesh_commands::*;
+pub(crate) use move_env::handle_move;
 pub(crate) use organizations::*;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use placement_choice::{

@@ -43,6 +43,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
             "init",
             "update",
             "export",
+            "move",
             "cp",
             "artifacts",
             "credentials",

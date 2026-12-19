@@ -669,6 +669,11 @@ What to do next:
     )]
     Export(ExportArgs),
     #[command(
+        about = "Move an environment to another host or to Codewire Cloud",
+        long_about = "Move an environment's persistent state and configuration between hosts:\n  cw move ENV --to cloud [--stop] [--name NEW]\n  cw move ENV --to cloud --dry-run\n\nThe source local VM is kept intact and stopped; the destination gets a fresh environment identity. Matching CPU architectures include scrubbed /home/codewire by default; cross-architecture moves transfer /workspace only unless --include-home is passed. Private SSH keys (~/.ssh/id_*) and Codewire-delivered logins are excluded by default."
+    )]
+    Move(MoveArgs),
+    #[command(
         about = "Create an environment without launching an agent",
         long_about = "Create a new environment from the nearest codewire.yaml and direct CLI flags; flags win over the file.\n\nThe search starts in the current directory (--path for --local) and goes up to the root of its Git repository; outside a Git repository only that directory is checked. --file selects another file. The create shows which configuration it uses before it starts.\n\nMultiple repos can be specified as positional args or with --repo flags, on both placements; each is cloned into its own path, and they replace the file's repositories.\nUse URL[@branch][::/workspace/path] to set a branch and optional checkout path per repo.\n\nWith --local, create a local VM; with --cloud, a cloud environment. A local VM mounts the current directory live by default (--path-mode mount), or clones listed repositories (--path-mode clone) unless you pass --path-mode mount. Starting an existing environment uses its saved configuration, never a changed file."
     )]
@@ -1188,6 +1193,7 @@ where
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::LocalHttps { command } => commands::handle_local_https(command).await,
         Command::Export(args) => handle_export(&globals, args).await,
+        Command::Move(args) => handle_move(&globals, args).await,
         command @ (Command::Info(_)
         | Command::Create(_)
         | Command::Start(_)
