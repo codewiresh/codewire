@@ -620,7 +620,7 @@ SSH_AUTH_SOCK="$desktop_work/workspace-agent" setsid "$desktop_root/start" \
 desktop_pid=$!
 desktop_ready=false
 for _ in $(seq 150); do
-  if [ "$(DISPLAY=:1 xdotool getdisplaygeometry 2>/dev/null)" = '1600 1000' ] &&
+  if [ "$(DISPLAY=:1 xdotool getdisplaygeometry 2>/dev/null)" = '1920 1080' ] &&
     [ -n "$(DISPLAY=:1 xdotool search --class xfce4-panel 2>/dev/null)" ]; then
     desktop_ready=true
     break

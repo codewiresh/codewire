@@ -263,7 +263,7 @@ cat >"$work/bin/xdotool" <<'EOF'
 #!/bin/sh
 [ "${DISPLAY:-}" = :1 ] && [ -e "$FAKE_X11_ROOT/X1" ] || exit 1
 case "$*" in
-  getdisplaygeometry) printf '1600 1000\n' ;;
+  getdisplaygeometry) printf '1920 1080\n' ;;
   'search --class xfce4-panel') printf '4194305\n' ;;
   *) exit 99 ;;
 esac
