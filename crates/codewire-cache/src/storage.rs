@@ -21,6 +21,12 @@ pub struct ObjectMeta {
     pub size_bytes: u64,
 }
 
+/// Streamed object payload returned by [`ObjectStore::get`].
+pub struct ObjectBody {
+    pub body: axum::body::Body,
+    pub content_length: Option<u64>,
+}
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("object not found")]
@@ -32,7 +38,7 @@ pub enum StorageError {
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StorageError>;
-    async fn get(&self, key: &str) -> Result<Option<Bytes>, StorageError>;
+    async fn get(&self, key: &str) -> Result<Option<ObjectBody>, StorageError>;
     async fn put(&self, key: &str, body: Bytes) -> Result<(), StorageError>;
 }
 
@@ -68,12 +74,15 @@ impl ObjectStore for MemoryObjectStore {
         }))
     }
 
-    async fn get(&self, key: &str) -> Result<Option<Bytes>, StorageError> {
+    async fn get(&self, key: &str) -> Result<Option<ObjectBody>, StorageError> {
         let guard = self
             .objects
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard.get(key).cloned())
+        Ok(guard.get(key).map(|bytes| ObjectBody {
+            content_length: Some(bytes.len() as u64),
+            body: axum::body::Body::from(bytes.clone()),
+        }))
     }
 
     async fn put(&self, key: &str, body: Bytes) -> Result<(), StorageError> {
@@ -197,7 +206,7 @@ impl ObjectStore for S3ObjectStore {
         Ok(Some(ObjectMeta { size_bytes }))
     }
 
-    async fn get(&self, key: &str) -> Result<Option<Bytes>, StorageError> {
+    async fn get(&self, key: &str) -> Result<Option<ObjectBody>, StorageError> {
         let url = self.object_url(key);
         let headers = self.sign_request("GET", &url, b"")?;
         let resp = self
@@ -216,11 +225,15 @@ impl ObjectStore for S3ObjectStore {
                 resp.status()
             )));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| StorageError::Backend(e.to_string()))?;
-        Ok(Some(bytes))
+        let content_length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        Ok(Some(ObjectBody {
+            body: axum::body::Body::from_stream(resp.bytes_stream()),
+            content_length,
+        }))
     }
 
     async fn put(&self, key: &str, body: Bytes) -> Result<(), StorageError> {

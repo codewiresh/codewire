@@ -8,8 +8,12 @@ use url::{Host, Url};
 
 use crate::token::SigningKeyRing;
 
-/// Default maximum cached object size (2 GiB).
-pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default maximum cached object size (64 MiB).
+///
+/// Sized for 512 MiB cache pods so a single PUT cannot OOMKill the pod.
+pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
+/// Default maximum aggregate in-flight PUT body bytes buffered across concurrent requests (128 MiB).
+pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: u64 = 128 * 1024 * 1024;
 /// Default policy-version in-memory cache TTL (5 seconds).
 pub const DEFAULT_POLICY_CACHE_TTL_SECS: u64 = 5;
 
@@ -21,6 +25,7 @@ pub struct CacheConfig {
     pub allowlisted_issuers: HashSet<String>,
     pub database_url: String,
     pub max_object_bytes: u64,
+    pub max_inflight_body_bytes: u64,
     pub policy_cache_ttl_secs: u64,
     pub s3: S3Config,
     pub signing_keys: SigningKeyRing,
@@ -99,7 +104,13 @@ impl CacheConfig {
         let max_object_bytes = std::env::var("CACHE_MAX_OBJECT_BYTES")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_MAX_OBJECT_BYTES);
+        let max_inflight_body_bytes = std::env::var("CACHE_MAX_INFLIGHT_BODY_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_INFLIGHT_BODY_BYTES);
         let policy_cache_ttl_secs = std::env::var("CACHE_POLICY_CACHE_TTL_SECS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -141,6 +152,7 @@ impl CacheConfig {
             allowlisted_issuers,
             database_url,
             max_object_bytes,
+            max_inflight_body_bytes,
             policy_cache_ttl_secs,
             s3,
             signing_keys,

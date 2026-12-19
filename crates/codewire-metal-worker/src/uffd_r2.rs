@@ -412,6 +412,11 @@ impl R2ObjectStore for InMemoryR2ObjectStore {
 }
 
 /// Minimal HTTP/1.1 object-store client targeting an internal R2/S3 chunk
+/// Default maximum HTTP GET attempts (initial + retries) for `HttpR2ObjectStore`.
+const DEFAULT_HTTP_R2_MAX_ATTEMPTS: u32 = 3;
+/// Base exponential backoff between transient HTTP R2 retries.
+const DEFAULT_HTTP_R2_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+
 /// gateway endpoint (`http://<host>[:<port>][/<prefix>]`), matching the
 /// zero-extra-dependency pattern of `HttpPeerChunkSource`.
 #[derive(Clone)]
@@ -421,6 +426,8 @@ pub struct HttpR2ObjectStore {
     path_prefix: String,
     auth_token: Option<Arc<String>>,
     timeout: Duration,
+    max_attempts: u32,
+    base_retry_backoff: Duration,
 }
 
 impl std::fmt::Debug for HttpR2ObjectStore {
@@ -433,6 +440,7 @@ impl std::fmt::Debug for HttpR2ObjectStore {
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("timeout", &self.timeout)
+            .field("max_attempts", &self.max_attempts)
             .finish()
     }
 }
@@ -484,7 +492,16 @@ impl HttpR2ObjectStore {
             path_prefix: prefix.trim_end_matches('/').to_owned(),
             auth_token,
             timeout,
+            max_attempts: DEFAULT_HTTP_R2_MAX_ATTEMPTS,
+            base_retry_backoff: DEFAULT_HTTP_R2_RETRY_BACKOFF,
         })
+    }
+
+    /// Override retry attempts (clamped to >= 1) and base exponential backoff.
+    pub fn with_retry_policy(mut self, max_attempts: u32, base_retry_backoff: Duration) -> Self {
+        self.max_attempts = max_attempts.max(1);
+        self.base_retry_backoff = base_retry_backoff;
+        self
     }
 
     fn path_for(&self, object_key: &str) -> Result<String, WorkerError> {
@@ -506,14 +523,14 @@ impl HttpR2ObjectStore {
         }
     }
 
-    async fn get_inner(&self, path: &str) -> Result<Vec<u8>, WorkerError> {
+    async fn get_inner(&self, path: &str) -> Result<Vec<u8>, HttpFetchError> {
         let mut stream = TcpStream::connect(&self.connect_addr)
             .await
             .map_err(|err| {
-                WorkerError::Uffd(format!(
+                HttpFetchError::retryable(WorkerError::Uffd(format!(
                     "connect R2 gateway {} for {path}: {err}",
                     self.connect_addr
-                ))
+                )))
             })?;
         let mut req = format!(
             "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
@@ -521,9 +538,9 @@ impl HttpR2ObjectStore {
         );
         if let Some(token) = &self.auth_token {
             if token.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-                return Err(WorkerError::InvalidRequest(
+                return Err(HttpFetchError::permanent(WorkerError::InvalidRequest(
                     "invalid R2 gateway auth token".into(),
-                ));
+                )));
             }
             req.push_str("Authorization: Bearer ");
             req.push_str(token);
@@ -531,51 +548,179 @@ impl HttpR2ObjectStore {
         }
         req.push_str("\r\n");
 
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|err| WorkerError::Uffd(format!("write R2 GET {path}: {err}")))?;
-        stream
-            .flush()
-            .await
-            .map_err(|err| WorkerError::Uffd(format!("flush R2 GET {path}: {err}")))?;
+        stream.write_all(req.as_bytes()).await.map_err(|err| {
+            HttpFetchError::retryable(WorkerError::Uffd(format!("write R2 GET {path}: {err}")))
+        })?;
+        stream.flush().await.map_err(|err| {
+            HttpFetchError::retryable(WorkerError::Uffd(format!("flush R2 GET {path}: {err}")))
+        })?;
 
         let mut raw = Vec::new();
         let mut limited =
             stream.take(u64::try_from(MAX_SEALED_CHUNK_HTTP_BYTES).unwrap_or(u64::MAX));
-        limited
-            .read_to_end(&mut raw)
-            .await
-            .map_err(|err| WorkerError::Uffd(format!("read R2 GET {path}: {err}")))?;
+        limited.read_to_end(&mut raw).await.map_err(|err| {
+            HttpFetchError::retryable(WorkerError::Uffd(format!("read R2 GET {path}: {err}")))
+        })?;
 
         let split = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| WorkerError::Uffd("malformed HTTP response from R2 gateway".into()))?;
-        let head = std::str::from_utf8(&raw[..split])
-            .map_err(|_| WorkerError::Uffd("non-UTF-8 HTTP headers from R2 gateway".into()))?;
-        let status_line = head
-            .lines()
-            .next()
-            .ok_or_else(|| WorkerError::Uffd("empty HTTP status line from R2 gateway".into()))?;
+            .ok_or_else(|| {
+                HttpFetchError::retryable(WorkerError::Uffd(
+                    "malformed HTTP response from R2 gateway".into(),
+                ))
+            })?;
+        let head = std::str::from_utf8(&raw[..split]).map_err(|_| {
+            HttpFetchError::permanent(WorkerError::Uffd(
+                "non-UTF-8 HTTP headers from R2 gateway".into(),
+            ))
+        })?;
+        let mut lines = head.lines();
+        let status_line = lines.next().ok_or_else(|| {
+            HttpFetchError::retryable(WorkerError::Uffd(
+                "empty HTTP status line from R2 gateway".into(),
+            ))
+        })?;
         let status: u16 = status_line
             .split_whitespace()
             .nth(1)
-            .ok_or_else(|| WorkerError::Uffd(format!("malformed R2 status line: {status_line:?}")))?
+            .ok_or_else(|| {
+                HttpFetchError::permanent(WorkerError::Uffd(format!(
+                    "malformed R2 status line: {status_line:?}"
+                )))
+            })?
             .parse()
-            .map_err(|_| WorkerError::Uffd(format!("invalid R2 status code: {status_line:?}")))?;
-        let body = raw[split + 4..].to_vec();
-        match status {
-            200..=299 => Ok(body),
-            401 => Err(WorkerError::Unauthorized),
-            403 => Err(WorkerError::EpochFencingViolation(format!(
-                "R2 gateway denied access to {path}"
-            ))),
-            404 => Err(WorkerError::NotFound(path.to_owned())),
-            code => Err(WorkerError::Uffd(format!(
-                "R2 gateway returned HTTP {code} for {path}"
-            ))),
+            .map_err(|_| {
+                HttpFetchError::permanent(WorkerError::Uffd(format!(
+                    "invalid R2 status code: {status_line:?}"
+                )))
+            })?;
+
+        let mut is_chunked = false;
+        let mut content_length: Option<usize> = None;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                let name = name.trim();
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("transfer-encoding")
+                    && value
+                        .split(',')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                } else if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.parse::<usize>().ok();
+                }
+            }
         }
+
+        let raw_body = &raw[split + 4..];
+        match status {
+            200..=299 => {
+                if is_chunked {
+                    decode_chunked_body(raw_body, MAX_SEALED_CHUNK_HTTP_BYTES)
+                        .map_err(HttpFetchError::retryable)
+                } else {
+                    if let Some(expected) = content_length
+                        && raw_body.len() < expected
+                    {
+                        return Err(HttpFetchError::retryable(WorkerError::Uffd(format!(
+                            "truncated R2 HTTP body for {path}: got {} bytes, expected {expected}",
+                            raw_body.len()
+                        ))));
+                    }
+                    Ok(raw_body.to_vec())
+                }
+            }
+            401 => Err(HttpFetchError::permanent(WorkerError::Unauthorized)),
+            403 => Err(HttpFetchError::permanent(
+                WorkerError::EpochFencingViolation(format!("R2 gateway denied access to {path}")),
+            )),
+            404 => Err(HttpFetchError::permanent(WorkerError::NotFound(
+                path.to_owned(),
+            ))),
+            408 | 429 | 500..=599 => Err(HttpFetchError::retryable(WorkerError::Uffd(format!(
+                "R2 gateway returned transient HTTP {status} for {path}"
+            )))),
+            code => Err(HttpFetchError::permanent(WorkerError::Uffd(format!(
+                "R2 gateway returned HTTP {code} for {path}"
+            )))),
+        }
+    }
+}
+
+struct HttpFetchError {
+    err: WorkerError,
+    retryable: bool,
+}
+
+impl HttpFetchError {
+    fn retryable(err: WorkerError) -> Self {
+        Self {
+            err,
+            retryable: true,
+        }
+    }
+
+    fn permanent(err: WorkerError) -> Self {
+        Self {
+            err,
+            retryable: false,
+        }
+    }
+}
+
+/// Decode an RFC 9112 `Transfer-Encoding: chunked` HTTP/1.1 body.
+fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, WorkerError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(WorkerError::Uffd(
+                "truncated chunked HTTP response: missing chunk-size CRLF".into(),
+            ));
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf]).map_err(|_| {
+            WorkerError::Uffd("invalid UTF-8 in chunked HTTP response size line".into())
+        })?;
+        // Strip optional chunk extensions (`;ext=val`) per RFC 9112 section 7.1.1.
+        let hex_size = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_size, 16).map_err(|_| {
+            WorkerError::Uffd(format!("invalid chunked HTTP chunk size {size_line:?}"))
+        })?;
+        pos += rel_crlf + 2;
+
+        if chunk_len == 0 {
+            // Terminal chunk followed by optional trailer fields and final CRLF.
+            if raw[pos..].starts_with(b"\r\n") || raw[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(out);
+            }
+            return Err(WorkerError::Uffd(
+                "truncated chunked HTTP response: missing terminating CRLF".into(),
+            ));
+        }
+
+        let next_total = out.len().saturating_add(chunk_len);
+        if next_total > max_bytes {
+            return Err(WorkerError::Uffd(format!(
+                "chunked HTTP response exceeds maximum size {max_bytes}"
+            )));
+        }
+        let chunk_end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| WorkerError::Uffd("chunked HTTP response offset overflow".into()))?;
+        if chunk_end + 2 > raw.len() {
+            return Err(WorkerError::Uffd(
+                "truncated chunked HTTP response: incomplete chunk payload".into(),
+            ));
+        }
+        if &raw[chunk_end..chunk_end + 2] != b"\r\n" {
+            return Err(WorkerError::Uffd(
+                "malformed chunked HTTP response: missing CRLF after chunk payload".into(),
+            ));
+        }
+        out.extend_from_slice(&raw[pos..chunk_end]);
+        pos = chunk_end + 2;
     }
 }
 
@@ -583,14 +728,42 @@ impl HttpR2ObjectStore {
 impl R2ObjectStore for HttpR2ObjectStore {
     async fn get_object(&self, object_key: &str) -> Result<Vec<u8>, WorkerError> {
         let path = self.path_for(object_key)?;
-        tokio::time::timeout(self.timeout, self.get_inner(&path))
-            .await
-            .map_err(|_| {
-                WorkerError::Uffd(format!(
+        let attempts = self.max_attempts.max(1);
+        let mut last_err = None;
+        for attempt in 1..=attempts {
+            let result = match tokio::time::timeout(self.timeout, self.get_inner(&path)).await {
+                Ok(res) => res,
+                Err(_) => Err(HttpFetchError::retryable(WorkerError::Uffd(format!(
                     "R2 object fetch {path} timed out after {}s",
                     self.timeout.as_secs()
-                ))
-            })?
+                )))),
+            };
+            match result {
+                Ok(body) => return Ok(body),
+                Err(fetch_err) => {
+                    if !fetch_err.retryable || attempt == attempts {
+                        return Err(fetch_err.err);
+                    }
+                    let shift = (attempt - 1).min(6);
+                    let backoff = self.base_retry_backoff.saturating_mul(1u32 << shift);
+                    tracing::warn!(
+                        path = %path,
+                        attempt,
+                        max_attempts = attempts,
+                        backoff_ms = backoff.as_millis(),
+                        error = %fetch_err.err,
+                        "retrying transient R2 object fetch"
+                    );
+                    last_err = Some(fetch_err.err);
+                    if !backoff.is_zero() {
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            WorkerError::Uffd(format!("R2 object fetch {path} failed with no attempts"))
+        }))
     }
 
     async fn put_object(&self, _object_key: &str, _data: Vec<u8>) -> Result<(), WorkerError> {

@@ -46,6 +46,10 @@ spec:
           env:
             - name: CACHE_LISTEN_ADDR
               value: "0.0.0.0:8092"
+            - name: CACHE_MAX_OBJECT_BYTES
+              value: "67108864"
+            - name: CACHE_MAX_INFLIGHT_BODY_BYTES
+              value: "134217728"
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:

@@ -13,22 +13,32 @@ use bytes::Bytes;
 use chrono::Utc;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::jwks::JwksProvider;
 use crate::oidc::{ExchangeDeps, ExchangeError, ExchangeRequest, exchange_oidc_token};
 use crate::policy::CachedPolicyStore;
 use crate::scope::{deterministic_object_key, normalize_webdav_path, validate_sha256_hex};
-use crate::storage::ObjectStore;
+use crate::storage::{ObjectBody, ObjectStore};
 use crate::token::{CacheTokenClaims, SigningKeyRing};
 
 pub struct CacheAppState {
     pub cache_origin: String,
     pub identity_issuer_base: Option<String>,
     pub max_object_bytes: u64,
+    pub inflight_body_budget: Arc<Semaphore>,
     pub policy: Arc<CachedPolicyStore>,
     pub jwks: Arc<dyn JwksProvider>,
     pub signer: SigningKeyRing,
     pub storage: Arc<dyn ObjectStore>,
+}
+
+/// Build a bounded global byte-budget semaphore for in-flight PUT bodies.
+pub fn inflight_body_budget(max_bytes: u64) -> Arc<Semaphore> {
+    let permits = usize::try_from(max_bytes)
+        .unwrap_or(usize::MAX)
+        .min(Semaphore::MAX_PERMITS);
+    Arc::new(Semaphore::new(permits))
 }
 
 pub fn build_router(state: Arc<CacheAppState>) -> Router {
@@ -117,18 +127,95 @@ async fn authenticate_bearer(
     Ok(claims)
 }
 
-async fn read_bounded_body(body: Body, max_bytes: u64) -> Result<Bytes, StatusCode> {
+struct BoundedBody {
+    bytes: Bytes,
+    sha256_hex: Option<String>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+fn acquire_byte_permits(
+    budget: &Arc<Semaphore>,
+    held: &mut Option<OwnedSemaphorePermit>,
+    mut bytes: usize,
+) -> Result<(), StatusCode> {
+    while bytes > 0 {
+        let max_u32 = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+        let take = bytes.min(max_u32);
+        let permits = u32::try_from(take).unwrap_or(u32::MAX);
+        let permit = Arc::clone(budget)
+            .try_acquire_many_owned(permits)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        match held {
+            Some(existing) => existing.merge(permit),
+            None => *held = Some(permit),
+        }
+        bytes -= take;
+    }
+    Ok(())
+}
+
+async fn read_bounded_body(
+    headers: &HeaderMap,
+    body: Body,
+    max_bytes: u64,
+    budget: &Arc<Semaphore>,
+    compute_sha256: bool,
+) -> Result<BoundedBody, StatusCode> {
+    if let Some(declared) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        && declared > max_bytes
+    {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
     let mut stream = body.into_data_stream();
     let mut buf = Vec::new();
+    let mut hasher = compute_sha256.then(Sha256::new);
+    let mut held_permit = None;
+
     while let Some(frame_res) = futures::StreamExt::next(&mut stream).await {
         let chunk = frame_res.map_err(|_| StatusCode::BAD_REQUEST)?;
         let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
         if next_len > max_bytes {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
+        acquire_byte_permits(budget, &mut held_permit, chunk.len())?;
+        if let Some(ref mut h) = hasher {
+            h.update(&chunk);
+        }
         buf.extend_from_slice(&chunk);
     }
-    Ok(Bytes::from(buf))
+
+    let sha256_hex = hasher.map(|h| {
+        let digest = h.finalize();
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            // Writing to a String is infallible.
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    });
+
+    Ok(BoundedBody {
+        bytes: Bytes::from(buf),
+        sha256_hex,
+        _permit: held_permit,
+    })
+}
+
+fn streamed_object_response(obj: ObjectBody) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream");
+    if let Some(len) = obj.content_length {
+        builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+    }
+    builder
+        .body(obj.body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn webdav_propfind_collection_response(href: &str) -> Response {
@@ -249,14 +336,7 @@ async fn handle_webdav(
             for scope in &claims.read_scopes {
                 let key = deterministic_object_key(&claims.org_id, scope, "webdav", &norm_path);
                 match state.storage.get(&key).await {
-                    Ok(Some(data)) => {
-                        return (
-                            StatusCode::OK,
-                            [(header::CONTENT_TYPE, "application/octet-stream")],
-                            data,
-                        )
-                            .into_response();
-                    }
+                    Ok(Some(obj)) => return streamed_object_response(obj),
                     Ok(None) => continue,
                     Err(e) => {
                         tracing::warn!(error = %e, "webdav get storage error");
@@ -270,12 +350,20 @@ async fn handle_webdav(
             let Some(write_scope) = claims.write_scope.as_deref() else {
                 return StatusCode::FORBIDDEN.into_response();
             };
-            let data = match read_bounded_body(body, state.max_object_bytes).await {
-                Ok(data) => data,
+            let bounded = match read_bounded_body(
+                &headers,
+                body,
+                state.max_object_bytes,
+                &state.inflight_body_budget,
+                false,
+            )
+            .await
+            {
+                Ok(bounded) => bounded,
                 Err(status) => return status.into_response(),
             };
             let key = deterministic_object_key(&claims.org_id, write_scope, "webdav", &norm_path);
-            if let Err(e) = state.storage.put(&key, data).await {
+            if let Err(e) = state.storage.put(&key, bounded.bytes).await {
                 tracing::warn!(error = %e, "webdav put storage error");
                 return StatusCode::BAD_GATEWAY.into_response();
             }
@@ -326,14 +414,7 @@ async fn handle_cas(
             for scope in &claims.read_scopes {
                 let key = deterministic_object_key(&claims.org_id, scope, "cas", digest);
                 match state.storage.get(&key).await {
-                    Ok(Some(data)) => {
-                        return (
-                            StatusCode::OK,
-                            [(header::CONTENT_TYPE, "application/octet-stream")],
-                            data,
-                        )
-                            .into_response();
-                    }
+                    Ok(Some(obj)) => return streamed_object_response(obj),
                     Ok(None) => continue,
                     Err(e) => {
                         tracing::warn!(error = %e, "cas get storage error");
@@ -347,27 +428,19 @@ async fn handle_cas(
             let Some(write_scope) = claims.write_scope.as_deref() else {
                 return StatusCode::FORBIDDEN.into_response();
             };
-            let mut stream = body.into_data_stream();
-            let mut buf = Vec::new();
-            let mut hasher = Sha256::new();
-            while let Some(frame_res) = futures::StreamExt::next(&mut stream).await {
-                let Ok(chunk) = frame_res else {
-                    return StatusCode::BAD_REQUEST.into_response();
-                };
-                let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
-                if next_len > state.max_object_bytes {
-                    return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-                }
-                hasher.update(&chunk);
-                buf.extend_from_slice(&chunk);
-            }
-            let actual_bytes = hasher.finalize();
-            let mut actual_hex = String::with_capacity(64);
-            for byte in actual_bytes {
-                use std::fmt::Write as _;
-                let _ = write!(&mut actual_hex, "{byte:02x}");
-            }
-            if actual_hex != digest {
+            let bounded = match read_bounded_body(
+                &headers,
+                body,
+                state.max_object_bytes,
+                &state.inflight_body_budget,
+                true,
+            )
+            .await
+            {
+                Ok(bounded) => bounded,
+                Err(status) => return status.into_response(),
+            };
+            if bounded.sha256_hex.as_deref() != Some(digest) {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": "sha256 digest mismatch" })),
@@ -385,7 +458,7 @@ async fn handle_cas(
                     return StatusCode::BAD_GATEWAY.into_response();
                 }
             }
-            if let Err(e) = state.storage.put(&key, Bytes::from(buf)).await {
+            if let Err(e) = state.storage.put(&key, bounded.bytes).await {
                 tracing::warn!(error = %e, "cas put storage error");
                 return StatusCode::BAD_GATEWAY.into_response();
             }

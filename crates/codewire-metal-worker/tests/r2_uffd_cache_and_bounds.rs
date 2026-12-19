@@ -506,3 +506,248 @@ fn noisy_neighbor_cgroup_v2_and_ch_disk_io_bounds_are_enforced() {
     }
     assert!(tampered.validate_guardrails().is_err());
 }
+
+#[tokio::test]
+async fn single_flight_cancelled_leader_does_not_deadlock_waiter() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use codewire_metal_worker::error::WorkerError;
+    use codewire_metal_worker::uffd::CachedChunkSource;
+    use tokio::sync::Notify;
+
+    struct BlockingOnceSource {
+        calls: AtomicUsize,
+        first_entered: Notify,
+        payload: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl ChunkSource for BlockingOnceSource {
+        async fn fetch_chunk(
+            &self,
+            _organization_id: &str,
+            _snapshot_id: &str,
+            _chunk_index: u32,
+        ) -> Result<Vec<u8>, WorkerError> {
+            let n = self.calls.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                self.first_entered.notify_one();
+                // Park forever; the leader task will be aborted while awaiting here.
+                std::future::pending::<()>().await;
+            }
+            Ok(self.payload.clone())
+        }
+    }
+
+    let payload = vec![0x5A; CHUNK_SIZE as usize];
+    let desc = ChunkDescriptor {
+        chunk_index: 0,
+        byte_len: CHUNK_SIZE,
+        sha256_hex: sha256_hex(&payload),
+    };
+    let upstream = Arc::new(BlockingOnceSource {
+        calls: AtomicUsize::new(0),
+        first_entered: Notify::new(),
+        payload: payload.clone(),
+    });
+    let cache = Arc::new(CachedChunkSource::new(
+        Arc::clone(&upstream) as Arc<dyn ChunkSource>,
+        1024 * 1024,
+    ));
+
+    // Spawn leader (e.g., background prefetch) that blocks inside upstream fetch.
+    let leader_cache = Arc::clone(&cache);
+    let leader_desc = desc.clone();
+    let leader = tokio::spawn(async move {
+        leader_cache
+            .fetch_verified("org-a", "snap-cancel", &leader_desc)
+            .await
+    });
+    upstream.first_entered.notified().await;
+
+    // Spawn coalesced waiter (e.g., demand fault) on the same chunk.
+    let waiter_cache = Arc::clone(&cache);
+    let waiter_desc = desc.clone();
+    let waiter = tokio::spawn(async move {
+        waiter_cache
+            .fetch_verified("org-a", "snap-cancel", &waiter_desc)
+            .await
+    });
+    // Yield briefly so the waiter registers on the inflight slot.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(cache.coalesced_waiters(), 1);
+
+    // Abort the leader mid-flight; RAII Drop guard must release the inflight slot
+    // and wake the waiter so it takes over and succeeds without deadlocking.
+    leader.abort();
+    let _ = leader.await;
+
+    let result = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("waiter must not deadlock after leader cancellation")
+        .expect("waiter join")
+        .expect("waiter must fetch verified chunk");
+    assert_eq!(result.as_slice(), payload.as_slice());
+    assert_eq!(upstream.calls.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test]
+async fn http_r2_store_decodes_chunked_and_retries_transient_errors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use codewire_metal_worker::error::WorkerError;
+    use codewire_metal_worker::uffd_r2::{HttpR2ObjectStore, R2ObjectStore};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local r2 test listener");
+    let addr = listener.local_addr().expect("local addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = [0u8; 1024];
+            let n = sock.read(&mut req_buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let attempt = hits_srv.fetch_add(1, Ordering::AcqRel);
+            if req.contains("/missing") {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            } else if attempt == 0 {
+                // Transient 503 on first attempt.
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            } else if attempt == 1 {
+                // Truncated Content-Length body on second attempt.
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+                    .await;
+            } else {
+                // Chunked transfer-encoding with chunk extension on third attempt.
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                          5;ext=1\r\nhello\r\n\
+                          6\r\n-world\r\n\
+                          0\r\n\r\n",
+                    )
+                    .await;
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let store = HttpR2ObjectStore::new(&format!("http://{addr}/r2"), None, Duration::from_secs(2))
+        .expect("build HttpR2ObjectStore")
+        .with_retry_policy(3, Duration::from_millis(10));
+
+    let body = store
+        .get_object("org/snap/chunks/00000000.cwe")
+        .await
+        .expect("third attempt should succeed with decoded chunked body");
+    assert_eq!(body, b"hello-world");
+    assert_eq!(hits.load(Ordering::Acquire), 3);
+
+    // Permanent 404 must fail fast on a single attempt without retrying.
+    let before_404 = hits.load(Ordering::Acquire);
+    let err = store
+        .get_object("missing")
+        .await
+        .expect_err("404 must fail");
+    assert!(matches!(err, WorkerError::NotFound(_)));
+    assert_eq!(hits.load(Ordering::Acquire), before_404 + 1);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn kernel_uffd_fatal_fault_unregisters_and_invokes_abort_callback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use codewire_metal_worker::error::WorkerError;
+
+    struct AlwaysFailSource;
+
+    #[async_trait]
+    impl ChunkSource for AlwaysFailSource {
+        async fn fetch_chunk(
+            &self,
+            _organization_id: &str,
+            _snapshot_id: &str,
+            chunk_index: u32,
+        ) -> Result<Vec<u8>, WorkerError> {
+            Err(WorkerError::Uffd(format!(
+                "simulated permanent R2 failure on chunk {chunk_index}"
+            )))
+        }
+    }
+
+    let cap = probe_uffd_capability();
+    if !cap.supported {
+        return;
+    }
+
+    let manifest = ChunkManifest {
+        snapshot_id: "snap-fatal-fault".into(),
+        organization_id: "org-fatal".into(),
+        total_memory_bytes: u64::from(CHUNK_SIZE) * 2,
+        chunk_size_bytes: CHUNK_SIZE,
+        present_chunks: vec![ChunkDescriptor {
+            chunk_index: 0,
+            byte_len: CHUNK_SIZE,
+            sha256_hex: sha256_hex(&vec![0x11; CHUNK_SIZE as usize]),
+        }],
+    };
+    let aborted = Arc::new(AtomicBool::new(false));
+    let aborted_cb = Arc::clone(&aborted);
+
+    let bridge = UffdBridge::start_with_capability_and_fault_handler(
+        manifest,
+        Arc::new(AlwaysFailSource),
+        0,
+        UffdFallbackPolicy::FailClosed,
+        false,
+        cap,
+        Some(Arc::new(move |_reason: &str| {
+            aborted_cb.store(true, Ordering::Release);
+        })),
+    )
+    .expect("start real KernelUffd bridge");
+
+    // Triggering a page fault on chunk 0 fails upstream; the fault loop must
+    // unregister the UFFD region so `read_guest_bytes` returns promptly with an
+    // error instead of deadlocking forever in kernel `handle_userfault()`.
+    let bridge = Arc::new(bridge);
+    let reader = Arc::clone(&bridge);
+    let read_res = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || reader.read_guest_bytes(0, CHUNK_SIZE as usize)),
+    )
+    .await
+    .expect("read_guest_bytes must not deadlock when UFFD fault fails")
+    .expect("spawn_blocking join");
+    assert!(read_res.is_err(), "read after fatal fault must return Err");
+    assert!(
+        aborted.load(Ordering::Acquire),
+        "fatal fault callback must fire"
+    );
+    assert!(bridge.fatal_error().is_some());
+    assert!(bridge.pager().is_cancelled());
+
+    if let Ok(mut owned) = Arc::try_unwrap(bridge) {
+        owned.shutdown();
+    }
+}

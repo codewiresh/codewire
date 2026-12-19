@@ -7,7 +7,7 @@ use anyhow::Context;
 use codewire_cache::config::CacheConfig;
 use codewire_cache::jwks::HttpJwksProvider;
 use codewire_cache::policy::{CachedPolicyStore, PgPolicyStore};
-use codewire_cache::routes::{CacheAppState, build_router};
+use codewire_cache::routes::{CacheAppState, build_router, inflight_body_budget};
 use codewire_cache::storage::S3ObjectStore;
 
 #[tokio::main]
@@ -38,6 +38,7 @@ async fn main() -> anyhow::Result<()> {
         cache_origin: cfg.cache_origin.clone(),
         identity_issuer_base: cfg.identity_issuer_base.clone(),
         max_object_bytes: cfg.max_object_bytes,
+        inflight_body_budget: inflight_body_budget(cfg.max_inflight_body_bytes),
         policy,
         jwks,
         signer: cfg.signing_keys,

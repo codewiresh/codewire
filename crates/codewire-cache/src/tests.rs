@@ -13,9 +13,10 @@ use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
+use crate::config::{DEFAULT_MAX_INFLIGHT_BODY_BYTES, DEFAULT_MAX_OBJECT_BYTES};
 use crate::jwks::{JwkKey, JwksError, JwksProvider};
 use crate::policy::{CachedPolicyStore, OidcRule, OrgCacheState, PolicyError, PolicyStore};
-use crate::routes::{CacheAppState, build_router};
+use crate::routes::{CacheAppState, build_router, inflight_body_budget};
 use crate::scope::sha256_hex;
 use crate::storage::MemoryObjectStore;
 use crate::token::SigningKeyRing;
@@ -177,11 +178,12 @@ struct TestHarness {
     cached_policy: Arc<CachedPolicyStore>,
     jwks_provider: Arc<FakeJwksProvider>,
     storage: Arc<MemoryObjectStore>,
+    budget: Arc<tokio::sync::Semaphore>,
     ci_key: SigningKey,
     sandbox_key: SigningKey,
 }
 
-fn harness() -> TestHarness {
+fn harness_with_limits(max_object_bytes: u64, max_inflight_body_bytes: u64) -> TestHarness {
     let ci_key = SigningKey::from_bytes(&[7u8; 32]);
     let sandbox_key = SigningKey::from_bytes(&[9u8; 32]);
     let mut jwks = HashMap::new();
@@ -205,10 +207,12 @@ fn harness() -> TestHarness {
         keys: jwks,
         fetches: std::sync::atomic::AtomicUsize::new(0),
     });
+    let budget = inflight_body_budget(max_inflight_body_bytes);
     let state = Arc::new(CacheAppState {
         cache_origin: CACHE_ORIGIN.to_owned(),
         identity_issuer_base: Some(IDENTITY_BASE.to_owned()),
-        max_object_bytes: 1024 * 1024,
+        max_object_bytes,
+        inflight_body_budget: budget.clone(),
         policy: cached_policy.clone(),
         jwks: jwks_provider.clone(),
         signer,
@@ -221,9 +225,14 @@ fn harness() -> TestHarness {
         cached_policy,
         jwks_provider,
         storage,
+        budget,
         ci_key,
         sandbox_key,
     }
+}
+
+fn harness() -> TestHarness {
+    harness_with_limits(1024 * 1024, 2 * 1024 * 1024)
 }
 
 async fn exchange(app: &axum::Router, body: Value) -> anyhow::Result<(StatusCode, Value)> {
@@ -622,5 +631,111 @@ async fn webdav_propfind_returns_207_collection_for_sccache() -> anyhow::Result<
         h.app.clone().oneshot(unauth_req).await?.status(),
         StatusCode::UNAUTHORIZED
     );
+    Ok(())
+}
+
+#[test]
+fn default_body_limits_fit_within_512mib_pod() {
+    assert_eq!(DEFAULT_MAX_OBJECT_BYTES, 64 * 1024 * 1024);
+    assert_eq!(DEFAULT_MAX_INFLIGHT_BODY_BYTES, 128 * 1024 * 1024);
+    const {
+        assert!(DEFAULT_MAX_OBJECT_BYTES <= DEFAULT_MAX_INFLIGHT_BODY_BYTES);
+    }
+}
+
+#[tokio::test]
+async fn put_enforces_max_object_bytes_and_global_inflight_budget() -> anyhow::Result<()> {
+    let h = harness_with_limits(64, 96);
+    let exp = Utc::now().timestamp() + 300;
+    let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
+    let jwt = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": aud,
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (status, tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": jwt })).await?;
+    assert_eq!(status, StatusCode::OK);
+    let bearer = format!("Bearer {}", tok["token"].as_str().expect("token"));
+
+    // Declared Content-Length above max_object_bytes is rejected immediately with 413.
+    let oversized_header_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/webdav/oversized-hdr")
+        .header(header::AUTHORIZATION, &bearer)
+        .header(header::CONTENT_LENGTH, "65")
+        .body(Body::from(vec![b'x'; 10]))?;
+    assert_eq!(
+        h.app.clone().oneshot(oversized_header_req).await?.status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    // Streamed body exceeding max_object_bytes without Content-Length returns 413.
+    let oversized_stream_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/webdav/oversized-stream")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::from(vec![b'y'; 65]))?;
+    assert_eq!(
+        h.app.clone().oneshot(oversized_stream_req).await?.status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(h.budget.available_permits(), 96);
+
+    // Exhaust 64 of 96 global inflight bytes; a 48-byte PUT must shed load with 503.
+    let held = h
+        .budget
+        .clone()
+        .try_acquire_many_owned(64)
+        .expect("acquire 64 byte permits");
+    let shed_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/webdav/shed")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::from(vec![b'z'; 48]))?;
+    assert_eq!(
+        h.app.clone().oneshot(shed_req).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // Shed request must release any partial permits it took.
+    assert_eq!(h.budget.available_permits(), 32);
+
+    // Once in-flight bytes are released, the 48-byte PUT succeeds and returns all permits.
+    drop(held);
+    let ok_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/webdav/ok")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::from(vec![b'z'; 48]))?;
+    assert_eq!(
+        h.app.clone().oneshot(ok_req).await?.status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(h.budget.available_permits(), 96);
+
+    // GET streams the object back with Content-Length preserved.
+    let get_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/webdav/ok")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())?;
+    let get_resp = h.app.clone().oneshot(get_req).await?;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(
+        get_resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("48")
+    );
+    let body = get_resp.into_body().collect().await?.to_bytes();
+    assert_eq!(body.as_ref(), vec![b'z'; 48].as_slice());
     Ok(())
 }

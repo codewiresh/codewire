@@ -9,8 +9,8 @@
 //! [`UffdFallbackPolicy::InMemoryFallback`] allows deterministic container
 //! tests without weakening production defaults.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::task::JoinHandle;
 
@@ -19,6 +19,11 @@ use crate::uffd::{
     CachedChunkSource, ChunkManifest, ChunkSource, FaultResolution, InMemoryPageResolver,
     PageResolver, UffdCapability, UffdPager, UffdPagerStats, probe_uffd_capability,
 };
+
+/// Callback invoked when the kernel UFFD fault loop aborts on an unrecoverable
+/// error, allowing a VM supervisor to terminate the guest instead of letting it
+/// execute on missing RAM.
+pub type FatalFaultCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Policy governing behavior when host kernel `userfaultfd` is unavailable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,10 +47,10 @@ pub enum UffdBridgeMode {
 mod kernel_bridge {
     use std::io;
     use std::ptr::NonNull;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex, PoisonError};
 
+    use super::FatalFaultCallback;
     use crate::error::WorkerError;
     use crate::uffd::linux_uffd::LinuxUffdSession;
     use crate::uffd::{HOST_PAGE_SIZE, UffdPager};
@@ -114,6 +119,30 @@ mod kernel_bridge {
         }
     }
 
+    fn abort_on_fatal_fault(
+        session: &LinuxUffdSession,
+        pager: &UffdPager,
+        stop_flag: &AtomicBool,
+        fatal_error: &Mutex<Option<String>>,
+        on_fatal_fault: Option<&FatalFaultCallback>,
+        reason: String,
+    ) {
+        {
+            let mut slot = fatal_error.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(reason.clone());
+            }
+        }
+        stop_flag.store(true, Ordering::Release);
+        pager.cancel();
+        // Unregister immediately so the kernel wakes any vCPU/thread blocked in
+        // `handle_userfault()` instead of leaving it permanently deadlocked.
+        session.unregister();
+        if let Some(cb) = on_fatal_fault {
+            cb(&reason);
+        }
+    }
+
     /// Spawn a dedicated OS fault-loop thread polling `session` and dispatching
     /// each `UFFD_EVENT_PAGEFAULT` into `pager.handle_demand_fault(...)` on
     /// `rt_handle`.
@@ -121,6 +150,8 @@ mod kernel_bridge {
         session: Arc<LinuxUffdSession>,
         pager: Arc<UffdPager>,
         stop_flag: Arc<AtomicBool>,
+        fatal_error: Arc<Mutex<Option<String>>>,
+        on_fatal_fault: Option<FatalFaultCallback>,
         rt_handle: tokio::runtime::Handle,
     ) -> Result<std::thread::JoinHandle<()>, WorkerError> {
         std::thread::Builder::new()
@@ -138,36 +169,62 @@ mod kernel_bridge {
                                     if let Err(err) =
                                         rt_handle.block_on(pager.handle_demand_fault(guest_offset))
                                     {
+                                        let reason = format!(
+                                            "kernel UFFD demand fault resolution failed at offset {guest_offset}: {err}"
+                                        );
                                         tracing::warn!(
                                             snapshot_id = %pager.manifest().snapshot_id,
                                             guest_offset,
                                             error = %err,
-                                            "kernel UFFD demand fault resolution failed"
+                                            "kernel UFFD demand fault resolution failed; unregistering UFFD region"
                                         );
-                                        stop_flag.store(true, Ordering::Release);
-                                        break;
+                                        abort_on_fatal_fault(
+                                            &session,
+                                            &pager,
+                                            &stop_flag,
+                                            &fatal_error,
+                                            on_fatal_fault.as_ref(),
+                                            reason,
+                                        );
+                                        return;
                                     }
                                 }
                                 Ok(None) => break,
                                 Err(err) => {
+                                    let reason = format!("kernel UFFD fault loop read error: {err}");
                                     tracing::warn!(
                                         snapshot_id = %pager.manifest().snapshot_id,
                                         error = %err,
-                                        "kernel UFFD fault loop read error"
+                                        "kernel UFFD fault loop read error; unregistering UFFD region"
                                     );
-                                    stop_flag.store(true, Ordering::Release);
-                                    break;
+                                    abort_on_fatal_fault(
+                                        &session,
+                                        &pager,
+                                        &stop_flag,
+                                        &fatal_error,
+                                        on_fatal_fault.as_ref(),
+                                        reason,
+                                    );
+                                    return;
                                 }
                             }
                         },
                         Err(err) => {
+                            let reason = format!("kernel UFFD poll error: {err}");
                             tracing::warn!(
                                 snapshot_id = %pager.manifest().snapshot_id,
                                 error = %err,
-                                "kernel UFFD poll error"
+                                "kernel UFFD poll error; unregistering UFFD region"
                             );
-                            std::thread::sleep(Duration::from_millis(5));
-                            break;
+                            abort_on_fatal_fault(
+                                &session,
+                                &pager,
+                                &stop_flag,
+                                &fatal_error,
+                                on_fatal_fault.as_ref(),
+                                reason,
+                            );
+                            return;
                         }
                     }
                 }
@@ -183,6 +240,7 @@ pub struct UffdBridge {
     mode: UffdBridgeMode,
     pager: Arc<UffdPager>,
     stop_flag: Arc<AtomicBool>,
+    fatal_error: Arc<Mutex<Option<String>>>,
     prefetch_task: Option<JoinHandle<Result<UffdPagerStats, WorkerError>>>,
     #[cfg(target_os = "linux")]
     fault_thread: Option<std::thread::JoinHandle<()>>,
@@ -227,12 +285,36 @@ impl UffdBridge {
         spawn_background_prefetch: bool,
         capability: UffdCapability,
     ) -> Result<Self, WorkerError> {
+        Self::start_with_capability_and_fault_handler(
+            manifest,
+            upstream,
+            max_mem_cache_bytes,
+            policy,
+            spawn_background_prefetch,
+            capability,
+            None,
+        )
+    }
+
+    /// Start a UFFD bridge with an explicit [`UffdCapability`] and an optional
+    /// callback invoked when the kernel fault-loop encounters an unrecoverable
+    /// demand-fault error (allowing a VM supervisor to terminate the guest).
+    pub fn start_with_capability_and_fault_handler(
+        manifest: ChunkManifest,
+        upstream: Arc<dyn ChunkSource>,
+        max_mem_cache_bytes: usize,
+        policy: UffdFallbackPolicy,
+        spawn_background_prefetch: bool,
+        capability: UffdCapability,
+        on_fatal_fault: Option<FatalFaultCallback>,
+    ) -> Result<Self, WorkerError> {
         manifest.validate()?;
         let total_mem = usize::try_from(manifest.total_memory_bytes).map_err(|_| {
             WorkerError::Uffd("manifest total_memory_bytes exceeds host usize".into())
         })?;
         let cached = Arc::new(CachedChunkSource::new(upstream, max_mem_cache_bytes));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let fatal_error = Arc::new(Mutex::new(None));
 
         #[cfg(target_os = "linux")]
         if capability.supported {
@@ -256,6 +338,8 @@ impl UffdBridge {
                 Arc::clone(&session),
                 Arc::clone(&pager),
                 Arc::clone(&stop_flag),
+                Arc::clone(&fatal_error),
+                on_fatal_fault,
                 rt_handle,
             )?;
             let prefetch_task = if spawn_background_prefetch {
@@ -270,6 +354,7 @@ impl UffdBridge {
                 mode: UffdBridgeMode::KernelUffd,
                 pager,
                 stop_flag,
+                fatal_error,
                 prefetch_task,
                 fault_thread: Some(fault_thread),
                 _kernel_session: Some(session),
@@ -277,6 +362,9 @@ impl UffdBridge {
                 in_memory_resolver: None,
             });
         }
+
+        #[cfg(not(target_os = "linux"))]
+        let _ = on_fatal_fault;
 
         match policy {
             UffdFallbackPolicy::FailClosed => Err(WorkerError::Uffd(format!(
@@ -302,6 +390,7 @@ impl UffdBridge {
                     mode: UffdBridgeMode::InMemoryFallback,
                     pager,
                     stop_flag,
+                    fatal_error,
                     prefetch_task,
                     #[cfg(target_os = "linux")]
                     fault_thread: None,
@@ -317,6 +406,14 @@ impl UffdBridge {
 
     pub fn mode(&self) -> UffdBridgeMode {
         self.mode
+    }
+
+    /// Return the fatal kernel fault-loop error if the bridge aborted.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.fatal_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn pager(&self) -> &Arc<UffdPager> {
@@ -353,6 +450,11 @@ impl UffdBridge {
     /// a real Linux kernel page fault handled asynchronously by the UFFD fault
     /// loop thread.
     pub fn read_guest_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>, WorkerError> {
+        if let Some(reason) = self.fatal_error() {
+            return Err(WorkerError::Uffd(format!(
+                "UFFD bridge aborted on fatal fault: {reason}"
+            )));
+        }
         #[cfg(target_os = "linux")]
         if let Some(mapping) = &self._mapping {
             let end = offset
@@ -370,6 +472,11 @@ impl UffdBridge {
             // which populates them via `UFFDIO_COPY` / `UFFDIO_ZEROPAGE`.
             unsafe {
                 std::ptr::copy_nonoverlapping(mapping.as_ptr().add(offset), out.as_mut_ptr(), len);
+            }
+            if let Some(reason) = self.fatal_error() {
+                return Err(WorkerError::Uffd(format!(
+                    "UFFD bridge aborted during guest read: {reason}"
+                )));
             }
             return Ok(out);
         }
@@ -389,6 +496,10 @@ impl UffdBridge {
         self.pager.cancel();
         if let Some(handle) = self.prefetch_task.take() {
             handle.abort();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(session) = &self._kernel_session {
+            session.unregister();
         }
         #[cfg(target_os = "linux")]
         if let Some(thread) = self.fault_thread.take() {

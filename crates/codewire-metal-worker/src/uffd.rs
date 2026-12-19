@@ -23,7 +23,7 @@ use std::sync::{Mutex, PoisonError};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 use crate::error::WorkerError;
 use crate::types::validate_vm_id;
@@ -333,6 +333,7 @@ impl PageResolver for InMemoryPageResolver {
 pub mod linux_uffd {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{HOST_PAGE_SIZE, PageResolver};
     use crate::error::WorkerError;
@@ -502,6 +503,7 @@ pub mod linux_uffd {
         fd: OwnedFd,
         base_addr: usize,
         region_len: usize,
+        unregistered: AtomicBool,
     }
 
     impl LinuxUffdSession {
@@ -547,7 +549,27 @@ pub mod linux_uffd {
                 fd,
                 base_addr,
                 region_len,
+                unregistered: AtomicBool::new(false),
             })
+        }
+
+        /// Idempotently unregister the UFFD region so any vCPU/thread blocked
+        /// in kernel `handle_userfault()` is woken immediately instead of
+        /// hanging forever after an unrecoverable fault-loop error.
+        pub fn unregister(&self) {
+            if self.unregistered.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let mut range = UffdioRange {
+                start: self.base_addr as u64,
+                len: self.region_len as u64,
+            };
+            // SAFETY: Best-effort unregister of the region registered by `register_region`.
+            let _ = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_UNREGISTER, &mut range) };
+        }
+
+        pub fn is_unregistered(&self) -> bool {
+            self.unregistered.load(Ordering::Acquire)
         }
 
         pub fn raw_fd(&self) -> libc::c_int {
@@ -661,12 +683,7 @@ pub mod linux_uffd {
 
     impl Drop for LinuxUffdSession {
         fn drop(&mut self) {
-            let mut range = UffdioRange {
-                start: self.base_addr as u64,
-                len: self.region_len as u64,
-            };
-            // SAFETY: Best-effort unregister of the region registered by `register_region`.
-            let _ = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_UNREGISTER, &mut range) };
+            self.unregister();
         }
     }
 
@@ -898,7 +915,53 @@ struct CacheState {
     entries: HashMap<CacheKey, Arc<Vec<u8>>>,
     order: VecDeque<CacheKey>,
     total_bytes: usize,
-    inflight: HashMap<CacheKey, Arc<Notify>>,
+    inflight: HashMap<CacheKey, watch::Receiver<bool>>,
+}
+
+/// RAII guard owning a single-flight slot in [`CacheState::inflight`].
+///
+/// Guarantees that if the leader future is cancelled, dropped, or panics while
+/// awaiting upstream I/O, the `inflight` entry is removed and all coalesced
+/// waiters are woken immediately instead of deadlocking forever.
+struct InflightGuard<'a> {
+    state: &'a Mutex<CacheState>,
+    key: Option<CacheKey>,
+    tx: Option<watch::Sender<bool>>,
+}
+
+impl<'a> InflightGuard<'a> {
+    fn new(state: &'a Mutex<CacheState>, key: CacheKey, tx: watch::Sender<bool>) -> Self {
+        Self {
+            state,
+            key: Some(key),
+            tx: Some(tx),
+        }
+    }
+
+    fn finish(mut self, cache: &CachedChunkSource, chunk: Option<Arc<Vec<u8>>>) {
+        if let Some(key) = self.key.take() {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(chunk) = chunk {
+                cache.insert_cached_locked(&mut guard, key.clone(), chunk);
+            }
+            guard.inflight.remove(&key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send_replace(true);
+        }
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.inflight.remove(&key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send_replace(true);
+        }
+    }
 }
 
 /// Bounded read-through chunk cache with single-flight deduplication and
@@ -956,27 +1019,38 @@ impl CachedChunkSource {
         };
 
         loop {
-            let wait_notify = {
+            let inflight_guard = {
                 let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(hit) = guard.entries.get(&key) {
                     self.cache_hits.fetch_add(1, Ordering::AcqRel);
                     return Ok(Arc::clone(hit));
                 }
-                if let Some(notify) = guard.inflight.get(&key) {
+                if let Some(rx) = guard.inflight.get(&key) {
                     self.coalesced_waiters.fetch_add(1, Ordering::AcqRel);
-                    Some(Arc::clone(notify))
+                    Err(rx.clone())
                 } else {
-                    guard.inflight.insert(key.clone(), Arc::new(Notify::new()));
-                    None
+                    let (tx, rx) = watch::channel(false);
+                    guard.inflight.insert(key.clone(), rx);
+                    Ok(InflightGuard::new(&self.state, key.clone(), tx))
                 }
             };
 
-            if let Some(notify) = wait_notify {
-                notify.notified().await;
-                continue;
-            }
+            let guard = match inflight_guard {
+                Ok(guard) => guard,
+                Err(mut rx) => {
+                    // Wait until the leader completes or is cancelled/dropped.
+                    // `watch::Receiver::changed` returns immediately if the
+                    // leader already finished or dropped before we awaited.
+                    if !*rx.borrow() {
+                        // Drop/close of the leader's sender wakes us cleanly.
+                        let _ = rx.changed().await;
+                    }
+                    continue;
+                }
+            };
 
-            // We own the single-flight slot for `key`; guarantee cleanup on all exits.
+            // We own the single-flight slot for `key`; `guard` guarantees cleanup
+            // even if this future is cancelled or panics during upstream I/O.
             let fetched = self
                 .upstream
                 .fetch_chunk(organization_id, snapshot_id, descriptor.chunk_index)
@@ -1001,17 +1075,7 @@ impl CachedChunkSource {
                 Err(err) => Err(err),
             };
 
-            let notify = {
-                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Ok(ref chunk) = verified {
-                    self.insert_cached_locked(&mut guard, key.clone(), Arc::clone(chunk));
-                }
-                guard.inflight.remove(&key)
-            };
-            if let Some(n) = notify {
-                n.notify_waiters();
-            }
-
+            guard.finish(self, verified.as_ref().ok().map(Arc::clone));
             return verified;
         }
     }
