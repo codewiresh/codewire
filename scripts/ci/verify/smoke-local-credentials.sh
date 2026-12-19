@@ -145,20 +145,21 @@ step_profile_after_create() {
 }
 
 # Attach through a terminal as a person does: wait for cw's detach hint, type
-# TEXT, wait until MARKER is printed, then detach with Ctrl-B d. Prints what
-# the terminal showed; fails unless the marker came and cw said it detached.
+# TEXT, wait until MARKER is printed, then detach with Ctrl-] d (or Ctrl-B d
+# for older cw releases). Prints what the terminal showed; fails unless the
+# marker came and cw said it detached.
 # argv: TEXT MARKER CW_ARGS...
 # shellcheck disable=SC2016 # Python, not shell.
 PTY_ATTACH='
-import os, pty, re, select, sys, time
+import os, pty, re, select, sys, termios, time
 text, marker, command = sys.argv[1].encode(), sys.argv[2].encode(), sys.argv[3:]
 pid, fd = pty.fork()
 if pid == 0:
     os.execv(command[0], command)
-out, typed, detaching = b"", False, False
+out, typed, detaching, detach_key, hint_at = b"", False, False, b"\x1d", None
 deadline = time.time() + float(os.environ.get("SMOKE_ATTACH_SECONDS", "90"))
 while time.time() < deadline:
-    ready, _, _ = select.select([fd], [], [], 0.25)
+    ready, _, _ = select.select([fd], [], [], 0.05)
     if ready:
         try:
             chunk = os.read(fd, 4096)
@@ -167,11 +168,19 @@ while time.time() < deadline:
         if not chunk:
             break
         out += chunk
-    if not typed and b"Detach: Ctrl-B" in out:
-        os.write(fd, text + b"\r")
-        typed = True
+    if hint_at is None and (b"Detach: Ctrl-]" in out or b"Detach: Ctrl-B" in out):
+        hint_at = time.time()
+        detach_key = b"\x1d" if b"Detach: Ctrl-]" in out else b"\x02"
+    if not typed and hint_at is not None and time.time() - hint_at >= 0.25:
+        try:
+            raw = (termios.tcgetattr(fd)[3] & termios.ICANON) == 0
+        except termios.error:
+            break
+        if raw:
+            os.write(fd, text + b"\r")
+            typed = True
     if typed and not detaching and marker in out:
-        os.write(fd, b"\x02")
+        os.write(fd, detach_key)
         time.sleep(0.3)
         os.write(fd, b"d")
         detaching = True

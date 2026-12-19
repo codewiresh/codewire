@@ -545,9 +545,16 @@ class Runner(unittest.TestCase):
 # as it sees the hint: typed in the cooked terminal, the line's \r arrives as
 # \n, and setraw's flush drops it (Policy run 62638).
 FAKE_ATTACH = """#!/usr/bin/python3 -I
-import os, subprocess, tty
-tty.setraw(0)
-print("Detach: Ctrl-B, then d", flush=True)
+import os, subprocess, time, tty
+hint = os.environ.get("FAKE_DETACH_HINT", "Detach: Ctrl-], then d")
+expected_key = b"\\x1d" if "Ctrl-]" in hint else b"\\x02"
+if os.environ.get("FAKE_RAW_AFTER_HINT") == "1":
+    print(hint, flush=True)
+    time.sleep(0.2)
+    tty.setraw(0)
+else:
+    tty.setraw(0)
+    print(hint, flush=True)
 line = b""
 while not line.endswith(b"\\r"):
     line += os.read(0, 1)
@@ -555,7 +562,7 @@ if os.environ["FAKE_SHELL"] == "live":
     shown = subprocess.run(["bash", "-c", line[:-1].decode()], capture_output=True).stdout
     os.write(1, shown.replace(b"\\n", b"\\r\\n"))
 keys = b""
-while not keys.endswith(b"\\x02d"):
+while not keys.endswith(expected_key + b"d"):
     keys += os.read(0, 1)
 os.write(1, b"Detached from vm/s; it keeps running.\\r\\n")
 """
@@ -568,7 +575,7 @@ class Attach(unittest.TestCase):
 
     # A live shell's attach ends at the marker, so its deadline only bounds a
     # hang; a dead shell's waits out its deadline, which is what it tests.
-    def attach(self, shell, seconds):
+    def attach(self, shell, seconds, hint="Detach: Ctrl-], then d", raw_after_hint=False):
         scratch = scratch_directory(self, "smoke-attach-")
         fake = scratch / "cw"
         fake.write_text(FAKE_ATTACH)
@@ -578,10 +585,24 @@ class Attach(unittest.TestCase):
         return subprocess.run(["python3", "-I", "-c", code, "echo signed-$((2 + 3))", "signed-5",
                                str(fake), "--local", "attach", "vm", "--session", "s"],
                               capture_output=True, text=True, timeout=seconds + 60,
-                              env={**os.environ, "FAKE_SHELL": shell, "SMOKE_ATTACH_SECONDS": str(seconds)})
+                              env={**os.environ, "FAKE_SHELL": shell, "FAKE_DETACH_HINT": hint,
+                                   "FAKE_RAW_AFTER_HINT": "1" if raw_after_hint else "0",
+                                   "SMOKE_ATTACH_SECONDS": str(seconds)})
 
     def test_a_live_shell_that_prints_the_marker_passes_and_detaches(self):
         result = self.attach("live", 300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("signed-5", result.stdout)
+        self.assertIn("Detached from vm/s", result.stdout)
+
+    def test_attach_waits_for_raw_mode_after_detach_hint(self):
+        result = self.attach("live", 300, raw_after_hint=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("signed-5", result.stdout)
+        self.assertIn("Detached from vm/s", result.stdout)
+
+    def test_a_legacy_ctrl_b_attach_still_detaches(self):
+        result = self.attach("live", 300, hint="Detach: Ctrl-B, then d")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("signed-5", result.stdout)
         self.assertIn("Detached from vm/s", result.stdout)

@@ -37,7 +37,7 @@ mod linux {
     use uuid::Uuid;
 
     const DATABASE_APPLICATION_ID: i64 = 0x4357_564d;
-    const DATABASE_SCHEMA_VERSION: i64 = 12;
+    const DATABASE_SCHEMA_VERSION: i64 = 13;
     const DATABASE_FILE: &str = "supervisor.db";
     const MAXIMUM_OPERATIONS: usize = 128;
     const MAXIMUM_WORKSPACE_METADATA_BYTES: usize = 512 * 1024;
@@ -825,7 +825,7 @@ mod linux {
                          INSERT INTO supervisor_metadata VALUES ('platform', 'linux-v1');
                          INSERT INTO supervisor_settings VALUES (1, NULL);
                          PRAGMA application_id = 1129797197;
-                         PRAGMA user_version = 12;",
+                         PRAGMA user_version = 13;",
                     )
                     .unwrap();
                 fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1636,9 +1636,9 @@ mod linux {
                     .database()
                     .value(Field::Contract, "native-smoke")
                     .unwrap(),
-                "1129797197:12:wal:ok"
+                "1129797197:13:wal:ok"
             );
-            for version in [0, 10, 11, 13] {
+            for version in [0, 10, 11, 12, 14] {
                 fixture
                     .writer
                     .pragma_update(None, "user_version", version)
@@ -1687,7 +1687,7 @@ mod linux {
                         .writer
                         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    12
+                    DATABASE_SCHEMA_VERSION
                 );
             }
         }

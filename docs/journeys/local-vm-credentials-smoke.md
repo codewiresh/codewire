@@ -12,20 +12,20 @@ person walks are in [credentials.md](credentials.md). The format is in
 
 ## Where it stands
 
-Updated 2026-12-16. Every step not listed as observed is **not yet
+Updated 2026-12-19. Every step not listed as observed is **not yet
 observed**.
 
 | ID | Linux local VM | Run by |
 | --- | --- | --- |
-| `smoke-profile-after-create` | observed, v0.4.80, 2026-12-16 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
+| `smoke-profile-after-create` | observed, v0.4.97, 2026-12-19 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
 | `smoke-credential-ssh` | not yet observed | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
 | `smoke-credential-github` | not yet observed | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
 | `smoke-credential-claude` | observed, `main` at 6557aa7e8 + #5512/#5549, 2026-11-20 (by hand, #5374) | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
 | `smoke-credential-codex` | not yet observed | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
-| `smoke-attach-restart` | observed, v0.4.80, 2026-12-16 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
+| `smoke-attach-restart` | observed, v0.4.97, 2026-12-19 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
 | `smoke-upgrade` | authority left running: observed, v0.4.31 over v0.4.21, 2026-11-23; the other two cases not yet observed | `scripts/ci/verify/smoke-local-credentials.sh --previous-cw` (authority left running only) |
-| `smoke-proxy-down` | observed, v0.4.80, 2026-12-16 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
-| `smoke-provider-unresolved` | observed, v0.4.80, 2026-12-16 (by hand, intercepted HTTPS) | `scripts/ci/verify/smoke-local-credentials.sh` |
+| `smoke-proxy-down` | observed, v0.4.97, 2026-12-19 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
+| `smoke-provider-unresolved` | observed, v0.4.97, 2026-12-19 (by hand, intercepted HTTPS) | `scripts/ci/verify/smoke-local-credentials.sh` |
 | `smoke-credentials-sleep` | partial, v0.4.80, 2026-12-16 (`pre-sleep`, `suspend-resume` with unchanged PID + `401`, and 4.295 GiB hibernate memory image canary scan with `real_canary_hits=0, placeholder_hits=2` passed; post-hibernate `cw exec` hit `LAUNCH_PROJECTION_DENIED` on v0.4.80, `#6367`) | `scripts/ci/verify/smoke-local-credentials-sleep.sh` |
 
 ## Before the walk
@@ -141,7 +141,7 @@ and Codex sign-ins are synthetic, served by synthetic providers on loopback.
 - **Entry points:** `cw attach`, `cw stop`, `cw start`.
 - **Driving it:** `cw run --detach --tty` a shell in a VM with a profile,
   `cw attach` to it through a terminal, sign with the profile's key through
-  the guest's agent, and detach with Ctrl-B then d. Then `cw stop` and
+  the guest's agent, and detach with Ctrl-] then d. Then `cw stop` and
   `cw start`, and attach to a new session the same way. A session running at
   the stop is shown `Interrupted` after the start; attaching to it replays its
   saved output and says the session exited.
@@ -151,7 +151,10 @@ and Codex sign-ins are synthetic, served by synthetic providers on loopback.
   still holds the generated key's fingerprint.
 - **Observed:** v0.4.22, 2026-11-18, by hand on a Linux host: the same run
   as step 1 printed `ok smoke-attach-restart`, and nothing was left on the
-  host. Not yet run in CI (#5220).
+  host. Re-observed on v0.4.97, 2026-12-19 (4m28s for all four Part A steps
+  in a throwaway HOME on Linux KVM) after updating `PTY_ATTACH` to detach
+  with `Ctrl-]` (`0x1d`, keeping `Ctrl-B` fallback) and wait for raw mode
+  after the OSC 7501 probe window. Not yet run in CI (#5220).
 
 ## 4. `smoke-upgrade`: the previous release left things in place
 
