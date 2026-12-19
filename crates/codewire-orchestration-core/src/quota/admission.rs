@@ -389,6 +389,7 @@ pub struct OrgQuotaState {
     default_max_sandbox: Option<i32>,
     default_max_cpu_millicores: Option<i32>,
     default_max_memory_mb: Option<i32>,
+    credit_loaded: bool,
     credit_balance_nano_eur: i64,
     allowance_remaining_nano_usd: i64,
     dedicated_cpu: bool,
@@ -572,28 +573,16 @@ const ORG_QUOTA_STATE_SELECT: &str = r#"SELECT o.suspended_at IS NOT NULL AS sus
                   qd.max_concurrent_sandbox AS default_max_sandbox,
                   qd.max_cpu_millicores AS default_max_cpu_millicores,
                   qd.max_memory_mb AS default_max_memory_mb,
-                  COALESCE(b.balance_nano_eur, 0)::bigint AS credit_balance_nano_eur,
-                  CASE
-                      WHEN os.status IN ('active', 'trialing', 'past_due')
-                      THEN COALESCE((
-                          SELECT GREATEST(a.granted_nano_usd - a.drawn_nano_usd, 0)
-                            FROM billing_plan_allowances a
-                           WHERE a.organization_id = o.id
-                             AND a.period_start <= now()
-                             AND a.period_end > now()
-                           ORDER BY a.period_end DESC, a.id DESC
-                           LIMIT 1
-                      ), 0)::bigint
-                      ELSE 0::bigint
-                  END AS allowance_remaining_nano_usd,
+                  false AS credit_loaded,
+                  0::bigint AS credit_balance_nano_eur,
+                  0::bigint AS allowance_remaining_nano_usd,
                   o.dedicated_cpu,
                   o.systemd_environments_enabled
            FROM organizations o
            LEFT JOIN environment_quotas q ON q.org_id = o.id
            LEFT JOIN environment_quota_defaults qd ON qd.singleton
            LEFT JOIN org_subscriptions os ON os.org_id = o.id
-           LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
-           LEFT JOIN billing_credit_balances b ON b.organization_id = o.id"#;
+           LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan"#;
 
 /// Acquires the per-organization transaction-scoped quota admission advisory
 /// lock so concurrent finite-quota creates, starts, and resizes serialize
@@ -871,6 +860,7 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
             default_max_sandbox: row.default_max_sandbox,
             default_max_cpu_millicores: row.default_max_cpu_millicores,
             default_max_memory_mb: row.default_max_memory_mb,
+            credit_loaded: true,
             credit_balance_nano_eur: row.credit_balance_nano_eur.unwrap_or(0),
             allowance_remaining_nano_usd: row.allowance_remaining_nano_usd.unwrap_or(0),
             dedicated_cpu: row.dedicated_cpu.unwrap_or(false),
@@ -1065,7 +1055,11 @@ pub async fn check_sharded_quota_with_org_state_in(
         && request.credit_enforcement.is_on()
         && org_state.rate_card != UNLIMITED_RATE_CARD;
     if needs_credit_check {
-        org_state.evaluate_loaded_credit()?;
+        if org_state.credit_loaded {
+            org_state.evaluate_loaded_credit()?;
+        } else {
+            check_credit_in(transaction, org_id).await?;
+        }
     }
     let caps = org_state.sharded_caps(effective_quota, request.env_type, request.backend);
     if caps.max_total < 0
@@ -1217,7 +1211,7 @@ pub async fn check_quota_with_org_state_in(
         && request.credit_enforcement.is_on()
         && org_state.is_none_or(|row| row.rate_card != UNLIMITED_RATE_CARD);
     if needs_credit_check {
-        match org_state {
+        match org_state.filter(|row| row.credit_loaded) {
             Some(row) => row.evaluate_loaded_credit()?,
             None => check_credit_in(transaction, org_id).await?,
         }
@@ -1269,6 +1263,7 @@ mod tests {
             default_max_sandbox: None,
             default_max_cpu_millicores: None,
             default_max_memory_mb: None,
+            credit_loaded: true,
             credit_balance_nano_eur: 0,
             allowance_remaining_nano_usd: 0,
             dedicated_cpu: false,
