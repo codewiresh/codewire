@@ -216,9 +216,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0150.
+    // (which equals the 41-migration history it replaced), 0002 to 0151.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "e0f957e7685a0cbba69444e1662579550d29ce38a090360eb4126aa69082e07c";
+        "d892ecc11be8a7375aa4e85ef9f43eab1d9e4c8e44d5e9d29fdeaf2ff8ff3b39";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -540,6 +540,8 @@ mod tests {
     const APPLIED_ORG_QUOTA_USAGE_BUCKETS_CHECKSUM: &str = "379bd0cb8a78f3c687a11456622b27f8c523165bf7147f2220b955b5fec810bf61b6d81c1538bed03dc764a42e05f0b7";
     // SHA-384 of 0150_metal_v2_runtime_profile.sql (#8109).
     const APPLIED_METAL_V2_RUNTIME_PROFILE_CHECKSUM: &str = "73cbf644d63d199c13e3840fbe6c4ef0161ac1adf9abd8ea87b866a6c6aa8ec72c6340b915de04614aa53c89693c2c46";
+    // SHA-384 of 0151_defer_org_quota_usage_buckets_trigger.sql.
+    const APPLIED_DEFER_ORG_QUOTA_USAGE_BUCKETS_TRIGGER_CHECKSUM: &str = "f1d369028772f0284bae7bd200994274e36ee137f8d6d19d4737ad1d292c1717b772487f2f7fa8350b91778b557115a8";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1773,6 +1775,7 @@ mod tests {
             (148, APPLIED_BLANK_PVC_WARM_POOL_SLOT_CLAIM_CHECKSUM),
             (149, APPLIED_ORG_QUOTA_USAGE_BUCKETS_CHECKSUM),
             (150, APPLIED_METAL_V2_RUNTIME_PROFILE_CHECKSUM),
+            (151, APPLIED_DEFER_ORG_QUOTA_USAGE_BUCKETS_TRIGGER_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1942,8 +1945,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 150
-                    && first.iter().map(|migration| migration.0).eq(1..=150)
+                first.len() == 151
+                    && first.iter().map(|migration| migration.0).eq(1..=151)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(
@@ -2407,6 +2410,136 @@ mod tests {
                     "expected SQLSTATE 23514 for {label}, got: {err:?}"
                 );
             }
+
+            pool.close().await;
+            anyhow::Ok(())
+        }
+        .await;
+        let _ = test_db.drop().await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn defer_org_quota_usage_buckets_trigger_defers_bucket_lock_to_commit()
+    -> anyhow::Result<()> {
+        let admin_url = std::env::var("TEST_DATABASE_URL")
+            .context("TEST_DATABASE_URL is required for migration tests")?;
+        let test_db = TestDatabase::create(&admin_url).await?;
+        let result = async {
+            ensure_schema(&test_db.url).await?;
+            let pool = PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&test_db.url)
+                .await?;
+
+            let triggers: Vec<(String, bool, bool)> = sqlx::query_as(
+                "SELECT tgname, tgdeferrable, tginitdeferred \
+                   FROM pg_trigger \
+                  WHERE tgname LIKE 'trg_environments_org_quota_usage_buckets%' \
+                  ORDER BY tgname",
+            )
+            .fetch_all(&pool)
+            .await?;
+            anyhow::ensure!(
+                triggers
+                    == vec![
+                        (
+                            "trg_environments_org_quota_usage_buckets_ins_del".to_owned(),
+                            true,
+                            true,
+                        ),
+                        (
+                            "trg_environments_org_quota_usage_buckets_upd".to_owned(),
+                            true,
+                            true,
+                        ),
+                    ],
+                "expected both DEFERRABLE INITIALLY DEFERRED triggers, got: {triggers:?}"
+            );
+
+            sqlx::query("INSERT INTO users (id, email, name) VALUES ('u-defer', 'u-defer@example.com', 'Defer')")
+                .execute(&pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO organizations (id, name, slug, created_by) \
+                 VALUES ('org-defer', 'Defer', 'org-defer', 'u-defer')",
+            )
+            .execute(&pool)
+            .await?;
+
+            // Find two environment IDs that hash to the exact same bucket.
+            let (id_a, id_b, shared_bucket): (String, String, i16) = sqlx::query_as(
+                r#"WITH candidates AS (
+                       SELECT 'env-defer-' || g::text AS id,
+                              public.codewire_org_quota_bucket('env-defer-' || g::text) AS b
+                         FROM generate_series(1, 64) g
+                   )
+                   SELECT c1.id, c2.id, c1.b
+                     FROM candidates c1
+                     JOIN candidates c2 ON c1.b = c2.b AND c1.id < c2.id
+                    LIMIT 1"#,
+            )
+            .fetch_one(&pool)
+            .await?;
+
+            // Both transactions insert into the same bucket concurrently; because
+            // the trigger is INITIALLY DEFERRED, neither INSERT blocks on the
+            // bucket row lock until COMMIT.
+            let mut tx_a = pool.begin().await?;
+            let mut tx_b = pool.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout = '500ms'")
+                .execute(&mut *tx_a)
+                .await?;
+            sqlx::query("SET LOCAL lock_timeout = '500ms'")
+                .execute(&mut *tx_b)
+                .await?;
+            for (tx, env_id) in [(&mut tx_a, &id_a), (&mut tx_b, &id_b)] {
+                sqlx::query(
+                    "INSERT INTO environments \
+                         (id, org_id, created_by, type, name, cpu_millicores, memory_mb, disk_gb, project_spec) \
+                     VALUES ($1, 'org-defer', 'u-defer', 'sandbox', $1, 1000, 1024, 120, '{}'::jsonb)",
+                )
+                .bind(env_id)
+                .execute(&mut **tx)
+                .await?;
+            }
+            tx_a.commit().await?;
+            tx_b.commit().await?;
+
+            let (active_total, active_sandbox, total_cpu, total_mem): (i32, i32, i64, i64) =
+                sqlx::query_as(
+                    "SELECT active_total, active_sandbox, total_cpu_millicores, total_memory_mb \
+                       FROM public.org_quota_usage_buckets \
+                      WHERE org_id = 'org-defer' AND bucket_id = $1",
+                )
+                .bind(shared_bucket)
+                .fetch_one(&pool)
+                .await?;
+            anyhow::ensure!(
+                (active_total, active_sandbox, total_cpu, total_mem) == (2, 2, 2000, 2048),
+                "unexpected committed bucket totals: ({active_total}, {active_sandbox}, {total_cpu}, {total_mem})"
+            );
+
+            // Rollback must leave bucket totals unchanged.
+            let mut tx_rb = pool.begin().await?;
+            sqlx::query(
+                "INSERT INTO environments \
+                     (id, org_id, created_by, type, name, cpu_millicores, memory_mb, disk_gb, project_spec) \
+                 VALUES ('env-defer-rb', 'org-defer', 'u-defer', 'sandbox', 'env-defer-rb', 1000, 1024, 120, '{}'::jsonb)",
+            )
+            .execute(&mut *tx_rb)
+            .await?;
+            tx_rb.rollback().await?;
+
+            let total_after_rb: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(active_total), 0)::bigint \
+                   FROM public.org_quota_usage_buckets \
+                  WHERE org_id = 'org-defer'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(total_after_rb == 2, "rollback leaked bucket count: {total_after_rb}");
 
             pool.close().await;
             anyhow::Ok(())
