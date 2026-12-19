@@ -68,27 +68,19 @@ fn metal_v2_never_enters_kubernetes_direct_cold_or_warm_pool_paths() {
     assert!(direct_warm::match_direct_warm_pool(&cfg, &env, image, &intent).is_none());
 }
 
+const TEST_WORKSPACE_IMAGE: &str = "ghcr.io/codewiresh/workspace@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 #[test]
 fn environment_claim_opts_propagates_requested_resources_only_for_metal_v2() {
     let metal_env = sample_env(RUNTIME_PROFILE_METAL_V2);
-    let metal_opts = environment_claim_opts(
-        "ghcr.io/codewiresh/workspace:latest",
-        "workspace",
-        &metal_env,
-        1,
-    );
+    let metal_opts = environment_claim_opts(TEST_WORKSPACE_IMAGE, "workspace", &metal_env, 1);
     assert_eq!(metal_opts.cpu_millicores, 4000);
     assert_eq!(metal_opts.memory_mib, 8192);
     assert_eq!(metal_opts.disk_gib, 40);
 
     // Kubernetes claims keep zero resource overrides so SandboxClaim specs stay untouched.
     let std_env = sample_env(RUNTIME_PROFILE_STANDARD);
-    let std_opts = environment_claim_opts(
-        "ghcr.io/codewiresh/workspace:latest",
-        "workspace",
-        &std_env,
-        1,
-    );
+    let std_opts = environment_claim_opts(TEST_WORKSPACE_IMAGE, "workspace", &std_env, 1);
     assert_eq!(std_opts.cpu_millicores, 0);
     assert_eq!(std_opts.memory_mib, 0);
     assert_eq!(std_opts.disk_gib, 0);
@@ -110,8 +102,7 @@ async fn kubernetes_driver_fails_closed_on_metal_v2_intents() {
     );
     let env = sample_env(RUNTIME_PROFILE_METAL_V2);
     let intent =
-        environment_rendering_intent("ghcr.io/codewiresh/workspace:latest", "workspace", &env, 1)
-            .expect("intent");
+        environment_rendering_intent(TEST_WORKSPACE_IMAGE, "workspace", &env, 1).expect("intent");
 
     assert!(!driver.has_metal_driver());
     assert!(!driver.metal_v2_allowed_for_org("org-metal-dev"));
