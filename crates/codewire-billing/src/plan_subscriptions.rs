@@ -796,6 +796,122 @@ pub struct SyncedSubscription {
     pub plan: String,
     pub status: String,
     pub current_period_end: Option<DateTime<Utc>>,
+    /// `true` when this call wrote the incoming snapshot; `false` when a
+    /// stale-event or anti-overwrite guard preserved the existing row.
+    pub applied: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscriptionLifecycleStatus {
+    Incomplete,
+    IncompleteExpired,
+    Trialing,
+    Active,
+    PastDue,
+    Canceled,
+    Unpaid,
+    Paused,
+}
+
+impl SubscriptionLifecycleStatus {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "incomplete" => Some(Self::Incomplete),
+            "incomplete_expired" => Some(Self::IncompleteExpired),
+            "trialing" => Some(Self::Trialing),
+            "active" => Some(Self::Active),
+            "past_due" => Some(Self::PastDue),
+            "canceled" => Some(Self::Canceled),
+            "unpaid" => Some(Self::Unpaid),
+            "paused" => Some(Self::Paused),
+            _ => None,
+        }
+    }
+
+    fn is_entitled(self) -> bool {
+        matches!(self, Self::Active | Self::Trialing | Self::PastDue)
+    }
+
+    fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::IncompleteExpired | Self::Canceled | Self::Unpaid
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscriptionSyncSkipReason {
+    StaleEventTimestamp,
+    NonEntitledDifferentSubscriptionWhileActive,
+    RegressionToIncomplete,
+    SameSecondTerminalReversal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscriptionSyncDecision {
+    Apply,
+    KeepExisting(SubscriptionSyncSkipReason),
+}
+
+fn decide_subscription_sync(
+    existing_status: Option<SubscriptionLifecycleStatus>,
+    existing_sub_id: Option<&str>,
+    existing_event_ts: Option<NaiveDateTime>,
+    incoming_status: Option<SubscriptionLifecycleStatus>,
+    incoming_sub_id: &str,
+    incoming_event_ts: Option<NaiveDateTime>,
+) -> SubscriptionSyncDecision {
+    if let (Some(event_ts), Some(recorded)) = (incoming_event_ts, existing_event_ts)
+        && event_ts < recorded
+    {
+        return SubscriptionSyncDecision::KeepExisting(
+            SubscriptionSyncSkipReason::StaleEventTimestamp,
+        );
+    }
+
+    let existing_sub_id = existing_sub_id.filter(|id| !id.is_empty());
+    let is_same_sub = existing_sub_id == Some(incoming_sub_id);
+
+    if !is_same_sub
+        && existing_status.is_some_and(SubscriptionLifecycleStatus::is_entitled)
+        && !incoming_status.is_some_and(SubscriptionLifecycleStatus::is_entitled)
+    {
+        return SubscriptionSyncDecision::KeepExisting(
+            SubscriptionSyncSkipReason::NonEntitledDifferentSubscriptionWhileActive,
+        );
+    }
+
+    if is_same_sub
+        && incoming_status == Some(SubscriptionLifecycleStatus::Incomplete)
+        && existing_status.is_some_and(|status| status != SubscriptionLifecycleStatus::Incomplete)
+    {
+        return SubscriptionSyncDecision::KeepExisting(
+            SubscriptionSyncSkipReason::RegressionToIncomplete,
+        );
+    }
+
+    if is_same_sub
+        && let (Some(event_ts), Some(recorded)) = (incoming_event_ts, existing_event_ts)
+        && event_ts == recorded
+        && existing_status.is_some_and(SubscriptionLifecycleStatus::is_terminal)
+        && !incoming_status.is_some_and(SubscriptionLifecycleStatus::is_terminal)
+    {
+        return SubscriptionSyncDecision::KeepExisting(
+            SubscriptionSyncSkipReason::SameSecondTerminalReversal,
+        );
+    }
+
+    SubscriptionSyncDecision::Apply
+}
+
+#[derive(sqlx::FromRow)]
+struct ExistingSyncSubRow {
+    plan: String,
+    status: String,
+    stripe_subscription_id: Option<String>,
+    current_period_end: Option<NaiveDateTime>,
+    stripe_event_created_at: Option<NaiveDateTime>,
 }
 
 /// Extracts `(period_start, period_end)` from a Stripe Subscription's first
@@ -826,7 +942,10 @@ pub async fn resolve_subscription_plan_key(
 }
 
 /// Persists a Stripe Subscription snapshot into `org_subscriptions` and
-/// `organizations` with stale-event protection when driven by a webhook.
+/// `organizations` under a `FOR UPDATE` row lock with stale-event and
+/// anti-overwrite protection (preventing expired old subscriptions, same-second
+/// out-of-order `incomplete` webhooks, or unversioned live syncs from
+/// downgrading an active paying subscription).
 /// Returns `Ok(None)` without mutating local rows when the subscription's
 /// active Stripe Price ID does not match a known billing plan.
 pub async fn sync_subscription_state(
@@ -845,6 +964,7 @@ pub async fn sync_subscription_state(
         return Ok(None);
     };
     let status = sub.status.as_str().to_owned();
+    let incoming_status = SubscriptionLifecycleStatus::parse(&status);
     let sub_id = sub.id.as_str();
     let period = subscription_period(sub);
     let period_start_naive = period.map(|(s, _)| s.naive_utc());
@@ -852,21 +972,41 @@ pub async fn sync_subscription_state(
     let event_created_naive = event_created_at.map(|t| t.naive_utc());
 
     let mut tx = pool.begin().await?;
-    if let Some(event_ts) = event_created_naive {
-        let existing_ts: Option<Option<NaiveDateTime>> = sqlx::query_scalar(
-            "SELECT stripe_event_created_at FROM org_subscriptions WHERE org_id = $1 FOR UPDATE",
-        )
-        .bind(org_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(Some(recorded)) = existing_ts
-            && event_ts < recorded
-        {
+    let existing: Option<ExistingSyncSubRow> = sqlx::query_as(
+        r#"SELECT plan, status, stripe_subscription_id, current_period_end, stripe_event_created_at
+           FROM org_subscriptions
+           WHERE org_id = $1
+           FOR UPDATE"#,
+    )
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some(existing) = existing {
+        let decision = decide_subscription_sync(
+            SubscriptionLifecycleStatus::parse(&existing.status),
+            existing.stripe_subscription_id.as_deref(),
+            existing.stripe_event_created_at,
+            incoming_status,
+            sub_id,
+            event_created_naive,
+        );
+        if let SubscriptionSyncDecision::KeepExisting(reason) = decision {
+            tracing::info!(
+                org_id,
+                incoming_sub_id = sub_id,
+                incoming_status = %status,
+                existing_sub_id = existing.stripe_subscription_id.as_deref().unwrap_or(""),
+                existing_status = %existing.status,
+                ?reason,
+                "billing: skipping subscription sync to preserve authoritative state"
+            );
             tx.commit().await?;
             return Ok(Some(SyncedSubscription {
-                plan,
-                status,
-                current_period_end: period.map(|(_, e)| e),
+                plan: existing.plan,
+                status: existing.status,
+                current_period_end: existing.current_period_end.map(|dt| dt.and_utc()),
+                applied: false,
             }));
         }
     }
@@ -876,7 +1016,11 @@ pub async fn sync_subscription_state(
                (org_id, plan, status, stripe_subscription_id, current_period_start,
                 current_period_end, cancel_at_period_end, stripe_event_created_at,
                 stripe_event_id, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+           VALUES (
+               $1, $2, $3, $4, $5, $6, $7,
+               COALESCE($8, date_trunc('second', NOW() AT TIME ZONE 'UTC')),
+               $9, NOW()
+           )
            ON CONFLICT (org_id) DO UPDATE SET
                plan = EXCLUDED.plan,
                status = EXCLUDED.status,
@@ -884,7 +1028,10 @@ pub async fn sync_subscription_state(
                current_period_start = COALESCE(EXCLUDED.current_period_start, org_subscriptions.current_period_start),
                current_period_end = COALESCE(EXCLUDED.current_period_end, org_subscriptions.current_period_end),
                cancel_at_period_end = EXCLUDED.cancel_at_period_end,
-               stripe_event_created_at = COALESCE(EXCLUDED.stripe_event_created_at, org_subscriptions.stripe_event_created_at),
+               stripe_event_created_at = GREATEST(
+                   COALESCE(org_subscriptions.stripe_event_created_at, EXCLUDED.stripe_event_created_at),
+                   EXCLUDED.stripe_event_created_at
+               ),
                stripe_event_id = COALESCE(EXCLUDED.stripe_event_id, org_subscriptions.stripe_event_id),
                updated_at = NOW()"#,
     )
@@ -916,6 +1063,7 @@ pub async fn sync_subscription_state(
         plan,
         status,
         current_period_end: period.map(|(_, e)| e),
+        applied: true,
     }))
 }
 
@@ -2346,5 +2494,349 @@ mod tests {
         .await
         .unwrap();
         server.abort();
+    }
+
+    #[test]
+    fn decide_subscription_sync_guards_active_subscriptions_from_regressions() {
+        let t0 = DateTime::<Utc>::from_timestamp(1_760_000_000, 0)
+            .unwrap()
+            .naive_utc();
+        let t_earlier = DateTime::<Utc>::from_timestamp(1_759_999_990, 0)
+            .unwrap()
+            .naive_utc();
+        let t_23h_later = DateTime::<Utc>::from_timestamp(1_760_000_000 + 23 * 3600, 0)
+            .unwrap()
+            .naive_utc();
+
+        // Older webhook timestamp is always rejected.
+        assert_eq!(
+            decide_subscription_sync(
+                Some(SubscriptionLifecycleStatus::Active),
+                Some("sub_active"),
+                Some(t0),
+                Some(SubscriptionLifecycleStatus::Canceled),
+                "sub_active",
+                Some(t_earlier),
+            ),
+            SubscriptionSyncDecision::KeepExisting(SubscriptionSyncSkipReason::StaleEventTimestamp)
+        );
+
+        // Expired/canceled/incomplete old subscription 23h later must NEVER overwrite an active sub.
+        for existing in [
+            SubscriptionLifecycleStatus::Active,
+            SubscriptionLifecycleStatus::Trialing,
+            SubscriptionLifecycleStatus::PastDue,
+        ] {
+            for incoming in [
+                SubscriptionLifecycleStatus::IncompleteExpired,
+                SubscriptionLifecycleStatus::Canceled,
+                SubscriptionLifecycleStatus::Unpaid,
+                SubscriptionLifecycleStatus::Incomplete,
+                SubscriptionLifecycleStatus::Paused,
+            ] {
+                assert_eq!(
+                    decide_subscription_sync(
+                        Some(existing),
+                        Some("sub_active"),
+                        Some(t0),
+                        Some(incoming),
+                        "sub_old",
+                        Some(t_23h_later),
+                    ),
+                    SubscriptionSyncDecision::KeepExisting(
+                        SubscriptionSyncSkipReason::NonEntitledDifferentSubscriptionWhileActive
+                    ),
+                    "existing={existing:?} incoming={incoming:?} must be rejected"
+                );
+                // Same protection when live sync (event_ts = None) or active PAYG (existing_sub_id = None).
+                assert_eq!(
+                    decide_subscription_sync(
+                        Some(existing),
+                        None,
+                        Some(t0),
+                        Some(incoming),
+                        "sub_old",
+                        Some(t_23h_later),
+                    ),
+                    SubscriptionSyncDecision::KeepExisting(
+                        SubscriptionSyncSkipReason::NonEntitledDifferentSubscriptionWhileActive
+                    ),
+                );
+                assert_eq!(
+                    decide_subscription_sync(
+                        Some(existing),
+                        Some("sub_active"),
+                        Some(t0),
+                        Some(incoming),
+                        "sub_old",
+                        None,
+                    ),
+                    SubscriptionSyncDecision::KeepExisting(
+                        SubscriptionSyncSkipReason::NonEntitledDifferentSubscriptionWhileActive
+                    ),
+                );
+            }
+        }
+
+        // Same-second webhook (and live sync) must NEVER regress active/trialing/past_due/canceled -> incomplete.
+        for existing in [
+            SubscriptionLifecycleStatus::Active,
+            SubscriptionLifecycleStatus::Trialing,
+            SubscriptionLifecycleStatus::PastDue,
+            SubscriptionLifecycleStatus::Canceled,
+        ] {
+            assert_eq!(
+                decide_subscription_sync(
+                    Some(existing),
+                    Some("sub_1"),
+                    Some(t0),
+                    Some(SubscriptionLifecycleStatus::Incomplete),
+                    "sub_1",
+                    Some(t0),
+                ),
+                SubscriptionSyncDecision::KeepExisting(
+                    SubscriptionSyncSkipReason::RegressionToIncomplete
+                )
+            );
+            assert_eq!(
+                decide_subscription_sync(
+                    Some(existing),
+                    Some("sub_1"),
+                    Some(t0),
+                    Some(SubscriptionLifecycleStatus::Incomplete),
+                    "sub_1",
+                    None,
+                ),
+                SubscriptionSyncDecision::KeepExisting(
+                    SubscriptionSyncSkipReason::RegressionToIncomplete
+                )
+            );
+        }
+
+        // Same-second terminal reversal (deleted arrived before updated(active)) is rejected.
+        assert_eq!(
+            decide_subscription_sync(
+                Some(SubscriptionLifecycleStatus::Canceled),
+                Some("sub_1"),
+                Some(t0),
+                Some(SubscriptionLifecycleStatus::Active),
+                "sub_1",
+                Some(t0),
+            ),
+            SubscriptionSyncDecision::KeepExisting(
+                SubscriptionSyncSkipReason::SameSecondTerminalReversal
+            )
+        );
+
+        // Legitimate transitions are allowed.
+        assert_eq!(
+            decide_subscription_sync(
+                Some(SubscriptionLifecycleStatus::Incomplete),
+                Some("sub_1"),
+                Some(t0),
+                Some(SubscriptionLifecycleStatus::Active),
+                "sub_1",
+                Some(t0),
+            ),
+            SubscriptionSyncDecision::Apply
+        );
+        assert_eq!(
+            decide_subscription_sync(
+                Some(SubscriptionLifecycleStatus::Active),
+                Some("sub_1"),
+                Some(t0),
+                Some(SubscriptionLifecycleStatus::Canceled),
+                "sub_1",
+                Some(t0),
+            ),
+            SubscriptionSyncDecision::Apply
+        );
+        assert_eq!(
+            decide_subscription_sync(
+                Some(SubscriptionLifecycleStatus::Active),
+                None,
+                Some(t0),
+                Some(SubscriptionLifecycleStatus::Active),
+                "sub_new_pro",
+                None,
+            ),
+            SubscriptionSyncDecision::Apply
+        );
+    }
+
+    #[tokio::test]
+    async fn db_sync_subscription_state_blocks_old_expired_sub_same_second_incomplete_and_advances_live_sync_ts()
+     {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let (_, org_id) = seed_org(&pool, suffix).await;
+        let customer_id = format!("cus_sync_guard_{suffix}");
+        let pro_price = format!("price_sync_guard_pro_{suffix}");
+        let sub_active_id = format!("sub_sync_active_{suffix}");
+        let sub_old_id = format!("sub_sync_old_{suffix}");
+        let now = Utc::now();
+        let period = (
+            (now - Duration::hours(1)).timestamp(),
+            (now + Duration::days(30)).timestamp(),
+        );
+
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = $1 WHERE plan_key = 'pro'",
+        )
+        .bind(&pro_price)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE organizations SET stripe_customer_id = $2 WHERE id = $1")
+            .bind(&org_id)
+            .bind(&customer_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let make_sub = |id: &str, status: &str| {
+            let v = synthetic_subscription_json(
+                id,
+                &customer_id,
+                &pro_price,
+                status,
+                false,
+                Some("pro"),
+                period,
+            );
+            miniserde::json::from_str::<stripe_shared::Subscription>(&v.to_string()).unwrap()
+        };
+
+        // 1. Live Stripe sync (event_created_at = None) activates sub_active and stamps
+        // stripe_event_created_at to DB UTC second so older webhooks cannot overwrite it.
+        let active_sub = make_sub(&sub_active_id, "active");
+        let synced = sync_subscription_state(&pool, &org_id, &active_sub, None, None)
+            .await
+            .unwrap()
+            .expect("known plan must sync");
+        assert!(synced.applied);
+        assert_eq!(synced.status, "active");
+
+        let recorded_ts: NaiveDateTime = sqlx::query_scalar(
+            "SELECT stripe_event_created_at FROM org_subscriptions WHERE org_id = $1",
+        )
+        .bind(&org_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let recorded_utc = recorded_ts.and_utc();
+
+        // 2. Delayed webhook from an earlier second must be rejected even for the same sub.
+        let past_due_sub = make_sub(&sub_active_id, "past_due");
+        let stale_res = sync_subscription_state(
+            &pool,
+            &org_id,
+            &past_due_sub,
+            Some("evt_stale"),
+            Some(recorded_utc - Duration::seconds(10)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!stale_res.applied);
+        assert_eq!(stale_res.status, "active");
+
+        // 3. Same-second customer.subscription.created (incomplete) must NOT overwrite active.
+        let incomplete_same_sub = make_sub(&sub_active_id, "incomplete");
+        let same_sec_res = sync_subscription_state(
+            &pool,
+            &org_id,
+            &incomplete_same_sub,
+            Some("evt_same_sec_inc"),
+            Some(recorded_utc),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!same_sec_res.applied);
+        assert_eq!(same_sec_res.status, "active");
+
+        // 4. 23h-later incomplete_expired / canceled / incomplete for an old abandoned sub
+        // must NOT overwrite the active paying subscription.
+        for bad_status in ["incomplete_expired", "canceled", "incomplete"] {
+            let old_sub = make_sub(&sub_old_id, bad_status);
+            let res = sync_subscription_state(
+                &pool,
+                &org_id,
+                &old_sub,
+                Some(&format!("evt_old_{bad_status}")),
+                Some(recorded_utc + Duration::hours(23)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(!res.applied, "old sub {bad_status} must be rejected");
+            assert_eq!(res.status, "active");
+        }
+
+        // 5. Unversioned live sync (event_created_at = None) with incomplete must NOT overwrite active.
+        let live_inc_res =
+            sync_subscription_state(&pool, &org_id, &incomplete_same_sub, None, None)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(!live_inc_res.applied);
+        assert_eq!(live_inc_res.status, "active");
+
+        let (db_sub_id, db_status, org_status): (Option<String>, String, String) = sqlx::query_as(
+            r#"SELECT os.stripe_subscription_id, os.status, o.billing_status
+               FROM org_subscriptions os
+               JOIN organizations o ON o.id = os.org_id
+               WHERE os.org_id = $1"#,
+        )
+        .bind(&org_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(db_sub_id.as_deref(), Some(sub_active_id.as_str()));
+        assert_eq!(db_status, "active");
+        assert_eq!(org_status, "active");
+
+        // 6. Legitimate cancellation of the SAME active subscription IS applied.
+        let canceled_active_sub = make_sub(&sub_active_id, "canceled");
+        let cancel_res = sync_subscription_state(
+            &pool,
+            &org_id,
+            &canceled_active_sub,
+            Some("evt_cancel_active"),
+            Some(recorded_utc + Duration::seconds(5)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(cancel_res.applied);
+        assert_eq!(cancel_res.status, "canceled");
+
+        // 7. Active PAYG (stripe_subscription_id = NULL) must ALSO be protected from
+        // an old expired Stripe subscription webhook.
+        activate_payg_plan_db(&pool, &org_id).await.unwrap();
+        let old_expired = make_sub(&sub_old_id, "incomplete_expired");
+        let payg_res = sync_subscription_state(
+            &pool,
+            &org_id,
+            &old_expired,
+            Some("evt_old_vs_payg"),
+            Some(recorded_utc + Duration::hours(24)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!payg_res.applied);
+        assert_eq!(payg_res.plan, "payg");
+        assert_eq!(payg_res.status, "active");
+
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = NULL WHERE plan_key = 'pro'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
     }
 }

@@ -8,16 +8,20 @@
 //! - bad signature → 400 `{"error":"invalid signature"}`
 //! - verified, but an object the Stripe SDK cannot parse: recorded and 200
 //!   for a type billing does not act on, else 400 as a bad signature
+//! - duplicate while another worker holds an active processing lease → 503
+//!   `{"error":"webhook event is currently being processed"}`
 //! - handler failure → 500 `{"error":"webhook processing failed"}`
-//! - success → 200 `{"status":"ok"}`
+//! - success (or already completed duplicate) → 200 `{"status":"ok"}`
 //!
 //! The endpoint accepts a complete body up to 64KiB. Oversized payloads are
 //! rejected before parsing; signatures are never calculated over a truncation.
 //!
-//! Event handling starts with an idempotency check on
-//! `stripe_webhook_events` first (duplicates are a silent 200), one
-//! handler per event type, unhandled types are recorded no-ops, and the
-//! idempotency record itself is best-effort.
+//! Event handling acquires a short-lived `'processing'` lease on
+//! `stripe_webhook_events` (reclaimable after 60s if a worker crashes, OOMs,
+//! or loses its database connection) and promotes the row to `'completed'`
+//! only after the handler succeeds. Active in-flight duplicates receive 503 so
+//! Stripe retries if the original worker fails; completed duplicates receive
+//! 200 OK.
 
 use axum::Json;
 use axum::extract::State;
@@ -36,6 +40,7 @@ use crate::receipts::ReceiptSender;
 use crate::routes::BillingState;
 
 const MAX_BODY: usize = 65536;
+const WEBHOOK_CLAIM_LEASE_SECS: i64 = 60;
 
 fn err_response(status: StatusCode, msg: &str) -> Response {
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
@@ -99,15 +104,22 @@ pub async fn stripe_webhook(
         }
     };
 
-    if let Err(e) = handle_webhook_event(&state, event).await {
-        tracing::error!(error = ?e, "billing: webhook processing failed");
-        return err_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "webhook processing failed",
-        );
+    match dispatch_webhook_event(&state, event).await {
+        Ok(WebhookDeliveryOutcome::Processed | WebhookDeliveryOutcome::AlreadyCompleted) => {
+            ok_response()
+        }
+        Ok(WebhookDeliveryOutcome::InFlight) => err_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "webhook event is currently being processed",
+        ),
+        Err(e) => {
+            tracing::error!(error = ?e, "billing: webhook processing failed");
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "webhook processing failed",
+            )
+        }
     }
-
-    ok_response()
 }
 
 /// Whether an unverified body names the delivery check's forged event
@@ -159,8 +171,10 @@ async fn record_unparsed_event(pool: &PgPool, payload: &str, reason: &str) -> Op
         "billing: recording an unhandled webhook event the Stripe SDK could not parse"
     );
     Some(
-        match claim_event(pool, &envelope.id, &envelope.event_type, envelope.created).await {
-            Ok(_) => ok_response(),
+        match record_completed_event(pool, &envelope.id, &envelope.event_type, envelope.created)
+            .await
+        {
+            Ok(()) => ok_response(),
             Err(error) => {
                 tracing::error!(error = ?error, "billing: webhook processing failed");
                 err_response(
@@ -172,26 +186,143 @@ async fn record_unparsed_event(pool: &PgPool, payload: &str, reason: &str) -> Op
     )
 }
 
-/// Records a delivery by id, type and Stripe's creation time. The unique
-/// insert is the claim: `false` when the event was recorded before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WebhookClaimOutcome {
+    Claimed { token: String },
+    AlreadyCompleted,
+    InFlight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WebhookDeliveryOutcome {
+    Processed,
+    AlreadyCompleted,
+    InFlight,
+}
+
+/// Records an unhandled delivery directly as `'completed'` so it is never
+/// re-processed and can be observed by the delivery check.
+async fn record_completed_event(
+    pool: &PgPool,
+    id: &str,
+    event_type: &str,
+    created: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        r#"INSERT INTO stripe_webhook_events
+               (id, event_type, stripe_created_at, processed_at, status, claim_token, claim_expires_at)
+           VALUES ($1, $2, to_timestamp($3), NOW(), 'completed', NULL, NULL)
+           ON CONFLICT (id) DO NOTHING"#,
+    )
+    .bind(id)
+    .bind(event_type)
+    .bind(created)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Acquires a `'processing'` lease on `stripe_webhook_events`, reclaiming an
+/// expired `'processing'` lease left behind by a crashed worker.
 async fn claim_event(
     pool: &PgPool,
     id: &str,
     event_type: &str,
     created: i64,
-) -> sqlx::Result<bool> {
+    lease_secs: i64,
+) -> sqlx::Result<WebhookClaimOutcome> {
+    let token = uuid::Uuid::new_v4().to_string();
     let claimed: Option<String> = sqlx::query_scalar(
-        r#"INSERT INTO stripe_webhook_events (id, event_type, stripe_created_at, processed_at)
-           VALUES ($1, $2, to_timestamp($3), NOW())
-           ON CONFLICT (id) DO NOTHING
+        r#"INSERT INTO stripe_webhook_events
+               (id, event_type, stripe_created_at, processed_at, status, claim_token, claim_expires_at)
+           VALUES
+               ($1, $2, to_timestamp($3), NOW(), 'processing', $4, NOW() + make_interval(secs => $5::double precision))
+           ON CONFLICT (id) DO UPDATE SET
+               event_type = EXCLUDED.event_type,
+               stripe_created_at = COALESCE(EXCLUDED.stripe_created_at, stripe_webhook_events.stripe_created_at),
+               processed_at = NOW(),
+               status = 'processing',
+               claim_token = EXCLUDED.claim_token,
+               claim_expires_at = EXCLUDED.claim_expires_at
+           WHERE stripe_webhook_events.status = 'processing'
+             AND stripe_webhook_events.claim_expires_at <= NOW()
            RETURNING id"#,
     )
     .bind(id)
     .bind(event_type)
     .bind(created)
+    .bind(&token)
+    .bind(lease_secs)
     .fetch_optional(pool)
     .await?;
-    Ok(claimed.is_some())
+    if claimed.is_some() {
+        return Ok(WebhookClaimOutcome::Claimed { token });
+    }
+
+    let existing_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM stripe_webhook_events WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    match existing_status.as_deref() {
+        Some("completed") => Ok(WebhookClaimOutcome::AlreadyCompleted),
+        _ => Ok(WebhookClaimOutcome::InFlight),
+    }
+}
+
+/// Promotes a claimed `'processing'` row to `'completed'`, fenced by the
+/// worker's lease token so a slow worker cannot clobber a reclaimed lease.
+async fn complete_event(pool: &PgPool, id: &str, token: &str) -> anyhow::Result<()> {
+    let completed: Option<String> = sqlx::query_scalar(
+        r#"UPDATE stripe_webhook_events
+           SET status = 'completed',
+               claim_token = NULL,
+               claim_expires_at = NULL,
+               processed_at = NOW()
+           WHERE id = $1
+             AND status = 'processing'
+             AND claim_token = $2
+           RETURNING id"#,
+    )
+    .bind(id)
+    .bind(token)
+    .fetch_optional(pool)
+    .await?;
+    if completed.is_some() {
+        return Ok(());
+    }
+
+    let existing_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM stripe_webhook_events WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    if existing_status.as_deref() == Some("completed") {
+        return Ok(());
+    }
+    anyhow::bail!("billing: webhook lease for {id} was lost before completion")
+}
+
+/// Releases an owned `'processing'` lease on handler error so Stripe retries
+/// immediately without waiting for the lease timeout.
+async fn release_event(pool: &PgPool, id: &str, token: &str) {
+    if let Err(err) = sqlx::query(
+        r#"DELETE FROM stripe_webhook_events
+           WHERE id = $1
+             AND status = 'processing'
+             AND claim_token = $2"#,
+    )
+    .bind(id)
+    .bind(token)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(
+            event_id = id,
+            error = ?err,
+            "billing: failed to release webhook processing lease; lease expiry will reclaim it"
+        );
+    }
 }
 
 /// The Stripe event types `handle_webhook_event` acts on. Billing's Stripe
@@ -210,21 +341,45 @@ pub const HANDLED_EVENT_TYPES: [&str; 8] = [
 
 /// Mirrors `billing.HandleWebhookEvent`.
 pub async fn handle_webhook_event(state: &BillingState, event: Event) -> anyhow::Result<()> {
+    match dispatch_webhook_event(state, event).await? {
+        WebhookDeliveryOutcome::Processed | WebhookDeliveryOutcome::AlreadyCompleted => Ok(()),
+        WebhookDeliveryOutcome::InFlight => {
+            anyhow::bail!("webhook event is currently being processed")
+        }
+    }
+}
+
+async fn dispatch_webhook_event(
+    state: &BillingState,
+    event: Event,
+) -> anyhow::Result<WebhookDeliveryOutcome> {
     let pool = &state.pool;
 
-    // The unique insert is the claim. `SELECT EXISTS` followed by a later
-    // best-effort insert races across replicas and can double-apply an event.
-    if !claim_event(
+    // Acquire a short-lived `'processing'` lease rather than marking the event
+    // completed before running the handler, so a crash/OOM/failover mid-flight
+    // lets Stripe's retry reclaim the lease instead of dropping the event.
+    let token = match claim_event(
         pool,
         event.id.as_str(),
         &event.type_.to_string(),
         event.created,
+        WEBHOOK_CLAIM_LEASE_SECS,
     )
     .await?
     {
-        tracing::debug!(event_id = %event.id, "billing: skipping duplicate webhook event");
-        return Ok(());
-    }
+        WebhookClaimOutcome::Claimed { token } => token,
+        WebhookClaimOutcome::AlreadyCompleted => {
+            tracing::debug!(event_id = %event.id, "billing: skipping completed duplicate webhook event");
+            return Ok(WebhookDeliveryOutcome::AlreadyCompleted);
+        }
+        WebhookClaimOutcome::InFlight => {
+            tracing::info!(
+                event_id = %event.id,
+                "billing: webhook event is already in flight on another worker; asking Stripe to retry"
+            );
+            return Ok(WebhookDeliveryOutcome::InFlight);
+        }
+    };
 
     let result: anyhow::Result<()> = async {
         match &event.data.object {
@@ -249,15 +404,19 @@ pub async fn handle_webhook_event(state: &BillingState, event: Event) -> anyhow:
         Ok(())
     }
     .await;
-    if result.is_err() {
-        // A failed delivery must be retryable. The receipt is the claim, not
-        // an irreversible acknowledgement; Stripe receives a 500 and retries.
-        sqlx::query("DELETE FROM stripe_webhook_events WHERE id = $1")
-            .bind(event.id.as_str())
-            .execute(pool)
-            .await?;
+
+    match result {
+        Ok(()) => {
+            complete_event(pool, event.id.as_str(), &token).await?;
+            Ok(WebhookDeliveryOutcome::Processed)
+        }
+        Err(err) => {
+            // A failed delivery must be retryable immediately; if release fails
+            // (e.g. DB hiccup), the 60s lease expiry still makes it reclaimable.
+            release_event(pool, event.id.as_str(), &token).await;
+            Err(err)
+        }
     }
-    result
 }
 
 fn expandable_id<T: stripe_types::Object>(e: &stripe_types::Expandable<T>) -> String
@@ -486,7 +645,7 @@ async fn handle_subscription_event(
         created_at,
     )
     .await?;
-    if synced.is_some()
+    if synced.as_ref().is_some_and(|s| s.applied)
         && matches!(
             sub.status,
             stripe_shared::SubscriptionStatus::Active
@@ -2221,5 +2380,194 @@ mod tests {
         .await
         .unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn db_stripe_webhook_processing_lease_returns_503_in_flight_and_reclaims_after_crash() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let pool = PgPool::connect(&url).await.unwrap();
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let user_id = format!("usr_wh_lease_{suffix}");
+        let org_id = format!("org_wh_lease_{suffix}");
+        let cus_id = format!("cus_wh_lease_{suffix}");
+        let sub_id = format!("sub_wh_lease_{suffix}");
+        let pro_price = format!("price_wh_lease_pro_{suffix}");
+        let event_id = format!("evt_wh_lease_{suffix}");
+        let now = Utc::now().timestamp();
+        let start = now - 3600;
+        let end = now + 86400 * 29;
+
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+            .bind(&user_id)
+            .bind(format!("wh-lease-{suffix}@example.test"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, stripe_customer_id) \
+             VALUES ($1, 'WH Lease Org', $2, $3, $4)",
+        )
+        .bind(&org_id)
+        .bind(format!("wh-lease-{suffix}"))
+        .bind(&user_id)
+        .bind(&cus_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = $1 WHERE plan_key = 'pro'",
+        )
+        .bind(&pro_price)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let sub_obj = serde_json::json!({
+            "id": sub_id,
+            "object": "subscription",
+            "automatic_tax": { "enabled": false },
+            "billing_cycle_anchor": start,
+            "billing_mode": { "type": "classic" },
+            "cancel_at_period_end": false,
+            "collection_method": "charge_automatically",
+            "created": start,
+            "currency": "usd",
+            "customer": cus_id,
+            "discounts": [],
+            "invoice_settings": { "issuer": { "type": "self" } },
+            "items": {
+                "object": "list",
+                "data": [{
+                    "id": "si_wh_lease_1",
+                    "object": "subscription_item",
+                    "created": start,
+                    "current_period_start": start,
+                    "current_period_end": end,
+                    "discounts": [],
+                    "metadata": {},
+                    "plan": {
+                        "id": pro_price, "object": "plan", "active": true,
+                        "billing_scheme": "per_unit", "created": start, "currency": "usd",
+                        "interval": "month", "interval_count": 1, "livemode": false,
+                        "usage_type": "licensed"
+                    },
+                    "price": {
+                        "id": pro_price, "object": "price", "active": true,
+                        "billing_scheme": "per_unit", "created": start, "currency": "usd",
+                        "livemode": false, "metadata": {}, "product": "prod_pro",
+                        "type": "recurring"
+                    },
+                    "quantity": 1,
+                    "subscription": sub_id
+                }],
+                "has_more": false,
+                "url": "/v1/subscription_items"
+            },
+            "livemode": false,
+            "metadata": { "org_id": org_id, "plan_key": "pro" },
+            "start_date": start,
+            "status": "active"
+        });
+        let payload = serde_json::json!({
+            "id": event_id,
+            "object": "event",
+            "api_version": "2025-03-31.basil",
+            "created": now,
+            "data": { "object": sub_obj },
+            "livemode": false,
+            "pending_webhooks": 1,
+            "type": "customer.subscription.updated"
+        })
+        .to_string();
+
+        let mut billing = signed_state();
+        billing.pool = pool.clone();
+
+        // 1. Worker A claims the event and crashes before completing (row stays 'processing').
+        let crashed_token = match claim_event(
+            &pool,
+            &event_id,
+            "customer.subscription.updated",
+            now,
+            WEBHOOK_CLAIM_LEASE_SECS,
+        )
+        .await
+        .unwrap()
+        {
+            WebhookClaimOutcome::Claimed { token } => token,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+
+        // 2. While Worker A's lease is active, a duplicate delivery MUST return 503 (never 200).
+        let in_flight_status = deliver_signed(billing.clone(), payload.clone()).await;
+        assert_eq!(in_flight_status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let sub_before_reclaim: Option<String> =
+            sqlx::query_scalar("SELECT status FROM org_subscriptions WHERE org_id = $1")
+                .bind(&org_id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(sub_before_reclaim, None);
+
+        // 3. Simulate Worker A's lease expiring after a pod crash/OOM/failover.
+        sqlx::query(
+            "UPDATE stripe_webhook_events \
+             SET claim_expires_at = NOW() - interval '1 second' \
+             WHERE id = $1",
+        )
+        .bind(&event_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 4. Stripe retry reclaims the expired lease, applies the subscription, and returns 200.
+        let retry_status = deliver_signed(billing.clone(), payload.clone()).await;
+        assert_eq!(retry_status, StatusCode::OK);
+
+        let sub_after_reclaim: String =
+            sqlx::query_scalar("SELECT status FROM org_subscriptions WHERE org_id = $1")
+                .bind(&org_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(sub_after_reclaim, "active");
+
+        let (row_status, row_token): (String, Option<String>) =
+            sqlx::query_as("SELECT status, claim_token FROM stripe_webhook_events WHERE id = $1")
+                .bind(&event_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row_status, "completed");
+        assert_eq!(row_token, None);
+
+        // 5. Stale worker releasing its old token MUST NOT delete the completed row.
+        release_event(&pool, &event_id, &crashed_token).await;
+        let still_completed: String =
+            sqlx::query_scalar("SELECT status FROM stripe_webhook_events WHERE id = $1")
+                .bind(&event_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(still_completed, "completed");
+
+        // 6. A duplicate delivery after completion returns 200 OK.
+        let dup_after_complete = deliver_signed(billing, payload).await;
+        assert_eq!(dup_after_complete, StatusCode::OK);
+
+        sqlx::query("DELETE FROM stripe_webhook_events WHERE id = $1")
+            .bind(&event_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = NULL WHERE plan_key = 'pro'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
     }
 }
