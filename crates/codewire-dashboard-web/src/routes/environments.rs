@@ -4333,10 +4333,10 @@ mod tests {
         .render()
         .unwrap();
         assert!(list.contains(&format!(
-            "<label class=\"cw-label\" for=\"resize-{OFF}-cpu\">CPU</label><select class=\"cw-select\" id=\"resize-{OFF}-cpu\" name=\"cpu_millicores\" required><option value=\"750\" selected data-resize-current>750 millicores (current)</option><option value=\"1000\">1 vCPU</option><option value=\"2000\">2 vCPU</option><option value=\"4000\">4 vCPU</option><option value=\"8000\">8 vCPU</option></select>"
+            "<label class=\"cw-label\" for=\"resize-{OFF}-cpu\">CPU</label><select class=\"cw-select cw-select--small\" id=\"resize-{OFF}-cpu\" name=\"cpu_millicores\" required><option value=\"750\" selected data-resize-current>750 millicores (current)</option><option value=\"1000\">1 vCPU</option><option value=\"2000\">2 vCPU</option><option value=\"4000\">4 vCPU</option><option value=\"8000\">8 vCPU</option></select>"
         )));
         assert!(list.contains(&format!(
-            "<label class=\"cw-label\" for=\"resize-{OFF}-memory\">Memory</label><select class=\"cw-select\" id=\"resize-{OFF}-memory\" name=\"memory_mb\" required><option value=\"1536\" selected data-resize-current>1536 MiB (current)</option><option value=\"2048\">2 GiB</option>"
+            "<label class=\"cw-label\" for=\"resize-{OFF}-memory\">Memory</label><select class=\"cw-select cw-select--small\" id=\"resize-{OFF}-memory\" name=\"memory_mb\" required><option value=\"1536\" selected data-resize-current>1536 MiB (current)</option><option value=\"2048\">2 GiB</option>"
         )));
         assert!(list.contains(&format!(
             "id=\"resize-{ON}-cpu\" name=\"cpu_millicores\" required><option value=\"1000\">1 vCPU</option><option value=\"2000\" selected>2 vCPU</option><option value=\"4000\">4 vCPU</option>"
@@ -4345,7 +4345,7 @@ mod tests {
             "id=\"resize-{ON}-memory\" name=\"memory_mb\" required><option value=\"2048\">2 GiB</option><option value=\"4096\" selected>4 GiB</option>"
         )));
         assert!(list.contains(&format!(
-            "<label class=\"cw-label\" for=\"resize-{ON}-disk\">Disk (GiB)</label><input class=\"cw-input\" id=\"resize-{ON}-disk\" name=\"disk_gb\" type=\"number\" min=\"1\" max=\"200\" value=\"10\" required>"
+            "<label class=\"cw-label\" for=\"resize-{ON}-disk\">Disk (GiB)</label><input class=\"cw-input cw-input--small\" id=\"resize-{ON}-disk\" name=\"disk_gb\" type=\"number\" min=\"1\" max=\"200\" value=\"10\" required>"
         )));
         assert_eq!(list.matches("data-resize-current").count(), 2);
         assert!(!list.contains("millicores)"));
@@ -4354,7 +4354,7 @@ mod tests {
         // The Resize dialog (embedded under Edit -> Resources) renders the same fields.
         let form = "resize";
         assert!(terminal.contains(&format!(
-            "<label class=\"cw-label\" for=\"{form}-cpu\">CPU</label><select class=\"cw-select\" id=\"{form}-cpu\" name=\"cpu_millicores\" required><option value=\"750\" selected data-resize-current>750 millicores (current)</option><option value=\"1000\">1 vCPU</option>"
+            "<label class=\"cw-label\" for=\"{form}-cpu\">CPU</label><select class=\"cw-select cw-select--small\" id=\"{form}-cpu\" name=\"cpu_millicores\" required><option value=\"750\" selected data-resize-current>750 millicores (current)</option><option value=\"1000\">1 vCPU</option>"
         )));
         assert!(terminal.contains(&format!(
             "id=\"{form}-memory\" name=\"memory_mb\" required><option value=\"1536\" selected data-resize-current>1536 MiB (current)</option>"

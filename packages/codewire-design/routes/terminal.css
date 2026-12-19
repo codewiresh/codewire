@@ -4,22 +4,22 @@
    status bar. The header, tab bar and status bar keep their own height; the
    terminal takes the rest and refits as it changes. */
 .cw-terminal-page { overflow: hidden; background: var(--bg-base); }
-/* One left line, the workspace's gutter: the notice boxes start on it, and
-   the back arrow and the new-terminal plus draw from it. An icon button
-   starts before the line by its inset around the icon and the glyph's own
-   inset, so the visible arrow and plus meet the line, not their boxes. */
+/* Workspace header & tab bar: uniform 8px (var(--space-2)) padding on all four
+   sides with 32px controls so (1) the back arrow centre and first tab icon
+   centre share one vertical line at x = 24px, and (2) the tab bar centre shares
+   one horizontal line with the sidebar All networks selector at y = 73px. */
 .cw-workspace {
   --cw-workspace-gutter: var(--space-4);
-  --cw-workspace-icon-start: calc(var(--cw-workspace-gutter) - (var(--icon-button-size) - var(--icon-size)) / 2 - var(--icon-glyph-inset));
+  --cw-workspace-bar-pad: var(--space-2);
   --cw-tab-pill-pad: calc((var(--sidebar-row-height) - var(--sidebar-end-control)) / 2);
   --cw-tab-icon-offset: var(--pill-icon-pad-x);
   --cw-tab-text-offset: var(--pill-text-pad-x);
-  --cw-tab-bar-start: calc(var(--cw-workspace-gutter) - var(--cw-tab-icon-offset));
+  --cw-tab-bar-start: var(--cw-workspace-bar-pad);
 }
 .cw-workspace { display: grid; height: 100dvh; min-width: 0; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; background: var(--bg-base); }
 
 /* Header: back, name and state; the actions sit on the same line. */
-.cw-workspace-header { display: flex; min-width: 0; min-height: var(--console-header); align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2) var(--cw-workspace-gutter) var(--space-2) var(--cw-workspace-icon-start); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-base); }
+.cw-workspace-header { display: flex; min-width: 0; min-height: var(--console-header); align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--cw-workspace-bar-pad); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-base); --icon-button-size: var(--sidebar-row-height); }
 .cw-workspace-title { display: flex; min-width: 0; align-items: center; gap: var(--space-3); }
 .cw-workspace-title h1 { min-width: 0; margin: 0; overflow: hidden; color: var(--fg-heading); font-family: var(--font-sans); font-size: var(--text-body); font-weight: var(--weight-semibold); line-height: var(--leading-tight); text-overflow: ellipsis; white-space: nowrap; }
 .cw-workspace-title h1:has(> .cw-workspace-title-trigger) { overflow: visible; }
@@ -133,14 +133,16 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
    on --cw-workspace-gutter to share the vertical left rail with the back arrow
    and footer metrics. New terminal stays in reach after the last tab, and the
    terminal menu stays at the end. */
-.cw-terminal-tabs-bar { display: flex; min-height: var(--tab-bar-height); align-items: center; gap: var(--space-1); padding: var(--ws-tab-gap) var(--ws-tab-gap) var(--ws-tab-gap) var(--cw-tab-bar-start); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); --icon-button-size: var(--sidebar-row-height); --icon-button-radius: var(--radius-pill); }
+.cw-terminal-tabs-bar { display: flex; min-height: var(--tab-bar-height); align-items: center; gap: var(--space-1); padding: var(--cw-workspace-bar-pad); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); --icon-button-size: var(--sidebar-row-height); --icon-button-radius: var(--radius-pill); }
 .cw-terminal-tabs-bar nav { display: flex; min-width: 0; flex: 0 1 auto; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+.cw-terminal-tabs-bar nav:not(:has(li)) { display: none; }
 .cw-terminal-tabs-bar ul { display: flex; align-items: center; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .cw-terminal-tab-item { position: relative; display: flex; flex: none; align-items: center; height: var(--sidebar-row-height); padding: var(--cw-tab-pill-pad); border-radius: var(--radius-pill); transition: background-color 120ms ease; }
 .cw-terminal-tab-item:hover { background: var(--bg-surface-hover); }
 .cw-terminal-tab-item:has(> [aria-selected="true"]) { background: var(--bg-selected); }
 .cw-terminal-tab { display: flex; min-height: var(--sidebar-end-control); align-items: center; gap: var(--space-2); padding: 0 var(--space-1-5) 0 calc(var(--cw-tab-icon-offset) - var(--cw-tab-pill-pad)); border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); font: inherit; font-size: var(--text-secondary); line-height: var(--leading-tight); white-space: nowrap; cursor: pointer; }
 .cw-terminal-tab:not(:has(> .cw-icon)) { padding-inline-start: calc(var(--cw-tab-text-offset) - var(--cw-tab-pill-pad)); }
+.cw-terminal-tab:only-child { padding-inline-end: calc(var(--cw-tab-text-offset) - var(--cw-tab-pill-pad)); }
 .cw-terminal-tab:hover, .cw-terminal-tab[aria-selected="true"] { color: var(--fg-primary); }
 .cw-terminal-tab:focus-visible { outline-offset: calc(-1 * var(--focus-ring-width)); }
 .cw-terminal-tab-label { max-width: 12rem; overflow-x: clip; text-overflow: ellipsis; }
@@ -149,9 +151,9 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
 .cw-terminal-tab-close:is(:disabled, [aria-disabled="true"]) { color: var(--fg-disabled); cursor: not-allowed; }
 .cw-terminal-tab-close .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
 .cw-terminal-new { align-self: center; }
-/* With no tab open the plus is the first thing on the bar, aligned with the workspace gutter. */
-.cw-terminal-tabs-bar:not(:has(.cw-terminal-tab-item)) > .cw-terminal-new { margin-inline-start: calc(var(--cw-workspace-gutter) - (var(--icon-button-size) - var(--icon-size)) / 2 - var(--icon-glyph-inset) - var(--cw-tab-bar-start) - var(--space-1)); }
-.cw-terminal-menu { align-self: center; margin: 0 var(--space-1) 0 auto; }
+/* With no tab open the plus icon centre stays on the same x = 24px vertical line as the back arrow. */
+.cw-terminal-tabs-bar:not(:has(.cw-terminal-tab-item)) > .cw-terminal-new { margin-inline-start: 0; }
+.cw-terminal-menu { align-self: center; margin: 0 0 0 auto; }
 .cw-terminal-menu-panel { width: min(20rem, calc(100vw - var(--space-8))); }
 /* Each tab's own actions; only the selected tab's group is shown. */
 .cw-terminal-tab-actions, .cw-terminal-tab-action-group { display: grid; gap: var(--space-0-5); }
@@ -160,9 +162,9 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
 .cw-terminal-existing select { min-width: 0; }
 
 /* Session-wide messages read as thin strips above the output. */
-.cw-terminal-session-message, .cw-terminal-limit { margin: 0; padding: var(--space-1-5) var(--space-4); border-bottom: var(--border-width) solid var(--border-subtle); color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-body); }
+.cw-terminal-session-message, .cw-terminal-limit { margin: 0; padding: var(--space-1-5) var(--cw-workspace-gutter); border-bottom: var(--border-width) solid var(--border-subtle); color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-body); }
 .cw-terminal-session-message:empty { display: none; }
-.cw-terminal-reload { padding: var(--space-1-5) var(--space-4); color: var(--accent-text); font-size: var(--text-small); }
+.cw-terminal-reload { padding: var(--space-1-5) var(--cw-workspace-gutter); color: var(--accent-text); font-size: var(--text-small); }
 /* With no tab open: what happens next, or why it failed with Retry beneath. */
 .cw-terminal-empty { display: grid; place-content: center; justify-items: center; gap: var(--space-3); margin: 0; padding: var(--space-8) max(var(--space-4), calc((100% - var(--measure)) / 2)); color: var(--fg-tertiary); font-size: var(--text-secondary); line-height: var(--leading-body); text-align: center; }
 .cw-terminal-empty > p { margin: 0; }
@@ -177,7 +179,7 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
 /* A banner: one solid full-width block with square corners and no rule,
    always tinted by its tone, and as tall with or without its dismiss button,
    so its text sits with equal space above and below (the owner, 2026-11-13). */
-.cw-sandbox-notice[data-kind="banner"] { display: flex; align-items: center; gap: var(--space-3); min-block-size: calc(var(--icon-button-size) + 2 * var(--space-2)); padding: var(--space-2) var(--space-4); background: var(--info-muted); }
+.cw-sandbox-notice[data-kind="banner"] { display: flex; align-items: center; gap: var(--space-3); min-block-size: calc(var(--icon-button-size) + 2 * var(--space-2)); padding: var(--space-2) var(--cw-workspace-gutter); background: var(--info-muted); }
 .cw-sandbox-notice[data-kind="banner"][data-tone="warning"] { background: var(--warning-muted); }
 .cw-sandbox-notice[data-kind="banner"][data-tone="danger"] { background: var(--destructive-muted); }
 .cw-sandbox-notice[data-kind="banner"] .cw-sandbox-notice-text { flex: 1 1 auto; max-inline-size: none; font-size: var(--text-secondary); }
@@ -457,15 +459,13 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
 
 @media (max-width: 48rem) {
   /* Phones: the name and state on one line and the actions on the next. */
-  .cw-workspace { --cw-workspace-gutter: var(--space-3); }
   .cw-workspace-header { flex-wrap: wrap; row-gap: var(--space-2); }
   .cw-workspace-title { flex: 1 1 100%; gap: var(--space-2); }
   /* The actions row, not the More actions button, anchors its menu, so the
      panel's end meets the row's end and stays on screen. */
   .cw-workspace-actions { position: relative; flex: 1 1 100%; flex-wrap: wrap; }
-  /* The header starts at the arrow's glyph; its own row of buttons starts on
-     the gutter, as boxes do. */
-  .cw-workspace-actions { margin-inline-start: calc(var(--cw-workspace-gutter) - var(--cw-workspace-icon-start)); }
+  /* The header uses uniform bar padding; align its wrapped actions row to the workspace gutter. */
+  .cw-workspace-actions { margin-inline-start: var(--cw-workspace-bar-pad); }
   .cw-workspace-actions > .cw-menu { position: static; }
   .cw-terminal-session-message, .cw-terminal-limit, .cw-terminal-notice { padding-inline: var(--space-3); }
   .cw-setup-progress { padding-inline: var(--space-3); }

@@ -965,6 +965,53 @@ pub async fn update_visibility_core(
     load_artifact_summary(pool, artifact_id).await
 }
 
+pub async fn delete_artifact_core(
+    state: &ApiState,
+    user: &AuthUser,
+    artifact_id: &str,
+) -> AppResult<()> {
+    let authz = authorize_artifact_read(&state.pool, user, artifact_id).await?;
+    let is_creator = authz.summary.creator_user_id == user.user_id;
+    if !is_creator && !authz.can_share {
+        return Err(AppError::Coded {
+            status: axum::http::StatusCode::FORBIDDEN,
+            code: "artifact_delete_forbidden",
+            detail: "only the artifact creator or an organization admin may delete this artifact"
+                .into(),
+        });
+    }
+
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT storage_key FROM artifact_versions WHERE artifact_id = $1 AND storage_key <> ''",
+    )
+    .bind(artifact_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "artifacts: failed to query version keys for delete");
+        AppError::InternalMsg("failed to delete artifact".into())
+    })?;
+
+    sqlx::query("DELETE FROM artifacts WHERE id = $1")
+        .bind(artifact_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "artifacts: failed to delete artifact row");
+            AppError::InternalMsg("failed to delete artifact".into())
+        })?;
+
+    if let Some(store) = state.artifact_store.as_ref() {
+        for key in keys {
+            if let Err(e) = store.delete_object(&key).await {
+                tracing::warn!(error = %e, storage_key = %key, "artifacts: failed to delete backing object");
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub async fn send_to_sandbox_core(
     state: &ApiState,
     user: &AuthUser,

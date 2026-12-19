@@ -49,6 +49,8 @@ message WatchResponse {
     SessionChanged session = 7;
     // An organization's network policies or Sandbox selections changed (#5114).
     NetworkPolicyChanged network_policy = 8;
+    // An organization's Agent Mesh inbox messages or unread cursors changed (#7478).
+    MeshMessageChanged mesh_message = 9;
   }
 }
 
@@ -83,5 +85,9 @@ message CreditChanged {
 }
 
 message NetworkPolicyChanged {
+  string org_id = 1;
+}
+
+message MeshMessageChanged {
   string org_id = 1;
 }

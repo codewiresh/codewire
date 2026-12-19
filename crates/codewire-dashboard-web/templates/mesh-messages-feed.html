@@ -1,0 +1,62 @@
+{% if inbox.messages.is_empty() %}
+<section class="cw-messages-empty" aria-live="polite">
+  {% if inbox.active_tab == "attention" %}
+  <h2>Nothing needs attention</h2>
+  <p>Blocked or failed Agent Mesh reports show up here automatically.</p>
+  {% else if inbox.active_tab == "unread" %}
+  <h2>You're all caught up</h2>
+  <p>Unread Agent Mesh messages appear here as peers report in.</p>
+  {% else if inbox.active_tab == "sent" %}
+  <h2>No sent messages yet</h2>
+  <p>Messages you send from the console appear here.</p>
+  {% else %}
+  <h2>No messages yet</h2>
+  <p>Connect peers to a Mesh network or send a message below to start a thread.</p>
+  {% endif %}
+</section>
+{% else %}
+<ol class="cw-messages-feed">
+  {% for msg in inbox.messages %}
+  <li class="cw-msg-row">
+    <div class="cw-msg-head">
+      <div class="cw-msg-who">
+        {% if msg.is_unread %}<span class="cw-msg-unread-dot{% if msg.is_attention %} cw-msg-unread-dot--attention{% endif %}" aria-label="Unread"></span>{% endif %}
+        <span class="cw-msg-sender">{{ msg.from_peer_name }}</span>
+        <span class="cw-msg-route">→ {{ msg.target_peer_name }}</span>
+        {% if inbox.show_network_tag() %}<span class="cw-msg-net">{{ msg.network_id }}</span>{% endif %}
+      </div>
+      <div class="cw-msg-meta">
+        {% if !msg.status_label.is_empty() %}<span class="cw-msg-status cw-msg-status--{{ msg.status_value }}">{{ msg.status_label }}</span>{% endif %}
+        {% if !msg.created_label.is_empty() %}<span class="cw-msg-time">{{ msg.created_label }}</span>{% endif %}
+      </div>
+    </div>
+    <p class="cw-msg-body">{{ msg.text }}</p>
+    {% if !msg.reply_text.is_empty() %}
+    <p class="cw-msg-reply-preview">{{ msg.reply_text }}</p>
+    {% endif %}
+    <div class="cw-msg-actions">
+      <form class="cw-msg-reply-form" method="post" action="/{{ organization.slug }}/messages/_actions/send">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="network_id" value="{{ msg.network_id }}">
+        <input type="hidden" name="target_peer" value="{{ msg.from_peer_name }}">
+        <input type="hidden" name="reply_to" value="{{ msg.message_id }}">
+        <input type="hidden" name="tab" value="{{ inbox.active_tab }}">
+        <input type="hidden" name="filter_network" value="{{ inbox.active_network }}">
+        <input class="cw-msg-reply-input" type="text" name="text" placeholder="Reply to {{ msg.from_peer_name }}..." aria-label="Reply to {{ msg.from_peer_name }}" required maxlength="16000">
+        <button class="cw-button cw-button--outline cw-button--small cw-button--pill" type="submit">Reply</button>
+      </form>
+      {% if msg.is_unread %}
+      <form class="cw-msg-ack-form" method="post" action="/{{ organization.slug }}/messages/_actions/ack">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="target_peer_id" value="{{ msg.target_peer_id }}">
+        <input type="hidden" name="message_id" value="{{ msg.message_id }}">
+        <input type="hidden" name="tab" value="{{ inbox.active_tab }}">
+        <input type="hidden" name="filter_network" value="{{ inbox.active_network }}">
+        <button class="cw-icon-button" type="submit" aria-label="Mark as read" title="Mark as read"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-check"/></svg></button>
+      </form>
+      {% endif %}
+    </div>
+  </li>
+  {% endfor %}
+</ol>
+{% endif %}

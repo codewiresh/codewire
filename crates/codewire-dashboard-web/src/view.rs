@@ -1485,6 +1485,20 @@ impl DashboardView {
             )
     }
 
+    /// Unique sorted Mesh network names referenced by Sandboxes in the rail.
+    pub(crate) fn sidebar_mesh_networks(&self) -> Vec<String> {
+        let mut networks: Vec<String> = self
+            .sandboxes
+            .iter()
+            .map(|sb| sb.mesh_network_name().trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        networks.sort();
+        networks.dedup();
+        networks
+    }
+
     pub(crate) fn select_organization(
         &mut self,
         organization: &OrganizationContext,

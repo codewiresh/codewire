@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .artifact_pb2 import AbortArtifactUploadRequest, AbortArtifactUploadResponse, BeginArtifactUploadRequest, BeginArtifactUploadResponse, CompleteArtifactUploadRequest, CompleteArtifactUploadResponse, DownloadArtifactVersionRequest, DownloadArtifactVersionResponse, GetArtifactVersionRequest, GetArtifactVersionResponse, ListArtifactsRequest, ListArtifactsResponse, SendArtifactToSandboxRequest, SendArtifactToSandboxResponse, UpdateArtifactVisibilityRequest, UpdateArtifactVisibilityResponse, UploadArtifactChunkRequest, UploadArtifactChunkResponse
+from .artifact_pb2 import AbortArtifactUploadRequest, AbortArtifactUploadResponse, BeginArtifactUploadRequest, BeginArtifactUploadResponse, CompleteArtifactUploadRequest, CompleteArtifactUploadResponse, DeleteArtifactRequest, DeleteArtifactResponse, DownloadArtifactVersionRequest, DownloadArtifactVersionResponse, GetArtifactVersionRequest, GetArtifactVersionResponse, ListArtifactsRequest, ListArtifactsResponse, SendArtifactToSandboxRequest, SendArtifactToSandboxResponse, UpdateArtifactVisibilityRequest, UpdateArtifactVisibilityResponse, UploadArtifactChunkRequest, UploadArtifactChunkResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -60,6 +60,9 @@ class ArtifactService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def send_artifact_to_sandbox(self, request: SendArtifactToSandboxRequest, ctx: RequestContext[SendArtifactToSandboxRequest, SendArtifactToSandboxResponse]) -> SendArtifactToSandboxResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def delete_artifact(self, request: DeleteArtifactRequest, ctx: RequestContext[DeleteArtifactRequest, DeleteArtifactResponse]) -> DeleteArtifactResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -165,6 +168,16 @@ class ArtifactServiceASGIApplication(ConnectASGIApplication[ArtifactService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.send_artifact_to_sandbox,
+                ),
+                "/codewire.v1.ArtifactService/DeleteArtifact": Endpoint.unary(
+                    method=MethodInfo(
+                        name="DeleteArtifact",
+                        service_name="codewire.v1.ArtifactService",
+                        input=DeleteArtifactRequest,
+                        output=DeleteArtifactResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.delete_artifact,
                 ),
             },
             interceptors=interceptors,
@@ -388,6 +401,26 @@ class ArtifactServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def delete_artifact(
+        self,
+        request: DeleteArtifactRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> DeleteArtifactResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="DeleteArtifact",
+                service_name="codewire.v1.ArtifactService",
+                input=DeleteArtifactRequest,
+                output=DeleteArtifactResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class ArtifactServiceSync(Protocol):
     def begin_artifact_upload(self, request: BeginArtifactUploadRequest, ctx: RequestContext[BeginArtifactUploadRequest, BeginArtifactUploadResponse]) -> BeginArtifactUploadResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -414,6 +447,9 @@ class ArtifactServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def send_artifact_to_sandbox(self, request: SendArtifactToSandboxRequest, ctx: RequestContext[SendArtifactToSandboxRequest, SendArtifactToSandboxResponse]) -> SendArtifactToSandboxResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def delete_artifact(self, request: DeleteArtifactRequest, ctx: RequestContext[DeleteArtifactRequest, DeleteArtifactResponse]) -> DeleteArtifactResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -517,6 +553,16 @@ class ArtifactServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.send_artifact_to_sandbox,
+                ),
+                "/codewire.v1.ArtifactService/DeleteArtifact": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="DeleteArtifact",
+                        service_name="codewire.v1.ArtifactService",
+                        input=DeleteArtifactRequest,
+                        output=DeleteArtifactResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.delete_artifact,
                 ),
             },
             interceptors=interceptors,
@@ -726,6 +772,25 @@ class ArtifactServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.ArtifactService",
                 input=SendArtifactToSandboxRequest,
                 output=SendArtifactToSandboxResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def delete_artifact(
+        self,
+        request: DeleteArtifactRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> DeleteArtifactResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="DeleteArtifact",
+                service_name="codewire.v1.ArtifactService",
+                input=DeleteArtifactRequest,
+                output=DeleteArtifactResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

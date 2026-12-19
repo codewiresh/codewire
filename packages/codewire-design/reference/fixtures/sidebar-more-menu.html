@@ -16,19 +16,13 @@
   <aside class="cw-sidebar-slot">
     <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
       <header class="cw-console-brand-row">
-        <a class="cw-brand cw-console-brand" href="index.html">
-          <img src="../../assets/console-logo.svg" alt="">
-          <span>codewire</span>
-        </a>
         <button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
         <button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
-      </header>
-      <div class="cw-console-org-switcher">
         <details class="cw-menu cw-org-switcher">
-          <summary class="cw-button cw-button--outline cw-button--pill">
+          <summary aria-label="Switch organization">
             <span class="cw-org-initial" aria-hidden="true">C</span>
             <span class="cw-org-switcher-label">Codewire</span>
-            <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg>
+            <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg>
           </summary>
           <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu">
             <h2 class="cw-menu-heading">Organizations</h2>
@@ -38,28 +32,43 @@
             </ul>
           </section>
         </details>
+      </header>
+      <div class="cw-mesh-scope-wrap">
+        <details class="cw-menu cw-mesh-dropdown" data-rail-mesh-dropdown>
+          <summary aria-label="Filter by Mesh network">
+            <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-mesh"/></svg>
+            <span class="cw-mesh-dropdown-label" data-rail-mesh-label>All networks</span>
+            <svg class="cw-icon cw-chevron-sm" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg>
+          </summary>
+          <div class="cw-menu-panel cw-menu-panel--fill">
+            <button class="cw-menu-item" type="button" data-rail-mesh-filter="" aria-current="true"><span>All networks</span></button>
+            <hr class="cw-menu-separator">
+            <a class="cw-menu-item" href="mesh-networks.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-mesh"/></svg><span>Manage networks</span></a>
+          </div>
+        </details>
       </div>
       <section class="cw-console-sandboxes" aria-label="Sandboxes" data-rail-slug="codewire">
-        <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox-repository-picker.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
-        <header class="cw-console-rail-heading">
-          <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button>
-          <h2>Sandboxes</h2>
-          <button class="cw-icon-button cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention" title="Attention filter"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
-          <details class="cw-menu cw-rail-filter" data-rail-filter>
-            <summary class="cw-icon-button" aria-label="Filter by status"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-filter"/></svg></summary>
-            <div class="cw-menu-panel cw-menu-panel--end" role="group" aria-label="Show Sandboxes">
-              <button class="cw-menu-item" type="button" data-rail-filter-value="all" aria-pressed="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>All</span></button>
-              <button class="cw-menu-item" type="button" data-rail-filter-value="running" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Running</span></button>
-              <button class="cw-menu-item" type="button" data-rail-filter-value="starting" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Starting</span></button>
-              <button class="cw-menu-item" type="button" data-rail-filter-value="stopped" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Stopped</span></button>
-              <button class="cw-menu-item" type="button" data-rail-filter-value="failed" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Failed</span></button>
-            </div>
-          </details>
-          <a class="cw-icon-button" href="sandboxes.html" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a>
+        <header class="cw-rail-action-bar">
+          <a class="cw-rail-create-link" href="create-sandbox-repository-picker.html" aria-label="Create Machine"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create</span></a>
+          <div class="cw-rail-tools">
+            <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button>
+            <button class="cw-icon-button cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention" title="Attention filter"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+            <details class="cw-menu cw-rail-filter" data-rail-filter>
+              <summary class="cw-icon-button" aria-label="Filter by status"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-filter"/></svg></summary>
+              <div class="cw-menu-panel cw-menu-panel--end" role="group" aria-label="Show Sandboxes">
+                <button class="cw-menu-item" type="button" data-rail-filter-value="all" aria-pressed="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>All</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="running" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Running</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="starting" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Starting</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="stopped" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Stopped</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="failed" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Failed</span></button>
+              </div>
+            </details>
+            <a class="cw-icon-button" href="sandboxes.html" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a>
+          </div>
         </header>
         <div class="cw-console-rail" data-sandbox-rail data-rail-loading="false" data-rail-static-sessions="true">
     <ul class="cw-rail-list" data-rail-demo-list>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000001" data-rail-sandbox-name="sonica-music-platform-revolution" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000001" data-rail-sandbox-name="sonica-music-platform-revolution" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#sonica-music-platform-revolution" data-search-item data-search-text="sonica-music-platform-revolution 00000000-0000-0000-0000-000000000001 running private">
             <span class="cw-rail-name">sonica-music-platform-revolution</span>
@@ -78,7 +87,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in sonica-music-platform-revolution"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000002" data-rail-sandbox-name="quiet-mesa" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000002" data-rail-sandbox-name="quiet-mesa" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#quiet-mesa" data-search-item data-search-text="quiet-mesa 00000000-0000-0000-0000-000000000002 running private">
             <span class="cw-rail-name">quiet-mesa</span>
@@ -97,7 +106,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in quiet-mesa"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000003" data-rail-sandbox-name="amber-loop" data-rail-sandbox-state="running" data-rail-sandbox-state-label="suspended" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="true" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="true" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000003" data-rail-sandbox-name="amber-loop" data-rail-sandbox-state="running" data-rail-sandbox-state-label="suspended" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="true" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="true" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#amber-loop" data-search-item data-search-text="amber-loop 00000000-0000-0000-0000-000000000003 running private">
             <span class="cw-rail-name">amber-loop</span>
@@ -115,7 +124,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in amber-loop"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000004" data-rail-sandbox-name="frost-atelier-workspace" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="hibernated" data-rail-sandbox-hibernated="true" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000004" data-rail-sandbox-name="frost-atelier-workspace" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="hibernated" data-rail-sandbox-hibernated="true" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#frost-atelier-workspace" data-search-item data-search-text="frost-atelier-workspace 00000000-0000-0000-0000-000000000004 stopped private">
             <span class="cw-rail-name">frost-atelier-workspace</span>
@@ -133,7 +142,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in frost-atelier-workspace"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000005" data-rail-sandbox-name="dry-harbor" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="stopped" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000005" data-rail-sandbox-name="dry-harbor" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="stopped" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#dry-harbor" data-search-item data-search-text="dry-harbor 00000000-0000-0000-0000-000000000005 stopped private">
             <span class="cw-rail-name">dry-harbor</span>
@@ -151,7 +160,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in dry-harbor"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000006" data-rail-sandbox-name="nova-build-pipeline" data-rail-sandbox-state="starting" data-rail-sandbox-state-label="starting" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000006" data-rail-sandbox-name="nova-build-pipeline" data-rail-sandbox-state="starting" data-rail-sandbox-state-label="starting" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#nova-build-pipeline" data-search-item data-search-text="nova-build-pipeline 00000000-0000-0000-0000-000000000006 starting private">
             <span class="cw-rail-name">nova-build-pipeline</span>
@@ -169,7 +178,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in nova-build-pipeline"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000007" data-rail-sandbox-name="cobalt-worker-02" data-rail-sandbox-state="stopping" data-rail-sandbox-state-label="stopping" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000007" data-rail-sandbox-name="cobalt-worker-02" data-rail-sandbox-state="stopping" data-rail-sandbox-state-label="stopping" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#cobalt-worker-02" data-search-item data-search-text="cobalt-worker-02 00000000-0000-0000-0000-000000000007 stopping private">
             <span class="cw-rail-name">cobalt-worker-02</span>
@@ -187,7 +196,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in cobalt-worker-02"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000008" data-rail-sandbox-name="vault-edge-runner" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="true" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000008" data-rail-sandbox-name="vault-edge-runner" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="true" data-rail-sandbox-visibility="private" data-rail-expanded="true">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#vault-edge-runner" data-search-item data-search-text="vault-edge-runner 00000000-0000-0000-0000-000000000008 running private">
             <span class="cw-rail-name">vault-edge-runner</span>
@@ -206,7 +215,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in vault-edge-runner"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000009" data-rail-sandbox-name="broken-migration-test" data-rail-sandbox-state="error" data-rail-sandbox-state-label="error" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000009" data-rail-sandbox-name="broken-migration-test" data-rail-sandbox-state="error" data-rail-sandbox-state-label="error" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#broken-migration-test" data-search-item data-search-text="broken-migration-test 00000000-0000-0000-0000-000000000009 error private">
             <span class="cw-rail-name">broken-migration-test</span>
@@ -224,7 +233,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in broken-migration-test"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000010" data-rail-sandbox-name="old-pier" data-rail-sandbox-state="destroying" data-rail-sandbox-state-label="deleting…" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="false" data-rail-sandbox-deleting="true" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000010" data-rail-sandbox-name="old-pier" data-rail-sandbox-state="destroying" data-rail-sandbox-state-label="deleting…" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="false" data-rail-sandbox-deleting="true" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#old-pier" data-search-item data-search-text="old-pier 00000000-0000-0000-0000-000000000010 destroying private">
             <span class="cw-rail-name">old-pier</span>
@@ -243,7 +252,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in old-pier"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000011" data-rail-sandbox-name="audio-reader-synth-engine" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000011" data-rail-sandbox-name="audio-reader-synth-engine" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#audio-reader-synth-engine" data-search-item data-search-text="audio-reader-synth-engine 00000000-0000-0000-0000-000000000011 running private">
             <span class="cw-rail-name">audio-reader-synth-engine</span>
@@ -262,7 +271,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in audio-reader-synth-engine"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000012" data-rail-sandbox-name="glsl-landing-page-wire-animation" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000012" data-rail-sandbox-name="glsl-landing-page-wire-animation" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#glsl-landing-page-wire-animation" data-search-item data-search-text="glsl-landing-page-wire-animation 00000000-0000-0000-0000-000000000012 running private">
             <span class="cw-rail-name">glsl-landing-page-wire-animation</span>
@@ -281,7 +290,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in glsl-landing-page-wire-animation"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000013" data-rail-sandbox-name="supabase-edge-functions" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="stopped" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000013" data-rail-sandbox-name="supabase-edge-functions" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="stopped" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#supabase-edge-functions" data-search-item data-search-text="supabase-edge-functions 00000000-0000-0000-0000-000000000013 stopped private">
             <span class="cw-rail-name">supabase-edge-functions</span>
@@ -299,7 +308,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in supabase-edge-functions"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000014" data-rail-sandbox-name="bottom-edge-flip-test" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000014" data-rail-sandbox-name="bottom-edge-flip-test" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#bottom-edge-flip-test" data-search-item data-search-text="bottom-edge-flip-test 00000000-0000-0000-0000-000000000014 running private">
             <span class="cw-rail-name">bottom-edge-flip-test</span>
@@ -321,14 +330,13 @@
     </ul>
         </div>
       </section>
-      <ul class="cw-console-get-started">
-        <li><a class="cw-nav-link" href="snapshots.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-box"/></svg><span>Snapshots</span></a></li>
-        <li><a class="cw-nav-link" href="hosts.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-monitor"/></svg><span>Hosts</span></a></li>
-        <li><a class="cw-nav-link" href="/codewire/networks/"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-mesh"/></svg><span>Mesh networks</span></a></li>
-        <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get started</span></a></li>
-        <li><a class="cw-nav-link" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a></li>
-        <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Docs</span></a></li>
-      </ul>
+      <div class="cw-sidebar-dock" role="toolbar" aria-label="Workspace sections">
+        <a class="cw-dock-btn" href="mesh-messages.html" aria-label="Messages" title="Messages"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chat"/></svg></a>
+        <a class="cw-dock-btn" href="mesh-networks.html" aria-label="Mesh networks" title="Mesh networks"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-mesh"/></svg></a>
+        <a class="cw-dock-btn" href="automations.html" aria-label="Automations" title="Automations"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg></a>
+        <a class="cw-dock-btn" href="organization-artifacts.html" aria-label="Artifacts" title="Artifacts"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-layers"/></svg></a>
+        <a class="cw-dock-btn" href="settings-account.html" data-settings-modal-trigger aria-label="Settings" title="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
+      </div>
       <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
         <a class="cw-mobile-dock-item" href="settings-account.html" data-settings-modal-trigger aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
         <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg></button>
@@ -340,9 +348,16 @@
           <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">N</span><span class="cw-account-name">Noel</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
           <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
             <p class="cw-user-menu-identity">Noel</p>
-            <a class="cw-menu-item" href="settings-account.html" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+            <button class="cw-menu-item" type="button" data-quick-search-open><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg><span>Search</span><span class="cw-menu-meta">⌘K</span></button>
+            <a class="cw-menu-item" href="settings-account.html" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span><span class="cw-menu-meta">⌘,</span></a>
+            <a class="cw-menu-item" href="hosts.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-monitor"/></svg><span>Hosts</span></a>
+            <a class="cw-menu-item" href="snapshots.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-box"/></svg><span>Snapshots</span></a>
             <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
             <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="fixture-csrf"><input type="hidden" name="locale" value="ja"><input type="hidden" name="return_to" value="/dashboard/"><button class="cw-menu-item" type="submit" data-locale-switch><span>Language</span><span class="cw-menu-meta">English</span></button></form>
+            <hr class="cw-menu-separator">
+            <a class="cw-menu-item" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get started</span></a>
+            <a class="cw-menu-item" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a>
+            <a class="cw-menu-item" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Docs</span></a>
             <hr class="cw-menu-separator">
             <form data-sign-out><input type="hidden" name="_csrf" value="fixture-csrf"><button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg><span>Sign out</span></button></form>
           </div>
@@ -356,7 +371,11 @@
             <li><a href="#codewire" data-search-item data-search-text="organization Codewire codewire">Organization · Codewire</a></li>
             <li><a href="sandboxes.html" data-search-item data-search-text="sandboxes environments all">All Sandboxes</a></li>
             <li><a href="snapshots.html" data-search-item data-search-text="snapshots disks restore fork">Snapshots</a></li>
-            <li><a href="/codewire/networks/" data-search-item data-search-text="mesh networks agent peers policy">Mesh Networks</a></li>
+            <li><a href="hosts.html" data-search-item data-search-text="hosts nodes byom">Hosts</a></li>
+            <li><a href="mesh-messages.html" data-search-item data-search-text="messages inbox mesh agent orbit chat">Messages</a></li>
+            <li><a href="mesh-networks.html" data-search-item data-search-text="mesh networks agent peers policy">Mesh Networks</a></li>
+            <li><a href="automations.html" data-search-item data-search-text="automations schedules">Automations</a></li>
+            <li><a href="organization-artifacts.html" data-search-item data-search-text="artifacts reports files publish">Artifacts</a></li>
             <li><a href="application-secrets.html" data-search-item data-search-text="application secrets projects organization">Application-secret projects</a></li>
             <li><a href="application-secrets.html#organization-secrets" data-search-item data-search-text="organization application secrets">Organization application secrets</a></li>
             <li><a href="#sonica-music-platform-revolution" data-search-item data-search-text="sandbox sonica-music-platform-revolution 00000000-0000-0000-0000-000000000001 running">Sandbox · sonica-music-platform-revolution</a></li><li><a href="#quiet-mesa" data-search-item data-search-text="sandbox quiet-mesa 00000000-0000-0000-0000-000000000002 running">Sandbox · quiet-mesa</a></li><li><a href="#amber-loop" data-search-item data-search-text="sandbox amber-loop 00000000-0000-0000-0000-000000000003 running">Sandbox · amber-loop</a></li><li><a href="#frost-atelier-workspace" data-search-item data-search-text="sandbox frost-atelier-workspace 00000000-0000-0000-0000-000000000004 stopped">Sandbox · frost-atelier-workspace</a></li><li><a href="#dry-harbor" data-search-item data-search-text="sandbox dry-harbor 00000000-0000-0000-0000-000000000005 stopped">Sandbox · dry-harbor</a></li><li><a href="#nova-build-pipeline" data-search-item data-search-text="sandbox nova-build-pipeline 00000000-0000-0000-0000-000000000006 starting">Sandbox · nova-build-pipeline</a></li><li><a href="#cobalt-worker-02" data-search-item data-search-text="sandbox cobalt-worker-02 00000000-0000-0000-0000-000000000007 stopping">Sandbox · cobalt-worker-02</a></li><li><a href="#vault-edge-runner" data-search-item data-search-text="sandbox vault-edge-runner 00000000-0000-0000-0000-000000000008 running">Sandbox · vault-edge-runner</a></li><li><a href="#broken-migration-test" data-search-item data-search-text="sandbox broken-migration-test 00000000-0000-0000-0000-000000000009 error">Sandbox · broken-migration-test</a></li><li><a href="#old-pier" data-search-item data-search-text="sandbox old-pier 00000000-0000-0000-0000-000000000010 destroying">Sandbox · old-pier</a></li><li><a href="#audio-reader-synth-engine" data-search-item data-search-text="sandbox audio-reader-synth-engine 00000000-0000-0000-0000-000000000011 running">Sandbox · audio-reader-synth-engine</a></li><li><a href="#glsl-landing-page-wire-animation" data-search-item data-search-text="sandbox glsl-landing-page-wire-animation 00000000-0000-0000-0000-000000000012 running">Sandbox · glsl-landing-page-wire-animation</a></li><li><a href="#supabase-edge-functions" data-search-item data-search-text="sandbox supabase-edge-functions 00000000-0000-0000-0000-000000000013 stopped">Sandbox · supabase-edge-functions</a></li><li><a href="#bottom-edge-flip-test" data-search-item data-search-text="sandbox bottom-edge-flip-test 00000000-0000-0000-0000-000000000014 running">Sandbox · bottom-edge-flip-test</a></li>
@@ -375,19 +394,13 @@
   <aside class="cw-mobile-drawer">
     <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
       <header class="cw-console-brand-row">
-        <a class="cw-brand cw-console-brand" href="index.html">
-          <img src="../../assets/console-logo.svg" alt="">
-          <span>codewire</span>
-        </a>
         <button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
         <button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
-      </header>
-      <div class="cw-console-org-switcher">
         <details class="cw-menu cw-org-switcher">
-          <summary class="cw-button cw-button--outline cw-button--pill">
+          <summary aria-label="Switch organization">
             <span class="cw-org-initial" aria-hidden="true">C</span>
             <span class="cw-org-switcher-label">Codewire</span>
-            <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg>
+            <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg>
           </summary>
           <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu">
             <h2 class="cw-menu-heading">Organizations</h2>
@@ -397,28 +410,43 @@
             </ul>
           </section>
         </details>
+      </header>
+      <div class="cw-mesh-scope-wrap">
+        <details class="cw-menu cw-mesh-dropdown" data-rail-mesh-dropdown>
+          <summary aria-label="Filter by Mesh network">
+            <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-mesh"/></svg>
+            <span class="cw-mesh-dropdown-label" data-rail-mesh-label>All networks</span>
+            <svg class="cw-icon cw-chevron-sm" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg>
+          </summary>
+          <div class="cw-menu-panel cw-menu-panel--fill">
+            <button class="cw-menu-item" type="button" data-rail-mesh-filter="" aria-current="true"><span>All networks</span></button>
+            <hr class="cw-menu-separator">
+            <a class="cw-menu-item" href="mesh-networks.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-mesh"/></svg><span>Manage networks</span></a>
+          </div>
+        </details>
       </div>
       <section class="cw-console-sandboxes" aria-label="Sandboxes" data-rail-slug="codewire">
-        <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox-repository-picker.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
-        <header class="cw-console-rail-heading">
-          <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button>
-          <h2>Sandboxes</h2>
-          <button class="cw-icon-button cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention" title="Attention filter"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
-          <details class="cw-menu cw-rail-filter" data-rail-filter>
-            <summary class="cw-icon-button" aria-label="Filter by status"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-filter"/></svg></summary>
-            <div class="cw-menu-panel cw-menu-panel--end" role="group" aria-label="Show Sandboxes">
-              <button class="cw-menu-item" type="button" data-rail-filter-value="all" aria-pressed="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>All</span></button>
-              <button class="cw-menu-item" type="button" data-rail-filter-value="running" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Running</span></button>
-              <button class="cw-menu-item" type="button" data-rail-filter-value="starting" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Starting</span></button>
-              <button class="cw-menu-item" type="button" data-rail-filter-value="stopped" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Stopped</span></button>
-              <button class="cw-menu-item" type="button" data-rail-filter-value="failed" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Failed</span></button>
-            </div>
-          </details>
-          <a class="cw-icon-button" href="sandboxes.html" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a>
+        <header class="cw-rail-action-bar">
+          <a class="cw-rail-create-link" href="create-sandbox-repository-picker.html" aria-label="Create Machine"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create</span></a>
+          <div class="cw-rail-tools">
+            <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button>
+            <button class="cw-icon-button cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention" title="Attention filter"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+            <details class="cw-menu cw-rail-filter" data-rail-filter>
+              <summary class="cw-icon-button" aria-label="Filter by status"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-filter"/></svg></summary>
+              <div class="cw-menu-panel cw-menu-panel--end" role="group" aria-label="Show Sandboxes">
+                <button class="cw-menu-item" type="button" data-rail-filter-value="all" aria-pressed="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>All</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="running" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Running</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="starting" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Starting</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="stopped" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Stopped</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="failed" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Failed</span></button>
+              </div>
+            </details>
+            <a class="cw-icon-button" href="sandboxes.html" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a>
+          </div>
         </header>
         <div class="cw-console-rail" data-sandbox-rail data-rail-loading="false" data-rail-static-sessions="true">
     <ul class="cw-rail-list" data-rail-demo-list>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000001" data-rail-sandbox-name="sonica-music-platform-revolution" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000001" data-rail-sandbox-name="sonica-music-platform-revolution" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#sonica-music-platform-revolution" data-search-item data-search-text="sonica-music-platform-revolution 00000000-0000-0000-0000-000000000001 running private">
             <span class="cw-rail-name">sonica-music-platform-revolution</span>
@@ -437,7 +465,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in sonica-music-platform-revolution"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000002" data-rail-sandbox-name="quiet-mesa" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000002" data-rail-sandbox-name="quiet-mesa" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#quiet-mesa" data-search-item data-search-text="quiet-mesa 00000000-0000-0000-0000-000000000002 running private">
             <span class="cw-rail-name">quiet-mesa</span>
@@ -456,7 +484,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in quiet-mesa"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000003" data-rail-sandbox-name="amber-loop" data-rail-sandbox-state="running" data-rail-sandbox-state-label="suspended" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="true" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="true" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000003" data-rail-sandbox-name="amber-loop" data-rail-sandbox-state="running" data-rail-sandbox-state-label="suspended" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="true" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="true" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#amber-loop" data-search-item data-search-text="amber-loop 00000000-0000-0000-0000-000000000003 running private">
             <span class="cw-rail-name">amber-loop</span>
@@ -474,7 +502,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in amber-loop"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000004" data-rail-sandbox-name="frost-atelier-workspace" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="hibernated" data-rail-sandbox-hibernated="true" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000004" data-rail-sandbox-name="frost-atelier-workspace" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="hibernated" data-rail-sandbox-hibernated="true" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#frost-atelier-workspace" data-search-item data-search-text="frost-atelier-workspace 00000000-0000-0000-0000-000000000004 stopped private">
             <span class="cw-rail-name">frost-atelier-workspace</span>
@@ -492,7 +520,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in frost-atelier-workspace"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000005" data-rail-sandbox-name="dry-harbor" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="stopped" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000005" data-rail-sandbox-name="dry-harbor" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="stopped" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#dry-harbor" data-search-item data-search-text="dry-harbor 00000000-0000-0000-0000-000000000005 stopped private">
             <span class="cw-rail-name">dry-harbor</span>
@@ -510,7 +538,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in dry-harbor"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000006" data-rail-sandbox-name="nova-build-pipeline" data-rail-sandbox-state="starting" data-rail-sandbox-state-label="starting" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000006" data-rail-sandbox-name="nova-build-pipeline" data-rail-sandbox-state="starting" data-rail-sandbox-state-label="starting" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#nova-build-pipeline" data-search-item data-search-text="nova-build-pipeline 00000000-0000-0000-0000-000000000006 starting private">
             <span class="cw-rail-name">nova-build-pipeline</span>
@@ -528,7 +556,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in nova-build-pipeline"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000007" data-rail-sandbox-name="cobalt-worker-02" data-rail-sandbox-state="stopping" data-rail-sandbox-state-label="stopping" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000007" data-rail-sandbox-name="cobalt-worker-02" data-rail-sandbox-state="stopping" data-rail-sandbox-state-label="stopping" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#cobalt-worker-02" data-search-item data-search-text="cobalt-worker-02 00000000-0000-0000-0000-000000000007 stopping private">
             <span class="cw-rail-name">cobalt-worker-02</span>
@@ -546,7 +574,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in cobalt-worker-02"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000008" data-rail-sandbox-name="vault-edge-runner" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="true" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000008" data-rail-sandbox-name="vault-edge-runner" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="true" data-rail-sandbox-visibility="private" data-rail-expanded="true">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#vault-edge-runner" data-search-item data-search-text="vault-edge-runner 00000000-0000-0000-0000-000000000008 running private">
             <span class="cw-rail-name">vault-edge-runner</span>
@@ -565,7 +593,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in vault-edge-runner"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000009" data-rail-sandbox-name="broken-migration-test" data-rail-sandbox-state="error" data-rail-sandbox-state-label="error" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000009" data-rail-sandbox-name="broken-migration-test" data-rail-sandbox-state="error" data-rail-sandbox-state-label="error" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#broken-migration-test" data-search-item data-search-text="broken-migration-test 00000000-0000-0000-0000-000000000009 error private">
             <span class="cw-rail-name">broken-migration-test</span>
@@ -583,7 +611,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in broken-migration-test"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000010" data-rail-sandbox-name="old-pier" data-rail-sandbox-state="destroying" data-rail-sandbox-state-label="deleting…" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="false" data-rail-sandbox-deleting="true" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000010" data-rail-sandbox-name="old-pier" data-rail-sandbox-state="destroying" data-rail-sandbox-state-label="deleting…" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="false" data-rail-sandbox-deleting="true" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#old-pier" data-search-item data-search-text="old-pier 00000000-0000-0000-0000-000000000010 destroying private">
             <span class="cw-rail-name">old-pier</span>
@@ -602,7 +630,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in old-pier"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000011" data-rail-sandbox-name="audio-reader-synth-engine" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000011" data-rail-sandbox-name="audio-reader-synth-engine" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#audio-reader-synth-engine" data-search-item data-search-text="audio-reader-synth-engine 00000000-0000-0000-0000-000000000011 running private">
             <span class="cw-rail-name">audio-reader-synth-engine</span>
@@ -621,7 +649,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in audio-reader-synth-engine"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000012" data-rail-sandbox-name="glsl-landing-page-wire-animation" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000012" data-rail-sandbox-name="glsl-landing-page-wire-animation" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#glsl-landing-page-wire-animation" data-search-item data-search-text="glsl-landing-page-wire-animation 00000000-0000-0000-0000-000000000012 running private">
             <span class="cw-rail-name">glsl-landing-page-wire-animation</span>
@@ -640,7 +668,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in glsl-landing-page-wire-animation"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000013" data-rail-sandbox-name="supabase-edge-functions" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="stopped" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000013" data-rail-sandbox-name="supabase-edge-functions" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="stopped" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#supabase-edge-functions" data-search-item data-search-text="supabase-edge-functions 00000000-0000-0000-0000-000000000013 stopped private">
             <span class="cw-rail-name">supabase-edge-functions</span>
@@ -658,7 +686,7 @@
         </div>
         <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in supabase-edge-functions"></ul>
       </li>
-      <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000014" data-rail-sandbox-name="bottom-edge-flip-test" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <li class="cw-rail-item" data-rail-mesh="" data-rail-sandbox-id="00000000-0000-0000-0000-000000000014" data-rail-sandbox-name="bottom-edge-flip-test" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-confidential="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
         <div class="cw-rail-sandbox-head">
           <a class="cw-rail-row" href="#bottom-edge-flip-test" data-search-item data-search-text="bottom-edge-flip-test 00000000-0000-0000-0000-000000000014 running private">
             <span class="cw-rail-name">bottom-edge-flip-test</span>
@@ -680,14 +708,13 @@
     </ul>
         </div>
       </section>
-      <ul class="cw-console-get-started">
-        <li><a class="cw-nav-link" href="snapshots.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-box"/></svg><span>Snapshots</span></a></li>
-        <li><a class="cw-nav-link" href="hosts.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-monitor"/></svg><span>Hosts</span></a></li>
-        <li><a class="cw-nav-link" href="/codewire/networks/"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-mesh"/></svg><span>Mesh networks</span></a></li>
-        <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get started</span></a></li>
-        <li><a class="cw-nav-link" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a></li>
-        <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Docs</span></a></li>
-      </ul>
+      <div class="cw-sidebar-dock" role="toolbar" aria-label="Workspace sections">
+        <a class="cw-dock-btn" href="mesh-messages.html" aria-label="Messages" title="Messages"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chat"/></svg></a>
+        <a class="cw-dock-btn" href="mesh-networks.html" aria-label="Mesh networks" title="Mesh networks"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-mesh"/></svg></a>
+        <a class="cw-dock-btn" href="automations.html" aria-label="Automations" title="Automations"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg></a>
+        <a class="cw-dock-btn" href="organization-artifacts.html" aria-label="Artifacts" title="Artifacts"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-layers"/></svg></a>
+        <a class="cw-dock-btn" href="settings-account.html" data-settings-modal-trigger aria-label="Settings" title="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
+      </div>
       <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
         <a class="cw-mobile-dock-item" href="settings-account.html" data-settings-modal-trigger aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
         <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg></button>
@@ -699,9 +726,16 @@
           <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">N</span><span class="cw-account-name">Noel</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
           <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
             <p class="cw-user-menu-identity">Noel</p>
-            <a class="cw-menu-item" href="settings-account.html" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+            <button class="cw-menu-item" type="button" data-quick-search-open><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg><span>Search</span><span class="cw-menu-meta">⌘K</span></button>
+            <a class="cw-menu-item" href="settings-account.html" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span><span class="cw-menu-meta">⌘,</span></a>
+            <a class="cw-menu-item" href="hosts.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-monitor"/></svg><span>Hosts</span></a>
+            <a class="cw-menu-item" href="snapshots.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-box"/></svg><span>Snapshots</span></a>
             <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
             <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="fixture-csrf"><input type="hidden" name="locale" value="ja"><input type="hidden" name="return_to" value="/dashboard/"><button class="cw-menu-item" type="submit" data-locale-switch><span>Language</span><span class="cw-menu-meta">English</span></button></form>
+            <hr class="cw-menu-separator">
+            <a class="cw-menu-item" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get started</span></a>
+            <a class="cw-menu-item" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a>
+            <a class="cw-menu-item" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Docs</span></a>
             <hr class="cw-menu-separator">
             <form data-sign-out><input type="hidden" name="_csrf" value="fixture-csrf"><button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg><span>Sign out</span></button></form>
           </div>
@@ -715,7 +749,11 @@
             <li><a href="#codewire" data-search-item data-search-text="organization Codewire codewire">Organization · Codewire</a></li>
             <li><a href="sandboxes.html" data-search-item data-search-text="sandboxes environments all">All Sandboxes</a></li>
             <li><a href="snapshots.html" data-search-item data-search-text="snapshots disks restore fork">Snapshots</a></li>
-            <li><a href="/codewire/networks/" data-search-item data-search-text="mesh networks agent peers policy">Mesh Networks</a></li>
+            <li><a href="hosts.html" data-search-item data-search-text="hosts nodes byom">Hosts</a></li>
+            <li><a href="mesh-messages.html" data-search-item data-search-text="messages inbox mesh agent orbit chat">Messages</a></li>
+            <li><a href="mesh-networks.html" data-search-item data-search-text="mesh networks agent peers policy">Mesh Networks</a></li>
+            <li><a href="automations.html" data-search-item data-search-text="automations schedules">Automations</a></li>
+            <li><a href="organization-artifacts.html" data-search-item data-search-text="artifacts reports files publish">Artifacts</a></li>
             <li><a href="application-secrets.html" data-search-item data-search-text="application secrets projects organization">Application-secret projects</a></li>
             <li><a href="application-secrets.html#organization-secrets" data-search-item data-search-text="organization application secrets">Organization application secrets</a></li>
             <li><a href="#sonica-music-platform-revolution" data-search-item data-search-text="sandbox sonica-music-platform-revolution 00000000-0000-0000-0000-000000000001 running">Sandbox · sonica-music-platform-revolution</a></li><li><a href="#quiet-mesa" data-search-item data-search-text="sandbox quiet-mesa 00000000-0000-0000-0000-000000000002 running">Sandbox · quiet-mesa</a></li><li><a href="#amber-loop" data-search-item data-search-text="sandbox amber-loop 00000000-0000-0000-0000-000000000003 running">Sandbox · amber-loop</a></li><li><a href="#frost-atelier-workspace" data-search-item data-search-text="sandbox frost-atelier-workspace 00000000-0000-0000-0000-000000000004 stopped">Sandbox · frost-atelier-workspace</a></li><li><a href="#dry-harbor" data-search-item data-search-text="sandbox dry-harbor 00000000-0000-0000-0000-000000000005 stopped">Sandbox · dry-harbor</a></li><li><a href="#nova-build-pipeline" data-search-item data-search-text="sandbox nova-build-pipeline 00000000-0000-0000-0000-000000000006 starting">Sandbox · nova-build-pipeline</a></li><li><a href="#cobalt-worker-02" data-search-item data-search-text="sandbox cobalt-worker-02 00000000-0000-0000-0000-000000000007 stopping">Sandbox · cobalt-worker-02</a></li><li><a href="#vault-edge-runner" data-search-item data-search-text="sandbox vault-edge-runner 00000000-0000-0000-0000-000000000008 running">Sandbox · vault-edge-runner</a></li><li><a href="#broken-migration-test" data-search-item data-search-text="sandbox broken-migration-test 00000000-0000-0000-0000-000000000009 error">Sandbox · broken-migration-test</a></li><li><a href="#old-pier" data-search-item data-search-text="sandbox old-pier 00000000-0000-0000-0000-000000000010 destroying">Sandbox · old-pier</a></li><li><a href="#audio-reader-synth-engine" data-search-item data-search-text="sandbox audio-reader-synth-engine 00000000-0000-0000-0000-000000000011 running">Sandbox · audio-reader-synth-engine</a></li><li><a href="#glsl-landing-page-wire-animation" data-search-item data-search-text="sandbox glsl-landing-page-wire-animation 00000000-0000-0000-0000-000000000012 running">Sandbox · glsl-landing-page-wire-animation</a></li><li><a href="#supabase-edge-functions" data-search-item data-search-text="sandbox supabase-edge-functions 00000000-0000-0000-0000-000000000013 stopped">Sandbox · supabase-edge-functions</a></li><li><a href="#bottom-edge-flip-test" data-search-item data-search-text="sandbox bottom-edge-flip-test 00000000-0000-0000-0000-000000000014 running">Sandbox · bottom-edge-flip-test</a></li>

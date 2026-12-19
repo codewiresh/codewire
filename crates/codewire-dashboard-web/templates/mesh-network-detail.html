@@ -36,9 +36,9 @@
             {% if !notice.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ notice }}</div>{% endif %}
             {% if !error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ error }}</div>{% endif %}
             {% if organization.can_admin %}
-            <section class="cw-card" aria-labelledby="mesh-policy-title">
-              <div class="cw-card-header"><h2 id="mesh-policy-title" class="cw-card-title">Access policy</h2></div>
-              <form class="cw-card-content cw-stack" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/policy">
+            <section class="cw-section" aria-labelledby="mesh-policy-title">
+              <div class="cw-section-header"><h2 id="mesh-policy-title" class="cw-section-title">Access policy</h2></div>
+              <form class="cw-stack" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/policy">
                 <input type="hidden" name="_csrf" value="{{ csrf_token }}">
                 <div class="cw-field">
                   <label class="cw-label" for="mesh-detail-access">Network peer access ceiling</label>
@@ -52,12 +52,12 @@
               </form>
             </section>
             {% if let Some(rex) = rex_config %}
-            <section class="cw-card" aria-labelledby="mesh-rex-hub-title" data-mesh-rex-hub>
-              <div class="cw-card-header">
-                <h2 id="mesh-rex-hub-title" class="cw-card-title">Rex Hub</h2>
+            <section class="cw-section" aria-labelledby="mesh-rex-hub-title" data-mesh-rex-hub>
+              <div class="cw-section-header">
+                <h2 id="mesh-rex-hub-title" class="cw-section-title">Rex Hub</h2>
                 {% if rex.enabled %}<span class="cw-badge" data-tone="success">Enabled</span>{% else %}<span class="cw-badge">Off</span>{% endif %}
               </div>
-              <form class="cw-card-content cw-stack" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/rex-hub">
+              <form class="cw-stack" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/rex-hub">
                 <input type="hidden" name="_csrf" value="{{ csrf_token }}">
                 <p class="cw-muted">Expose every VM and durable session in this Mesh as a single virtual Rex server on your tailnet. Connect from Rex on macOS, Linux, or iOS via Add Host with no local daemon.</p>
                 <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="enabled" value="on"{% if rex.enabled %} checked{% endif %}> Enable virtual Rex server for this Mesh</label>
@@ -96,8 +96,8 @@
               <p class="cw-empty-copy">Attach a Sandbox when creating it in the dashboard, or run <code>cw create --network {{ detail.network_id }}</code>.</p>
             </section>
             {% else %}
-            <section class="cw-card" aria-labelledby="mesh-peers-title">
-              <div class="cw-card-header"><h2 id="mesh-peers-title" class="cw-card-title">Peers ({{ detail.peers.len() }})</h2></div>
+            <section class="cw-section" aria-labelledby="mesh-peers-title">
+              <div class="cw-section-header"><h2 id="mesh-peers-title" class="cw-section-title">Peers ({{ detail.peers.len() }})</h2></div>
               <ul class="cw-list cw-host-list" data-mesh-peer-list>
                 {% for peer in detail.peers %}
                 <li class="cw-list-row cw-host-row" data-mesh-peer-row="{{ peer.node_name }}">

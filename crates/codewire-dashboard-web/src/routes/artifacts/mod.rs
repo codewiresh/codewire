@@ -99,7 +99,6 @@ struct ArtifactViewerTemplate {
     byline: String,
     source_environment_name: String,
     source_session_id: String,
-    org_name: String,
     org_slug: String,
     shared_with_org: bool,
     can_share: bool,
@@ -120,6 +119,17 @@ struct OrganizationArtifactsTemplate<'a> {
     view: &'a DashboardView,
     organization: &'a OrganizationContext,
     artifacts: Vec<ArtifactListItem>,
+    csrf_token: String,
+}
+
+#[derive(Deserialize)]
+pub(in crate::routes) struct DeleteArtifactSubmission {
+    #[serde(rename = "_csrf", default)]
+    csrf: String,
+    #[serde(default)]
+    org_slug: String,
+    #[serde(default)]
+    version: i32,
 }
 
 fn valid_artifact_id(value: &str) -> bool {
@@ -389,7 +399,6 @@ pub(in crate::routes) async fn view_version(
         byline,
         source_environment_name: ver.source_environment_name,
         source_session_id: ver.source_session_id,
-        org_name: meta.org_name,
         org_slug: meta.org_slug,
         shared_with_org: artifacts_connect::is_org_shared(artifact.visibility.as_known()),
         can_share: meta.can_share,
@@ -567,6 +576,48 @@ pub(in crate::routes) async fn send_action(
     }
 }
 
+/// `POST /a/{artifact_id}/delete` — permanently deletes an artifact and all its
+/// versions via `ArtifactService/DeleteArtifact`.
+pub(in crate::routes) async fn delete_action(
+    State(state): State<AppState>,
+    Path(artifact_id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<DeleteArtifactSubmission>,
+) -> Response {
+    if !valid_artifact_id(&artifact_id) {
+        return unavailable_response();
+    }
+    let slug = form.org_slug.trim();
+    let list_path = if !slug.is_empty()
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        format!("/{slug}/artifacts/")
+    } else {
+        "/dashboard/".to_owned()
+    };
+    let return_path = if form.version > 0 {
+        format!("/a/{artifact_id}/{}", form.version)
+    } else {
+        list_path.clone()
+    };
+    let cookie = match require_authenticated_session(&state, &headers, &return_path).await {
+        Ok(cookie) => cookie,
+        Err(response) => return response,
+    };
+    if !valid_csrf_token(&headers, &form.csrf) {
+        return redirect(format!("{return_path}?error=invalid-csrf"), &headers);
+    }
+    match artifacts_connect::delete_artifact(&state, cookie, &artifact_id).await {
+        Ok(()) => redirect(list_path, &headers),
+        Err(err) if err.code == ErrorCode::Unauthenticated => {
+            login_redirect(&return_path, &headers)
+        }
+        Err(_) => redirect(format!("{return_path}?error=delete-failed"), &headers),
+    }
+}
+
 /// `GET /{slug}/artifacts/` — organization Artifacts library. Refuses access
 /// with `404` when `organizations.artifacts_enabled = false`.
 pub(in crate::routes) async fn list_page(
@@ -602,12 +653,17 @@ pub(in crate::routes) async fn list_page(
             Err(_) => return error_page(WebError::NotFound),
         };
 
+    let token = page_csrf_token(&headers);
     let template = OrganizationArtifactsTemplate {
         view: &view,
         organization: &organization,
         artifacts,
+        csrf_token: token.clone(),
     };
-    let mut response = render_page(template);
+    let mut response = with_csrf_cookie(
+        render_page(template),
+        csrf_cookie(&state.public_origin, &token),
+    );
     apply_private_artifact_headers(&mut response);
     response
 }
@@ -650,7 +706,6 @@ mod tests {
             byline: "Claude Code · 1.2 KiB".into(),
             source_environment_name: "dev-box".into(),
             source_session_id: "sess-1".into(),
-            org_name: "Fieldwork".into(),
             org_slug: "fieldwork".into(),
             shared_with_org: false,
             can_share: true,
@@ -672,7 +727,7 @@ mod tests {
         assert!(html.contains("Download"));
         assert!(html.contains("Share"));
         assert!(html.contains("Details"));
-        assert!(html.contains("Only me"));
+        assert!(html.contains("Private"));
         assert!(html.contains("codex-box"));
         assert!(!html.contains("onclick="));
         assert!(!html.contains("onchange="));
@@ -845,6 +900,10 @@ mod tests {
                     format!("/a/{ARTIFACT_ID}/1/send"),
                     "_csrf=tok&target_environment_id=env-1&destination_path=/workspace/a.md",
                 ),
+                (
+                    format!("/a/{ARTIFACT_ID}/delete"),
+                    "_csrf=tok&org_slug=personal&version=1",
+                ),
             ];
             let expected_viewer_redirect = format!("/setup-2fa?return_to=%2Fa%2F{ARTIFACT_ID}%2F1");
 
@@ -925,6 +984,46 @@ mod tests {
                     .any(|path| path.ends_with("/GetArtifactVersion")),
                 "verified 2FA session should reach GetArtifactVersion, saw: {recorded:?}"
             );
+        }
+
+        #[test]
+        fn artifact_viewer_renders_overflow_delete_menu_only_when_authorized() {
+            use super::super::{ArtifactVersionOption, ArtifactViewerTemplate};
+            use askama::Template;
+            let mut tmpl = ArtifactViewerTemplate {
+                artifact_id: ARTIFACT_ID.to_owned(),
+                org_slug: "personal".to_owned(),
+                title: "Benchmark Report".to_owned(),
+                filename: "report.md".to_owned(),
+                version_number: 2,
+                versions: vec![
+                    ArtifactVersionOption { version_number: 2 },
+                    ArtifactVersionOption { version_number: 1 },
+                ],
+                content_type: "text/markdown".to_owned(),
+                size_display: "4.2 KB".to_owned(),
+                sha256: "abc123".to_owned(),
+                shared_with_org: false,
+                can_share: true,
+                byline: "Today".to_owned(),
+                publisher_display: "Noel".to_owned(),
+                source_environment_name: "worker-api".to_owned(),
+                source_session_id: "sess-1".to_owned(),
+                render_kind: "markdown",
+                rendered_markdown_html: "<h1>Report</h1>".to_owned(),
+                target_sandboxes: vec![],
+                csrf_token: "csrf-tok".to_owned(),
+                flash_message: String::new(),
+                flash_error: String::new(),
+            };
+            let with_delete = tmpl.render().unwrap();
+            assert!(with_delete.contains("#icon-more"));
+            assert!(with_delete.contains("data-dialog-open=\"artifact-delete-dialog\""));
+            assert!(with_delete.contains(&format!("action=\"/a/{ARTIFACT_ID}/delete\"")));
+
+            tmpl.can_share = false;
+            let without_delete = tmpl.render().unwrap();
+            assert!(!without_delete.contains("artifact-delete-dialog"));
         }
     }
 }

@@ -26,6 +26,14 @@
 /* Under a header the header's hairline is the list's top line. */
 .cw-section > .cw-section-header + .cw-list { border-top: 0; }
 .cw-section > .cw-section-header + .cw-list > .cw-list-row:first-child { padding-top: 0; }
+
+/* Lists inside modals separate items with internal dividers only — no outer
+   top/bottom borders or redundant outer vertical padding. */
+.cw-dialog-body .cw-list { border-block: 0; }
+.cw-dialog-body .cw-list-row { padding-inline: 0; border-bottom: 0; }
+.cw-dialog-body .cw-list-row + .cw-list-row { border-top: var(--border-width) solid var(--border-subtle); }
+.cw-dialog-body .cw-list-row:first-child { padding-top: 0; }
+.cw-dialog-body .cw-list-row:last-child { padding-bottom: 0; }
 .cw-section .cw-list-row { padding-inline: 0; }
 .cw-list-row + .cw-list-row { border-top: 1px solid var(--border-subtle); }
 .cw-person { display: flex; min-width: 0; max-width: 100%; align-items: center; gap: var(--space-3); }

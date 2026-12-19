@@ -7,9 +7,9 @@ use std::time::Duration;
 use axum::http::HeaderValue;
 use codewire_proto::codewire::v1::{
     ArtifactServiceClient, ArtifactSummary, ArtifactVersionInfo, ArtifactVisibility,
-    DownloadArtifactVersionRequest, DownloadArtifactVersionResponse, GetArtifactVersionRequest,
-    GetArtifactVersionResponse, ListArtifactsRequest, SendArtifactToSandboxRequest,
-    SendArtifactToSandboxResponse, UpdateArtifactVisibilityRequest,
+    DeleteArtifactRequest, DownloadArtifactVersionRequest, DownloadArtifactVersionResponse,
+    GetArtifactVersionRequest, GetArtifactVersionResponse, ListArtifactsRequest,
+    SendArtifactToSandboxRequest, SendArtifactToSandboxResponse, UpdateArtifactVisibilityRequest,
     download_artifact_version_response,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
@@ -139,6 +139,20 @@ pub(crate) async fn send_artifact_to_sandbox(
         .await?
         .into_owned();
     Ok(response)
+}
+
+pub(crate) async fn delete_artifact(
+    state: &AppState,
+    cookie: HeaderValue,
+    artifact_id: &str,
+) -> Result<(), ConnectError> {
+    client(state, cookie, ARTIFACT_RPC_TIMEOUT)
+        .delete_artifact(DeleteArtifactRequest {
+            artifact_id: artifact_id.to_owned(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
 }
 
 pub(crate) fn is_org_shared(visibility: Option<ArtifactVisibility>) -> bool {

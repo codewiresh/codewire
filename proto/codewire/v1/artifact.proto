@@ -52,6 +52,10 @@ service ArtifactService {
   // can operate, writing under the receiving Sandbox's normal workspace
   // identity.
   rpc SendArtifactToSandbox(SendArtifactToSandboxRequest) returns (SendArtifactToSandboxResponse);
+
+  // Permanently deletes an artifact and all of its versions. Permitted for the
+  // artifact creator or an organization admin/owner.
+  rpc DeleteArtifact(DeleteArtifactRequest) returns (DeleteArtifactResponse);
 }
 
 enum ArtifactVisibility {
@@ -237,3 +241,9 @@ message SendArtifactToSandboxResponse {
   int64 bytes_written = 3;
   string sha256 = 4;
 }
+
+message DeleteArtifactRequest {
+  string artifact_id = 1;
+}
+
+message DeleteArtifactResponse {}

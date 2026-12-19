@@ -1,0 +1,401 @@
+/* Agent Mesh Inbox & Orbit (/{slug}/messages/, #7478).
+   Flat, box-free stream centered inside --messages-max-width directly on
+   --bg-base, paired with an equal-padding rounded-pill bottom compose bar
+   and a frameless Orbit live canvas. */
+
+.cw-messages-page {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100dvh - var(--console-header));
+  width: 100%;
+  max-width: var(--messages-max-width);
+  margin-inline: auto;
+  padding-bottom: var(--space-6);
+}
+
+.cw-messages-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: var(--console-header);
+  border-bottom: var(--border-width) solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.cw-messages-tabs {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-height: var(--console-header);
+}
+
+.cw-messages-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  min-height: var(--console-header);
+  padding: 0 var(--space-0-5);
+  color: var(--fg-tertiary);
+  font-size: var(--text-secondary);
+  font-weight: var(--weight-medium);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color 120ms ease;
+}
+
+.cw-messages-tab:hover {
+  color: var(--fg-primary);
+}
+
+.cw-messages-tab[aria-current="page"] {
+  color: var(--fg-heading);
+}
+
+.cw-messages-tab[aria-current="page"]::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  bottom: calc(var(--border-width) * -1);
+  height: var(--tab-indicator);
+  background: var(--fg-heading);
+  border-radius: var(--radius-pill);
+}
+
+.cw-messages-tab-count {
+  font-size: var(--text-small);
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-tertiary);
+}
+
+.cw-messages-tab-count--attention {
+  color: var(--destructive);
+}
+
+.cw-messages-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.cw-messages-network-form {
+  display: inline-flex;
+  align-items: center;
+  min-width: var(--control-width-sm);
+  margin: 0;
+}
+
+.cw-messages-ack-all {
+  margin: 0;
+}
+
+.cw-messages-view-toggle[aria-pressed="true"] {
+  background: var(--bg-selected);
+  color: var(--fg-heading);
+}
+
+.cw-messages-feed-shell {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.cw-messages-feed {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.cw-msg-row {
+  padding: var(--space-4) 0;
+  border-bottom: var(--border-width) solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.cw-msg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.cw-msg-who {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.cw-msg-unread-dot {
+  width: var(--status-dot);
+  height: var(--status-dot);
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  flex: none;
+}
+
+.cw-msg-unread-dot--attention {
+  background: var(--destructive);
+}
+
+.cw-msg-sender {
+  color: var(--fg-heading);
+  font-size: var(--text-secondary);
+  font-weight: var(--weight-medium);
+}
+
+.cw-msg-route {
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+}
+
+.cw-msg-net {
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+  font-family: var(--font-mono);
+}
+
+.cw-msg-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.cw-msg-status {
+  font-size: var(--text-small);
+  font-weight: var(--weight-medium);
+  color: var(--fg-tertiary);
+}
+
+.cw-msg-status--blocked,
+.cw-msg-status--failed {
+  color: var(--destructive);
+}
+
+.cw-msg-status--waiting {
+  color: var(--warning);
+}
+
+.cw-msg-status--done {
+  color: var(--success);
+}
+
+.cw-msg-time {
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+  font-variant-numeric: tabular-nums;
+}
+
+.cw-msg-body {
+  margin: 0;
+  color: var(--fg-primary);
+  font-size: var(--text-body);
+  line-height: var(--leading-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cw-msg-reply-preview {
+  margin: 0;
+  padding-left: var(--space-3);
+  border-left: var(--tab-indicator) solid var(--border);
+  color: var(--fg-secondary);
+  font-size: var(--text-secondary);
+  line-height: var(--leading-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cw-msg-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+}
+
+.cw-msg-reply-form {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+}
+
+.cw-msg-reply-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: var(--control-height-sm);
+  padding: 0 var(--select-pad-x);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-field);
+  color: var(--fg-primary);
+  font: inherit;
+  font-size: var(--text-secondary);
+}
+
+.cw-msg-reply-input::placeholder {
+  color: var(--fg-tertiary);
+}
+
+.cw-msg-reply-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.cw-msg-ack-form {
+  margin: 0;
+  flex: none;
+}
+
+.cw-messages-empty {
+  padding: var(--space-12) 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.cw-messages-empty h2 {
+  margin: 0;
+  color: var(--fg-heading);
+  font-size: var(--text-prose-h3);
+  font-weight: var(--weight-medium);
+}
+
+.cw-messages-empty p {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: var(--text-secondary);
+  line-height: var(--leading-body);
+}
+
+/* Equal-padding rounded-pill compose bar anchored at the bottom of the column. */
+.cw-messages-compose-wrap {
+  position: sticky;
+  bottom: var(--space-4);
+  margin-top: var(--space-6);
+  z-index: 10;
+}
+
+.cw-messages-compose {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--compose-min-height);
+  padding: var(--space-2);
+  background: var(--bg-composer);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-popover);
+}
+
+.cw-messages-compose-peer {
+  flex: none;
+  max-width: var(--control-width);
+}
+
+.cw-messages-compose-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: var(--control-height-sm);
+  padding: 0 var(--space-2);
+  border: 0;
+  background: transparent;
+  color: var(--fg-primary);
+  font: inherit;
+  font-size: var(--text-body);
+}
+
+.cw-messages-compose-input::placeholder {
+  color: var(--fg-tertiary);
+}
+
+.cw-messages-compose-input:focus-visible {
+  outline-color: transparent;
+}
+
+.cw-messages-compose:focus-within {
+  border-color: var(--border-hover);
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+/* Frameless Orbit live topology stage directly on --bg-base. */
+.cw-orbit-stage {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4) 0;
+}
+
+.cw-orbit-stage[hidden] {
+  display: none;
+}
+
+.cw-orbit-canvas {
+  display: block;
+  width: 100%;
+  min-height: var(--orbit-min-height);
+  height: var(--orbit-min-height);
+  background: transparent;
+}
+
+.cw-orbit-legend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+}
+
+.cw-orbit-peer-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.cw-orbit-peer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) 0;
+  border-bottom: var(--border-width) solid var(--border-subtle);
+  font-size: var(--text-secondary);
+}
+
+.cw-orbit-peer-name {
+  color: var(--fg-heading);
+  font-weight: var(--weight-medium);
+}
+
+.cw-orbit-peer-meta {
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 48rem) {
+  .cw-messages-compose {
+    flex-wrap: wrap;
+    border-radius: var(--radius-lg);
+  }
+
+  .cw-messages-compose-peer {
+    max-width: 100%;
+  }
+}

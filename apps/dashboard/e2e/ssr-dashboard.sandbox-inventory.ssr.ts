@@ -84,14 +84,15 @@ test("the desktop sidebar collapses to a rail and expands again, remembered in a
   await slot.getByRole("button", { name: "Collapse navigation", exact: true }).click();
   const expand = slot.getByRole("button", { name: "Expand navigation", exact: true });
   await expect(expand).toBeFocused();
-  await expect(slot.getByRole("link", { name: "Create Sandbox" })).toBeHidden();
+  await expect(slot.getByRole("link", { name: "Create Machine" })).toBeHidden();
+  await expect.poll(async () => (await slot.boundingBox())!.width).toBeLessThan(wide / 3);
   const rail = (await slot.boundingBox())!.width;
+  await expect.poll(async () => Math.abs((await main.boundingBox())!.x - (await slot.boundingBox())!.width)).toBeLessThanOrEqual(1);
   expect(rail).toBeLessThan(wide / 3);
-  expect(Math.abs((await main.boundingBox())!.x - rail)).toBeLessThanOrEqual(1);
   expect(await page.evaluate(() => document.cookie)).toContain("codewire.sidebar=collapsed");
   await expand.click();
   await expect(slot.getByRole("button", { name: "Collapse navigation", exact: true })).toBeFocused();
-  expect(Math.abs((await slot.boundingBox())!.width - wide)).toBeLessThanOrEqual(1);
+  await expect.poll(async () => Math.abs((await slot.boundingBox())!.width - wide)).toBeLessThanOrEqual(1);
   expect(await page.evaluate(() => document.cookie)).not.toContain("codewire.sidebar");
 });
 
@@ -875,7 +876,7 @@ test("row overflow menu opens Edit and Ports cleanly in the shared modal (#7515)
   await dialog.locator('[data-workspace-detail-open="ports"]').click();
   await expect(dialog.locator("[data-workspace-settings-title]")).toHaveText("Ports");
   await expect(dialog.locator('[data-workspace-detail="ports"]')).toBeVisible();
-  await dialog.getByRole("button", { name: "Close Edit Sandbox", exact: true }).click();
+  await dialog.getByRole("button", { name: "Close Edit Machine", exact: true }).click();
   await expect(dialog).toBeHidden();
 });
 
@@ -1022,7 +1023,7 @@ test("repeat-opening Ports from row menu across sandboxes via HTMX lands on Port
   await dialog.locator('[data-workspace-detail-open="ports"]').click();
   await expect(dialog.locator('[data-workspace-detail="ports"]')).toBeVisible();
   await expect(dialog.locator("#sandbox-ports-content")).toContainText("quiet-mesa ports");
-  await dialog.getByRole("button", { name: "Close Edit Sandbox", exact: true }).click();
+  await dialog.getByRole("button", { name: "Close Edit Machine", exact: true }).click();
   await expect(dialog).toBeHidden();
 
   // Second open: dry-harbor Edit -> Ports

@@ -45,6 +45,10 @@ fn only_notices_shaped_like_the_triggers_become_signals() {
         LiveSignal::from_notice("network_policy_changes", ORG),
         Some(LiveSignal::NetworkPolicy { org: ORG.into() })
     );
+    assert_eq!(
+        LiveSignal::from_notice("mesh_message_changes", ORG),
+        Some(LiveSignal::MeshMessage { org: ORG.into() })
+    );
     for (channel, payload) in [
         ("environment_changes", ORG),
         ("environment_changes", ":"),
@@ -56,6 +60,9 @@ fn only_notices_shaped_like_the_triggers_become_signals() {
         ("network_policy_changes", &format!("{ORG}:{ENV}")),
         ("network_policy_changes", ""),
         ("network_policy_changes", &"a".repeat(65)),
+        ("mesh_message_changes", &format!("{ORG}:{ENV}")),
+        ("mesh_message_changes", ""),
+        ("mesh_message_changes", &"a".repeat(65)),
         ("environment_logs", ENV),
     ] {
         assert_eq!(

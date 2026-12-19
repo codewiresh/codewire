@@ -44,6 +44,9 @@ pub(crate) const SESSION_CHANGES_CHANNEL: &str = "session_changes";
 /// `org`, sent by network policy and selection writes.
 pub(crate) const NETWORK_POLICY_CHANGES_CHANNEL: &str =
     codewire_orchestration_core::network_policies::NETWORK_POLICY_CHANGES_CHANNEL;
+/// An organization's Agent Mesh inbox messages or unread cursors changed (#7478);
+/// `org`, sent by MeshPeerService sends and inbox cursor acknowledgements.
+pub(crate) const MESH_MESSAGE_CHANGES_CHANNEL: &str = "mesh_message_changes";
 /// A preview port was created, deleted, or had its access restricted;
 /// `org:environment`, `org`, or `*`, used to invalidate `PreviewTargetCache`
 /// across orchestration replicas.
@@ -92,6 +95,9 @@ pub(crate) enum LiveSignal {
     NetworkPolicy {
         org: Arc<str>,
     },
+    MeshMessage {
+        org: Arc<str>,
+    },
     PreviewTarget {
         org: Option<Arc<str>>,
         environment: Option<Arc<str>>,
@@ -109,6 +115,9 @@ impl LiveSignal {
                 org: payload.into(),
             }),
             NETWORK_POLICY_CHANGES_CHANNEL => valid_id(payload).then(|| Self::NetworkPolicy {
+                org: payload.into(),
+            }),
+            MESH_MESSAGE_CHANGES_CHANNEL => valid_id(payload).then(|| Self::MeshMessage {
                 org: payload.into(),
             }),
             PREVIEW_TARGET_CHANGES_CHANNEL => {
@@ -184,6 +193,9 @@ pub(crate) enum LiveEvent {
     NetworkPolicy {
         org: Arc<str>,
     },
+    MeshMessage {
+        org: Arc<str>,
+    },
 }
 
 /// Whose notices a watch passes on:
@@ -225,9 +237,9 @@ impl Audience {
     fn passes(&self, signal: &LiveSignal) -> bool {
         match signal {
             LiveSignal::Resync => true,
-            LiveSignal::Credit { org } | LiveSignal::NetworkPolicy { org } => {
-                self.organizations.contains(&**org)
-            }
+            LiveSignal::Credit { org }
+            | LiveSignal::NetworkPolicy { org }
+            | LiveSignal::MeshMessage { org } => self.organizations.contains(&**org),
             LiveSignal::Sandbox { org, environment } | LiveSignal::Resize { org, environment } => {
                 self.organizations.contains(&**org)
                     && (self.admin_organizations.contains(&**org)
@@ -392,6 +404,7 @@ async fn listen(pool: &PgPool, notifications: &LiveNotifications) -> anyhow::Res
             AUDIT_CHANGES_CHANNEL,
             SESSION_CHANGES_CHANNEL,
             NETWORK_POLICY_CHANGES_CHANNEL,
+            MESH_MESSAGE_CHANGES_CHANNEL,
             PREVIEW_TARGET_CHANGES_CHANNEL,
         ])
         .await?;
@@ -549,6 +562,7 @@ pub(crate) fn start_live_watch(
                             LiveSignal::Audit { org, environment } => LiveEvent::Audit { org, environment },
                             LiveSignal::Session { org, environment } => LiveEvent::Session { org, environment },
                             LiveSignal::NetworkPolicy { org } => LiveEvent::NetworkPolicy { org },
+                            LiveSignal::MeshMessage { org } => LiveEvent::MeshMessage { org },
                             LiveSignal::PreviewTarget { .. } => continue,
                             LiveSignal::Resync => LiveEvent::Resync,
                         }

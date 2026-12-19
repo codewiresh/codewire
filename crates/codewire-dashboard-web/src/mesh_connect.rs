@@ -6,10 +6,11 @@
 use axum::http::HeaderValue;
 use buffa::EnumValue;
 use codewire_proto::codewire::v1::{
-    GetMeshRexConfigRequest, ListMeshNetworkSummariesRequest, ListMeshPeersRequest,
-    MeshNetworkAccess, MeshNetworkSummary, MeshPeer, MeshPeerPlacement, MeshPeerServiceClient,
-    MeshPeerSession, MeshRexConfig, MeshRexServiceClient, UpdateMeshNetworkPolicyRequest,
-    UpdateMeshRexConfigRequest,
+    AckSelfInboxRequest, GetMeshRexConfigRequest, ListMeshNetworkSummariesRequest,
+    ListMeshPeersRequest, MeshInboxEntry, MeshNetworkAccess, MeshNetworkSummary, MeshPeer,
+    MeshPeerPlacement, MeshPeerServiceClient, MeshPeerSession, MeshReportStatus, MeshRexConfig,
+    MeshRexServiceClient, ReadSelfInboxRequest, SendMeshMessageRequest,
+    UpdateMeshNetworkPolicyRequest, UpdateMeshRexConfigRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -338,6 +339,165 @@ pub(crate) async fn update_policy(
             org_id: org_id.to_owned(),
             network_id: network_id.to_owned(),
             peer_access: peer_access.into(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+/// One inbox message rendered in the Agent Mesh Inbox stream (`/{slug}/messages/`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MeshInboxMessageRow {
+    pub(crate) message_id: String,
+    pub(crate) network_id: String,
+    pub(crate) target_peer_id: String,
+    pub(crate) target_peer_name: String,
+    pub(crate) from_peer_name: String,
+    pub(crate) from_session_id: String,
+    pub(crate) text: String,
+    pub(crate) reply_text: String,
+    pub(crate) status_value: &'static str,
+    pub(crate) status_label: &'static str,
+    pub(crate) is_attention: bool,
+    pub(crate) is_unread: bool,
+    pub(crate) is_sent_by_console: bool,
+    pub(crate) created_label: String,
+    pub(crate) created_epoch_secs: i64,
+    pub(crate) seq: u64,
+}
+
+fn report_status_display(status: EnumValue<MeshReportStatus>) -> (&'static str, &'static str) {
+    match status.as_known() {
+        Some(MeshReportStatus::Blocked) => ("blocked", "Blocked"),
+        Some(MeshReportStatus::Failed) => ("failed", "Failed"),
+        Some(MeshReportStatus::Waiting) => ("waiting", "Waiting"),
+        Some(MeshReportStatus::Done) => ("done", "Done"),
+        Some(MeshReportStatus::Progress) => ("progress", "Progress"),
+        _ => ("", ""),
+    }
+}
+
+fn format_relative_time(secs: i64) -> String {
+    if secs <= 0 {
+        return String::new();
+    }
+    let now = chrono::Utc::now().timestamp();
+    let delta = now.saturating_sub(secs);
+    if delta < 60 {
+        "now".to_owned()
+    } else if delta < 3600 {
+        format!("{}m", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h", delta / 3600)
+    } else {
+        format!("{}d", delta / 86_400)
+    }
+}
+
+pub(crate) fn inbox_row(
+    entry: &MeshInboxEntry,
+    network_id: &str,
+    target_peer_id: &str,
+    target_peer_name: &str,
+    console_sender_names: &[&str],
+) -> MeshInboxMessageRow {
+    let (status_value, status_label) = report_status_display(entry.status);
+    let is_unread = !entry.acked;
+    let is_attention = is_unread && matches!(status_value, "blocked" | "failed");
+    let created_epoch_secs = entry
+        .created_at
+        .as_option()
+        .map(|ts| ts.seconds)
+        .unwrap_or(0);
+    let from_name = if entry.from_peer_name.trim().is_empty() {
+        "peer".to_owned()
+    } else {
+        entry.from_peer_name.trim().to_owned()
+    };
+    let is_sent_by_console = console_sender_names
+        .iter()
+        .any(|candidate| !candidate.is_empty() && candidate.eq_ignore_ascii_case(&from_name));
+    MeshInboxMessageRow {
+        message_id: entry.message_id.clone(),
+        network_id: network_id.to_owned(),
+        target_peer_id: target_peer_id.to_owned(),
+        target_peer_name: target_peer_name.to_owned(),
+        from_peer_name: from_name,
+        from_session_id: entry.from_session_id.clone(),
+        text: entry.text.clone(),
+        reply_text: entry.reply_text.clone(),
+        status_value,
+        status_label,
+        is_attention,
+        is_unread,
+        is_sent_by_console,
+        created_label: format_relative_time(created_epoch_secs),
+        created_epoch_secs,
+        seq: entry.seq,
+    }
+}
+
+/// Reads recent inbox entries for one authorized peer in the organization.
+pub(crate) async fn read_peer_inbox(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    target_peer_id: &str,
+    limit: u32,
+) -> Result<Vec<MeshInboxEntry>, ConnectError> {
+    let response = MeshPeerServiceClient::new(transport(state, cookie), client_config(state))
+        .read_self_inbox(ReadSelfInboxRequest {
+            org_id: org_id.to_owned(),
+            target_peer_id: target_peer_id.to_owned(),
+            all_sessions: true,
+            limit,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(response.entries)
+}
+
+/// Acknowledges one or all inbox entries on an authorized peer.
+pub(crate) async fn ack_peer_inbox(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    target_peer_id: &str,
+    message_ids: Vec<String>,
+    ack_all: bool,
+) -> Result<(), ConnectError> {
+    MeshPeerServiceClient::new(transport(state, cookie), client_config(state))
+        .ack_self_inbox(AckSelfInboxRequest {
+            org_id: org_id.to_owned(),
+            target_peer_id: target_peer_id.to_owned(),
+            all_sessions: true,
+            message_ids,
+            ack_all,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+/// Sends a console message or reply directly to a peer on a Mesh network.
+pub(crate) async fn send_console_message(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    network_id: &str,
+    target_peer: &str,
+    text: &str,
+    reply_to: Option<String>,
+) -> Result<(), ConnectError> {
+    MeshPeerServiceClient::new(transport(state, cookie), client_config(state))
+        .send_mesh_message(SendMeshMessageRequest {
+            org_id: org_id.to_owned(),
+            network_id: network_id.to_owned(),
+            target_peer: target_peer.to_owned(),
+            text: text.to_owned(),
+            request_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            reply_to,
             ..Default::default()
         })
         .await?;

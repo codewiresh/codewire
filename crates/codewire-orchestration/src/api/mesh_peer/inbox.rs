@@ -16,6 +16,7 @@ use super::{
     require_agent_mesh_enabled, sandbox_as_creator_user, select_managed_session, timestamp_from_dt,
     to_message_state_proto,
 };
+use crate::api::environments::require_environment_access;
 use crate::api::{ApiState, platform_agents};
 
 pub async fn read_self_inbox(
@@ -48,7 +49,8 @@ pub async fn read_self_inbox(
         }
         AuthenticatedCaller::User(user) => {
             let local_peer = request.from_local_peer_id.trim();
-            if local_peer.is_empty() {
+            let target_peer = request.target_peer_id.trim();
+            if local_peer.is_empty() && target_peer.is_empty() {
                 return Err(AppError::BadRequest(
                     "ReadSelfInbox is for in-sandbox callers; use EnvironmentAgentService".into(),
                 ));
@@ -58,10 +60,35 @@ pub async fn read_self_inbox(
             if org_id.is_empty() {
                 return Err(AppError::BadRequest("org_id is required".into()));
             }
-            let snap = state
-                .local_mesh_peers
-                .verify_caller(&user.user_id, org_id, local_peer)?;
-            (user.clone(), snap.org_id, snap.peer_id, true)
+            if !local_peer.is_empty() {
+                let snap =
+                    state
+                        .local_mesh_peers
+                        .verify_caller(&user.user_id, org_id, local_peer)?;
+                (user.clone(), snap.org_id, snap.peer_id, true)
+            } else if let Ok(snap) =
+                state
+                    .local_mesh_peers
+                    .verify_caller(&user.user_id, org_id, target_peer)
+            {
+                (user.clone(), snap.org_id, snap.peer_id, true)
+            } else {
+                require_environment_access(
+                    &state.pool,
+                    user,
+                    target_peer,
+                    org_id,
+                    "operator",
+                    "access denied",
+                )
+                .await?;
+                (
+                    user.clone(),
+                    org_id.to_owned(),
+                    target_peer.to_owned(),
+                    false,
+                )
+            }
         }
     };
 

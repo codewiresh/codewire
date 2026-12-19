@@ -589,7 +589,7 @@ fn the_checklist_markup_follows_each_step() {
     assert!(to_do.contains(
         r#"<a class="cw-button cw-button--small" href="/example-org/billing/">Add a card</a>"#
     ));
-    assert!(to_do.contains(r#"<a class="cw-button cw-button--small cw-button--outline" href="/example-org/new/">Create Sandbox</a>"#));
+    assert!(to_do.contains(r#"<a class="cw-button cw-button--small cw-button--outline" href="/example-org/new/">Create Machine</a>"#));
     assert!(to_do.contains("<p>From here, or with <code>cw create --cloud</code>.</p>"));
 
     let done = render(&AccountOverviewView {

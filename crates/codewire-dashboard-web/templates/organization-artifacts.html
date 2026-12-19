@@ -39,15 +39,16 @@
             <p class="cw-muted">The command returns a private link to the published version.</p>
           </section>
           {% else %}
-          <section class="cw-card" aria-label="Published artifacts">
+          <section class="cw-table-shell cw-table-shell--menus cw-table-shell--plain" aria-label="Published artifacts">
             <table class="cw-table">
               <thead>
                 <tr>
                   <th scope="col">Artifact</th>
                   <th scope="col">Version</th>
-                  <th scope="col">Access</th>
-                  <th scope="col">Size</th>
-                  <th scope="col">Source</th>
+                  <th class="cw-table-secondary" scope="col">Privacy</th>
+                  <th class="cw-table-secondary" scope="col">Size</th>
+                  <th class="cw-table-secondary" scope="col">Source</th>
+                  <th class="cw-table-actions" scope="col"><span class="cw-sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody>
@@ -55,9 +56,24 @@
                 <tr>
                   <th scope="row"><a class="cw-row-link" href="/a/{{ item.id }}/{{ item.latest_version }}">{{ item.title }}</a></th>
                   <td>v{{ item.latest_version }}</td>
-                  <td><span class="cw-badge">{% if item.shared_with_org %}{{ organization.name }} members{% else %}Only me{% endif %}</span></td>
-                  <td>{{ item.size_display }}</td>
-                  <td>{% if !item.source_environment_name.is_empty() %}{{ item.source_environment_name }}{% else %}CLI{% endif %}</td>
+                  <td class="cw-table-secondary"><span class="cw-artifact-privacy"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{% if item.shared_with_org %}icon-eye{% else %}icon-eye-off{% endif %}"/></svg><span>{% if item.shared_with_org %}Organization{% else %}Private{% endif %}</span></span></td>
+                  <td class="cw-table-secondary">{{ item.size_display }}</td>
+                  <td class="cw-table-secondary">{% if !item.source_environment_name.is_empty() %}{{ item.source_environment_name }}{% else %}CLI{% endif %}</td>
+                  <td class="cw-table-actions">
+                    <details class="cw-menu cw-row-menu">
+                      <summary class="cw-icon-button" aria-label="Actions for {{ item.title }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-more"/></svg></summary>
+                      <div class="cw-menu-panel cw-menu-panel--end">
+                        <a class="cw-menu-item" href="/a/{{ item.id }}/{{ item.latest_version }}">Open</a>
+                        <a class="cw-menu-item" href="/a/{{ item.id }}/{{ item.latest_version }}/download">Download</a>
+                        <hr class="cw-menu-separator">
+                        <form method="post" action="/a/{{ item.id }}/delete">
+                          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                          <input type="hidden" name="org_slug" value="{{ organization.slug }}">
+                          <button class="cw-menu-item cw-menu-danger" type="submit">Delete</button>
+                        </form>
+                      </div>
+                    </details>
+                  </td>
                 </tr>
                 {% endfor %}
               </tbody>

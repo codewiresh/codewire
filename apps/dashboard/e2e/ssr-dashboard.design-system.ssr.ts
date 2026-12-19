@@ -344,7 +344,7 @@ test("Settings Appearance selects palettes and colour mode and persists across n
   await expect(html).toHaveAttribute("data-palette", "redline");
   await expect(html).toHaveAttribute("data-theme", "light");
   await expect(page.locator(".cw-sidebar-slot [data-theme-switch]")).toHaveAttribute("data-theme-current", "light");
-  const lightLogoFilter = await page.evaluate(() => getComputedStyle(document.querySelector(".cw-console-brand img")!).filter);
+  const lightLogoFilter = await page.evaluate(() => getComputedStyle(document.querySelector(".cw-mobile-bar .cw-brand img")!).filter);
   expect(lightLogoFilter, "light mode renders black wordmark").toBe("brightness(0)");
 
   // Return to Settings and restore defaults (Slate Cream + System).
@@ -355,7 +355,7 @@ test("Settings Appearance selects palettes and colour mode and persists across n
   await expect(html).not.toHaveAttribute("data-palette", /./);
   await expect(html).not.toHaveAttribute("data-theme", /./);
   await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
-  const restoredLogoFilter = await page.evaluate(() => getComputedStyle(document.querySelector(".cw-console-brand img")!).filter);
+  const restoredLogoFilter = await page.evaluate(() => getComputedStyle(document.querySelector(".cw-mobile-bar .cw-brand img")!).filter);
   expect(restoredLogoFilter, "restored Slate Cream dark logo applies brighter cream filter").toBe("brightness(1.08) saturate(0.54)");
 });
 

@@ -26,7 +26,7 @@
         <header class="cw-page-header">
           <div class="cw-page-header-row">
             <h1 class="cw-page-title" id="sandbox-list-title" tabindex="-1">Sandboxes</h1>
-            <a class="cw-button cw-button--accent" href="#sandbox" aria-haspopup="dialog">Create Sandbox</a>
+            <a class="cw-button cw-button--accent" href="#sandbox" aria-haspopup="dialog">Create Machine</a>
           </div>
         </header>
         <ul class="cw-list">
@@ -34,15 +34,15 @@
         </ul>
       </section>
 
-      <section aria-label="Create Sandbox" data-screen="sandbox" hidden>
+      <section aria-label="Create Machine" data-screen="sandbox" hidden>
         <dialog class="cw-dialog cw-environment-create cw-sandbox-modal" id="sandbox-drawer" aria-labelledby="sandbox-create-title">
           <header class="cw-drawer-header">
             <div class="cw-create-title-row">
               <div class="cw-sandbox-modal-heading">
                 <button class="cw-icon-button" type="button" data-sandbox-section-back aria-label="Back to Sandbox settings" hidden><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
-                <h1 id="sandbox-create-title" data-sandbox-modal-title tabindex="-1">Create Sandbox</h1>
+                <h1 id="sandbox-create-title" data-sandbox-modal-title tabindex="-1">Create Machine</h1>
               </div>
-              <a class="cw-icon-button" href="#sandboxes" aria-label="Close Create Sandbox"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></a>
+              <a class="cw-icon-button" href="#sandboxes" aria-label="Close Create Machine"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></a>
             </div>
           </header>
           <form class="cw-environment-form" id="sandbox-create-form" data-environment-form autocomplete="off">
@@ -51,7 +51,7 @@
             </div>
             <footer class="cw-drawer-footer cw-sandbox-modal-footer" data-sandbox-main-actions>
               <button class="cw-button cw-button--outline" id="save-sandbox-preset" type="button">Save as preset</button>
-              <button class="cw-button cw-button--accent" type="submit">Create Sandbox</button>
+              <button class="cw-button cw-button--accent" type="submit">Create Machine</button>
             </footer>
             <footer class="cw-drawer-footer cw-sandbox-modal-footer" data-sandbox-name-actions hidden>
               <button class="cw-button cw-button--outline" type="button" data-cancel-preset-name>Cancel</button>

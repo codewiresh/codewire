@@ -224,8 +224,8 @@ test("the sidebar more menu reveals state-aware lifecycle actions, flips upward 
 
   // Near bottom of viewport: menu flips upward and never clips.
   await page.evaluate(() => {
-    const links = document.querySelector<HTMLElement>(".cw-sidebar-slot .cw-console-get-started");
-    if (links) links.hidden = true;
+    const dock = document.querySelector<HTMLElement>(".cw-sidebar-slot .cw-sidebar-dock");
+    if (dock) dock.hidden = true;
   });
   await page.setViewportSize({ width: 1280, height: 420 });
   const bottomRow = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="bottom-edge-flip-test"]');
@@ -358,10 +358,14 @@ test("desktop sidebar renders per-Sandbox sessions, concentric pill chrome, atte
     .toEqual(["00000000-0000-0000-0000-000000000001"]);
   await sidebar.locator("[data-sidebar-expand]").click();
 
-  // Workspace header & pill tabs & footer avatar geometry checks.
+  // Workspace header & pill tabs & sidebar horizontal/vertical through-lines & footer avatar geometry checks.
   const geometry = await page.evaluate(() => {
     const brandRow = document.querySelector(".cw-sidebar-slot .cw-console-brand-row")!.getBoundingClientRect();
+    const meshScope = document.querySelector(".cw-sidebar-slot .cw-mesh-dropdown > summary")!.getBoundingClientRect();
     const wsHeader = document.querySelector(".cw-workspace-header")!.getBoundingClientRect();
+    const wsHeaderStyle = getComputedStyle(document.querySelector(".cw-workspace-header")!);
+    const backIcon = document.querySelector(".cw-terminal-back > .cw-icon")!.getBoundingClientRect();
+    const tabBarStyle = getComputedStyle(document.querySelector(".cw-terminal-tabs-bar")!);
     const firstTab = document.querySelector(".cw-terminal-tab-item")!.getBoundingClientRect();
     const firstTabIcon = document.querySelector(".cw-terminal-tab .cw-icon")!.getBoundingClientRect();
     const firstTabClose = document.querySelector(".cw-terminal-tab-close")!.getBoundingClientRect();
@@ -374,6 +378,16 @@ test("desktop sidebar renders per-Sandbox sessions, concentric pill chrome, atte
     const avatar = document.querySelector(".cw-sidebar-slot .cw-console-footer .cw-org-initial")!.getBoundingClientRect();
     return {
       headerCenterDeltaY: Math.abs((brandRow.top + brandRow.height / 2) - (wsHeader.top + wsHeader.height / 2)),
+      meshToTabCenterDeltaY: Math.abs((meshScope.top + meshScope.height / 2) - (firstTab.top + firstTab.height / 2)),
+      backToTabIconCenterDeltaX: Math.abs((backIcon.left + backIcon.width / 2) - (firstTabIcon.left + firstTabIcon.width / 2)),
+      wsHeaderPadTop: parseFloat(wsHeaderStyle.paddingTop),
+      wsHeaderPadRight: parseFloat(wsHeaderStyle.paddingRight),
+      wsHeaderPadBottom: parseFloat(wsHeaderStyle.paddingBottom),
+      wsHeaderPadLeft: parseFloat(wsHeaderStyle.paddingLeft),
+      tabBarPadTop: parseFloat(tabBarStyle.paddingTop),
+      tabBarPadRight: parseFloat(tabBarStyle.paddingRight),
+      tabBarPadBottom: parseFloat(tabBarStyle.paddingBottom),
+      tabBarPadLeft: parseFloat(tabBarStyle.paddingLeft),
       tabIconInsetLeft: firstTabIcon.left - firstTab.left,
       tabIconInsetTop: firstTabIcon.top - firstTab.top,
       textOnlyTabInsetLeft: textOnlyLabel.left - textOnlyTab.left,
@@ -386,6 +400,14 @@ test("desktop sidebar renders per-Sandbox sessions, concentric pill chrome, atte
     };
   });
   expect(geometry.headerCenterDeltaY).toBeLessThanOrEqual(1);
+  expect(geometry.meshToTabCenterDeltaY, "All networks selector and Sandbox tabs share one horizontal centre line").toBeLessThanOrEqual(1);
+  expect(geometry.backToTabIconCenterDeltaX, "Sandbox back arrow and first tab icon share one vertical centre line").toBeLessThanOrEqual(1);
+  expect(geometry.wsHeaderPadTop).toBe(geometry.wsHeaderPadBottom);
+  expect(geometry.wsHeaderPadTop).toBe(geometry.wsHeaderPadLeft);
+  expect(geometry.wsHeaderPadTop).toBe(geometry.wsHeaderPadRight);
+  expect(geometry.tabBarPadTop).toBe(geometry.tabBarPadBottom);
+  expect(geometry.tabBarPadTop).toBe(geometry.tabBarPadLeft);
+  expect(geometry.tabBarPadTop).toBe(geometry.tabBarPadRight);
   expect(Math.abs(geometry.tabIconInsetLeft - geometry.tabIconInsetTop)).toBeLessThanOrEqual(1);
   expect(Math.abs(geometry.textOnlyTabInsetLeft - 8 * Math.PI / 2)).toBeLessThanOrEqual(0.75);
   expect(Math.abs(geometry.tabCloseInsetRight - 5)).toBeLessThanOrEqual(1);
@@ -510,8 +532,8 @@ test("sidebar '+' new session menu and '...' more menu anchor directly to their 
   const mesaItem = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="quiet-mesa"]');
   const mesaPlusBtn = mesaItem.locator("[data-rail-new-session]");
   await page.evaluate(() => {
-    const links = document.querySelector<HTMLElement>(".cw-sidebar-slot .cw-console-get-started");
-    if (links) links.hidden = true;
+    const dock = document.querySelector<HTMLElement>(".cw-sidebar-slot .cw-sidebar-dock");
+    if (dock) dock.hidden = true;
   });
   const mesaRect = await mesaItem.locator(".cw-rail-sandbox-head").boundingBox();
   expect(mesaRect).not.toBeNull();
@@ -614,8 +636,8 @@ test("sidebar Sandbox and session pills keep tight concentric padding and transp
   });
   expect(restMetrics.sbBg).toBe("rgba(0, 0, 0, 0)");
   expect(restMetrics.sessBg).toBe("rgba(0, 0, 0, 0)");
-  expect(Math.abs(restMetrics.sbPadLeft - 8 * Math.PI / 2)).toBeLessThanOrEqual(0.5);
-  expect(Math.abs(restMetrics.sbTextInsetLeft - 8 * Math.PI / 2)).toBeLessThanOrEqual(0.75);
+  expect(Math.abs(restMetrics.sbPadLeft - 8)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(restMetrics.sbTextInsetLeft - 8)).toBeLessThanOrEqual(0.75);
   expect(restMetrics.sbPadRight).toBe("5px");
   expect(restMetrics.sessPadLeft).toBe("7px");
   expect(restMetrics.sessPadRight).toBe("5px");
@@ -1002,18 +1024,19 @@ test("sidebar Sandbox and session labels keep descenders unclipped with identica
     };
     const leftCenters = [
       "[data-sidebar-close] .cw-icon",
-      ".cw-org-switcher .cw-org-initial",
-      ".cw-console-create > .cw-icon",
-      "[data-rail-sort] .cw-icon",
+      ".cw-mesh-dropdown > summary > .cw-icon:first-child",
+      ".cw-rail-create-link > .cw-icon",
       ".cw-rail-session-icon",
-      ".cw-console-get-started li:nth-child(1) .cw-icon",
+      ".cw-sidebar-dock > .cw-dock-btn:first-child > .cw-icon",
       ".cw-account-menu .cw-org-initial",
     ].map(centerFromLeft);
     const rightCenters = [
       ".cw-org-chevron",
+      ".cw-mesh-dropdown > summary > .cw-chevron-sm",
       "[aria-label='View all sandboxes'] .cw-icon",
       ".cw-rail-item:nth-child(1) .cw-rail-dot",
       ".cw-rail-session-close .cw-icon",
+      ".cw-sidebar-dock > .cw-dock-btn:last-child > .cw-icon",
       ".cw-account-chevrons",
     ].map(centerFromRight);
     const sessRow = sb.querySelector(".cw-rail-session-row")!.getBoundingClientRect();
@@ -1044,14 +1067,10 @@ test("sidebar Sandbox and session labels keep descenders unclipped with identica
   }
   expect(Math.abs(polish.sessIconPadLeft - polish.sessIconPadTop)).toBeLessThanOrEqual(0.5);
   expect(polish.expandedMarginBottom).toBeGreaterThanOrEqual(8);
-  expect(polish.vmTextBoxEdge).toBe("ex alphabetic");
+  expect(polish.vmTextBoxEdge).toBe("cap alphabetic");
   expect(polish.sessionTextBoxEdge).toBe("cap alphabetic");
-  expect(polish.menuItemEdges).toEqual([
-    "cap alphabetic",
-    "cap alphabetic",
-    "cap alphabetic",
-    "cap alphabetic",
-  ]);
+  expect(polish.menuItemEdges.length).toBeGreaterThanOrEqual(8);
+  expect(new Set(polish.menuItemEdges)).toEqual(new Set(["cap alphabetic"]));
   expect(polish.themeValue).toBe("System");
   expect(polish.hasSeparator).toBe(true);
 });
@@ -1157,38 +1176,63 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
 
   const editDialog = page.locator("#sandbox-ports");
   await expect(editDialog).toBeVisible();
-  await expect(editDialog.locator(".cw-dialog-header [data-workspace-settings-title]")).toHaveText("Edit Sandbox");
+  await expect(editDialog.locator(".cw-dialog-header [data-workspace-settings-title]")).toHaveText("Edit Machine");
   await expect(editDialog.locator(".cw-dialog-header .cw-dialog-close")).toBeVisible();
   await expect(editDialog.locator("footer.cw-dialog-actions")).toHaveCount(0);
 
-  // Privacy row headline-to-value vertical gap matches sibling rows on Edit Sandbox.
+  // Edit Sandbox matches Create Sandbox: top pill bar for Resources & Privacy,
+  // full-bleed hairline-divided rows with icons (no card boxes), and radio Profile list.
   const editRowGapDelta = await editDialog.evaluate((dialog) => {
-    const gapOf = (row: Element) => {
-      const name = row.querySelector(".cw-sandbox-section-name")!.getBoundingClientRect();
-      const value = row.querySelector(".cw-sandbox-section-value")!.getBoundingClientRect();
-      return value.top - name.bottom;
-    };
-    const privacy = dialog.querySelector('[data-workspace-detail-open="privacy"]')!;
-    const network = dialog.querySelector('[data-workspace-detail-open="network"]')!;
+    const bar = dialog.querySelector("[data-launch-bar]");
+    const list = dialog.querySelector("[data-workspace-settings-list]");
+    const resources = bar?.querySelector('[data-workspace-detail-open="resources"]');
+    const privacy = bar?.querySelector('[data-workspace-detail-open="privacy"]');
+    const network = list?.querySelector('[data-workspace-detail-open="network"]');
+    const networkStyle = network ? getComputedStyle(network) : null;
+    const resourcesSvg = resources?.querySelector("svg")?.getBoundingClientRect();
+    const privacySvg = privacy?.querySelector("svg")?.getBoundingClientRect();
     return {
-      delta: Math.abs(gapOf(privacy) - gapOf(network)),
+      hasBar: Boolean(bar && resources && privacy),
+      hasList: Boolean(list && network),
+      networkBorderLeft: networkStyle ? parseFloat(networkStyle.borderLeftWidth) : -1,
+      networkBorderRadius: networkStyle ? parseFloat(networkStyle.borderTopLeftRadius) : -1,
+      networkHasLeadingIcon: Boolean(network?.querySelector(":scope > svg.cw-icon")),
+      iconSizeDelta: resourcesSvg && privacySvg ? Math.abs(resourcesSvg.width - privacySvg.width) : 99,
       width: dialog.getBoundingClientRect().width,
     };
   });
-  expect(editRowGapDelta.delta).toBeLessThanOrEqual(0.5);
+  expect(editRowGapDelta.hasBar).toBe(true);
+  expect(editRowGapDelta.hasList).toBe(true);
+  expect(editRowGapDelta.networkBorderLeft).toBe(0);
+  expect(editRowGapDelta.networkBorderRadius).toBe(0);
+  expect(editRowGapDelta.networkHasLeadingIcon).toBe(true);
+  expect(editRowGapDelta.iconSizeDelta).toBeLessThanOrEqual(1);
 
-  // Drill into Credentials & secrets: fixed header updates, inline subheader stays hidden, restart checkbox sits with Save sources.
+  // Drill into Credentials & secrets: fixed header updates, inline subheader stays hidden,
+  // radio Profile list matches Create Sandbox, restart checkbox sits with Save sources.
   await editDialog.locator('[data-workspace-detail-open="sources"]').click();
   await expect(editDialog.locator("[data-workspace-settings-title]")).toHaveText("Credentials & secrets");
   await expect(editDialog.locator("[data-workspace-back]")).toBeVisible();
   await expect(editDialog.locator('[data-workspace-detail="sources"] .cw-sandbox-subpage-header')).toBeHidden();
+  await expect(editDialog.locator('[data-workspace-detail="sources"] [name="credential_profile"]')).toBeHidden();
+  await expect(editDialog.locator('[data-workspace-detail="sources"] input[name="profile_choice"]').first()).toBeVisible();
   await expect(editDialog.locator('[data-workspace-detail="sources"] footer.cw-sandbox-inline-actions [name="allow_restart"]')).toBeVisible();
-  await editDialog.locator("[data-workspace-back]").click();
+  // Escape on a subpage navigates back to overview (matching Create Sandbox).
+  await page.keyboard.press("Escape");
+  await expect(editDialog).toBeVisible();
+  await expect(editDialog.locator("[data-workspace-settings-overview]")).toBeVisible();
 
-  // Drill into Resources (unified Resize).
+  // Drill into Resources (unified Resize in 3-column horizontal grid matching Create Sandbox).
   await editDialog.locator('[data-workspace-detail-open="resources"]').click();
   await expect(editDialog.locator("[data-workspace-settings-title]")).toHaveText("Resources");
   await expect(editDialog.locator('[data-workspace-detail="resources"] [name="cpu_millicores"]')).toBeVisible();
+  const resizeColumnsAligned = await editDialog.evaluate((dialog) => {
+    const cpu = dialog.querySelector('[data-workspace-detail="resources"] [name="cpu_millicores"]')?.getBoundingClientRect();
+    const mem = dialog.querySelector('[data-workspace-detail="resources"] [name="memory_mb"]')?.getBoundingClientRect();
+    const disk = dialog.querySelector('[data-workspace-detail="resources"] [name="disk_gb"]')?.getBoundingClientRect();
+    return Boolean(cpu && mem && disk && Math.abs(cpu.top - mem.top) <= 1 && Math.abs(mem.top - disk.top) <= 1 && cpu.right < mem.left && mem.right < disk.left);
+  });
+  expect(resizeColumnsAligned).toBe(true);
   await editDialog.locator(".cw-dialog-header .cw-dialog-close").click();
   await expect(editDialog).toBeHidden();
 
@@ -1265,7 +1309,7 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
   await expect(createCard.locator('input[name="profile_choice"]').first()).toBeVisible();
   await expect(createCard.locator("[data-drawer-close]")).toBeHidden();
   await createCard.locator("[data-sandbox-back]").click();
-  await expect(createCard.locator("[data-sandbox-settings-title]")).toHaveText("Create Sandbox");
+  await expect(createCard.locator("[data-sandbox-settings-title]")).toHaveText("Create Machine");
 
   const isolationBtn = createCard.locator('[data-sandbox-open="isolation"]');
   await expect(isolationBtn).toBeVisible();
@@ -1297,7 +1341,7 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
   await createCard.locator('input[name="isolation_choice"][value="gvisor"]').check();
   await expect(createCard.locator("#environment-isolation-tier")).toHaveValue("gvisor");
   await createCard.locator("[data-sandbox-back]").click();
-  await expect(createCard.locator("[data-sandbox-settings-title]")).toHaveText("Create Sandbox");
+  await expect(createCard.locator("[data-sandbox-settings-title]")).toHaveText("Create Machine");
   await expect(isolationBtn).toBeFocused();
   await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("gVisor");
   await expect(createCard.locator("[data-create-draft-status]")).toHaveText("");
@@ -1940,7 +1984,7 @@ test("sidebar more menu Edit Sandbox loads settings cleanly for both active and 
       </nav>
       <dialog data-dialog id="sandbox-ports" hx-get="/example-org/${envId}/_fragments/sandbox-settings" hx-trigger="codewire:dialog-open" hx-target="#sandbox-settings-content">
         <header class="cw-dialog-header">
-          <h2 id="sandbox-ports-title" tabindex="-1" data-workspace-settings-title>Edit Sandbox</h2>
+          <h2 id="sandbox-ports-title" tabindex="-1" data-workspace-settings-title>Edit Machine</h2>
           <button type="button" data-dialog-close aria-label="Close">Close</button>
         </header>
         <div id="sandbox-settings-content"><p>Loading Sandbox settings…</p></div>

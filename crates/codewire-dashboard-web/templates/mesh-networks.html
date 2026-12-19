@@ -28,7 +28,7 @@
             <div class="cw-page-header-row">
               <h1 class="cw-page-title">{{ view.i18n.t("nav.mesh_networks") }}</h1>
               {% if organization.can_admin %}
-              <button class="cw-button" type="button" data-dialog-open="create-mesh-network" aria-haspopup="dialog" aria-controls="create-mesh-network">Create network</button>
+              <button class="cw-button" type="button" data-dialog-open="create-mesh-network" aria-haspopup="dialog" aria-controls="create-mesh-network"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Create network</span></button>
               {% endif %}
             </div>
             <p class="cw-page-description">Private peer networks connecting Sandboxes, Host VMs, and local environments with policy-gated agent messaging and commands.</p>
@@ -42,13 +42,13 @@
               <h2 id="mesh-networks-empty-title" class="cw-empty-title">No Mesh networks yet</h2>
               <p class="cw-empty-copy">Create a Mesh network to connect Sandboxes, Host VMs, and local environments with policy-gated peer access.</p>
               {% if organization.can_admin %}
-              <button class="cw-button" type="button" data-dialog-open="create-mesh-network" aria-haspopup="dialog" aria-controls="create-mesh-network">Create network</button>
+              <button class="cw-button" type="button" data-dialog-open="create-mesh-network" aria-haspopup="dialog" aria-controls="create-mesh-network"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Create network</span></button>
               {% endif %}
               <p class="cw-empty-hint">Or run <code>cw network create team-net --access managed</code></p>
             </section>
             {% else %}
-            <section class="cw-card" aria-labelledby="mesh-networks-title">
-              <div class="cw-card-header"><h2 id="mesh-networks-title" class="cw-card-title">Mesh Networks ({{ networks.len() }})</h2></div>
+            <section class="cw-section" aria-labelledby="mesh-networks-title">
+              <div class="cw-section-header"><h2 id="mesh-networks-title" class="cw-section-title">Mesh Networks ({{ networks.len() }})</h2></div>
               <ul class="cw-list cw-host-list" data-mesh-network-list>
                 {% for network in networks %}
                 <li class="cw-list-row cw-host-row" data-mesh-network-row="{{ network.network_id }}">

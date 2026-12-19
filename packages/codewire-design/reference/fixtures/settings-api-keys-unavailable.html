@@ -2,19 +2,13 @@
 <aside class="cw-sidebar-slot">
   <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
     <header class="cw-console-brand-row">
-      <a class="cw-brand cw-console-brand" href="index.html">
-        <img src="../../assets/console-logo.svg" alt="">
-        <span>codewire</span>
-      </a>
       <button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
       <button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
-    </header>
-    <div class="cw-console-org-switcher">
       <details class="cw-menu cw-org-switcher">
-        <summary class="cw-button cw-button--outline cw-button--pill">
+        <summary aria-label="Switch organization">
           <span class="cw-org-initial" aria-hidden="true">·</span>
           <span class="cw-org-switcher-label">Organizations unavailable</span>
-          <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg>
+          <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg>
         </summary>
         <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu">
           <h2 class="cw-menu-heading">Organizations</h2>
@@ -23,13 +17,8 @@
           </ul>
         </section>
       </details>
-    </div>
+    </header>
     <section class="cw-console-empty-org" aria-label="Sandboxes"><h2 class="cw-sr-only">Sandboxes</h2><p>Organization navigation is temporarily unavailable. Personal settings still work.</p></section>
-    <ul class="cw-console-get-started">
-      <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get started</span></a></li>
-      <li><a class="cw-nav-link" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a></li>
-      <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Docs</span></a></li>
-    </ul>
     <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
       <a class="cw-mobile-dock-item" href="settings-account.html" data-settings-modal-trigger aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
       <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg></button>
@@ -41,9 +30,14 @@
         <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">C</span><span class="cw-account-name">Codewire Owner</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
         <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
           <p class="cw-user-menu-identity">Codewire Owner</p>
-          <a class="cw-menu-item" href="settings-account.html" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+          <button class="cw-menu-item" type="button" data-quick-search-open><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg><span>Search</span><span class="cw-menu-meta">⌘K</span></button>
+          <a class="cw-menu-item" href="settings-account.html" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span><span class="cw-menu-meta">⌘,</span></a>
           <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
           <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="fixture-csrf"><input type="hidden" name="locale" value="ja"><input type="hidden" name="return_to" value="/dashboard/"><button class="cw-menu-item" type="submit" data-locale-switch><span>Language</span><span class="cw-menu-meta">English</span></button></form>
+          <hr class="cw-menu-separator">
+          <a class="cw-menu-item" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get started</span></a>
+          <a class="cw-menu-item" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a>
+          <a class="cw-menu-item" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Docs</span></a>
           <hr class="cw-menu-separator">
           <form data-sign-out><input type="hidden" name="_csrf" value="fixture-csrf"><button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg><span>Sign out</span></button></form>
         </div>
@@ -69,19 +63,13 @@
 <aside class="cw-mobile-drawer">
   <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
     <header class="cw-console-brand-row">
-      <a class="cw-brand cw-console-brand" href="index.html">
-        <img src="../../assets/console-logo.svg" alt="">
-        <span>codewire</span>
-      </a>
       <button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
       <button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
-    </header>
-    <div class="cw-console-org-switcher">
       <details class="cw-menu cw-org-switcher">
-        <summary class="cw-button cw-button--outline cw-button--pill">
+        <summary aria-label="Switch organization">
           <span class="cw-org-initial" aria-hidden="true">·</span>
           <span class="cw-org-switcher-label">Organizations unavailable</span>
-          <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg>
+          <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg>
         </summary>
         <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu">
           <h2 class="cw-menu-heading">Organizations</h2>
@@ -90,13 +78,8 @@
           </ul>
         </section>
       </details>
-    </div>
+    </header>
     <section class="cw-console-empty-org" aria-label="Sandboxes"><h2 class="cw-sr-only">Sandboxes</h2><p>Organization navigation is temporarily unavailable. Personal settings still work.</p></section>
-    <ul class="cw-console-get-started">
-      <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get started</span></a></li>
-      <li><a class="cw-nav-link" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a></li>
-      <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Docs</span></a></li>
-    </ul>
     <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
       <a class="cw-mobile-dock-item" href="settings-account.html" data-settings-modal-trigger aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
       <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg></button>
@@ -108,9 +91,14 @@
         <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">C</span><span class="cw-account-name">Codewire Owner</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
         <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
           <p class="cw-user-menu-identity">Codewire Owner</p>
-          <a class="cw-menu-item" href="settings-account.html" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+          <button class="cw-menu-item" type="button" data-quick-search-open><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg><span>Search</span><span class="cw-menu-meta">⌘K</span></button>
+          <a class="cw-menu-item" href="settings-account.html" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span><span class="cw-menu-meta">⌘,</span></a>
           <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
           <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="fixture-csrf"><input type="hidden" name="locale" value="ja"><input type="hidden" name="return_to" value="/dashboard/"><button class="cw-menu-item" type="submit" data-locale-switch><span>Language</span><span class="cw-menu-meta">English</span></button></form>
+          <hr class="cw-menu-separator">
+          <a class="cw-menu-item" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get started</span></a>
+          <a class="cw-menu-item" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a>
+          <a class="cw-menu-item" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Docs</span></a>
           <hr class="cw-menu-separator">
           <form data-sign-out><input type="hidden" name="_csrf" value="fixture-csrf"><button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg><span>Sign out</span></button></form>
         </div>

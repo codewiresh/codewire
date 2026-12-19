@@ -217,7 +217,7 @@ class ListMeshPeersResponse(_message.Message):
     def __init__(self, network_id: _Optional[str] = ..., network_access: _Optional[_Union[MeshNetworkAccess, str]] = ..., peers: _Optional[_Iterable[_Union[MeshPeer, _Mapping]]] = ..., next_page_token: _Optional[str] = ...) -> None: ...
 
 class SendMeshMessageRequest(_message.Message):
-    __slots__ = ("org_id", "target_peer", "target_session", "text", "request_id", "reply_to", "notify_sender_session", "allow_terminal", "from_local_peer_id", "report", "status", "metadata")
+    __slots__ = ("org_id", "target_peer", "target_session", "text", "request_id", "reply_to", "notify_sender_session", "allow_terminal", "from_local_peer_id", "report", "status", "metadata", "network_id")
     class MetadataEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -237,6 +237,7 @@ class SendMeshMessageRequest(_message.Message):
     REPORT_FIELD_NUMBER: _ClassVar[int]
     STATUS_FIELD_NUMBER: _ClassVar[int]
     METADATA_FIELD_NUMBER: _ClassVar[int]
+    NETWORK_ID_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     target_peer: str
     target_session: str
@@ -249,7 +250,8 @@ class SendMeshMessageRequest(_message.Message):
     report: bool
     status: MeshReportStatus
     metadata: _containers.ScalarMap[str, str]
-    def __init__(self, org_id: _Optional[str] = ..., target_peer: _Optional[str] = ..., target_session: _Optional[str] = ..., text: _Optional[str] = ..., request_id: _Optional[str] = ..., reply_to: _Optional[str] = ..., notify_sender_session: _Optional[str] = ..., allow_terminal: bool = ..., from_local_peer_id: _Optional[str] = ..., report: bool = ..., status: _Optional[_Union[MeshReportStatus, str]] = ..., metadata: _Optional[_Mapping[str, str]] = ...) -> None: ...
+    network_id: str
+    def __init__(self, org_id: _Optional[str] = ..., target_peer: _Optional[str] = ..., target_session: _Optional[str] = ..., text: _Optional[str] = ..., request_id: _Optional[str] = ..., reply_to: _Optional[str] = ..., notify_sender_session: _Optional[str] = ..., allow_terminal: bool = ..., from_local_peer_id: _Optional[str] = ..., report: bool = ..., status: _Optional[_Union[MeshReportStatus, str]] = ..., metadata: _Optional[_Mapping[str, str]] = ..., network_id: _Optional[str] = ...) -> None: ...
 
 class SendMeshMessageResponse(_message.Message):
     __slots__ = ("message",)
@@ -294,7 +296,7 @@ class ListSelfSessionsResponse(_message.Message):
     def __init__(self, sessions: _Optional[_Iterable[_Union[MeshPeerSession, _Mapping]]] = ..., next_page_token: _Optional[str] = ...) -> None: ...
 
 class ReadSelfInboxRequest(_message.Message):
-    __slots__ = ("org_id", "session_id", "limit", "unread_only", "all_sessions", "status_filter", "from_peer_filter", "from_local_peer_id")
+    __slots__ = ("org_id", "session_id", "limit", "unread_only", "all_sessions", "status_filter", "from_peer_filter", "from_local_peer_id", "target_peer_id")
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     LIMIT_FIELD_NUMBER: _ClassVar[int]
@@ -303,6 +305,7 @@ class ReadSelfInboxRequest(_message.Message):
     STATUS_FILTER_FIELD_NUMBER: _ClassVar[int]
     FROM_PEER_FILTER_FIELD_NUMBER: _ClassVar[int]
     FROM_LOCAL_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    TARGET_PEER_ID_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     session_id: str
     limit: int
@@ -311,7 +314,8 @@ class ReadSelfInboxRequest(_message.Message):
     status_filter: MeshReportStatus
     from_peer_filter: str
     from_local_peer_id: str
-    def __init__(self, org_id: _Optional[str] = ..., session_id: _Optional[str] = ..., limit: _Optional[int] = ..., unread_only: bool = ..., all_sessions: bool = ..., status_filter: _Optional[_Union[MeshReportStatus, str]] = ..., from_peer_filter: _Optional[str] = ..., from_local_peer_id: _Optional[str] = ...) -> None: ...
+    target_peer_id: str
+    def __init__(self, org_id: _Optional[str] = ..., session_id: _Optional[str] = ..., limit: _Optional[int] = ..., unread_only: bool = ..., all_sessions: bool = ..., status_filter: _Optional[_Union[MeshReportStatus, str]] = ..., from_peer_filter: _Optional[str] = ..., from_local_peer_id: _Optional[str] = ..., target_peer_id: _Optional[str] = ...) -> None: ...
 
 class ReadSelfInboxResponse(_message.Message):
     __slots__ = ("session_id", "session_name", "entries", "acked_through_seq")
@@ -358,7 +362,7 @@ class WaitMeshEventsResponse(_message.Message):
     def __init__(self, settled_messages: _Optional[_Iterable[_Union[MeshPeerMessage, _Mapping]]] = ..., inbox_entries: _Optional[_Iterable[_Union[MeshInboxEntry, _Mapping]]] = ..., timed_out: bool = ...) -> None: ...
 
 class AckSelfInboxRequest(_message.Message):
-    __slots__ = ("org_id", "session_id", "all_sessions", "message_ids", "ack_all", "through_seq", "from_local_peer_id")
+    __slots__ = ("org_id", "session_id", "all_sessions", "message_ids", "ack_all", "through_seq", "from_local_peer_id", "target_peer_id")
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     ALL_SESSIONS_FIELD_NUMBER: _ClassVar[int]
@@ -366,6 +370,7 @@ class AckSelfInboxRequest(_message.Message):
     ACK_ALL_FIELD_NUMBER: _ClassVar[int]
     THROUGH_SEQ_FIELD_NUMBER: _ClassVar[int]
     FROM_LOCAL_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    TARGET_PEER_ID_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     session_id: str
     all_sessions: bool
@@ -373,7 +378,8 @@ class AckSelfInboxRequest(_message.Message):
     ack_all: bool
     through_seq: int
     from_local_peer_id: str
-    def __init__(self, org_id: _Optional[str] = ..., session_id: _Optional[str] = ..., all_sessions: bool = ..., message_ids: _Optional[_Iterable[str]] = ..., ack_all: bool = ..., through_seq: _Optional[int] = ..., from_local_peer_id: _Optional[str] = ...) -> None: ...
+    target_peer_id: str
+    def __init__(self, org_id: _Optional[str] = ..., session_id: _Optional[str] = ..., all_sessions: bool = ..., message_ids: _Optional[_Iterable[str]] = ..., ack_all: bool = ..., through_seq: _Optional[int] = ..., from_local_peer_id: _Optional[str] = ..., target_peer_id: _Optional[str] = ...) -> None: ...
 
 class AckSelfInboxResponse(_message.Message):
     __slots__ = ("acked_through_seq", "acked_count")

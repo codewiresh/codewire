@@ -675,7 +675,7 @@ function cwT(key) {
     const description = discardPrompt.querySelector(".cw-dialog-body");
     const discard = discardPrompt.querySelector(".cw-danger-button");
     const save = discardPrompt.querySelector("[data-save-draft]");
-    const heading = keepDraft ? "Leave Create Sandbox?" : "Discard changes?";
+    const heading = keepDraft ? "Leave Create Machine?" : "Discard changes?";
     discardPrompt.setAttribute("aria-label", heading);
     if (title) title.textContent = heading;
     if (description) description.textContent = !keepDraft
@@ -684,7 +684,7 @@ function cwT(key) {
         ? "Your draft is saved in this tab, except a repository URL that may contain credentials. You will need to re-enter that URL when you return."
         : keepDraft.detour
           ? "Your draft is saved in this tab. Return here to restore it after managing settings."
-          : "Your draft is saved in this tab and comes back when you open Create Sandbox again.";
+          : "Your draft is saved in this tab and comes back when you open Create Machine again.";
     if (discard) {
       discard.hidden = !!keepDraft?.detour;
       discard.textContent = keepDraft ? cwT("discardDraft") : cwT("discardChanges");
@@ -1343,6 +1343,9 @@ if (app) {
   // The desktop sidebar collapses to a rail and expands again. The choice is
   // this browser's own, kept in a cookie so every page renders it at once.
   const setSidebarCollapsed = (collapsed) => {
+    if (collapsed) {
+      app.querySelectorAll(".cw-sidebar-slot details[open]").forEach((d) => { d.open = false; });
+    }
     app.setAttribute("data-sidebar-collapsed", String(collapsed));
     const secure = window.location.protocol === "https:" ? "; Secure" : "";
     document.cookie = collapsed
@@ -1537,6 +1540,11 @@ if (app) {
     }
   });
 
+  document.addEventListener("change", (event) => {
+    const select = event.target instanceof Element ? event.target.closest("select[data-auto-submit]") : null;
+    if (select && select.form) select.form.requestSubmit();
+  });
+
   // A menu marked data-menu-close-on-action closes once one of its actions has
   // run, as a desktop menu does, and returns focus to its own button. An
   // action that opens a dialog (aria-haspopup) leaves it open so the dialog
@@ -1629,6 +1637,7 @@ if (app) {
     setDrawerOpen(drawerPathMatches(drawer));
   });
   document.addEventListener("codewire:drawer-replaced", () => setDrawerOpen(true));
+  document.addEventListener("codewire:fixture-drawer-close", () => setDrawerOpen(false));
   document.addEventListener("htmx:afterSwap", () => {
     if (!historyRollback && allowedTraversal === null && !document.querySelector('dialog.cw-discard-dialog[open]')) setDrawerOpen(drawerPathMatches(currentDrawer()), false);
   });
@@ -3473,7 +3482,7 @@ if (app) {
         const settingsUrl = `/${encodeURIComponent(ctx.org)}/${encodeURIComponent(ctx.id)}/_fragments/sandbox-settings`;
         const headerTitle = dialog.querySelector("[data-workspace-settings-title]");
         const headerBack = dialog.querySelector("[data-workspace-back]");
-        const baseTitle = ctx.name ? `Edit ${ctx.name}` : "Edit Sandbox";
+        const baseTitle = ctx.name ? `Edit ${ctx.name}` : "Edit Machine";
         if (headerTitle) {
           headerTitle.dataset.defaultTitle = baseTitle;
           headerTitle.textContent = baseTitle;
@@ -5462,11 +5471,25 @@ if (app) {
     "/assets/codewire/routes/organizations-v1.css",
     "/assets/codewire/routes/billing-admin-v1.css",
   ];
+  const FIXTURE_MODAL_SHEETS = [
+    "../../routes/settings.css",
+    "../../routes/organizations.css",
+    "../../routes/billing-admin.css",
+    "../../routes/network-policies.css",
+    "../../routes/tailscale.css",
+  ];
   const FULL_NAV_ACTION_RE = /\/_actions\/(sign-out|delete-account|sign-in-methods\/connect|github\/(authorize|install)|(gmail|slack|notion)\/start|portal|switch-plan|accept)(\/|$|\?)/;
   const SETTINGS_URL_RE = /^\/(settings(\/.*)?|[^/]+\/(members|billing|api-keys|presets|secrets|network-policies|tailscale)(\/.*)?)$/;
-  const EXCLUDED_RAIL_RE = /^\/(admin(\/|$)|[^/]+\/(snapshots\/)?$)/;
-  const ICON_SPRITE = "/assets/codewire/icons-v2.svg";
+  const FIXTURE_SETTINGS_URL_RE = /\/reference\/fixtures\/(settings-[a-z0-9-]+\.html|organization-(members|billing|api-keys|presets|secrets|network-policies|tailscale)\.html|application-secrets\.html|network-policies\.html|tailscale-connections\.html)$/;
+  const EXCLUDED_RAIL_RE = /^\/(admin(\/|$)|[^/]+\/(snapshots\/)?$)|\/reference\/fixtures\/(sandboxes|snapshots|admin-[a-z0-9-]+)\.html$/;
+  const DEFAULT_ICON_SPRITE = "/assets/codewire/icons-v2.svg";
   const SVG_NS = "http://www.w3.org/2000/svg";
+
+  const resolveIconSprite = () => {
+    const existing = document.querySelector('svg.cw-icon use[href*="#icon-"]');
+    const base = (existing?.getAttribute("href") || "").split("#")[0];
+    return base || DEFAULT_ICON_SPRITE;
+  };
 
   let modal = null;
   let railSlot = null;
@@ -5484,25 +5507,25 @@ if (app) {
 
   const isSettingsRoute = (href) => {
     try {
-      const url = new URL(href, window.location.origin);
+      const url = new URL(href, window.location.href);
       if (url.origin !== window.location.origin) return false;
-      return SETTINGS_URL_RE.test(url.pathname);
+      return SETTINGS_URL_RE.test(url.pathname) || FIXTURE_SETTINGS_URL_RE.test(url.pathname);
     } catch {
       return false;
     }
   };
 
   const iconForPath = (pathname) => {
-    if (pathname === "/settings/" || pathname.startsWith("/settings/delete-account")) return "icon-user";
-    if (pathname.startsWith("/settings/credentials")) return "icon-key";
-    if (pathname.startsWith("/settings/api-keys") || pathname.includes("/api-keys/")) return "icon-code";
-    if (pathname.startsWith("/settings/invitations")) return "icon-chat";
-    if (pathname.includes("/members/")) return "icon-users";
-    if (pathname.includes("/billing/")) return "icon-briefcase";
-    if (pathname.includes("/presets/")) return "icon-sliders";
-    if (pathname.includes("/secrets/")) return "icon-lock";
-    if (pathname.includes("/network-policies/")) return "icon-network";
-    if (pathname.includes("/tailscale/")) return "icon-tailscale";
+    if (pathname === "/settings/" || pathname.startsWith("/settings/delete-account") || /settings-(account|delete-account)/.test(pathname)) return "icon-user";
+    if (pathname.startsWith("/settings/credentials") || pathname.includes("settings-credentials")) return "icon-key";
+    if (pathname.startsWith("/settings/api-keys") || pathname.includes("/api-keys/") || pathname.includes("api-keys.html")) return "icon-code";
+    if (pathname.startsWith("/settings/invitations") || pathname.includes("settings-invitations")) return "icon-chat";
+    if (pathname.includes("/members/") || pathname.includes("organization-members")) return "icon-users";
+    if (pathname.includes("/billing/") || pathname.includes("organization-billing")) return "icon-briefcase";
+    if (pathname.includes("/presets/") || pathname.includes("organization-presets")) return "icon-sliders";
+    if (pathname.includes("/secrets/") || pathname.includes("secrets.html") || pathname.includes("application-secrets")) return "icon-lock";
+    if (pathname.includes("/network-policies/") || pathname.includes("network-policies.html")) return "icon-network";
+    if (pathname.includes("/tailscale/") || pathname.includes("tailscale-connections")) return "icon-tailscale";
     return "icon-settings";
   };
 
@@ -5511,19 +5534,31 @@ if (app) {
     svg.setAttribute("class", "cw-icon");
     svg.setAttribute("aria-hidden", "true");
     const use = document.createElementNS(SVG_NS, "use");
-    use.setAttribute("href", `${ICON_SPRITE}#${symbolId}`);
+    use.setAttribute("href", `${resolveIconSprite()}#${symbolId}`);
     svg.appendChild(use);
     return svg;
   };
 
-  const ensureStylesheets = () => {
+  const ensureStylesheets = (extraHrefs = []) => {
     if (!["http:", "https:"].includes(window.location.protocol)) return;
-    const loaded = new Set(Array.from(document.querySelectorAll('link[rel="stylesheet"]')).map((l) => l.getAttribute("href")));
-    MODAL_SHEETS.forEach((href) => {
-      if (loaded.has(href)) return;
+    const loaded = new Set(Array.from(document.querySelectorAll('link[rel="stylesheet"]')).map((l) => {
+      try { return new URL(l.getAttribute("href") || "", window.location.href).href; } catch { return ""; }
+    }));
+    const baseSheets = window.location.pathname.includes("/reference/fixtures/") ? FIXTURE_MODAL_SHEETS : MODAL_SHEETS;
+    [...baseSheets, ...extraHrefs].forEach((href) => {
+      let resolved = "";
+      try {
+        const u = new URL(href, window.location.href);
+        if (u.origin !== window.location.origin) return;
+        resolved = u.href;
+      } catch {
+        return;
+      }
+      if (!resolved || loaded.has(resolved)) return;
+      loaded.add(resolved);
       const link = document.createElement("link");
       link.rel = "stylesheet";
-      link.href = href;
+      link.href = resolved;
       document.head.appendChild(link);
     });
   };
@@ -5567,7 +5602,7 @@ if (app) {
 
     body.append(railSlot, paneSlot);
     modal.append(header, body, liveRegion);
-    document.body.appendChild(modal);
+    app.appendChild(modal);
 
     let backdropPress = false;
     const outside = (event) => {
@@ -5628,7 +5663,7 @@ if (app) {
     nav.querySelectorAll("a.cw-nav-link").forEach((link) => {
       const href = link.getAttribute("href") || "";
       let pathname = href;
-      try { pathname = new URL(href, window.location.origin).pathname; } catch {}
+      try { pathname = new URL(href, window.location.href).pathname; } catch {}
       if (EXCLUDED_RAIL_RE.test(pathname)) {
         link.closest("li")?.remove();
         return;
@@ -5639,6 +5674,32 @@ if (app) {
         link.replaceChildren(createIcon(iconForPath(pathname)), label);
       }
     });
+    if (window.location.pathname.includes("/reference/fixtures/") && !nav.querySelector("#settings-organization-title")) {
+      const orgTitle = document.createElement("h3");
+      orgTitle.id = "settings-organization-title";
+      orgTitle.className = "cw-section-label";
+      orgTitle.textContent = "Organization · Personal";
+      const orgList = document.createElement("ul");
+      orgList.setAttribute("aria-labelledby", "settings-organization-title");
+      [
+        ["application-secrets.html", "Secrets"],
+        ["network-policies.html", "Network policies"],
+        ["tailscale-connections.html", "Tailscale"],
+        ["organization-members.html", "Members"],
+        ["organization-billing.html", "Billing"],
+      ].forEach(([href, text]) => {
+        const li = document.createElement("li");
+        const a = document.createElement("a");
+        a.className = "cw-nav-link";
+        a.href = href;
+        const span = document.createElement("span");
+        span.textContent = text;
+        a.append(createIcon(iconForPath(href)), span);
+        li.appendChild(a);
+        orgList.appendChild(li);
+      });
+      nav.append(orgTitle, orgList);
+    }
     railSlot.replaceChildren(nav);
   };
 
@@ -5761,7 +5822,7 @@ if (app) {
   };
 
   const loadSettingsUrl = async (href, { historyMode = "replace", formData = null } = {}) => {
-    const targetUrl = new URL(href, window.location.origin);
+    const targetUrl = new URL(href, window.location.href);
     if (targetUrl.origin !== window.location.origin) {
       window.location.assign(targetUrl.href);
       return;
@@ -5790,7 +5851,7 @@ if (app) {
       const response = await fetch(targetUrl.href, init);
       if (seq !== loadSeq || !dlg.open) return;
 
-      const finalUrl = new URL(response.url || targetUrl.href, window.location.origin);
+      const finalUrl = new URL(response.url || targetUrl.href, window.location.href);
       if (finalUrl.origin !== window.location.origin || !isSettingsRoute(finalUrl.href)) {
         window.location.assign(finalUrl.href);
         return;
@@ -5800,6 +5861,12 @@ if (app) {
       if (seq !== loadSeq || !dlg.open) return;
 
       const parsed = new DOMParser().parseFromString(html, "text/html");
+      const docSheets = Array.from(parsed.querySelectorAll('link[rel="stylesheet"]'))
+        .map((l) => l.getAttribute("href") || "")
+        .filter(Boolean)
+        .map((h) => { try { return new URL(h, finalUrl.href).href; } catch { return ""; } })
+        .filter(Boolean);
+      if (docSheets.length) ensureStylesheets(docSheets);
       const mainNode = parsed.querySelector(".cw-context-main, .cw-settings-content");
       if (!mainNode) {
         window.location.assign(finalUrl.href);
@@ -5841,8 +5908,11 @@ if (app) {
   };
 
   const defaultSettingsUrl = () => {
-    const href = document.querySelector("[data-settings-modal-trigger]")?.getAttribute("href") || "";
-    return href && isSettingsRoute(href) ? href : "/settings/";
+    const trigger = document.querySelector("a[data-settings-modal-trigger]");
+    if (trigger instanceof HTMLAnchorElement && isSettingsRoute(trigger.href)) {
+      return trigger.href;
+    }
+    return "/settings/";
   };
 
   // Global shortcut: Super/Cmd/Ctrl + Shift + , works everywhere (including inside xterm.js).
@@ -5950,5 +6020,153 @@ if (app) {
     event.preventDefault();
     event.stopImmediatePropagation();
     void loadSettingsUrl(action, { historyMode: "replace", formData: new FormData(form) });
+  }, true);
+})();
+
+// Sidebar Mesh Network scope filter: filters Sandboxes in the rail by data-rail-mesh.
+(() => {
+  "use strict";
+  document.addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const btn = target?.closest("[data-rail-mesh-filter]");
+    if (!(btn instanceof HTMLButtonElement)) return;
+    const scope = (btn.dataset.railMeshFilter || "").trim();
+    const dropdown = btn.closest("[data-rail-mesh-dropdown]");
+    const sidebar = btn.closest(".cw-console-sidebar") || document;
+    if (dropdown) {
+      dropdown.querySelectorAll("[data-rail-mesh-filter]").forEach((el) => {
+        if (el === btn) el.setAttribute("aria-current", "true");
+        else el.removeAttribute("aria-current");
+      });
+      const label = dropdown.querySelector("[data-rail-mesh-label]");
+      if (label) label.textContent = scope || "All networks";
+      dropdown.removeAttribute("open");
+    }
+    sidebar.querySelectorAll(".cw-rail-item").forEach((item) => {
+      const mesh = (item.getAttribute("data-rail-mesh") || "").trim();
+      if (!scope || mesh === scope) item.removeAttribute("data-mesh-hidden");
+      else item.setAttribute("data-mesh-hidden", "true");
+    });
+  });
+})();
+
+// Fixture Create Machine overlay: clicking + Create on any console fixture opens the
+// real Create Machine modal right over the workspace instead of leaving the page.
+(() => {
+  if (!window.location.pathname.includes("/reference/fixtures/")) return;
+  const app = document.querySelector("[data-dashboard-app]");
+  if (!app) return;
+
+  const ensureSheet = (href) => {
+    const resolved = new URL(href, window.location.href).href;
+    const loaded = Array.from(document.querySelectorAll('link[rel="stylesheet"]')).some((l) => {
+      try { return new URL(l.getAttribute("href") || "", window.location.href).href === resolved; } catch { return false; }
+    });
+    if (loaded) return;
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = resolved;
+    document.head.appendChild(link);
+  };
+
+  const ensureScript = (src) => new Promise((resolve) => {
+    const resolved = new URL(src, window.location.href).href;
+    const existing = Array.from(document.querySelectorAll("script[src]")).find((s) => {
+      try { return new URL(s.getAttribute("src") || "", window.location.href).href === resolved; } catch { return false; }
+    });
+    if (existing) { resolve(); return; }
+    const script = document.createElement("script");
+    script.src = resolved;
+    script.onload = () => resolve();
+    script.onerror = () => resolve();
+    document.head.appendChild(script);
+  });
+
+  let loading = false;
+  document.addEventListener("click", async (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const trigger = target?.closest('a[href*="create-sandbox-repository-picker.html"]');
+    if (!(trigger instanceof HTMLAnchorElement)) return;
+    if (window.location.pathname.endsWith("create-sandbox-repository-picker.html")) return;
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+
+    const existing = document.querySelector('[data-drawer][data-fixture-create-overlay="true"]');
+    if (existing instanceof HTMLElement) {
+      document.dispatchEvent(new CustomEvent("codewire:drawer-replaced", { bubbles: true }));
+      const nameInput = existing.querySelector("#environment-name");
+      if (nameInput instanceof HTMLElement) window.requestAnimationFrame(() => nameInput.focus({ preventScroll: true }));
+      return;
+    }
+    if (loading) return;
+    loading = true;
+    try {
+      ensureSheet("../../routes/environments.css");
+      ensureSheet("../../routes/tailscale.css");
+      await ensureScript("../../bash-editor.js");
+      await ensureScript("../../environments.js");
+      await ensureScript("../../tailscale.js");
+      await ensureScript("../../sandbox-settings.js");
+
+      const targetUrl = new URL(trigger.href, window.location.href);
+      const res = await fetch(targetUrl.href, { credentials: "same-origin" });
+      if (!res.ok) { window.location.assign(targetUrl.href); return; }
+      const html = await res.text();
+      const parsed = new DOMParser().parseFromString(html, "text/html");
+      const drawer = parsed.querySelector("[data-drawer]");
+      if (!(drawer instanceof HTMLElement)) { window.location.assign(targetUrl.href); return; }
+
+      const adopted = document.adoptNode(drawer);
+      adopted.dataset.fixtureCreateOverlay = "true";
+      adopted.setAttribute("data-create-url", targetUrl.pathname);
+      adopted.setAttribute("data-close-url", window.location.pathname);
+      adopted.hidden = false;
+      adopted.dataset.open = "true";
+      adopted.setAttribute("aria-hidden", "false");
+      adopted.querySelectorAll("[data-drawer-close]").forEach((el) => {
+        if (el instanceof HTMLAnchorElement) el.setAttribute("href", "#");
+      });
+
+      const closeOverlay = () => {
+        document.dispatchEvent(new CustomEvent("codewire:fixture-drawer-close", { bubbles: true }));
+        if (trigger.isConnected) trigger.focus({ preventScroll: true });
+      };
+      adopted.addEventListener("click", (ev) => {
+        const el = ev.target instanceof Element ? ev.target : null;
+        if (el?.closest("[data-drawer-close]")) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          closeOverlay();
+        }
+      }, true);
+      adopted.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Escape") return;
+        const form = adopted.querySelector("[data-environment-form]");
+        if (form?.dataset.sandboxDetailActive || adopted.querySelector(":popover-open")) return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        closeOverlay();
+      });
+
+      parsed.querySelectorAll("template").forEach((tpl) => {
+        if (tpl.id && document.getElementById(tpl.id)) return;
+        const dataAttr = Array.from(tpl.attributes).find((a) => a.name.startsWith("data-"));
+        if (!tpl.id && dataAttr && document.querySelector(`template[${dataAttr.name}]`)) return;
+        document.body.appendChild(document.adoptNode(tpl));
+      });
+
+      app.appendChild(adopted);
+      document.body.setAttribute("data-drawer-open", "");
+      document.dispatchEvent(new CustomEvent("htmx:afterSwap", { bubbles: true }));
+      document.dispatchEvent(new CustomEvent("codewire:drawer-replaced", { bubbles: true }));
+      const nameInput = adopted.querySelector("#environment-name");
+      if (nameInput instanceof HTMLElement) window.requestAnimationFrame(() => nameInput.focus({ preventScroll: true }));
+    } catch {
+      window.location.assign(trigger.href);
+    } finally {
+      loading = false;
+    }
   }, true);
 })();

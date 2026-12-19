@@ -393,7 +393,7 @@ test("busy repository loading cannot bypass dirty Create navigation", async ({ p
   await page.getByLabel("Name", { exact: true }).fill("busy-navigation-canary");
   await page.locator("[data-github-results]").evaluate((node) => node.setAttribute("aria-busy", "true"));
   await page.getByRole("link", { name: "Manage personal secrets", exact: true }).click();
-  const prompt = page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true });
+  const prompt = page.getByRole("dialog", { name: "Leave Create Machine?", exact: true });
   await expect(prompt).toBeVisible();
   await prompt.getByRole("button", { name: "Save draft and leave", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Application secrets" })).toBeVisible();
@@ -431,7 +431,7 @@ test("viewing Create without changing anything never asks to discard", async ({ 
   await image.click();
   await expect(page.getByRole("listbox", { name: "Suggested images", exact: true })).toBeVisible();
   await image.press("Escape");
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
   await expect(page.locator("dialog.cw-discard-dialog[open]")).toHaveCount(0);
   await expect(page.locator("[data-drawer]")).toBeHidden();
 });
@@ -445,16 +445,16 @@ test("dirty Create Close keeps inputs and saved draft until explicit Discard", a
   await expectCreateDraftSaved(page);
   const saved = await page.evaluate((key) => sessionStorage.getItem(key), keyForDraft(selectionsDraft()));
   expect(JSON.parse(saved!).authored.name).toBe("unsaved-name-canary");
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
-  const prompt = page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true });
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
+  const prompt = page.getByRole("dialog", { name: "Leave Create Machine?", exact: true });
   await expect(prompt.getByRole("button", { name: "Keep editing", exact: true })).toBeFocused();
   await prompt.getByRole("button", { name: "Keep editing", exact: true }).click();
   await expect(page.getByLabel("Name", { exact: true })).toHaveValue("unsaved-name-canary");
   await expect(form.locator('[name="_csrf"]')).toHaveValue(csrf);
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
   await page.keyboard.press("Escape");
   await expect(page.locator("[data-drawer]")).toBeVisible();
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
   // Blur may legitimately refresh saved_at. Discard must remove this draft;
   // resetting the form must never trigger a new autosave.
   const beforeDiscard = await page.evaluate((key) => sessionStorage.getItem(key), keyForDraft(selectionsDraft()));
@@ -471,10 +471,10 @@ test("dirty Create Close can save the draft and reopening Create restores it", {
   await page.getByLabel("CPU", { exact: true }).selectOption("2000");
   await page.getByLabel("Name", { exact: true }).fill("kept-after-close");
   await expectCreateDraftSaved(page);
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
   // Closing is not a Settings detour, but the draft is already saved in this
   // tab: leaving keeps it unless the owner explicitly discards it.
-  const prompt = page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true });
+  const prompt = page.getByRole("dialog", { name: "Leave Create Machine?", exact: true });
   await expect(prompt).toContainText("Your draft is saved in this tab");
   await expect(prompt.getByRole("button", { name: "Keep editing", exact: true })).toBeFocused();
   await expect(prompt.getByRole("button", { name: "Discard draft", exact: true })).toBeVisible();
@@ -503,10 +503,10 @@ test("dirty Create Close can save the draft and reopening Create restores it", {
 
 test("Escape and Back from dirty Create offer the same save, discard and keep choices", async ({ page }) => {
   await page.goto(fixtureUrl());
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
   await page.locator("[data-drawer-trigger]").click();
   await page.getByLabel("Name", { exact: true }).fill("ask-to-save");
-  const prompt = page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true });
+  const prompt = page.getByRole("dialog", { name: "Leave Create Machine?", exact: true });
   for (const leave of [() => page.keyboard.press("Escape"), () => page.evaluate(() => history.back())]) {
     await leave();
     await expect(prompt).toBeVisible();
@@ -526,11 +526,11 @@ test("Escape and Back from dirty Create offer the same save, discard and keep ch
 
 test("dirty app-owned Create Back reconciles URL before Keep or explicit Discard", async ({ page }) => {
   await page.goto(fixtureUrl());
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
   await page.locator("[data-drawer-trigger]").click();
   await page.getByLabel("Name", { exact: true }).fill("keep-on-back");
   await page.evaluate(() => history.back());
-  const prompt = page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true });
+  const prompt = page.getByRole("dialog", { name: "Leave Create Machine?", exact: true });
   await expect(prompt).toBeVisible();
   await expect(page).toHaveURL(fixtureUrl());
   await expect(page.locator("[data-drawer]")).toBeVisible();
@@ -546,8 +546,8 @@ test("dirty app-owned Create Back reconciles URL before Keep or explicit Discard
 test("Create status updates do not cancel an open Discard decision", async ({ page }) => {
   await page.goto(fixtureUrl());
   await page.getByLabel("Name", { exact: true }).fill("keep-while-saving");
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
-  const prompt = page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true });
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
+  const prompt = page.getByRole("dialog", { name: "Leave Create Machine?", exact: true });
   await expect(prompt).toBeVisible();
   // A deterministic late autosave status update, from the test only. The
   // form/controls are unchanged, unlike the stale-form HTMX regression.
@@ -567,8 +567,8 @@ test("structural Create edits are dirty without snapshots and the next opener fe
   const initial = await rows.count();
   await page.getByRole("button", { name: "Add custom Git URL", exact: true }).click();
   await expect(rows).toHaveCount(initial + 1);
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
-  const prompt = page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true });
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
+  const prompt = page.getByRole("dialog", { name: "Leave Create Machine?", exact: true });
   await expect(prompt).toBeVisible();
   await prompt.getByRole("button", { name: "Discard draft", exact: true }).click();
   await page.locator("[data-drawer-trigger]").click();
@@ -578,14 +578,14 @@ test("structural Create edits are dirty without snapshots and the next opener fe
 
 test("Forward after structural Discard fetches a fresh authoritative Create form", async ({ page }) => {
   await page.goto(fixtureUrl());
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
   await page.locator("[data-drawer-trigger]").click();
   const rows = page.locator("[data-repository-row]");
   const initial = await rows.count();
   await page.getByRole("button", { name: "Add custom Git URL", exact: true }).click();
   await expect(rows).toHaveCount(initial + 1);
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
-  await page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true }).getByRole("button", { name: "Discard draft", exact: true }).click();
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
+  await page.getByRole("dialog", { name: "Leave Create Machine?", exact: true }).getByRole("button", { name: "Discard draft", exact: true }).click();
   await expect(page.locator("[data-drawer]")).toBeHidden();
   await page.evaluate(() => history.forward());
   await expect(page.locator("[data-drawer]")).toBeVisible();
@@ -599,7 +599,7 @@ test("drawer Close does not intercept an already-submitted Create mutation", asy
   // Durable controller-unit fixture: mark the same submit lifecycle without
   // dispatching a fabricated sandbox request from this static HTML fixture.
   await page.locator("[data-environment-form]").evaluate((form) => form.dispatchEvent(new Event("submit", { bubbles: true })));
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
   await expect(page.locator("dialog.cw-discard-dialog[open]")).toHaveCount(0);
   await expect(page.locator("[data-drawer]")).toBeHidden();
 });
@@ -613,7 +613,7 @@ test("a Create trigger requiring a different server form still guards dirty navi
     drawer.setAttribute("data-create-url", `${location.pathname}?creation_draft=${id}`);
   }, draftId);
   await page.locator("[data-drawer-trigger]").dispatchEvent("click");
-  const prompt = page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true });
+  const prompt = page.getByRole("dialog", { name: "Leave Create Machine?", exact: true });
   await expect(prompt).toBeVisible();
   await prompt.getByRole("button", { name: "Keep editing", exact: true }).click();
   await expect(page.getByLabel("Name", { exact: true })).toHaveValue("keep-different-form");
@@ -629,7 +629,7 @@ test("dirty Create setup navigation offers Keep or saved-draft navigation", asyn
   const link = page.locator("[data-github-setup-link]");
   const destination = new URL((await link.getAttribute("href"))!, page.url()).href;
   await link.click();
-  const prompt = page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true });
+  const prompt = page.getByRole("dialog", { name: "Leave Create Machine?", exact: true });
   await expect(prompt).toBeVisible();
   await prompt.getByRole("button", { name: "Keep editing", exact: true }).click();
   await expect(page).toHaveURL(fixtureUrl());
@@ -648,7 +648,7 @@ test("Create setup navigation explains when a repository URL cannot be retained"
   await page.goto(fixtureUrl());
   await page.getByLabel("Repository URL", { exact: true }).fill("https://user:private-canary@git.example.test/team/repo.git");
   await page.locator("[data-github-setup-link]").click();
-  const prompt = page.getByRole("dialog", { name: "Leave Create Sandbox?" });
+  const prompt = page.getByRole("dialog", { name: "Leave Create Machine?" });
   await expect(prompt).toContainText("You will need to re-enter that URL");
   await prompt.getByRole("button", { name: "Keep editing" }).click();
   await expect(page.getByLabel("Repository URL", { exact: true })).toHaveValue("https://user:private-canary@git.example.test/team/repo.git");
@@ -665,7 +665,7 @@ test("Create setup navigation keeps the form open if its draft cannot be saved",
   await page.locator("[data-github-setup-link]").click();
   await expect(page).toHaveURL(fixtureUrl());
   await expect(page.getByLabel("Name", { exact: true })).toHaveValue("must-stay-here");
-  await expect(page.getByRole("dialog", { name: "Leave Create Sandbox?" })).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "Leave Create Machine?" })).toHaveCount(0);
   await expect(page.locator("[data-create-draft-status]")).toContainText("draft cannot be saved");
 });
 
@@ -1102,15 +1102,15 @@ for (const interruption of ["edit", "property edit", "close", "discard", "replac
       if (interruption === "edit") await page.getByLabel("Name", { exact: true }).fill("keep-this-input");
       else if (interruption === "property edit") await page.getByLabel("Name", { exact: true }).evaluate((input: HTMLInputElement) => { input.value = "keep-this-input"; });
       else if (interruption === "close") {
-        await page.getByRole("link", { name: "Close Create Sandbox" }).click();
+        await page.getByRole("link", { name: "Close Create Machine" }).click();
         await page.locator("[data-drawer-trigger]").first().click();
       }
       else if (interruption === "discard") {
         // A property-only edit does not invalidate Restore through input/change.
         // Discard must fence it before resetting the DOM back to pristine.
         await page.getByLabel("Name", { exact: true }).evaluate((input: HTMLInputElement) => { input.value = "discard-pending-restore"; });
-        await page.getByRole("link", { name: "Close Create Sandbox" }).click();
-        await page.getByRole("dialog", { name: "Leave Create Sandbox?", exact: true }).getByRole("button", { name: "Discard draft", exact: true }).click();
+        await page.getByRole("link", { name: "Close Create Machine" }).click();
+        await page.getByRole("dialog", { name: "Leave Create Machine?", exact: true }).getByRole("button", { name: "Discard draft", exact: true }).click();
         await expect(page.locator("[data-drawer]")).toBeHidden();
         await expect(page.locator('[name="name"]')).toHaveValue("");
       }
@@ -1263,12 +1263,12 @@ test("the Create drawer is modal and returns focus to its opener", async ({ page
   await expect(page.locator("[data-field-help-popover]:popover-open")).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(layer).toBeHidden();
-  const trigger = page.getByRole("link", { name: "Create Sandbox", exact: true });
+  const trigger = page.getByRole("link", { name: "Create Machine", exact: true });
   await expect(trigger).toBeFocused();
   expect(await reachableOutside()).toBeGreaterThan(0);
   await page.keyboard.press("Enter");
   await expect(name).toBeFocused();
-  await page.getByRole("link", { name: "Close Create Sandbox", exact: true }).click();
+  await page.getByRole("link", { name: "Close Create Machine", exact: true }).click();
   await expect(layer).toBeHidden();
   await expect(trigger).toBeFocused();
 });

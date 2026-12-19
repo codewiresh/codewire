@@ -553,7 +553,7 @@
     }
   }, true);
 
-  for (const kind of ["sandbox", "resize", "credit", "audit", "network_policy", "resync"]) {
+  for (const kind of ["sandbox", "resize", "credit", "audit", "network_policy", "mesh_message", "resync"]) {
     document.body.addEventListener(`codewire:live:${kind}`, markCacheStale);
   }
 })();

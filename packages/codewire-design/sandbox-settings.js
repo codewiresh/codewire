@@ -111,7 +111,7 @@
     en: {
       start: "Start from", empty: "Empty", repositories: "Repositories", snapshot: "Snapshot",
       resources: "Resources", disk: "disk", more: "More settings", edit: "Edit", presets: "Preset",
-      connectivity: "Connectivity", runtime: "Runtime", image: "Image", custom: "Custom image",
+      connectivity: "Connectivity", access: "Access", runtime: "Runtime", image: "Image", custom: "Custom image",
       standardImage: "Codewire default", fromSnapshot: "From snapshot", profile: "Profile",
       private: "Private", organization: "Organization", soon: "Coming soon", beta: "For beta access, email",
       confidential: "Runs your code in a virtual machine with hardware-encrypted memory.",
@@ -122,7 +122,7 @@
     ja: {
       start: "開始方法", empty: "空", repositories: "リポジトリ", snapshot: "スナップショット",
       resources: "リソース", disk: "ディスク", more: "その他の設定", edit: "編集", presets: "プリセット",
-      connectivity: "接続", runtime: "ランタイム", image: "イメージ", custom: "カスタムイメージ",
+      connectivity: "接続", access: "アクセス", runtime: "ランタイム", image: "イメージ", custom: "カスタムイメージ",
       standardImage: "Codewire 標準", fromSnapshot: "スナップショットから", profile: "プロファイル",
       private: "非公開", organization: "組織", soon: "近日公開", beta: "ベータ版のお申し込み先",
       confidential: "ハードウェアでメモリを暗号化する仮想マシンでコードを実行します。",
@@ -133,7 +133,7 @@
     zh: {
       start: "创建来源", empty: "空白", repositories: "代码仓库", snapshot: "快照",
       resources: "资源", disk: "磁盘", more: "更多设置", edit: "编辑", presets: "预设",
-      connectivity: "连接", runtime: "运行时", image: "镜像", custom: "自定义镜像",
+      connectivity: "连接", access: "访问权限", runtime: "运行时", image: "镜像", custom: "自定义镜像",
       standardImage: "Codewire 默认", fromSnapshot: "来自快照", profile: "配置文件",
       private: "私有", organization: "组织", soon: "即将推出", beta: "申请测试版请发邮件至",
       confidential: "在使用硬件加密内存的虚拟机中运行代码。",
@@ -169,6 +169,7 @@
     const list = element("div", "cw-sandbox-option-list");
     list.setAttribute("role", "radiogroup");
     list.setAttribute("aria-label", select.labels[0]?.textContent || name);
+    const selectDisabled = select.disabled || Boolean(select.closest("fieldset:disabled"));
     for (const option of select.options) {
       const [title, ...metadata] = option.label.split(" · ");
       const copy = element("span", "cw-sandbox-policy-copy");
@@ -177,7 +178,7 @@
       if (details) copy.append(element("small", "", details));
       const row = radio(name, option.value, copy);
       const input = row.querySelector("input");
-      input.disabled = option.disabled;
+      input.disabled = selectDisabled || option.disabled;
       input.checked = option.selected;
       input.addEventListener("change", () => {
         select.value = option.value;
@@ -610,7 +611,7 @@
 
       const submitIdle = form.querySelector("[data-create-footer] .cw-submit-idle");
       if (submitIdle instanceof HTMLElement) {
-        submitIdle.textContent = hasSnapshot ? "Create from snapshot" : "Create Sandbox";
+        submitIdle.textContent = hasSnapshot ? "Create from snapshot" : "Create Machine";
       }
 
       return hasSnapshot;
@@ -860,11 +861,14 @@
   const workspaceDialogs = new WeakMap();
   function ensureWorkspaceDialog(dialog) {
     if (!dialog || workspaceDialogs.has(dialog)) return;
-    const state = { onBack: null, onOpen: null, onClose: null, onBeforeSwap: null };
+    const state = { onBack: null, onOpen: null, onClose: null, onEscape: null, onBeforeSwap: null };
     workspaceDialogs.set(dialog, state);
     dialog.querySelector("[data-workspace-back]")?.addEventListener("click", () => state.onBack?.());
     dialog.addEventListener("codewire:dialog-open", () => state.onOpen?.());
     dialog.addEventListener("close", () => state.onClose?.());
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") state.onEscape?.(event);
+    });
     dialog.addEventListener("htmx:beforeSwap", (event) => state.onBeforeSwap?.(event));
   }
 
@@ -878,8 +882,26 @@
     const dialogState = dialog ? workspaceDialogs.get(dialog) : null;
     const headerBack = dialog?.querySelector("[data-workspace-back]");
     const headerTitle = dialog?.querySelector("[data-workspace-settings-title]");
-    const defaultTitle = headerTitle?.dataset.defaultTitle || headerTitle?.textContent?.trim() || "Edit Sandbox";
+    const defaultTitle = headerTitle?.dataset.defaultTitle || headerTitle?.textContent?.trim() || "Edit Machine";
     if (headerTitle && !headerTitle.dataset.defaultTitle) headerTitle.dataset.defaultTitle = defaultTitle;
+    const copy = launchCopy[document.documentElement.lang.split("-")[0]] || launchCopy.en;
+    const templateSvg = dialog?.querySelector("[data-workspace-back] svg") || content.querySelector("svg.cw-icon");
+    const makeIcon = (id) => {
+      if (templateSvg) {
+        const svg = templateSvg.cloneNode(true);
+        svg.className.baseVal = "cw-icon";
+        setSpriteIcon(svg.querySelector("use"), `icon-${id}`);
+        return svg;
+      }
+      const ns = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(ns, "svg");
+      svg.setAttribute("class", "cw-icon");
+      svg.setAttribute("aria-hidden", "true");
+      const use = document.createElementNS(ns, "use");
+      use.setAttribute("href", `/assets/codewire/icons-v2.svg#icon-${id}`);
+      svg.append(use);
+      return svg;
+    };
     const save = content.querySelector("[data-workspace-network-save]");
     const summary = overview.querySelector("[data-workspace-network-summary]");
     const network = details.find((detail) => detail.dataset.workspaceDetail === "network");
@@ -893,6 +915,95 @@
     const resizeSlot = content.querySelector("[data-workspace-resize-slot]");
     let current = "";
     let embeddedResize = false;
+    let resizeAnim;
+
+    // Enhance Edit Sandbox overview into Create Sandbox parity: top pill strip
+    // for Resources & Privacy, plus full-bleed hairline-divided rows with icons.
+    const enhanceOverview = () => {
+      const resourcesBtn = opener("resources");
+      const privacyBtn = opener("privacy");
+      let bar = null;
+      if (resourcesBtn || privacyBtn) {
+        bar = element("div");
+        bar.dataset.launchBar = "";
+        overview.prepend(bar);
+      }
+      if (resourcesBtn && bar) {
+        const label = resourcesBtn.querySelector(".cw-sandbox-section-name")?.textContent?.trim() || copy.resources;
+        const summaryEl = resourcesBtn.querySelector("[data-workspace-resources-summary]") || element("span");
+        summaryEl.className = "";
+        resourcesBtn.className = "cw-button cw-button--outline cw-button--pill cw-button--small";
+        resourcesBtn.dataset.title = label;
+        resourcesBtn.title = label;
+        resourcesBtn.replaceChildren(makeIcon("cpu"), summaryEl);
+        bar.append(resourcesBtn);
+      }
+      if (privacyBtn && bar) {
+        const label = privacyBtn.querySelector(".cw-sandbox-section-name")?.textContent?.trim() || "Privacy";
+        const privacyDetail = details.find((detail) => detail.dataset.workspaceDetail === "privacy");
+        const isOrg = privacyDetail
+          ? privacyDetail.querySelector('[name="visibility"]:checked')?.value === "organization"
+          : (privacyBtn.textContent || "").toLowerCase().includes("organization");
+        const iconSvg = makeIcon(isOrg ? "eye" : "eye-off");
+        iconSvg.querySelector("use")?.setAttribute("data-workspace-privacy-icon", "");
+        const textEl = privacyBtn.querySelector("[data-workspace-privacy-text]") || element("span");
+        textEl.setAttribute("data-workspace-privacy-text", "");
+        textEl.textContent = isOrg ? copy.organization : copy.private;
+        privacyBtn.className = "cw-button cw-button--outline cw-button--pill cw-button--small";
+        privacyBtn.dataset.title = label;
+        privacyBtn.title = label;
+        privacyBtn.replaceChildren(iconSvg, textEl);
+        bar.append(privacyBtn);
+      }
+      const listButtons = [...overview.querySelectorAll(":scope > [data-workspace-detail-open]")];
+      if (listButtons.length) {
+        const list = element("div");
+        list.dataset.workspaceSettingsList = "";
+        const glyphs = {
+          sources: "key",
+          network: "network",
+          mesh: "mesh",
+          ports: "plug",
+          tailscale: "tailscale",
+          "inbound-channels": "chat",
+          "identity-groups": "shield",
+        };
+        const connectivityKeys = new Set(["network", "mesh", "ports", "tailscale", "inbound-channels"]);
+        const hasContextAboveConnectivity = Boolean(bar || opener("sources"));
+        let insertedConnectivity = false;
+        let insertedAccess = false;
+        for (const button of listButtons) {
+          const key = button.dataset.workspaceDetailOpen || "";
+          if (hasContextAboveConnectivity && !insertedConnectivity && connectivityKeys.has(key)) {
+            list.append(element("h3", "cw-label", copy.connectivity));
+            insertedConnectivity = true;
+          }
+          if (hasContextAboveConnectivity && !insertedAccess && key === "identity-groups") {
+            list.append(element("h3", "cw-label", copy.access));
+            insertedAccess = true;
+          }
+          if (glyphs[key]) button.prepend(makeIcon(glyphs[key]));
+          if (!button.querySelector(".cw-sandbox-section-chevron")) {
+            const chev = makeIcon("chevron-right");
+            chev.classList.add("cw-sandbox-section-chevron");
+            button.append(chev);
+          }
+          list.append(button);
+        }
+        overview.append(list);
+      }
+    };
+    enhanceOverview();
+
+    // Match Create Sandbox's Credentials & secrets subpage: radio Profile list
+    // driving the native <select> as the single form submission path.
+    if (sources) {
+      const profile = sources.querySelector('select[name="credential_profile"]');
+      if (profile && !profile.hidden) {
+        profile.after(optionList(profile, "profile_choice"));
+        profile.closest(".cw-credential-panel")?.querySelector("h3")?.replaceChildren(copy.profile);
+      }
+    }
 
     const attachResize = () => {
       if (embeddedResize || !resizeDialog || !resizeSlot) return;
@@ -917,7 +1028,10 @@
       resizeDialog.dispatchEvent(new Event("codewire:resize-embed-close"));
     };
 
-    const show = (key) => {
+    const show = (key, { animate = true } = {}) => {
+      const shouldAnimate = animate && dialog?.open && key !== current && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+      resizeAnim?.cancel();
+      const before = shouldAnimate ? dialog.getBoundingClientRect().height : 0;
       if (current === "resources" && key !== "resources") detachResize();
       current = key;
       overview.hidden = Boolean(key);
@@ -929,12 +1043,19 @@
         const activeDetail = key ? details.find((detail) => detail.dataset.workspaceDetail === key) : null;
         const fallbackTitle = headerTitle.dataset.defaultTitle || defaultTitle;
         headerTitle.textContent = key
-          ? activeOpener?.querySelector(".cw-sandbox-section-name")?.textContent?.trim()
+          ? activeOpener?.dataset.title
+            || activeOpener?.querySelector(".cw-sandbox-section-name")?.textContent?.trim()
             || activeDetail?.querySelector("h3")?.textContent?.trim()
             || fallbackTitle
           : fallbackTitle;
       }
       content.scrollTop = 0;
+      if (shouldAnimate && before) {
+        const after = dialog.getBoundingClientRect().height;
+        if (after && before !== after) {
+          resizeAnim = dialog.animate([{ height: `${before}px` }, { height: `${after}px` }], { duration: 160, easing: "ease-out" });
+        }
+      }
     };
 
     const goBack = () => {
@@ -956,17 +1077,23 @@
       if (content.dataset.workspaceInitialDetail) content.dataset.workspaceInitialDetail = "";
       if (dialog?.dataset.pendingWorkspaceDetail) delete dialog.dataset.pendingWorkspaceDetail;
       if (pendingDetail && details.some((detail) => detail.dataset.workspaceDetail === pendingDetail)) {
-        show(pendingDetail);
+        show(pendingDetail, { animate: false });
         (headerTitle || details.find((detail) => detail.dataset.workspaceDetail === pendingDetail)?.querySelector("h3"))?.focus({ preventScroll: true });
       } else {
-        show("");
+        show("", { animate: false });
       }
     };
 
     if (dialogState) {
       dialogState.onBack = () => { if (overview.isConnected) goBack(); };
       dialogState.onOpen = applyPending;
-      dialogState.onClose = () => { if (overview.isConnected) show(""); };
+      dialogState.onClose = () => { if (overview.isConnected) show("", { animate: false }); };
+      dialogState.onEscape = (event) => {
+        if (!overview.isConnected || !current || dialog?.querySelector(":popover-open")) return;
+        event.stopPropagation();
+        event.preventDefault();
+        goBack();
+      };
       dialogState.onBeforeSwap = (event) => {
         if (event.target === content) detachResize();
       };
@@ -1088,7 +1215,7 @@
       const icon = overview.querySelector("[data-workspace-privacy-icon]");
       const text = overview.querySelector("[data-workspace-privacy-text]");
       if (icon) setSpriteIcon(icon, isOrg ? "icon-eye" : "icon-eye-off");
-      if (text) text.textContent = isOrg ? `Organization · ${orgName}` : "Private · Only you";
+      if (text) text.textContent = isOrg ? copy.organization : copy.private;
       const warning = privacy.querySelector("[data-workspace-privacy-warning]");
       const helper = privacy.querySelector("[data-workspace-privacy-helper]");
       const members = privacy.querySelector("[data-workspace-privacy-members]");
@@ -1132,7 +1259,7 @@
 
     const headerTitle = dialog.querySelector("[data-workspace-settings-title]");
     const headerBack = dialog.querySelector("[data-workspace-back]");
-    const baseTitle = name ? `Edit ${name}` : "Edit Sandbox";
+    const baseTitle = name ? `Edit ${name}` : "Edit Machine";
     if (headerTitle) {
       headerTitle.dataset.defaultTitle = baseTitle;
       headerTitle.textContent = detail === "ports" ? "Ports" : baseTitle;

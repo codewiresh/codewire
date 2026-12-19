@@ -545,8 +545,8 @@ test("embedded Resize in Edit Sandbox routes header Back from Review to Choose a
     dialog.innerHTML = `
       <header class="cw-dialog-header">
         <button class="cw-icon-button" type="button" hidden data-workspace-back aria-label="Back to Sandbox settings"></button>
-        <h2 data-workspace-settings-title>Edit Sandbox</h2>
-        <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close Edit Sandbox"></button>
+        <h2 data-workspace-settings-title>Edit Machine</h2>
+        <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close Edit Machine"></button>
       </header>
       <div class="cw-dialog-body cw-sandbox-inline" id="sandbox-settings-content">
         <div class="cw-sandbox-overview" data-workspace-settings-overview>
@@ -591,7 +591,7 @@ test("embedded Resize in Edit Sandbox routes header Back from Review to Choose a
 
   // Second Back click returns to Edit Sandbox overview and restores Resize nodes to #sandbox-resize.
   await editDialog.locator("[data-workspace-back]").click();
-  await expect(editDialog.locator("[data-workspace-settings-title]")).toHaveText("Edit Sandbox");
+  await expect(editDialog.locator("[data-workspace-settings-title]")).toHaveText("Edit Machine");
   await expect(page.locator("#sandbox-resize [data-resize-content]")).toHaveCount(1);
 
   // Re-open Resources and simulate repeated HTMX swaps: detach runs once per swap with no listener leak.

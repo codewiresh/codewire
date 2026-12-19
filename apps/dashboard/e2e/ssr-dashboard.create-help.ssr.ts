@@ -125,7 +125,7 @@ test("locked Create Sandbox renders only the lock icon and explanation with zero
 
   const card = page.locator("#environment-create-card");
   await expect(card).toBeVisible();
-  await expect(card.getByRole("heading", { level: 2, name: "Create Sandbox", exact: true })).toBeVisible();
+  await expect(card.getByRole("heading", { level: 2, name: "Create Machine", exact: true })).toBeVisible();
 
   const locked = card.locator(".cw-create-locked");
   await expect(locked).toBeVisible();
@@ -195,7 +195,7 @@ test("workspace image choices open as a listbox, filter, and pick by keyboard or
   await expect(choices).toBeVisible();
   await image.press("Escape");
   await expect(choices).toBeHidden();
-  await expect(page.getByRole("heading", { name: "Create Sandbox", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Create Machine", exact: true })).toBeVisible();
 
   await image.click();
   await choices.getByRole("option").filter({ hasText: "Node 22" }).click();
@@ -220,7 +220,7 @@ test("Create Sandbox preview restores manual settings when a preset is cleared",
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
   await page.goto(`${origin}/reference/fixtures/sandbox-preview.html#sandbox`);
-  const modal = page.getByRole("dialog", { name: "Create Sandbox", exact: true });
+  const modal = page.getByRole("dialog", { name: "Create Machine", exact: true });
   await expect(modal).toBeInViewport();
   await expect(modal.getByRole("textbox", { name: "Name", exact: true })).toHaveValue(/^[a-z]+-[a-z]+$/);
   const preset = modal.getByLabel("Preset", { exact: true });
@@ -235,7 +235,7 @@ test("Create Sandbox preview restores manual settings when a preset is cleared",
   const network = modal.getByRole("button", { name: /^Network policy/ });
   await network.click();
   await expect(page.getByRole("heading", { name: "Network policy", exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Create Sandbox", exact: true })).toBeHidden();
+  await expect(page.getByRole("button", { name: "Create Machine", exact: true })).toBeHidden();
   await page.getByRole("radio", { name: "locked", exact: true }).check();
   await page.getByRole("button", { name: "Back to Sandbox settings" }).click();
   await expect(network).toContainText("locked");
@@ -246,7 +246,7 @@ test("Sandbox workspace preview edits ports, network policy, and credential sour
   test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
   await page.goto(`${origin}/reference/fixtures/edit-sandbox-sources-preview.html`);
   await page.getByRole("button", { name: "Edit", exact: true }).click();
-  const editor = page.getByRole("dialog", { name: "Edit Sandbox", exact: true });
+  const editor = page.getByRole("dialog", { name: "Edit Machine", exact: true });
   await expect(editor).toBeInViewport();
   await editor.getByLabel("Internal port", { exact: true }).fill("8080");
   await editor.getByRole("button", { name: /^Network policy/ }).click();

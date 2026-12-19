@@ -29,6 +29,7 @@ mod hosts;
 mod identity_audit;
 mod invitations;
 mod live_events;
+pub(crate) mod mesh_messages;
 mod mesh_networks;
 mod my_invitations;
 pub(crate) mod network_policies;
@@ -889,6 +890,10 @@ fn organization_resource_routes() -> Router<AppState> {
             "/a/{artifact_id}/{version}/send",
             post(artifacts::send_action).layer(DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/a/{artifact_id}/delete",
+            post(artifacts::delete_action).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/{slug}/artifacts", get(slash_redirect))
         .route("/{slug}/artifacts/", get(artifacts::list_page))
         .route("/{slug}/tailscale", get(slash_redirect))
@@ -905,6 +910,20 @@ fn organization_resource_routes() -> Router<AppState> {
         .route("/{slug}/hosts/", get(hosts::page))
         .route("/{slug}/networks", get(slash_redirect))
         .route("/{slug}/networks/", get(mesh_networks::list_page))
+        .route("/{slug}/messages", get(slash_redirect))
+        .route("/{slug}/messages/", get(mesh_messages::page))
+        .route(
+            "/{slug}/_fragments/mesh-messages",
+            get(mesh_messages::fragment),
+        )
+        .route(
+            "/{slug}/messages/_actions/send",
+            post(mesh_messages::send_action).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/{slug}/messages/_actions/ack",
+            post(mesh_messages::ack_action).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/{slug}/networks/_actions/policy",
             post(mesh_networks::register_policy).layer(DefaultBodyLimit::max(4096)),

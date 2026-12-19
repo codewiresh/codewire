@@ -350,6 +350,10 @@ class SandboxRow:
     # Fixture-only hooks used by sidebar-sessions.html.
     expanded_override: bool | None = None
     sessions_seed: list[dict[str, Any]] | None = None
+    mesh_network: str = ""
+
+    def mesh_network_name(self) -> str:
+        return self.mesh_network
 
     def __post_init__(self) -> None:
         if self.can_start is None:
@@ -421,8 +425,8 @@ class SidebarFixtureSpec:
     sandbox_rail_available: bool = True
     sandboxes: list[SandboxRow] = field(default_factory=list)
     is_admin: bool = False
-    selected_organization_automations: bool = False
-    selected_organization_artifacts: bool = False
+    selected_organization_automations: bool = True
+    selected_organization_artifacts: bool = True
     updates_enabled: bool = True
     updates_active: bool = False
     user_name: str = "Example user"
@@ -434,12 +438,19 @@ class SidebarFixtureSpec:
     create_sandbox_href: str = "create-sandbox-repository-picker.html"
     snapshots_href: str = "snapshots.html"
     hosts_href: str = "hosts.html"
-    automations_href: str = "#automations"
+    automations_href: str = "automations.html"
+    messages_href: str = "mesh-messages.html"
+    networks_href: str = "mesh-networks.html"
+    artifacts_href: str = "organization-artifacts.html"
     get_started_href: str = "#docs-getting-started"
     updates_href: str = "dashboard-updates.html"
     docs_href: str = "#docs"
     settings_url: str = "settings-account.html"
     demo_rail_list: bool = False
+
+    def sidebar_mesh_networks(self) -> list[str]:
+        nets = sorted({sb.mesh_network_name() for sb in self.sandboxes if sb.mesh_network_name()})
+        return nets
 
     @property
     def has_organizations(self) -> bool:
@@ -576,8 +587,9 @@ def _sidebar_sessions_sandboxes() -> list[SandboxRow]:
             name="codewire-core",
             state="running",
             visibility="private",
-            href="#codewire-core",
+            href="sidebar-sessions.html",
             expanded_override=True,
+            mesh_network="dev-mesh",
             sessions_seed=[
                 {
                     "id": "session-00000000-0000-0000-0000-000000000101",
@@ -618,6 +630,7 @@ def _sidebar_sessions_sandboxes() -> list[SandboxRow]:
             visibility="private",
             href="#quiet-mesa",
             expanded_override=False,
+            mesh_network="dev-mesh",
             sessions_seed=[
                 {
                     "id": "session-00000000-0000-0000-0000-000000000201",
@@ -635,6 +648,7 @@ def _sidebar_sessions_sandboxes() -> list[SandboxRow]:
             visibility="private",
             suspended=True,
             href="#amber-loop",
+            mesh_network="byom-lab",
         ),
         SandboxRow(
             id="00000000-0000-0000-0000-000000000004",
@@ -642,6 +656,7 @@ def _sidebar_sessions_sandboxes() -> list[SandboxRow]:
             state="stopped",
             visibility="private",
             href="#dry-harbor",
+            mesh_network="byom-lab",
         ),
     ]
 
@@ -689,6 +704,38 @@ FIXTURE_SIDEBAR_SPECS: dict[str, SidebarFixtureSpec] = {
         ],
         updates_active=True,
         user_name="Ada Lovelace",
+    ),
+    "mesh-messages.html": SidebarFixtureSpec(
+        organizations=_personal_org(),
+        selected_organization_name="Personal",
+        selected_organization_slug="personal",
+        selected_organization_url="sandboxes.html",
+        sandboxes=_sidebar_sessions_sandboxes(),
+        user_name="noel",
+    ),
+    "mesh-network-detail.html": SidebarFixtureSpec(
+        organizations=_personal_org(),
+        selected_organization_name="Personal",
+        selected_organization_slug="personal",
+        selected_organization_url="sandboxes.html",
+        sandboxes=_sidebar_sessions_sandboxes(),
+        user_name="noel",
+    ),
+    "mesh-networks.html": SidebarFixtureSpec(
+        organizations=_personal_org(),
+        selected_organization_name="Personal",
+        selected_organization_slug="personal",
+        selected_organization_url="sandboxes.html",
+        sandboxes=_sidebar_sessions_sandboxes(),
+        user_name="noel",
+    ),
+    "organization-artifacts.html": SidebarFixtureSpec(
+        organizations=_personal_org(),
+        selected_organization_name="Personal",
+        selected_organization_slug="personal",
+        selected_organization_url="sandboxes.html",
+        sandboxes=_sidebar_sessions_sandboxes(),
+        user_name="noel",
     ),
     "sandbox-journey.html": _example_org_inventory(slug="personal"),
     "sandbox-metrics.html": _example_org_inventory(
@@ -809,8 +856,13 @@ def _adapt_rendered_sidebar_for_fixture(rendered: str, spec: SidebarFixtureSpec)
         f'<a class="cw-brand cw-console-brand" href="{html_escape(spec.brand_href, quote=True)}">',
     )
 
-    # 3. Create Sandbox button -> static fixture page without backend drawer trigger.
+    # 3. Create Machine button -> static fixture page without backend drawer trigger.
     prod_create_href = f"{spec.selected_organization_url}new/"
+    create_label = html_escape(spec.i18n.t("nav.create_sandbox"), quote=True)
+    out = out.replace(
+        f'href="{html_escape(prod_create_href, quote=True)}" aria-label="{create_label}" data-drawer-trigger',
+        f'href="{html_escape(spec.create_sandbox_href, quote=True)}" aria-label="{create_label}"',
+    )
     out = out.replace(
         f'href="{html_escape(prod_create_href, quote=True)}" data-drawer-trigger',
         f'href="{html_escape(spec.create_sandbox_href, quote=True)}"',
@@ -848,6 +900,18 @@ def _adapt_rendered_sidebar_for_fixture(rendered: str, spec: SidebarFixtureSpec)
         out = out.replace(
             f'href="/{slug_esc}/automations/"',
             f'href="{html_escape(spec.automations_href, quote=True)}"',
+        )
+        out = out.replace(
+            f'href="/{slug_esc}/messages/"',
+            f'href="{html_escape(spec.messages_href, quote=True)}"',
+        )
+        out = out.replace(
+            f'href="/{slug_esc}/networks/"',
+            f'href="{html_escape(spec.networks_href, quote=True)}"',
+        )
+        out = out.replace(
+            f'href="/{slug_esc}/artifacts/"',
+            f'href="{html_escape(spec.artifacts_href, quote=True)}"',
         )
         out = out.replace(
             f'href="/{slug_esc}/secrets/"',
@@ -903,7 +967,7 @@ def _adapt_rendered_sidebar_for_fixture(rendered: str, spec: SidebarFixtureSpec)
         if sandbox.expanded_override is not None:
             want = "true" if sandbox.expanded_override else "false"
             pattern = re.compile(
-                rf'(<li class="cw-rail-item" {re.escape(item_marker)}[^>]*? data-rail-expanded=")(?:true|false)(")'
+                rf'(<li class="cw-rail-item"[^>]*? {re.escape(item_marker)}[^>]*? data-rail-expanded=")(?:true|false)(")'
             )
             out, count = pattern.subn(rf"\g<1>{want}\g<2>", out, count=1)
             if count != 1:
@@ -913,7 +977,7 @@ def _adapt_rendered_sidebar_for_fixture(rendered: str, spec: SidebarFixtureSpec)
             if "'" in seed_json:
                 raise RuntimeError(f"sessions_seed for {sandbox.name!r} must not contain single quotes")
             pattern = re.compile(
-                rf'(<li class="cw-rail-item" {re.escape(item_marker)}[^>]*)(>)'
+                rf'(<li class="cw-rail-item"[^>]*? {re.escape(item_marker)}[^>]*)(>)'
             )
             out, count = pattern.subn(rf"\g<1> data-rail-sessions-seed='{seed_json}'\g<2>", out, count=1)
             if count != 1:

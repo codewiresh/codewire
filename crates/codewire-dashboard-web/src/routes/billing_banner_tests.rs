@@ -391,7 +391,7 @@ async fn create_choices_replace_create_with_billing_while_out_of_credit() {
         );
         assert!(
             html.contains(r#"<footer class="cw-drawer-footer" data-create-footer>"#)
-                && html.contains(r#"<button class="cw-button cw-button--accent cw-button--pill" type="submit"><span class="cw-submit-idle">Create Sandbox</span>"#),
+                && html.contains(r#"<button class="cw-button cw-button--accent cw-button--pill" type="submit"><span class="cw-submit-idle">Create Machine</span>"#),
             "{html}"
         );
     }

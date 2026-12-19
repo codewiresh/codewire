@@ -3,8 +3,8 @@
   <header class="cw-drawer-header">
     <div class="cw-create-title-row">
       {% if !account_locked %}<button class="cw-icon-button" type="button" hidden data-sandbox-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>{% endif %}
-      <h2 id="environment-create-title" tabindex="-1"{% if !account_locked %} data-sandbox-settings-title{% endif %}>Create Sandbox</h2>
-      <a class="cw-icon-button" href="{{ organization.environments_url }}" data-drawer-close aria-label="Close Create Sandbox"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></a>
+      <h2 id="environment-create-title" tabindex="-1"{% if !account_locked %} data-sandbox-settings-title{% endif %}>Create Machine</h2>
+      <a class="cw-icon-button" href="{{ organization.environments_url }}" data-drawer-close aria-label="Close Create Machine"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></a>
     </div>
   </header>
 
@@ -315,7 +315,7 @@
       <div class="cw-create-draft-tools" data-sandbox-primary><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-restore-create-draft hidden><span>Restore </span><span class="cw-sr-only">saved </span><span>draft</span></button><p class="cw-field-help" data-create-draft-status>{% if form.draft_restored %}Draft restored{% endif %}</p></div>
     </div>
 
-    <footer class="cw-drawer-footer" data-create-footer{% if form.credit_refusal.is_some() && !organization.can_admin %} hidden{% endif %}>{% if let Some(refusal) = form.credit_refusal %}{% if organization.can_admin && !refusal.top_up_charging %}<a class="cw-button cw-button--accent cw-button--pill" href="{{ organization.billing_url }}" data-create-draft-setup>{% if refusal.has_card %}Add credit{% else %}Add a card{% endif %}</a>{% endif %}{% else %}{% if organization.can_admin %}<button class="cw-button cw-button--outline cw-button--pill" type="button" hidden data-sandbox-preset-open>Save as preset</button>{% endif %}<button class="cw-button cw-button--accent cw-button--pill" type="submit"{% if form.options_loading %} disabled{% endif %}><span class="cw-submit-idle">Create Sandbox</span><span class="cw-submit-busy">Creating…</span></button>{% endif %}</footer>
+    <footer class="cw-drawer-footer" data-create-footer{% if form.credit_refusal.is_some() && !organization.can_admin %} hidden{% endif %}>{% if let Some(refusal) = form.credit_refusal %}{% if organization.can_admin && !refusal.top_up_charging %}<a class="cw-button cw-button--accent cw-button--pill" href="{{ organization.billing_url }}" data-create-draft-setup>{% if refusal.has_card %}Add credit{% else %}Add a card{% endif %}</a>{% endif %}{% else %}{% if organization.can_admin %}<button class="cw-button cw-button--outline cw-button--pill" type="button" hidden data-sandbox-preset-open>Save as preset</button>{% endif %}<button class="cw-button cw-button--accent cw-button--pill" type="submit"{% if form.options_loading %} disabled{% endif %}><span class="cw-submit-idle">Create Machine</span><span class="cw-submit-busy">Creating…</span></button>{% endif %}</footer>
     {% if organization.can_admin && form.credit_refusal.is_none() %}<footer class="cw-drawer-footer" hidden data-sandbox-save-footer>
           <button class="cw-button cw-button--accent cw-button--pill" type="submit" name="save_preset" value="true">Save preset</button>
     </footer>{% endif %}

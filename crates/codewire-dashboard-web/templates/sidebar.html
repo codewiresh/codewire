@@ -1,19 +1,12 @@
 <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation"{% if !view.account_id.is_empty() %} data-account-id="{{ view.account_id }}"{% endif %}>
   <header class="cw-console-brand-row">
-    <a class="cw-brand cw-console-brand" href="/dashboard/">
-      <img src="/assets/codewire/console-logo-v1.svg" alt="">
-      <span>codewire</span>
-    </a>
     <button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-sidebar"/></svg></button>
     <button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-sidebar"/></svg></button>
-  </header>
-
-  <div class="cw-console-org-switcher">
     <details class="cw-menu cw-org-switcher">
-      <summary class="cw-button cw-button--outline cw-button--pill">
+      <summary aria-label="Switch organization">
         <span class="cw-org-initial" aria-hidden="true">{{ view.selected_organization_initial() }}</span>
         <span class="cw-org-switcher-label">{% if view.has_selected_organization %}{{ view.selected_organization_name }}{% else if view.organization_navigation_unavailable %}Organizations unavailable{% else %}Choose organization{% endif %}</span>
-        <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-down"/></svg>
+        <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevrons-up-down"/></svg>
       </summary>
       <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu">
         <h2 class="cw-menu-heading">Organizations</h2>
@@ -25,26 +18,45 @@
         </ul>
       </section>
     </details>
-  </div>
+  </header>
 
   {% if view.has_selected_organization %}
+  <div class="cw-mesh-scope-wrap">
+    <details class="cw-menu cw-mesh-dropdown" data-rail-mesh-dropdown>
+      <summary aria-label="Filter by Mesh network">
+        <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-mesh"/></svg>
+        <span class="cw-mesh-dropdown-label" data-rail-mesh-label>All networks</span>
+        <svg class="cw-icon cw-chevron-sm" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-down"/></svg>
+      </summary>
+      <div class="cw-menu-panel cw-menu-panel--fill">
+        <button class="cw-menu-item" type="button" data-rail-mesh-filter="" aria-current="true"><span>All networks</span></button>
+        {% for net in view.sidebar_mesh_networks() %}
+        <button class="cw-menu-item" type="button" data-rail-mesh-filter="{{ net }}"><span>{{ net }}</span></button>
+        {% endfor %}
+        <hr class="cw-menu-separator">
+        <a class="cw-menu-item" href="/{{ view.selected_organization_slug }}/networks/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-mesh"/></svg><span>Manage networks</span></a>
+      </div>
+    </details>
+  </div>
+
   <section class="cw-console-sandboxes" aria-label="Sandboxes" data-rail-slug="{{ view.selected_organization_slug }}">
-    <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="{{ view.selected_organization_url }}new/" data-drawer-trigger><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>{{ view.i18n.t("nav.create_sandbox") }}</span></a>
-    <header class="cw-console-rail-heading">
-      <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-sort"/></svg></button>
-      <h2>{{ view.i18n.t("nav.sandboxes") }}</h2>
-      <button class="cw-icon-button cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention" title="Attention filter"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
-      <details class="cw-menu cw-rail-filter" data-rail-filter>
-        <summary class="cw-icon-button" aria-label="Filter by status"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-filter"/></svg></summary>
-        <div class="cw-menu-panel cw-menu-panel--end" role="group" aria-label="Show Sandboxes">
-          <button class="cw-menu-item" type="button" data-rail-filter-value="all" aria-pressed="true"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-check"/></svg><span>All</span></button>
-          <button class="cw-menu-item" type="button" data-rail-filter-value="running" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-check"/></svg><span>Running</span></button>
-          <button class="cw-menu-item" type="button" data-rail-filter-value="starting" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-check"/></svg><span>Starting</span></button>
-          <button class="cw-menu-item" type="button" data-rail-filter-value="stopped" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-check"/></svg><span>Stopped</span></button>
-          <button class="cw-menu-item" type="button" data-rail-filter-value="failed" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-check"/></svg><span>Failed</span></button>
-        </div>
-      </details>
-      <a class="cw-icon-button" href="{{ view.selected_organization_url }}" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-expand"/></svg></a>
+    <header class="cw-rail-action-bar">
+      <a class="cw-rail-create-link" href="{{ view.selected_organization_url }}new/" aria-label="{{ view.i18n.t("nav.create_sandbox") }}" data-drawer-trigger><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>{{ view.i18n.t("nav.create") }}</span></a>
+      <div class="cw-rail-tools">
+        <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-sort"/></svg></button>
+        <button class="cw-icon-button cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention" title="Attention filter"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+        <details class="cw-menu cw-rail-filter" data-rail-filter>
+          <summary class="cw-icon-button" aria-label="Filter by status"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-filter"/></svg></summary>
+          <div class="cw-menu-panel cw-menu-panel--end" role="group" aria-label="Show Sandboxes">
+            <button class="cw-menu-item" type="button" data-rail-filter-value="all" aria-pressed="true"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-check"/></svg><span>All</span></button>
+            <button class="cw-menu-item" type="button" data-rail-filter-value="running" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-check"/></svg><span>Running</span></button>
+            <button class="cw-menu-item" type="button" data-rail-filter-value="starting" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-check"/></svg><span>Starting</span></button>
+            <button class="cw-menu-item" type="button" data-rail-filter-value="stopped" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-check"/></svg><span>Stopped</span></button>
+            <button class="cw-menu-item" type="button" data-rail-filter-value="failed" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-check"/></svg><span>Failed</span></button>
+          </div>
+        </details>
+        <a class="cw-icon-button" href="{{ view.selected_organization_url }}" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-expand"/></svg></a>
+      </div>
     </header>
     <div class="cw-console-rail" hx-get="/{{ view.selected_organization_slug }}/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-ext="cw-morph" hx-swap="morph:innerHTML" data-sandbox-rail data-rail-loading="{{ view.sandbox_rail_loading }}">
       {% include "sandbox-rail.html" %}
@@ -58,16 +70,16 @@
   <section class="cw-console-empty-org" aria-label="Sandboxes"><h2 class="cw-sr-only">Sandboxes</h2><p>Create an organization to start a Sandbox.</p><a href="{{ view.new_organization_url }}">New organization</a></section>
   {% endif %}
 
-  <ul class="cw-console-get-started">
-    {% if !view.selected_organization_slug.is_empty() %}<li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/snapshots/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-box"/></svg><span>{{ view.i18n.t("nav.snapshots") }}</span></a></li>{% endif %}
-    {% if !view.selected_organization_slug.is_empty() %}<li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/hosts/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-monitor"/></svg><span>{{ view.i18n.t("nav.hosts") }}</span></a></li>{% endif %}
-    {% if !view.selected_organization_slug.is_empty() %}<li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/networks/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-mesh"/></svg><span>{{ view.i18n.t("nav.mesh_networks") }}</span></a></li>{% endif %}
-    {% if view.selected_organization_automations && !view.selected_organization_slug.is_empty() %}<li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/automations/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-calendar"/></svg><span>{{ view.i18n.t("nav.automations") }}</span></a></li>{% endif %}
-    {% if view.selected_organization_artifacts && !view.selected_organization_slug.is_empty() %}<li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/artifacts/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-book"/></svg><span>Artifacts</span></a></li>{% endif %}
-    <li><a class="cw-nav-link" href="/docs/quickstart"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-play-circle"/></svg><span>{{ view.i18n.t("common.get_started") }}</span></a></li>
-    {% if view.updates_enabled %}<li><a class="cw-nav-link" href="/updates"{% if view.updates_active %} aria-current="page"{% endif %}><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-spark"/></svg><span>{{ view.i18n.t("nav.updates") }}</span></a></li>{% endif %}
-    <li><a class="cw-nav-link" href="/docs"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-book"/></svg><span>{{ view.i18n.t("nav.docs") }}</span></a></li>
-  </ul>
+  {% if !view.selected_organization_slug.is_empty() %}
+  <div class="cw-sidebar-dock" role="toolbar" aria-label="Workspace sections">
+    <a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/messages/" aria-label="{{ view.i18n.t("nav.messages") }}" title="{{ view.i18n.t("nav.messages") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chat"/></svg></a>
+    <a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/networks/" aria-label="{{ view.i18n.t("nav.mesh_networks") }}" title="{{ view.i18n.t("nav.mesh_networks") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-mesh"/></svg></a>
+    {% if view.selected_organization_automations %}<a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/automations/" aria-label="{{ view.i18n.t("nav.automations") }}" title="{{ view.i18n.t("nav.automations") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-spark"/></svg></a>{% endif %}
+    {% if view.selected_organization_artifacts %}<a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/artifacts/" aria-label="Artifacts" title="Artifacts"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-layers"/></svg></a>{% endif %}
+    <a class="cw-dock-btn" href="{{ view.settings_url }}" data-settings-modal-trigger aria-label="{{ view.i18n.t("nav.settings") }}" title="{{ view.i18n.t("nav.settings") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-settings"/></svg></a>
+  </div>
+  {% endif %}
+
   <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
     <a class="cw-mobile-dock-item" href="{{ view.settings_url }}" data-settings-modal-trigger aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-settings"/></svg></a>
     <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-search"/></svg></button>
@@ -79,10 +91,19 @@
       <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">{{ view.user_initial() }}</span><span class="cw-account-name">{{ view.user_name }}</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevrons-up-down"/></svg></summary>
       <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
         <p class="cw-user-menu-identity">{{ view.user_name }}</p>
-        <a class="cw-menu-item" href="{{ view.settings_url }}" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-settings"/></svg><span>{{ view.i18n.t("nav.settings") }}</span></a>
+        <button class="cw-menu-item" type="button" data-quick-search-open><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-search"/></svg><span>Search</span><span class="cw-menu-meta">⌘K</span></button>
+        <a class="cw-menu-item" href="{{ view.settings_url }}" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-settings"/></svg><span>{{ view.i18n.t("nav.settings") }}</span><span class="cw-menu-meta">⌘,</span></a>
+        {% if !view.selected_organization_slug.is_empty() %}
+        <a class="cw-menu-item" href="/{{ view.selected_organization_slug }}/hosts/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-monitor"/></svg><span>{{ view.i18n.t("nav.hosts") }}</span></a>
+        <a class="cw-menu-item" href="/{{ view.selected_organization_slug }}/snapshots/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-box"/></svg><span>{{ view.i18n.t("nav.snapshots") }}</span></a>
+        {% endif %}
         {% if view.is_admin %}<a class="cw-menu-item" href="/admin/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-shield"/></svg><span>{{ view.i18n.t("common.admin") }}</span></a>{% endif %}
         <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-moon"/></svg><span>{{ view.i18n.t("common.theme") }}</span><span class="cw-menu-meta" data-theme-value>{{ view.i18n.t("common.theme.system") }}</span></button>
         <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="{{ view.csrf_token }}"><input type="hidden" name="locale" value="{{ view.i18n.next_locale_code() }}"><input type="hidden" name="return_to" value="/dashboard/"><button class="cw-menu-item" type="submit" data-locale-switch><span>{{ view.i18n.t("common.language") }}</span><span class="cw-menu-meta">{{ view.i18n.native_name() }}</span></button></form>
+        <hr class="cw-menu-separator">
+        <a class="cw-menu-item" href="/docs/quickstart"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-play-circle"/></svg><span>{{ view.i18n.t("common.get_started") }}</span></a>
+        {% if view.updates_enabled %}<a class="cw-menu-item" href="/updates"{% if view.updates_active %} aria-current="page"{% endif %}><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-spark"/></svg><span>{{ view.i18n.t("nav.updates") }}</span></a>{% endif %}
+        <a class="cw-menu-item" href="/docs"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-book"/></svg><span>{{ view.i18n.t("nav.docs") }}</span></a>
         <hr class="cw-menu-separator">
         <form method="post" action="/settings/_actions/sign-out" data-sign-out><input type="hidden" name="_csrf" value="{{ view.csrf_token }}"><button class="cw-menu-item" type="submit"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-log-out"/></svg><span>{{ view.i18n.t("common.sign_out") }}</span></button></form>
       </div>
@@ -98,6 +119,8 @@
         {% if view.has_selected_organization %}
         <li><a href="{{ view.selected_organization_url }}" data-search-item data-search-text="sandboxes environments all">All Sandboxes</a></li>
         <li><a href="/{{ view.selected_organization_slug }}/snapshots/" data-search-item data-search-text="snapshots disks restore fork">Snapshots</a></li>
+        <li><a href="/{{ view.selected_organization_slug }}/hosts/" data-search-item data-search-text="hosts nodes byom">Hosts</a></li>
+        <li><a href="/{{ view.selected_organization_slug }}/messages/" data-search-item data-search-text="messages inbox mesh agent orbit chat">Messages</a></li>
         <li><a href="/{{ view.selected_organization_slug }}/networks/" data-search-item data-search-text="mesh networks agent peers policy">Mesh Networks</a></li>
         {% if view.selected_organization_automations %}<li><a href="/{{ view.selected_organization_slug }}/automations/" data-search-item data-search-text="automations schedules">Automations</a></li>{% endif %}
         {% if view.selected_organization_artifacts %}<li><a href="/{{ view.selected_organization_slug }}/artifacts/" data-search-item data-search-text="artifacts reports files publish">Artifacts</a></li>{% endif %}

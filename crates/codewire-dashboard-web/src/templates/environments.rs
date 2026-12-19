@@ -107,6 +107,25 @@ pub(crate) struct MeshNetworkDetailTemplate<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "mesh-messages.html")]
+pub(crate) struct MeshMessagesTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) inbox: crate::routes::mesh_messages::MeshMessagesView,
+    pub(crate) notice: String,
+    pub(crate) error: String,
+    pub(crate) csrf_token: String,
+}
+
+#[derive(Template)]
+#[template(path = "mesh-messages-feed.html")]
+pub(crate) struct MeshMessagesFeedTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) inbox: crate::routes::mesh_messages::MeshMessagesView,
+    pub(crate) csrf_token: String,
+}
+
+#[derive(Template)]
 #[template(path = "snapshots.html")]
 pub(crate) struct SnapshotsTemplate<'a> {
     pub(crate) view: &'a DashboardView,

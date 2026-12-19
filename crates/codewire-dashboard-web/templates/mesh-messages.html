@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="{{ view.i18n.lang() }}">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
+    <title>{{ view.i18n.t1("messages.page_title", "org", organization.name) }}</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/messages-v1.css">
+    <script src="/assets/codewire/htmx-2.0.10.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" defer></script>
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
+    <script src="/assets/codewire/messages-orbit-v1.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="mesh-messages">
+    {% include "billing-banner-slot.html" %}
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="{{ view.sidebar_collapsed }}">
+      <aside class="cw-sidebar-slot">{% include "sidebar.html" %}</aside>
+      <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-menu"/></svg></button><a class="cw-brand" href="/dashboard/"><img src="/assets/codewire/console-logo-v1.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+      <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+      <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
+      <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "messages" %}{% include "console-header.html" %}
+        <div class="cw-main-inner">
+          <div class="cw-messages-page" data-messages-page>
+            <h1 class="cw-sr-only">{{ view.i18n.t("nav.messages") }}</h1>
+
+            {% if !notice.is_empty() %}
+            <div class="cw-alert cw-alert--success" role="status">{{ notice }}</div>
+            {% endif %}
+            {% if !error.is_empty() %}
+            <div class="cw-alert cw-alert--error" role="alert">{{ error }}</div>
+            {% endif %}
+
+            <header class="cw-messages-bar">
+              <nav aria-label="Message filters">
+                <ul class="cw-messages-tabs">
+                  <li>
+                    <a class="cw-messages-tab" href="{{ inbox.tab_url(organization.slug, "attention") }}"{% if inbox.active_tab == "attention" %} aria-current="page"{% endif %}>
+                      <span>Attention</span>
+                      {% if inbox.attention_count > 0 %}<span class="cw-messages-tab-count cw-messages-tab-count--attention">{{ inbox.attention_count }}</span>{% endif %}
+                    </a>
+                  </li>
+                  <li>
+                    <a class="cw-messages-tab" href="{{ inbox.tab_url(organization.slug, "unread") }}"{% if inbox.active_tab == "unread" %} aria-current="page"{% endif %}>
+                      <span>Unread</span>
+                      {% if inbox.unread_count > 0 %}<span class="cw-messages-tab-count">{{ inbox.unread_count }}</span>{% endif %}
+                    </a>
+                  </li>
+                  <li>
+                    <a class="cw-messages-tab" href="{{ inbox.tab_url(organization.slug, "all") }}"{% if inbox.active_tab == "all" %} aria-current="page"{% endif %}>
+                      <span>All</span>
+                      {% if inbox.all_count > 0 %}<span class="cw-messages-tab-count">{{ inbox.all_count }}</span>{% endif %}
+                    </a>
+                  </li>
+                  <li>
+                    <a class="cw-messages-tab" href="{{ inbox.tab_url(organization.slug, "sent") }}"{% if inbox.active_tab == "sent" %} aria-current="page"{% endif %}>
+                      <span>Sent</span>
+                      {% if inbox.sent_count > 0 %}<span class="cw-messages-tab-count">{{ inbox.sent_count }}</span>{% endif %}
+                    </a>
+                  </li>
+                </ul>
+              </nav>
+
+              <div class="cw-messages-controls">
+                {% if inbox.networks.len() > 1 %}
+                <form class="cw-messages-network-form" method="get" action="/{{ organization.slug }}/messages/">
+                  <input type="hidden" name="tab" value="{{ inbox.active_tab }}">
+                  {% if inbox.show_orbit %}<input type="hidden" name="view" value="orbit">{% endif %}
+                  <label class="cw-sr-only" for="mesh-network-filter">Filter by Mesh network</label>
+                  <select id="mesh-network-filter" class="cw-select cw-select--small" name="network" data-auto-submit>
+                    <option value=""{% if inbox.active_network.is_empty() %} selected{% endif %}>All networks</option>
+                    {% for net in inbox.networks %}
+                    <option value="{{ net.network_id }}"{% if inbox.active_network == net.network_id %} selected{% endif %}>{{ net.network_id }}</option>
+                    {% endfor %}
+                  </select>
+                </form>
+                {% endif %}
+
+                {% if inbox.has_unread() %}
+                <form class="cw-messages-ack-all" method="post" action="/{{ organization.slug }}/messages/_actions/ack">
+                  <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                  <input type="hidden" name="ack_all" value="1">
+                  <input type="hidden" name="tab" value="{{ inbox.active_tab }}">
+                  <input type="hidden" name="filter_network" value="{{ inbox.active_network }}">
+                  {% if inbox.show_orbit %}<input type="hidden" name="view" value="orbit">{% endif %}
+                  <button class="cw-button cw-button--ghost cw-button--small cw-button--pill" type="submit">Mark all read</button>
+                </form>
+                {% endif %}
+
+                <button class="cw-button cw-button--ghost cw-button--small cw-button--pill cw-messages-view-toggle" type="button" data-messages-view-toggle aria-pressed="{% if inbox.show_orbit %}true{% else %}false{% endif %}">
+                  <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-orbit"/></svg>
+                  <span>Orbit</span>
+                </button>
+              </div>
+            </header>
+
+            <div class="cw-messages-feed-shell" data-messages-feed-shell{% if inbox.show_orbit %} hidden{% endif %}>
+              <div data-mesh-messages-region data-org-id="{{ organization.id }}" hx-get="{{ inbox.fragment_url(organization.slug) }}" hx-trigger="mesh-messages-refresh" hx-ext="cw-morph" hx-swap="morph:innerHTML">
+                {% include "mesh-messages-feed.html" %}
+              </div>
+            </div>
+
+            <section class="cw-orbit-stage" data-orbit-stage aria-label="Agent Mesh Orbit"{% if !inbox.show_orbit %} hidden{% endif %}>
+              <canvas class="cw-orbit-canvas" data-orbit-canvas data-orbit-data="{{ inbox.orbit_json }}" aria-label="Live peer communication orbit"></canvas>
+              <div class="cw-orbit-legend">
+                <span>Peers pulled inward by unread and blocked activity</span>
+                <span>{{ inbox.peers.len() }} peers</span>
+              </div>
+              {% if !inbox.peers.is_empty() %}
+              <ul class="cw-orbit-peer-list">
+                {% for peer in inbox.peers %}
+                <li class="cw-orbit-peer-row">
+                  <span class="cw-orbit-peer-name">{{ peer.node_name }}</span>
+                  <span class="cw-orbit-peer-meta">{{ peer.network_id }} · {% if peer.online %}Online{% else %}Offline{% endif %}{% if peer.unread_count > 0 %} · {{ peer.unread_count }} unread{% endif %}</span>
+                </li>
+                {% endfor %}
+              </ul>
+              {% endif %}
+            </section>
+
+            {% if !inbox.peers.is_empty() %}
+            <div class="cw-messages-compose-wrap">
+              <form class="cw-messages-compose" method="post" action="/{{ organization.slug }}/messages/_actions/send">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                <input type="hidden" name="tab" value="{{ inbox.active_tab }}">
+                <input type="hidden" name="filter_network" value="{{ inbox.active_network }}">
+                {% if inbox.show_orbit %}<input type="hidden" name="view" value="orbit">{% endif %}
+                <label class="cw-sr-only" for="mesh-compose-peer">Recipient peer</label>
+                <select id="mesh-compose-peer" class="cw-select cw-select--small cw-messages-compose-peer" name="target_peer" required>
+                  {% for peer in inbox.peers %}
+                  <option value="{{ peer.network_id }}|{{ peer.node_name }}">{{ peer.node_name }}{% if inbox.networks.len() > 1 %} · {{ peer.network_id }}{% endif %}</option>
+                  {% endfor %}
+                </select>
+                <label class="cw-sr-only" for="mesh-compose-text">Message text</label>
+                <input id="mesh-compose-text" class="cw-messages-compose-input" type="text" name="text" placeholder="Message a peer on the mesh..." autocomplete="off" required maxlength="16000">
+                <button class="cw-button cw-button--accent cw-button--small cw-button--pill" type="submit">Send</button>
+              </form>
+            </div>
+            {% endif %}
+          </div>
+        </div>
+      </main>
+    </div>
+  </body>
+</html>

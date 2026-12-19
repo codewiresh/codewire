@@ -449,7 +449,7 @@ test("Members draws no content boxes and truncates long email addresses without 
 test("settings modal opens via global shortcut, uses secondary screens, and avoids all-caps headers", async ({ page }) => {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
-  await page.route("**/settings/**", async (route) => {
+  await page.route("**/{settings/**,settings-account.html}", async (route) => {
     const res = await route.fetch({ url: `${origin}/reference/fixtures/settings-credentials.html` });
     await route.fulfill({ response: res });
   });
@@ -469,6 +469,8 @@ test("settings modal opens via global shortcut, uses secondary screens, and avoi
   await expect(modal).toBeVisible();
   await expect(modal.locator(".cw-settings-modal-header h2")).toHaveText("Settings");
   await expect(modal.locator(".cw-settings-modal-body > .cw-context-nav .cw-nav-link svg.cw-icon").first()).toBeVisible();
+  const insideDashboardApp = await modal.evaluate((el) => Boolean(el.closest("[data-dashboard-app]")));
+  expect(insideDashboardApp).toBe(true);
 
   // Clicking Add credential opens a secondary screen inside the modal (no nested modal-in-modal).
   await modal.getByRole("button", { name: "Add credential" }).click();
@@ -492,7 +494,7 @@ test("settings modal secondary screen preserves wrapping form and hidden inputs 
     await route.fulfill({ status: 200, contentType: "text/html", body: membersHtml });
     submitted.push(entry);
   });
-  await page.route("**/settings/**", async (route) => {
+  await page.route("**/{settings/**,settings-account.html}", async (route) => {
     await route.fulfill({ status: 200, contentType: "text/html", body: membersHtml });
   });
   await page.goto(`${origin}/reference/fixtures/sandboxes.html`);

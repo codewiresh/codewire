@@ -24,31 +24,22 @@ test("the sidebar's marks and plain rows sit on its two anchor lines, in the sid
   const sidebar = ".cw-sidebar-slot .cw-console-sidebar";
   await expect(page.locator(sidebar)).toBeVisible();
   await expectOnAnchorLines(page, "sidebar at 1440", sidebar, "var(--cw-sidebar-anchor)", sidebarChecks);
-  await expectOnAnchorLines(
-    page,
-    "sidebar wordmark on text line at 1440",
-    sidebar,
-    "calc(var(--cw-sidebar-gutter) + var(--cw-sidebar-text))",
-    [{ selector: ".cw-console-brand img", at: "start" }],
-  );
 
-  // The lowercase x-height optical centre of console-logo.svg (viewBox 495x89,
-  // lowercase band y=33..80.5 -> centre 56.75) aligns with the collapse icon's
-  // vertical centre, and collapsing keeps the toggle icon horizontally fixed.
+  // The top sidebar bar aligns the left-locked collapse toggle and the full-width
+  // organization switcher on the exact same vertical centre, and collapsing keeps
+  // the toggle icon horizontally fixed.
   const brandAlignment = await page.evaluate((rootSelector) => {
     const root = document.querySelector(rootSelector)!;
     const icon = root.querySelector("[data-sidebar-close] .cw-icon")!.getBoundingClientRect();
-    const logo = root.querySelector(".cw-console-brand img")!.getBoundingClientRect();
-    const renderedLogoHeight = logo.width * (89 / 495);
-    const renderedLogoTop = logo.top + (logo.height - renderedLogoHeight) / 2;
-    const lowercaseCentreY = renderedLogoTop + renderedLogoHeight * (56.75 / 89);
+    const orgInitial = root.querySelector(".cw-org-switcher > summary .cw-org-initial")!.getBoundingClientRect();
     const iconCentreY = icon.top + icon.height / 2;
+    const orgCentreY = orgInitial.top + orgInitial.height / 2;
     return {
-      verticalDeltaPx: Math.abs(lowercaseCentreY - iconCentreY),
+      verticalDeltaPx: Math.abs(orgCentreY - iconCentreY),
       expandedIconCentreX: icon.left + icon.width / 2,
     };
   }, sidebar);
-  expect(brandAlignment.verticalDeltaPx, "wordmark lowercase centre aligns with sidebar toggle").toBeLessThanOrEqual(1);
+  expect(brandAlignment.verticalDeltaPx, "org switcher centre aligns with sidebar toggle").toBeLessThanOrEqual(1);
 
   await page.locator(`${sidebar} [data-sidebar-close]`).click();
   await expect(page.locator(`${sidebar} [data-sidebar-expand]`)).toBeVisible();
@@ -67,13 +58,6 @@ test("the sidebar's marks and plain rows sit on its two anchor lines, in the sid
   const drawer = ".cw-mobile-drawer .cw-console-sidebar";
   await expect(page.locator(drawer)).toBeVisible();
   await expectOnAnchorLines(page, "drawer at 390", drawer, "var(--cw-sidebar-anchor)", sidebarChecks);
-  await expectOnAnchorLines(
-    page,
-    "drawer wordmark on text line at 390",
-    drawer,
-    "calc(var(--cw-sidebar-gutter) + var(--cw-sidebar-text))",
-    [{ selector: ".cw-console-brand img", at: "start" }],
-  );
   await expect(page.locator(".cw-console-admin")).toHaveCount(0);
   await expect(page.locator(`${drawer} .cw-mobile-dock a[aria-label="Admin"]`)).toHaveCount(0);
   await expect(page.locator(`${drawer} .cw-mobile-dock a[aria-label="Settings"]`)).toBeVisible();

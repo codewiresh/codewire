@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="../../theme.js"></script>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Q4 Benchmark Report · Codewire Artifacts</title>
+    <link rel="stylesheet" href="../../styles.css">
+    <link rel="stylesheet" href="../../components.css">
+    <link rel="stylesheet" href="../../routes/dashboard.css">
+    <link rel="stylesheet" href="../../routes/artifacts.css">
+    <script src="../../dashboard.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="artifact-viewer">
+    <div class="cw-artifact-shell">
+      <header class="cw-artifact-bar">
+        <div class="cw-artifact-bar-meta">
+          <a class="cw-icon-button" href="organization-artifacts.html" aria-label="Back to Artifacts" title="Back to Artifacts">
+            <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg>
+          </a>
+          <h1 class="cw-artifact-title">Q4 Benchmark Report</h1>
+          <form class="cw-artifact-version-form" method="get" action="artifact-viewer.html">
+            <label class="cw-sr-only" for="artifact-version-select">Artifact version</label>
+            <select id="artifact-version-select" class="cw-select cw-select--small" name="v">
+              <option value="3" selected>v3</option>
+              <option value="2">v2</option>
+              <option value="1">v1</option>
+            </select>
+          </form>
+          <button class="cw-icon-button" type="button" data-dialog-open="artifact-share-dialog" aria-haspopup="dialog" aria-controls="artifact-share-dialog" aria-label="Private" title="Private">
+            <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg>
+          </button>
+        </div>
+        <div class="cw-artifact-bar-actions">
+          <button class="cw-icon-button" type="button" data-dialog-open="artifact-details-dialog" aria-haspopup="dialog" aria-controls="artifact-details-dialog" aria-label="Details" title="Details">
+            <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-info"/></svg>
+          </button>
+          <button class="cw-icon-button" type="button" data-dialog-open="artifact-share-dialog" aria-haspopup="dialog" aria-controls="artifact-share-dialog" aria-label="Share" title="Share">
+            <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-share"/></svg>
+          </button>
+          <a class="cw-icon-button" href="#download" aria-label="Download" title="Download">
+            <svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-download"/></svg>
+          </a>
+          <button class="cw-button cw-button--small" type="button" data-dialog-open="artifact-send-dialog" aria-haspopup="dialog" aria-controls="artifact-send-dialog">Send to Sandbox</button>
+          <details class="cw-menu">
+            <summary class="cw-icon-button" aria-label="More artifact actions" title="More actions"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></summary>
+            <div class="cw-menu-panel cw-menu-panel--end">
+              <button class="cw-menu-item cw-menu-danger" type="button" data-dialog-open="artifact-delete-dialog" aria-haspopup="dialog" aria-controls="artifact-delete-dialog">Delete artifact</button>
+            </div>
+          </details>
+        </div>
+      </header>
+
+      <main class="cw-artifact-reader">
+        <article class="cw-artifact-document">
+          <h1>Cold Boot &amp; Warm Pool Latency</h1>
+          <p>Measured across ten warm snapshots on <code>eu-central-1</code> with KVM acceleration enabled and zero pre-warmed user processes.</p>
+          <h2>Summary</h2>
+          <ul>
+            <li><strong>p50 warm claim:</strong> 184 ms</li>
+            <li><strong>p99 warm claim:</strong> 410 ms</li>
+            <li><strong>Mesh attach handshake:</strong> 28 ms median</li>
+          </ul>
+          <pre><code>cw benchmark run --suite cold-boot --iterations 10 --network byom-lab</code></pre>
+        </article>
+      </main>
+    </div>
+
+    <dialog id="artifact-details-dialog" class="cw-dialog" data-dialog aria-labelledby="artifact-details-title">
+      <header class="cw-dialog-header">
+        <h2 id="artifact-details-title">Details</h2>
+        <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button>
+      </header>
+      <div class="cw-dialog-body">
+        <dl class="cw-artifact-meta-list">
+          <div class="cw-artifact-meta-row"><dt>File</dt><dd>benchmark-q4.md</dd></div>
+          <div class="cw-artifact-meta-row"><dt>Version</dt><dd>v3</dd></div>
+          <div class="cw-artifact-meta-row"><dt>Size</dt><dd>4.8 KiB</dd></div>
+          <div class="cw-artifact-meta-row"><dt>Type</dt><dd>text/markdown</dd></div>
+          <div class="cw-artifact-meta-row"><dt>Published</dt><dd>build-vm · 11m ago</dd></div>
+          <div class="cw-artifact-meta-row"><dt>Source</dt><dd>byom-lab</dd></div>
+          <div class="cw-artifact-meta-row"><dt>Link</dt><dd><code>/a/art_01j9benchmark/3</code></dd></div>
+          <div class="cw-artifact-meta-row"><dt>SHA-256</dt><dd><code>8a4f2c90b1d7e34a62f0d93877b41c2f</code></dd></div>
+        </dl>
+      </div>
+    </dialog>
+
+    <dialog id="artifact-share-dialog" class="cw-dialog" data-dialog aria-labelledby="artifact-share-title">
+      <header class="cw-dialog-header">
+        <h2 id="artifact-share-title">Share artifact</h2>
+        <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button>
+      </header>
+      <form class="cw-dialog-body cw-form" id="artifact-share-form" method="dialog">
+        <p class="cw-muted">Choose who in your organization can open <code>/a/art_01j9benchmark/3</code>.</p>
+        <label class="cw-choice"><input class="cw-radio" type="radio" name="visibility" value="private" checked> Private — only you</label>
+        <label class="cw-choice"><input class="cw-radio" type="radio" name="visibility" value="organization"> Organization — all members</label>
+      </form>
+      <footer class="cw-dialog-actions">
+        <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+        <button class="cw-button cw-button--accent" type="submit" form="artifact-share-form">Save</button>
+      </footer>
+    </dialog>
+
+    <dialog id="artifact-send-dialog" class="cw-dialog" data-dialog aria-labelledby="artifact-send-title">
+      <header class="cw-dialog-header">
+        <h2 id="artifact-send-title">Send to Sandbox</h2>
+        <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button>
+      </header>
+      <form class="cw-dialog-body cw-form" id="artifact-send-form" method="dialog">
+        <div class="cw-field">
+          <label class="cw-label" for="artifact-target-sandbox">Sandbox</label>
+          <select id="artifact-target-sandbox" class="cw-select" name="environment_id">
+            <option value="env-1">coord-1</option>
+            <option value="env-2">worker-api</option>
+          </select>
+        </div>
+      </form>
+      <footer class="cw-dialog-actions">
+        <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+        <button class="cw-button cw-button--accent" type="submit" form="artifact-send-form">Send</button>
+      </footer>
+    </dialog>
+
+    <dialog id="artifact-delete-dialog" class="cw-dialog" data-dialog aria-labelledby="artifact-delete-title">
+      <header class="cw-dialog-header">
+        <h2 id="artifact-delete-title">Delete artifact</h2>
+        <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button>
+      </header>
+      <form class="cw-dialog-body cw-form" id="artifact-delete-form" method="dialog">
+        <p class="cw-muted">Permanently delete <strong>Q4 Benchmark Report</strong> and all of its published versions? Existing links will stop working immediately.</p>
+      </form>
+      <footer class="cw-dialog-actions">
+        <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+        <button class="cw-button cw-danger-button" type="submit" form="artifact-delete-form">Delete</button>
+      </footer>
+    </dialog>
+  </body>
+</html>

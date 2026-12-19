@@ -211,6 +211,19 @@ pub(super) async fn notify_mesh_event(pool: &sqlx::PgPool, payload: &str) {
         .await;
 }
 
+/// Emits an ID-only live change notice (`mesh_message_changes`) so signed-in
+/// Agent Mesh Inbox pages re-fetch over SSE without polling (#7478).
+pub(super) async fn notify_mesh_live(pool: &sqlx::PgPool, org_id: &str) {
+    if org_id.trim().is_empty() {
+        return;
+    }
+    let _ = sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(crate::api::live::MESH_MESSAGE_CHANGES_CHANNEL)
+        .bind(org_id.trim())
+        .execute(pool)
+        .await;
+}
+
 /// Appends one passive report into a Cloud Sandbox or BYOM Host VM daemon's
 /// owner-private mailbox ring buffer (`DaemonService/AppendMeshMailbox`).
 pub(super) async fn append_cloud_mailbox(

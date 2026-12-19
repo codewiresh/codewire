@@ -35,6 +35,8 @@ pub(crate) const NETWORK_POLICIES_STYLE_PATH: &str =
 pub(crate) const NETWORK_POLICIES_SCRIPT_PATH: &str = "/assets/codewire/network-policies-v1.js";
 pub(crate) const TAILSCALE_STYLE_PATH: &str = "/assets/codewire/routes/tailscale-v1.css";
 pub(crate) const ARTIFACTS_STYLE_PATH: &str = "/assets/codewire/routes/artifacts-v1.css";
+pub(crate) const MESSAGES_STYLE_PATH: &str = "/assets/codewire/routes/messages-v1.css";
+pub(crate) const MESSAGES_ORBIT_SCRIPT_PATH: &str = "/assets/codewire/messages-orbit-v1.js";
 pub(crate) const TAILSCALE_SCRIPT_PATH: &str = "/assets/codewire/tailscale-v1.js";
 pub(crate) const SANDBOX_AUDIT_STYLE_PATH: &str = "/assets/codewire/routes/sandbox-audit-v1.css";
 pub(crate) const SANDBOX_AUDIT_SCRIPT_PATH: &str = "/assets/codewire/sandbox-audit-v1.js";
@@ -143,6 +145,9 @@ const TAILSCALE_STYLES: &str =
     include_str!("../../../packages/codewire-design/routes/tailscale.css");
 const ARTIFACTS_STYLES: &str =
     include_str!("../../../packages/codewire-design/routes/artifacts.css");
+const MESSAGES_STYLES: &str = include_str!("../../../packages/codewire-design/routes/messages.css");
+const MESSAGES_ORBIT_SCRIPT: &str =
+    include_str!("../../../packages/codewire-design/messages-orbit.js");
 const TAILSCALE_SCRIPT: &str = include_str!("../../../packages/codewire-design/tailscale.js");
 const SANDBOX_AUDIT_STYLES: &str =
     include_str!("../../../packages/codewire-design/routes/sandbox-audit.css");
@@ -297,6 +302,12 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ),
     (TAILSCALE_STYLE_PATH, CSS, TAILSCALE_STYLES.as_bytes()),
     (ARTIFACTS_STYLE_PATH, CSS, ARTIFACTS_STYLES.as_bytes()),
+    (MESSAGES_STYLE_PATH, CSS, MESSAGES_STYLES.as_bytes()),
+    (
+        MESSAGES_ORBIT_SCRIPT_PATH,
+        JS,
+        MESSAGES_ORBIT_SCRIPT.as_bytes(),
+    ),
     (TAILSCALE_SCRIPT_PATH, JS, TAILSCALE_SCRIPT.as_bytes()),
     (
         SANDBOX_AUDIT_STYLE_PATH,
@@ -1529,6 +1540,8 @@ mod tests {
             selected_organization_name: "Personal".into(),
             selected_organization_slug: "personal".into(),
             selected_organization_url: "#sandbox-inventory".into(),
+            selected_organization_automations: true,
+            selected_organization_artifacts: true,
             sandboxes: vec![
                 sandbox_row(
                     "00000000-0000-0000-0000-000000000001",
@@ -1563,8 +1576,8 @@ mod tests {
             &terminal_view,
             &[
                 (
-                    r##"href="#sandbox-inventorynew/" data-drawer-trigger"##,
-                    r#"href="create-sandbox-repository-picker.html""#,
+                    r##"href="#sandbox-inventorynew/" aria-label="Create Machine" data-drawer-trigger"##,
+                    r#"href="create-sandbox-repository-picker.html" aria-label="Create Machine""#,
                 ),
                 (
                     r#"hx-get="/personal/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-ext="cw-morph" hx-swap="morph:innerHTML" data-sandbox-rail data-rail-loading="false""#,
@@ -1574,6 +1587,22 @@ mod tests {
                 (r#"href="/personal/""#, r##"href="#personal""##),
                 (r#"href="/personal/snapshots/""#, r#"href="snapshots.html""#),
                 (r#"href="/personal/hosts/""#, r#"href="hosts.html""#),
+                (
+                    r#"href="/personal/messages/""#,
+                    r#"href="mesh-messages.html""#,
+                ),
+                (
+                    r#"href="/personal/networks/""#,
+                    r#"href="mesh-networks.html""#,
+                ),
+                (
+                    r#"href="/personal/automations/""#,
+                    r#"href="automations.html""#,
+                ),
+                (
+                    r#"href="/personal/artifacts/""#,
+                    r#"href="organization-artifacts.html""#,
+                ),
                 (
                     r#"href="/personal/secrets/""#,
                     r#"href="application-secrets.html""#,
@@ -1615,6 +1644,8 @@ mod tests {
             selected_organization_name: "example-org".into(),
             selected_organization_slug: "example-org".into(),
             selected_organization_url: "sandboxes-empty.html".into(),
+            selected_organization_automations: true,
+            selected_organization_artifacts: true,
             sandbox_rail_available: true,
             updates_enabled: true,
             ..crate::view::DashboardView::default()
@@ -1623,8 +1654,8 @@ mod tests {
             &empty_rail_view,
             &[
                 (
-                    r#"href="sandboxes-empty.htmlnew/" data-drawer-trigger"#,
-                    r#"href="create-sandbox-repository-picker.html""#,
+                    r#"href="sandboxes-empty.htmlnew/" aria-label="Create Machine" data-drawer-trigger"#,
+                    r#"href="create-sandbox-repository-picker.html" aria-label="Create Machine""#,
                 ),
                 (
                     r#"hx-get="/example-org/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-ext="cw-morph" hx-swap="morph:innerHTML" data-sandbox-rail data-rail-loading="false""#,
@@ -1637,6 +1668,22 @@ mod tests {
                     r#"href="snapshots.html""#,
                 ),
                 (r#"href="/example-org/hosts/""#, r#"href="hosts.html""#),
+                (
+                    r#"href="/example-org/messages/""#,
+                    r#"href="mesh-messages.html""#,
+                ),
+                (
+                    r#"href="/example-org/networks/""#,
+                    r#"href="mesh-networks.html""#,
+                ),
+                (
+                    r#"href="/example-org/automations/""#,
+                    r#"href="automations.html""#,
+                ),
+                (
+                    r#"href="/example-org/artifacts/""#,
+                    r#"href="organization-artifacts.html""#,
+                ),
                 (
                     r#"href="/example-org/secrets/""#,
                     r#"href="application-secrets.html""#,

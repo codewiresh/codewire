@@ -14,8 +14,11 @@
    A label (and the wordmark beside the collapse icon) starts on the text line;
    a row with no mark starts on the left anchor itself. */
 .cw-console-sidebar {
+  position: relative;
+  overflow: hidden;
   --cw-sidebar-gutter: var(--space-2);
   --cw-sidebar-row-padding: var(--sidebar-row-pad-start);
+  --cw-sidebar-icon-edge: var(--space-2);
   --cw-sidebar-row-pad-end: calc((var(--sidebar-row-height) - var(--sidebar-end-control)) / 2);
   --cw-sidebar-mark: var(--sidebar-mark);
   --cw-sidebar-gap: var(--space-2);
@@ -34,15 +37,20 @@
   --nav-link-padding-start: var(--cw-sidebar-row-padding);
   --nav-link-padding-end: var(--cw-sidebar-row-padding);
 }
+.cw-console-sidebar > :has(details[open]),
+.cw-console-sidebar .cw-console-brand-row:has(details[open]) {
+  position: relative;
+  z-index: 60;
+}
 .cw-console-sidebar :is(.cw-org-switcher > summary, .cw-console-create, .cw-rail-row, .cw-nav-link, .cw-account-menu > summary) { display: grid; grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr) var(--cw-sidebar-mark); align-items: center; column-gap: var(--cw-sidebar-gap); }
-.cw-console-sidebar:has([data-rail-attention]) :is(.cw-org-switcher > summary, .cw-account-menu > summary) { grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr) var(--sidebar-end-control); padding-inline-end: calc(var(--cw-sidebar-row-pad-end) - var(--border-width)); }
+.cw-console-sidebar:has([data-rail-attention]) .cw-org-switcher > summary { grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr) var(--sidebar-end-control); padding-inline-end: var(--cw-sidebar-row-pad-end); }
+.cw-console-sidebar:has([data-rail-attention]) .cw-account-menu > summary { grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr) var(--sidebar-end-control); padding-inline-end: calc(var(--cw-sidebar-row-pad-end) - var(--border-width)); }
 .cw-rail-row { padding-inline: var(--cw-sidebar-row-padding); }
 .cw-console-sidebar :is(.cw-org-initial, .cw-console-create > .cw-icon, .cw-rail-row > .cw-rail-dot, .cw-nav-link > .cw-icon) { grid-column: 1; justify-self: center; }
 .cw-console-sidebar :is(.cw-org-switcher-label, .cw-console-create > span, .cw-rail-row > .cw-rail-name, .cw-account-name) { grid-column: 2; justify-self: start; }
 .cw-console-sidebar :is(.cw-org-chevron, .cw-rail-state, .cw-account-chevrons) { grid-column: 3; justify-self: center; }
-/* Text-leading Sandbox header pills use --pill-text-pad-x (icon inset * pi/2)
-   so text clears the semicircular end-cap optically. */
-.cw-console-sidebar .cw-rail-sandbox-head > .cw-rail-row { grid-template-columns: minmax(0, 1fr) auto; padding: 0 var(--cw-sidebar-row-pad-end) 0 var(--pill-text-pad-x); }
+/* Text-leading Sandbox header pills align left with the 16px icons above/below. */
+.cw-console-sidebar .cw-rail-sandbox-head > .cw-rail-row { grid-template-columns: minmax(0, 1fr) auto; padding: 0 var(--cw-sidebar-row-pad-end) 0 var(--cw-sidebar-icon-edge); }
 .cw-console-sidebar .cw-rail-sandbox-head > .cw-rail-row > .cw-rail-name { grid-column: 1; justify-self: start; }
 .cw-console-sidebar .cw-rail-sandbox-head > .cw-rail-row > .cw-rail-meta { grid-column: 2; justify-self: end; }
 .cw-console-sidebar .cw-nav-link:not(:has(> .cw-icon)) { display: block; --nav-link-padding-start: var(--cw-sidebar-plain); }
@@ -59,23 +67,59 @@
 .cw-rail-attention-dot[hidden] { display: none; }
 .cw-rail-filter[data-active="true"] > summary { color: var(--accent-text); }
 .cw-rail-filter [data-rail-filter-value][aria-pressed="false"] > .cw-icon { visibility: hidden; }
-/* The sidebar toggle sits on the upper-left anchor line beside the wordmark,
-   so it aligns vertically with every icon below it and never jumps horizontally
-   when collapsing or expanding. */
-.cw-console-brand-row { display: grid; height: var(--console-header); grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr); align-items: center; justify-content: start; column-gap: var(--cw-sidebar-gap); padding: 0 calc(var(--cw-sidebar-gutter) + var(--cw-sidebar-row-padding)); border-bottom: 1px solid var(--border-subtle); }
+/* Top sidebar bar: left-locked 32x32 collapse/expand toggle + full-width
+   organization switcher, uniform 8px padding on all four sides (48px total
+   height, sharing the horizontal centre line with workspace headers). */
+.cw-console-brand-row { display: grid; height: var(--console-header); grid-template-columns: var(--sidebar-row-height) minmax(0, 1fr); align-items: center; justify-content: start; column-gap: var(--space-1); padding: var(--cw-sidebar-gutter); border-bottom: var(--border-width) solid var(--border-subtle); --icon-button-size: var(--sidebar-row-height); }
 .cw-console-brand-row > [data-sidebar-close],
 .cw-console-brand-row > .cw-sidebar-expand { grid-column: 1; grid-row: 1; justify-self: center; }
-.cw-console-brand-row > .cw-console-brand { grid-column: 2; grid-row: 1; justify-self: start; }
-/* A collapsed sidebar keeps a rail holding only the button that expands it;
-   the page takes the rest. Phones use the drawer instead. */
+.cw-console-brand-row > .cw-console-brand,
+.cw-console-brand-row > .cw-org-switcher { grid-column: 2; grid-row: 1; justify-self: stretch; min-width: 0; }
+.cw-console-brand-row > .cw-org-switcher > summary { display: grid; grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr) var(--sidebar-end-control); align-items: center; column-gap: var(--cw-sidebar-gap); width: 100%; height: var(--sidebar-row-height); padding: 0 var(--cw-sidebar-row-pad-end) 0 var(--cw-sidebar-row-padding); border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-heading); font-size: var(--text-secondary); font-weight: var(--weight-semibold); cursor: pointer; list-style: none; }
+.cw-console-brand-row > .cw-org-switcher > summary::-webkit-details-marker { display: none; }
+.cw-console-brand-row > .cw-org-switcher > summary:hover { background: var(--bg-surface-hover); }
+/* A collapsed sidebar animates smoothly to a rail holding only the expand
+   button and active sandbox chips; inner sections keep expanded width to
+   prevent text wrapping during the glide. Phones use the drawer instead. */
 .cw-console-brand-row > .cw-sidebar-expand { display: none; }
+.cw-sidebar-slot .cw-console-sidebar > :not(.cw-sidebar-collapsed-rail) {
+  width: calc(var(--sidebar-expanded-width) - var(--border-width));
+}
+.cw-sidebar-slot .cw-console-sidebar > :not(.cw-console-brand-row, .cw-sidebar-collapsed-rail),
+.cw-sidebar-slot .cw-console-brand-row > :is(.cw-console-brand, .cw-org-switcher) {
+  opacity: 1;
+  transform: none;
+  visibility: visible;
+  transition: opacity 180ms var(--ease-out) 45ms, transform 220ms var(--ease-out) 20ms, visibility 0s linear 0s;
+}
+.cw-sidebar-slot .cw-sidebar-collapsed-rail {
+  position: absolute;
+  inset: var(--console-header) 0 0 0;
+  width: calc(var(--sidebar-rail-width) - var(--border-width));
+  display: flex;
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity 100ms var(--ease-out), visibility 0s linear 100ms;
+}
 @media (width > 48rem), (width > 639px) and (not (pointer: coarse)) {
   .cw-app[data-sidebar-collapsed="true"] { --sidebar-width: var(--sidebar-rail-width); }
   .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-sidebar > :not(.cw-console-brand-row, .cw-sidebar-collapsed-rail),
-  .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-console-brand-row > :not(.cw-sidebar-expand) { display: none; }
-  .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-console-brand-row { grid-template-columns: var(--cw-sidebar-mark); justify-content: center; padding: 0; }
+  .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-console-brand-row > :is(.cw-console-brand, .cw-org-switcher) {
+    opacity: 0;
+    transform: translateX(calc(var(--space-2) * -1));
+    pointer-events: none;
+    visibility: hidden;
+    transition: opacity 110ms var(--ease-out), transform 180ms var(--ease-out), visibility 0s linear 110ms;
+  }
+  .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-console-brand-row > [data-sidebar-close] { display: none; }
   .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-sidebar-expand { display: inline-grid; }
-  .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-sidebar-collapsed-rail { display: flex; }
+  .cw-app[data-sidebar-collapsed="true"] .cw-sidebar-slot .cw-sidebar-collapsed-rail {
+    opacity: 1;
+    pointer-events: auto;
+    visibility: visible;
+    transition: opacity 180ms var(--ease-out) 65ms, visibility 0s linear 0s;
+  }
 }
 .cw-sidebar-collapsed-rail { display: none; flex: 1; min-height: 0; flex-direction: column; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-1); overflow-y: auto; }
 .cw-collapsed-sandbox-btn { position: relative; display: inline-grid; width: var(--sidebar-rail-btn); height: var(--sidebar-rail-btn); flex: none; place-items: center; border-radius: var(--radius-pill); background: var(--bg-surface); color: var(--fg-secondary); font-size: var(--text-small); font-weight: var(--weight-semibold); text-decoration: none; transition: background-color 120ms ease, color 120ms ease; }
@@ -97,7 +141,25 @@
 .cw-org-initial { display: grid; width: var(--sidebar-mark); height: var(--sidebar-mark); flex: none; place-items: center; border-radius: var(--radius-pill); background: var(--bg-selected); color: var(--fg-secondary); font-size: var(--text-micro); font-weight: var(--weight-semibold); }
 .cw-org-menu li:last-child { margin-top: var(--space-1); padding-top: var(--space-1); border-top: 1px solid var(--border-subtle); }
 
-.cw-console-sandboxes { display: flex; min-height: 0; flex: 1; flex-direction: column; padding: 0 var(--cw-sidebar-gutter) var(--space-3); }
+/* Full-width Mesh Network Scope Dropdown (48px total height = 8px pad + 32px
+   pill + 8px pad, sharing the exact horizontal centre line with Sandbox tabs). */
+.cw-mesh-scope-wrap { flex: none; padding: var(--cw-sidebar-gutter); }
+.cw-mesh-scope-wrap[hidden] { display: none; }
+.cw-mesh-dropdown { position: relative; width: 100%; }
+.cw-mesh-dropdown > summary { display: grid; grid-template-columns: var(--cw-sidebar-mark) minmax(0, 1fr) var(--sidebar-end-control); align-items: center; column-gap: var(--cw-sidebar-gap); width: 100%; min-height: var(--sidebar-row-height); padding: 0 calc(var(--cw-sidebar-row-pad-end) - var(--border-width)) 0 calc(var(--cw-sidebar-row-padding) - var(--border-width)); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-pill); background: var(--bg-secondary); color: var(--fg-primary); font-size: var(--text-secondary); font-weight: var(--weight-medium); cursor: pointer; list-style: none; }
+.cw-mesh-dropdown > summary::-webkit-details-marker { display: none; }
+.cw-mesh-dropdown > summary:hover { border-color: var(--border-hover); background: var(--bg-surface); color: var(--fg-heading); }
+.cw-mesh-dropdown > summary > .cw-icon:first-child { width: var(--icon-size); height: var(--icon-size); justify-self: center; }
+.cw-mesh-dropdown-label { min-width: 0; overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
+.cw-mesh-dropdown > summary > .cw-chevron-sm { width: var(--icon-size); height: var(--icon-size); color: var(--fg-tertiary); justify-self: center; }
+
+.cw-console-sandboxes { display: flex; min-height: 0; flex: 1; flex-direction: column; padding: 0 var(--cw-sidebar-gutter) var(--cw-sidebar-gutter); }
+.cw-rail-action-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-1); flex: none; min-height: var(--sidebar-row-height); margin-bottom: var(--space-1-5); padding: 0 var(--cw-sidebar-row-pad-end) 0 0; --icon-button-size: var(--sidebar-end-control); --icon-button-radius: var(--radius-pill); }
+.cw-rail-create-link { display: inline-grid; grid-template-columns: var(--cw-sidebar-mark) auto; align-items: center; column-gap: var(--cw-sidebar-gap); min-height: var(--sidebar-row-height); padding: 0 var(--pill-text-pad-x) 0 var(--cw-sidebar-row-padding); border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-secondary); font-size: var(--text-secondary); font-weight: var(--weight-medium); text-decoration: none; white-space: nowrap; cursor: pointer; }
+.cw-rail-create-link:hover { background: var(--bg-surface-hover); color: var(--fg-heading); }
+.cw-rail-create-link > .cw-icon { width: var(--icon-size); height: var(--icon-size); justify-self: center; }
+.cw-rail-tools { display: inline-flex; align-items: center; gap: var(--space-0-5); }
+.cw-rail-item[data-mesh-hidden="true"] { display: none; }
 .cw-console-create.cw-button { width: 100%; justify-content: flex-start; margin-bottom: var(--space-2); }
 .cw-console-rail-heading { padding-block: var(--space-0-5) var(--space-2); color: var(--fg-tertiary); font-size: var(--text-small); line-height: var(--leading-ui); }
 .cw-console-rail-heading h2 { margin: 0; color: var(--fg-tertiary); font: inherit; }
@@ -135,7 +197,7 @@
 .cw-rail-item[data-menu-open="true"] > .cw-rail-sandbox-head > .cw-rail-actions { opacity: 1; pointer-events: auto; }
 .cw-rail-action,
 .cw-rail-more { display: inline-grid; width: var(--sidebar-end-control); height: var(--sidebar-end-control); flex: none; place-items: center; padding: 0; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); cursor: pointer; transition: background-color 120ms ease, color 120ms ease, transform 120ms ease; }
-.cw-rail-action > .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
+.cw-rail-action > .cw-icon,
 .cw-rail-more > .cw-icon,
 .cw-rail-toggle > .cw-icon { width: var(--icon-size); height: var(--icon-size); }
 .cw-rail-action:is(:hover, :focus-visible, [aria-expanded="true"]),
@@ -188,23 +250,27 @@
 .cw-console-empty-org p { margin: 0 0 var(--space-2); }
 .cw-console-empty-org a { color: var(--accent-text); }
 .cw-console-get-started { display: grid; gap: var(--space-0-5); margin: 0; padding: var(--space-2) var(--cw-sidebar-gutter); border-top: 1px solid var(--border-subtle); list-style: none; }
+/* 5-Icon Bottom Dock (Messages · Networks · Automations · Artifacts · Settings). */
+.cw-sidebar-dock { flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--space-0-5); padding: var(--space-1-5) var(--cw-sidebar-gutter); border-top: var(--border-width) solid var(--border-subtle); }
+.cw-dock-btn { position: relative; flex: none; display: inline-grid; place-items: center; width: var(--sidebar-row-height); height: var(--sidebar-row-height); padding: 0; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); text-decoration: none; cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
+.cw-dock-btn:hover { background: var(--bg-surface-hover); color: var(--fg-heading); }
+.cw-dock-btn[aria-current="page"] { background: var(--bg-selected); color: var(--fg-heading); }
+.cw-dock-btn > .cw-icon { width: var(--icon-size); height: var(--icon-size); }
 /* Equal clearance around the account avatar on top, bottom, and left (#7039). */
-.cw-console-footer { padding: var(--sidebar-footer-pad-y) var(--cw-sidebar-gutter); border-top: 1px solid var(--border-subtle); }
+.cw-console-footer { padding: var(--cw-sidebar-gutter); border-top: 1px solid var(--border-subtle); }
 
-/* Trimming to cap/x-height and baseline leaves ascenders and descenders outside
-   the content box, so symmetric block padding keeps the border-box (and the
-   inline-end fade mask's border-box clip) clear of g, j, p, q, y without
-   shifting alignment. Sandbox names are lowercase-only and centre on ex-height. */
+/* Uniform cap-height optical centering and unified --text-secondary (13px) type
+   scale across all sidebar navigation and rail labels. */
+.cw-console-sidebar :is(.cw-org-switcher-label, .cw-mesh-dropdown-label, .cw-rail-create-link > span, .cw-console-create > span, .cw-rail-name, .cw-rail-session-label, .cw-account-name) {
+  font-size: var(--text-secondary);
+}
 @supports (text-box: trim-both cap alphabetic) {
-  .cw-console-sidebar :is(.cw-org-switcher-label, .cw-rail-session-label, .cw-account-name) {
+  .cw-console-sidebar :is(.cw-org-switcher-label, .cw-mesh-dropdown-label, .cw-rail-create-link > span, .cw-rail-name, .cw-rail-session-label, .cw-account-name) {
     padding-block: var(--space-1-5);
     text-box: trim-both cap alphabetic;
   }
-}
-@supports (text-box: trim-both ex alphabetic) {
-  .cw-console-sidebar .cw-rail-name {
-    padding-block: var(--space-1-5);
-    text-box: trim-both ex alphabetic;
+  .cw-console-sidebar .cw-org-initial {
+    text-box: trim-both cap alphabetic;
   }
 }
 /* The signed-in account: its initial on the left anchor, its name on the text
@@ -214,7 +280,7 @@
 .cw-account-name { min-width: 0; overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
 .cw-account-menu .cw-account-chevrons { width: var(--icon-size); height: var(--icon-size); color: var(--fg-tertiary); }
 
-.cw-console-header { position: sticky; top: var(--banner-offset); z-index: 30; display: flex; height: var(--console-header); align-items: center; justify-content: space-between; padding: 0 var(--space-5); border-bottom: 1px solid var(--border-subtle); background: var(--bg-base); color: var(--fg-tertiary); }
+.cw-console-header { position: sticky; top: var(--banner-offset); z-index: 30; display: flex; height: var(--console-header); align-items: center; justify-content: space-between; padding: 0 var(--space-5); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-base); color: var(--fg-tertiary); }
 .cw-console-breadcrumb { display: flex; align-items: center; gap: var(--space-3); font-family: var(--font-mono); font-size: var(--text-small); line-height: var(--leading-ui); }
 .cw-console-header strong { color: var(--fg-heading); font-weight: var(--weight-medium); }
 .cw-console-account { display: flex; align-items: center; gap: var(--space-4); }
@@ -289,6 +355,9 @@
 }
 
 @media (hover: none), (pointer: coarse) {
+  .cw-sidebar-slot .cw-console-sidebar > :not(.cw-console-brand-row, .cw-sidebar-collapsed-rail),
+  .cw-sidebar-slot .cw-console-brand-row > .cw-console-brand,
+  .cw-sidebar-slot .cw-sidebar-collapsed-rail,
   .cw-rail-actions,
   .cw-rail-more,
   .cw-rail-item > .cw-rail-more { opacity: 1; pointer-events: auto; }
@@ -301,6 +370,9 @@
 @media (prefers-reduced-motion: reduce) {
   [data-dashboard-app] * { scroll-behavior: auto; }
   [data-dashboard-app] .cw-org-details[open] > .cw-card { animation: none; }
+  .cw-sidebar-slot .cw-console-sidebar > :not(.cw-console-brand-row, .cw-sidebar-collapsed-rail),
+  .cw-sidebar-slot .cw-console-brand-row > .cw-console-brand,
+  .cw-sidebar-slot .cw-sidebar-collapsed-rail,
   .cw-rail-actions,
   .cw-rail-action,
   .cw-rail-more,

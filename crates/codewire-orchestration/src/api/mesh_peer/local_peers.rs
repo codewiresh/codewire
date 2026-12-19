@@ -17,7 +17,9 @@ use uuid::Uuid;
 pub use hub::{LOCAL_PEER_OFFLINE_AFTER, LocalMeshPeerHub, LocalPeerSnapshot};
 
 use self::hub::LocalTargetMessage;
-use super::mailbox::{notify_mesh_event, report_status_to_proto, target_offline_error};
+use super::mailbox::{
+    notify_mesh_event, notify_mesh_live, report_status_to_proto, target_offline_error,
+};
 use super::settlement::{OrchestrationMeshReplyNotifier, ParsedManagedMessageRecord};
 use super::{
     DEFAULT_EXEC_TIMEOUT_SECONDS, MAX_EXEC_TIMEOUT_SECONDS, MAX_WAIT_UP_TO_SECONDS,
@@ -69,7 +71,7 @@ fn optional_access_from_proto(
     }
 }
 
-async fn load_network_policy(
+pub(super) async fn load_network_policy(
     pool: &sqlx::PgPool,
     org_id: &str,
     network_id: &str,
@@ -528,6 +530,7 @@ pub(super) async fn dispatch_to_local_peer(
         state.local_mesh_peers.notify_inbox(&target.peer_id);
         notify_mesh_event(&state.pool, &target.peer_id).await;
     }
+    notify_mesh_live(&state.pool, &caller.org_id).await;
 
     Ok(proto::SendMeshMessageResponse {
         message: Some(proto_msg).into(),

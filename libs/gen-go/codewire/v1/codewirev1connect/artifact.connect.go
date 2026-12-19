@@ -60,6 +60,9 @@ const (
 	// ArtifactServiceSendArtifactToSandboxProcedure is the fully-qualified name of the
 	// ArtifactService's SendArtifactToSandbox RPC.
 	ArtifactServiceSendArtifactToSandboxProcedure = "/codewire.v1.ArtifactService/SendArtifactToSandbox"
+	// ArtifactServiceDeleteArtifactProcedure is the fully-qualified name of the ArtifactService's
+	// DeleteArtifact RPC.
+	ArtifactServiceDeleteArtifactProcedure = "/codewire.v1.ArtifactService/DeleteArtifact"
 )
 
 // ArtifactServiceClient is a client for the codewire.v1.ArtifactService service.
@@ -93,6 +96,9 @@ type ArtifactServiceClient interface {
 	// can operate, writing under the receiving Sandbox's normal workspace
 	// identity.
 	SendArtifactToSandbox(context.Context, *connect.Request[v1.SendArtifactToSandboxRequest]) (*connect.Response[v1.SendArtifactToSandboxResponse], error)
+	// Permanently deletes an artifact and all of its versions. Permitted for the
+	// artifact creator or an organization admin/owner.
+	DeleteArtifact(context.Context, *connect.Request[v1.DeleteArtifactRequest]) (*connect.Response[v1.DeleteArtifactResponse], error)
 }
 
 // NewArtifactServiceClient constructs a client for the codewire.v1.ArtifactService service. By
@@ -163,6 +169,12 @@ func NewArtifactServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithSchema(artifactServiceMethods.ByName("SendArtifactToSandbox")),
 			connect.WithClientOptions(opts...),
 		),
+		deleteArtifact: connect.NewClient[v1.DeleteArtifactRequest, v1.DeleteArtifactResponse](
+			httpClient,
+			baseURL+ArtifactServiceDeleteArtifactProcedure,
+			connect.WithSchema(artifactServiceMethods.ByName("DeleteArtifact")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -177,6 +189,7 @@ type artifactServiceClient struct {
 	listArtifacts            *connect.Client[v1.ListArtifactsRequest, v1.ListArtifactsResponse]
 	updateArtifactVisibility *connect.Client[v1.UpdateArtifactVisibilityRequest, v1.UpdateArtifactVisibilityResponse]
 	sendArtifactToSandbox    *connect.Client[v1.SendArtifactToSandboxRequest, v1.SendArtifactToSandboxResponse]
+	deleteArtifact           *connect.Client[v1.DeleteArtifactRequest, v1.DeleteArtifactResponse]
 }
 
 // BeginArtifactUpload calls codewire.v1.ArtifactService.BeginArtifactUpload.
@@ -224,6 +237,11 @@ func (c *artifactServiceClient) SendArtifactToSandbox(ctx context.Context, req *
 	return c.sendArtifactToSandbox.CallUnary(ctx, req)
 }
 
+// DeleteArtifact calls codewire.v1.ArtifactService.DeleteArtifact.
+func (c *artifactServiceClient) DeleteArtifact(ctx context.Context, req *connect.Request[v1.DeleteArtifactRequest]) (*connect.Response[v1.DeleteArtifactResponse], error) {
+	return c.deleteArtifact.CallUnary(ctx, req)
+}
+
 // ArtifactServiceHandler is an implementation of the codewire.v1.ArtifactService service.
 type ArtifactServiceHandler interface {
 	// Reserves a new artifact (or next version of an existing artifact) in
@@ -255,6 +273,9 @@ type ArtifactServiceHandler interface {
 	// can operate, writing under the receiving Sandbox's normal workspace
 	// identity.
 	SendArtifactToSandbox(context.Context, *connect.Request[v1.SendArtifactToSandboxRequest]) (*connect.Response[v1.SendArtifactToSandboxResponse], error)
+	// Permanently deletes an artifact and all of its versions. Permitted for the
+	// artifact creator or an organization admin/owner.
+	DeleteArtifact(context.Context, *connect.Request[v1.DeleteArtifactRequest]) (*connect.Response[v1.DeleteArtifactResponse], error)
 }
 
 // NewArtifactServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -321,6 +342,12 @@ func NewArtifactServiceHandler(svc ArtifactServiceHandler, opts ...connect.Handl
 		connect.WithSchema(artifactServiceMethods.ByName("SendArtifactToSandbox")),
 		connect.WithHandlerOptions(opts...),
 	)
+	artifactServiceDeleteArtifactHandler := connect.NewUnaryHandler(
+		ArtifactServiceDeleteArtifactProcedure,
+		svc.DeleteArtifact,
+		connect.WithSchema(artifactServiceMethods.ByName("DeleteArtifact")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.v1.ArtifactService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case ArtifactServiceBeginArtifactUploadProcedure:
@@ -341,6 +368,8 @@ func NewArtifactServiceHandler(svc ArtifactServiceHandler, opts ...connect.Handl
 			artifactServiceUpdateArtifactVisibilityHandler.ServeHTTP(w, r)
 		case ArtifactServiceSendArtifactToSandboxProcedure:
 			artifactServiceSendArtifactToSandboxHandler.ServeHTTP(w, r)
+		case ArtifactServiceDeleteArtifactProcedure:
+			artifactServiceDeleteArtifactHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -384,4 +413,8 @@ func (UnimplementedArtifactServiceHandler) UpdateArtifactVisibility(context.Cont
 
 func (UnimplementedArtifactServiceHandler) SendArtifactToSandbox(context.Context, *connect.Request[v1.SendArtifactToSandboxRequest]) (*connect.Response[v1.SendArtifactToSandboxResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.ArtifactService.SendArtifactToSandbox is not implemented"))
+}
+
+func (UnimplementedArtifactServiceHandler) DeleteArtifact(context.Context, *connect.Request[v1.DeleteArtifactRequest]) (*connect.Response[v1.DeleteArtifactResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.ArtifactService.DeleteArtifact is not implemented"))
 }

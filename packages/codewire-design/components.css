@@ -390,6 +390,12 @@ p.cw-dialog-body:not(.cw-alert),
 .cw-dialog-actions:empty {
   display: none;
 }
+.cw-dialog-body .cw-dialog-body {
+  padding: 0;
+}
+.cw-dialog-body .cw-dialog-actions {
+  padding: var(--space-3) 0 0;
+}
 
 /* Drawer: a side sheet over the page for a create or edit form. The header and
    footer stay put while the body scrolls. A .cw-drawer-layer holds the drawer
@@ -712,8 +718,8 @@ p.cw-dialog-body:not(.cw-alert),
   display: grid;
   min-width: var(--menu-min-width);
   gap: var(--space-0-5);
-  padding: var(--space-1);
-  border: 1px solid var(--border-hover);
+  padding: var(--space-1-5);
+  border: var(--border-width) solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--bg-overlay);
   box-shadow: var(--shadow-popover);
@@ -793,17 +799,18 @@ p.cw-dialog-body:not(.cw-alert),
 :is(.cw-menu-panel, .cw-menu-panel > section) > details > summary {
   display: flex;
   width: 100%;
-  min-height: var(--control-height-sm);
+  min-height: var(--sidebar-row-height);
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-1-5) var(--space-2);
+  padding: 0 var(--menu-item-pad-x);
   border: 0;
   border-radius: var(--radius-md);
   background: transparent;
-  color: var(--fg-primary);
+  color: var(--fg-secondary);
   font: inherit;
   font-size: var(--text-secondary);
-  line-height: var(--leading-ui);
+  font-weight: var(--weight-regular);
+  line-height: var(--leading-none);
   text-align: left;
   cursor: pointer;
 }
@@ -811,9 +818,15 @@ p.cw-dialog-body:not(.cw-alert),
 .cw-menu-item:is(:hover, :focus-visible),
 :is(.cw-menu-panel, .cw-menu-panel > ul > li, .cw-menu-panel > section) > :is(a, button):not(.cw-button, .cw-icon-button, .cw-link-button):hover,
 :is(.cw-menu-panel, .cw-menu-panel > ul > li, .cw-menu-panel > section) > form > button:not(.cw-button):hover,
-:is(.cw-menu-panel, .cw-menu-panel > section) > details > summary:hover,
+:is(.cw-menu-panel, .cw-menu-panel > section) > details > summary:hover {
+  background: var(--bg-surface-hover);
+  color: var(--fg-heading);
+}
+
 .cw-menu-panel [aria-current="true"] {
   background: var(--bg-selected);
+  color: var(--fg-heading);
+  font-weight: var(--weight-medium);
 }
 
 /* An action that does not apply now stays in place, dimmed, and never highlights.

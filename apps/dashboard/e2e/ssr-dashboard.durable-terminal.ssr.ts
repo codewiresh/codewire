@@ -331,14 +331,13 @@ test("the back arrow, the notices and the plus start on one left line", async ({
   await expect(page.locator("[data-terminal-empty-state]")).toHaveAttribute("data-loading", "true");
   await expect(page.locator("[data-terminal-loading-spinner]")).toBeVisible();
   await page.locator("#fixture-lifecycle-message").evaluate((node) => { (node as HTMLElement).hidden = false; });
-  const glyph = "var(--icon-glyph-inset)";
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: width > 1024 ? 900 : 844 });
     await expectOnAnchorLines(page, `${width}`, ".cw-workspace", "var(--cw-workspace-gutter)", [
-      { selector: ".cw-terminal-back > .cw-icon", at: "start", plus: glyph },
+      { selector: ".cw-terminal-back > .cw-icon", at: "start" },
       { selector: "#fixture-lifecycle-message", at: "text" },
       { selector: ".cw-workspace-attention", at: "text" },
-      { selector: "[data-terminal-new] > .cw-icon", at: "start", plus: glyph },
+      { selector: "[data-terminal-new] > .cw-icon", at: "start" },
       // On a phone the actions wrap to their own row, which starts on the line.
       ...(width < 1024 ? [{ selector: ".cw-workspace-actions :is(a, button, summary)", at: "start" as const }] : []),
     ]);
@@ -6865,7 +6864,7 @@ test("tab pills keep concentric padding, align first tab icon and CPU with the b
     expect(connBox!.width, `${width}: healthy Connected stays visually collapsed`).toBeLessThanOrEqual(1);
 
     await expectOnAnchorLines(page, `workspace left rail at ${width}`, ".cw-workspace", "var(--cw-workspace-gutter)", [
-      { selector: ".cw-terminal-back > .cw-icon", at: "start", plus: "var(--icon-glyph-inset)" },
+      { selector: ".cw-terminal-back > .cw-icon", at: "start" },
       { selector: ".cw-terminal-tab-item .cw-terminal-tab > .cw-icon", at: "start" },
       { selector: ".cw-metrics-strip [data-metric-item='cpu']", at: "start" },
     ]);
@@ -6877,11 +6876,6 @@ test("tab pills keep concentric padding, align first tab icon and CPU with the b
       const tabIcon = pill.querySelector(".cw-terminal-tab > .cw-icon")!.getBoundingClientRect();
       const tabClose = pill.querySelector(".cw-terminal-tab-close")!.getBoundingClientRect();
       const backIcon = document.querySelector(".cw-terminal-back > .cw-icon")!.getBoundingClientRect();
-      const ruler = document.createElement("span");
-      ruler.style.cssText = "position:absolute;visibility:hidden;left:var(--icon-glyph-inset)";
-      document.querySelector(".cw-workspace")!.append(ruler);
-      const glyphInset = parseFloat(getComputedStyle(ruler).left);
-      ruler.remove();
 
       const strip = document.querySelector(".cw-metrics-strip")!;
       const stripStyle = getComputedStyle(strip);
@@ -6917,8 +6911,10 @@ test("tab pills keep concentric padding, align first tab icon and CPU with the b
         closeInsetTop: tabClose.top - pillRect.top,
         closeInsetBottom: pillRect.bottom - tabClose.bottom,
         closeInsetRight: pillRect.right - tabClose.right,
-        backArrowLeft: backIcon.left + glyphInset,
+        backArrowLeft: backIcon.left,
+        backArrowCenterX: backIcon.left + backIcon.width / 2,
         firstTabIconLeft: tabIcon.left,
+        firstTabIconCenterX: tabIcon.left + tabIcon.width / 2,
         cpuLeft: items[0].left,
         stripPadLeft: parseFloat(stripStyle.paddingLeft),
         stripPadRight: parseFloat(stripStyle.paddingRight),
@@ -6938,7 +6934,8 @@ test("tab pills keep concentric padding, align first tab icon and CPU with the b
     expect(Math.abs(geometry.closeInsetRight - geometry.closeInsetTop), `${width}`).toBeLessThanOrEqual(1);
     expect(Math.abs(geometry.closeInsetBottom - geometry.closeInsetTop), `${width}`).toBeLessThanOrEqual(1);
 
-    // (b) Back arrow, first tab icon, and CPU align on the exact same vertical rail.
+    // (b) Back arrow and first tab icon share one vertical centre line, and align flush with CPU on the workspace gutter.
+    expect(Math.abs(geometry.backArrowCenterX - geometry.firstTabIconCenterX), `${width}`).toBeLessThanOrEqual(1);
     expect(Math.abs(geometry.backArrowLeft - geometry.firstTabIconLeft), `${width}`).toBeLessThanOrEqual(1);
     expect(Math.abs(geometry.firstTabIconLeft - geometry.cpuLeft), `${width}`).toBeLessThanOrEqual(1);
     expect(Math.abs(geometry.backArrowLeft - geometry.cpuLeft), `${width}`).toBeLessThanOrEqual(1);

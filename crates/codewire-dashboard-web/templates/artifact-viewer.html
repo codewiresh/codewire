@@ -16,31 +16,55 @@
     <div class="cw-artifact-shell">
       <header class="cw-artifact-bar">
         <div class="cw-artifact-bar-meta">
-          <a class="cw-artifact-back" href="/{{ org_slug }}/artifacts/">{{ org_name }} / Artifacts</a>
+          <a class="cw-icon-button" href="/{{ org_slug }}/artifacts/" aria-label="Back to Artifacts" title="Back to Artifacts">
+            <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg>
+          </a>
           <h1 class="cw-artifact-title">{{ title }}</h1>
           {% if versions.len() > 1 %}
           <form class="cw-artifact-version-form" method="get" action="/a/{{ artifact_id }}">
             <label class="cw-sr-only" for="artifact-version-select">Artifact version</label>
-            <select id="artifact-version-select" class="cw-select" name="v">
+            <select id="artifact-version-select" class="cw-select cw-select--small" name="v" data-auto-submit>
               {% for item in versions %}
               <option value="{{ item.version_number }}"{% if item.version_number == version_number %} selected{% endif %}>v{{ item.version_number }}</option>
               {% endfor %}
             </select>
-            <button class="cw-button cw-button--outline" type="submit">Open</button>
+            <noscript><button class="cw-button cw-button--outline cw-button--small" type="submit">Open</button></noscript>
           </form>
           {% else %}
           <span class="cw-badge">v{{ version_number }}</span>
           {% endif %}
-          <span class="cw-badge">{% if shared_with_org %}{{ org_name }} members{% else %}Only me{% endif %}</span>
-          <span class="cw-artifact-byline">{{ byline }}</span>
+          {% if can_share %}
+          <button class="cw-icon-button" type="button" data-dialog-open="artifact-share-dialog" aria-haspopup="dialog" aria-controls="artifact-share-dialog" aria-label="{% if shared_with_org %}Organization{% else %}Private{% endif %}" title="{% if shared_with_org %}Organization{% else %}Private{% endif %}">
+            <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{% if shared_with_org %}icon-eye{% else %}icon-eye-off{% endif %}"/></svg>
+          </button>
+          {% else %}
+          <span class="cw-artifact-privacy" title="{% if shared_with_org %}Organization{% else %}Private{% endif %}">
+            <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{% if shared_with_org %}icon-eye{% else %}icon-eye-off{% endif %}"/></svg>
+            <span class="cw-sr-only">{% if shared_with_org %}Organization{% else %}Private{% endif %}</span>
+          </span>
+          {% endif %}
         </div>
         <div class="cw-artifact-bar-actions">
-          <button class="cw-button cw-button--outline" type="button" data-dialog-open="artifact-details-dialog" aria-haspopup="dialog" aria-controls="artifact-details-dialog">Details</button>
+          <button class="cw-icon-button" type="button" data-dialog-open="artifact-details-dialog" aria-haspopup="dialog" aria-controls="artifact-details-dialog" aria-label="Details" title="Details">
+            <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-info"/></svg>
+          </button>
           {% if can_share %}
-          <button class="cw-button cw-button--outline" type="button" data-dialog-open="artifact-share-dialog" aria-haspopup="dialog" aria-controls="artifact-share-dialog">Share</button>
+          <button class="cw-icon-button" type="button" data-dialog-open="artifact-share-dialog" aria-haspopup="dialog" aria-controls="artifact-share-dialog" aria-label="Share" title="Share">
+            <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-share"/></svg>
+          </button>
           {% endif %}
-          <a class="cw-button cw-button--outline" href="/a/{{ artifact_id }}/{{ version_number }}/download">Download</a>
-          <button class="cw-button" type="button" data-dialog-open="artifact-send-dialog" aria-haspopup="dialog" aria-controls="artifact-send-dialog">Send to Sandbox</button>
+          <a class="cw-icon-button" href="/a/{{ artifact_id }}/{{ version_number }}/download" aria-label="Download" title="Download">
+            <svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-download"/></svg>
+          </a>
+          <button class="cw-button cw-button--small" type="button" data-dialog-open="artifact-send-dialog" aria-haspopup="dialog" aria-controls="artifact-send-dialog">Send to Sandbox</button>
+          {% if can_share %}
+          <details class="cw-menu">
+            <summary class="cw-icon-button" aria-label="More artifact actions" title="More actions"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-more"/></svg></summary>
+            <div class="cw-menu-panel cw-menu-panel--end">
+              <button class="cw-menu-item cw-menu-danger" type="button" data-dialog-open="artifact-delete-dialog" aria-haspopup="dialog" aria-controls="artifact-delete-dialog">Delete artifact</button>
+            </div>
+          </details>
+          {% endif %}
         </div>
       </header>
 
@@ -74,42 +98,42 @@
 
     <dialog id="artifact-details-dialog" class="cw-dialog" data-dialog aria-labelledby="artifact-details-title">
       <header class="cw-dialog-header">
-        <h2 id="artifact-details-title">Artifact details</h2>
+        <h2 id="artifact-details-title">Details</h2>
+        <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
       </header>
       <div class="cw-dialog-body">
         <dl class="cw-artifact-meta-list">
-          <dt>File</dt><dd>{{ filename }}</dd>
-          <dt>Version</dt><dd>v{{ version_number }}</dd>
-          <dt>Size</dt><dd>{{ size_display }}</dd>
-          <dt>Content type</dt><dd>{{ content_type }}</dd>
-          <dt>SHA-256</dt><dd><code>{{ sha256 }}</code></dd>
-          <dt>Publisher</dt><dd>{{ publisher_display }}</dd>
+          <div class="cw-artifact-meta-row"><dt>File</dt><dd>{{ filename }}</dd></div>
+          <div class="cw-artifact-meta-row"><dt>Version</dt><dd>v{{ version_number }}</dd></div>
+          <div class="cw-artifact-meta-row"><dt>Size</dt><dd>{{ size_display }}</dd></div>
+          <div class="cw-artifact-meta-row"><dt>Type</dt><dd>{{ content_type }}</dd></div>
+          <div class="cw-artifact-meta-row"><dt>Published</dt><dd>{{ byline }}</dd></div>
+          <div class="cw-artifact-meta-row"><dt>Publisher</dt><dd>{{ publisher_display }}</dd></div>
           {% if !source_environment_name.is_empty() %}
-          <dt>Source Sandbox</dt><dd>{{ source_environment_name }}</dd>
+          <div class="cw-artifact-meta-row"><dt>Source</dt><dd>{{ source_environment_name }}</dd></div>
           {% endif %}
           {% if !source_session_id.is_empty() %}
-          <dt>Verified session</dt><dd><code>{{ source_session_id }}</code></dd>
+          <div class="cw-artifact-meta-row"><dt>Session</dt><dd><code>{{ source_session_id }}</code></dd></div>
           {% endif %}
-          <dt>Version link</dt><dd><code>/a/{{ artifact_id }}/{{ version_number }}</code></dd>
+          <div class="cw-artifact-meta-row"><dt>Link</dt><dd><code>/a/{{ artifact_id }}/{{ version_number }}</code></dd></div>
+          <div class="cw-artifact-meta-row"><dt>SHA-256</dt><dd><code>{{ sha256 }}</code></dd></div>
         </dl>
       </div>
-      <footer class="cw-dialog-actions">
-        <button class="cw-button cw-button--outline" type="button" data-dialog-close>Close</button>
-      </footer>
     </dialog>
 
     {% if can_share %}
     <dialog id="artifact-share-dialog" class="cw-dialog" data-dialog aria-labelledby="artifact-share-title">
       <header class="cw-dialog-header">
         <h2 id="artifact-share-title">Share artifact</h2>
+        <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
       </header>
       <form class="cw-dialog-body cw-form" method="post" action="/a/{{ artifact_id }}/{{ version_number }}/share">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}">
         <label class="cw-field">
           <span>Who can open this artifact</span>
           <select class="cw-select" name="visibility">
-            <option value="private"{% if !shared_with_org %} selected{% endif %}>Only me</option>
-            <option value="org_members"{% if shared_with_org %} selected{% endif %}>{{ org_name }} members</option>
+            <option value="private"{% if !shared_with_org %} selected{% endif %}>Private</option>
+            <option value="org_members"{% if shared_with_org %} selected{% endif %}>Organization</option>
           </select>
         </label>
         <p class="cw-muted">Permission is checked live on every view and download. Revoking access takes effect immediately.</p>
@@ -153,5 +177,23 @@
         {% endif %}
       </form>
     </dialog>
+    {% if can_share %}
+    <dialog id="artifact-delete-dialog" class="cw-dialog" data-dialog aria-labelledby="artifact-delete-title">
+      <header class="cw-dialog-header">
+        <h2 id="artifact-delete-title">Delete artifact</h2>
+        <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
+      </header>
+      <form class="cw-dialog-body cw-form" id="artifact-delete-form" method="post" action="/a/{{ artifact_id }}/delete">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="org_slug" value="{{ org_slug }}">
+        <input type="hidden" name="version" value="{{ version_number }}">
+        <p class="cw-muted">Permanently delete <strong>{{ title }}</strong> and all of its published versions? Existing links will stop working immediately.</p>
+      </form>
+      <footer class="cw-dialog-actions">
+        <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+        <button class="cw-button cw-danger-button" type="submit" form="artifact-delete-form">Delete</button>
+      </footer>
+    </dialog>
+    {% endif %}
   </body>
 </html>

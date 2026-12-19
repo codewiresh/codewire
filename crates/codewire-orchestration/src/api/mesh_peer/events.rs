@@ -15,22 +15,24 @@ use super::inbox::read_self_inbox;
 use super::mailbox::{
     MAX_ACK_IDS_PER_REQUEST, MAX_STORED_ACK_IDS, MAX_WAIT_MESSAGE_IDS,
     MESH_AGENT_MESSAGES_NOTIFY_CHANNEL, load_inbox_cursor, normalize_cursor_scope,
-    report_status_from_proto,
+    notify_mesh_live, report_status_from_proto,
 };
 use super::messages::get_mesh_message;
 use super::{MAX_WAIT_UP_TO_SECONDS, is_terminal_state, require_agent_mesh_enabled};
 use crate::api::ApiState;
+use crate::api::environments::require_environment_access;
 
 struct ResolvedSelfScope {
     org_id: String,
     environment_id: String,
 }
 
-fn resolve_self_scope(
+async fn resolve_self_scope(
     state: &ApiState,
     caller: AuthenticatedCaller<'_>,
     req_org_id: &str,
     from_local_peer_id: &str,
+    target_peer_id: &str,
 ) -> AppResult<ResolvedSelfScope> {
     match caller {
         AuthenticatedCaller::Sandbox(sandbox) => {
@@ -46,7 +48,8 @@ fn resolve_self_scope(
         }
         AuthenticatedCaller::User(user) => {
             let local_peer = from_local_peer_id.trim();
-            if local_peer.is_empty() {
+            let target_peer = target_peer_id.trim();
+            if local_peer.is_empty() && target_peer.is_empty() {
                 return Err(AppError::BadRequest(
                     "self-inbox operations require an in-sandbox caller or from_local_peer_id"
                         .into(),
@@ -57,13 +60,39 @@ fn resolve_self_scope(
             if org_id.is_empty() {
                 return Err(AppError::BadRequest("org_id is required".into()));
             }
-            let snap = state
-                .local_mesh_peers
-                .verify_caller(&user.user_id, org_id, local_peer)?;
-            Ok(ResolvedSelfScope {
-                org_id: snap.org_id,
-                environment_id: snap.peer_id,
-            })
+            if !local_peer.is_empty() {
+                let snap =
+                    state
+                        .local_mesh_peers
+                        .verify_caller(&user.user_id, org_id, local_peer)?;
+                Ok(ResolvedSelfScope {
+                    org_id: snap.org_id,
+                    environment_id: snap.peer_id,
+                })
+            } else if let Ok(snap) =
+                state
+                    .local_mesh_peers
+                    .verify_caller(&user.user_id, org_id, target_peer)
+            {
+                Ok(ResolvedSelfScope {
+                    org_id: snap.org_id,
+                    environment_id: snap.peer_id,
+                })
+            } else {
+                require_environment_access(
+                    &state.pool,
+                    user,
+                    target_peer,
+                    org_id,
+                    "operator",
+                    "access denied",
+                )
+                .await?;
+                Ok(ResolvedSelfScope {
+                    org_id: org_id.to_owned(),
+                    environment_id: target_peer.to_owned(),
+                })
+            }
         }
     }
 }
@@ -73,7 +102,14 @@ pub async fn ack_self_inbox(
     caller: AuthenticatedCaller<'_>,
     request: &proto::AckSelfInboxRequest,
 ) -> AppResult<proto::AckSelfInboxResponse> {
-    let resolved = resolve_self_scope(state, caller, &request.org_id, &request.from_local_peer_id)?;
+    let resolved = resolve_self_scope(
+        state,
+        caller,
+        &request.org_id,
+        &request.from_local_peer_id,
+        &request.target_peer_id,
+    )
+    .await?;
     if !request.ack_all && request.message_ids.is_empty() {
         return Err(AppError::BadRequest(
             "specify message_ids or ack_all=true".into(),
@@ -172,6 +208,8 @@ pub async fn ack_self_inbox(
     .execute(&state.pool)
     .await?;
 
+    notify_mesh_live(&state.pool, &resolved.org_id).await;
+
     Ok(proto::AckSelfInboxResponse {
         acked_through_seq: next_seq,
         acked_count,
@@ -220,12 +258,16 @@ pub async fn wait_mesh_events(
     }
 
     let watch_target_peer = if request.watch_inbox {
-        Some(resolve_self_scope(
-            state,
-            caller,
-            &request.org_id,
-            &request.from_local_peer_id,
-        )?)
+        Some(
+            resolve_self_scope(
+                state,
+                caller,
+                &request.org_id,
+                &request.from_local_peer_id,
+                "",
+            )
+            .await?,
+        )
     } else {
         None
     };

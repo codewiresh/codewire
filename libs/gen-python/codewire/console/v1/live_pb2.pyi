@@ -11,7 +11,7 @@ class WatchRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class WatchResponse(_message.Message):
-    __slots__ = ("resync", "heartbeat", "sandbox", "resize", "credit", "audit", "session", "network_policy")
+    __slots__ = ("resync", "heartbeat", "sandbox", "resize", "credit", "audit", "session", "network_policy", "mesh_message")
     RESYNC_FIELD_NUMBER: _ClassVar[int]
     HEARTBEAT_FIELD_NUMBER: _ClassVar[int]
     SANDBOX_FIELD_NUMBER: _ClassVar[int]
@@ -20,6 +20,7 @@ class WatchResponse(_message.Message):
     AUDIT_FIELD_NUMBER: _ClassVar[int]
     SESSION_FIELD_NUMBER: _ClassVar[int]
     NETWORK_POLICY_FIELD_NUMBER: _ClassVar[int]
+    MESH_MESSAGE_FIELD_NUMBER: _ClassVar[int]
     resync: LiveResync
     heartbeat: LiveHeartbeat
     sandbox: SandboxChanged
@@ -28,7 +29,8 @@ class WatchResponse(_message.Message):
     audit: AuditChanged
     session: SessionChanged
     network_policy: NetworkPolicyChanged
-    def __init__(self, resync: _Optional[_Union[LiveResync, _Mapping]] = ..., heartbeat: _Optional[_Union[LiveHeartbeat, _Mapping]] = ..., sandbox: _Optional[_Union[SandboxChanged, _Mapping]] = ..., resize: _Optional[_Union[ResizeChanged, _Mapping]] = ..., credit: _Optional[_Union[CreditChanged, _Mapping]] = ..., audit: _Optional[_Union[AuditChanged, _Mapping]] = ..., session: _Optional[_Union[SessionChanged, _Mapping]] = ..., network_policy: _Optional[_Union[NetworkPolicyChanged, _Mapping]] = ...) -> None: ...
+    mesh_message: MeshMessageChanged
+    def __init__(self, resync: _Optional[_Union[LiveResync, _Mapping]] = ..., heartbeat: _Optional[_Union[LiveHeartbeat, _Mapping]] = ..., sandbox: _Optional[_Union[SandboxChanged, _Mapping]] = ..., resize: _Optional[_Union[ResizeChanged, _Mapping]] = ..., credit: _Optional[_Union[CreditChanged, _Mapping]] = ..., audit: _Optional[_Union[AuditChanged, _Mapping]] = ..., session: _Optional[_Union[SessionChanged, _Mapping]] = ..., network_policy: _Optional[_Union[NetworkPolicyChanged, _Mapping]] = ..., mesh_message: _Optional[_Union[MeshMessageChanged, _Mapping]] = ...) -> None: ...
 
 class LiveResync(_message.Message):
     __slots__ = ()
@@ -79,6 +81,12 @@ class CreditChanged(_message.Message):
     def __init__(self, org_id: _Optional[str] = ...) -> None: ...
 
 class NetworkPolicyChanged(_message.Message):
+    __slots__ = ("org_id",)
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    def __init__(self, org_id: _Optional[str] = ...) -> None: ...
+
+class MeshMessageChanged(_message.Message):
     __slots__ = ("org_id",)
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     org_id: str

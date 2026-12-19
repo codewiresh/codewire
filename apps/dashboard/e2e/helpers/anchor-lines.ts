@@ -60,16 +60,16 @@ export async function expectOnAnchorLines(page: Page, label: string, container: 
 }
 
 // The sidebar's grid (routes/dashboard.css) puts every mark on one of two
-// anchor lines: on the left the collapse icon, the organization badge, the
-// create plus, the sort icon, the footer icons and the account badge; on the
-// right the chevrons, the view-all icon and the rail's status dots. The
-// wordmark starts on the text column line beside the collapse icon.
+// mirror-symmetric anchor lines (24px from each edge): on the left the collapse
+// icon, the Mesh network icon, the create plus, the first dock icon and the
+// account badge; on the right the org switcher chevrons, the Mesh chevron, the
+// view-all icon, the rail's status dots, the last dock icon and the account
+// chevrons.
 export const sidebarLeftAnchors: AnchorCheck[] = [
   { selector: "[data-sidebar-close] .cw-icon", at: "centre" },
-  { selector: ".cw-org-switcher > summary .cw-org-initial", at: "centre" },
-  { selector: ".cw-console-create > .cw-icon", at: "centre" },
-  { selector: "[data-rail-sort] .cw-icon", at: "centre" },
-  { selector: ".cw-console-get-started .cw-nav-link > .cw-icon", at: "centre" },
+  { selector: ".cw-mesh-dropdown > summary > .cw-icon:first-child", at: "centre" },
+  { selector: ".cw-rail-create-link > .cw-icon", at: "centre" },
+  { selector: ".cw-sidebar-dock > .cw-dock-btn:first-child > .cw-icon", at: "centre" },
   { selector: ".cw-account-menu > summary .cw-org-initial", at: "centre" },
 ];
 export const contextNavLeftAnchors: AnchorCheck[] = [
@@ -79,7 +79,9 @@ export const contextNavLeftAnchors: AnchorCheck[] = [
 ];
 export const sidebarRightAnchors: AnchorCheck[] = [
   { selector: ".cw-org-chevron", at: "centre", side: "right" },
+  { selector: ".cw-mesh-dropdown > summary > .cw-chevron-sm", at: "centre", side: "right" },
   { selector: "[aria-label='View all sandboxes'] .cw-icon", at: "centre", side: "right" },
   { selector: ".cw-rail-dot", at: "centre", side: "right" },
+  { selector: ".cw-sidebar-dock > .cw-dock-btn:last-child > .cw-icon", at: "centre", side: "right" },
   { selector: ".cw-account-chevrons", at: "centre", side: "right" },
 ];

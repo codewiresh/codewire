@@ -8,8 +8,9 @@ use std::time::Duration;
 use buffa_types::Timestamp;
 use codewire_daemon_bridge::drain::{Restart, end_at};
 use codewire_proto::codewire::console::v1::{
-    AuditChanged, CreditChanged, LiveHeartbeat, LiveService, NetworkPolicyChanged, ResizeChanged,
-    SandboxChanged, SessionChanged, WatchRequest, WatchResponse, watch_response::Event,
+    AuditChanged, CreditChanged, LiveHeartbeat, LiveService, MeshMessageChanged,
+    NetworkPolicyChanged, ResizeChanged, SandboxChanged, SessionChanged, WatchRequest,
+    WatchResponse, watch_response::Event,
 };
 use codewire_server_core::connect::{auth_user, rpc_app_error};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult, ServiceStream};
@@ -150,6 +151,10 @@ fn proto_watch_event(event: LiveEvent) -> WatchResponse {
             org_id: org.to_string(),
             ..Default::default()
         })),
+        LiveEvent::MeshMessage { org } => Event::MeshMessage(Box::new(MeshMessageChanged {
+            org_id: org.to_string(),
+            ..Default::default()
+        })),
     };
     WatchResponse {
         event: Some(event),
@@ -191,5 +196,11 @@ mod tests {
             panic!("not a network policy event");
         };
         assert_eq!(policy.org_id, "org");
+        let Some(Event::MeshMessage(mesh_message)) =
+            proto_watch_event(LiveEvent::MeshMessage { org: "org".into() }).event
+        else {
+            panic!("not a mesh message event");
+        };
+        assert_eq!(mesh_message.org_id, "org");
     }
 }

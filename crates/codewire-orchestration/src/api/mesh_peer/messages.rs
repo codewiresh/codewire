@@ -8,7 +8,7 @@ use codewire_daemon_proto::daemon::v1 as daemon_v1;
 use codewire_proto::codewire::v1 as proto;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::connect::{AuthenticatedCaller, sandbox_permission_denied};
-use codewire_server_core::sandbox_api_token::SandboxCapability;
+use codewire_server_core::sandbox_api_token::{SandboxCapabilities, SandboxCapability};
 use codewire_server_core::{AppError, AppResult};
 use sqlx::postgres::PgListener;
 use uuid::Uuid;
@@ -18,11 +18,12 @@ use super::host_managed::{
     select_host_managed_session,
 };
 use super::local_peers::{
-    ResolvedPeerCaller, dispatch_to_local_peer, get_local_target_message, resolve_peer_caller,
+    ResolvedPeerCaller, dispatch_to_local_peer, get_local_target_message, load_network_policy,
+    resolve_peer_caller,
 };
 use super::mailbox::{
-    append_cloud_mailbox, fingerprint_send_request, notify_mesh_event, report_status_to_proto,
-    target_offline_error, validate_report_and_metadata,
+    append_cloud_mailbox, fingerprint_send_request, notify_mesh_event, notify_mesh_live,
+    report_status_to_proto, target_offline_error, validate_report_and_metadata,
 };
 use super::peers::{is_daemon_session_running, is_managed_driver_command};
 use super::settlement::{reconcile_managed_mesh_message, spawn_managed_settlement_watcher};
@@ -35,7 +36,7 @@ use super::{
 use crate::api::environment_daemon::{
     list_environment_daemon_sessions_core, send_environment_daemon_session_input_core,
 };
-use crate::api::environments::require_environment_access;
+use crate::api::environments::{require_environment_access, require_org_member};
 use crate::api::{ApiState, platform_agents};
 
 #[derive(sqlx::FromRow)]
@@ -546,15 +547,56 @@ pub async fn send_mesh_message(
     caller: AuthenticatedCaller<'_>,
     request: &proto::SendMeshMessageRequest,
 ) -> AppResult<proto::SendMeshMessageResponse> {
-    let resolved = resolve_peer_caller(
-        state,
-        caller,
-        &request.org_id,
-        None,
-        &request.from_local_peer_id,
-        "SendMeshMessage is for Mesh peer-to-peer messaging; use EnvironmentAgentService for user messages",
-    )
-    .await?;
+    let resolved = match caller {
+        AuthenticatedCaller::User(user)
+            if request.from_local_peer_id.trim().is_empty()
+                && !request.network_id.trim().is_empty() =>
+        {
+            require_agent_mesh_enabled(state)?;
+            let org_id = request.org_id.trim();
+            let network_id = request.network_id.trim();
+            if org_id.is_empty() || !crate::environment_mesh::valid_network_id(network_id) {
+                return Err(AppError::BadRequest(
+                    "org_id and valid network_id are required".into(),
+                ));
+            }
+            require_org_member(&state.pool, user, org_id).await?;
+            let network_policy = load_network_policy(&state.pool, org_id, network_id).await?;
+            let capabilities = SandboxCapabilities::for_mesh_network_policy(
+                state.agent_mesh_enabled,
+                Some(network_policy.as_str()),
+            );
+            let node_name: String = sqlx::query_scalar(
+                "SELECT COALESCE(NULLIF(BTRIM(name), ''), NULLIF(split_part(email, '@', 1), ''), 'console') \
+                 FROM users WHERE id = $1",
+            )
+            .bind(&user.user_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .unwrap_or_else(|| "console".to_owned());
+            ResolvedPeerCaller {
+                peer_id: format!("user:{}", user.user_id),
+                is_local: true,
+                org_id: org_id.to_owned(),
+                network_id: network_id.to_owned(),
+                node_name,
+                network_policy,
+                caller_user: user.clone(),
+                capabilities,
+            }
+        }
+        _ => {
+            resolve_peer_caller(
+                state,
+                caller,
+                &request.org_id,
+                None,
+                &request.from_local_peer_id,
+                "SendMeshMessage is for Mesh peer-to-peer messaging; use EnvironmentAgentService for user messages",
+            )
+            .await?
+        }
+    };
     if !resolved.capabilities.allows(SandboxCapability::MeshMessage) {
         return Err(sandbox_permission_denied(
             "this sandbox lacks the mesh-message capability",
@@ -737,6 +779,7 @@ pub async fn send_mesh_message(
     };
 
     let now = chrono::Utc::now();
+    notify_mesh_live(&state.pool, &resolved.org_id).await;
     Ok(proto::SendMeshMessageResponse {
         message: Some(proto::MeshPeerMessage {
             message_id: message_id_str,

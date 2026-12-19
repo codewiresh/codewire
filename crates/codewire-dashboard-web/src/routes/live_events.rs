@@ -55,6 +55,7 @@ pub(super) fn frame(response: &WatchResponse) -> Option<Bytes> {
             json!({"organization": change.org_id, "environment": change.environment_id}),
         ),
         Event::NetworkPolicy(change) => ("network_policy", json!({"organization": change.org_id})),
+        Event::MeshMessage(change) => ("mesh_message", json!({"organization": change.org_id})),
     };
     Some(Bytes::from(format!("event: {name}\ndata: {data}\n\n")))
 }

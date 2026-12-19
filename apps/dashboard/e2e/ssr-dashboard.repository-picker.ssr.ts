@@ -135,7 +135,7 @@ for (const choices of ["rendered", "background"] as const) {
     await serveClosedCreateDrawer(page, choices);
     // Whatever the closed drawer did in the background has settled.
     await page.waitForLoadState("networkidle");
-    await page.getByRole("link", { name: "Create Sandbox", exact: true }).click();
+    await page.getByRole("link", { name: "Create Machine", exact: true }).click();
     const browser = page.locator("[data-github-browser]");
     await expect(browser).toBeVisible();
     await expect(browser.getByRole("button", { name: "Add synthetic-user/opened-later Public", exact: true })).toBeVisible();
@@ -170,7 +170,7 @@ test("closing Create during a repository load restarts it when Create opens agai
   await expect(page.locator("[data-drawer]")).toBeHidden();
   held = false;
   release();
-  await page.getByRole("link", { name: "Create Sandbox", exact: true }).click();
+  await page.getByRole("link", { name: "Create Machine", exact: true }).click();
   await expect(browser.getByRole("button", { name: "Add synthetic-user/reopened Public", exact: true })).toBeVisible();
   await expect(browser.locator("[data-github-results]")).not.toHaveAttribute("aria-busy", "true");
   expect(requests).toBe(2);

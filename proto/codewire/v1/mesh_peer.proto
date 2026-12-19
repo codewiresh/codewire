@@ -238,6 +238,9 @@ message SendMeshMessageRequest {
   // Optional bounded key=value metadata (<= 16 entries, key <= 64 B, value <= 512 B,
   // total <= 4 KiB). Delivered to the target mailbox only; never persisted in PG.
   map<string, string> metadata = 12;
+  // Optional Mesh network ID for an authenticated organization member sending
+  // a console message directly to target_peer without a local peer bridge.
+  string network_id = 13;
 }
 
 message SendMeshMessageResponse {
@@ -280,6 +283,9 @@ message ReadSelfInboxRequest {
   string from_peer_filter = 7;
   // Active local peer ID when forwarded by a host-side Mesh peer bridge.
   string from_local_peer_id = 8;
+  // Optional target peer ID (environment or owned local peer) when an
+  // authenticated organization member reads that peer's inbox from the console.
+  string target_peer_id = 9;
 }
 
 message ReadSelfInboxResponse {
@@ -325,6 +331,9 @@ message AckSelfInboxRequest {
   uint64 through_seq = 6;
   // Active local peer ID when forwarded by a host-side Mesh peer bridge.
   string from_local_peer_id = 7;
+  // Optional target peer ID (environment or owned local peer) when an
+  // authenticated organization member acknowledges entries from the console.
+  string target_peer_id = 8;
 }
 
 message AckSelfInboxResponse {

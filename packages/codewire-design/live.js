@@ -14,7 +14,7 @@
 // timer for server state the live-state rule allows.
 (() => {
   if (typeof window.EventSource !== "function") return;
-  const KINDS = ["sandbox", "resize", "credit", "audit", "session", "network_policy", "resync"];
+  const KINDS = ["sandbox", "resize", "credit", "audit", "session", "network_policy", "mesh_message", "resync"];
   const FALLBACK_MS = 60_000;
   // Minimum wait before retrying SSE after entering fallback on an explicit
   // demand or visibility return, so a 401/403 refusal never tight-loops.

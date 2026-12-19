@@ -520,7 +520,7 @@ async fn signed_in_updates_renders_inside_dashboard_chrome_while_signed_out_stay
     assert!(dash_html.contains("routes/dashboard-v1.css"));
     assert!(dash_html.contains("cw-console-header"));
     assert!(dash_html.contains("<strong>updates</strong>"));
-    assert!(dash_html.contains(r#"<a class="cw-nav-link" href="/updates" aria-current="page">"#));
+    assert!(dash_html.contains(r#"<a class="cw-menu-item" href="/updates" aria-current="page">"#));
     assert!(dash_html.contains("Beta Team"));
     assert!(dash_html.contains("Ada Lovelace"));
     assert!(dash_html.contains("Fork a sandbox."));
@@ -593,6 +593,6 @@ async fn signed_in_updates_renders_unavailable_state_inside_dashboard_chrome() {
     assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     let html = res.text().await.unwrap();
     assert!(html.contains("data-dashboard-app"));
-    assert!(html.contains(r#"<a class="cw-nav-link" href="/updates" aria-current="page">"#));
+    assert!(html.contains(r#"<a class="cw-menu-item" href="/updates" aria-current="page">"#));
     assert!(html.contains("Updates can’t be loaded right now."));
 }

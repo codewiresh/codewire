@@ -7,12 +7,12 @@ use codewire_proto::codewire::v1::{
     AbortArtifactUploadRequest, AbortArtifactUploadResponse, ArtifactRenderKind as ProtoRenderKind,
     ArtifactService, ArtifactServiceExt, ArtifactSummary, ArtifactVersionInfo,
     ArtifactVisibility as ProtoVisibility, BeginArtifactUploadRequest, BeginArtifactUploadResponse,
-    CompleteArtifactUploadRequest, CompleteArtifactUploadResponse, DownloadArtifactVersionRequest,
-    DownloadArtifactVersionResponse, GetArtifactVersionRequest, GetArtifactVersionResponse,
-    ListArtifactsRequest, ListArtifactsResponse, SendArtifactToSandboxRequest,
-    SendArtifactToSandboxResponse, UpdateArtifactVisibilityRequest,
-    UpdateArtifactVisibilityResponse, UploadArtifactChunkRequest, UploadArtifactChunkResponse,
-    download_artifact_version_response,
+    CompleteArtifactUploadRequest, CompleteArtifactUploadResponse, DeleteArtifactRequest,
+    DeleteArtifactResponse, DownloadArtifactVersionRequest, DownloadArtifactVersionResponse,
+    GetArtifactVersionRequest, GetArtifactVersionResponse, ListArtifactsRequest,
+    ListArtifactsResponse, SendArtifactToSandboxRequest, SendArtifactToSandboxResponse,
+    UpdateArtifactVisibilityRequest, UpdateArtifactVisibilityResponse, UploadArtifactChunkRequest,
+    UploadArtifactChunkResponse, download_artifact_version_response,
 };
 use codewire_server_core::AppError;
 use codewire_server_core::connect::{AuthenticatedCaller, auth_caller, auth_user, wire_error};
@@ -25,9 +25,9 @@ use crate::api::ApiState;
 use crate::api::artifacts::classify::{ArtifactRenderKind, ArtifactVisibility};
 use crate::api::artifacts::{
     ArtifactSummaryRecord, ArtifactVersionRecord, BeginUploadInput, PublishCaller,
-    abort_upload_core, begin_upload_core, complete_upload_core, download_version_core,
-    get_version_core, list_artifacts_core, send_to_sandbox_core, update_visibility_core,
-    upload_chunk_core,
+    abort_upload_core, begin_upload_core, complete_upload_core, delete_artifact_core,
+    download_version_core, get_version_core, list_artifacts_core, send_to_sandbox_core,
+    update_visibility_core, upload_chunk_core,
 };
 
 const DOWNLOAD_STREAM_CHUNK_BYTES: usize = 256 * 1024;
@@ -362,5 +362,18 @@ impl ArtifactService for ArtifactConnectService {
             sha256: output.sha256,
             ..Default::default()
         })
+    }
+
+    async fn delete_artifact(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, DeleteArtifactRequest>,
+    ) -> ServiceResult<DeleteArtifactResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let req = request.view();
+        delete_artifact_core(&self.state, &user, req.artifact_id)
+            .await
+            .map_err(|e| rpc_error(&e, &ctx))?;
+        connectrpc::Response::ok(DeleteArtifactResponse::default())
     }
 }
