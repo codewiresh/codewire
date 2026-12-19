@@ -21,6 +21,7 @@ pub mod cw_runtime_live;
 #[cfg(target_os = "linux")]
 pub mod cw_runtime_publisher;
 mod egress_ca;
+pub mod export_capture;
 pub mod image_disk;
 mod newc;
 mod progress;
@@ -83,6 +84,15 @@ pub use codewire_network_session::{
     NetworkHostReady, NetworkKey, NetworkRole, NetworkSession, encoded_network_frame_len,
 };
 pub use egress_ca::{EgressCaCertificate, EgressCaError, MAX_EGRESS_CA_DER_BYTES};
+pub use export_capture::{
+    DEFAULT_MAX_EXPORT_UNCOMPRESSED_BYTES, ExportCaptureError, ExportCaptureOptions,
+    ExportCaptureRequest, ExportCaptureSummary, FRAME_TAG_ERROR, FRAME_TAG_SUMMARY,
+    FRAME_TAG_TAR_CHUNK, GUEST_EXPORT_CAPTURE_ABI_MARKER, GUEST_EXPORT_CAPTURE_VSOCK_PORT,
+    MAX_EXPORT_ENTRIES, MAX_EXPORT_FRAME_BYTES, MAX_EXPORT_PATH_BYTES, MAX_EXPORT_PATH_DEPTH,
+    MAX_EXPORT_REQUEST_BYTES, StripReason, build_scrubbed_tar, classify_home_strip,
+    default_include_home, is_sensitive_warning_path, is_ssh_private_key_name, read_frame,
+    scan_export_inventory, write_frame,
+};
 #[cfg(target_os = "linux")]
 pub use newc::write_canonical_guest_root_initramfs_with_cw;
 pub use newc::{

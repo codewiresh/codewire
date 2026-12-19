@@ -15,9 +15,11 @@ use codewire_vmm_guest_probe::hosted_control::{
 };
 use codewire_vmm_guest_probe::image_disk::IMAGE_DISK_SERIAL;
 
+mod export_capture;
 mod image_build;
 mod oci_pull;
 pub mod sev_snp;
+pub use export_capture::{EXPORT_CAPTURE_MEMORY_MIB, EXPORT_CAPTURE_VCPUS, ExportCaptureVmConfig};
 pub use image_build::ImageBuildVmConfig;
 pub use oci_pull::OciPullVmConfig;
 pub use sev_snp::ConfidentialSnpVmConfig;

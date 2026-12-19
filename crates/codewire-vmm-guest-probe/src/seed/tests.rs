@@ -1148,3 +1148,26 @@ fn sandbox_server_url_round_trips_and_rejects_non_https_or_credentialed_urls() {
         .with_hosted();
     assert_eq!(hosted.validate(), Err(SeedError::InvalidHosted));
 }
+
+#[test]
+fn export_capture_seed_round_trips_and_fails_closed_with_other_flags() {
+    let vm_id = Uuid::new_v4();
+    let seed = Seed::for_export_capture(vm_id, 17777, TOKEN).unwrap();
+    assert!(seed.export_capture());
+    assert!(!seed.oci_pull());
+    assert!(!seed.image_build());
+    assert!(!seed.hosted());
+
+    let encoded = seed.encode();
+    assert_eq!(get_u16(&encoded, FLAGS_OFFSET), EXPORT_CAPTURE_FLAG);
+    let decoded = Seed::decode(&encoded).unwrap();
+    assert_eq!(decoded, seed);
+
+    let mut with_docker = Seed::for_export_capture(vm_id, 17777, TOKEN).unwrap();
+    with_docker.docker_data_disk = true;
+    assert_eq!(with_docker.validate(), Err(SeedError::InvalidExportCapture));
+
+    let mut with_url = Seed::for_export_capture(vm_id, 17777, TOKEN).unwrap();
+    with_url.sandbox_server_url = Some("https://codewire.sh".to_owned());
+    assert_eq!(with_url.validate(), Err(SeedError::InvalidExportCapture));
+}

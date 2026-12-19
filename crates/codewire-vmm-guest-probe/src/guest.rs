@@ -71,6 +71,7 @@ use bootstrap::runtime_path_environment;
 use bootstrap::with_boot_selection;
 pub mod confidential;
 pub mod egress_trust;
+mod export_capture;
 mod hosted;
 mod hosted_ingress;
 pub(crate) mod hosted_oci;
@@ -415,6 +416,9 @@ pub fn run_init() -> Result<()> {
     }
     if seed.oci_pull() {
         return oci_pull::run(&seed, &seed_device);
+    }
+    if seed.export_capture() {
+        return export_capture::run(&seed, &seed_device);
     }
     let state_device = wait_for_disk_by_serial(
         Path::new(SYS_BLOCK_PATH),

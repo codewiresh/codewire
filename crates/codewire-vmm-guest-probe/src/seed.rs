@@ -100,6 +100,10 @@ const OCI_PULL_FLAG: u16 = 1 << 12;
 /// The host's saved public `https` server origin (#5103), passed to guest
 /// sessions as `CODEWIRE_SANDBOX_SERVER_URL` (never a credential).
 const SANDBOX_SERVER_URL_PRESENT_FLAG: u16 = 1 << 13;
+/// Read-only local VM export capture guest (`docs/journeys/local-vm-export.md`):
+/// mounts only `CWSTATE1` read-only, streams a scrubbed `pax` tar over vsock,
+/// and powers off. Exclusive of every workload, credential, and network flag.
+const EXPORT_CAPTURE_FLAG: u16 = 1 << 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetupBinding {
@@ -166,6 +170,7 @@ pub struct Seed {
     image_disk: bool,
     hosted: bool,
     oci_pull: bool,
+    export_capture: bool,
 }
 
 impl Seed {
@@ -195,6 +200,7 @@ impl Seed {
             image_disk: false,
             hosted: false,
             oci_pull: false,
+            export_capture: false,
         };
         seed.validate()?;
         Ok(seed)
@@ -231,6 +237,19 @@ impl Seed {
         Ok(seed)
     }
 
+    /// The seed of a read-only local VM export capture guest: a fresh VM id
+    /// and single-use auth token for this capture, and nothing else.
+    pub fn for_export_capture(
+        capture_vm_id: Uuid,
+        daemon_vsock_port: u32,
+        auth_token: impl Into<String>,
+    ) -> Result<Self, SeedError> {
+        let mut seed = Self::new(capture_vm_id, 1, daemon_vsock_port, auth_token)?;
+        seed.export_capture = true;
+        seed.validate()?;
+        Ok(seed)
+    }
+
     pub fn new_with_setup(
         vm_id: Uuid,
         generation: u64,
@@ -258,6 +277,7 @@ impl Seed {
             image_disk: false,
             hosted: false,
             oci_pull: false,
+            export_capture: false,
         };
         seed.validate()?;
         Ok(seed)
@@ -291,6 +311,7 @@ impl Seed {
             image_disk: false,
             hosted: false,
             oci_pull: false,
+            export_capture: false,
         };
         seed.validate()?;
         Ok(seed)
@@ -325,6 +346,7 @@ impl Seed {
             image_disk: false,
             hosted: false,
             oci_pull: false,
+            export_capture: false,
         };
         seed.validate()?;
         Ok(seed)
@@ -491,6 +513,10 @@ impl Seed {
         self.oci_pull
     }
 
+    pub fn export_capture(&self) -> bool {
+        self.export_capture
+    }
+
     pub fn encode(&self) -> [u8; SEED_LEN] {
         // Construction and decoding are the only ways to obtain a Seed, so
         // these invariants have already been checked.
@@ -575,6 +601,9 @@ impl Seed {
         if self.oci_pull {
             flags |= OCI_PULL_FLAG;
         }
+        if self.export_capture {
+            flags |= EXPORT_CAPTURE_FLAG;
+        }
         put_u16(&mut bytes, FLAGS_OFFSET, flags);
         let encoded_clients = self.managed_credential_clients.encode();
         let clients = encoded_clients.as_bytes();
@@ -627,7 +656,8 @@ impl Seed {
                 | IMAGE_DISK_FLAG
                 | HOSTED_FLAG
                 | OCI_PULL_FLAG
-                | SANDBOX_SERVER_URL_PRESENT_FLAG)
+                | SANDBOX_SERVER_URL_PRESENT_FLAG
+                | EXPORT_CAPTURE_FLAG)
             != 0
             || bytes[RESERVED_OFFSET..RESERVED_END]
                 .iter()
@@ -722,6 +752,7 @@ impl Seed {
         seed.image_disk = flags & IMAGE_DISK_FLAG != 0;
         seed.hosted = flags & HOSTED_FLAG != 0;
         seed.oci_pull = flags & OCI_PULL_FLAG != 0;
+        seed.export_capture = flags & EXPORT_CAPTURE_FLAG != 0;
         seed.validate()?;
         Ok(seed)
     }
@@ -775,6 +806,7 @@ impl Seed {
                 || self.image_disk
                 || self.hosted
                 || self.oci_pull
+                || self.export_capture
                 || self.direct_shares_sha256.is_some()
                 || self.skill_snapshot_sha256.is_some()
                 || self.docker_data_disk
@@ -796,6 +828,7 @@ impl Seed {
                 || self.image_build
                 || self.image_disk
                 || self.hosted
+                || self.export_capture
                 || self.direct_shares_sha256.is_some()
                 || self.skill_snapshot_sha256.is_some()
                 || self.docker_data_disk
@@ -807,6 +840,27 @@ impl Seed {
                 || self.sandbox_server_url.is_some())
         {
             return Err(SeedError::InvalidOciPull);
+        }
+        // Capture mode fails closed: an export capture guest carries only its
+        // fresh single-use auth token and nothing a workload could use.
+        if self.export_capture
+            && (self.setup.is_some()
+                || self.image_build
+                || self.image_disk
+                || self.hosted
+                || self.oci_pull
+                || self.direct_shares_sha256.is_some()
+                || self.skill_snapshot_sha256.is_some()
+                || self.docker_data_disk
+                || self.environment_projection_sha256.is_some()
+                || self.managed_credential_clients != ManagedCredentialClients::default()
+                || self.cw_runtime_catalog_sha256.is_some()
+                || self.cw_runtime_moved_from_sha256.is_some()
+                || self.egress_ca.is_some()
+                || !self.placeholders.is_empty()
+                || self.sandbox_server_url.is_some())
+        {
+            return Err(SeedError::InvalidExportCapture);
         }
         Ok(())
     }
@@ -896,6 +950,8 @@ pub enum SeedError {
     InvalidHosted,
     #[error("an OCI pull guest's seed carries only its cw runtime catalog binding")]
     InvalidOciPull,
+    #[error("an export capture guest's seed carries no workload, credential, or runtime flags")]
+    InvalidExportCapture,
     #[error("seed sandbox server URL must be an absolute https origin")]
     InvalidSandboxServerUrl,
 }
