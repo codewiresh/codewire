@@ -52,11 +52,15 @@ pub fn annotate_pvc_selected_node(pvc: &mut PersistentVolumeClaim, node_name: &s
         .or_insert_with(|| node_name.to_owned());
 }
 
-/// Pin `pod` to `node_name` via `spec.affinity.nodeAffinity`
-/// (`kubernetes.io/hostname In [node_name]`), which is admitted by the direct
-/// warm-pool VAP (unlike `spec.nodeName`) and lets a snapshot-backed Pod
-/// pipeline concurrently with PVC binding without scheduler node-affinity
-/// mismatches (#7140).
+/// Pin an identity-labeled non-confidential Start `pod` to `node_name` via
+/// `spec.affinity.nodeAffinity` (`kubernetes.io/hostname In [node_name]`),
+/// which is admitted by the direct warm-pool VAP (unlike `spec.nodeName`) and
+/// lets a snapshot-backed Start Pod pipeline concurrently with PVC binding
+/// without scheduler node-affinity mismatches (#7140).
+///
+/// Do NOT call this on unclaimed warm-pool Pods (`cw-dpool-*`): the VAP
+/// forbids `spec.affinity` on warm-pool Pods; pre-bind the PVC via
+/// `annotate_pvc_selected_node` + `wait_for_snapshot_pvc_bound` instead.
 pub fn set_pod_storage_node_affinity(pod: &mut Pod, node_name: &str) {
     let node_name = node_name.trim();
     if node_name.is_empty() {

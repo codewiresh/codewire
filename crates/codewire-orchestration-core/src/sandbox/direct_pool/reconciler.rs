@@ -26,7 +26,7 @@ use super::oci_cache_store::{OciCacheEntryRow, OciCacheState, list_oci_cache_ent
 use super::orphan_sweeper::{CELL_ORPHAN_SWEEP_GRACE, select_orphan_leased_slots};
 use super::snapshot_prebind::{
     SNAPSHOT_PREBIND_MAX_WAIT, annotate_pvc_selected_node, pick_storage_node_for_snapshot_pvc,
-    set_pod_storage_node_affinity, wait_for_snapshot_pvc_bound,
+    wait_for_snapshot_pvc_bound,
 };
 use super::store::{
     DirectSlotState, NewWarmPoolSlot, WarmPoolSlotRow, delete_slot_row, insert_warming_slot,
@@ -1641,6 +1641,35 @@ async fn create_slots_bounded(
     created
 }
 
+/// Configure a direct warm-pool PVC to restore from `snapshot_name` and
+/// pre-bind on `selected_node` when known.
+///
+/// Unclaimed warm-pool Pods must never set `spec.affinity` (forbidden by the
+/// `codewire-orchestration-direct-warm-pool` ValidatingAdmissionPolicy, which
+/// restricts `spec.affinity` to identity-labeled non-confidential Start Pods).
+/// Stamping `volume.kubernetes.io/selected-node` and pre-binding the PVC before
+/// Pod creation lets `kube-scheduler` pin the Pod via the bound PV's
+/// `nodeAffinity` without mutating `pod.spec.affinity`.
+fn apply_snapshot_prebind_to_warming_slot(
+    pvc: &mut PersistentVolumeClaim,
+    snapshot_name: &str,
+    selected_node: Option<&str>,
+) -> bool {
+    if let Some(spec) = pvc.spec.as_mut() {
+        spec.data_source = Some(TypedLocalObjectReference {
+            api_group: Some("snapshot.storage.k8s.io".to_owned()),
+            kind: "VolumeSnapshot".to_owned(),
+            name: snapshot_name.to_owned(),
+        });
+    }
+    if let Some(node) = selected_node.map(str::trim).filter(|n| !n.is_empty()) {
+        annotate_pvc_selected_node(pvc, node);
+        true
+    } else {
+        false
+    }
+}
+
 async fn create_one_slot(
     client: &kube::Client,
     pods_api: &Api<Pod>,
@@ -1662,28 +1691,20 @@ async fn create_one_slot(
     )?;
 
     let prebind_snapshot = if let Some(snapshot_name) = pool_def.source_snapshot_name.as_deref() {
-        if let Some(spec) = objects.pvc.spec.as_mut() {
-            spec.data_source = Some(TypedLocalObjectReference {
-                api_group: Some("snapshot.storage.k8s.io".to_owned()),
-                kind: "VolumeSnapshot".to_owned(),
-                name: snapshot_name.to_owned(),
-            });
-        }
-        if let Some(pinned_node) = pool_def
+        let selected_node = match pool_def
             .source_snapshot_storage_node
             .as_deref()
             .map(str::trim)
             .filter(|n| !n.is_empty())
         {
-            annotate_pvc_selected_node(&mut objects.pvc, pinned_node);
-            set_pod_storage_node_affinity(&mut objects.pod, pinned_node);
-            false
-        } else if let Some(selected_node) = pick_storage_node_for_snapshot_pvc(client, true).await {
-            annotate_pvc_selected_node(&mut objects.pvc, &selected_node);
-            true
-        } else {
-            false
-        }
+            Some(pinned) => Some(pinned.to_owned()),
+            None => pick_storage_node_for_snapshot_pvc(client, true).await,
+        };
+        apply_snapshot_prebind_to_warming_slot(
+            &mut objects.pvc,
+            snapshot_name,
+            selected_node.as_deref(),
+        )
     } else {
         false
     };
@@ -2238,6 +2259,49 @@ mod tests {
             warming_slot_stuck_age(&running_pod, &bound_pvc),
             WARMING_STUCK_AGE
         );
+    }
+
+    #[test]
+    fn apply_snapshot_prebind_to_warming_slot_prebinds_pvc_without_pod_affinity() {
+        let mut pvc = PersistentVolumeClaim {
+            spec: Some(Default::default()),
+            ..Default::default()
+        };
+        let prebind = apply_snapshot_prebind_to_warming_slot(
+            &mut pvc,
+            "cw-ocicache-1111111111111111",
+            Some("runtime-node-1"),
+        );
+        assert!(
+            prebind,
+            "pinned snapshot storage node must pre-bind PVC so Pod needs no spec.affinity"
+        );
+        let ds = pvc
+            .spec
+            .as_ref()
+            .and_then(|s| s.data_source.as_ref())
+            .expect("data_source set");
+        assert_eq!(ds.kind, "VolumeSnapshot");
+        assert_eq!(ds.name, "cw-ocicache-1111111111111111");
+        assert_eq!(
+            pvc.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(super::super::blank_pvc::SELECTED_NODE_ANNOTATION))
+                .map(String::as_str),
+            Some("runtime-node-1")
+        );
+
+        let mut unpinned = PersistentVolumeClaim {
+            spec: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(!apply_snapshot_prebind_to_warming_slot(
+            &mut unpinned,
+            "cw-ocicache-2222222222222222",
+            None,
+        ));
+        assert!(unpinned.metadata.annotations.is_none());
     }
 
     #[test]
