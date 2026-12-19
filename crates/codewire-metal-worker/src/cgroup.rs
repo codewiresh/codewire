@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use crate::error::WorkerError;
 use crate::types::VmResources;
@@ -145,6 +147,19 @@ impl LinuxCgroupV2Manager {
 impl CgroupManager for LinuxCgroupV2Manager {
     fn create(&self, vm_id: &str, resources: VmResources) -> Result<CgroupHandle, WorkerError> {
         resources.validate().map_err(WorkerError::InvalidRequest)?;
+        fs::create_dir_all(&self.root)
+            .map_err(|err| WorkerError::Cgroup(format!("create {}: {err}", self.root.display())))?;
+        let subtree_control = self.root.join("cgroup.subtree_control");
+        if subtree_control.exists() {
+            let current = fs::read_to_string(&subtree_control).unwrap_or_default();
+            let controllers: Vec<&str> = current.split_whitespace().collect();
+            if !controllers.contains(&"cpu")
+                || !controllers.contains(&"memory")
+                || !controllers.contains(&"pids")
+            {
+                write_cgroup_file(&self.root, "cgroup.subtree_control", "+cpu +memory +pids\n")?;
+            }
+        }
         let dir = self.root.join(format!("vm-{vm_id}"));
         fs::create_dir_all(&dir)
             .map_err(|err| WorkerError::Cgroup(format!("create {}: {err}", dir.display())))?;
@@ -182,14 +197,24 @@ impl CgroupManager for LinuxCgroupV2Manager {
             // Best-effort atomic kill of any lingering VMM threads before rmdir.
             let _ = fs::write(&kill_path, "1\n");
         }
-        match fs::remove_dir(&handle.path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(WorkerError::Cgroup(format!(
-                "remove {}: {err}",
-                handle.path.display()
-            ))),
+        // Kernel thread teardown after `cgroup.kill` is asynchronous, so retry
+        // briefly on EBUSY before failing.
+        for attempt in 0..20 {
+            match fs::remove_dir(&handle.path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) if err.raw_os_error() == Some(16) && attempt < 19 => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    return Err(WorkerError::Cgroup(format!(
+                        "remove {}: {err}",
+                        handle.path.display()
+                    )));
+                }
+            }
         }
+        Ok(())
     }
 }
 

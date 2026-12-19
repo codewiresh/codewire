@@ -466,6 +466,39 @@ impl MetalVmManager {
             }
         };
 
+        let disk_path = vm_state_dir.join("disk.raw");
+        if matches!(req.launch_mode, LaunchMode::ColdBoot) && !disk_path.exists() {
+            const DEFAULT_SPARSE_DISK_BYTES: u64 = 64 * 1024 * 1024;
+            let init_disk = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&disk_path)
+                .and_then(|file| {
+                    file.set_len(DEFAULT_SPARSE_DISK_BYTES)?;
+                    fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o600))
+                });
+            if let Err(err) = init_disk {
+                if let Some(session) = &uffd_session {
+                    session.cancel_and_abort();
+                }
+                let _ = self.netns.destroy(&netns);
+                let _ = self.cgroups.destroy(&cgroup);
+                credentials.wipe();
+                let _ = fs::remove_dir_all(&vm_state_dir);
+                return Err((WorkerError::Io(err), resources));
+            }
+            if let Err(err) = chown_if_root(&disk_path, uid_slot.uid, uid_slot.gid) {
+                if let Some(session) = &uffd_session {
+                    session.cancel_and_abort();
+                }
+                let _ = self.netns.destroy(&netns);
+                let _ = self.cgroups.destroy(&cgroup);
+                credentials.wipe();
+                let _ = fs::remove_dir_all(&vm_state_dir);
+                return Err((err, resources));
+            }
+        }
+
         let launch_spec = VmmLaunchSpec {
             vm_id: req.vm_id.clone(),
             vm_state_dir: vm_state_dir.clone(),
@@ -473,7 +506,7 @@ impl MetalVmManager {
             resources,
             launch_mode: req.launch_mode.clone(),
             kernel_path: self.config.kernel_path.clone(),
-            disk_path: vm_state_dir.join("disk.raw"),
+            disk_path,
             snapshot_dir,
         };
 

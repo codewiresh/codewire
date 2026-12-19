@@ -6,6 +6,7 @@
 //! between VMs on the same Talos metal worker node.
 
 use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
@@ -48,8 +49,9 @@ pub fn guest_ip_for_slot(slot_index: u32) -> Result<String, WorkerError> {
     Ok(format!("100.64.{octet3}.{octet4}"))
 }
 
-/// Real Linux `ip netns` manager (zero custom kernel modules; uses standard
-/// Linux network namespaces on Talos).
+/// Real Linux network namespace manager using `util-linux` `unshare`/`umount`
+/// inside `netns_dir` (zero custom kernel modules; avoids touching host CNI
+/// `/run/netns` which Talos SELinux confines away from `pod_t`).
 #[derive(Debug)]
 pub struct LinuxNetnsManager {
     netns_dir: PathBuf,
@@ -69,16 +71,39 @@ impl NetnsManager for LinuxNetnsManager {
     fn create(&self, vm_id: &str, slot_index: u32) -> Result<NetnsHandle, WorkerError> {
         let name = format!("cw-vm-{vm_id}");
         let guest_ip = guest_ip_for_slot(slot_index)?;
-        let status = Command::new("ip")
-            .args(["netns", "add", &name])
+        fs::create_dir_all(&self.netns_dir).map_err(|err| {
+            WorkerError::Netns(format!(
+                "create netns dir {}: {err}",
+                self.netns_dir.display()
+            ))
+        })?;
+        let path = self.netns_dir.join(&name);
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|err| {
+                WorkerError::Netns(format!(
+                    "create netns mount point {}: {err}",
+                    path.display()
+                ))
+            })?;
+        let status = Command::new("unshare")
+            .arg(format!("--net={}", path.display()))
+            .arg("true")
             .status()
-            .map_err(|err| WorkerError::Netns(format!("spawn `ip netns add {name}`: {err}")))?;
+            .map_err(|err| {
+                let _ = fs::remove_file(&path);
+                WorkerError::Netns(format!("spawn `unshare --net={}`: {err}", path.display()))
+            })?;
         if !status.success() {
+            let _ = fs::remove_file(&path);
             return Err(WorkerError::Netns(format!(
-                "`ip netns add {name}` exited with {status}"
+                "`unshare --net={}` exited with {status}",
+                path.display()
             )));
         }
-        let path = self.netns_dir.join(&name);
         Ok(NetnsHandle {
             name,
             path,
@@ -89,23 +114,20 @@ impl NetnsManager for LinuxNetnsManager {
     }
 
     fn destroy(&self, handle: &NetnsHandle) -> Result<(), WorkerError> {
-        let status = Command::new("ip")
-            .args(["netns", "del", &handle.name])
-            .status()
-            .map_err(|err| {
-                WorkerError::Netns(format!("spawn `ip netns del {}`: {err}", handle.name))
-            })?;
-        if !status.success() {
-            // Tolerate already-deleted netns during idempotent teardown.
-            if !handle.path.exists() {
-                return Ok(());
-            }
-            return Err(WorkerError::Netns(format!(
-                "`ip netns del {}` exited with {status}",
-                handle.name
-            )));
+        if !handle.path.exists() {
+            return Ok(());
         }
-        Ok(())
+        // Best-effort unmount of the bind-mounted netns file; ignore errors if
+        // already unmounted during idempotent teardown.
+        let _ = Command::new("umount").arg(&handle.path).status();
+        match fs::remove_file(&handle.path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(WorkerError::Netns(format!(
+                "remove netns file {}: {err}",
+                handle.path.display()
+            ))),
+        }
     }
 }
 

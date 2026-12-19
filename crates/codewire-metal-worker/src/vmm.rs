@@ -383,17 +383,31 @@ impl VmmBackend for CloudHypervisorBackend {
                 read_only_files,
                 read_write_files: vec![spec.disk_path.clone()],
                 allow_kvm: true,
-                allow_tun: true,
+                allow_tun: Path::new("/dev/net/tun").exists(),
             })
             .map_err(|err| WorkerError::Vmm(format!("prepare Landlock domain: {err}")))?;
             let mut seccomp = prepare_metal_vmm_syscall_filter();
+
+            let stderr_path = spec.vm_state_dir.join("ch.stderr.log");
+            let stderr_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&stderr_path)
+                .map_err(WorkerError::Io)?;
+            std::fs::set_permissions(
+                &stderr_path,
+                std::os::unix::fs::PermissionsExt::from_mode(0o600),
+            )
+            .map_err(WorkerError::Io)?;
+            crate::credentials::chown_if_root(&stderr_path, spec.uid_slot.uid, spec.uid_slot.gid)?;
 
             let mut command = Command::new(&cmd_spec.binary);
             command
                 .args(&cmd_spec.args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stderr(Stdio::from(stderr_file));
 
             // SAFETY: `pre_exec` runs between `fork` and `exec` and invokes
             // only async-signal-safe syscalls on pre-built values (`identity`,
