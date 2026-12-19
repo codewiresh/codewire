@@ -354,6 +354,14 @@ pub(crate) async fn audit_log_loop(ctx: Arc<WorkerContext>, leadership: Arc<Lead
     }
 }
 
+/// Interval between leader primary-health heartbeats.
+const LEADER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Upper bound on leader connect, lock-acquire, and `NOT pg_is_in_recovery()`
+/// heartbeats so an unplanned CNPG primary crash cannot hold leadership for
+/// the OS TCP retransmission timeout (13-15m).
+const LEADER_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Mirrors `runLeaderLoop`/`holdLock`: a dedicated connection holds
 /// pg_try_advisory_lock; lost connection = lost leadership. Draining (#4426)
 /// gives leadership up for good: no new pass starts, the running ones finish
@@ -372,24 +380,55 @@ async fn leader_loop(
         if notice.is_none() {
             notice = release_notice::subscribe(database_url).await;
         }
-        let mut conn = match PgConnection::connect(database_url).await {
-            Ok(c) => c,
-            Err(e) => {
+        let mut conn = match tokio::select! {
+            biased;
+            () = draining.cancelled() => return,
+            res = tokio::time::timeout(
+                LEADER_HEARTBEAT_TIMEOUT,
+                PgConnection::connect(database_url),
+            ) => res,
+        } {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
                 tracing::error!(error = %e, "leader: failed to acquire connection");
+                drained_during(&draining, Duration::from_secs(5)).await;
+                continue;
+            }
+            Err(_) => {
+                tracing::error!(
+                    timeout = ?LEADER_HEARTBEAT_TIMEOUT,
+                    "leader: timed out acquiring connection"
+                );
                 drained_during(&draining, Duration::from_secs(5)).await;
                 continue;
             }
         };
 
-        let acquired: bool = match sqlx::query("SELECT pg_try_advisory_lock($1)")
-            .bind(advisory_lock_id)
-            .fetch_one(&mut conn)
-            .await
-            .and_then(|r| r.try_get(0))
-        {
-            Ok(v) => v,
-            Err(e) => {
+        let acquired: bool = match tokio::select! {
+            biased;
+            () = draining.cancelled() => return,
+            res = tokio::time::timeout(
+                LEADER_HEARTBEAT_TIMEOUT,
+                sqlx::query_scalar(
+                    "SELECT CASE WHEN pg_is_in_recovery() THEN FALSE ELSE pg_try_advisory_lock($1) END",
+                )
+                .bind(advisory_lock_id)
+                .fetch_one(&mut conn),
+            ) => res,
+        } {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
                 tracing::error!(error = %e, "leader: failed to acquire advisory lock");
+                drop(conn);
+                drained_during(&draining, Duration::from_secs(2)).await;
+                continue;
+            }
+            Err(_) => {
+                tracing::error!(
+                    timeout = ?LEADER_HEARTBEAT_TIMEOUT,
+                    "leader: timed out acquiring advisory lock"
+                );
+                drop(conn);
                 drained_during(&draining, Duration::from_secs(2)).await;
                 continue;
             }
@@ -452,21 +491,74 @@ async fn leader_loop(
             return;
         }
         leadership.lost();
+        drop(conn);
         tracing::warn!("leader: connection lost, will retry");
         drained_during(&draining, Duration::from_secs(2)).await;
     }
 }
 
-/// Holds the lock with periodic pings until the connection fails (false) or
-/// draining starts (true).
+/// Holds the lock with bounded primary-health heartbeats until the connection
+/// fails, stalls, or enters standby recovery (false), or draining starts (true).
 async fn hold_leadership(conn: &mut PgConnection, draining: &CancellationToken) -> bool {
+    hold_leadership_with_probe(
+        conn,
+        draining,
+        LEADER_HEARTBEAT_INTERVAL,
+        LEADER_HEARTBEAT_TIMEOUT,
+        |conn| {
+            Box::pin(async move {
+                sqlx::query_scalar::<_, bool>("SELECT NOT pg_is_in_recovery()")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        },
+    )
+    .await
+}
+
+async fn hold_leadership_with_probe<C, F>(
+    conn: &mut C,
+    draining: &CancellationToken,
+    heartbeat_interval: Duration,
+    heartbeat_timeout: Duration,
+    mut is_primary: F,
+) -> bool
+where
+    F: for<'a> FnMut(
+        &'a mut C,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>,
+    >,
+{
     loop {
-        if drained_during(draining, Duration::from_secs(5)).await {
+        if drained_during(draining, heartbeat_interval).await {
             return true;
         }
-        if let Err(e) = conn.ping().await {
-            tracing::error!(error = %e, "leader: connection health check failed");
-            return false;
+        let outcome = tokio::select! {
+            biased;
+            () = draining.cancelled() => return true,
+            res = tokio::time::timeout(heartbeat_timeout, is_primary(conn)) => res,
+        };
+        match outcome {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                tracing::error!(
+                    "leader: postgres connection is in recovery (standby); relinquishing leadership"
+                );
+                return false;
+            }
+            Ok(Err(error)) => {
+                tracing::error!(%error, "leader: connection health check failed");
+                return false;
+            }
+            Err(_) => {
+                tracing::error!(
+                    timeout = ?heartbeat_timeout,
+                    "leader: connection health check timed out; relinquishing leadership"
+                );
+                return false;
+            }
         }
     }
 }
@@ -2406,5 +2498,73 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "bounded grace should return promptly, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn hold_leadership_relinquishes_on_heartbeat_timeout() {
+        let draining = CancellationToken::new();
+        let mut state = 0usize;
+        let started = std::time::Instant::now();
+        let drained = hold_leadership_with_probe(
+            &mut state,
+            &draining,
+            Duration::from_millis(10),
+            Duration::from_millis(40),
+            |calls| {
+                *calls += 1;
+                Box::pin(async { std::future::pending::<Result<bool, String>>().await })
+            },
+        )
+        .await;
+        assert!(!drained, "timed-out heartbeat must relinquish leadership");
+        assert_eq!(state, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "heartbeat timeout must bound blackholed primary socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn hold_leadership_relinquishes_when_connection_enters_recovery() {
+        let draining = CancellationToken::new();
+        let mut responses = std::collections::VecDeque::from([Ok(true), Ok(false)]);
+        let drained = hold_leadership_with_probe(
+            &mut responses,
+            &draining,
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |queue| {
+                let next = queue.pop_front().unwrap_or(Ok(false));
+                Box::pin(async move { next })
+            },
+        )
+        .await;
+        assert!(
+            !drained,
+            "demoted standby (pg_is_in_recovery = true) must relinquish leadership"
+        );
+        assert!(responses.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hold_leadership_returns_draining_during_hung_heartbeat() {
+        let draining = CancellationToken::new();
+        let cancel = draining.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            cancel.cancel();
+        });
+        let mut state = ();
+        let started = std::time::Instant::now();
+        let drained = hold_leadership_with_probe(
+            &mut state,
+            &draining,
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+            |_| Box::pin(async { std::future::pending::<Result<bool, String>>().await }),
+        )
+        .await;
+        assert!(drained, "draining during hung heartbeat must return true");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

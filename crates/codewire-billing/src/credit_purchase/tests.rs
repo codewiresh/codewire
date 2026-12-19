@@ -768,20 +768,13 @@ async fn db_a_retried_purchase_resumes_its_own_charge() {
     cleanup(&pool, fixture).await;
 }
 
-/// Waits until a session waits for a top-up's claim.
-async fn waiting_for_claim(pool: &PgPool) {
+/// Waits until a caller observes a busy top-up claim and enters its wait loop.
+async fn waiting_for_claim(baseline: usize) {
     for _ in 0..200 {
-        let waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-             AND wait_event = 'advisory' AND query LIKE '%billing-top-up:%')",
-        )
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if waiting {
+        if crate::credit::TOP_UP_CLAIM_WAITS.load(std::sync::atomic::Ordering::SeqCst) > baseline {
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     panic!("nobody waited for the top-up's claim");
 }
@@ -840,8 +833,10 @@ async fn db_a_buyer_waits_for_the_sweep_paying_their_purchase() {
     let gate = harness.hold_pay();
     let (swept, bought) = tokio::join!(harness.settle(&fixture), async {
         harness.paying().await;
+        let wait_baseline =
+            crate::credit::TOP_UP_CLAIM_WAITS.load(std::sync::atomic::Ordering::SeqCst);
         let (bought, ()) = tokio::join!(buy(&harness, &fixture, 5_000, request), async {
-            waiting_for_claim(&pool).await;
+            waiting_for_claim(wait_baseline).await;
             gate.add_permits(1);
         });
         bought
@@ -1346,4 +1341,119 @@ async fn db_a_paid_invoice_gets_billings_receipt_or_is_left_to_stripe() {
         }
         cleanup(&pool, fixture).await;
     }
+}
+
+#[tokio::test]
+async fn db_concurrent_top_ups_do_not_deadlock_three_connection_pool() {
+    let Some(admin_pool) = test_pool().await else {
+        return;
+    };
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL set when test_pool ran");
+    let small_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect(&database_url)
+        .await
+        .expect("connect 3-connection pool");
+
+    let mut fixtures = Vec::new();
+    for _ in 0..4 {
+        fixtures.push(seed(&admin_pool, "owner", true).await);
+    }
+    let harness = Harness::new(small_pool.clone(), true, Pay::Paid).await;
+    let gate = harness.hold_pay();
+
+    let (r0, r1, r2, r3, ()) = tokio::join!(
+        buy(&harness, &fixtures[0], 5_000, "pool3-request-0000000001"),
+        buy(&harness, &fixtures[1], 5_000, "pool3-request-0000000002"),
+        buy(&harness, &fixtures[2], 5_000, "pool3-request-0000000003"),
+        buy(&harness, &fixtures[3], 5_000, "pool3-request-0000000004"),
+        async {
+            for _ in 0..200 {
+                if harness.pays() == 4 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert_eq!(
+                harness.pays(),
+                4,
+                "all 4 purchases must reach Stripe concurrently without exhausting the 3-conn pool"
+            );
+            gate.add_permits(4);
+        }
+    );
+
+    for outcome in [r0, r1, r2, r3] {
+        assert_eq!(
+            outcome.expect("top-up must succeed"),
+            AddCreditOutcome::Paid
+        );
+    }
+    for fixture in &fixtures {
+        assert_eq!(balance_cents(&admin_pool, fixture).await, 5_000);
+        let active_leases: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM organization_mutation_leases \
+             WHERE organization_id = $1 AND state = 'active'",
+        )
+        .bind(&fixture.organization_id)
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+        assert_eq!(active_leases, 0, "no org mutation lease may remain stuck");
+    }
+
+    small_pool.close().await;
+    for fixture in fixtures {
+        cleanup(&admin_pool, fixture).await;
+    }
+}
+
+#[tokio::test]
+async fn db_expired_top_up_claim_is_reclaimed_and_stale_release_preserves_new_holder() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let fixture = seed(&pool, "owner", true).await;
+    let top_up_id = format!("claim-lease-{}", &fixture.organization_id[14..]);
+    insert_pending(&pool, &fixture, &top_up_id, "0 seconds").await;
+
+    let first = match claim_top_up(&pool, &top_up_id, false).await.unwrap() {
+        Claim::Paying(claim) => claim,
+        _ => panic!("first claim must succeed"),
+    };
+    assert!(matches!(
+        claim_top_up(&pool, &top_up_id, false).await.unwrap(),
+        Claim::Busy
+    ));
+
+    // Expire the first lease as if its holder crashed mid-Stripe call.
+    sqlx::query(
+        "UPDATE billing_top_ups SET claim_expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(&top_up_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let second = match claim_top_up(&pool, &top_up_id, false).await.unwrap() {
+        Claim::Paying(claim) => claim,
+        _ => panic!("second caller must reclaim expired lease"),
+    };
+
+    // Stale holder waking up and releasing must not clobber the second holder's lease.
+    first.release().await;
+    assert!(matches!(
+        claim_top_up(&pool, &top_up_id, false).await.unwrap(),
+        Claim::Busy
+    ));
+
+    second.release().await;
+    let third = match claim_top_up(&pool, &top_up_id, false).await.unwrap() {
+        Claim::Paying(claim) => claim,
+        _ => panic!("third caller must acquire after second releases"),
+    };
+    third.release().await;
+
+    cleanup(&pool, fixture).await;
 }

@@ -23,6 +23,14 @@ const ADVISORY_LOCK_ID: i64 = 0x636F646562696C6C;
 
 const USAGE_METERING_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Interval between billing leader primary-health heartbeats.
+const LEADER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Upper bound on leader connect, lock-acquire, and `NOT pg_is_in_recovery()`
+/// heartbeats so an unplanned CNPG primary crash cannot hold leadership for
+/// the OS TCP retransmission timeout (13-15m).
+const LEADER_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct MeteringDeps {
     pub pool: PgPool,
     pub stripe: Arc<StripeHandle>,
@@ -142,44 +150,120 @@ where
 /// Same advisory-lock leader pattern as the Go worker / orchestration.
 async fn leader_loop(database_url: &str, is_leader: Arc<AtomicBool>) {
     loop {
-        let mut conn = match PgConnection::connect(database_url).await {
-            Ok(c) => c,
-            Err(e) => {
+        let mut conn = match tokio::time::timeout(
+            LEADER_HEARTBEAT_TIMEOUT,
+            PgConnection::connect(database_url),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
                 tracing::error!(error = %e, "billing leader: failed to acquire connection");
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
+            Err(_) => {
+                tracing::error!(
+                    timeout = ?LEADER_HEARTBEAT_TIMEOUT,
+                    "billing leader: timed out acquiring connection"
+                );
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
         };
-        let acquired: bool = match sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT pg_try_advisory_lock({ADVISORY_LOCK_ID})"
-        )))
-        .fetch_one(&mut conn)
+        let acquired: bool = match tokio::time::timeout(
+            LEADER_HEARTBEAT_TIMEOUT,
+            sqlx::query_scalar(
+                "SELECT CASE WHEN pg_is_in_recovery() THEN FALSE ELSE pg_try_advisory_lock($1) END",
+            )
+            .bind(ADVISORY_LOCK_ID)
+            .fetch_one(&mut conn),
+        )
         .await
-        .and_then(|r| r.try_get(0))
         {
-            Ok(v) => v,
-            Err(e) => {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
                 tracing::error!(error = %e, "billing leader: failed to acquire advisory lock");
+                drop(conn);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            Err(_) => {
+                tracing::error!(
+                    timeout = ?LEADER_HEARTBEAT_TIMEOUT,
+                    "billing leader: timed out acquiring advisory lock"
+                );
+                drop(conn);
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
         if !acquired {
+            drop(conn);
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         }
         tracing::info!("billing leader: acquired leadership");
         is_leader.store(true, Ordering::SeqCst);
-        loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            if let Err(e) = conn.ping().await {
-                tracing::error!(error = %e, "billing leader: connection health check failed");
-                break;
-            }
-        }
+        hold_leadership(&mut conn).await;
         is_leader.store(false, Ordering::SeqCst);
+        drop(conn);
         tracing::warn!("billing leader: connection lost, will retry");
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn hold_leadership(conn: &mut PgConnection) {
+    hold_leadership_with_probe(
+        conn,
+        LEADER_HEARTBEAT_INTERVAL,
+        LEADER_HEARTBEAT_TIMEOUT,
+        |conn| {
+            Box::pin(async move {
+                sqlx::query_scalar::<_, bool>("SELECT NOT pg_is_in_recovery()")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        },
+    )
+    .await;
+}
+
+async fn hold_leadership_with_probe<C, F>(
+    conn: &mut C,
+    heartbeat_interval: Duration,
+    heartbeat_timeout: Duration,
+    mut is_primary: F,
+) where
+    F: for<'a> FnMut(
+        &'a mut C,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>,
+    >,
+{
+    loop {
+        tokio::time::sleep(heartbeat_interval).await;
+        match tokio::time::timeout(heartbeat_timeout, is_primary(conn)).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                tracing::error!(
+                    "billing leader: postgres connection is in recovery (standby); relinquishing leadership"
+                );
+                return;
+            }
+            Ok(Err(error)) => {
+                tracing::error!(%error, "billing leader: connection health check failed");
+                return;
+            }
+            Err(_) => {
+                tracing::error!(
+                    timeout = ?heartbeat_timeout,
+                    "billing leader: connection health check timed out; relinquishing leadership"
+                );
+                return;
+            }
+        }
     }
 }
 
@@ -339,4 +423,68 @@ pub(crate) async fn aggregate_monthly_usage(
     .await
     .map_err(|e| anyhow::anyhow!("aggregate sandbox session usage: {e}"))?;
     Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
+
+    use super::hold_leadership_with_probe;
+
+    #[tokio::test]
+    async fn billing_hold_leadership_relinquishes_on_heartbeat_timeout() {
+        let mut calls = 0usize;
+        let started = Instant::now();
+        hold_leadership_with_probe(
+            &mut calls,
+            Duration::from_millis(10),
+            Duration::from_millis(40),
+            |calls| {
+                *calls += 1;
+                Box::pin(async { std::future::pending::<Result<bool, String>>().await })
+            },
+        )
+        .await;
+        assert_eq!(calls, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "heartbeat timeout must bound blackholed primary socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn billing_hold_leadership_relinquishes_when_connection_enters_recovery() {
+        let mut responses = VecDeque::from([Ok(true), Ok(false)]);
+        hold_leadership_with_probe(
+            &mut responses,
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |queue| {
+                let next = queue.pop_front().unwrap_or(Ok(false));
+                Box::pin(async move { next })
+            },
+        )
+        .await;
+        assert!(
+            responses.is_empty(),
+            "loop must keep leadership on primary and exit once in recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn billing_hold_leadership_relinquishes_on_probe_error() {
+        let mut responses = VecDeque::from([Ok(true), Err("connection reset".to_owned())]);
+        hold_leadership_with_probe(
+            &mut responses,
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |queue| {
+                let next = queue.pop_front().unwrap_or(Err("eof".to_owned()));
+                Box::pin(async move { next })
+            },
+        )
+        .await;
+        assert!(responses.is_empty());
+    }
 }

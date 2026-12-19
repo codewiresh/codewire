@@ -578,7 +578,8 @@ pub async fn complete_top_up(
     let mut transaction = pool.begin().await?;
     let top_up: Option<(String, i32)> = sqlx::query_as(
         r#"UPDATE billing_top_ups SET state = 'paid', stripe_invoice_id = $2,
-               completed_at = now(), failure_code = NULL
+               completed_at = now(), failure_code = NULL,
+               claim_token = NULL, claim_expires_at = NULL
            WHERE id = $1 AND state <> 'paid'
            RETURNING organization_id, amount_cents"#,
     )
@@ -703,7 +704,8 @@ pub async fn fail_top_up(
 ) -> anyhow::Result<()> {
     let organization_id: Option<String> = sqlx::query_scalar(
         r#"UPDATE billing_top_ups SET state = 'failed', completed_at = now(),
-               failure_code = $2, stripe_invoice_id = COALESCE(stripe_invoice_id, $3)
+               failure_code = $2, stripe_invoice_id = COALESCE(stripe_invoice_id, $3),
+               claim_token = NULL, claim_expires_at = NULL
            WHERE id = $1 AND state = 'pending'
            RETURNING organization_id"#,
     )
@@ -757,17 +759,28 @@ pub async fn fail_top_up(
 const STALE_TOP_UP: &str = "12 hours";
 
 /// How long a buyer waits for another caller paying the same top-up.
-const CLAIM_WAIT: &str = "30s";
+const CLAIM_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a committed top-up claim lease stays live if the holder dies before
+/// releasing it.
+const CLAIM_LEASE: &str = "90s";
+
+/// Poll cadence while a buyer waits for another caller's claim to finish.
+const CLAIM_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[cfg(test)]
+pub(crate) static TOP_UP_CLAIM_WAITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// The one caller paying a pending top-up (#5365). A purchase and settlement
 /// both pay pending rows, with the same idempotency keys, and Stripe refuses
 /// the second of two concurrent requests with one key (409). The claim is a
-/// transaction-scoped advisory lock on the top-up's id. Nothing is written
-/// under it, so ending the transaction, or losing its connection, only lets
-/// the next caller in.
+/// short-lived committed lease on the `billing_top_ups` row so paying holds no
+/// database connection across Stripe HTTP calls.
 pub(crate) struct TopUpClaim {
-    transaction: sqlx::Transaction<'static, sqlx::Postgres>,
+    pool: PgPool,
     top_up_id: String,
+    claim_token: String,
     stale: bool,
 }
 
@@ -788,55 +801,62 @@ pub(crate) async fn claim_top_up(
     top_up_id: &str,
     wait: bool,
 ) -> anyhow::Result<Claim> {
-    let mut transaction = pool.begin().await?;
-    // The claim's transaction sits idle while its holder calls Stripe.
-    sqlx::query(
-        "SELECT set_config('idle_in_transaction_session_timeout', '90s', true), \
-                set_config('lock_timeout', $1, true)",
-    )
-    .bind(CLAIM_WAIT)
-    .execute(&mut *transaction)
-    .await?;
-    let locked = if wait {
-        match sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended('billing-top-up:' || $1, 0))",
+    claim_top_up_with_policy(pool, top_up_id, wait, CLAIM_WAIT, CLAIM_LEASE).await
+}
+
+async fn claim_top_up_with_policy(
+    pool: &PgPool,
+    top_up_id: &str,
+    wait: bool,
+    wait_timeout: Duration,
+    lease_interval: &str,
+) -> anyhow::Result<Claim> {
+    let deadline = tokio::time::Instant::now() + wait_timeout;
+    let claim_token = uuid::Uuid::new_v4().to_string();
+    loop {
+        let stale: Option<bool> = sqlx::query_scalar(
+            "UPDATE billing_top_ups
+             SET claim_token = $2,
+                 claim_expires_at = now() + $3::interval
+             WHERE id = $1
+               AND state = 'pending'
+               AND (claim_expires_at IS NULL OR claim_expires_at <= now())
+             RETURNING created_at < now() - $4::interval",
         )
         .bind(top_up_id)
-        .execute(&mut *transaction)
-        .await
-        {
-            Ok(_) => true,
-            // lock_not_available: the wait ran out.
-            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => false,
-            Err(error) => return Err(error.into()),
+        .bind(&claim_token)
+        .bind(lease_interval)
+        .bind(STALE_TOP_UP)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(stale) = stale {
+            return Ok(Claim::Paying(TopUpClaim {
+                pool: pool.clone(),
+                top_up_id: top_up_id.to_owned(),
+                claim_token,
+                stale,
+            }));
         }
-    } else {
-        sqlx::query_scalar(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended('billing-top-up:' || $1, 0))",
+        let still_pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM billing_top_ups WHERE id = $1 AND state = 'pending')",
         )
         .bind(top_up_id)
-        .fetch_one(&mut *transaction)
-        .await?
-    };
-    if !locked {
-        return Ok(Claim::Busy);
+        .fetch_one(pool)
+        .await?;
+        if !still_pending {
+            return Ok(Claim::Settled);
+        }
+        if !wait {
+            return Ok(Claim::Busy);
+        }
+        #[cfg(test)]
+        TOP_UP_CLAIM_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(Claim::Busy);
+        }
+        tokio::time::sleep(CLAIM_POLL_INTERVAL.min(deadline - now)).await;
     }
-    let stale: Option<bool> = sqlx::query_scalar(
-        "SELECT created_at < now() - $2::interval FROM billing_top_ups \
-         WHERE id = $1 AND state = 'pending'",
-    )
-    .bind(top_up_id)
-    .bind(STALE_TOP_UP)
-    .fetch_optional(&mut *transaction)
-    .await?;
-    Ok(match stale {
-        Some(stale) => Claim::Paying(TopUpClaim {
-            transaction,
-            top_up_id: top_up_id.to_owned(),
-            stale,
-        }),
-        None => Claim::Settled,
-    })
 }
 
 impl TopUpClaim {
@@ -855,8 +875,16 @@ impl TopUpClaim {
     /// Lets the next caller in, once this one has recorded how the charge
     /// ended.
     pub(crate) async fn release(self) {
-        // Nothing was written under the claim.
-        let _ = self.transaction.rollback().await;
+        // Best-effort clear; if the connection fails, the lease expires on its own.
+        let _ = sqlx::query(
+            "UPDATE billing_top_ups
+             SET claim_token = NULL, claim_expires_at = NULL
+             WHERE id = $1 AND claim_token = $2",
+        )
+        .bind(&self.top_up_id)
+        .bind(&self.claim_token)
+        .execute(&self.pool)
+        .await;
     }
 }
 
