@@ -970,7 +970,13 @@ fn boot_request(
             let aligned_bytes = (device_bytes / (1024 * 1024)) * (1024 * 1024);
             let created = settings.vm_state == VmState::New
                 && ensure_unified_root_generation(engine_root, POD_VM_ID, &storage_generation)?;
-            (HostedVolumeLayout::Unified, aligned_bytes, 0, created, None)
+            (
+                HostedVolumeLayout::Unified,
+                aligned_bytes,
+                0,
+                created,
+                settings.docker_disk_bytes,
+            )
         } else {
             admit_vm_state(engine_root, settings.vm_state)?;
             // The disks are sparse files on the sandbox's volume, so their sizes must

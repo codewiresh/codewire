@@ -844,3 +844,85 @@ fn ensure_block_state_disk_formats_new_and_fails_closed_on_unformatted_existing(
     let second_id = crate::state::StateDiskIdentity::capture_block_device(&block_file).unwrap();
     assert_eq!(first_id.filesystem_uuid, second_id.filesystem_uuid);
 }
+
+#[test]
+fn boot_request_preserves_docker_disk_bytes_on_raw_block_unified_layout() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if crate::host::e2fsprogs("mkfs.ext4").is_none() {
+        return;
+    }
+    let mib = 1024 * 1024_u64;
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = ensure_private_dir(&temp.path().join("runtime")).unwrap();
+    let block_file = temp.path().join("workspace.blk");
+    let block_bytes = 256 * mib;
+    let file = std::fs::File::create(&block_file).unwrap();
+    file.set_len(block_bytes).unwrap();
+    drop(file);
+
+    let settings = PodSettings {
+        vcpus: 2,
+        memory_mib: 512,
+        state_disk_bytes: 256 * mib,
+        root_disk_bytes: 256 * mib,
+        docker_disk_bytes: Some(1024 * mib),
+        workspace_image: format!("registry.example/workspace@sha256:{}", "a".repeat(64)),
+        image_source: PodImageSource::ImageDisk {
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+        },
+        platform_peers: vec!["10.96.0.10:8089".parse().unwrap()],
+        udp_peers: Vec::new(),
+        vm_state: VmState::New,
+        egress_mode: EgressMode::Broker,
+        workspace_init: codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Image,
+        restore_generation: None,
+        runtime_image_digest: None,
+        oci_pull_only: false,
+        workspace_block_device: Some(block_file.clone()),
+        migration_generation: None,
+        migration_listen_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+        migration_peer_cert_sha256: None,
+    };
+    let image = AdmittedImage::Published {
+        architecture: SetupArchitecture::Amd64,
+        manifest_sha256: Sha256Value::parse_hex(&"a".repeat(64)).unwrap(),
+        image_disk_id: "1".repeat(64),
+        build_id_hex: "22".repeat(16),
+        build_id: [0x22; 16],
+        config_json: br#"{"architecture":"amd64","os":"linux","config":{"User":"1000:1000","WorkingDir":"/workspace","Cmd":["/bin/sh"]}}"#.to_vec(),
+        project_json: br#"{"image":"registry.example/workspace"}"#.to_vec(),
+    };
+    let gen_id = storage_generation_for_image(&image).unwrap();
+    let paths = PodPaths::default();
+
+    let req = boot_request(
+        &settings,
+        &paths,
+        &engine,
+        &image,
+        "c".repeat(64),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(req.unified_disk);
+    assert_eq!(req.state_disk_bytes, block_bytes);
+    assert_eq!(req.root_disk_bytes, 0);
+    assert_eq!(req.state_disk_block_device, Some(block_file));
+    assert_eq!(req.docker_disk_bytes, settings.docker_disk_bytes);
+    assert!(req.setup.is_some());
+
+    let state_raw = crate::state::state_disk_path(&engine, POD_VM_ID);
+    assert!(!state_raw.exists());
+    assert!(!state_raw.with_file_name("docker.raw").exists());
+    let gen_dir = engine
+        .join("vms")
+        .join(POD_VM_ID.to_string())
+        .join("generations")
+        .join(&gen_id);
+    assert!(!gen_dir.join("root.raw").exists());
+    assert!(gen_dir.join("setup.raw").exists());
+}

@@ -143,7 +143,11 @@ pub(super) fn admit_state_disk(
 ) -> Result<StateDiskIdentity, RunnerError> {
     #[cfg(target_os = "linux")]
     if let Some(device_path) = &request.state_disk_block_device {
-        if !hosted || !request.unified_disk || request.docker_disk_bytes.is_some() {
+        // Unified raw-Block VMs store Docker data under `/state/docker` on the
+        // single block device (`admit_docker_disk` enforces no `docker.raw`),
+        // while `request.docker_disk_bytes.is_some()` signals the boot seed to
+        // enable guest `dockerd`.
+        if !hosted || !request.unified_disk {
             return Err(RunnerError::InvalidRequest);
         }
         let state_disk = StateDiskIdentity::capture_block_device(device_path)?;
@@ -857,6 +861,56 @@ mod tests {
         assert!(matches!(
             admit_root_disk(&paths, &req, Some(&persisted_unified), true),
             Err(RunnerError::PersistedRootGenerationMismatch)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raw_block_unified_admission_allows_docker_enabled_without_separate_docker_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = PrivateRoot::create(&temp.path().join("engine")).unwrap();
+        let vm_id = Uuid::new_v4();
+        let paths = VmPaths::create(&engine, vm_id).unwrap();
+        let root_generation = "b".repeat(64);
+        let block_bytes = MINIMUM_STATE_DISK_BYTES + MINIMUM_ROOT_DISK_BYTES;
+        let block_path = temp.path().join("workspace.blk");
+
+        write_test_ext4(&block_path, Uuid::new_v4(), block_bytes);
+        let expected_state = StateDiskIdentity::capture_block_device(&block_path).unwrap();
+
+        let mut req = test_request(vm_id, root_generation, Some(MINIMUM_DOCKER_DISK_BYTES));
+        req.unified_disk = true;
+        req.state_disk_bytes = block_bytes;
+        req.root_disk_bytes = 0;
+        req.state_disk_block_device = Some(block_path);
+
+        let admitted_state = admit_state_disk(&paths, &req, None, true).unwrap();
+        assert_eq!(admitted_state, expected_state);
+        assert_eq!(admit_docker_disk(&paths, &req, None, true).unwrap(), None);
+        assert_eq!(admit_root_disk(&paths, &req, None, true).unwrap(), None);
+
+        // Non-hosted or legacy non-unified requests still fail closed on raw Block.
+        assert!(matches!(
+            admit_state_disk(&paths, &req, None, false),
+            Err(RunnerError::InvalidRequest)
+        ));
+        let mut legacy = req.clone();
+        legacy.unified_disk = false;
+        assert!(matches!(
+            admit_state_disk(&paths, &legacy, None, true),
+            Err(RunnerError::InvalidRequest)
+        ));
+
+        // Stray docker.raw still fails closed.
+        write_test_ext4(
+            &paths.docker_disk,
+            Uuid::new_v4(),
+            MINIMUM_DOCKER_DISK_BYTES,
+        );
+        assert!(matches!(
+            admit_docker_disk(&paths, &req, None, true),
+            Err(RunnerError::UnexpectedDockerDisk)
         ));
     }
 }
