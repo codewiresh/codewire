@@ -29,6 +29,18 @@ const ACCESS_READY_POLL: Duration = Duration::from_millis(100);
 /// by policy; the kernel would only resend it after its 1 s RTO (#3625). A
 /// short connect, tried again at once, sends a fresh SYN instead.
 const ACCESS_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Adaptive direct TCP connect timeouts for a bound Pod while endpoint policy
+/// regenerates after `BindWorkspace`. A healthy in-cluster TCP SYN/SYN-ACK
+/// completes in < 2 ms, while a SYN dropped during policy regeneration stalls
+/// until the connect timeout expires. Starting at 60 ms recovers ~190 ms
+/// earlier on a first-attempt drop and backs off to
+/// [`ACCESS_DIRECT_CONNECT_TIMEOUT`] on later attempts.
+const ACCESS_DIRECT_CONNECT_TIMEOUT_STEPS: [Duration; 4] = [
+    Duration::from_millis(60),
+    Duration::from_millis(80),
+    Duration::from_millis(120),
+    ACCESS_DIRECT_CONNECT_TIMEOUT,
+];
 /// For this long an access readiness attempt connects over the Pod network
 /// only; after it, an attempt may fall back to a kube port-forward, as the
 /// file routes do.
@@ -67,6 +79,17 @@ struct AccessWakeups {
 impl AccessWakeups {
     fn bound_pod(&self) -> Option<crate::runtime::BoundPodHint> {
         self.bound_pod.as_ref().and_then(|rx| rx.borrow().clone())
+    }
+
+    fn direct_connect_timeout(&self, max_timeout: Duration) -> Duration {
+        if self.bound_pod().is_none() {
+            return max_timeout;
+        }
+        ACCESS_DIRECT_CONNECT_TIMEOUT_STEPS
+            .get(self.transport_retries)
+            .copied()
+            .unwrap_or(max_timeout)
+            .min(max_timeout)
     }
 
     fn next_transport_retry(&mut self) -> Duration {
@@ -493,9 +516,18 @@ impl SandboxClient {
             loop {
                 let path = access_probe_path(started.elapsed());
                 let bound_pod = wakeups.bound_pod();
+                let attempt_probe = AccessProbe {
+                    connect_timeout: wakeups.direct_connect_timeout(probe.connect_timeout),
+                    ..probe
+                };
                 let attempt = tokio::time::timeout(
                     ACCESS_HANDSHAKE_TIMEOUT,
-                    self.pinned_key_exchange(probe, path, bound_pod.as_ref(), &mut cached_host_key),
+                    self.pinned_key_exchange(
+                        attempt_probe,
+                        path,
+                        bound_pod.as_ref(),
+                        &mut cached_host_key,
+                    ),
                 )
                 .await
                 .unwrap_or_else(|_| {

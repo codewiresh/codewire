@@ -152,6 +152,7 @@ pub(super) struct DirectCreateCommitEntries {
     pub(super) log_statuses: Vec<&'static str>,
     pub(super) log_messages: Vec<String>,
     pub(super) log_metadatas: Vec<Option<serde_json::Value>>,
+    pub(super) log_noop_only: Vec<bool>,
     pub(super) journal_ids: Vec<String>,
     pub(super) journal_kinds: Vec<&'static str>,
     pub(super) journal_actors: Vec<&'static str>,
@@ -162,6 +163,7 @@ pub(super) struct DirectCreateCommitEntries {
     pub(super) journal_checkpoints: Vec<Option<&'static str>>,
     pub(super) journal_reasons: Vec<String>,
     pub(super) journal_metadatas: Vec<Option<serde_json::Value>>,
+    pub(super) journal_noop_only: Vec<bool>,
 }
 
 impl DirectCreateCommitEntries {
@@ -215,6 +217,7 @@ impl DirectCreateCommitEntries {
                 Some(started_meta.clone()),
                 None,
             ],
+            log_noop_only: vec![false, false, false, false, false],
             journal_ids: vec![
                 uuid::Uuid::new_v4().to_string(),
                 uuid::Uuid::new_v4().to_string(),
@@ -237,6 +240,7 @@ impl DirectCreateCommitEntries {
                 "Starting setup".to_owned(),
             ],
             journal_metadatas: vec![Some(transition_meta), Some(started_meta), None],
+            journal_noop_only: vec![false, false, false],
         };
 
         if let Some((message, metadata)) = daemon_msg_meta {
@@ -245,13 +249,14 @@ impl DirectCreateCommitEntries {
             } else {
                 message
             };
-            entries.push_log("daemon_ready", "completed", label, Some(metadata));
+            entries.push_log("daemon_ready", "completed", label, Some(metadata), false);
         }
         entries.push_log(
             "publish_setup",
             "completed",
             super::super::super::env_log::env_phase_label("publish_setup").to_owned(),
             None,
+            false,
         );
 
         if setup_completed_inline {
@@ -262,25 +267,40 @@ impl DirectCreateCommitEntries {
                 super::super::super::env_log::env_phase_label("configure_environment").to_owned();
             let complete_meta = with_since_accepted(None, accepted);
 
-            entries.push_worker_checkpoint("health_check", "started", health_label.clone(), None);
-            entries.push_worker_checkpoint("health_check", "completed", health_label, health_meta);
+            entries.push_worker_checkpoint(
+                "health_check",
+                "started",
+                health_label.clone(),
+                None,
+                true,
+            );
+            entries.push_worker_checkpoint(
+                "health_check",
+                "completed",
+                health_label,
+                health_meta,
+                true,
+            );
             entries.push_worker_checkpoint(
                 "configure_environment",
                 "started",
                 config_label.clone(),
                 None,
+                true,
             );
             entries.push_worker_checkpoint(
                 "configure_environment",
                 "completed",
                 config_label,
                 None,
+                true,
             );
             entries.push_worker_checkpoint(
                 "complete",
                 "completed",
                 "Setup complete".to_owned(),
                 complete_meta,
+                true,
             );
 
             if let Some(ttl_seconds) = positive_ttl {
@@ -294,6 +314,7 @@ impl DirectCreateCommitEntries {
                     "completed",
                     ttl_message.clone(),
                     ttl_meta.clone(),
+                    true,
                 );
                 entries.journal_ids.push(uuid::Uuid::new_v4().to_string());
                 entries.journal_kinds.push("checkpoint");
@@ -305,6 +326,7 @@ impl DirectCreateCommitEntries {
                 entries.journal_checkpoints.push(Some("shutdown_at"));
                 entries.journal_reasons.push(ttl_message);
                 entries.journal_metadatas.push(ttl_meta);
+                entries.journal_noop_only.push(true);
             }
         }
 
@@ -317,12 +339,14 @@ impl DirectCreateCommitEntries {
         status: &'static str,
         message: String,
         metadata: Option<serde_json::Value>,
+        noop_only: bool,
     ) {
         self.log_ids.push(uuid::Uuid::new_v4().simple().to_string());
         self.log_phases.push(phase);
         self.log_statuses.push(status);
         self.log_messages.push(message);
         self.log_metadatas.push(metadata);
+        self.log_noop_only.push(noop_only);
     }
 
     fn push_worker_checkpoint(
@@ -331,8 +355,9 @@ impl DirectCreateCommitEntries {
         status: &'static str,
         message: String,
         metadata: Option<serde_json::Value>,
+        noop_only: bool,
     ) {
-        self.push_log(phase, status, message.clone(), metadata.clone());
+        self.push_log(phase, status, message.clone(), metadata.clone(), noop_only);
         self.journal_ids.push(uuid::Uuid::new_v4().to_string());
         self.journal_kinds.push("checkpoint");
         self.journal_actors.push("worker");
@@ -343,6 +368,7 @@ impl DirectCreateCommitEntries {
         self.journal_checkpoints.push(Some(phase));
         self.journal_reasons.push(message);
         self.journal_metadatas.push(metadata);
+        self.journal_noop_only.push(noop_only);
     }
 }
 
@@ -359,15 +385,11 @@ pub(in super::super) struct DirectCreateTx3Input {
 }
 
 #[derive(sqlx::FromRow)]
-struct Tx3BackendUpdateRow {
+struct Tx3CommitRow {
     complete_noop_setup: bool,
     setup_phase: i32,
     setup_complete: bool,
     egress_bind_pending: bool,
-}
-
-#[derive(sqlx::FromRow)]
-struct Tx3CommitRow {
     claim_done: bool,
     lease_released: bool,
     state_changed_at: chrono::NaiveDateTime,
@@ -409,7 +431,36 @@ pub(in super::super) async fn commit_direct_create_tx3(
         input.daemon_ready,
         input.defaults_generation,
     );
-    let backend_update: Option<Tx3BackendUpdateRow> = sqlx::query_as(
+    let positive_ttl = eligible_noop_setup
+        .then_some(final_env.ttl_seconds)
+        .flatten()
+        .filter(|ttl| *ttl > 0);
+    let entries = DirectCreateCommitEntries::build(
+        input.gateway_meta,
+        input.daemon_msg_meta,
+        input.accepted,
+        eligible_noop_setup,
+        positive_ttl,
+    );
+
+    let inline_claim_done = if eligible_noop_setup {
+        authority
+            .inline_create_done_transition()
+            .map(|(generation, active, done)| (generation, active.to_owned(), done))
+    } else {
+        None
+    };
+    let fold_org_lease_id = if eligible_noop_setup {
+        input.org_mutation_lease_id.as_deref()
+    } else {
+        None
+    };
+
+    // Single-CTE TX3 write: lock + update `sandbox_environment_backend`,
+    // transition `environments` to `running`, insert logs/journal, mark the
+    // inline claim done, release the org mutation lease, and fire `pg_notify`
+    // in one Postgres round-trip.
+    let commit_row: Option<Tx3CommitRow> = sqlx::query_as(
         r#"WITH eligible AS (
                SELECT b.environment_id,
                       (
@@ -449,56 +500,13 @@ pub(in super::super) async fn commit_direct_create_tx3(
                       setup_error = CASE WHEN e.complete_noop_setup THEN NULL ELSE b.setup_error END
                  FROM eligible e
                 WHERE b.environment_id = e.environment_id
-               RETURNING e.complete_noop_setup,
+               RETURNING b.environment_id,
+                         e.complete_noop_setup,
                          b.setup_phase,
                          b.setup_complete,
                          COALESCE(b.bound_at > now() - interval '30 seconds', false) AS egress_bind_pending
-           )
-           SELECT complete_noop_setup, setup_phase, setup_complete, egress_bind_pending
-             FROM backend_upd"#,
-    )
-    .bind(&input.slot.pod_ip)
-    .bind(&input.slot.pod_name)
-    .bind(env_id)
-    .bind(&input.slot.namespace)
-    .bind(&claim_uid)
-    .bind(&input.slot.pod_uid)
-    .bind(eligible_noop_setup)
-    .bind(input.defaults_generation)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(backend_update) = backend_update else {
-        anyhow::bail!("direct warm backend changed before transition to running");
-    };
-    let setup_completed_inline = backend_update.complete_noop_setup;
-
-    let positive_ttl = setup_completed_inline
-        .then_some(final_env.ttl_seconds)
-        .flatten()
-        .filter(|ttl| *ttl > 0);
-    let entries = DirectCreateCommitEntries::build(
-        input.gateway_meta,
-        input.daemon_msg_meta,
-        input.accepted,
-        setup_completed_inline,
-        positive_ttl,
-    );
-
-    let inline_claim_done = if setup_completed_inline {
-        authority
-            .inline_create_done_transition()
-            .map(|(generation, active, done)| (generation, active.to_owned(), done))
-    } else {
-        None
-    };
-    let fold_org_lease_id = if setup_completed_inline {
-        input.org_mutation_lease_id.as_deref()
-    } else {
-        None
-    };
-
-    let commit_row: Tx3CommitRow = sqlx::query_as(
-        r#"WITH env_upd AS (
+           ),
+           env_upd AS (
                UPDATE environments
                   SET state = 'running',
                       state_changed_at = NOW(),
@@ -509,24 +517,32 @@ pub(in super::super) async fn commit_direct_create_tx3(
                       error_code = NULL,
                       restart_pending_cause = NULL,
                       shutdown_at = CASE
-                          WHEN $17::double precision IS NOT NULL
-                          THEN NOW() + make_interval(secs => $17)
+                          WHEN b.complete_noop_setup AND $26::double precision IS NOT NULL
+                          THEN NOW() + make_interval(secs => $26)
                           ELSE shutdown_at
                       END
-                WHERE id = $1 AND state = 'creating'
-               RETURNING id,
-                         state_changed_at,
-                         started_at,
-                         shutdown_at,
-                         environment_operation_generation
+                 FROM backend_upd b
+                WHERE environments.id = b.environment_id
+                  AND environments.state = 'creating'
+               RETURNING environments.id,
+                         environments.state_changed_at,
+                         environments.started_at,
+                         environments.shutdown_at,
+                         environments.environment_operation_generation,
+                         b.complete_noop_setup,
+                         b.setup_phase,
+                         b.setup_complete,
+                         b.egress_bind_pending
            ),
            log_ins AS (
                INSERT INTO environment_logs
                    (id, environment_id, phase, status, message, metadata)
                SELECT l.id, e.id, l.phase, l.status, l.message, l.metadata
                  FROM env_upd e
-                 CROSS JOIN UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::jsonb[])
-                   AS l(id, phase, status, message, metadata)
+                 CROSS JOIN UNNEST(
+                     $9::text[], $10::text[], $11::text[], $12::text[], $13::jsonb[], $14::bool[]
+                 ) AS l(id, phase, status, message, metadata, noop_only)
+                WHERE NOT l.noop_only OR e.complete_noop_setup
            ),
            journal_ins AS (
                INSERT INTO environment_lifecycle_journal
@@ -536,21 +552,22 @@ pub(in super::super) async fn commit_direct_create_tx3(
                       j.from_state, j.to_state, j.checkpoint, j.reason, j.metadata
                  FROM env_upd e
                  CROSS JOIN UNNEST(
-                     $7::text[], $8::text[], $9::text[], $10::text[], $11::text[],
-                     $12::text[], $13::text[], $14::text[], $15::text[], $16::jsonb[]
+                     $15::text[], $16::text[], $17::text[], $18::text[], $19::text[],
+                     $20::text[], $21::text[], $22::text[], $23::text[], $24::jsonb[], $25::bool[]
                  ) AS j(
                      id, kind, actor, phase, status,
-                     from_state, to_state, checkpoint, reason, metadata
+                     from_state, to_state, checkpoint, reason, metadata, noop_only
                  )
+                WHERE NOT j.noop_only OR e.complete_noop_setup
            ),
            claim_done AS (
                UPDATE environment_operation_generation_claims
-                  SET workflow_run_id = $20
-                WHERE $18::bigint IS NOT NULL
-                  AND environment_id = $1
-                  AND generation = $18
-                  AND workflow_run_id = $19
-                  AND EXISTS(SELECT 1 FROM env_upd)
+                  SET workflow_run_id = $29
+                WHERE $27::bigint IS NOT NULL
+                  AND environment_id = $3
+                  AND generation = $27
+                  AND workflow_run_id = $28
+                  AND EXISTS(SELECT 1 FROM env_upd WHERE complete_noop_setup)
                RETURNING environment_id
            ),
            lease_rel AS (
@@ -558,16 +575,20 @@ pub(in super::super) async fn commit_direct_create_tx3(
                   SET state = 'released',
                       released_at = NOW(),
                       updated_at = NOW()
-                WHERE $21::text IS NOT NULL
-                  AND id = $21
+                WHERE $30::text IS NOT NULL
+                  AND id = $30
                   AND state = 'active'
-                  AND EXISTS(SELECT 1 FROM env_upd)
+                  AND EXISTS(SELECT 1 FROM env_upd WHERE complete_noop_setup)
                RETURNING id
            ),
            notified AS (
                SELECT pg_notify('environment_logs', id), id FROM env_upd
            )
-           SELECT EXISTS(SELECT 1 FROM claim_done) AS claim_done,
+           SELECT u.complete_noop_setup,
+                  u.setup_phase,
+                  u.setup_complete,
+                  u.egress_bind_pending,
+                  EXISTS(SELECT 1 FROM claim_done) AS claim_done,
                   EXISTS(SELECT 1 FROM lease_rel) AS lease_released,
                   u.state_changed_at,
                   u.started_at,
@@ -583,14 +604,22 @@ pub(in super::super) async fn commit_direct_create_tx3(
              FROM notified
              JOIN env_upd u ON u.id = notified.id
              LEFT JOIN sandbox_egress_enforcement se
-                    ON se.pod_uid = $22 AND se.environment_id = u.id"#,
+                    ON se.pod_uid = $6 AND se.environment_id = u.id"#,
     )
+    .bind(&input.slot.pod_ip)
+    .bind(&input.slot.pod_name)
     .bind(env_id)
+    .bind(&input.slot.namespace)
+    .bind(&claim_uid)
+    .bind(&input.slot.pod_uid)
+    .bind(eligible_noop_setup)
+    .bind(input.defaults_generation)
     .bind(&entries.log_ids)
     .bind(&entries.log_phases)
     .bind(&entries.log_statuses)
     .bind(&entries.log_messages)
     .bind(&entries.log_metadatas)
+    .bind(&entries.log_noop_only)
     .bind(&entries.journal_ids)
     .bind(&entries.journal_kinds)
     .bind(&entries.journal_actors)
@@ -601,6 +630,7 @@ pub(in super::super) async fn commit_direct_create_tx3(
     .bind(&entries.journal_checkpoints)
     .bind(&entries.journal_reasons)
     .bind(&entries.journal_metadatas)
+    .bind(&entries.journal_noop_only)
     .bind(positive_ttl.map(f64::from))
     .bind(
         inline_claim_done
@@ -614,9 +644,12 @@ pub(in super::super) async fn commit_direct_create_tx3(
     )
     .bind(inline_claim_done.as_ref().map(|(_, _, done)| done.as_str()))
     .bind(fold_org_lease_id)
-    .bind(&input.slot.pod_uid)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some(commit_row) = commit_row else {
+        anyhow::bail!("direct warm backend changed before transition to running");
+    };
+    let setup_completed_inline = commit_row.complete_noop_setup;
 
     tx.commit().await?;
 
@@ -641,13 +674,13 @@ pub(in super::super) async fn commit_direct_create_tx3(
         started_at: commit_row.started_at,
         shutdown_at: commit_row.shutdown_at,
         operation_generation: commit_row.environment_operation_generation,
-        setup_phase: backend_update.setup_phase,
-        setup_complete: backend_update.setup_complete,
+        setup_phase: commit_row.setup_phase,
+        setup_complete: commit_row.setup_complete,
         egress_enforcement: RawEgressEnforcement {
             lockdown_refused: commit_row.egress_lockdown_refused,
             state: commit_row.egress_state,
             fresh: commit_row.egress_report_fresh,
-            bind_pending: backend_update.egress_bind_pending,
+            bind_pending: commit_row.egress_bind_pending,
             detail: commit_row.egress_detail,
             revision: commit_row.egress_revision,
             digest: commit_row.egress_digest,

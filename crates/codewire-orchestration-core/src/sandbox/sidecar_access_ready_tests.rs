@@ -329,3 +329,43 @@ async fn adaptive_transport_retry_starts_fast_caps_at_poll_and_resets_on_key() {
         .await;
     assert_eq!(before.elapsed(), ACCESS_REFUSED_RETRY_STEPS[0]);
 }
+
+#[test]
+fn direct_connect_timeout_ramps_adaptively_for_bound_pod_and_caps_at_max() {
+    let (_tx, bound_pod) = watch::channel(Some(BoundPodHint {
+        pod_name: "workspace-standard".to_owned(),
+        pod_uid: POD_UID.to_owned(),
+        pod_ip: "127.0.0.1".to_owned(),
+    }));
+    let mut wakeups = AccessWakeups {
+        host_keys: None,
+        bound_pod: Some(bound_pod),
+        transport_retries: 0,
+    };
+
+    for (attempt, expected) in ACCESS_DIRECT_CONNECT_TIMEOUT_STEPS.into_iter().enumerate() {
+        wakeups.transport_retries = attempt;
+        assert_eq!(
+            wakeups.direct_connect_timeout(ACCESS_DIRECT_CONNECT_TIMEOUT),
+            expected
+        );
+    }
+    wakeups.transport_retries = ACCESS_DIRECT_CONNECT_TIMEOUT_STEPS.len() + 3;
+    assert_eq!(
+        wakeups.direct_connect_timeout(ACCESS_DIRECT_CONNECT_TIMEOUT),
+        ACCESS_DIRECT_CONNECT_TIMEOUT
+    );
+    // Respects a caller-supplied max_timeout smaller than the first step.
+    wakeups.transport_retries = 0;
+    assert_eq!(
+        wakeups.direct_connect_timeout(Duration::from_millis(25)),
+        Duration::from_millis(25)
+    );
+
+    // Without a bound Pod hint, the timeout stays at max_timeout.
+    let unbound = AccessWakeups::default();
+    assert_eq!(
+        unbound.direct_connect_timeout(ACCESS_DIRECT_CONNECT_TIMEOUT),
+        ACCESS_DIRECT_CONNECT_TIMEOUT
+    );
+}

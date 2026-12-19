@@ -143,17 +143,31 @@ pub(super) async fn resolve_backend_facts(
     Ok(facts)
 }
 
+/// Optional `workspace_bind` log + milestone parameters folded into
+/// [`insert_fresh_binding_and_notify_with_log`] so direct warm-Pod `TX2`
+/// records the binding, egress row, `workspace_bind` log, and both
+/// `pg_notify` calls in one Postgres round-trip.
+pub(crate) struct FoldedBindLog {
+    pub log_id: String,
+    pub base_meta: serde_json::Value,
+    pub record_since_accepted: bool,
+}
+
 /// Inserts a fresh binding row, updates `sandbox_environment_backend`, records
-/// hosted egress enforcement, and fires `pg_notify` in one SQL CTE (#6790).
+/// hosted egress enforcement, and fires `pg_notify` in one SQL CTE (#6790),
+/// optionally folding the `workspace_bind` completed log row +
+/// `environment_logs` `pg_notify` into the same CTE.
 /// Caller must already hold the backend and Pod-UID locks and have released
-/// any prior live binding for `record.environment_id`. Returns `true` when the
-/// insert won, `false` on a concurrent `pod_uid` conflict.
-pub(super) async fn insert_fresh_binding_and_notify(
+/// any prior live binding for `record.environment_id`. Returns
+/// `Some(elapsed_secs)` when the insert won, `None` on a concurrent `pod_uid`
+/// conflict.
+pub(super) async fn insert_fresh_binding_and_notify_with_log(
     tx: &mut sqlx::PgConnection,
     record: &super::BindingRecord,
     predecide_plain_interception: bool,
-) -> anyhow::Result<bool> {
-    let inserted: Option<(String,)> = sqlx::query_as(
+    bind_log: Option<&FoldedBindLog>,
+) -> anyhow::Result<Option<Option<f64>>> {
+    let inserted: Option<(String, Option<f64>)> = sqlx::query_as(
         r#"WITH predecided AS (
                SELECT t.ca_given AS interception
                  FROM sandbox_pod_interception_trust t
@@ -206,10 +220,41 @@ pub(super) async fn insert_fresh_binding_and_notify(
                       THEN NULL ELSE sandbox_egress_enforcement.lockdown_refusal END
                RETURNING pod_uid
            ),
+           bind_timing AS (
+               SELECT CASE WHEN $17::bool
+                           THEN GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - created_at)))::float8
+                           ELSE NULL
+                      END AS secs
+                 FROM environments
+                WHERE $14::text IS NOT NULL
+                  AND id = $2
+                  AND EXISTS (SELECT 1 FROM ins)
+           ),
+           bind_log_ins AS (
+               INSERT INTO environment_logs
+                   (id, environment_id, phase, status, message, metadata)
+               SELECT $14, $2, 'workspace_bind', 'completed', '',
+                      CASE WHEN t.secs IS NOT NULL
+                           THEN $15::jsonb || jsonb_build_object(
+                               'since_accepted_ms',
+                               FLOOR(t.secs * 1000.0)::bigint
+                           )
+                           ELSE $15::jsonb
+                      END
+                 FROM bind_timing t
+               RETURNING environment_id
+           ),
            notified AS (
                SELECT pg_notify($12, pod_uid) FROM egress_ins
+           ),
+           log_notified AS (
+               SELECT pg_notify($16, environment_id) FROM bind_log_ins
            )
-           SELECT ins.pod_uid FROM ins LEFT JOIN notified ON true"#,
+           SELECT ins.pod_uid,
+                  (SELECT secs FROM bind_timing) AS secs
+             FROM ins
+             LEFT JOIN notified ON true
+             LEFT JOIN log_notified ON true"#,
     )
     .bind(&record.pod_uid)
     .bind(&record.environment_id)
@@ -224,9 +269,13 @@ pub(super) async fn insert_fresh_binding_and_notify(
     .bind(record.credential_scope.as_str())
     .bind(crate::workspace_binding::WORKSPACE_BINDINGS_CHANNEL)
     .bind(predecide_plain_interception)
+    .bind(bind_log.map(|l| l.log_id.as_str()))
+    .bind(bind_log.map(|l| &l.base_meta))
+    .bind(crate::log_notifications::ENVIRONMENT_LOGS_CHANNEL)
+    .bind(bind_log.is_some_and(|l| l.record_since_accepted))
     .fetch_optional(&mut *tx)
     .await?;
-    Ok(inserted.is_some())
+    Ok(inserted.map(|(_, secs)| secs))
 }
 
 /// Computes `since_accepted` inside `tx` and inserts the `workspace_bind`

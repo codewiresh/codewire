@@ -186,6 +186,27 @@ pub(crate) async fn write_binding_with_plain_interception(
     record: &BindingRecord,
     predecide_plain_interception: bool,
 ) -> anyhow::Result<WriteOutcome> {
+    let (outcome, _) = write_binding_with_plain_interception_and_log(
+        tx,
+        record,
+        predecide_plain_interception,
+        None,
+    )
+    .await?;
+    Ok(outcome)
+}
+
+/// Like [`write_binding_with_plain_interception`], optionally folding the
+/// `workspace_bind` log insert + `environment_logs` `pg_notify` into the fresh
+/// binding CTE. Returns `(outcome, folded_bind_log_elapsed_secs)`: `Some(secs)`
+/// when the log was already recorded inside the binding CTE, or `None` when
+/// the caller should still record the log if `outcome == WriteOutcome::Recorded`.
+pub(crate) async fn write_binding_with_plain_interception_and_log(
+    tx: &mut PgConnection,
+    record: &BindingRecord,
+    predecide_plain_interception: bool,
+    bind_log: Option<&fast_bind::FoldedBindLog>,
+) -> anyhow::Result<(WriteOutcome, Option<Option<f64>>)> {
     let backend: Option<LockedBackendRow> = sqlx::query_as(
         "SELECT b.namespace, b.sandbox_claim_uid, e.org_id, b.pod_uid, b.workspace_pvc_uid,
                 EXISTS(SELECT 1 FROM sandbox_workspace_bindings sb
@@ -239,9 +260,9 @@ pub(crate) async fn write_binding_with_plain_interception(
                 .bind(&record.workspace_pvc_uid)
                 .execute(&mut *tx)
                 .await?;
-                return Ok(WriteOutcome::Recorded);
+                return Ok((WriteOutcome::Recorded, None));
             }
-            return Ok(WriteOutcome::Unchanged);
+            return Ok((WriteOutcome::Unchanged, None));
         }
         Some((_, false)) => {}
         None => {
@@ -256,17 +277,19 @@ pub(crate) async fn write_binding_with_plain_interception(
                 .execute(&mut *tx)
                 .await?;
             }
-            if !fast_bind::insert_fresh_binding_and_notify(
+            let Some(elapsed_secs) = fast_bind::insert_fresh_binding_and_notify_with_log(
                 &mut *tx,
                 record,
                 predecide_plain_interception,
+                bind_log,
             )
             .await?
-            {
+            else {
                 // A concurrent insert won; the caller's transaction rolls back.
                 return Err(WriteRefused::BoundElsewhere.into());
-            }
-            return Ok(WriteOutcome::Recorded);
+            };
+            let folded = bind_log.is_some().then_some(elapsed_secs);
+            return Ok((WriteOutcome::Recorded, folded));
         }
     }
     sqlx::query(
@@ -282,7 +305,7 @@ pub(crate) async fn write_binding_with_plain_interception(
     .await?;
     // Records the Pod's environment for hosted egress (#4000), then notifies.
     crate::egress::reports::record_bind(&mut *tx, &record.pod_uid, &record.environment_id).await?;
-    Ok(WriteOutcome::Recorded)
+    Ok((WriteOutcome::Recorded, None))
 }
 
 /// Records the first resolved workspace PVC UID (NULL → UID) inside the

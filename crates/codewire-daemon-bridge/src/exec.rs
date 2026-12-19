@@ -222,7 +222,7 @@ where
             .daemon(&ctx, &request.org_id, &request.environment_id)
             .await?;
         let session = daemon
-            .start_run(daemon_start(
+            .start_run_closed_stdin(daemon_start(
                 request.command,
                 request.working_dir,
                 request.env,
@@ -232,10 +232,6 @@ where
                 0,
                 0,
             ))
-            .await
-            .map_err(|error| self.backend.daemon_error(error, request_id.as_deref()))?;
-        session
-            .send_input(DaemonRunInput::CloseStdin)
             .await
             .map_err(|error| self.backend.daemon_error(error, request_id.as_deref()))?;
 

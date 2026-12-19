@@ -26,9 +26,10 @@ use super::super::start_timing::{
 };
 use super::super::warm_pool::notify_direct_pool_refill;
 use super::super::workspace_binding::{
-    BindingRecord, CapturedBootstrap, WriteOutcome, fast_bind::record_bind_log_in_tx,
+    BindingRecord, CapturedBootstrap, WriteOutcome,
+    fast_bind::{FoldedBindLog, record_bind_log_in_tx},
     pod_scope_capture, pre_wake_leased_standard_pod, wake_bound_standard_pod_until_ready,
-    write_binding_with_plain_interception,
+    write_binding_with_plain_interception_and_log,
 };
 use super::{
     ACCESS_READY_STARTED_MESSAGE, CREATE_MUTATION_STATES, CreateHandover, SandboxWorkerCfg,
@@ -765,13 +766,32 @@ async fn commit_binding_and_prove(
         managed_credential_clients: captured.managed_credential_clients,
         credential_scope: WorkspaceCredentialScope::Pod,
     };
-    let outcome =
-        write_binding_with_plain_interception(&mut tx, &record, predecide_plain_interception)
-            .await?;
-    let bind_milestone = if outcome == WriteOutcome::Recorded {
-        record_bind_log_in_tx(&mut tx, &locked_env, StartPath::Warm, bind_started).await?
-    } else {
-        None
+    let milestone_path =
+        super::super::start_timing::create_milestone_path(&locked_env.state, StartPath::Warm);
+    let folded_bind_log = FoldedBindLog {
+        log_id: uuid::Uuid::new_v4().simple().to_string(),
+        base_meta: serde_json::json!({
+            "duration_ms": i64::try_from(bind_started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        }),
+        record_since_accepted: milestone_path.is_some(),
+    };
+    let (outcome, folded_elapsed_secs) = write_binding_with_plain_interception_and_log(
+        &mut tx,
+        &record,
+        predecide_plain_interception,
+        Some(&folded_bind_log),
+    )
+    .await?;
+    let bind_milestone = match (outcome, folded_elapsed_secs) {
+        (WriteOutcome::Recorded, Some(elapsed_secs)) => milestone_path.and_then(|path| {
+            let secs = elapsed_secs?;
+            let since = Duration::try_from_secs_f64(secs.max(0.0)).ok()?;
+            Some((path, since))
+        }),
+        (WriteOutcome::Recorded, None) => {
+            record_bind_log_in_tx(&mut tx, &locked_env, StartPath::Warm, bind_started).await?
+        }
+        (WriteOutcome::Unchanged, _) => None,
     };
     tx.commit().await?;
 
@@ -1803,9 +1823,21 @@ mod tests {
             ]
         );
         assert_eq!(real.journal_phases.len(), 3);
+        assert!(real.log_noop_only.iter().all(|&flag| !flag));
+        assert!(real.journal_noop_only.iter().all(|&flag| !flag));
 
         // No-op fast path with TTL appends all setup logs and mirrored checkpoints + shutdown_at.
         let noop = DirectCreateCommitEntries::build(None, None, accepted, true, Some(1800));
+        assert_eq!(noop.log_noop_only.len(), noop.log_phases.len());
+        assert_eq!(noop.journal_noop_only.len(), noop.journal_phases.len());
+        assert_eq!(
+            noop.log_noop_only.iter().filter(|&&flag| !flag).count(),
+            real.log_phases.len()
+        );
+        assert_eq!(
+            noop.journal_noop_only.iter().filter(|&&flag| !flag).count(),
+            real.journal_phases.len()
+        );
         let pairs: Vec<_> = noop
             .log_phases
             .iter()
