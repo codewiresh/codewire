@@ -894,6 +894,7 @@ mod tests {
             LaunchMode::UffdLazyWake {
                 snapshot_id: "std-v1".into(),
                 peer_worker_url: None,
+                r2_source: None,
             },
             LaunchMode::ReceiveMigration,
         ] {

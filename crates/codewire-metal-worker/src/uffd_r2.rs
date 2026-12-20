@@ -24,6 +24,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use async_trait::async_trait;
 use rand::RngCore as _;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use zeroize::Zeroizing;
@@ -158,6 +159,99 @@ pub fn generate_r2_dek() -> Zeroizing<[u8; R2_AES_256_KEY_BYTES]> {
     let mut key = Zeroizing::new([0u8; R2_AES_256_KEY_BYTES]);
     rand::rngs::OsRng.fill_bytes(&mut *key);
     key
+}
+
+/// Encode a 256-bit R2 DEK as lowercase hex wrapped in [`Zeroizing`].
+pub fn encode_r2_dek_hex(dek: &[u8; R2_AES_256_KEY_BYTES]) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(R2_AES_256_KEY_BYTES * 2));
+    for b in dek {
+        use std::fmt::Write as _;
+        let _ = write!(&mut *out, "{b:02x}");
+    }
+    out
+}
+
+/// Decode a 64-character hex-encoded 256-bit R2 DEK into [`Zeroizing`] bytes.
+pub fn decode_r2_dek_hex(hex: &str) -> Result<Zeroizing<[u8; R2_AES_256_KEY_BYTES]>, WorkerError> {
+    let trimmed = hex.trim();
+    if trimmed.len() != R2_AES_256_KEY_BYTES * 2 {
+        return Err(WorkerError::InvalidRequest(format!(
+            "R2 DEK must be {} hex characters",
+            R2_AES_256_KEY_BYTES * 2
+        )));
+    }
+    let mut out = Zeroizing::new([0u8; R2_AES_256_KEY_BYTES]);
+    for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let hi = decode_hex_nibble(chunk[0])?;
+        let lo = decode_hex_nibble(chunk[1])?;
+        out[idx] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(byte: u8) -> Result<u8, WorkerError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(WorkerError::InvalidRequest(
+            "R2 DEK contains non-hexadecimal character".into(),
+        )),
+    }
+}
+
+/// Cold R2 AEAD chunk wake configuration embedded in `LaunchMode::UffdLazyWake`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct R2WakeSource {
+    /// Internal R2/S3 HTTP gateway URL (`http://<host>[:<port>][/<prefix>]`).
+    pub r2_gateway_url: String,
+    /// Bucket/key prefix under which tenant chunks are stored.
+    pub key_prefix: String,
+    /// Pinned sparse [`ChunkManifest`] describing every non-zero chunk.
+    pub manifest: ChunkManifest,
+    /// 64-character hex-encoded AES-256-GCM DEK (redacted in `Debug`).
+    pub dek_hex: String,
+}
+
+impl std::fmt::Debug for R2WakeSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("R2WakeSource")
+            .field("r2_gateway_url", &self.r2_gateway_url)
+            .field("key_prefix", &self.key_prefix)
+            .field("manifest_snapshot_id", &self.manifest.snapshot_id)
+            .field("dek_hex", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Request body for `POST /v1/snapshots/{snapshot_id}/upload-r2`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadSnapshotR2Request {
+    pub r2_gateway_url: String,
+    pub key_prefix: String,
+    /// 64-character hex-encoded AES-256-GCM DEK (redacted in `Debug`).
+    pub dek_hex: String,
+}
+
+impl std::fmt::Debug for UploadSnapshotR2Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadSnapshotR2Request")
+            .field("r2_gateway_url", &self.r2_gateway_url)
+            .field("key_prefix", &self.key_prefix)
+            .field("dek_hex", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Receipt returned by `POST /v1/snapshots/{snapshot_id}/upload-r2`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadSnapshotR2Response {
+    pub snapshot_id: String,
+    pub organization_id: String,
+    pub key_prefix: String,
+    pub uploaded_chunks: usize,
+    pub total_ciphertext_bytes: u64,
+    pub manifest: ChunkManifest,
 }
 
 /// Generate a fresh random 64-bit per-snapshot base nonce.
@@ -647,6 +741,103 @@ impl HttpR2ObjectStore {
             )))),
         }
     }
+    async fn put_inner(&self, path: &str, data: &[u8]) -> Result<(), HttpFetchError> {
+        let mut stream = TcpStream::connect(&self.connect_addr)
+            .await
+            .map_err(|err| {
+                HttpFetchError::retryable(WorkerError::Uffd(format!(
+                    "connect R2 gateway {} for PUT {path}: {err}",
+                    self.connect_addr
+                )))
+            })?;
+        let mut req = format!(
+            "PUT {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
+            self.host_header,
+            data.len()
+        );
+        if let Some(token) = &self.auth_token {
+            if token.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                return Err(HttpFetchError::permanent(WorkerError::InvalidRequest(
+                    "invalid R2 gateway auth token".into(),
+                )));
+            }
+            req.push_str("Authorization: Bearer ");
+            req.push_str(token);
+            req.push_str("\r\n");
+        }
+        req.push_str("\r\n");
+
+        stream.write_all(req.as_bytes()).await.map_err(|err| {
+            HttpFetchError::retryable(WorkerError::Uffd(format!(
+                "write R2 PUT headers {path}: {err}"
+            )))
+        })?;
+        stream.write_all(data).await.map_err(|err| {
+            HttpFetchError::retryable(WorkerError::Uffd(format!(
+                "write R2 PUT body {path}: {err}"
+            )))
+        })?;
+        stream.flush().await.map_err(|err| {
+            HttpFetchError::retryable(WorkerError::Uffd(format!("flush R2 PUT {path}: {err}")))
+        })?;
+
+        let mut raw = Vec::new();
+        let mut limited = stream.take(64 * 1024);
+        limited.read_to_end(&mut raw).await.map_err(|err| {
+            HttpFetchError::retryable(WorkerError::Uffd(format!(
+                "read R2 PUT response {path}: {err}"
+            )))
+        })?;
+
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| {
+                HttpFetchError::retryable(WorkerError::Uffd(
+                    "malformed HTTP PUT response from R2 gateway".into(),
+                ))
+            })?;
+        let head = std::str::from_utf8(&raw[..split]).map_err(|_| {
+            HttpFetchError::permanent(WorkerError::Uffd(
+                "non-UTF-8 HTTP PUT headers from R2 gateway".into(),
+            ))
+        })?;
+        let status_line = head.lines().next().ok_or_else(|| {
+            HttpFetchError::retryable(WorkerError::Uffd(
+                "empty HTTP PUT status line from R2 gateway".into(),
+            ))
+        })?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| {
+                HttpFetchError::permanent(WorkerError::Uffd(format!(
+                    "malformed R2 PUT status line: {status_line:?}"
+                )))
+            })?
+            .parse()
+            .map_err(|_| {
+                HttpFetchError::permanent(WorkerError::Uffd(format!(
+                    "invalid R2 PUT status code: {status_line:?}"
+                )))
+            })?;
+
+        match status {
+            200..=299 => Ok(()),
+            401 => Err(HttpFetchError::permanent(WorkerError::Unauthorized)),
+            403 => Err(HttpFetchError::permanent(
+                WorkerError::EpochFencingViolation(format!(
+                    "R2 gateway denied PUT access to {path}"
+                )),
+            )),
+            408 | 429 | 500..=599 => Err(HttpFetchError::retryable(WorkerError::Uffd(format!(
+                "R2 gateway returned transient PUT HTTP {status} for {path}"
+            )))),
+            code => Err(HttpFetchError::permanent(WorkerError::Uffd(format!(
+                "R2 gateway returned PUT HTTP {code} for {path}"
+            )))),
+        }
+    }
 }
 
 struct HttpFetchError {
@@ -766,10 +957,45 @@ impl R2ObjectStore for HttpR2ObjectStore {
         }))
     }
 
-    async fn put_object(&self, _object_key: &str, _data: Vec<u8>) -> Result<(), WorkerError> {
-        Err(WorkerError::Uffd(
-            "HttpR2ObjectStore is read-only for UFFD cold wakes".into(),
-        ))
+    async fn put_object(&self, object_key: &str, data: Vec<u8>) -> Result<(), WorkerError> {
+        let path = self.path_for(object_key)?;
+        let attempts = self.max_attempts.max(1);
+        let mut last_err = None;
+        for attempt in 1..=attempts {
+            let result =
+                match tokio::time::timeout(self.timeout, self.put_inner(&path, &data)).await {
+                    Ok(res) => res,
+                    Err(_) => Err(HttpFetchError::retryable(WorkerError::Uffd(format!(
+                        "R2 object PUT {path} timed out after {}s",
+                        self.timeout.as_secs()
+                    )))),
+                };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(fetch_err) => {
+                    if !fetch_err.retryable || attempt == attempts {
+                        return Err(fetch_err.err);
+                    }
+                    let shift = (attempt - 1).min(6);
+                    let backoff = self.base_retry_backoff.saturating_mul(1u32 << shift);
+                    tracing::warn!(
+                        path = %path,
+                        attempt,
+                        max_attempts = attempts,
+                        backoff_ms = backoff.as_millis(),
+                        error = %fetch_err.err,
+                        "retrying transient R2 object PUT"
+                    );
+                    last_err = Some(fetch_err.err);
+                    if !backoff.is_zero() {
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            WorkerError::Uffd(format!("R2 object PUT {path} failed with no attempts"))
+        }))
     }
 }
 

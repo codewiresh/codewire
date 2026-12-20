@@ -20,6 +20,7 @@ use codewire_metal_worker::overlay::derive_tenant_vni;
 use codewire_metal_worker::types::{CreateVmRequest, LaunchMode, VmRecord, VmResources};
 use codewire_metal_worker::uffd::UffdPagerStats;
 use codewire_metal_worker::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
+use codewire_metal_worker::uffd_r2::R2WakeSource;
 use uuid::Uuid;
 
 use super::MetalDriver;
@@ -35,9 +36,12 @@ pub struct UffdLazyWakeRequest {
     /// Optional source worker node holding the sparse snapshot chunks. When
     /// set, its `base_url` is passed to the target worker as `peer_worker_url`.
     pub source_node_name: Option<String>,
-    /// Optional explicit peer worker or R2 chunk gateway URL. Ignored when
-    /// `source_node_name` is set.
+    /// Optional explicit peer worker URL. Ignored when `source_node_name` is
+    /// set.
     pub peer_worker_url: Option<String>,
+    /// Optional cold R2 AEAD chunk wake configuration. When set, the target
+    /// worker demand-pages encrypted RAM chunks directly from the R2 gateway.
+    pub r2_source: Option<R2WakeSource>,
     /// Optional explicit target worker node name. When `None`, selects a node
     /// other than `source_node_name` (when available) or round-robins.
     pub target_node_name: Option<String>,
@@ -121,6 +125,7 @@ impl MetalDriver {
             launch_mode: LaunchMode::UffdLazyWake {
                 snapshot_id: req.snapshot_id.clone(),
                 peer_worker_url: peer_worker_url.clone(),
+                r2_source: req.r2_source.clone(),
             },
             daemon_token: Uuid::new_v4().to_string(),
             egress_token: Uuid::new_v4().to_string(),

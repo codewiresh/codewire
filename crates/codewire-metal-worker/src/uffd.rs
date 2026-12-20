@@ -888,6 +888,14 @@ impl InMemoryChunkStore {
     pub fn fetch_count(&self) -> u64 {
         self.fetch_count.load(Ordering::Acquire)
     }
+
+    /// Remove a snapshot from the in-memory chunk store, if present.
+    pub fn remove_snapshot(&self, snapshot_id: &str) {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(snapshot_id);
+    }
 }
 
 #[async_trait]

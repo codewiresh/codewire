@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::migration::INITIAL_MIGRATION_EPOCH;
+use crate::uffd_r2::R2WakeSource;
 
 /// Lifecycle phase of a VM supervised by `cw-metal-worker`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +77,8 @@ pub enum LaunchMode {
         snapshot_id: String,
         #[serde(default)]
         peer_worker_url: Option<String>,
+        #[serde(default)]
+        r2_source: Option<R2WakeSource>,
     },
 }
 
@@ -254,6 +257,8 @@ pub struct SnapshotVmResponse {
     pub memory_nominal_bytes: u64,
     pub memory_allocated_bytes: u64,
     pub sparse: bool,
+    #[serde(default)]
+    pub uffd_present_chunks: Option<usize>,
 }
 
 /// Validate a VM identifier so it is safe in cgroup, netns, and state paths.

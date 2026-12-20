@@ -1052,6 +1052,7 @@ fn m4_uid_pool_and_ch_args_enforce_unprivileged_confined_vmm_guardrails() {
         LaunchMode::UffdLazyWake {
             snapshot_id: "std-v1".into(),
             peer_worker_url: None,
+            r2_source: None,
         },
     ] {
         let mut spec = base_spec.clone();

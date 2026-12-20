@@ -25,6 +25,7 @@ use crate::migration::{
 };
 use crate::migration_tunnel::TargetReceiveTask;
 use crate::netns::{GUEST_DAEMON_PORT, GUEST_SSH_PORT, NetnsHandle, NetnsManager};
+use crate::nvme_cache::NvmeChunkCache;
 use crate::overlay::{
     InMemoryOverlayDataplane, OverlayDataplane, OverlayRouteEntry, derive_tenant_vni,
 };
@@ -33,10 +34,11 @@ use crate::types::{
     AttestRequest, AttestResponse, AttestTokenKind, CreateVmRequest, LaunchMode, NodeCapacity,
     SnapshotVmRequest, SnapshotVmResponse, VmPhase, VmRecord, validate_vm_id,
 };
-use crate::uffd::{ChunkManifest, ChunkSource, InMemoryChunkStore, UffdPagerStats};
-use crate::uffd_peer::{
-    ActiveUffdSession, DEFAULT_PEER_FETCH_TIMEOUT, DEFAULT_UFFD_CACHE_BYTES, DemandFaultResponse,
-    FaultResolutionKind, HttpPeerChunkSource,
+use crate::uffd::InMemoryChunkStore;
+use crate::uffd_bridge::UffdFallbackPolicy;
+use crate::uffd_peer::ActiveUffdSession;
+use crate::uffd_snapshot::{
+    MEMORY_RANGES_FILENAME, SparseSnapshotStore, index_sparse_memory_file, write_sealed_manifest,
 };
 use crate::uid_pool::{UidPool, UidSlot};
 use crate::vmm::{DiskIoLimits, VmmBackend, VmmHandle, VmmLaunchSpec};
@@ -111,10 +113,19 @@ pub struct MetalVmManager {
     pub(crate) migration_bind_ip: IpAddr,
     pub(crate) migration_advertise_ip: IpAddr,
     pub(crate) migration_port_range: (u16, u16),
-    /// Worker-local sparse snapshot chunk store for peer UFFD lazy wakes.
-    chunk_store: Arc<InMemoryChunkStore>,
+    /// Worker-local in-memory sparse snapshot chunk store for peer UFFD lazy wakes.
+    pub(crate) chunk_store: Arc<InMemoryChunkStore>,
+    /// Disk-backed sparse snapshot chunk store serving `pread` chunks directly
+    /// from sealed `snapshot_root/{snapshot_id}/memory-ranges`.
+    pub(crate) disk_snapshots: Arc<SparseSnapshotStore>,
+    /// Optional bounded local NVMe read-through cache for remote UFFD fetches.
+    pub(crate) nvme_cache: Option<Arc<NvmeChunkCache>>,
+    /// Policy governing UFFD bridge behavior when host kernel UFFD is unavailable.
+    pub(crate) uffd_fallback_policy: UffdFallbackPolicy,
     /// Optional bearer token used when fetching UFFD chunks from peer workers.
-    peer_auth_token: Option<Arc<String>>,
+    pub(crate) peer_auth_token: Option<Arc<String>>,
+    /// Optional bearer token used when accessing an internal R2 HTTP gateway.
+    pub(crate) r2_auth_token: Option<Arc<String>>,
     /// Optional pod/host IPv4 address of this worker reported on [`VmRecord`].
     worker_ip: Option<Ipv4Addr>,
     active_vms: AtomicU32,
@@ -158,6 +169,7 @@ impl MetalVmManager {
         let tap_ebpf = Arc::new(TapIsolationEnforcer::new(TapIsolationConfig::for_node(
             &config.node_name,
         ))?);
+        let disk_snapshots = Arc::new(SparseSnapshotStore::new(config.snapshot_root.clone()));
         Ok(Self {
             config,
             uid_pool,
@@ -174,7 +186,11 @@ impl MetalVmManager {
             migration_advertise_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             migration_port_range: (0, 0),
             chunk_store: Arc::new(InMemoryChunkStore::new()),
+            disk_snapshots,
+            nvme_cache: None,
+            uffd_fallback_policy: UffdFallbackPolicy::InMemoryFallback,
             peer_auth_token: None,
+            r2_auth_token: None,
             worker_ip: None,
             active_vms: AtomicU32::new(0),
             used_vcpus: AtomicU32::new(0),
@@ -278,41 +294,6 @@ impl MetalVmManager {
     /// configured with an [`EpochVerifier`].
     pub fn overlay_dataplane(&self) -> Option<&Arc<dyn OverlayDataplane>> {
         self.overlay.as_ref()
-    }
-
-    /// Reference to this worker's tenant-scoped sparse snapshot chunk store.
-    pub fn chunk_store(&self) -> &Arc<InMemoryChunkStore> {
-        &self.chunk_store
-    }
-
-    /// Register a verified sparse snapshot manifest and its present chunks on
-    /// this worker so peer nodes can demand-page them over UFFD.
-    pub fn register_snapshot_chunks(
-        &self,
-        manifest: ChunkManifest,
-        chunks: HashMap<u32, Vec<u8>>,
-    ) -> Result<(), WorkerError> {
-        self.chunk_store.register_snapshot(manifest, chunks)
-    }
-
-    /// Fetch a snapshot's sparse chunk manifest, enforcing tenant isolation.
-    pub fn get_snapshot_manifest(
-        &self,
-        organization_id: &str,
-        snapshot_id: &str,
-    ) -> Result<ChunkManifest, WorkerError> {
-        self.chunk_store.get_manifest(organization_id, snapshot_id)
-    }
-
-    /// Fetch one verified chunk and its SHA-256 hex digest, enforcing tenant isolation.
-    pub fn fetch_snapshot_chunk(
-        &self,
-        organization_id: &str,
-        snapshot_id: &str,
-        chunk_index: u32,
-    ) -> Result<(Vec<u8>, String), WorkerError> {
-        self.chunk_store
-            .get_chunk(organization_id, snapshot_id, chunk_index)
     }
 
     /// Install or atomically cut over a VM's virtual-IP route in this worker's
@@ -761,105 +742,6 @@ impl MetalVmManager {
         Ok(record)
     }
 
-    async fn prepare_uffd_session(
-        &self,
-        organization_id: &str,
-        launch_mode: &LaunchMode,
-    ) -> Result<Option<Arc<ActiveUffdSession>>, WorkerError> {
-        let LaunchMode::UffdLazyWake {
-            snapshot_id,
-            peer_worker_url,
-        } = launch_mode
-        else {
-            return Ok(None);
-        };
-        let (manifest, upstream): (ChunkManifest, Arc<dyn ChunkSource>) = if let Some(peer_url) =
-            peer_worker_url
-        {
-            let peer = Arc::new(HttpPeerChunkSource::new(
-                peer_url,
-                self.peer_auth_token.clone(),
-                DEFAULT_PEER_FETCH_TIMEOUT,
-            )?);
-            let manifest = peer.fetch_manifest(organization_id, snapshot_id).await?;
-            (manifest, peer)
-        } else {
-            let manifest = self
-                .chunk_store
-                .get_manifest(organization_id, snapshot_id)?;
-            let store: Arc<dyn ChunkSource> = Arc::clone(&self.chunk_store) as Arc<dyn ChunkSource>;
-            (manifest, store)
-        };
-        let session = ActiveUffdSession::start(manifest, upstream, DEFAULT_UFFD_CACHE_BYTES)?;
-        Ok(Some(Arc::new(session)))
-    }
-
-    /// Snapshot live UFFD lazy-paging telemetry for `vm_id`.
-    pub fn vm_uffd_stats(&self, vm_id: &str) -> Result<UffdPagerStats, WorkerError> {
-        let shard = self
-            .shard_for(vm_id)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let vm = match shard.get(vm_id) {
-            Some(ShardSlot::Ready(vm)) => vm,
-            _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
-        };
-        let session = vm
-            .uffd_session
-            .as_ref()
-            .ok_or_else(|| WorkerError::NotFound(format!("{vm_id}:uffd")))?;
-        Ok(session.stats())
-    }
-
-    /// Trigger demand-priority UFFD resolution at `guest_offset` for `vm_id`.
-    pub async fn handle_vm_uffd_fault(
-        &self,
-        vm_id: &str,
-        guest_offset: u64,
-    ) -> Result<DemandFaultResponse, WorkerError> {
-        let session = {
-            let shard = self
-                .shard_for(vm_id)
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let vm = match shard.get(vm_id) {
-                Some(ShardSlot::Ready(vm)) => vm,
-                _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
-            };
-            vm.uffd_session
-                .as_ref()
-                .cloned()
-                .ok_or_else(|| WorkerError::NotFound(format!("{vm_id}:uffd")))?
-        };
-        let resolution = session.handle_demand_fault(guest_offset).await?;
-        Ok(DemandFaultResponse {
-            resolution: FaultResolutionKind::from(resolution),
-            stats: session.stats(),
-        })
-    }
-
-    /// Read guest-RAM bytes populated by `vm_id`'s active UFFD session.
-    pub fn read_vm_uffd_slice(
-        &self,
-        vm_id: &str,
-        offset: usize,
-        len: usize,
-    ) -> Result<Option<Vec<u8>>, WorkerError> {
-        let shard = self
-            .shard_for(vm_id)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let vm = match shard.get(vm_id) {
-            Some(ShardSlot::Ready(vm)) => vm,
-            _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
-        };
-        let session = vm
-            .uffd_session
-            .as_ref()
-            .ok_or_else(|| WorkerError::NotFound(format!("{vm_id}:uffd")))?;
-        Ok(session.read_guest_slice(offset, len))
-    }
-
     pub fn get_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
         let shard = self
             .shard_for(vm_id)
@@ -1106,7 +988,7 @@ impl MetalVmManager {
             )));
         }
 
-        let (handle, vm_state_dir, uid_slot, memory_mib) = {
+        let (handle, vm_state_dir, uid_slot, memory_mib, organization_id) = {
             let shard = self
                 .shard_for(vm_id)
                 .lock()
@@ -1129,6 +1011,7 @@ impl MetalVmManager {
                 vm.vm_state_dir.clone(),
                 vm.uid_slot,
                 vm.record.resources.memory_mib,
+                vm.record.organization_id.clone(),
             )
         };
 
@@ -1157,40 +1040,73 @@ impl MetalVmManager {
             return Err(err);
         }
 
-        let publish_result: Result<(u64, u64), WorkerError> = (|| {
-            let (memory_nominal_bytes, memory_allocated_bytes) =
-                measure_snapshot_memory(&staging_dir, memory_mib)?;
+        let publish_result: Result<(u64, u64, Option<crate::uffd::ChunkManifest>), WorkerError> =
+            (|| {
+                let (memory_nominal_bytes, memory_allocated_bytes) =
+                    measure_snapshot_memory(&staging_dir, memory_mib)?;
 
-            // Copy the VM's disk image into the golden snapshot directory so
-            // subsequent CoW forks are self-contained even after the source VM
-            // is destroyed.
-            let source_disk = vm_state_dir.join("disk.raw");
-            let staged_disk = staging_dir.join("disk.raw");
-            if source_disk.exists() && !staged_disk.exists() {
-                fs::copy(&source_disk, &staged_disk).map_err(WorkerError::Io)?;
-            }
+                // Index the sparse `memory-ranges` file via SEEK_DATA/SEEK_HOLE
+                // and persist a sealed `uffd-manifest.json` so peer workers and
+                // R2 uploads can serve chunks via `pread` without holding guest
+                // RAM in worker heap.
+                let mem_path = staging_dir.join(MEMORY_RANGES_FILENAME);
+                let indexed_manifest = if mem_path.is_file() {
+                    let manifest = index_sparse_memory_file(
+                        &mem_path,
+                        &organization_id,
+                        &req.snapshot_id,
+                        self.disk_snapshots.chunk_size_bytes(),
+                    )?;
+                    write_sealed_manifest(&staging_dir, &manifest)?;
+                    Some(manifest)
+                } else {
+                    None
+                };
 
-            // Seal snapshot files read-only (owned by root) so any unprivileged
-            // VM UID slot can CoW-restore from them without `CAP_FOWNER` and
-            // under `fs.protected_hardlinks=1`.
-            seal_snapshot_dir_readonly(&staging_dir)?;
+                // Copy the VM's disk image into the golden snapshot directory so
+                // subsequent CoW forks are self-contained even after the source VM
+                // is destroyed.
+                let source_disk = vm_state_dir.join("disk.raw");
+                let staged_disk = staging_dir.join("disk.raw");
+                if source_disk.exists() && !staged_disk.exists() {
+                    fs::copy(&source_disk, &staged_disk).map_err(WorkerError::Io)?;
+                }
 
-            fs::create_dir_all(&self.config.snapshot_root).map_err(WorkerError::Io)?;
-            fs::set_permissions(
-                &self.config.snapshot_root,
-                fs::Permissions::from_mode(0o755),
-            )
-            .map_err(WorkerError::Io)?;
-            fs::rename(&staging_dir, &target_dir).map_err(WorkerError::Io)?;
-            Ok((memory_nominal_bytes, memory_allocated_bytes))
-        })();
+                // Seal snapshot files read-only (owned by root) so any unprivileged
+                // VM UID slot can CoW-restore from them without `CAP_FOWNER` and
+                // under `fs.protected_hardlinks=1`.
+                seal_snapshot_dir_readonly(&staging_dir)?;
 
-        let (memory_nominal_bytes, memory_allocated_bytes) = match publish_result {
+                fs::create_dir_all(&self.config.snapshot_root).map_err(WorkerError::Io)?;
+                fs::set_permissions(
+                    &self.config.snapshot_root,
+                    fs::Permissions::from_mode(0o755),
+                )
+                .map_err(WorkerError::Io)?;
+                fs::rename(&staging_dir, &target_dir).map_err(WorkerError::Io)?;
+                Ok((
+                    memory_nominal_bytes,
+                    memory_allocated_bytes,
+                    indexed_manifest,
+                ))
+            })();
+
+        let (memory_nominal_bytes, memory_allocated_bytes, indexed_manifest) = match publish_result
+        {
             Ok(stats) => stats,
             Err(err) => {
                 let _ = fs::remove_dir_all(&staging_dir);
                 return Err(err);
             }
+        };
+
+        let uffd_present_chunks = if let Some(manifest) = indexed_manifest {
+            let count = manifest.present_chunks.len();
+            self.disk_snapshots
+                .register_indexed(manifest, target_dir.join(MEMORY_RANGES_FILENAME))?;
+            Some(count)
+        } else {
+            None
         };
 
         Ok(SnapshotVmResponse {
@@ -1200,6 +1116,7 @@ impl MetalVmManager {
             memory_nominal_bytes,
             memory_allocated_bytes,
             sparse: memory_allocated_bytes < memory_nominal_bytes,
+            uffd_present_chunks,
         })
     }
 
@@ -1214,6 +1131,8 @@ impl MetalVmManager {
         // permission on the directory before recursive removal.
         let _ = fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755));
         fs::remove_dir_all(&target_dir).map_err(WorkerError::Io)?;
+        self.disk_snapshots.remove_snapshot(snapshot_id);
+        self.chunk_store.remove_snapshot(snapshot_id);
         Ok(())
     }
 

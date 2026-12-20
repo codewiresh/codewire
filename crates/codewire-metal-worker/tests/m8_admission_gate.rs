@@ -194,6 +194,7 @@ fn admits_valid_cold_boot_and_snapshot_restore_modes_with_audit_and_metrics() {
         .admit(&fx.valid_request(LaunchMode::UffdLazyWake {
             snapshot_id: "std-v1".into(),
             peer_worker_url: None,
+            r2_source: None,
         }))
         .expect("uffd lazy wake admitted");
     fx.gate

@@ -470,6 +470,7 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
         launch_mode: LaunchMode::UffdLazyWake {
             snapshot_id: "snap-lazy-1".into(),
             peer_worker_url: Some("https://metal-01.internal:9443".into()),
+            r2_source: None,
         },
         kernel_path: tmp.path().join("vmlinux"),
         disk_path: tmp.path().join("disk.raw"),
@@ -503,6 +504,7 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
             launch_mode: LaunchMode::UffdLazyWake {
                 snapshot_id: "snap-lazy-1".into(),
                 peer_worker_url: None,
+                r2_source: None,
             },
             daemon_token: "daemon-tok-uffd-1".into(),
             egress_token: "egress-tok-uffd-1".into(),
@@ -584,6 +586,7 @@ async fn cross_node_http_peer_uffd_wake_fetches_verified_chunks_and_enforces_ten
             launch_mode: LaunchMode::UffdLazyWake {
                 snapshot_id: "snap-cross-node-1".into(),
                 peer_worker_url: Some(peer_url.clone()),
+                r2_source: None,
             },
             daemon_token: "d-beta".into(),
             egress_token: "e-beta".into(),
@@ -616,6 +619,7 @@ async fn cross_node_http_peer_uffd_wake_fetches_verified_chunks_and_enforces_ten
             launch_mode: LaunchMode::UffdLazyWake {
                 snapshot_id: "snap-cross-node-1".into(),
                 peer_worker_url: Some(peer_url),
+                r2_source: None,
             },
             daemon_token: "d-alpha".into(),
             egress_token: "e-alpha".into(),

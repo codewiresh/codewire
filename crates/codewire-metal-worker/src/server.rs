@@ -32,6 +32,7 @@ use crate::types::{
 };
 use crate::uffd::{CHUNK_SHA256_HEADER, ChunkManifest, SNAPSHOT_ORG_HEADER, UffdPagerStats};
 use crate::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
+use crate::uffd_r2::{UploadSnapshotR2Request, UploadSnapshotR2Response};
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -134,6 +135,10 @@ pub fn build_router(state: ServerState) -> Router {
         .route(
             "/v1/snapshots/{snapshot_id}/chunks/{chunk_index}",
             get(get_snapshot_chunk),
+        )
+        .route(
+            "/v1/snapshots/{snapshot_id}/upload-r2",
+            post(upload_snapshot_r2),
         )
         .route("/v1/attest", post(attest_vm))
         .with_state(state)
@@ -559,4 +564,19 @@ async fn connect_vm_tunnel(
         HeaderValue::from_static(METAL_TUNNEL_PROTOCOL),
     );
     Ok((StatusCode::SWITCHING_PROTOCOLS, resp_headers).into_response())
+}
+
+async fn upload_snapshot_r2(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(snapshot_id): Path<String>,
+    Json(req): Json<UploadSnapshotR2Request>,
+) -> Result<Json<UploadSnapshotR2Response>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    let org_id = require_org_header(&headers)?;
+    let receipt = state
+        .manager
+        .upload_snapshot_to_r2(org_id, &snapshot_id, req)
+        .await?;
+    Ok(Json(receipt))
 }

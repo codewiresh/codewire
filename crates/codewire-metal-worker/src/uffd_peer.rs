@@ -14,15 +14,14 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
 
 use crate::error::WorkerError;
 use crate::types::validate_vm_id;
 use crate::uffd::{
-    CHUNK_SHA256_HEADER, CachedChunkSource, ChunkManifest, ChunkSource, FaultResolution,
-    InMemoryPageResolver, MAX_CHUNK_BYTES, SNAPSHOT_ORG_HEADER, UffdPager, UffdPagerStats,
-    sha256_hex,
+    CHUNK_SHA256_HEADER, ChunkManifest, ChunkSource, FaultResolution, MAX_CHUNK_BYTES,
+    SNAPSHOT_ORG_HEADER, UffdPagerStats, sha256_hex,
 };
+use crate::uffd_bridge::{UffdBridge, UffdBridgeMode, UffdFallbackPolicy};
 
 /// Default per-request timeout for peer snapshot manifest and chunk fetches.
 pub const DEFAULT_PEER_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -414,47 +413,46 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, WorkerError> {
 
 /// Live UFFD lazy-paging session attached to a running `UffdLazyWake` VM.
 ///
-/// Owns the [`UffdPager`] and its background streaming prefetch task, ensuring
+/// Wraps [`UffdBridge`] (selecting real Linux kernel `userfaultfd` when
+/// permitted by the host kernel or applying [`UffdFallbackPolicy`]), ensuring
 /// clean cancellation when the VM stops, is destroyed, or is migration-fenced.
 pub struct ActiveUffdSession {
-    pager: Arc<UffdPager>,
-    resolver: Arc<InMemoryPageResolver>,
-    prefetch_task: JoinHandle<()>,
+    bridge: UffdBridge,
 }
 
 impl ActiveUffdSession {
     /// Start a new UFFD lazy-paging session for `manifest` backed by `upstream`,
-    /// spawning the background streaming prefetch task immediately.
+    /// using [`UffdFallbackPolicy::InMemoryFallback`] when kernel UFFD is
+    /// unavailable (e.g. unprivileged containers).
     pub fn start(
         manifest: ChunkManifest,
         upstream: Arc<dyn ChunkSource>,
         max_cached_bytes: usize,
     ) -> Result<Self, WorkerError> {
-        let total_mem = usize::try_from(manifest.total_memory_bytes).map_err(|_| {
-            WorkerError::Uffd("manifest total_memory_bytes exceeds host usize".into())
-        })?;
-        let resolver = Arc::new(InMemoryPageResolver::new(total_mem));
-        let cached = Arc::new(CachedChunkSource::new(upstream, max_cached_bytes));
-        let pager = Arc::new(UffdPager::new(
+        Self::start_with_policy(
             manifest,
-            cached,
-            Arc::clone(&resolver) as Arc<dyn crate::uffd::PageResolver>,
-        )?);
-        let bg_pager = Arc::clone(&pager);
-        let prefetch_task = tokio::spawn(async move {
-            if let Err(err) = bg_pager.run_background_prefetch().await {
-                tracing::warn!(
-                    snapshot_id = %bg_pager.manifest().snapshot_id,
-                    error = %err,
-                    "UFFD background prefetch stopped with error"
-                );
-            }
-        });
-        Ok(Self {
-            pager,
-            resolver,
-            prefetch_task,
-        })
+            upstream,
+            max_cached_bytes,
+            UffdFallbackPolicy::InMemoryFallback,
+        )
+    }
+
+    /// Start a new UFFD lazy-paging session with an explicit
+    /// [`UffdFallbackPolicy`] (`FailClosed` or `InMemoryFallback`).
+    pub fn start_with_policy(
+        manifest: ChunkManifest,
+        upstream: Arc<dyn ChunkSource>,
+        max_cached_bytes: usize,
+        policy: UffdFallbackPolicy,
+    ) -> Result<Self, WorkerError> {
+        let bridge = UffdBridge::start(manifest, upstream, max_cached_bytes, policy, true)?;
+        Ok(Self { bridge })
+    }
+
+    /// Active backing mode selected for this session (`KernelUffd` vs
+    /// `InMemoryFallback`).
+    pub fn bridge_mode(&self) -> UffdBridgeMode {
+        self.bridge.mode()
     }
 
     /// Resolve a demand page fault at `guest_offset`.
@@ -462,29 +460,28 @@ impl ActiveUffdSession {
         &self,
         guest_offset: u64,
     ) -> Result<FaultResolution, WorkerError> {
-        self.pager.handle_demand_fault(guest_offset).await
+        self.bridge.handle_demand_fault(guest_offset).await
     }
 
     /// Snapshot current paging telemetry.
     pub fn stats(&self) -> UffdPagerStats {
-        self.pager.stats()
+        self.bridge.stats()
     }
 
     /// Read guest-RAM bytes populated by this session (for verification).
     pub fn read_guest_slice(&self, offset: usize, len: usize) -> Option<Vec<u8>> {
-        self.resolver.read_slice(offset, len)
+        self.bridge.read_guest_bytes(offset, len).ok()
     }
 
     /// Cancel and abort the background prefetch task immediately.
     pub fn cancel_and_abort(&self) {
-        self.pager.cancel();
-        self.prefetch_task.abort();
+        self.bridge.cancel_and_abort();
     }
 }
 
 impl Drop for ActiveUffdSession {
     fn drop(&mut self) {
-        self.cancel_and_abort();
+        self.bridge.shutdown();
     }
 }
 

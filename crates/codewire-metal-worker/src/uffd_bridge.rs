@@ -241,7 +241,7 @@ pub struct UffdBridge {
     pager: Arc<UffdPager>,
     stop_flag: Arc<AtomicBool>,
     fatal_error: Arc<Mutex<Option<String>>>,
-    prefetch_task: Option<JoinHandle<Result<UffdPagerStats, WorkerError>>>,
+    prefetch_task: Mutex<Option<JoinHandle<Result<UffdPagerStats, WorkerError>>>>,
     #[cfg(target_os = "linux")]
     fault_thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(target_os = "linux")]
@@ -355,7 +355,7 @@ impl UffdBridge {
                 pager,
                 stop_flag,
                 fatal_error,
-                prefetch_task,
+                prefetch_task: Mutex::new(prefetch_task),
                 fault_thread: Some(fault_thread),
                 _kernel_session: Some(session),
                 _mapping: Some(mapping),
@@ -391,7 +391,7 @@ impl UffdBridge {
                     pager,
                     stop_flag,
                     fatal_error,
-                    prefetch_task,
+                    prefetch_task: Mutex::new(prefetch_task),
                     #[cfg(target_os = "linux")]
                     fault_thread: None,
                     #[cfg(target_os = "linux")]
@@ -435,7 +435,12 @@ impl UffdBridge {
 
     /// Run background prefetch to completion and return final stats.
     pub async fn finish_prefetch(&mut self) -> Result<UffdPagerStats, WorkerError> {
-        if let Some(handle) = self.prefetch_task.take() {
+        let handle = self
+            .prefetch_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
             handle
                 .await
                 .map_err(|err| WorkerError::Uffd(format!("prefetch task join failed: {err}")))?
@@ -490,19 +495,32 @@ impl UffdBridge {
         ))
     }
 
-    /// Stop background prefetch and the kernel fault-loop thread cleanly.
-    pub fn shutdown(&mut self) {
+    /// Signal cancellation, abort background prefetch, and unregister any
+    /// kernel UFFD region without requiring `&mut self`.
+    pub fn cancel_and_abort(&self) {
         self.stop_flag.store(true, Ordering::Release);
         self.pager.cancel();
-        if let Some(handle) = self.prefetch_task.take() {
+        if let Some(handle) = self
+            .prefetch_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             handle.abort();
         }
         #[cfg(target_os = "linux")]
         if let Some(session) = &self._kernel_session {
             session.unregister();
         }
+    }
+
+    /// Stop background prefetch and the kernel fault-loop thread cleanly.
+    pub fn shutdown(&mut self) {
+        self.cancel_and_abort();
         #[cfg(target_os = "linux")]
         if let Some(thread) = self.fault_thread.take() {
+            // Join errors indicate the fault thread panicked; nothing further to
+            // recover during teardown because the UFFD region is unregistered.
             let _ = thread.join();
         }
     }
