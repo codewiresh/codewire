@@ -396,12 +396,16 @@ impl VmmBackend for HostedGuestVmmBackend {
                     spec.vm_id
                 )));
             }
-            Ok(_) => serde_json::from_str(line.trim()).map_err(|err| {
-                WorkerError::Vmm(format!(
-                    "decode hosted supervisor reply for {}: {err}",
-                    spec.vm_id
-                ))
-            })?,
+            Ok(_) => match serde_json::from_str(line.trim()) {
+                Ok(reply) => reply,
+                Err(err) => {
+                    stop_supervisor_child(child).await;
+                    return Err(WorkerError::Vmm(format!(
+                        "decode hosted supervisor reply for {}: {err}",
+                        spec.vm_id
+                    )));
+                }
+            },
             Err(err) => {
                 stop_supervisor_child(child).await;
                 return Err(WorkerError::Vmm(format!(

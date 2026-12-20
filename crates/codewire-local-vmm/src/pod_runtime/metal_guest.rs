@@ -203,7 +203,7 @@ pub async fn boot_metal_hosted_vm(
             settings.workspace_init,
         )
         .await?;
-    let log_forwarder = guest_log::forward(&prepared.paths().vsock_socket)?;
+    let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
     let mut running = match runner.start(prepared).await {
         Ok(running) => running,
         Err(error) => {
