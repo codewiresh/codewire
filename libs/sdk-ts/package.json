@@ -28,7 +28,7 @@
     "build": "npm run build:proto && node scripts/build.mjs",
     "typecheck": "npm run build:proto && tsc --noEmit",
     "test": "npm run test:runner && node scripts/run-tests.mjs",
-    "test:runner": "node --test scripts/run-tests.test.mjs"
+    "test:runner": "node --test scripts/run-tests.test.mjs scripts/inline-proto.test.mjs"
   },
   "keywords": [
     "codewire",

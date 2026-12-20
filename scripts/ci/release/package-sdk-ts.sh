@@ -7,9 +7,11 @@
 # @codewire/proto-ts. This script compiles @codewire/sdk and only the public
 # schemas it reaches (codewire/v1, codewire/bridge and google/rpc) to dual
 # ESM/CJS JavaScript and declarations, gives every ESM relative import its .js
-# extension, and bundles the compiled schemas inside the SDK's tarball, so
-# `npm install @codewire/sdk` needs nothing that is not on npm and ships zero
-# raw .ts files in node_modules. It then installs the tarball into isolated
+# extension, inlines the compiled schemas under dist/{esm,cjs}/_proto, rewrites
+# every @codewire/proto-ts import to a relative path, and strips @codewire/proto-ts
+# from the published package.json so `npm install @codewire/sdk` and
+# `bun add @codewire/sdk` depend only on packages published on npm and ship zero
+# raw .ts files or nested node_modules. It then installs the tarball into isolated
 # ESM and CJS projects and verifies plain Node ESM, Node CJS, tsx, and
 # TypeScript nodenext type-checking so a broken tarball is never written.
 set -euo pipefail
@@ -44,73 +46,34 @@ tsx="$sdk/node_modules/.bin/tsx"
 node "$proto/scripts/build.mjs" --public-only --out-dir "$work/proto/dist"
 
 package="$work/package"
-bundled="$package/node_modules/@codewire/proto-ts"
-mkdir -p "$bundled"
+mkdir -p "$package"
 cp -R "$sdk/dist" "$sdk/LICENSE" "$sdk/README.md" "$sdk/CHANGELOG.md" "$package/"
 # The SDK's own tests never ship.
 find "$package/dist" -type f \( -name '*.test.*' -o -name 'test.*' -o -name 'e2e.*' \) -delete
-cp -R "$work/proto/dist" "$proto/LICENSE" "$proto/LICENSE-APACHE" "$bundled/"
 
-node - "$sdk/package.json" "$proto/package.json" "$package/package.json" "$bundled/package.json" "$version" <<'JS'
-const fs = require("node:fs");
-const [sdkPath, protoPath, packagePath, bundledPath, version] = process.argv.slice(2);
-const sdk = JSON.parse(fs.readFileSync(sdkPath, "utf8"));
-const proto = JSON.parse(fs.readFileSync(protoPath, "utf8"));
-const runtime = proto.dependencies["@bufbuild/protobuf"];
-if (sdk.dependencies["@bufbuild/protobuf"] !== runtime) {
-  throw new Error("the SDK and its schemas pin different @bufbuild/protobuf versions");
-}
-const dual = (rel) => ({
-  import: { types: `./dist/esm/${rel}.d.ts`, default: `./dist/esm/${rel}.js` },
-  require: { types: `./dist/cjs/${rel}.d.ts`, default: `./dist/cjs/${rel}.js` },
-});
-fs.writeFileSync(bundledPath, `${JSON.stringify({
-  name: proto.name,
-  version,
-  description: "Connect-RPC schemas bundled with @codewire/sdk",
-  license: proto.license,
-  type: "module",
-  main: "./dist/cjs/index.js",
-  module: "./dist/esm/index.js",
-  types: "./dist/esm/index.d.ts",
-  exports: {
-    ".": dual("index"),
-    "./gen/codewire/v1/*": dual("gen/codewire/v1/*"),
-    "./gen/codewire/bridge/v1/*": dual("gen/codewire/bridge/v1/*"),
-    "./gen/google/rpc/*": dual("gen/google/rpc/*"),
-  },
-  dependencies: { "@bufbuild/protobuf": runtime },
-}, null, 2)}\n`);
-const published = { ...sdk };
-delete published.scripts;
-delete published.devDependencies;
-published.files = ["dist", "README.md", "CHANGELOG.md"];
-published.dependencies = { ...sdk.dependencies, "@codewire/proto-ts": version };
-published.bundleDependencies = ["@codewire/proto-ts"];
-fs.writeFileSync(packagePath, `${JSON.stringify(published, null, 2)}\n`);
-JS
+node "$sdk/scripts/inline-proto.mjs" \
+  --package-dir "$package" \
+  --proto-dist "$work/proto/dist" \
+  --sdk-dir "$sdk" \
+  --proto-dir "$proto"
 
 (cd "$package" && npm pack --silent --pack-destination "$work" >/dev/null)
 tarball="$work/codewire-sdk-$version.tgz"
 [[ -f "$tarball" ]] || fail "npm pack wrote no codewire-sdk-$version.tgz"
+node "$sdk/scripts/inline-proto.mjs" --sdk-dir "$sdk" --verify-tarball "$tarball"
 tar -tzf "$tarball" >"$work/contents"
-if grep -E '/gen/codewire/(admin|console|internal|testing)/|\.test\.|/dist/(esm|cjs)/(test|e2e)\.' "$work/contents"; then
-  fail 'the tarball carries a private schema package or a test'
-fi
-if grep -E '\.ts$' "$work/contents" | grep -vE '\.d\.ts$'; then
-  fail 'the tarball carries raw .ts source files'
-fi
 for required in \
   'package/dist/esm/index.js' \
   'package/dist/esm/index.d.ts' \
   'package/dist/esm/package.json' \
+  'package/dist/esm/_proto/index.js' \
+  'package/dist/esm/_proto/index.d.ts' \
   'package/dist/cjs/index.js' \
   'package/dist/cjs/index.d.ts' \
   'package/dist/cjs/package.json' \
-  'package/node_modules/@codewire/proto-ts/dist/esm/index.js' \
-  'package/node_modules/@codewire/proto-ts/dist/esm/package.json' \
-  'package/node_modules/@codewire/proto-ts/dist/cjs/index.js' \
-  'package/node_modules/@codewire/proto-ts/dist/cjs/package.json'; do
+  'package/dist/cjs/_proto/index.js' \
+  'package/dist/cjs/_proto/index.d.ts' \
+  'package/LICENSE-APACHE'; do
   grep -qx "$required" "$work/contents" || fail "the tarball is missing $required"
 done
 
