@@ -97,20 +97,23 @@ async function fits(page: Page, owner?: Locator): Promise<void> {
 
 // No unset value renders in place of a name, and every status is in words.
 async function noUnsetValues(page: Page): Promise<void> {
-  const main = page.locator("main");
-  await expect(main).not.toContainText("null · null");
-  await expect(main.getByText(/^(?:null|undefined)$/)).toHaveCount(0);
-  await expect(main.locator(".cw-status").filter({ hasNotText: /\S/ })).toHaveCount(0);
+  const modal = page.locator("dialog[data-settings-modal][open]");
+  const surface = (await modal.count()) ? modal : page.locator("main");
+  await expect(surface).not.toContainText("null · null");
+  await expect(surface.getByText(/^(?:null|undefined)$/)).toHaveCount(0);
+  await expect(surface.locator(".cw-status").filter({ hasNotText: /\S/ })).toHaveCount(0);
 }
 
-// One Settings shell headed exactly "Settings", whose only current link is
-// this page within its own group.
+// One Settings modal headed exactly "Settings", whose only current rail link
+// is this page within its own group.
 async function settingsShell(page: Page, group: "personal" | "organization", current: string): Promise<void> {
-  const shell = page.locator(".cw-context-nav");
-  await expect(shell.locator(".cw-context-nav-heading")).toHaveText("Settings");
-  await expect(shell.getByRole("heading", { name: "Settings", exact: true, level: 2 })).toBeVisible();
-  await expect(shell.locator('a[aria-current="page"]')).toHaveCount(1);
-  await expect(shell.locator(`ul[aria-labelledby="settings-${group}-title"] a[aria-current="page"]`)).toHaveAttribute("href", current);
+  const modal = page.locator("dialog[data-settings-modal]");
+  await expect(modal).toBeVisible();
+  await expect(modal.locator(".cw-settings-modal-header h2")).toHaveText("Settings");
+  await expect(modal.getByRole("heading", { name: "Settings", exact: true, level: 2 })).toBeVisible();
+  const rail = modal.locator(".cw-context-nav");
+  await expect(rail.locator('a[aria-current="page"]')).toHaveCount(1);
+  await expect(rail.locator(`ul[aria-labelledby="settings-${group}-title"] a[aria-current="page"]`)).toHaveAttribute("href", current);
 }
 
 // A page title as written, never uppercased.
@@ -206,7 +209,7 @@ async function organizationApiKeys(page: Page, slug: string): Promise<void> {
   await expect(header.locator(".cw-page-title-row .cw-badge")).toHaveText(/^\d+ keys?$/);
   await expect(header.locator(".cw-page-description")).toHaveText(/^Codewire API keys for \S.*, for the CLI and SDK\.$/);
   await settingsShell(page, "organization", `/${slug}/api-keys/`);
-  await expect(page.locator("#settings-organization-title")).toHaveText(/^Organization · \S/);
+  await expect(page.locator("dialog[data-settings-modal] #settings-organization-title")).toHaveText(/^Organization · \S/);
   await apiKeyTable(page, /^API keys in \S/, ["Name", "Created by", "Expires"], "No API keys yet. Create one for programmatic access.");
   await noUnsetValues(page);
   await fits(page);
@@ -245,10 +248,10 @@ async function networkPolicies(page: Page, slug: string): Promise<void> {
   if (await holds("network-policies", [
     ["page-title", async () => {
       await visit(page, `/${slug}/network-policies/`);
-      await expect(page.locator("main h1.cw-page-title")).toHaveText("Network policies");
+      await expect(page.locator("dialog[data-settings-modal] h1.cw-page-title")).toHaveText("Network policies");
     }],
     ["nav-link", async () => {
-      await expect(page.locator(`a.cw-nav-link[href="/${slug}/network-policies/"]`)).toHaveAttribute("aria-current", "page");
+      await expect(page.locator(`dialog[data-settings-modal] a.cw-nav-link[href="/${slug}/network-policies/"]`)).toHaveAttribute("aria-current", "page");
     }],
     ["built-ins", async () => {
       const builtIns = page.locator(".cw-network-policy-list .cw-network-policy-copy > strong");
@@ -288,16 +291,21 @@ async function credentialLink(page: Page, slug: string): Promise<void> {
       await Promise.race([page.waitForURL(/\/settings\/credentials\//), leave.waitFor()]);
       if (await leave.isVisible()) await button(leave, "Save draft and leave").click();
       await expect(page).toHaveURL(/\/settings\/credentials\/\?creation_draft=/);
-      const open = page.locator("dialog[open]");
-      if (label === "Manage GitHub connection") await expect(open).toHaveCount(0);
+      const modal = page.locator("dialog[data-settings-modal]");
+      await expect(modal).toBeVisible();
+      const secondary = modal.locator("[data-settings-secondary-screen]");
+      if (label === "Manage GitHub connection") await expect(secondary).toHaveCount(0);
       else {
-        await expect(open).toHaveCount(1);
-        await expect(open).toHaveAccessibleName(label === "Connect GitHub" ? "Connect GitHub" : /^Reconnect /);
+        await expect(secondary).toHaveCount(1);
+        await expect(secondary.getByRole("heading", { level: 1 })).toHaveText(label === "Connect GitHub" ? "Connect GitHub" : /^Reconnect /);
       }
     }],
     ["returns", async () => {
-      await page.keyboard.press("Escape");
-      await expect(page.locator("dialog[open]")).toHaveCount(0);
+      const secondary = page.locator("dialog[data-settings-modal] [data-settings-secondary-screen]");
+      if (await secondary.count()) {
+        await secondary.locator("[data-settings-secondary-back]").first().click();
+        await expect(secondary).toHaveCount(0);
+      }
       await page.getByRole("link", { name: "Return to Create Sandbox", exact: true }).click();
       await expect(page).toHaveURL(new RegExp(`/${slug}/new/\\?creation_draft=[0-9a-f-]{36}$`));
     }],
@@ -420,8 +428,9 @@ async function createOrganization(page: Page): Promise<void> {
 }
 
 async function credentials(page: Page, slug: string, width: number): Promise<void> {
-  const add = button(page, "Add credential");
-  const chooser = dialog(page, "Add credential");
+  const modal = page.locator("dialog[data-settings-modal]");
+  const add = button(modal, "Add credential");
+  const chooser = modal.locator('[data-settings-secondary-screen="add-credential"]');
   await stage(`credentials-page-${width}`, async () => {
     await visit(page, `/settings/credentials/?org=${slug}`);
     // Git commit identity is attribution, apart from authentication and profiles.
@@ -463,8 +472,10 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
   ] as const;
   await stage(`credentials-chooser-${width}`, async () => {
     await add.click();
+    await expect(chooser).toBeVisible();
+    await expect(chooser.getByRole("heading", { name: "Add credential", exact: true, level: 1 })).toBeVisible();
     await expect(chooser.locator(".cw-credential-add-grid > li")).toHaveCount(credentialDialogs.length);
-    await expect(chooser.locator(".cw-dialog-header [data-dialog-close]")).toHaveCount(1);
+    await expect(chooser.locator("[data-settings-secondary-back]")).toHaveCount(1);
     await fits(page, chooser);
   });
   for (const [key, dialogId, title] of credentialDialogs) {
@@ -472,11 +483,11 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
       const trigger = chooser.locator(`button[data-dialog-open="${dialogId}"]`);
       const githubConnected = key === "github" && await trigger.getByText(/^Connected as @/).count() > 0;
       await trigger.click();
-      const editor = dialog(page, githubConnected ? "GitHub connection" : title);
+      const editor = modal.locator(`[data-settings-secondary-screen="${dialogId}"]`);
       await expect(editor).toBeVisible();
+      await expect(editor.getByRole("heading", { name: githubConnected ? "GitHub connection" : title, exact: true, level: 1 })).toBeVisible();
       await expect(page.locator("dialog[open]")).toHaveCount(1);
-      await expect(editor.locator(".cw-dialog-header [data-dialog-close]")).toHaveCount(1);
-      await expect(editor.locator("[data-dialog-close]")).toHaveCount(1);
+      await expect(editor.locator("[data-settings-secondary-back]")).toHaveCount(1);
       if (key === "github") {
         await expect(editor.locator('input[name="name"]')).toHaveCount(0);
         // One account-level connection: connected accounts see it and can
@@ -489,12 +500,12 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
         }
       }
       await fits(page, editor);
-      await button(editor, "Back").click();
+      await editor.locator("[data-settings-secondary-back]").click();
       await expect(trigger).toBeFocused();
     });
   }
   await stage(`credentials-profile-${width}`, async () => {
-    await button(chooser, "Close").click();
+    await chooser.locator("[data-settings-secondary-back]").click();
     await expect(add).toBeFocused();
     await page.locator(".cw-credentials-tabs a.cw-credentials-tab", { hasText: "Profiles" }).click();
     await expect(page.locator('.cw-credentials-tabs a.cw-credentials-tab[aria-current="page"]', { hasText: "Profiles" })).toBeVisible();
@@ -503,8 +514,10 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
     for (const { isDefault, items } of await profileMenus(profiles)) {
       expect(items).toBe(expectedProfileMenuItems(isDefault));
     }
-    await button(page, "Create profile").click();
-    const profile = dialog(page, "Create profile");
+    await button(modal, "Create profile").click();
+    const profile = modal.locator('[data-settings-secondary-screen="create-profile"]');
+    await expect(profile).toBeVisible();
+    await expect(profile.getByRole("heading", { name: "Create profile", exact: true, level: 1 })).toBeVisible();
     await expect(profile.getByLabel("Profile name", { exact: true })).toBeFocused();
     for (const provider of ["Codex", "OpenAI API", "Anthropic", "Antigravity", "Gemini", "Amp", "Kimi", "Z.ai / GLM", "SSH"]) {
       await expect(profile.getByLabel(provider, { exact: true })).toBeVisible();
@@ -513,7 +526,7 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
     // per-profile choice.
     await expect(profile.getByLabel("GitHub", { exact: true })).toHaveCount(0);
     await fits(page, profile);
-    await button(profile, "Close").click();
+    await profile.locator("[data-settings-secondary-back]").click();
   });
 }
 
@@ -565,12 +578,14 @@ async function settings(page: Page, slug: string, width: number): Promise<void> 
         await expect(page.getByRole("heading", { name: title, exact: true, level: 1 })).toBeVisible();
         if (path === "secrets") {
           // Personal Secrets was retired from the Personal Settings sidebar (#7824, #7831),
-          // while the direct route still renders inside the Settings shell.
-          const shell = page.locator(".cw-context-nav");
-          await expect(shell.locator(".cw-context-nav-heading")).toHaveText("Settings");
-          await expect(shell.getByRole("heading", { name: "Settings", exact: true, level: 2 })).toBeVisible();
-          await expect(shell.locator('ul[aria-labelledby="settings-personal-title"] a[href="/settings/secrets/"]')).toHaveCount(0);
-          await expect(shell.locator('a[aria-current="page"]')).toHaveCount(0);
+          // while the direct route still renders inside the Settings modal.
+          const modal = page.locator("dialog[data-settings-modal]");
+          await expect(modal).toBeVisible();
+          await expect(modal.locator(".cw-settings-modal-header h2")).toHaveText("Settings");
+          await expect(modal.getByRole("heading", { name: "Settings", exact: true, level: 2 })).toBeVisible();
+          const rail = modal.locator(".cw-context-nav");
+          await expect(rail.locator('ul[aria-labelledby="settings-personal-title"] a[href="/settings/secrets/"]')).toHaveCount(0);
+          await expect(rail.locator('a[aria-current="page"]')).toHaveCount(0);
         } else {
           await settingsShell(page, "personal", `/settings/${path}/`);
         }
@@ -1320,8 +1335,13 @@ export async function runDevUxWalkthrough(page: Page, options: {
         await networkPolicies(page, slug);
         await stage("settings-to-create-1440", async () => {
           // Personal pages visited directly carry no organization context, so
-          // start from organization-scoped Settings, where Create is offered.
+          // start from organization-scoped Settings, close the modal to return
+          // to the organization Console, and open Create Machine from there.
           await visit(page, `/settings/?org=${slug}`);
+          const modal = page.locator("dialog[data-settings-modal]");
+          await expect(modal).toBeVisible();
+          await modal.locator("[data-settings-modal-close]").click();
+          await expect(page).toHaveURL(new RegExp(`/${slug}/$`));
           await page.getByRole("link", { name: "Create Machine", exact: true }).first().click();
           const form = page.locator("[data-environment-form]");
           await expect(form).toHaveAttribute("data-create-draft-actor", userId);

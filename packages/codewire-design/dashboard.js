@@ -5709,8 +5709,23 @@ if (app) {
       if (backdropPress && outside(event)) closeModal();
       backdropPress = false;
     });
+    const closeOpenMenuInModal = () => {
+      const openMenu = modal.querySelector("details.cw-menu[open], details.cw-account-menu[open]");
+      if (!openMenu) return false;
+      openMenu.removeAttribute("open");
+      openMenu.querySelector(":scope > summary")?.focus({ preventScroll: true });
+      return true;
+    };
+    modal.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      if (closeOpenMenuInModal()) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    });
     modal.addEventListener("cancel", (event) => {
       event.preventDefault();
+      if (closeOpenMenuInModal()) return;
       closeModal();
     });
     modal.addEventListener("close", () => {
@@ -5937,18 +5952,21 @@ if (app) {
       });
     });
 
-    secondaryStack.push({ id: dialogId, title: screenTitle, node: screen });
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    secondaryStack.push({ id: dialogId, title: screenTitle, node: screen, opener });
     paneSlot.replaceChildren(screen);
     screen.dispatchEvent(new CustomEvent("htmx:afterSwap", { bubbles: true }));
     paneSlot.scrollTop = 0;
-    paneSlot.focus({ preventScroll: true });
+    const autoFocusTarget = screen.querySelector("[autofocus]");
+    if (autoFocusTarget instanceof HTMLElement) autoFocusTarget.focus({ preventScroll: true });
+    else paneSlot.focus({ preventScroll: true });
     announce(screenTitle);
     return true;
   };
 
   const popSecondaryScreen = () => {
     if (!paneSlot || !rootPaneNodes || !secondaryStack.length) return;
-    secondaryStack.pop();
+    const popped = secondaryStack.pop();
     if (secondaryStack.length) {
       const top = secondaryStack[secondaryStack.length - 1];
       paneSlot.replaceChildren(top.node);
@@ -5959,7 +5977,11 @@ if (app) {
       paneSlot.scrollTop = 0;
       announce(`Showing ${rootPageTitle}`);
     }
-    paneSlot.focus({ preventScroll: true });
+    if (popped?.opener instanceof HTMLElement && popped.opener.isConnected) {
+      popped.opener.focus({ preventScroll: true });
+    } else {
+      paneSlot.focus({ preventScroll: true });
+    }
   };
 
   const loadSettingsUrl = async (href, { historyMode = "replace", formData = null } = {}) => {
@@ -6090,9 +6112,10 @@ if (app) {
 
     buildRailFromDoc(document);
     const pageTitle = mainNode.querySelector(".cw-page-title")?.textContent?.trim() || "Settings";
-    contextPage.hidden = true;
     dlg.showModal();
     renderRootPane(mainNode, pageTitle);
+    // Remove the emptied SSR shell so its cloned rail headings never duplicate IDs in the DOM.
+    contextPage.remove();
 
     const autoOpen = paneSlot.querySelector("dialog[data-dialog-auto-open]");
     if (autoOpen instanceof HTMLDialogElement && autoOpen.id) {

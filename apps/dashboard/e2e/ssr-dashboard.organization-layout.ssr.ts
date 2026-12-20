@@ -817,3 +817,41 @@ test("Settings modal rail preserves /settings/ (Account) and /admin/ (Overview) 
   expect(hrefs).not.toContain("/acme/");
   expect(hrefs).not.toContain("/acme/snapshots/");
 });
+
+test("Direct Settings modal removes duplicate SSR shell, keeps Escape scoped to row menus, and restores secondary-screen focus", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${origin}/reference/fixtures/settings-credentials.html?modal=1`);
+
+  const modal = page.locator("dialog[data-settings-modal]");
+  await expect(modal).toBeVisible();
+  await expect(modal.locator(".cw-settings-modal-header h2")).toHaveText("Settings");
+  await expect(page.locator(".cw-context-nav")).toHaveCount(1);
+  await expect(page.locator("#settings-personal-title")).toHaveCount(1);
+  await expect(modal.locator('ul[aria-labelledby="settings-personal-title"] a[aria-current="page"]')).toHaveCount(1);
+
+  // Escape closes an open row menu inside the Settings modal without dismissing the modal.
+  const menu = modal.locator(".cw-credential-row > details.cw-menu").first();
+  if (await menu.count()) {
+    const trigger = menu.locator(":scope > summary");
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    await expect(menu).toHaveAttribute("open", "");
+    await page.keyboard.press("Escape");
+    await expect(menu).not.toHaveAttribute("open", "");
+    await expect(trigger).toBeFocused();
+    await expect(modal).toBeVisible();
+  }
+
+  // Opening a secondary screen and going back restores focus to the trigger button.
+  const addBtn = modal.getByRole("button", { name: "Add credential", exact: true });
+  await addBtn.focus();
+  await addBtn.click();
+  const chooser = modal.locator('[data-settings-secondary-screen="add-credential"]');
+  await expect(chooser).toBeVisible();
+  await chooser.locator("[data-settings-secondary-back]").click();
+  await expect(chooser).toHaveCount(0);
+  await expect(addBtn).toBeFocused();
+});
