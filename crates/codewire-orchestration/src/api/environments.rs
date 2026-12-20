@@ -1303,6 +1303,13 @@ pub(crate) async fn take_user_rate_limit_with_default(
     if decision.allowed {
         Ok(())
     } else {
+        tracing::warn!(
+            %user_id,
+            limit = limit.name,
+            count = decision.count,
+            max = decision.max,
+            "request refused by its rate limit"
+        );
         Err(coded_owned(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",

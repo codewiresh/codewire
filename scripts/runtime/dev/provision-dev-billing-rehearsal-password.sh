@@ -238,6 +238,12 @@ DELETE FROM accounts WHERE user_id = :'rehearsal_user_id';
 INSERT INTO accounts (id, user_id, provider_id, account_id, password, created_at, updated_at)
 VALUES (encode(public.gen_random_bytes(16), 'hex'), :'rehearsal_user_id', 'credential', :'email',
   :'hash', NOW(), NOW());
+INSERT INTO rate_limit_overrides (user_id, name, max_requests, updated_by, updated_at)
+VALUES (:'rehearsal_user_id', 'org_create', 200, 'provision-dev-billing-rehearsal-password', NOW())
+ON CONFLICT (user_id, name) DO UPDATE
+  SET max_requests = EXCLUDED.max_requests,
+      updated_by = EXCLUDED.updated_by,
+      updated_at = NOW();
 SELECT 'state',
   (SELECT count(*) FROM users WHERE id = :'rehearsal_user_id' AND enabled AND email_verified
     AND NOT COALESCE(is_admin, false) AND NOT COALESCE(two_factor_enabled, false)),
@@ -248,13 +254,15 @@ SELECT 'state',
     AND user_id = :'rehearsal_user_id' AND role = 'owner'),
   (SELECT count(*) FROM organizations WHERE id = :'rehearsal_org_id'
     AND rate_card = 'regular' AND NOT billing_exempt
-    AND deletion_state = 'active' AND suspended_at IS NULL);
+    AND deletion_state = 'active' AND suspended_at IS NULL),
+  (SELECT count(*) FROM rate_limit_overrides WHERE user_id = :'rehearsal_user_id'
+    AND name = 'org_create' AND max_requests = 200);
 COMMIT;
 SQL
 } | run_psql --set "email=$REHEARSAL_EMAIL" --set "org_slug=$REHEARSAL_ORG_SLUG" >"$DB_RESULT" ||
   die 'the database write failed; nothing was published'
 state="$(awk -F'|' '$1 == "state" { $1 = ""; print substr($0, 2) }' "$DB_RESULT")"
-readonly EXPECTED_STATE='1 1 1 1 1 1'
+readonly EXPECTED_STATE='1 1 1 1 1 1 1'
 [[ "$state" == "$EXPECTED_STATE" ]] ||
   die "the database did not reach the expected billing-rehearsal state (got: ${state:-none}; want: $EXPECTED_STATE)"
 
@@ -374,4 +382,4 @@ if [[ -s "$OLD_SIGN_IN_BODY" ]]; then
   old_password_refused=true
 fi
 
-log "PASS canonical_store=openbao path=$OPENBAO_PATH sign_in_probe=true old_password_refused=$old_password_refused org=$REHEARSAL_ORG_SLUG rate_card=regular api_key_preserved=true secret_values_printed=false"
+log "PASS canonical_store=openbao path=$OPENBAO_PATH sign_in_probe=true old_password_refused=$old_password_refused org=$REHEARSAL_ORG_SLUG rate_card=regular api_key_preserved=true org_create_limit=200 secret_values_printed=false"

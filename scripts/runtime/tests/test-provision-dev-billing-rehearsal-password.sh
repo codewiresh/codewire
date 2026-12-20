@@ -42,7 +42,7 @@ printf '%s\n' "$sql" >>"$MOCK_STATE/psql.sql"
 if [[ "$sql" == *'INSERT INTO accounts'* ]]; then
   printf 'db-account\n' >>"$MOCK_STATE/events"
   [[ "$MOCK_MODE" != db_failure ]] || exit 1
-  printf 'state|1|1|1|1|1|1\n'
+  printf 'state|1|1|1|1|1|1|1\n'
 elif [[ "$sql" == *"'user_token ' ||"* ]]; then
   printf 'db-list\n' >>"$MOCK_STATE/events"
   printf 'session s-1\nrefresh r-1\naccess %s\nuser_token u-1\n' "$ACCESS_HASH"
@@ -211,7 +211,11 @@ expect_output() {
 run_case add_password add_password pass
 expect_events $'bao-get\ndb-account\nbao-put -cas=3\nbao-get\ncurl sign-in\ncurl sign-out\ndb-list\ndb-revoke'
 expect_output 'PASS canonical_store=openbao path=apps/codewire/dev/ci-billing-rehearsal sign_in_probe=true old_password_refused=not_applicable'
-expect_output 'api_key_preserved=true secret_values_printed=false'
+expect_output 'api_key_preserved=true org_create_limit=200 secret_values_printed=false'
+grep -qF "VALUES (:'rehearsal_user_id', 'org_create', 200, 'provision-dev-billing-rehearsal-password', NOW())" "$CASE/state/psql.sql" ||
+  fail 'add_password: SQL did not upsert org_create rate_limit_overrides'
+grep -qF "AND name = 'org_create' AND max_requests = 200)" "$CASE/state/psql.sql" ||
+  fail 'add_password: SQL did not verify org_create rate_limit_overrides'
 jq -e --arg apiKey "$API_KEY" --arg email "$EMAIL" \
   'keys == ["apiKey", "password", "userEmail"] and .apiKey == $apiKey and .userEmail == $email and (.password | test("^[A-Za-z0-9_-]{43}$"))' \
   "$CASE/state/published.json" >/dev/null || fail 'add_password: published document has wrong shape'
