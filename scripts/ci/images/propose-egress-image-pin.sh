@@ -14,9 +14,9 @@
 # user codewire-workspace-pin-bot, write:repository on codewire/codewire): it
 # pushes this branch and opens the pull request but cannot merge it. It is read
 # from a private file and travels in git and curl configuration, never in
-# arguments or output. A signed image waits for the next main push to be
-# proposed: this runs in support-images.yaml, which Dev delivery's signing
-# never triggers.
+# arguments or output. This runs in support-images.yaml (the sole workflow
+# OpenBao grants the bot token to); deploy-dev.yaml's sign-egress-image job
+# reruns that job on the same push run once the verified fp- tag is published.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"

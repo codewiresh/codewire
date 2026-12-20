@@ -2214,6 +2214,7 @@ run_deploy() {
   scripts/ci/tests/test-deploy-dev.sh
   scripts/ci/tests/test-build-push-runtime-images.sh
   python3 -B scripts/ci/tests/test-rerun-dev-publish.py
+  python3 -B scripts/ci/tests/test-rerun-egress-pin-propose.py
   python3 -B scripts/ci/tests/test-wait-for-dev-delivery-turn.py
   python3 -B scripts/ci/tests/test-pod-runtime-build-in-flight.py
   python3 -B scripts/ci/tests/test-dev-delivery-failure.py

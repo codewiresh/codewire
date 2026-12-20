@@ -893,7 +893,9 @@ run_paths_case dev_delivery_cancel_superseded push refs/heads/main false \
 run_paths_case dev_delivery_trigger push refs/heads/main false \
   'deploy policy security security_js' \
   scripts/ci/deploy/rerun-dev-publish.py \
-  scripts/ci/tests/test-rerun-dev-publish.py
+  scripts/ci/tests/test-rerun-dev-publish.py \
+  scripts/ci/deploy/rerun-egress-pin-propose.py \
+  scripts/ci/tests/test-rerun-egress-pin-propose.py
 run_paths_case dev_delivery_failure_recovery pull_request refs/pull/6173/head false \
   'deploy policy security security_js' \
   scripts/ci/deploy/dev-delivery-failure.py \
@@ -3748,6 +3750,7 @@ if [ "${POLICY_PLANNER_TESTS_SEPARATE:-0}" != 1 ]; then
   defer_slow_check python3 -B "$ROOT/scripts/ci/plan/tests/test_main_ci_verdict.py"
 fi
 defer_slow_check python3 -B "$ROOT/scripts/ci/tests/test-rerun-dev-publish.py"
+defer_slow_check python3 -B "$ROOT/scripts/ci/tests/test-rerun-egress-pin-propose.py"
 defer_slow_check python3 -B "$ROOT/scripts/ci/tests/test-wait-for-dev-delivery-turn.py"
 defer_slow_check python3 -B "$ROOT/scripts/ci/tests/test-dev-delivery-failure.py"
 # A pull request's run stops at its first failed job (infra#1632).

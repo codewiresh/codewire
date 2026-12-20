@@ -317,14 +317,15 @@ while IFS= read -r -d '' other_workflow; do
     fail "${other_workflow#"$ROOT/"} signs a runtime set; only Deploy Dev's publish job may"
   fi
 done < <(find "$ROOT/.gitea/workflows" -type f -name '*.yaml' -print0)
-# Main-CI rerun calls: this job, from CI's final push-on-main job; the Dev
-# delivery handover, which reruns the turn job of the newest delivery that
-# deferred (#4476); and a main push run's fail-fast watcher, which reruns a
-# test job's first failure once (fail-fast-watch.py; owner, 2026-10-25).
+# Main-CI rerun calls: this job, from CI's final push-on-main job; the
+# cw-egress pin proposal trigger after sign-egress-image publishes the fp- tag;
+# the Dev delivery handover, which reruns the turn job of the newest delivery
+# that deferred (#4476); and a main push run's fail-fast watcher, which reruns
+# a test job's first failure once (fail-fast-watch.py; owner, 2026-10-25).
 rerun_users="$(grep -rlE '/actions/jobs/[^ ]*/rerun|actions/jobs/\{job_id\}/rerun|actions/jobs/\{job\[.id.\]\}/rerun' \
   "$ROOT/.gitea/workflows" "$ROOT/scripts" | grep -v '/tests/' | sed "s|^$ROOT/||" | sort)"
-[[ "$rerun_users" == $'scripts/ci/deploy/rerun-dev-publish.py\nscripts/ci/deploy/wait-for-dev-delivery-turn.py\nscripts/ci/select/fail-fast-watch.py' ]] ||
-  fail "a job rerun is requested outside rerun-dev-publish.py, the Dev delivery handover and fail-fast-watch.py: $rerun_users"
+[[ "$rerun_users" == $'scripts/ci/deploy/rerun-dev-publish.py\nscripts/ci/deploy/rerun-egress-pin-propose.py\nscripts/ci/deploy/wait-for-dev-delivery-turn.py\nscripts/ci/select/fail-fast-watch.py' ]] ||
+  fail "a job rerun is requested outside rerun-dev-publish.py, rerun-egress-pin-propose.py, the Dev delivery handover and fail-fast-watch.py: $rerun_users"
 
 # Execute the shared descent check in a scratch copy beside a stub resolver,
 # on a real history A-B-C (#2892). Old rule: only main's head delivered, so

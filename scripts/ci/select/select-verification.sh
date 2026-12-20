@@ -2756,6 +2756,8 @@ if [ "$event_selected" = false ]; then
       # the ci.yaml job that runs it, runs in Policy and Deploy.
       scripts/ci/deploy/rerun-dev-publish.py|\
       scripts/ci/tests/test-rerun-dev-publish.py|\
+      scripts/ci/deploy/rerun-egress-pin-propose.py|\
+      scripts/ci/tests/test-rerun-egress-pin-propose.py|\
       scripts/ci/deploy/wait-for-dev-delivery-turn.py|\
       scripts/ci/tests/test-wait-for-dev-delivery-turn.py|\
       scripts/ci/deploy/pod-runtime-build-in-flight.py|\
