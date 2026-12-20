@@ -436,8 +436,14 @@ impl WorkspaceBindingState {
             (identity, true)
         } else {
             // §4.1: reject garbage before spending a TokenReview slot.
-            pre_review_bearer_filter(headers).map_err(identity_error)?;
-            // §4.2: TokenReview for non-confidential Pods only.
+            // `metal-v2` VMs present scoped `cwmv2.daemon.<vm_id>.<secret>`
+            // tokens attested directly against `cw-metal-worker`, not K8s JWSs.
+            let is_metal_token = crate::runtime::metal::is_metal_v2_token(&raw_token)
+                && self.runtime().is_ok_and(|r| r.has_metal_driver());
+            if !is_metal_token {
+                pre_review_bearer_filter(headers).map_err(identity_error)?;
+            }
+            // §4.2: TokenReview (or metal-v2 worker attestation) for non-confidential Pods.
             let identity = {
                 let _slot = self
                     .limits

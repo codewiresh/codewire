@@ -100,7 +100,11 @@ impl WorkspaceBindingState {
             let identity = self.verify_attested_confidential(&raw_token).await?;
             (identity, true)
         } else {
-            pre_review_bearer_filter(headers).map_err(identity_error)?;
+            let is_metal_token = crate::runtime::metal::is_metal_v2_token(&raw_token)
+                && self.runtime().is_ok_and(|r| r.has_metal_driver());
+            if !is_metal_token {
+                pre_review_bearer_filter(headers).map_err(identity_error)?;
+            }
             let identity = {
                 let _slot = minting
                     .limits()

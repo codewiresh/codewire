@@ -260,18 +260,33 @@ pub async fn environment_daemon_status_for_worker_at_pod_ip(
     environment_id: &str,
     pod_ip: Option<&str>,
 ) -> AppResult<EnvironmentDaemonStatus> {
-    let endpoint = pod_ip
-        .and_then(pod_daemon_endpoint)
-        .unwrap_or_else(|| cluster_daemon_endpoint(namespace, environment_id));
-    let (channel, token) = daemon_channel_for_endpoint(
-        pool,
-        runtime,
-        session_secret,
-        environment_id,
-        endpoint,
-        DaemonRequestBudget::Control,
-    )
-    .await?;
+    let (channel, token) = if namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        && let Some(runtime) = runtime
+    {
+        let (token, channel) = tokio::try_join!(
+            resolve_daemon_credential(pool, Some(runtime), session_secret, environment_id),
+            connect_metal_daemon_channel(
+                runtime,
+                namespace,
+                environment_id,
+                DaemonRequestBudget::Control,
+            ),
+        )?;
+        (channel, token)
+    } else {
+        let endpoint = pod_ip
+            .and_then(pod_daemon_endpoint)
+            .unwrap_or_else(|| cluster_daemon_endpoint(namespace, environment_id));
+        daemon_channel_for_endpoint(
+            pool,
+            runtime,
+            session_secret,
+            environment_id,
+            endpoint,
+            DaemonRequestBudget::Control,
+        )
+        .await?
+    };
     let result = query_daemon(channel, token, "").await;
     evict_daemon_channels_on_upstream_error(environment_id, result)
 }
