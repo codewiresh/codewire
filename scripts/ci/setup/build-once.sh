@@ -1126,8 +1126,18 @@ sccache_selected_only() {
   # a leg drops every other SCCACHE_ and AWS_ variable, keeping the shared
   # level's only when sccache_shared names the job's own, and reads no
   # configuration but its own. Its disk level is always this build folder's.
-  local name keep=" "
-  if sccache_shared; then
+  #
+  # In sccache 0.17, a read-only S3 level in SCCACHE_MULTILEVEL_CHAIN=disk,s3
+  # makes MultiLevelStorage::check() return ReadOnly for the entire server,
+  # refusing writes to L0 local disk as well. Warm untrusted builds
+  # (BUILD_ONCE_COLD != true) therefore keep only the writable local disk
+  # cache so consecutive PR and mq/* builds share compiled workspace crates
+  # (#7909).
+  local name keep=" " trust=protected-read
+  [ "${GITHUB_EVENT_NAME:-}|${GITHUB_REF:-}" != 'push|refs/heads/main' ] || trust=main
+  if [ "$trust" = protected-read ] && [ "${BUILD_ONCE_COLD:-false}" != true ]; then
+    keep=" "
+  elif sccache_shared; then
     keep="$SCCACHE_SHARED_KEYS"
   elif [ "${CODEWIRE_SCCACHE_MODE:-}" = r2 ]; then
     echo "::warning::build-once: the job's shared compiler cache does not name its own bucket, prefix and trust; the legs keep only the local one"

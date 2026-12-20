@@ -800,7 +800,7 @@ legs_build() {
   mkdir -p "$work/legs-root/build/targets/archive/debug/deps"
   printf 'half' > "$work/legs-root/build/targets/archive/debug/deps/libbroken.rlib"
   PATH="$work/legs-bin:$PATH" BUILD_ONCE_ROOT="$work/legs-root" BUILD_ONCE_SRC="$legs_src" \
-    BUILD_ONCE_COLD=true LEGS_STATE="$work/legs-state" LEGS_CARGO_MODE="$1" RUNNER_TEMP="$work/legs-state" \
+    BUILD_ONCE_COLD="${LEGS_COLD:-true}" LEGS_STATE="$work/legs-state" LEGS_CARGO_MODE="$1" RUNNER_TEMP="$work/legs-state" \
     VERIFICATION_SELECTION="${LEGS_SELECTION:-}" BUILD_ONCE_JOBSERVER_TOKENS=6 \
     "$SCRIPT" build "$work/legs-out" > "$work/legs.log" 2>&1
 }
@@ -1378,6 +1378,31 @@ SHARED_MODE='' shared_legs_build || fail "a read-write pull request build failed
 grep -q "the job's shared compiler cache does not name its own bucket, prefix and trust" "$work/legs.log" ||
   fail "a pull request's shared cache without read-only was not refused"
 ! grep -q '^SCCACHE_BUCKET=' "$server_env" || fail "a pull request's read-write shared cache reached the leg"
+# On a warm untrusted build (pull request or mq/*), build-once drops the
+# read-only R2 level cleanly and keeps only the writable local disk cache so
+# sccache 0.17 does not mark the whole disk,s3 server ReadOnly (#7909).
+LEGS_COLD=false shared_legs_build || fail "a warm pull request build failed: $(cat "$work/legs.log")"
+! grep -q "does not name its own bucket" "$work/legs.log" ||
+  fail "a warm pull request build warned when dropping the read-only shared level: $(cat "$work/legs.log")"
+! grep -q '^SCCACHE_BUCKET=' "$server_env" || fail 'a warm pull request build kept the read-only S3 level'
+! grep -q '^SCCACHE_MULTILEVEL_CHAIN=' "$server_env" || fail 'a warm pull request build kept disk,s3 multilevel'
+grep -qx 'SCCACHE_CONF=/dev/null' "$server_env" || fail 'a warm pull request build left a remote sccache config'
+grep -q "^\[build-once\] leg archive: sccache hits=3 misses=1 hit_rate=75.0 .* location=Local disk: \"$work/legs-root/build/sccache\"" "$work/legs.log" ||
+  fail "a warm pull request build did not use writable local disk sccache: $(cat "$work/legs.log")"
+# A warm main push keeps the read-write disk,s3 shared level.
+FAKE_SCCACHE_LEVELS="$shared_levels" \
+  CODEWIRE_BUILD_ONCE_SCCACHE=local BUILD_ONCE_SCCACHE_BIN="$work/legs-bin/fake-sccache" \
+  SCCACHE_DIR="$work/legs-state/selector-cache" CODEWIRE_SCCACHE_MODE=r2 \
+  CODEWIRE_CI_SCCACHE_BUCKET_PROTECTED=protected-bucket CODEWIRE_R2_CACHE_ENDPOINT=https://r2.example.invalid \
+  SCCACHE_BUCKET=protected-bucket SCCACHE_ENDPOINT=https://r2.example.invalid \
+  SCCACHE_REGION=auto SCCACHE_S3_KEY_PREFIX=protected/codewire/v1 SCCACHE_MULTILEVEL_CHAIN=disk,s3 \
+  CODEWIRE_R2_CACHE_TRUST=main \
+  AWS_SHARED_CREDENTIALS_FILE="$work/legs-state/codewire-sccache-r2.aws" AWS_PROFILE=default \
+  GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main LEGS_CREDENTIAL=1 LEGS_COLD=false \
+  LEGS_SELECTION='|valid:v3|complete|' legs_build ok ||
+  fail "a warm main push with the shared cache failed: $(cat "$work/legs.log")"
+grep -qxF 'SCCACHE_BUCKET=protected-bucket' "$server_env" || fail 'a warm main push lost its shared R2 bucket'
+grep -qxF 'SCCACHE_MULTILEVEL_CHAIN=disk,s3' "$server_env" || fail 'a warm main push lost disk,s3 multilevel'
 
 # Why one folder (#5146): sccache's Rust keys carry absolute paths, which
 # SCCACHE_BASEDIRS does not remove. A crate compiled in main's build folder
