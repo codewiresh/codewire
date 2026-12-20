@@ -2,7 +2,9 @@
 //! (`AdminService.MigrateEnvironment`, #8021).
 
 use codewire_orchestration_core::sandbox::direct_pool::is_valid_target_node_name;
-use codewire_orchestration_core::sandbox::template::RUNTIME_PROFILE_STANDARD;
+use codewire_orchestration_core::sandbox::template::{
+    RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD,
+};
 use codewire_server_core::{AppError, AppResult, ValidationIssue};
 use sqlx::FromRow;
 
@@ -22,6 +24,7 @@ pub struct MigrateEnvironmentView {
 #[derive(Debug, FromRow)]
 struct EnvMigratePreflightRow {
     id: String,
+    organization_id: String,
     runtime_profile: String,
     isolation_tier: String,
     storage_layout: String,
@@ -31,11 +34,14 @@ struct EnvMigratePreflightRow {
 }
 
 fn should_use_live_migration(row: &EnvMigratePreflightRow) -> bool {
-    row.runtime_profile == RUNTIME_PROFILE_STANDARD
-        && row.isolation_tier != "confidential"
-        && row.storage_layout == "block"
-        && row.state == "running"
-        && row.desired_state == "running"
+    if row.isolation_tier == "confidential"
+        || row.state != "running"
+        || row.desired_state != "running"
+    {
+        return false;
+    }
+    row.runtime_profile == RUNTIME_PROFILE_METAL_V2
+        || (row.runtime_profile == RUNTIME_PROFILE_STANDARD && row.storage_layout == "block")
 }
 
 fn validate_request(
@@ -74,24 +80,50 @@ fn validate_request(
     Ok((env_id.to_owned(), node.to_owned(), timeout))
 }
 
-fn check_env_migratable(row: &EnvMigratePreflightRow) -> AppResult<()> {
+fn check_env_migratable(
+    row: &EnvMigratePreflightRow,
+    has_metal_driver: bool,
+    metal_org_allowed: bool,
+) -> AppResult<()> {
     if row.isolation_tier == "confidential" {
         return Err(AppError::Conflict(
             "confidential Sandboxes do not support cross-node migration".into(),
         ));
     }
-    if row.runtime_profile != RUNTIME_PROFILE_STANDARD {
-        return Err(AppError::Conflict(
-            format!(
-                "runtime profile '{}' does not support cross-node migration (only '{}' is supported)",
-                row.runtime_profile, RUNTIME_PROFILE_STANDARD
-            )
-            .into(),
-        ));
-    }
     if row.deletion_requested_at.is_some() {
         return Err(AppError::Conflict(
             "cannot migrate a Sandbox with a pending deletion".into(),
+        ));
+    }
+    if row.runtime_profile == RUNTIME_PROFILE_METAL_V2 {
+        if !has_metal_driver {
+            return Err(AppError::Conflict(
+                "metal-v2 live migration requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)".into(),
+            ));
+        }
+        if !metal_org_allowed {
+            return Err(AppError::Conflict(
+                "organization is not opted into metal-v2 live migration".into(),
+            ));
+        }
+        if row.state != "running" || row.desired_state != "running" {
+            return Err(AppError::Conflict(
+                format!(
+                    "metal-v2 live migration requires a running Sandbox (state '{}', desired '{}')",
+                    row.state, row.desired_state
+                )
+                .into(),
+            ));
+        }
+        return Ok(());
+    }
+    if row.runtime_profile != RUNTIME_PROFILE_STANDARD {
+        return Err(AppError::Conflict(
+            format!(
+                "runtime profile '{}' does not support cross-node migration (only '{}' or '{}' is supported)",
+                row.runtime_profile, RUNTIME_PROFILE_STANDARD, RUNTIME_PROFILE_METAL_V2
+            )
+            .into(),
         ));
     }
     let state_ok = matches!(row.state.as_str(), "running" | "suspended")
@@ -122,7 +154,7 @@ pub async fn migrate_environment_core(
         validate_request(environment_id, target_node, sync_timeout_seconds)?;
 
     let row: Option<EnvMigratePreflightRow> = sqlx::query_as(
-        r#"SELECT id, runtime_profile, isolation_tier, storage_layout, state, desired_state, deletion_requested_at
+        r#"SELECT id, organization_id, runtime_profile, isolation_tier, storage_layout, state, desired_state, deletion_requested_at
              FROM environments
             WHERE id = $1"#,
     )
@@ -136,7 +168,15 @@ pub async fn migrate_environment_core(
             format!("environment '{env_id}' not found").into(),
         ));
     };
-    check_env_migratable(&row)?;
+    let has_metal_driver = state
+        .runtime
+        .as_ref()
+        .is_some_and(|rt| rt.has_metal_driver());
+    let metal_org_allowed = state
+        .runtime
+        .as_ref()
+        .is_some_and(|rt| rt.metal_v2_allowed_for_org(&row.organization_id));
+    check_env_migratable(&row, has_metal_driver, metal_org_allowed)?;
 
     let start_result = if should_use_live_migration(&row) {
         state
@@ -188,6 +228,7 @@ mod tests {
     fn row(profile: &str, tier: &str, state: &str, desired: &str) -> EnvMigratePreflightRow {
         EnvMigratePreflightRow {
             id: "env-1".to_owned(),
+            organization_id: "org-1".to_owned(),
             runtime_profile: profile.to_owned(),
             isolation_tier: tier.to_owned(),
             storage_layout: "filesystem".to_owned(),
@@ -198,10 +239,16 @@ mod tests {
     }
 
     #[test]
-    fn live_migration_routing_selects_only_running_standard_block_sandboxes() {
+    fn live_migration_routing_selects_running_standard_block_and_metal_v2_sandboxes() {
         let mut block_running = row("standard", "default", "running", "running");
         block_running.storage_layout = "block".to_owned();
         assert!(should_use_live_migration(&block_running));
+
+        let metal_running = row("metal-v2", "standard", "running", "running");
+        assert!(should_use_live_migration(&metal_running));
+
+        let metal_suspended = row("metal-v2", "standard", "suspended", "stopped");
+        assert!(!should_use_live_migration(&metal_suspended));
 
         let mut block_suspended = row("standard", "default", "suspended", "stopped");
         block_suspended.storage_layout = "block".to_owned();
@@ -234,17 +281,89 @@ mod tests {
 
     #[test]
     fn fast_preflight_refuses_non_standard_confidential_and_invalid_states() {
-        assert!(check_env_migratable(&row("standard", "default", "running", "running")).is_ok());
-        assert!(check_env_migratable(&row("standard", "default", "suspended", "stopped")).is_ok());
-        assert!(check_env_migratable(&row("gvisor", "default", "running", "running")).is_err());
-        assert!(check_env_migratable(&row("runc", "default", "running", "running")).is_err());
         assert!(
-            check_env_migratable(&row("standard", "confidential", "running", "running")).is_err()
+            check_env_migratable(
+                &row("standard", "default", "running", "running"),
+                false,
+                false
+            )
+            .is_ok()
         );
-        assert!(check_env_migratable(&row("standard", "default", "stopping", "stopped")).is_err());
-        assert!(check_env_migratable(&row("standard", "default", "running", "stopped")).is_err());
+        assert!(
+            check_env_migratable(
+                &row("standard", "default", "suspended", "stopped"),
+                false,
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            check_env_migratable(
+                &row("metal-v2", "standard", "running", "running"),
+                true,
+                true
+            )
+            .is_ok()
+        );
+        // metal-v2 fails closed when MetalDriver is absent, org is not opted in, or not running.
+        assert!(
+            check_env_migratable(
+                &row("metal-v2", "standard", "running", "running"),
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_env_migratable(
+                &row("metal-v2", "standard", "running", "running"),
+                true,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            check_env_migratable(
+                &row("metal-v2", "standard", "suspended", "stopped"),
+                true,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_env_migratable(&row("gvisor", "default", "running", "running"), true, true)
+                .is_err()
+        );
+        assert!(
+            check_env_migratable(&row("runc", "default", "running", "running"), true, true)
+                .is_err()
+        );
+        assert!(
+            check_env_migratable(
+                &row("standard", "confidential", "running", "running"),
+                true,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_env_migratable(
+                &row("standard", "default", "stopping", "stopped"),
+                true,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_env_migratable(
+                &row("standard", "default", "running", "stopped"),
+                true,
+                true
+            )
+            .is_err()
+        );
         let mut deleting = row("standard", "default", "running", "running");
         deleting.deletion_requested_at = Some(chrono::Utc::now());
-        assert!(check_env_migratable(&deleting).is_err());
+        assert!(check_env_migratable(&deleting, true, true).is_err());
     }
 }

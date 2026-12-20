@@ -20,6 +20,7 @@ Updated 2026-12-16.
 | `migrate-refusals-and-rollback` | Non-`standard`/`confidential`, bad target node, and mid-migration failure refuse or roll back fail-closed with source replica intact | not yet observed | not yet observed |
 | `migrate-node-maintenance-evacuation` | `PrepareNodeMaintenance` evacuates `standard` Sandboxes to healthy peer runtime nodes when headroom exists and `CompleteNodeMaintenance` leaves them running there | not yet observed | not yet observed |
 | `migrate-node-maintenance-fallback` | `PrepareNodeMaintenance` falls back to same-node `hibernate_maintenance` when no peer node has headroom and `CompleteNodeMaintenance` auto-resumes them | not yet observed | not yet observed |
+| `migrate-metal-v2-live` | Running `metal-v2` Sandbox live-migrates between two `cw-metal-worker` nodes via `AdminService.MigrateEnvironment` -> `LiveMigrateEnvironmentWorkflow` -> `MetalDriver::live_migrate_vm` over `cwmig://` AES-256-GCM tunnel with Ed25519 epoch fencing, stable VIP, and `sandbox.migrated` audit event | not yet observed | not yet observed |
 
 ## Before any of these
 
@@ -200,4 +201,50 @@ Updated 2026-12-16.
     `action: "unsupported"` and block `ready` until stopped explicitly.
 - **Observed:**
   - Dev: not yet observed.
+  - Production: not yet observed.
+
+## `migrate-metal-v2-live`: zero-drop two-node live migration of a `metal-v2` Sandbox (#8109 M2)
+
+- **Entry points:** `AdminService.MigrateEnvironment`,
+  `LiveMigrateEnvironmentWorkflow`, `MetalDriver::live_migrate_vm`,
+  `AdminService.ListAuditLogs`.
+- **States to exercise:**
+  - two dedicated, tainted Talos `cw-metal-worker` nodes configured in
+    `CW_METAL_WORKER_ENDPOINTS` with matching `CW_METAL_EPOCH_VERIFIER_PUBKEY`
+    and persistent `CW_METAL_EPOCH_AUTHORITY_SEED_FILE` on orchestration;
+  - running `metal-v2` Sandbox in an org allowlisted by
+    `CW_METAL_V2_ALLOWED_ORGS`;
+  - fail-closed refusals when `MetalDriver` is absent, org is not opted in,
+    Sandbox is suspended, or `target_node` is unknown.
+- **Driving it:**
+  1. Create a disposable `metal-v2` Sandbox in the opted-in Dev org and record
+     its `environment_id`, source node, and stable virtual IP (`pod_ip`).
+  2. Trigger live migration to the second `cw-metal-worker` node:
+
+     ```sh
+     curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
+       -H 'Content-Type: application/json' \
+       -d '{"environment_id":"<ENV_ID>","target_node":"<TARGET_METAL_NODE>"}' \
+       "$CODEWIRE_SERVER/codewire.admin.v1.AdminService/MigrateEnvironment"
+     ```
+
+  3. Wait for `LiveMigrateEnvironmentWorkflow` (`migrate/environment/<ENV_ID>`)
+     to complete and inspect the target `cw-metal-worker` capacity/VM record,
+     source `cw-metal-worker` fenced state, `sandbox_environment_backend`, and
+     `sandbox.migrated` audit log.
+  4. Delete the disposable Sandbox and confirm 0 residuals on both workers.
+- **Proof:**
+  - Target `cw-metal-worker` hosts the running VM at `migration_epoch = 2` with
+    the identical stable `(tenant_vni, virtual_ip)`, having transferred state
+    over an ephemeral per-migration `cwmig://` AES-256-GCM tunnel and verified
+    the Ed25519 `EpochCertificate` + `SourceFenceReceipt` before unpausing.
+  - Source `cw-metal-worker` has 0 active VMs for `<ENV_ID>` and permanently
+    fences epoch 1.
+  - `sandbox_environment_backend.pod_ip` retains the stable virtual IP, and
+    `sandbox.migrated` records `outcome: "succeeded"`, `source_node`,
+    `target_node`, and `pause_duration_ms`.
+- **Observed:**
+  - Dev: not yet observed (requires two Dev `cw-metal-worker` nodes running
+    with shared `CW_METAL_EPOCH_AUTHORITY_SEED_FILE` /
+    `CW_METAL_EPOCH_VERIFIER_PUBKEY`).
   - Production: not yet observed.

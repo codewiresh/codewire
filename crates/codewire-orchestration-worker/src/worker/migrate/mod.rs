@@ -11,6 +11,7 @@ pub mod http_storage_sync;
 pub mod live;
 #[cfg(test)]
 mod live_tests;
+pub mod metal;
 pub mod storage_sync;
 #[cfg(test)]
 mod tests;
@@ -47,6 +48,10 @@ pub use live::{
     LiveMigrationBackend, LiveMigrationEnvironmentSnapshot, LiveMigrationParams,
     LiveMigrationWorkflowError, SourceSendOutcome, TargetReceivePodReady, VM_MIGRATE_RECORD_MARKER,
     VmMigrateRecord, parse_migrate_record_lines, run_live_migration, validate_live_preflight,
+};
+pub use metal::{
+    MetalLiveMigrationBackend, MetalLiveMigrationEnvSnapshot, execute_metal_v2_live_migration,
+    run_metal_v2_live_migration, validate_metal_v2_live_preflight,
 };
 pub use storage_sync::{
     DEFAULT_DUAL_PRIMARY_TTL, DEFAULT_REPLICA_SYNC_POLL_INTERVAL, DEFAULT_REPLICA_SYNC_TIMEOUT,
@@ -695,12 +700,28 @@ impl MigrationBackend for Phase1MigrationBackend<'_> {
     }
 }
 
-/// Execute Phase 2 Cloud Hypervisor live migration against live Kubernetes,
-/// PostgreSQL, and the configured [`StorageReplicaSyncClient`] (#8023).
+/// Execute live migration against either `MetalDriver` (`metal-v2`, #8109 M2)
+/// or Kubernetes + `StorageReplicaSyncClient` (`standard` raw Block, #8023).
 pub async fn execute_live_migration(
     ctx: &WorkerContext,
     params: &LiveMigrationParams,
 ) -> Result<MigrationResult, LiveMigrationWorkflowError> {
+    let runtime_profile: Option<String> =
+        sqlx::query_scalar("SELECT runtime_profile FROM environments WHERE id = $1")
+            .bind(&params.environment_id)
+            .fetch_optional(&ctx.pool)
+            .await
+            .map_err(|e| {
+                LiveMigrationWorkflowError::Preflight(MigrationError::PreflightInternal(format!(
+                    "load runtime_profile for live migration: {e}"
+                )))
+            })?;
+    if runtime_profile.as_deref()
+        == Some(codewire_orchestration_core::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+    {
+        return execute_metal_v2_live_migration(ctx, params).await;
+    }
+
     let backend = LiveMigrationWorkerBackend { ctx };
     let unconfigured = UnconfiguredStorageReplicaSyncClient;
     let storage_sync: &dyn StorageReplicaSyncClient = match ctx.storage_replica_sync.as_deref() {

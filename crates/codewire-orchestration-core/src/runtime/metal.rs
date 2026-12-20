@@ -665,6 +665,14 @@ impl RuntimeLifecycle for MetalDriver {
         self.config.org_gate.is_allowed(organization_id)
     }
 
+    async fn live_migrate_metal_vm(
+        &self,
+        vm_id: &str,
+        target_node: &str,
+    ) -> anyhow::Result<LiveMigrationReceipt> {
+        self.live_migrate_vm(vm_id, target_node).await
+    }
+
     fn check_rendering(&self, intent: &RenderingIntent) -> anyhow::Result<()> {
         self.require_org_allowed(&intent.identity.organization_id)?;
         if intent.isolation == Isolation::Confidential {

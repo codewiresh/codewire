@@ -337,6 +337,19 @@ pub trait RuntimeLifecycle: Send + Sync {
         false
     }
 
+    /// Execute a cryptographically epoch-fenced live migration of a `metal-v2`
+    /// VM onto `target_node` (#8109 M2). Non-metal drivers fail closed.
+    async fn live_migrate_metal_vm(
+        &self,
+        vm_id: &str,
+        target_node: &str,
+    ) -> anyhow::Result<metal::LiveMigrationReceipt> {
+        let _ = (vm_id, target_node);
+        anyhow::bail!(
+            "metal-v2 live migration requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
     /// The init data the runtime for `intent` is measured with, as this
     /// driver renders it; `None` when that runtime isn't measured.
     /// Confidential storage authorizes exactly these bytes before the runtime

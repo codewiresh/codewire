@@ -80,6 +80,7 @@ rand = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+codewire-metal-worker = { workspace = true }
 codewire-orchestration-core = { workspace = true, features = ["test-support"] }
 codewire-egress-front-door-bridge = { workspace = true }
 serde-saphyr = { workspace = true }

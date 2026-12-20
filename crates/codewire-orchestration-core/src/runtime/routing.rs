@@ -271,6 +271,14 @@ impl RuntimeLifecycle for RoutingRuntimeDriver {
         self.metal.metal_v2_allowed_for_org(organization_id)
     }
 
+    async fn live_migrate_metal_vm(
+        &self,
+        vm_id: &str,
+        target_node: &str,
+    ) -> anyhow::Result<super::metal::LiveMigrationReceipt> {
+        self.metal.live_migrate_metal_vm(vm_id, target_node).await
+    }
+
     fn measured_init_data(&self, intent: &RenderingIntent) -> anyhow::Result<Option<String>> {
         if intent.runtime_profile == RUNTIME_PROFILE_METAL_V2 {
             self.metal.measured_init_data(intent)
