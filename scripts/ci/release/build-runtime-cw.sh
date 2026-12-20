@@ -263,14 +263,26 @@ fi
 groupadd -g "$BUILD_GID" builder 2>/dev/null || true
 # A CI job runs as root, which the image already has.
 getent passwd "$BUILD_UID" >/dev/null || useradd -u "$BUILD_UID" -g "$BUILD_GID" -M -d /nonexistent builder
-mkdir -p "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tools" "$SCRATCH/sccache"
-chown "$BUILD_UID:$BUILD_GID" "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tools" "$SCRATCH/sccache"
-tools_path="$SCRATCH/tools/bin"
+# Use fixed, non-symlink container paths for Cargo home, target dir, and
+# zigbuild HOME so sccache Rust keys stay stable across runs instead of
+# embedding randomized host mktemp scratch names (#7909).
+work_root=/tmp/cw-runtime-work
+mkdir -p "$work_root/cargo-home" "$work_root/target" "$work_root/home" "$work_root/tools" "$work_root/sccache"
+if [ -n "${CARGO_CACHE_SEEDED:-}" ]; then
+  for subdir in registry/cache registry/index git/db; do
+    if [ -d "$SCRATCH/cargo-home/$subdir" ] && [ ! -L "$SCRATCH/cargo-home/$subdir" ]; then
+      mkdir -p "$work_root/cargo-home/$(dirname "$subdir")"
+      cp -a "$SCRATCH/cargo-home/$subdir" "$work_root/cargo-home/$subdir"
+    fi
+  done
+fi
+chown -R "$BUILD_UID:$BUILD_GID" "$work_root"
+tools_path="$work_root/tools/bin"
 if [ -n "${ZIGBUILD_TOOLS:-}" ]; then
   tools_path="$ZIGBUILD_TOOLS/bin"
 fi
 exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
-  env HOME="$SCRATCH/home" CARGO_HOME="$SCRATCH/cargo-home" \
+  env HOME="$work_root/home" CARGO_HOME="$work_root/cargo-home" WORK_ROOT="$work_root" \
   PATH="/opt/zig:$tools_path:/opt/protoc/bin:$sysroot/bin:/usr/bin:/bin" SYSROOT="$sysroot" \
   bash -c "
 set -euo pipefail
@@ -281,14 +293,16 @@ if [ -n \"\${ZIGBUILD_TOOLS:-}\" ]; then
     exit 1
   }
 else
-  cargo install --locked --quiet --jobs \"\$JOBS\" cargo-zigbuild --version \"\$ZIGBUILD\" --root \"\$SCRATCH/tools\"
+  cargo install --locked --quiet --jobs \"\$JOBS\" cargo-zigbuild --version \"\$ZIGBUILD\" --root \"\$WORK_ROOT/tools\"
 fi
 if [ -z \"\${CARGO_CACHE_SEEDED:-}\" ]; then
   cargo fetch --locked --manifest-path \"\$REPO/Cargo.toml\"
 fi
+sccache_started=0
 if [ \"\${SCCACHE_R2_ACTIVE:-0}\" = 1 ]; then
-  export RUSTC_WRAPPER=/usr/local/bin/sccache
-  export SCCACHE_DIR=\"\$SCRATCH/sccache\"
+  printf \"server_startup_timeout_ms = 60000\n\" > /tmp/codewire-sccache.conf
+  export SCCACHE_CONF=/tmp/codewire-sccache.conf
+  export SCCACHE_DIR=\"\$WORK_ROOT/sccache\"
   export SCCACHE_CACHE_SIZE=30G
   export SCCACHE_SERVER_UDS=/tmp/codewire-sccache.sock
   export SCCACHE_BASEDIRS=\"\$REPO\"
@@ -302,13 +316,21 @@ if [ \"\${SCCACHE_R2_ACTIVE:-0}\" = 1 ]; then
   export AWS_SHARED_CREDENTIALS_FILE=\"\$SCRATCH/sccache-r2.aws\"
   export AWS_PROFILE=default
   export AWS_EC2_METADATA_DISABLED=true
+  if /usr/local/bin/sccache --zero-stats >/dev/null; then
+    sccache_started=1
+    export RUSTC_WRAPPER=/usr/local/bin/sccache
+  else
+    echo \"build-runtime-cw: warning: sccache did not start with R2; compiling without it\" >&2
+    /usr/local/bin/sccache --stop-server >/dev/null 2>&1 || true
+  fi
 fi
 rc=0
 python3 \"\$REPO/scripts/dev/build-native-managed-agent.py\" --target \"\$TARGET\" --version \"\$VERSION\" \
   --rust-tools \"\$SYSROOT/bin\" --protoc /opt/protoc/bin/protoc --output \"\$SCRATCH/build\" \
-  --target-dir \"\$SCRATCH/target\" --cargo-cache \"\$SCRATCH/cargo-home\" --jobs \"\$JOBS\" || rc=\$?
-if [ \"\${SCCACHE_R2_ACTIVE:-0}\" = 1 ]; then
+  --target-dir \"\$WORK_ROOT/target\" --cargo-cache \"\$WORK_ROOT/cargo-home\" --jobs \"\$JOBS\" || rc=\$?
+if [ \"\$sccache_started\" = 1 ]; then
   /usr/local/bin/sccache --show-stats 2>/dev/null || true
+  /usr/local/bin/sccache --stop-server >/dev/null 2>&1 || true
 fi
 exit \"\$rc\"
 "

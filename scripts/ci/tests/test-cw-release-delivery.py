@@ -669,6 +669,7 @@ class SourceDigestTest(unittest.TestCase):
         self.assertEqual(native.compiler_cache_environment({"SCCACHE_BUCKET": "ignored-without-wrapper"}), {})
         projected = native.compiler_cache_environment({
             "RUSTC_WRAPPER": "/usr/local/bin/sccache",
+            "SCCACHE_CONF": "/tmp/codewire-sccache.conf",
             "SCCACHE_BUCKET": "ci-cache",
             "SCCACHE_ENDPOINT": "https://r2.example.invalid",
             "SCCACHE_S3_KEY_PREFIX": "protected/codewire/v1",
@@ -678,6 +679,7 @@ class SourceDigestTest(unittest.TestCase):
         })
         self.assertEqual(projected, {
             "RUSTC_WRAPPER": "/usr/local/bin/sccache",
+            "SCCACHE_CONF": "/tmp/codewire-sccache.conf",
             "SCCACHE_BUCKET": "ci-cache",
             "SCCACHE_ENDPOINT": "https://r2.example.invalid",
             "SCCACHE_S3_KEY_PREFIX": "protected/codewire/v1",
@@ -685,6 +687,8 @@ class SourceDigestTest(unittest.TestCase):
         })
         with self.assertRaisesRegex(RuntimeError, "unsupported RUSTC_WRAPPER"):
             native.compiler_cache_environment({"RUSTC_WRAPPER": "/tmp/fake-sccache"})
+        source = (ROOT / "scripts/dev/build-native-managed-agent.py").read_text()
+        self.assertIn('private_home = target_dir / "zigbuild-home"', source)
 
     def test_compiled_inputs_must_all_be_in_the_source_digest(self):
         base = self.base / "depinfo"

@@ -112,12 +112,12 @@ def compiler_route(target, path, private_home):
 
 
 COMPILER_CACHE_ENV_KEYS = frozenset({
-    "RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_SERVER_UDS",
-    "SCCACHE_BASEDIRS", "SCCACHE_DIRECT", "SCCACHE_BUCKET", "SCCACHE_ENDPOINT",
-    "SCCACHE_REGION", "SCCACHE_S3_USE_SSL", "SCCACHE_S3_KEY_PREFIX",
-    "SCCACHE_MULTILEVEL_CHAIN", "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY",
-    "SCCACHE_IGNORE_SERVER_IO_ERROR", "AWS_SHARED_CREDENTIALS_FILE",
-    "AWS_PROFILE", "AWS_EC2_METADATA_DISABLED",
+    "RUSTC_WRAPPER", "SCCACHE_CONF", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE",
+    "SCCACHE_SERVER_UDS", "SCCACHE_BASEDIRS", "SCCACHE_DIRECT",
+    "SCCACHE_BUCKET", "SCCACHE_ENDPOINT", "SCCACHE_REGION",
+    "SCCACHE_S3_USE_SSL", "SCCACHE_S3_KEY_PREFIX", "SCCACHE_MULTILEVEL_CHAIN",
+    "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY", "SCCACHE_IGNORE_SERVER_IO_ERROR",
+    "AWS_SHARED_CREDENTIALS_FILE", "AWS_PROFILE", "AWS_EC2_METADATA_DISABLED",
 })
 
 
@@ -165,10 +165,12 @@ def main():
     # files enter this task's compiler environment.
     public_cargo = public_cargo_home(target_dir, args.cargo_cache)
     path = str(tools) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")
-    private_home = args.output / "home"
+    # Keep cargo-zigbuild's generated linker wrapper under target_dir so a fixed
+    # container target path produces stable -C linker=... arguments for sccache.
+    private_home = target_dir / "zigbuild-home"
     subcommand, route = compiler_route(args.target, path, private_home)
     if subcommand == ["zigbuild"]:
-        private_home.mkdir(mode=0o700)
+        private_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     environment = {
         "PATH": path,
         "CARGO_HOME": str(public_cargo), "CARGO_TARGET_DIR": str(target_dir),
