@@ -11,6 +11,7 @@ use crate::admin_connect::pricing::PricingPageView;
 use crate::admin_connect::rate_limits::RateLimitsPageView;
 use crate::admin_organization_deletion::AdminOrganizationDeletionView;
 use crate::routes::AdminNoticesPageView;
+use crate::routes::admin::table_query::{FilterTabView, SortHeaderView, TablePaginationView};
 use crate::view::AccountAccessView;
 use crate::view::AccountRateLimitOverrideView;
 use crate::view::AdminAccountDeletionView;
@@ -24,11 +25,47 @@ pub(crate) struct AdminOverviewTemplate<'a> {
     pub(crate) stats: &'a AdminStatsView,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AdminOrganizationsTableView {
+    pub(crate) q: String,
+    pub(crate) filter: &'static str,
+    pub(crate) sort: &'static str,
+    pub(crate) dir: &'static str,
+    pub(crate) has_active_filters: bool,
+    pub(crate) clear_search_url: String,
+    pub(crate) clear_all_url: String,
+    pub(crate) filters: Vec<FilterTabView>,
+    pub(crate) sort_name: SortHeaderView,
+    pub(crate) sort_plan: SortHeaderView,
+    pub(crate) sort_running: SortHeaderView,
+    pub(crate) sort_sandboxes: SortHeaderView,
+    pub(crate) sort_last_sandbox: SortHeaderView,
+    pub(crate) sort_created: SortHeaderView,
+    pub(crate) pagination: TablePaginationView,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AdminAccountsTableView {
+    pub(crate) q: String,
+    pub(crate) filter: &'static str,
+    pub(crate) sort: &'static str,
+    pub(crate) dir: &'static str,
+    pub(crate) has_active_filters: bool,
+    pub(crate) clear_search_url: String,
+    pub(crate) clear_all_url: String,
+    pub(crate) filters: Vec<FilterTabView>,
+    pub(crate) sort_name: SortHeaderView,
+    pub(crate) sort_status: SortHeaderView,
+    pub(crate) sort_created: SortHeaderView,
+    pub(crate) pagination: TablePaginationView,
+}
+
 #[derive(Template)]
 #[template(path = "admin-organizations.html")]
 pub(crate) struct AdminOrganizationsTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) organizations: &'a AdminOrganizations,
+    pub(crate) table: &'a AdminOrganizationsTableView,
     pub(crate) defaults: &'a QuotaView,
     pub(crate) csrf_token: &'a str,
     pub(crate) message: &'a str,
@@ -55,6 +92,7 @@ pub(crate) struct AdminOrganizationTemplate<'a> {
 pub(crate) struct AdminAccountsTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) accounts: &'a [AccountAccessView],
+    pub(crate) table: &'a AdminAccountsTableView,
     /// Narrowed to one account, as from a feedback row.
     pub(crate) one_account: bool,
     pub(crate) account_filter_id: &'a str,
@@ -62,8 +100,6 @@ pub(crate) struct AdminAccountsTemplate<'a> {
     pub(crate) rate_limit_overrides_unavailable: bool,
     pub(crate) filter: &'a str,
     pub(crate) total_count: usize,
-    pub(crate) waiting_count: usize,
-    pub(crate) ready_count: usize,
     pub(crate) csrf_token: &'a str,
     pub(crate) message: &'a str,
     pub(crate) error: &'a str,

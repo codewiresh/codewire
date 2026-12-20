@@ -328,6 +328,7 @@
   --button-icon-padding-x: calc((var(--control-height) - var(--icon-size)) / 2);
   --button-padding-x: calc(var(--button-icon-padding-x) * var(--pill-text-ratio));
   --border-width: 1px;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --focus-ring-width: 2px;
   --focus-ring-offset: 2px;
   --focus-ring-shadow: 0 0 0 1px var(--focus-ring);

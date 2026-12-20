@@ -568,6 +568,61 @@
     </div>
   </section>
 
+  <section class="cw-card" aria-labelledby="admin-table-primitives-title">
+    <header class="cw-card-header"><h2 id="admin-table-primitives-title" class="cw-card-title">Data table toolbar, metrics, sorting &amp; pagination</h2><p class="cw-card-description">Flat metric strip, pill search field, monochrome filter pills, sortable headers, tabular counts and URL-backed pagination.</p></header>
+    <div class="cw-card-content cw-stack">
+      <div class="cw-summary-strip" aria-label="Example metrics">
+        <div class="cw-summary-metric"><span class="cw-summary-metric-label">Created</span><strong class="cw-summary-metric-value">63</strong></div>
+        <div class="cw-summary-metric"><span class="cw-summary-metric-label">Running</span><strong class="cw-summary-metric-value">9</strong></div>
+        <div class="cw-summary-metric"><span class="cw-summary-metric-label">Stopped</span><strong class="cw-summary-metric-value">11</strong></div>
+        <div class="cw-summary-metric"><span class="cw-summary-metric-label">Failed</span><strong class="cw-summary-metric-value">3</strong></div>
+        <div class="cw-summary-metric"><span class="cw-summary-metric-label">Deleted</span><strong class="cw-summary-metric-value">40</strong></div>
+      </div>
+      <div class="cw-table-toolbar">
+        <form class="cw-table-search" method="get" action="#admin-table-primitives-title">
+          <label class="cw-sr-only" for="g-table-search">Search items</label>
+          <div class="cw-search-field">
+            <svg class="cw-icon cw-search-field-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg>
+            <input class="cw-input cw-search-input" id="g-table-search" type="search" value="analytical" placeholder="Search…">
+            <a class="cw-search-clear" href="#admin-table-primitives-title" aria-label="Clear search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></a>
+          </div>
+        </form>
+        <nav class="cw-filter-pills" aria-label="Example filter">
+          <a class="cw-filter-pill" href="#admin-table-primitives-title" aria-current="page"><span>All</span><span class="cw-filter-count">8</span></a>
+          <a class="cw-filter-pill" href="#admin-table-primitives-title"><span>Active</span><span class="cw-filter-count">5</span></a>
+        </nav>
+      </div>
+      <div class="cw-table-shell cw-table-shell--plain">
+        <table class="cw-table cw-table--row-links">
+          <thead>
+            <tr>
+              <th scope="col" aria-sort="ascending"><a class="cw-sort-link" href="#admin-table-primitives-title"><span>Name</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-up"/></svg></a></th>
+              <th scope="col" class="cw-table-num" aria-sort="none"><a class="cw-sort-link cw-sort-link--end" href="#admin-table-primitives-title"><span>Running</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
+              <th scope="col" aria-sort="none"><a class="cw-sort-link" href="#admin-table-primitives-title"><span>Created</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
+              <th scope="col" class="cw-table-chevron"><span class="cw-sr-only">Open</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><a class="cw-row-link" href="#admin-table-primitives-title">Analytical Engines</a></td>
+              <td class="cw-table-num">6</td>
+              <td class="cw-table-date">Mar 4, 2026</td>
+              <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <footer class="cw-table-footer">
+        <p class="cw-table-summary">Showing 1–5 of 8</p>
+        <nav class="cw-pagination-bar" aria-label="Example pages">
+          <span class="cw-button cw-button--outline cw-button--small cw-button--pill" aria-disabled="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-left"/></svg><span>Previous</span></span>
+          <span class="cw-pagination-status">Page 1 of 2</span>
+          <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="#admin-table-primitives-title"><span>Next</span><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></a>
+        </nav>
+      </footer>
+    </div>
+  </section>
+
   <section class="cw-card" aria-labelledby="backdrop-title">
     <header class="cw-card-header"><h2 id="backdrop-title" class="cw-card-title">Backdrop and discard dialog</h2><p class="cw-card-description">A server-rendered dialog sits on the backdrop; Discard changes? guards a closing form.</p></header>
     <div class="cw-card-content">

@@ -10,6 +10,7 @@ use axum::{
 use super::{
     ACCOUNTS_PATH, AccountAccessListResponse, AccountAccessResponse, AccountOrganizationResponse,
     AdminQuery, account_error, account_message, admin_context,
+    table_query::{ListUrlBuilder, SortDir, contains_icase, normalize_per_page, normalize_search},
 };
 use crate::{
     admin_connect::rate_limits as admin_rate_limits,
@@ -88,14 +89,96 @@ pub(in crate::routes) async fn list(
     } else {
         normalize_filter(&query.filter)
     };
+    let q = if account.is_some() {
+        String::new()
+    } else {
+        normalize_search(&query.q)
+    };
+    let q_lower = q.to_ascii_lowercase();
+    let sort = normalize_sort(&query.sort);
+    let default_dir = match sort {
+        "created" => SortDir::Desc,
+        _ => SortDir::Asc,
+    };
+    let dir = SortDir::parse(&query.dir, default_dir);
+    let per_page = normalize_per_page(query.per_page);
+
+    let message = deletion_started(&query, &all_accounts)
+        .unwrap_or_else(|| account_message(&query.message).to_owned());
+
     let mut accounts = all_accounts
         .into_iter()
-        .filter(|row| match filter {
-            "waiting" => is_waiting_activation(row),
-            "ready" => row.ready_for_activation,
-            _ => true,
+        .filter(|row| {
+            let matches_filter = match filter {
+                "waiting" => is_waiting_activation(row),
+                "ready" => row.ready_for_activation,
+                _ => true,
+            };
+            if !matches_filter {
+                return false;
+            }
+            if q_lower.is_empty() {
+                return true;
+            }
+            contains_icase(&row.name, &q_lower)
+                || contains_icase(&row.email, &q_lower)
+                || contains_icase(&row.reason, &q_lower)
+                || row.organizations.iter().any(|org| {
+                    contains_icase(&org.name, &q_lower) || contains_icase(&org.slug, &q_lower)
+                })
         })
         .collect::<Vec<_>>();
+
+    if sort != "priority" || dir != SortDir::Asc {
+        sort_accounts(&mut accounts, sort, dir);
+    }
+
+    let builder = ListUrlBuilder {
+        base_path: ACCOUNTS_PATH,
+        q: &q,
+        filter,
+        sort,
+        dir,
+        per_page,
+        default_sort: "priority",
+        default_dir: SortDir::Asc,
+    };
+    let pagination = if account.is_some() {
+        let len = accounts.len();
+        super::table_query::TablePaginationView {
+            page: 1,
+            per_page,
+            total_items: len,
+            total_all: total_count,
+            total_pages: 1,
+            start_index: if len == 0 { 0 } else { 1 },
+            end_index: len,
+            has_previous: false,
+            has_next: false,
+            previous_url: String::new(),
+            next_url: String::new(),
+        }
+    } else {
+        builder.paginate(&mut accounts, query.page, total_count)
+    };
+    let table = crate::templates::AdminAccountsTableView {
+        q: q.clone(),
+        filter,
+        sort,
+        dir: dir.as_str(),
+        has_active_filters: !q.is_empty() || filter != "all",
+        clear_search_url: builder.clear_search_url(),
+        clear_all_url: builder.clear_all_url(),
+        filters: vec![
+            builder.filter_tab("all", "All", total_count),
+            builder.filter_tab("waiting", "Waiting", waiting_count),
+            builder.filter_tab("ready", "Card / CLI ready", ready_count),
+        ],
+        sort_name: builder.sort_header("name", SortDir::Asc),
+        sort_status: builder.sort_header("status", SortDir::Asc),
+        sort_created: builder.sort_header("created", SortDir::Desc),
+        pagination,
+    };
     let (rate_limit_overrides, rate_limit_overrides_unavailable) =
         match admin_rate_limits::get_rate_limits(
             &state,
@@ -139,8 +222,6 @@ pub(in crate::routes) async fn list(
             }
             Err(_) => (Vec::new(), true),
         };
-    let message = deletion_started(&query, &accounts)
-        .unwrap_or_else(|| account_message(&query.message).to_owned());
     // A session the IdP changed gets a new token, and the forms render with
     // the token the browser keeps.
     let token = if identity.changes_session() {
@@ -152,14 +233,13 @@ pub(in crate::routes) async fn list(
         render_page(AdminAccountsTemplate {
             view: &dashboard,
             accounts: &accounts,
+            table: &table,
             one_account: account.is_some(),
             account_filter_id: account.unwrap_or_default(),
             rate_limit_overrides: &rate_limit_overrides,
             rate_limit_overrides_unavailable,
             filter,
             total_count,
-            waiting_count,
-            ready_count,
             csrf_token: &token,
             message: &message,
             error: account_error(&query.error),
@@ -175,6 +255,71 @@ fn normalize_filter(raw: &str) -> &'static str {
         "ready" => "ready",
         _ => "all",
     }
+}
+
+fn normalize_sort(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "name" => "name",
+        "status" => "status",
+        "created" => "created",
+        "priority" => "priority",
+        _ => "priority",
+    }
+}
+
+fn account_status_rank(account: &AccountAccessView) -> u8 {
+    if account.suspended {
+        3
+    } else if account.deletion.is_deleting() {
+        4
+    } else if account.enabled && !account.cloud_activated {
+        0
+    } else if account.enabled {
+        1
+    } else {
+        2
+    }
+}
+
+fn sort_accounts(accounts: &mut [AccountAccessView], sort: &str, dir: SortDir) {
+    if sort == "priority" {
+        prioritize_waiting_accounts(accounts);
+        if dir == SortDir::Desc {
+            accounts.reverse();
+        }
+        return;
+    }
+    accounts.sort_by(|a, b| {
+        let ord = match sort {
+            "name" => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| {
+                    a.email
+                        .to_ascii_lowercase()
+                        .cmp(&b.email.to_ascii_lowercase())
+                }),
+            "status" => account_status_rank(a)
+                .cmp(&account_status_rank(b))
+                .then_with(|| a.email_verified.cmp(&b.email_verified).reverse())
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                }),
+            "created" => a.created_at.cmp(&b.created_at).then_with(|| {
+                a.email
+                    .to_ascii_lowercase()
+                    .cmp(&b.email.to_ascii_lowercase())
+            }),
+            _ => std::cmp::Ordering::Equal,
+        };
+        match dir {
+            SortDir::Asc => ord,
+            SortDir::Desc => ord.reverse(),
+        }
+    });
 }
 
 fn is_waiting_activation(account: &AccountAccessView) -> bool {

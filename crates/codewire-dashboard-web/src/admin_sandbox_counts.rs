@@ -36,6 +36,7 @@ impl From<&SandboxCounts> for SandboxCountsView {
 pub(crate) struct OrganizationSandboxes {
     pub(crate) counts: SandboxCountsView,
     pub(crate) last_created: String,
+    pub(crate) last_created_timestamp: i64,
 }
 
 #[derive(Debug, Default)]
@@ -61,6 +62,11 @@ impl SandboxCountsByOrganization {
                         .as_option()
                         .map(|at| calendar_datetime(at.seconds))
                         .unwrap_or_else(|| "Never".to_owned()),
+                    last_created_timestamp: organization
+                        .last_created_at
+                        .as_option()
+                        .map(|at| at.seconds)
+                        .unwrap_or(0),
                 };
                 (organization.organization_id, sandboxes)
             })
@@ -83,6 +89,7 @@ impl SandboxCountsByOrganization {
             .unwrap_or_else(|| OrganizationSandboxes {
                 counts: SandboxCountsView::default(),
                 last_created: "Never".to_owned(),
+                last_created_timestamp: 0,
             })
     }
 }
@@ -140,6 +147,7 @@ mod tests {
             OrganizationSandboxes {
                 counts: SandboxCountsView::default(),
                 last_created: "Never".into(),
+                last_created_timestamp: 0,
             }
         );
         assert_eq!(by_organization.totals.failed, 1);

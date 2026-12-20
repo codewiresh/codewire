@@ -6,6 +6,7 @@
   <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
   <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/billing-admin.css">
   <script src="../../dashboard.js" defer></script>
+  <script src="../../admin-table.js" defer></script>
 </head>
 <body class="cw-body" data-route="admin" data-dashboard-app>
 <main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>admin</span><span>/</span><strong>organizations</strong></div></header><div class="cw-page cw-context-page">
@@ -22,70 +23,156 @@
         </nav>
       </aside>
       <div class="cw-context-main cw-context-main--wide cw-admin-stack">
-        <header class="cw-admin-heading"><div><h1 class="cw-page-title">Organizations</h1><p>Inspect any organization's members, billing, environment quota, usage and API keys.</p></div></header>
+        <header class="cw-admin-heading">
+          <div>
+            <h1 class="cw-page-title">Organizations</h1>
+            <p>Inspect any organization's members, billing, environment quota, usage and API keys.</p>
+          </div>
+        </header>
+        <section class="cw-summary-strip" aria-label="Sandboxes across every organization">
+          <div class="cw-summary-metric"><span class="cw-summary-metric-label">Sandboxes created</span><strong class="cw-summary-metric-value">148</strong></div>
+          <div class="cw-summary-metric"><span class="cw-summary-metric-label">Running</span><strong class="cw-summary-metric-value">19</strong></div>
+          <div class="cw-summary-metric"><span class="cw-summary-metric-label">Stopped</span><strong class="cw-summary-metric-value">27</strong></div>
+          <div class="cw-summary-metric"><span class="cw-summary-metric-label">Failed</span><strong class="cw-summary-metric-value">5</strong></div>
+          <div class="cw-summary-metric"><span class="cw-summary-metric-label">Deleted</span><strong class="cw-summary-metric-value">97</strong></div>
+        </section>
+        <section class="cw-section" aria-labelledby="organizations-heading" data-admin-table="client" data-default-sort="created" data-default-dir="desc" data-per-page="5">
+          <header class="cw-section-header">
+            <div>
+              <h2 id="organizations-heading" class="cw-section-title">All organizations</h2>
+              <p class="cw-section-description">8 organizations</p>
+            </div>
+          </header>
+          <div class="cw-table-toolbar">
+            <form class="cw-table-search" method="get" action="admin-organizations.html" data-admin-search-form>
+              <label class="cw-sr-only" for="admin-orgs-search">Search organizations</label>
+              <div class="cw-search-field">
+                <svg class="cw-icon cw-search-field-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg>
+                <input class="cw-input cw-search-input" id="admin-orgs-search" type="search" name="q" value="" placeholder="Search name, slug, or plan…" autocomplete="off" data-admin-search-input>
+                <a class="cw-search-clear" href="admin-organizations.html" aria-label="Clear search" data-admin-search-clear hidden><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></a>
+              </div>
+            </form>
+            <nav class="cw-filter-pills" aria-label="Organization filter">
+              <a class="cw-filter-pill" href="admin-organizations.html" data-admin-filter="all" aria-current="page"><span>All</span><span class="cw-filter-count">8</span></a>
+              <a class="cw-filter-pill" href="admin-organizations.html?filter=active" data-admin-filter="active"><span>Active</span><span class="cw-filter-count">5</span></a>
+              <a class="cw-filter-pill" href="admin-organizations.html?filter=running" data-admin-filter="running"><span>Running</span><span class="cw-filter-count">5</span></a>
+              <a class="cw-filter-pill" href="admin-organizations.html?filter=confidential" data-admin-filter="confidential"><span>Confidential</span><span class="cw-filter-count">3</span></a>
+            </nav>
+          </div>
+          <div class="cw-empty" data-admin-empty hidden>
+            <h3 class="cw-empty-title">No matching organizations</h3>
+            <p class="cw-empty-copy">Try a different search query or clear the active filter.</p>
+            <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="admin-organizations.html" data-admin-clear-all>Clear filters</a>
+          </div>
+          <div class="cw-table-wrap cw-table-shell--plain" data-admin-table-wrap>
+            <table class="cw-table cw-table--row-links">
+              <thead>
+                <tr>
+                  <th scope="col" data-sort-col="name" data-sort-initial="asc" aria-sort="none"><a class="cw-sort-link" href="admin-organizations.html?sort=name&dir=asc"><span>Organization</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
+                  <th scope="col" data-sort-col="plan" data-sort-initial="asc" aria-sort="none"><a class="cw-sort-link" href="admin-organizations.html?sort=plan&dir=asc"><span>Plan &amp; billing</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
+                  <th scope="col" class="cw-table-num" data-sort-col="running" data-sort-type="number" data-sort-initial="desc" aria-sort="none"><a class="cw-sort-link cw-sort-link--end" href="admin-organizations.html?sort=running&dir=desc"><span>Running</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
+                  <th scope="col" class="cw-table-num" data-sort-col="sandboxes" data-sort-type="number" data-sort-initial="desc" aria-sort="none"><a class="cw-sort-link cw-sort-link--end" href="admin-organizations.html?sort=sandboxes&dir=desc"><span>Sandboxes</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
+                  <th scope="col" data-sort-col="last_sandbox" data-sort-type="number" data-sort-initial="desc" aria-sort="none"><a class="cw-sort-link" href="admin-organizations.html?sort=last_sandbox&dir=desc"><span>Last Sandbox</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
+                  <th scope="col" data-sort-col="created" data-sort-type="number" data-sort-initial="desc" aria-sort="descending"><a class="cw-sort-link" href="admin-organizations.html?sort=created&dir=asc"><span>Created</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></a></th>
+                  <th scope="col" class="cw-table-chevron"><span class="cw-sr-only">Open</span></th>
+                </tr>
+              </thead>
+              <tbody data-admin-rows>
+                <tr data-search="New Arrivals new-arrivals no plan none" data-filters="" data-sort-name="New Arrivals" data-sort-plan="No plan" data-sort-running="0" data-sort-sandboxes="0" data-sort-last_sandbox="0" data-sort-created="1795420500">
+                  <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_new">New Arrivals</a></div><span class="cw-admin-org-slug">new-arrivals</span></div></td>
+                  <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">No plan</span><span class="cw-muted">None</span></div></td>
+                  <td class="cw-table-num"><span class="cw-muted">0</span></td>
+                  <td class="cw-table-num">0<span class="cw-admin-sandbox-sub">0 stopped</span></td>
+                  <td class="cw-table-date"><span class="cw-muted">Never</span></td>
+                  <td class="cw-table-date">Nov 23, 2026</td>
+                  <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
+                </tr>
+                <tr data-search="Northwind Compute northwind-compute ultra active confidential" data-filters="active running confidential" data-sort-name="Northwind Compute" data-sort-plan="Ultra" data-sort-running="5" data-sort-sandboxes="31" data-sort-last_sandbox="1795419000" data-sort-created="1793880000">
+                  <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_northwind">Northwind Compute</a><span class="cw-badge" data-tone="success">Confidential</span></div><span class="cw-admin-org-slug">northwind-compute</span></div></td>
+                  <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Ultra</span><span class="cw-status cw-status--quiet" data-tone="success">Active</span></div></td>
+                  <td class="cw-table-num"><span class="cw-admin-running-active">5</span></td>
+                  <td class="cw-table-num">31<span class="cw-admin-sandbox-sub">6 stopped · 1 failed</span></td>
+                  <td class="cw-table-date">Nov 23, 2026, 07:30 UTC</td>
+                  <td class="cw-table-date">Nov 5, 2026</td>
+                  <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
+                </tr>
+                <tr data-search="Shortest Paths shortest-paths payg past due" data-filters="" data-sort-name="Shortest Paths" data-sort-plan="Pay-as-you-go" data-sort-running="0" data-sort-sandboxes="4" data-sort-last_sandbox="1791187200" data-sort-created="1790784300">
+                  <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_edsger">Shortest Paths</a></div><span class="cw-admin-org-slug">shortest-paths</span></div></td>
+                  <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Pay-as-you-go</span><span class="cw-status cw-status--quiet" data-tone="warning">Past due</span></div></td>
+                  <td class="cw-table-num"><span class="cw-muted">0</span></td>
+                  <td class="cw-table-num">4<span class="cw-admin-sandbox-sub">0 stopped · 1 failed</span></td>
+                  <td class="cw-table-date">Oct 5, 2026, 08:00 UTC</td>
+                  <td class="cw-table-date">Sep 30, 2026</td>
+                  <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
+                </tr>
+                <tr data-search="Bletchley Labs bletchley-labs max active running" data-filters="active running" data-sort-name="Bletchley Labs" data-sort-plan="Max" data-sort-running="3" data-sort-sandboxes="24" data-sort-last_sandbox="1795380000" data-sort-created="1786790400">
+                  <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_bletchley">Bletchley Labs</a></div><span class="cw-admin-org-slug">bletchley-labs</span></div></td>
+                  <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Max</span><span class="cw-status cw-status--quiet" data-tone="success">Active</span></div></td>
+                  <td class="cw-table-num"><span class="cw-admin-running-active">3</span></td>
+                  <td class="cw-table-num">24<span class="cw-admin-sandbox-sub">5 stopped</span></td>
+                  <td class="cw-table-date">Nov 22, 2026, 20:40 UTC</td>
+                  <td class="cw-table-date">Aug 15, 2026</td>
+                  <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
+                </tr>
+                <tr data-search="Kernel Forge kernel-forge pro trialing confidential" data-filters="active running confidential" data-sort-name="Kernel Forge" data-sort-plan="Pro" data-sort-running="2" data-sort-sandboxes="19" data-sort-last_sandbox="1795360000" data-sort-created="1782864000">
+                  <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_kernel">Kernel Forge</a><span class="cw-badge" data-tone="success">Confidential</span></div><span class="cw-admin-org-slug">kernel-forge</span></div></td>
+                  <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Pro</span><span class="cw-status cw-status--quiet" data-tone="success">Trialing</span></div></td>
+                  <td class="cw-table-num"><span class="cw-admin-running-active">2</span></td>
+                  <td class="cw-table-num">19<span class="cw-admin-sandbox-sub">4 stopped</span></td>
+                  <td class="cw-table-date">Nov 22, 2026, 15:06 UTC</td>
+                  <td class="cw-table-date">Jul 1, 2026</td>
+                  <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
+                </tr>
+                <tr data-search="Compiler Works compiler-works unlimited active" data-filters="active running" data-sort-name="Compiler Works" data-sort-plan="Unlimited" data-sort-running="3" data-sort-sandboxes="17" data-sort-last_sandbox="1795372800" data-sort-created="1779201000">
+                  <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_grace">Compiler Works</a></div><span class="cw-admin-org-slug">compiler-works</span></div></td>
+                  <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Unlimited</span><span class="cw-status cw-status--quiet" data-tone="success">Active</span></div></td>
+                  <td class="cw-table-num"><span class="cw-admin-running-active">3</span></td>
+                  <td class="cw-table-num">17<span class="cw-admin-sandbox-sub">2 stopped</span></td>
+                  <td class="cw-table-date">Nov 22, 2026, 18:40 UTC</td>
+                  <td class="cw-table-date">May 19, 2026</td>
+                  <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
+                </tr>
+                <tr data-search="Analytical Engines analytical-engines standard active confidential" data-filters="active running confidential" data-sort-name="Analytical Engines" data-sort-plan="Standard" data-sort-running="6" data-sort-sandboxes="42" data-sort-last_sandbox="1795425120" data-sort-created="1772618400">
+                  <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_ada">Analytical Engines</a><span class="cw-badge" data-tone="success">Confidential</span></div><span class="cw-admin-org-slug">analytical-engines</span></div></td>
+                  <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Standard</span><span class="cw-status cw-status--quiet" data-tone="success">Active</span></div></td>
+                  <td class="cw-table-num"><span class="cw-admin-running-active">6</span></td>
+                  <td class="cw-table-num">42<span class="cw-admin-sandbox-sub">9 stopped · 2 failed</span></td>
+                  <td class="cw-table-date">Nov 23, 2026, 09:12 UTC</td>
+                  <td class="cw-table-date">Mar 4, 2026</td>
+                  <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
+                </tr>
+                <tr data-search="Lambda Archive lambda-archive pro canceled" data-filters="" data-sort-name="Lambda Archive" data-sort-plan="Pro" data-sort-running="0" data-sort-sandboxes="11" data-sort-last_sandbox="1770000000" data-sort-created="1768435200">
+                  <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_lambda">Lambda Archive</a></div><span class="cw-admin-org-slug">lambda-archive</span></div></td>
+                  <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Pro</span><span class="cw-status cw-status--quiet" data-tone="danger">Canceled</span></div></td>
+                  <td class="cw-table-num"><span class="cw-muted">0</span></td>
+                  <td class="cw-table-num">11<span class="cw-admin-sandbox-sub">1 stopped · 1 failed</span></td>
+                  <td class="cw-table-date">Feb 2, 2026, 02:40 UTC</td>
+                  <td class="cw-table-date">Jan 15, 2026</td>
+                  <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <footer class="cw-table-footer" data-admin-footer>
+            <p class="cw-table-summary" data-admin-summary>Showing 1–5 of 8</p>
+            <nav class="cw-pagination-bar" aria-label="Organizations pages">
+              <a class="cw-button cw-button--outline cw-button--small cw-button--pill" aria-disabled="true" data-admin-prev><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-left"/></svg><span>Previous</span></a>
+              <span class="cw-pagination-status" data-admin-page-status>Page 1 of 2</span>
+              <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="admin-organizations.html?page=2" data-admin-next><span>Next</span><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></a>
+            </nav>
+          </footer>
+        </section>
         <section class="cw-section" aria-labelledby="defaults-heading">
           <header class="cw-section-header"><div><h2 id="defaults-heading" class="cw-section-title">Defaults for organizations without their own quota</h2><p class="cw-section-description">Every organization without its own quota gets these limits. An organization on the Unlimited rate card has no limits.</p></div></header>
-            <form class="cw-catalog-form" method="post" action="#" aria-labelledby="defaults-heading">
-              <label class="cw-field"><span>Concurrent sandboxes</span><input class="cw-input" type="number" name="sandboxes" min="-1" step="1" value="10" required></label>
-              <label class="cw-field"><span>CPU (millicores)</span><input class="cw-input" type="number" name="cpu_millicores" min="-1" step="1" value="16000" required></label>
-              <label class="cw-field"><span>Memory (MiB)</span><input class="cw-input" type="number" name="memory_mb" min="-1" step="1" value="32768" required></label>
-              <p class="cw-muted">Now 10 sandboxes, 16 vCPU and 32 GiB. Each limit is a positive number, or -1 for unlimited. Saving writes an audit entry.</p>
-              <div class="cw-form-action"><button class="cw-button" type="submit">Save defaults</button></div>
-            </form>
+          <form class="cw-catalog-form" method="post" action="#" aria-labelledby="defaults-heading">
+            <label class="cw-field"><span>Concurrent sandboxes</span><input class="cw-input" type="number" name="sandboxes" min="-1" step="1" value="10" required></label>
+            <label class="cw-field"><span>CPU (millicores)</span><input class="cw-input" type="number" name="cpu_millicores" min="-1" step="1" value="16000" required></label>
+            <label class="cw-field"><span>Memory (MiB)</span><input class="cw-input" type="number" name="memory_mb" min="-1" step="1" value="32768" required></label>
+            <p class="cw-muted">Now 10 sandboxes, 16 vCPU and 32 GiB. Each limit is a positive number, or -1 for unlimited. Saving writes an audit entry.</p>
+            <div class="cw-form-action"><button class="cw-button" type="submit">Save defaults</button></div>
+          </form>
         </section>
-        <section class="cw-stat-grid cw-stat-grid--five" aria-label="Sandboxes across every organization">
-          <article class="cw-admin-stat"><span>Sandboxes created</span><strong>63</strong></article>
-          <article class="cw-admin-stat"><span>Sandboxes running</span><strong>9</strong></article>
-          <article class="cw-admin-stat"><span>Sandboxes stopped</span><strong>11</strong></article>
-          <article class="cw-admin-stat"><span>Sandboxes failed</span><strong>3</strong></article>
-          <article class="cw-admin-stat"><span>Sandboxes deleted</span><strong>40</strong></article>
-        </section>
-        <section class="cw-section" aria-labelledby="organizations-heading">
-          <header class="cw-section-header"><div><h2 id="organizations-heading" class="cw-section-title">All organizations</h2><p class="cw-section-description">4 organizations</p></div></header>
-          <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table cw-table--row-groups"><thead><tr><th scope="col">Plan</th><th scope="col">Billing status</th><th scope="col">Sandboxes created</th><th scope="col">Running</th><th scope="col">Stopped</th><th scope="col">Failed</th><th scope="col">Deleted</th><th scope="col">Last Sandbox</th><th scope="col">Confidential environments</th><th scope="col">Created</th></tr></thead>
-            <tbody>
-              <tr><th scope="rowgroup" colspan="10"><a class="cw-row-link" href="#org_ada">Analytical Engines</a> <code>analytical-engines</code></th></tr>
-              <tr>
-                <td>standard</td>
-                <td>active</td>
-                <td>42</td><td>6</td><td>9</td><td>2</td><td>25</td><td>Nov 23, 2026, 09:12 UTC</td>
-                <td><span class="cw-status cw-status--quiet" data-tone="success">Opted in</span></td>
-                <td>Mar 4, 2026, 10:00 UTC</td>
-              </tr>
-            </tbody>
-            <tbody>
-              <tr><th scope="rowgroup" colspan="10"><a class="cw-row-link" href="#org_grace">Compiler Works</a> <code>compiler-works</code></th></tr>
-              <tr>
-                <td>unlimited</td>
-                <td>active</td>
-                <td>17</td><td>3</td><td>2</td><td>0</td><td>12</td><td>Nov 22, 2026, 18:40 UTC</td>
-                <td>Not opted in</td>
-                <td>May 19, 2026, 14:30 UTC</td>
-              </tr>
-            </tbody>
-            <tbody>
-              <tr><th scope="rowgroup" colspan="10"><a class="cw-row-link" href="#org_edsger">Shortest Paths</a> <code>shortest-paths</code></th></tr>
-              <tr>
-                <td>none</td>
-                <td>none</td>
-                <td>4</td><td>0</td><td>0</td><td>1</td><td>3</td><td>Oct 5, 2026, 08:00 UTC</td>
-                <td>Not opted in</td>
-                <td>Sep 30, 2026, 16:05 UTC</td>
-              </tr>
-            </tbody>
-            <tbody>
-              <tr><th scope="rowgroup" colspan="10"><a class="cw-row-link" href="#org_new">New Arrivals</a> <code>new-arrivals</code></th></tr>
-              <tr>
-                <td>none</td>
-                <td>none</td>
-                <td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>Never</td>
-                <td>Not opted in</td>
-                <td>Nov 23, 2026, 07:55 UTC</td>
-              </tr>
-            </tbody>
-          </table></div>
-        </section>
-</div>
+      </div>
     </div>
   </div></main>
 </body>

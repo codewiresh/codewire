@@ -519,6 +519,7 @@ fn deletion_started_message_names_the_organization_when_present() {
             billing_plan: "pro".into(),
             billing_status: "active".into(),
             created: "2026-12-06".into(),
+            created_timestamp: 1_796_515_200,
             url: format!("/admin/organizations/{ORG_ID}/"),
             confidential_environments: None,
             sandboxes: None,

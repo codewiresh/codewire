@@ -218,12 +218,85 @@ pub(crate) struct AdminOrganizationRow {
     pub(crate) billing_plan: String,
     pub(crate) billing_status: String,
     pub(crate) created: String,
+    pub(crate) created_timestamp: i64,
     pub(crate) url: String,
     /// Opted in to confidential environments (#2497); `None` while the
     /// billing service that owns the opt-in cannot be read.
     pub(crate) confidential_environments: Option<bool>,
     /// Its Sandboxes (#6086); `None` while the counts cannot be read.
     pub(crate) sandboxes: Option<OrganizationSandboxes>,
+}
+
+impl AdminOrganizationRow {
+    pub(crate) fn billing_plan_label(&self) -> String {
+        match self.billing_plan.trim().to_ascii_lowercase().as_str() {
+            "" | "none" => "No plan".to_owned(),
+            "payg" => "Pay-as-you-go".to_owned(),
+            "pro" => "Pro".to_owned(),
+            "max" => "Max".to_owned(),
+            "ultra" => "Ultra".to_owned(),
+            "standard" => "Standard".to_owned(),
+            "discounted" => "Discounted".to_owned(),
+            "unlimited" => "Unlimited".to_owned(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => "No plan".to_owned(),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn billing_status_label(&self) -> &'static str {
+        match self.billing_status.trim().to_ascii_lowercase().as_str() {
+            "active" => "Active",
+            "trialing" => "Trialing",
+            "past_due" => "Past due",
+            "canceled" | "cancelled" => "Canceled",
+            "unpaid" => "Unpaid",
+            "incomplete" => "Incomplete",
+            "" | "none" => "None",
+            _ => "Other",
+        }
+    }
+
+    pub(crate) fn billing_status_tone(&self) -> &'static str {
+        match self.billing_status.trim().to_ascii_lowercase().as_str() {
+            "active" | "trialing" => "success",
+            "past_due" | "incomplete" => "warning",
+            "canceled" | "cancelled" | "unpaid" => "danger",
+            _ => "",
+        }
+    }
+
+    pub(crate) fn is_active_billing(&self) -> bool {
+        matches!(
+            self.billing_status.trim().to_ascii_lowercase().as_str(),
+            "active" | "trialing"
+        )
+    }
+
+    pub(crate) fn running_sandboxes(&self) -> i64 {
+        self.sandboxes
+            .as_ref()
+            .map(|s| s.counts.running)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn total_sandboxes(&self) -> i64 {
+        self.sandboxes
+            .as_ref()
+            .map(|s| s.counts.created)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn last_sandbox_timestamp(&self) -> i64 {
+        self.sandboxes
+            .as_ref()
+            .map(|s| s.last_created_timestamp)
+            .unwrap_or(0)
+    }
 }
 
 /// Admin → Organizations: every organization, and the Sandbox totals across
@@ -862,24 +935,26 @@ pub(crate) async fn organizations(
     let rows = response
         .organizations
         .into_iter()
-        .map(|organization| AdminOrganizationRow {
-            sandboxes: sandboxes
-                .as_ref()
-                .map(|sandboxes| sandboxes.organization(&organization.id)),
-            confidential_environments: confidential
-                .as_ref()
-                .map(|ids| ids.contains(&organization.id)),
-            url: format!("/admin/organizations/{}/", organization.id),
-            name: organization.name,
-            slug: organization.slug,
-            billing_plan: organization.billing_plan,
-            billing_status: organization.billing_status,
-            created: timestamp_text(
-                organization
-                    .created_at
-                    .into_option()
-                    .map(|value| value.seconds),
-            ),
+        .map(|organization| {
+            let created_seconds = organization
+                .created_at
+                .into_option()
+                .map(|value| value.seconds);
+            AdminOrganizationRow {
+                sandboxes: sandboxes
+                    .as_ref()
+                    .map(|sandboxes| sandboxes.organization(&organization.id)),
+                confidential_environments: confidential
+                    .as_ref()
+                    .map(|ids| ids.contains(&organization.id)),
+                url: format!("/admin/organizations/{}/", organization.id),
+                name: organization.name,
+                slug: organization.slug,
+                billing_plan: organization.billing_plan,
+                billing_status: organization.billing_status,
+                created: timestamp_text(created_seconds),
+                created_timestamp: created_seconds.unwrap_or(0),
+            }
         })
         .collect();
     Ok(AdminOrganizations {

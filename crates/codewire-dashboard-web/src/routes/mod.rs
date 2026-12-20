@@ -6,7 +6,7 @@
 //! and later lanes add their route constants here only when integrating.
 
 mod ad_conversions;
-mod admin;
+pub(crate) mod admin;
 pub(crate) use admin::notices::AdminNoticesPageView;
 mod admin_credit;
 mod agent_attachments;

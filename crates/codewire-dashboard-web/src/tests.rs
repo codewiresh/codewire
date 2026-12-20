@@ -544,17 +544,17 @@ fn admin_accounts_template_escapes_access_request_fields() {
         rate_limit_overrides: Vec::new(),
         deletion: crate::view::AccountDeletionOffer::Offered,
     }];
+    let table = crate::templates::AdminAccountsTableView::default();
     let body = AdminAccountsTemplate {
         view: &view,
         accounts: &accounts,
+        table: &table,
         one_account: false,
         account_filter_id: "",
         rate_limit_overrides: &[],
         rate_limit_overrides_unavailable: false,
         filter: "all",
         total_count: accounts.len(),
-        waiting_count: 0,
-        ready_count: 0,
         csrf_token: "csrf-safe",
         message: "",
         error: "",
@@ -567,7 +567,7 @@ fn admin_accounts_template_escapes_access_request_fields() {
     assert!(!body.contains("</td><script>"));
     assert!(body.contains("&lt;script&gt;") || body.contains("&#60;script&#62;"));
     // Admins see each linked identity: provider, login, subject tooltip and when.
-    assert!(body.contains("<th scope=\"col\">Status</th>"));
+    assert!(body.contains("<span>Status</span>"));
     assert!(body.contains("title=\"583231\">GitHub"));
     assert!(body.contains("linked <time datetime=\"2026-11-12T09:30:00\">Nov 12, 2026</time>"));
     assert!(body.contains("<time datetime=\"2026-09-08T12:00:00\">Sep 8, 2026</time>"));
@@ -636,17 +636,17 @@ fn admin_account_access_formats_microsecond_timestamps_as_dates() {
         rate_limit_overrides: Vec::new(),
         deletion: crate::view::AccountDeletionOffer::Offered,
     }];
+    let table = crate::templates::AdminAccountsTableView::default();
     let body = AdminAccountsTemplate {
         view: &view,
         accounts: &accounts,
+        table: &table,
         one_account: false,
         account_filter_id: "",
         rate_limit_overrides: &[],
         rate_limit_overrides_unavailable: false,
         filter: "all",
         total_count: accounts.len(),
-        waiting_count: 0,
-        ready_count: 0,
         csrf_token: "csrf-date",
         message: "",
         error: "",
@@ -655,7 +655,7 @@ fn admin_account_access_formats_microsecond_timestamps_as_dates() {
     .expect("render admin account access page");
 
     assert!(
-        body.contains("<td><time datetime=\"2026-11-14T17:55:20.718732\">Nov 14, 2026</time></td>")
+        body.contains("<td class=\"cw-table-date\"><time datetime=\"2026-11-14T17:55:20.718732\">Nov 14, 2026</time></td>")
     );
     assert!(
         body.contains("linked <time datetime=\"2026-11-14T17:55:21.123456\">Nov 14, 2026</time>")
@@ -732,17 +732,17 @@ fn only_an_unverified_account_offers_to_resend_its_verification_email() {
         account("user-verified", true),
         bounced,
     ];
+    let table = crate::templates::AdminAccountsTableView::default();
     let body = AdminAccountsTemplate {
         view: &view,
         accounts: &accounts,
+        table: &table,
         one_account: false,
         account_filter_id: "",
         rate_limit_overrides: &[],
         rate_limit_overrides_unavailable: false,
         filter: "all",
         total_count: accounts.len(),
-        waiting_count: 0,
-        ready_count: 0,
         csrf_token: "csrf-marker",
         message: "",
         error: "",
@@ -759,7 +759,10 @@ fn only_an_unverified_account_offers_to_resend_its_verification_email() {
         1
     );
     assert!(body.contains(
-        "<span class=\"cw-status cw-status--quiet\" data-tone=\"warning\">Unverified</span> <span class=\"cw-status cw-status--quiet\" data-tone=\"danger\">Bounced</span>"
+        "<span class=\"cw-status cw-status--quiet\" data-tone=\"warning\">Unverified</span>"
+    ));
+    assert!(body.contains(
+        "<span class=\"cw-status cw-status--quiet\" data-tone=\"danger\">Bounced</span>"
     ));
     assert!(body.contains(
         "<form method=\"post\" action=\"/admin/accounts/_actions/resend-verification\"><input type=\"hidden\" name=\"_csrf\" value=\"csrf-marker\"><input type=\"hidden\" name=\"user_id\" value=\"user-waiting\"><button class=\"cw-menu-item\" type=\"submit\">Resend verification email</button></form>"
@@ -832,17 +835,17 @@ fn account_access_offers_suspend_and_unsuspend_behind_a_confirmation() {
         account("user-suspended", true, false),
         account("user-admin", false, true),
     ];
+    let table = crate::templates::AdminAccountsTableView::default();
     let body = AdminAccountsTemplate {
         view: &view,
         accounts: &accounts,
+        table: &table,
         one_account: false,
         account_filter_id: "",
         rate_limit_overrides: &[],
         rate_limit_overrides_unavailable: false,
         filter: "all",
         total_count: accounts.len(),
-        waiting_count: 0,
-        ready_count: 0,
         csrf_token: "csrf-marker",
         message: "",
         error: "",
@@ -1210,6 +1213,7 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
             billing_plan: "unlimited".into(),
             billing_status: "active".into(),
             created: "2026-10-28".into(),
+            created_timestamp: 1_793_145_600,
             url: "/admin/organizations/org_safe-1/".into(),
             confidential_environments: Some(true),
             sandboxes: Some(OrganizationSandboxes {
@@ -1221,6 +1225,7 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
                     deleted: 2,
                 },
                 last_created: "Nov 20, 2026, 09:30 UTC".into(),
+                last_created_timestamp: 1_795_167_000,
             }),
         }],
         sandbox_totals: Some(SandboxCountsView {
@@ -1232,9 +1237,11 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
         }),
     };
     let defaults = unsafe_organization(false).effective_quota;
+    let table = crate::templates::AdminOrganizationsTableView::default();
     let body = AdminOrganizationsTemplate {
         view: &view,
         organizations: &organizations,
+        table: &table,
         defaults: &defaults,
         csrf_token: "csrf-safe",
         message: "",
@@ -1243,19 +1250,12 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
     .render()
     .expect("render admin organizations page");
     assert!(!body.contains("<script>"));
-    // Each organization is a row group (#6086): its name and slug on one row,
-    // the details under the column headings on the next. Both rows open it
-    // through its one stretched link.
-    assert!(body.contains(r#"<table class="cw-table cw-table--row-groups">"#));
-    assert!(body.contains(
-        r#"<th scope="rowgroup" colspan="10"><a class="cw-row-link" href="/admin/organizations/org_safe-1/">"#
-    ));
+    // Each organization is a scannable single row with a stretched row link.
+    assert!(body.contains(r#"<table class="cw-table cw-table--row-links">"#));
+    assert!(body.contains(r#"<a class="cw-row-link" href="/admin/organizations/org_safe-1/">"#));
     assert_eq!(body.matches(r#"class="cw-row-link""#).count(), 1);
-    // The confidential opt-in is a column of state, not a control in the row.
-    assert!(body.contains(r#"<th scope="col">Confidential environments</th>"#));
-    assert!(body.contains(
-        r#"<td><span class="cw-status cw-status--quiet" data-tone="success">Opted in</span></td>"#
-    ));
+    // Confidential opt-in is a badge in the row, not an inline control.
+    assert!(body.contains(r#"<span class="cw-badge" data-tone="success">Confidential</span>"#));
     assert!(!body.contains("_actions/confidential"));
     // The defaults form: labelled, starting at the stored defaults, and
     // explaining that active plans derive their own defaults and Unlimited has no limits.
@@ -1285,35 +1285,28 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
     assert!(!body.contains("Concurrent environments"));
     assert!(!body.contains(r#"name="environments""#));
     assert!(body.contains("Now 200 sandboxes, 400 vCPU and 1562.5 GiB."));
-    assert!(body.contains(r#"<th scope="col">Plan</th>"#));
-    assert!(body.contains("</a> <code>safe-org</code></th></tr>"));
-    assert_eq!(
-        body.matches("<th scope=\"col\">").count(),
-        10,
-        "the headings label the details row only"
-    );
+    assert!(body.contains("<span>Plan &amp; billing</span>"));
+    assert!(body.contains(r#"<span class="cw-admin-org-slug">safe-org</span>"#));
+    assert_eq!(body.matches("<th scope=\"col\"").count(), 7);
     assert!(body.contains(r#"href="/admin/organizations/" aria-current="page">Organizations</a>"#));
     // The Sandbox totals across every organization, then each one's (#6086).
     for (label, value) in [
         ("Sandboxes created", 19),
-        ("Sandboxes running", 9),
-        ("Sandboxes stopped", 4),
-        ("Sandboxes failed", 3),
-        ("Sandboxes deleted", 3),
+        ("Running", 9),
+        ("Stopped", 4),
+        ("Failed", 3),
+        ("Deleted", 3),
     ] {
         assert!(
             body.contains(&format!(
-                r#"<article class="cw-admin-stat"><span>{label}</span><strong>{value}</strong></article>"#
+                r#"<div class="cw-summary-metric"><span class="cw-summary-metric-label">{label}</span><strong class="cw-summary-metric-value">{value}</strong></div>"#
             )),
             "{label}"
         );
     }
-    assert!(body.contains(
-        r#"<th scope="col">Sandboxes created</th><th scope="col">Running</th><th scope="col">Stopped</th><th scope="col">Failed</th><th scope="col">Deleted</th><th scope="col">Last Sandbox</th>"#
-    ));
-    assert!(body.contains(
-        "<td>18</td><td>9</td><td>4</td><td>3</td><td>2</td><td>Nov 20, 2026, 09:30 UTC</td>"
-    ));
+    assert!(body.contains(r#"<span class="cw-admin-running-active">9</span>"#));
+    assert!(body.contains(r#"<td class="cw-table-num">18<span class="cw-admin-sandbox-sub">4 stopped · 3 failed</span></td>"#));
+    assert!(body.contains(r#"<td class="cw-table-date">Nov 20, 2026, 09:30 UTC</td>"#));
 }
 
 #[test]
@@ -1326,6 +1319,7 @@ fn admin_organizations_template_says_when_the_sandbox_counts_are_unavailable() {
             billing_plan: "none".into(),
             billing_status: "none".into(),
             created: "2026-10-28".into(),
+            created_timestamp: 1_793_145_600,
             url: "/admin/organizations/org_example/".into(),
             confidential_environments: None,
             sandboxes: None,
@@ -1333,9 +1327,11 @@ fn admin_organizations_template_says_when_the_sandbox_counts_are_unavailable() {
         sandbox_totals: None,
     };
     let defaults = unsafe_organization(false).effective_quota;
+    let table = crate::templates::AdminOrganizationsTableView::default();
     let body = AdminOrganizationsTemplate {
         view: &view,
         organizations: &organizations,
+        table: &table,
         defaults: &defaults,
         csrf_token: "csrf-safe",
         message: "",
@@ -1344,10 +1340,12 @@ fn admin_organizations_template_says_when_the_sandbox_counts_are_unavailable() {
     .render()
     .expect("render admin organizations page");
     assert!(body.contains(
-        r#"<article class="cw-admin-stat"><span>Sandboxes</span><strong>Unavailable</strong></article>"#
+        r#"<div class="cw-summary-metric"><span class="cw-summary-metric-label">Sandboxes</span><strong class="cw-summary-metric-value">Unavailable</strong></div>"#
     ));
-    assert!(!body.contains("Sandboxes running"));
-    assert!(body.contains(r#"<td colspan="6">Unavailable</td>"#));
+    assert!(!body.contains("Sandboxes created"));
+    assert!(body.contains(
+        r#"<td class="cw-table-num" colspan="3"><span class="cw-muted">Unavailable</span></td>"#
+    ));
 }
 
 #[test]

@@ -13,6 +13,7 @@
     <script src="/assets/codewire/htmx-2.0.10.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" defer></script>
     <script src="/assets/codewire/dashboard-v1.js" defer></script>
     <script src="/assets/codewire/live-v1.js" defer></script>
+    <script src="/assets/codewire/admin-table-v1.js" defer></script>
   </head>
   <body class="cw-body" data-route="admin">
     <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="{{ view.sidebar_collapsed }}">
@@ -24,43 +25,137 @@
         <div class="cw-context-layout">
           {% let admin_section = "organizations" %}{% include "admin-nav.html" %}
           <div class="cw-context-main cw-context-main--wide cw-admin-stack">
-        <header class="cw-admin-heading"><div><h1 class="cw-page-title">Organizations</h1><p>Inspect any organization's members, billing, environment quota, usage and API keys.</p></div></header>
-        {% if !message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ message }}</p>{% endif %}
-        {% if !error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ error }}</p>{% endif %}
-        <section class="cw-section" aria-labelledby="defaults-heading">
-          <header class="cw-section-header"><div><h2 id="defaults-heading" class="cw-section-title">Fallback quota defaults (organizations without an active plan or custom override)</h2><p class="cw-section-description">Total concurrent (across all active sandboxes). Organizations on an active billing plan derive their default caps from their plan (Pay as you go, Pro, Max, Ultra); an organization on the Unlimited rate card has no limits, and a custom organization override always wins. These fallback defaults apply only when an organization has neither a custom override nor an active billing plan.</p></div></header>
-            <form class="cw-catalog-form" method="post" action="/admin/organizations/_actions/defaults/set" aria-labelledby="defaults-heading">
-              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-              <label class="cw-field"><span>Total concurrent sandboxes</span><input class="cw-input" type="number" name="sandboxes" min="-1" step="1" value="{{ defaults.sandboxes.value }}" required></label>
-              <label class="cw-field"><span>Total concurrent CPU (millicores)</span><input class="cw-input" type="number" name="cpu_millicores" min="-1" step="1" value="{{ defaults.cpu_millicores.value }}" required></label>
-              <label class="cw-field"><span>Total concurrent memory (MiB)</span><input class="cw-input" type="number" name="memory_mb" min="-1" step="1" value="{{ defaults.memory_mb.value }}" required></label>
-              <p class="cw-muted">Now {{ defaults.sandboxes.display }} sandboxes, {{ defaults.cpu_millicores.display }} and {{ defaults.memory_mb.display }}. Each limit is a positive number, or -1 for unlimited. Saving writes an audit entry.</p>
-              <div class="cw-form-action"><button class="cw-button" type="submit">Save defaults</button></div>
-            </form>
-        </section>
-        <section class="cw-stat-grid cw-stat-grid--five" aria-label="Sandboxes across every organization">
-          {% match organizations.sandbox_totals %}{% when Some(totals) %}<article class="cw-admin-stat"><span>Sandboxes created</span><strong>{{ totals.created }}</strong></article>
-          <article class="cw-admin-stat"><span>Sandboxes running</span><strong>{{ totals.running }}</strong></article>
-          <article class="cw-admin-stat"><span>Sandboxes stopped</span><strong>{{ totals.stopped }}</strong></article>
-          <article class="cw-admin-stat"><span>Sandboxes failed</span><strong>{{ totals.failed }}</strong></article>
-          <article class="cw-admin-stat"><span>Sandboxes deleted</span><strong>{{ totals.deleted }}</strong></article>{% when None %}<article class="cw-admin-stat"><span>Sandboxes</span><strong>Unavailable</strong></article>{% endmatch %}
-        </section>
-        <section class="cw-section" aria-labelledby="organizations-heading">
-          <header class="cw-section-header"><div><h2 id="organizations-heading" class="cw-section-title">All organizations</h2><p class="cw-section-description">{{ organizations.rows.len() }} organizations</p></div></header>
-          {% if organizations.rows.is_empty() %}<p class="cw-muted">No organizations exist yet.</p>{% else %}
-          <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table cw-table--row-groups"><thead><tr><th scope="col">Plan</th><th scope="col">Billing status</th><th scope="col">Sandboxes created</th><th scope="col">Running</th><th scope="col">Stopped</th><th scope="col">Failed</th><th scope="col">Deleted</th><th scope="col">Last Sandbox</th><th scope="col">Confidential environments</th><th scope="col">Created</th></tr></thead>
-            {% for organization in organizations.rows %}<tbody>
-              <tr><th scope="rowgroup" colspan="10"><a class="cw-row-link" href="{{ organization.url }}">{{ organization.name }}</a> <code>{{ organization.slug }}</code></th></tr>
-              <tr>
-                <td>{{ organization.billing_plan }}</td>
-                <td>{{ organization.billing_status }}</td>
-                {% match organization.sandboxes %}{% when Some(sandboxes) %}<td>{{ sandboxes.counts.created }}</td><td>{{ sandboxes.counts.running }}</td><td>{{ sandboxes.counts.stopped }}</td><td>{{ sandboxes.counts.failed }}</td><td>{{ sandboxes.counts.deleted }}</td><td>{{ sandboxes.last_created }}</td>{% when None %}<td colspan="6">Unavailable</td>{% endmatch %}
-                <td>{% match organization.confidential_environments %}{% when Some(true) %}<span class="cw-status cw-status--quiet" data-tone="success">Opted in</span>{% when Some(false) %}Not opted in{% when None %}Unavailable{% endmatch %}</td>
-                <td>{{ organization.created }}</td>
-              </tr>
-            </tbody>{% endfor %}
-          </table></div>{% endif %}
-        </section>
+            <header class="cw-admin-heading">
+              <div>
+                <h1 class="cw-page-title">Organizations</h1>
+                <p>Inspect any organization's members, billing, environment quota, usage and API keys.</p>
+              </div>
+            </header>
+            {% if !message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ message }}</p>{% endif %}
+            {% if !error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ error }}</p>{% endif %}
+            <section class="cw-summary-strip" aria-label="Sandboxes across every organization">
+              {% match organizations.sandbox_totals %}{% when Some(totals) %}
+              <div class="cw-summary-metric"><span class="cw-summary-metric-label">Sandboxes created</span><strong class="cw-summary-metric-value">{{ totals.created }}</strong></div>
+              <div class="cw-summary-metric"><span class="cw-summary-metric-label">Running</span><strong class="cw-summary-metric-value">{{ totals.running }}</strong></div>
+              <div class="cw-summary-metric"><span class="cw-summary-metric-label">Stopped</span><strong class="cw-summary-metric-value">{{ totals.stopped }}</strong></div>
+              <div class="cw-summary-metric"><span class="cw-summary-metric-label">Failed</span><strong class="cw-summary-metric-value">{{ totals.failed }}</strong></div>
+              <div class="cw-summary-metric"><span class="cw-summary-metric-label">Deleted</span><strong class="cw-summary-metric-value">{{ totals.deleted }}</strong></div>
+              {% when None %}
+              <div class="cw-summary-metric"><span class="cw-summary-metric-label">Sandboxes</span><strong class="cw-summary-metric-value">Unavailable</strong></div>
+              {% endmatch %}
+            </section>
+            <section class="cw-section" aria-labelledby="organizations-heading" data-admin-table="server">
+              <header class="cw-section-header">
+                <div>
+                  <h2 id="organizations-heading" class="cw-section-title">All organizations</h2>
+                  <p class="cw-section-description">{% if table.pagination.total_items == table.pagination.total_all %}{{ table.pagination.total_all }} organizations{% else %}{{ table.pagination.total_items }} of {{ table.pagination.total_all }} organizations{% endif %}</p>
+                </div>
+              </header>
+              <div class="cw-table-toolbar">
+                <form class="cw-table-search" method="get" action="/admin/organizations/" data-admin-search-form>
+                  {% if table.filter != "all" %}<input type="hidden" name="filter" value="{{ table.filter }}">{% endif %}
+                  {% if table.sort != "created" || table.dir != "desc" %}<input type="hidden" name="sort" value="{{ table.sort }}"><input type="hidden" name="dir" value="{{ table.dir }}">{% endif %}
+                  {% if table.pagination.per_page != 25 %}<input type="hidden" name="per_page" value="{{ table.pagination.per_page }}">{% endif %}
+                  <label class="cw-sr-only" for="admin-orgs-search">Search organizations</label>
+                  <div class="cw-search-field">
+                    <svg class="cw-icon cw-search-field-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-search"/></svg>
+                    <input class="cw-input cw-search-input" id="admin-orgs-search" type="search" name="q" value="{{ table.q }}" placeholder="Search name, slug, or plan…" autocomplete="off" data-admin-search-input>
+                    {% if !table.q.is_empty() %}<a class="cw-search-clear" href="{{ table.clear_search_url }}" aria-label="Clear search"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></a>{% endif %}
+                  </div>
+                </form>
+                <nav class="cw-filter-pills" aria-label="Organization filter">
+                  {% for tab in table.filters %}
+                  <a class="cw-filter-pill" href="{{ tab.url }}"{% if tab.active %} aria-current="page"{% endif %}><span>{{ tab.label }}</span><span class="cw-filter-count">{{ tab.count }}</span></a>
+                  {% endfor %}
+                </nav>
+              </div>
+              {% if organizations.rows.is_empty() %}
+              <div class="cw-empty">
+                <h3 class="cw-empty-title">{% if table.has_active_filters %}No matching organizations{% else %}No organizations yet{% endif %}</h3>
+                <p class="cw-empty-copy">{% if table.has_active_filters %}Try a different search query or clear the active filter.{% else %}Organizations will appear here once accounts create them.{% endif %}</p>
+                {% if table.has_active_filters %}<a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="{{ table.clear_all_url }}">Clear filters</a>{% endif %}
+              </div>
+              {% else %}
+              <div class="cw-table-wrap cw-table-shell--plain">
+                <table class="cw-table cw-table--row-links">
+                  <thead>
+                    <tr>
+                      <th scope="col" aria-sort="{{ table.sort_name.aria_sort }}"><a class="cw-sort-link" href="{{ table.sort_name.url }}"><span>Organization</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{% if table.sort_name.dir == "asc" %}icon-chevron-up{% else if table.sort_name.dir == "desc" %}icon-chevron-down{% else %}icon-chevrons-up-down{% endif %}"/></svg></a></th>
+                      <th scope="col" aria-sort="{{ table.sort_plan.aria_sort }}"><a class="cw-sort-link" href="{{ table.sort_plan.url }}"><span>Plan &amp; billing</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{% if table.sort_plan.dir == "asc" %}icon-chevron-up{% else if table.sort_plan.dir == "desc" %}icon-chevron-down{% else %}icon-chevrons-up-down{% endif %}"/></svg></a></th>
+                      <th scope="col" class="cw-table-num" aria-sort="{{ table.sort_running.aria_sort }}"><a class="cw-sort-link cw-sort-link--end" href="{{ table.sort_running.url }}"><span>Running</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{% if table.sort_running.dir == "asc" %}icon-chevron-up{% else if table.sort_running.dir == "desc" %}icon-chevron-down{% else %}icon-chevrons-up-down{% endif %}"/></svg></a></th>
+                      <th scope="col" class="cw-table-num" aria-sort="{{ table.sort_sandboxes.aria_sort }}"><a class="cw-sort-link cw-sort-link--end" href="{{ table.sort_sandboxes.url }}"><span>Sandboxes</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{% if table.sort_sandboxes.dir == "asc" %}icon-chevron-up{% else if table.sort_sandboxes.dir == "desc" %}icon-chevron-down{% else %}icon-chevrons-up-down{% endif %}"/></svg></a></th>
+                      <th scope="col" aria-sort="{{ table.sort_last_sandbox.aria_sort }}"><a class="cw-sort-link" href="{{ table.sort_last_sandbox.url }}"><span>Last Sandbox</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{% if table.sort_last_sandbox.dir == "asc" %}icon-chevron-up{% else if table.sort_last_sandbox.dir == "desc" %}icon-chevron-down{% else %}icon-chevrons-up-down{% endif %}"/></svg></a></th>
+                      <th scope="col" aria-sort="{{ table.sort_created.aria_sort }}"><a class="cw-sort-link" href="{{ table.sort_created.url }}"><span>Created</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{% if table.sort_created.dir == "asc" %}icon-chevron-up{% else if table.sort_created.dir == "desc" %}icon-chevron-down{% else %}icon-chevrons-up-down{% endif %}"/></svg></a></th>
+                      <th scope="col" class="cw-table-chevron"><span class="cw-sr-only">Open</span></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {% for organization in organizations.rows %}
+                    <tr>
+                      <td>
+                        <div class="cw-admin-org-cell">
+                          <div class="cw-admin-org-title">
+                            <a class="cw-row-link" href="{{ organization.url }}">{{ organization.name }}</a>
+                            {% match organization.confidential_environments %}{% when Some(true) %}<span class="cw-badge" data-tone="success">Confidential</span>{% when Some(false) %}{% when None %}<span class="cw-badge">Confidential unavailable</span>{% endmatch %}
+                          </div>
+                          <span class="cw-admin-org-slug">{{ organization.slug }}</span>
+                        </div>
+                      </td>
+                      <td>
+                        <div class="cw-admin-plan-cell">
+                          <span class="cw-admin-plan-name">{{ organization.billing_plan_label() }}</span>
+                          {% if !organization.billing_status_tone().is_empty() %}
+                          <span class="cw-status cw-status--quiet" data-tone="{{ organization.billing_status_tone() }}">{{ organization.billing_status_label() }}</span>
+                          {% else %}
+                          <span class="cw-muted">{{ organization.billing_status_label() }}</span>
+                          {% endif %}
+                        </div>
+                      </td>
+                      {% match organization.sandboxes %}{% when Some(sandboxes) %}
+                      <td class="cw-table-num">{% if sandboxes.counts.running > 0 %}<span class="cw-admin-running-active">{{ sandboxes.counts.running }}</span>{% else %}<span class="cw-muted">0</span>{% endif %}</td>
+                      <td class="cw-table-num">{{ sandboxes.counts.created }}<span class="cw-admin-sandbox-sub">{{ sandboxes.counts.stopped }} stopped{% if sandboxes.counts.failed > 0 %} · {{ sandboxes.counts.failed }} failed{% endif %}</span></td>
+                      <td class="cw-table-date">{% if sandboxes.last_created == "Never" %}<span class="cw-muted">Never</span>{% else %}{{ sandboxes.last_created }}{% endif %}</td>
+                      {% when None %}
+                      <td class="cw-table-num" colspan="3"><span class="cw-muted">Unavailable</span></td>
+                      {% endmatch %}
+                      <td class="cw-table-date">{{ organization.created }}</td>
+                      <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg></td>
+                    </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </div>
+              <footer class="cw-table-footer">
+                <p class="cw-table-summary">Showing {{ table.pagination.start_index }}–{{ table.pagination.end_index }} of {{ table.pagination.total_items }}</p>
+                {% if table.pagination.total_pages > 1 %}
+                <nav class="cw-pagination-bar" aria-label="Organizations pages">
+                  {% if table.pagination.has_previous %}
+                  <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="{{ table.pagination.previous_url }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>Previous</span></a>
+                  {% else %}
+                  <span class="cw-button cw-button--outline cw-button--small cw-button--pill" aria-disabled="true"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>Previous</span></span>
+                  {% endif %}
+                  <span class="cw-pagination-status">Page {{ table.pagination.page }} of {{ table.pagination.total_pages }}</span>
+                  {% if table.pagination.has_next %}
+                  <a class="cw-button cw-button--outline cw-button--small cw-button--pill" href="{{ table.pagination.next_url }}"><span>Next</span><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg></a>
+                  {% else %}
+                  <span class="cw-button cw-button--outline cw-button--small cw-button--pill" aria-disabled="true"><span>Next</span><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg></span>
+                  {% endif %}
+                </nav>
+                {% endif %}
+              </footer>
+              {% endif %}
+            </section>
+            <section class="cw-section" aria-labelledby="defaults-heading">
+              <header class="cw-section-header"><div><h2 id="defaults-heading" class="cw-section-title">Fallback quota defaults (organizations without an active plan or custom override)</h2><p class="cw-section-description">Total concurrent (across all active sandboxes). Organizations on an active billing plan derive their default caps from their plan (Pay as you go, Pro, Max, Ultra); an organization on the Unlimited rate card has no limits, and a custom organization override always wins. These fallback defaults apply only when an organization has neither a custom override nor an active billing plan.</p></div></header>
+              <form class="cw-catalog-form" method="post" action="/admin/organizations/_actions/defaults/set" aria-labelledby="defaults-heading">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                <label class="cw-field"><span>Total concurrent sandboxes</span><input class="cw-input" type="number" name="sandboxes" min="-1" step="1" value="{{ defaults.sandboxes.value }}" required></label>
+                <label class="cw-field"><span>Total concurrent CPU (millicores)</span><input class="cw-input" type="number" name="cpu_millicores" min="-1" step="1" value="{{ defaults.cpu_millicores.value }}" required></label>
+                <label class="cw-field"><span>Total concurrent memory (MiB)</span><input class="cw-input" type="number" name="memory_mb" min="-1" step="1" value="{{ defaults.memory_mb.value }}" required></label>
+                <p class="cw-muted">Now {{ defaults.sandboxes.display }} sandboxes, {{ defaults.cpu_millicores.display }} and {{ defaults.memory_mb.display }}. Each limit is a positive number, or -1 for unlimited. Saving writes an audit entry.</p>
+                <div class="cw-form-action"><button class="cw-button" type="submit">Save defaults</button></div>
+              </form>
+            </section>
           </div>
         </div>
       </div></main>

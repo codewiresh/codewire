@@ -39,7 +39,7 @@ dl.cw-stat-grid { margin: 0; }
 .cw-admin-stat { min-width: 0; }
 .cw-admin-stat > span, .cw-admin-stat > strong, .cw-admin-stat > p { display: block; margin: 0; }
 .cw-admin-stat > span, .cw-admin-stat > p { color: var(--fg-tertiary); font-size: var(--text-small); }
-.cw-admin-stat > strong { margin: var(--space-2) 0 var(--space-0-5); font-family: var(--font-mono); font-size: var(--text-page); font-weight: var(--weight-medium); line-height: var(--leading-tight); }
+.cw-admin-stat > strong { margin: var(--space-2) 0 var(--space-0-5); font-family: var(--font-mono); font-size: var(--text-page); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; line-height: var(--leading-tight); }
 .cw-admin-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); }
 .cw-admin-heading p { max-width: var(--measure); margin: var(--space-1-5) 0 0; color: var(--fg-secondary); font-size: var(--text-body); }
 .cw-filter-form { display: flex; align-items: end; gap: var(--space-3); }
@@ -132,16 +132,31 @@ dl.cw-stat-grid { margin: 0; }
 .cw-organization-toggle { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
 .cw-organization-toggle > p { min-width: 0; margin: 0; }
 
+/* Admin organizations table cells: scannable single-row layout with tabular counts. */
+.cw-admin-org-cell { display: grid; gap: var(--space-0-5); min-width: 0; }
+.cw-admin-org-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-weight: var(--weight-medium); }
+.cw-admin-org-title a { text-decoration: none; }
+.cw-admin-org-title a:hover { text-decoration: underline; text-underline-offset: 0.2em; }
+.cw-admin-org-slug { color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-small); }
+.cw-admin-plan-cell { display: grid; gap: var(--space-0-5); }
+.cw-admin-plan-name { color: var(--fg-primary); font-weight: var(--weight-medium); }
+.cw-admin-running-active { color: var(--fg-heading); font-weight: var(--weight-medium); }
+.cw-admin-sandbox-sub { display: block; color: var(--fg-tertiary); font-size: var(--text-small); }
+
 /* Account access requests. */
 .cw-access-table td > strong, .cw-access-email { display: block; }
-.cw-access-table td > time { white-space: nowrap; }
+.cw-access-table td > time { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cw-access-email { color: var(--fg-tertiary); font-size: var(--text-small); }
-.cw-access-reason { max-width: var(--prose-narrow); margin: 0; overflow-wrap: break-word; }
+.cw-access-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1-5); margin-top: var(--space-1-5); }
+.cw-access-status-stack { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-1); }
+.cw-access-status-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.cw-access-actions-row { display: inline-flex; align-items: center; justify-content: flex-end; gap: var(--space-1-5); }
+.cw-access-reason { max-width: var(--prose-narrow); margin: var(--space-1) 0 0; color: var(--fg-secondary); font-size: var(--text-small); overflow-wrap: break-word; }
 .cw-access-action { margin: 0; }
 .cw-access-resend { margin: var(--space-2) 0 0; }
 .cw-access-suspend { margin-block-start: var(--space-2); }
 /* The GitHub and Google identities that sign in to an account (#4062). */
-.cw-access-identities { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.cw-access-identities { display: grid; gap: var(--space-1); margin: var(--space-1-5) 0 0; padding: 0; list-style: none; }
 
 /* Admin rate limits: inline override editor and compact numeric inputs (#7540). */
 .cw-rate-limit-inline { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }

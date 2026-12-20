@@ -45,6 +45,7 @@ pub(super) mod organization_delete;
 pub(super) mod organization_features;
 pub(super) mod pricing;
 pub(super) mod rate_limits;
+pub(crate) mod table_query;
 
 const ADMIN_PATH: &str = "/admin/";
 const ACCOUNTS_PATH: &str = "/admin/accounts/";
@@ -53,7 +54,7 @@ const BILLING_PATH: &str = "/admin/billing/";
 const ORGANIZATIONS_PATH: &str = "/admin/organizations/";
 
 #[derive(Debug, Default, Deserialize)]
-pub(super) struct AdminQuery {
+pub(crate) struct AdminQuery {
     #[serde(default)]
     pub(super) org: String,
     #[serde(default)]
@@ -68,8 +69,24 @@ pub(super) struct AdminQuery {
     #[serde(default)]
     deleted: String,
     /// On Accounts, optional activation queue filter (`all`, `waiting`, `ready`).
+    /// On Organizations, optional filter (`all`, `active`, `running`, `confidential`).
     #[serde(default)]
     pub(super) filter: String,
+    /// Search query on Admin list pages (Organizations, Accounts).
+    #[serde(default)]
+    pub(super) q: String,
+    /// Sort column on Admin list pages.
+    #[serde(default)]
+    pub(super) sort: String,
+    /// Sort direction (`asc` or `desc`) on Admin list pages.
+    #[serde(default)]
+    pub(super) dir: String,
+    /// 1-indexed page number on Admin list pages.
+    #[serde(default)]
+    pub(super) page: usize,
+    /// Page size (`10`, `25`, `50`, `100`) on Admin list pages.
+    #[serde(default)]
+    pub(super) per_page: usize,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -457,7 +474,7 @@ pub(super) async fn organizations(
         Ok(context) => context,
         Err(response) => return response,
     };
-    let organizations = match admin_connect::organizations(&state, cookie.clone()).await {
+    let mut organizations = match admin_connect::organizations(&state, cookie.clone()).await {
         Ok(organizations) => organizations,
         Err(error) => return admin_connect_error(error, &continuation, &headers),
     };
@@ -468,10 +485,12 @@ pub(super) async fn organizations(
     let token = page_csrf_token(&headers);
     let message = organization_delete::deletion_started_message(&query, &organizations)
         .unwrap_or_else(|| defaults_message(&query.message).to_owned());
+    let table = build_organizations_table(&mut organizations.rows, &query);
     with_csrf_cookie(
         render_page(AdminOrganizationsTemplate {
             view: &dashboard,
             organizations: &organizations,
+            table: &table,
             defaults: &defaults,
             csrf_token: &token,
             message: &message,
@@ -479,6 +498,160 @@ pub(super) async fn organizations(
         }),
         csrf_cookie(&state.public_origin, &token),
     )
+}
+
+pub(crate) fn build_organizations_table(
+    rows: &mut Vec<admin_connect::AdminOrganizationRow>,
+    query: &AdminQuery,
+) -> crate::templates::AdminOrganizationsTableView {
+    use table_query::{
+        ListUrlBuilder, SortDir, contains_icase, normalize_per_page, normalize_search,
+    };
+
+    let q = normalize_search(&query.q);
+    let q_lower = q.to_ascii_lowercase();
+    let filter = match query.filter.trim().to_ascii_lowercase().as_str() {
+        "active" => "active",
+        "running" => "running",
+        "confidential" => "confidential",
+        _ => "all",
+    };
+    let sort = match query.sort.trim().to_ascii_lowercase().as_str() {
+        "name" => "name",
+        "plan" => "plan",
+        "running" => "running",
+        "sandboxes" => "sandboxes",
+        "last_sandbox" => "last_sandbox",
+        "created" => "created",
+        _ => "created",
+    };
+    let default_dir = match sort {
+        "name" | "plan" => SortDir::Asc,
+        _ => SortDir::Desc,
+    };
+    let dir = SortDir::parse(&query.dir, default_dir);
+    let per_page = normalize_per_page(query.per_page);
+
+    let total_all = rows.len();
+    // Search first so filter pill counts reflect the current search, or compute
+    // global counts before filtering by tab. Using global counts on the filter
+    // pills matches Accounts and makes switching tabs predictable.
+    let active_count = rows.iter().filter(|row| row.is_active_billing()).count();
+    let running_count = rows
+        .iter()
+        .filter(|row| row.running_sandboxes() > 0)
+        .count();
+    let confidential_count = rows
+        .iter()
+        .filter(|row| row.confidential_environments == Some(true))
+        .count();
+
+    rows.retain(|row| {
+        let matches_filter = match filter {
+            "active" => row.is_active_billing(),
+            "running" => row.running_sandboxes() > 0,
+            "confidential" => row.confidential_environments == Some(true),
+            _ => true,
+        };
+        if !matches_filter {
+            return false;
+        }
+        contains_icase(&row.name, &q_lower)
+            || contains_icase(&row.slug, &q_lower)
+            || contains_icase(&row.billing_plan_label(), &q_lower)
+            || contains_icase(row.billing_status_label(), &q_lower)
+    });
+
+    rows.sort_by(|a, b| {
+        let ord = match sort {
+            "name" => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.slug.cmp(&b.slug)),
+            "plan" => a
+                .billing_plan_label()
+                .to_ascii_lowercase()
+                .cmp(&b.billing_plan_label().to_ascii_lowercase())
+                .then_with(|| a.billing_status_label().cmp(b.billing_status_label()))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                }),
+            "running" => a
+                .running_sandboxes()
+                .cmp(&b.running_sandboxes())
+                .then_with(|| a.total_sandboxes().cmp(&b.total_sandboxes()))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                }),
+            "sandboxes" => a
+                .total_sandboxes()
+                .cmp(&b.total_sandboxes())
+                .then_with(|| a.running_sandboxes().cmp(&b.running_sandboxes()))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                }),
+            "last_sandbox" => a
+                .last_sandbox_timestamp()
+                .cmp(&b.last_sandbox_timestamp())
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                }),
+            _ => a.created_timestamp.cmp(&b.created_timestamp).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            }),
+        };
+        match dir {
+            SortDir::Asc => ord,
+            SortDir::Desc => ord.reverse(),
+        }
+    });
+
+    let builder = ListUrlBuilder {
+        base_path: ORGANIZATIONS_PATH,
+        q: &q,
+        filter,
+        sort,
+        dir,
+        per_page,
+        default_sort: "created",
+        default_dir: SortDir::Desc,
+    };
+    let pagination = builder.paginate(rows, query.page, total_all);
+    let has_active_filters = !q.is_empty() || filter != "all";
+
+    crate::templates::AdminOrganizationsTableView {
+        q: q.clone(),
+        filter,
+        sort,
+        dir: dir.as_str(),
+        has_active_filters,
+        clear_search_url: builder.clear_search_url(),
+        clear_all_url: builder.clear_all_url(),
+        filters: vec![
+            builder.filter_tab("all", "All", total_all),
+            builder.filter_tab("active", "Active", active_count),
+            builder.filter_tab("running", "Running", running_count),
+            builder.filter_tab("confidential", "Confidential", confidential_count),
+        ],
+        sort_name: builder.sort_header("name", SortDir::Asc),
+        sort_plan: builder.sort_header("plan", SortDir::Asc),
+        sort_running: builder.sort_header("running", SortDir::Desc),
+        sort_sandboxes: builder.sort_header("sandboxes", SortDir::Desc),
+        sort_last_sandbox: builder.sort_header("last_sandbox", SortDir::Desc),
+        sort_created: builder.sort_header("created", SortDir::Desc),
+        pagination,
+    }
 }
 
 pub(super) async fn set_default_quota(
@@ -1420,6 +1593,76 @@ mod tests {
         assert_eq!(admin_message("plan-created"), "Billing plan created.");
         assert_eq!(admin_message("<script>"), "");
         assert_eq!(admin_error("raw-upstream-detail"), "");
+    }
+
+    #[test]
+    fn organizations_table_filters_sorts_and_paginates() {
+        use crate::admin_connect::AdminOrganizationRow;
+        use crate::admin_sandbox_counts::{OrganizationSandboxes, SandboxCountsView};
+
+        let mk = |name: &str,
+                  slug: &str,
+                  plan: &str,
+                  status: &str,
+                  running: i64,
+                  created_ts: i64,
+                  confidential: bool| AdminOrganizationRow {
+            name: name.into(),
+            slug: slug.into(),
+            billing_plan: plan.into(),
+            billing_status: status.into(),
+            created: "Nov 1, 2026".into(),
+            created_timestamp: created_ts,
+            url: format!("/admin/organizations/{slug}/"),
+            confidential_environments: Some(confidential),
+            sandboxes: Some(OrganizationSandboxes {
+                counts: SandboxCountsView {
+                    created: running + 2,
+                    running,
+                    stopped: 2,
+                    failed: 0,
+                    deleted: 0,
+                },
+                last_created: "Nov 2, 2026".into(),
+                last_created_timestamp: created_ts + 100,
+            }),
+        };
+
+        let mut rows = vec![
+            mk("Zeta Corp", "zeta", "pro", "active", 2, 100, false),
+            mk("Alpha Labs", "alpha", "ultra", "active", 9, 300, true),
+            mk("Beta Works", "beta", "none", "none", 0, 200, false),
+        ];
+        let table = build_organizations_table(
+            &mut rows,
+            &AdminQuery {
+                sort: "name".into(),
+                dir: "asc".into(),
+                ..Default::default()
+            },
+        );
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["Alpha Labs", "Beta Works", "Zeta Corp"]);
+        assert_eq!(table.sort_name.aria_sort, "ascending");
+
+        let mut filtered_rows = vec![
+            mk("Zeta Corp", "zeta", "pro", "active", 2, 100, false),
+            mk("Alpha Labs", "alpha", "ultra", "active", 9, 300, true),
+            mk("Beta Works", "beta", "none", "none", 0, 200, false),
+        ];
+        let filtered = build_organizations_table(
+            &mut filtered_rows,
+            &AdminQuery {
+                filter: "confidential".into(),
+                q: "alpha".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(filtered_rows.len(), 1);
+        assert_eq!(filtered_rows[0].slug, "alpha");
+        assert!(filtered.has_active_filters);
+        assert_eq!(filtered.pagination.total_items, 1);
+        assert_eq!(filtered.pagination.total_all, 3);
     }
 
     #[test]

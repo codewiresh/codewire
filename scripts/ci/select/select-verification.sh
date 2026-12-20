@@ -1777,6 +1777,7 @@ if [ "$event_selected" = false ]; then
       apps/dashboard/e2e/ssr-dashboard.account-home.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.admin-pricing.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.admin-rate-limits.ssr.ts|\
+      apps/dashboard/e2e/ssr-dashboard.admin-tables.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.anchor-lines.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.billing-banner.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.billing-cards.ssr.ts|\

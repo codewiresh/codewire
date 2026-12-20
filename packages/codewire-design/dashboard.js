@@ -6207,6 +6207,7 @@ if (app) {
       trigger instanceof HTMLAnchorElement
       && !trigger.target
       && !trigger.hasAttribute("download")
+      && !trigger.closest('[data-admin-table="client"]')
       && isSettingsRoute(trigger.href)
     ) {
       const quickSearch = trigger.closest("dialog[data-quick-search]");
