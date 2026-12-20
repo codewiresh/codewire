@@ -106,6 +106,9 @@ struct ErrorBody {
 impl IntoResponse for WorkerError {
     fn into_response(self) -> Response {
         let status = self.status_code();
+        if status.is_server_error() {
+            tracing::error!(status = %status, error = %self, "cw-metal-worker request failed");
+        }
         let body = axum::Json(ErrorBody {
             error: self.to_string(),
         });

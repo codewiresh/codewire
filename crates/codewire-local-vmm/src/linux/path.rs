@@ -689,7 +689,7 @@ fn directory_mode_and_uid_admitted(
     if uid == current && (perm == expected_mode || (expected_mode == 0o700 && perm == 0o500)) {
         return true;
     }
-    let root_owned = current != 0 && (uid == 0 || uid == overflow);
+    let root_owned = uid == 0 || (current != 0 && uid == overflow);
     expected_mode == 0o700 && root_owned && perm == 0o555
 }
 
@@ -733,9 +733,27 @@ fn regular_file_mode_and_uid_admitted(
         return false;
     }
     if uid == current {
-        return mode & 0o022 == 0
+        if mode & 0o022 == 0
             && (!require_executable || mode & 0o100 != 0)
-            && exact_permissions.is_none_or(|permissions| mode & 0o777 == permissions);
+            && exact_permissions.is_none_or(|permissions| mode & 0o777 == permissions)
+        {
+            return true;
+        }
+        // Immutable root-sealed baked-catalog files (0444/0555) opened read-only
+        // by a root-running supervisor (e.g. cw-metal-worker) follow the same
+        // read-only contract as non-root readers below.
+        if uid != 0 || writable || mode & 0o222 != 0 {
+            return false;
+        }
+        if require_executable && mode & 0o111 != 0o111 {
+            return false;
+        }
+        return match exact_permissions {
+            Some(0o500) => mode & 0o777 == 0o555,
+            Some(0o400) => mode & 0o777 == 0o444,
+            Some(permissions) => mode & 0o777 == permissions,
+            None => true,
+        };
     }
     let root_owned = current != 0 && (uid == 0 || uid == overflow);
     if writable || !root_owned || mode & 0o222 != 0 {
@@ -1129,9 +1147,60 @@ mod tests {
         assert!(!directory_mode_and_uid_admitted(
             true, 2000, 0o555, 1000, 65534, 0o700
         ));
-        // When running as root (0), overflowuid (65534) is not admitted.
+        // When running as root (0), overflowuid (65534) is not admitted, while
+        // root-owned immutable 0555 directories (baked read-only catalog) are
+        // admitted and writable 0755/0777 directories remain refused.
         assert!(!directory_mode_and_uid_admitted(
             true, 65534, 0o555, 0, 65534, 0o700
+        ));
+        assert!(directory_mode_and_uid_admitted(
+            true, 0, 0o555, 0, 65534, 0o700
+        ));
+        assert!(!directory_mode_and_uid_admitted(
+            true, 0, 0o755, 0, 65534, 0o700
+        ));
+        assert!(!directory_mode_and_uid_admitted(
+            true, 0, 0o777, 0, 65534, 0o700
+        ));
+        // Root-running supervisor opening root-owned immutable 0444/0555 files read-only.
+        assert!(regular_file_mode_and_uid_admitted(
+            true,
+            0,
+            0o100444,
+            1,
+            16,
+            0,
+            65534,
+            false,
+            Some(16),
+            false,
+            Some(0o400)
+        ));
+        assert!(regular_file_mode_and_uid_admitted(
+            true,
+            0,
+            0o100555,
+            1,
+            16,
+            0,
+            65534,
+            false,
+            Some(16),
+            true,
+            Some(0o500)
+        ));
+        assert!(!regular_file_mode_and_uid_admitted(
+            true,
+            0,
+            0o100444,
+            1,
+            16,
+            0,
+            65534,
+            true,
+            Some(16),
+            false,
+            Some(0o400)
         ));
 
         // 0444 data and 0555 executable files owned by 0 or 65534 are admitted read-only.
