@@ -29,6 +29,7 @@ jobs:
       matrix:
         target:
           - cli_arguments
+          - ext4_scrub_tool_output
           - disco_message
           - netstack_dns_question
           - netstack_ipv4_tcp

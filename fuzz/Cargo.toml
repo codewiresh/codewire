@@ -18,6 +18,7 @@ cargo-fuzz = true
 codewire-cli = { path = "../crates/codewire-cli", features = ["fuzzing"] }
 codewire-netstack = { path = "../crates/codewire-netstack" }
 codewire-tailnet = { path = "../crates/codewire-tailnet" }
+codewire-ext4-scrub = { path = "../crates/codewire-ext4-scrub", features = ["fuzzing"] }
 libfuzzer-sys = "=0.4.13"
 
 [[bin]]
@@ -51,6 +52,13 @@ bench = false
 [[bin]]
 name = "netstack_dns_question"
 path = "fuzz_targets/netstack_dns_question.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ext4_scrub_tool_output"
+path = "fuzz_targets/ext4_scrub_tool_output.rs"
 test = false
 doc = false
 bench = false

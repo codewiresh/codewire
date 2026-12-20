@@ -173,3 +173,76 @@ fn the_block_size_is_one_ext4_has() {
     assert!(block_size(b"Block size: x\n").is_err());
     assert!(block_size(b"Block count: 10\n").is_err());
 }
+
+/// Both readers of `Block count:` take the same line, so a range they admit
+/// is inside the count the punch is bounded by. Found by
+/// `fuzz/fuzz_targets/ext4_scrub_tool_output.rs`.
+#[test]
+fn free_ranges_and_block_count_read_the_same_header() {
+    let output = b"Block count:2\nBlock count:9\nGroup : (Blocks \n  Free blocks:6\n";
+    assert_eq!(block_count(output).unwrap(), 2);
+    // `6` lies inside the second count and past the first: the first decides,
+    // exactly as it bounds the punch.
+    assert!(matches!(
+        free_ranges(output),
+        Err(Error::Unreadable("dumpe2fs"))
+    ));
+    let output = b"Block count:2\nBlock count:9\nGroup : (Blocks \n  Free blocks:1\n";
+    assert_eq!(free_ranges(output).unwrap(), [(1, 1)]);
+}
+
+/// A group number past the inode count is unreadable, not a bound that wraps
+/// (`group * per_group` overflows for a crafted filesystem). Found by
+/// `fuzz/fuzz_targets/ext4_scrub_tool_output.rs`.
+#[test]
+fn a_group_number_past_the_inode_count_is_unreadable() {
+    let output = b"Inode count: 18446744073709551615\nInodes per group: 18446744073709551615\n\
+First inode: 11\nGroup 18446744073709551614: (Blocks 0-1)\n  Free inodes: 1\n";
+    assert!(matches!(
+        used_inodes(output),
+        Err(Error::Unreadable("dumpe2fs"))
+    ));
+    // A group inside the count still parses, and the tail past a full
+    // group's range does not overflow.
+    let output = b"Inode count: 32\nInodes per group: 16\nFirst inode: 11\n\
+Group 0: (Blocks 0-32767)\n  Free inodes: 11-16\nGroup 1: (Blocks 32768-65535)\n  Free inodes: 17-32\n";
+    assert_eq!(used_inodes(output).unwrap(), Vec::<u64>::new());
+}
+
+#[test]
+fn used_inodes_refuses_u64_max_count_and_repeated_group_overflow() {
+    // `Inode count == u64::MAX` would overflow `end` and `high + 1`.
+    let max_single_group = b"Inode count: 18446744073709551615\n\
+Inodes per group: 18446744073709551615\nFirst inode: 18446744073709551615\n\
+Group 0: (Blocks 0-1)\n  Free inodes: 1-18446744073709551615\n";
+    assert!(matches!(
+        used_inodes(max_single_group),
+        Err(Error::Unreadable("dumpe2fs"))
+    ));
+
+    let max_unit_groups = b"Inode count: 18446744073709551615\n\
+Inodes per group: 1\nFirst inode: 18446744073709551615\n\
+Group 18446744073709551614: (Blocks 0-1)\n  Free inodes: 18446744073709551615\n";
+    assert!(matches!(
+        used_inodes(max_unit_groups),
+        Err(Error::Unreadable("dumpe2fs"))
+    ));
+
+    // `u64::MAX - 1` is the largest valid count; neither `end` nor `high + 1`
+    // nor the trailing range past `free` overflows.
+    let near_max = b"Inode count: 18446744073709551614\n\
+Inodes per group: 18446744073709551614\nFirst inode: 18446744073709551614\n\
+Group 0: (Blocks 0-1)\n  Free inodes: 1-18446744073709551614\n";
+    assert_eq!(used_inodes(near_max).unwrap(), Vec::<u64>::new());
+
+    // Repeated group headers must be refused rather than overflowing
+    // `reports * per_group`.
+    let repeated_groups = b"Inode count: 9223372036854775808\n\
+Inodes per group: 9223372036854775808\nFirst inode: 9223372036854775808\n\
+Group 0: (Blocks 0-1)\n  Free inodes: 1-9223372036854775808\n\
+Group 0: (Blocks 0-1)\n  Free inodes: 1-9223372036854775808\n";
+    assert!(matches!(
+        used_inodes(repeated_groups),
+        Err(Error::Unreadable("dumpe2fs"))
+    ));
+}

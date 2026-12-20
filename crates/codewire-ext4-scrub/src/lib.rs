@@ -37,6 +37,9 @@ use std::time::Duration;
 pub use block::{WipeReport, wipe_unreadable_blocks};
 pub use ranges::{FileExtent, parse_extent};
 
+#[cfg(feature = "fuzzing")]
+pub use ranges::{block_count, block_size, free_ranges, used_inodes};
+
 /// How long one e2fsprogs run may take.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(300);
 /// The most a tool may write to stdout or stderr.

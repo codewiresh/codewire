@@ -23,17 +23,22 @@ pub fn preprocess_arguments(arguments: Vec<OsString>) {
             .expect("preprocessed arguments remain valid for preprocessing");
         assert_eq!(repeated, arguments, "argument preprocessing is idempotent");
 
+        let inserted = |separator: &str, arguments: &[OsString]| {
+            arguments.iter().enumerate().any(|(at, argument)| {
+                argument.as_os_str() == separator
+                    && arguments[..at] == original[..at]
+                    && arguments[at + 1..] == original[at..]
+            })
+        };
         match arguments.len().checked_sub(original.len()) {
             Some(0) => assert_eq!(arguments, original, "preprocessing preserves arguments"),
             Some(1) => assert!(
-                arguments.iter().enumerate().any(|(at, argument)| {
-                    argument.as_os_str() == "--"
-                        && arguments[..at] == original[..at]
-                        && arguments[at + 1..] == original[at..]
-                }),
-                "preprocessing only inserts a command separator"
+                // `cw run COMMAND` gains `--`; `cw exec NAME -- COMMAND` names
+                // the environment with `--in` instead (#4701).
+                inserted("--", &arguments) || inserted("--in", &arguments),
+                "preprocessing only inserts a command separator or names the environment"
             ),
-            _ => panic!("preprocessing changes arguments only by inserting one separator"),
+            _ => panic!("preprocessing changes arguments only by inserting one word"),
         }
     });
 }

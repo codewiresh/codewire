@@ -7,6 +7,10 @@ authors.workspace = true
 license = "AGPL-3.0-only"
 description = "Clearing every block of an ext4 disk its guest cannot read through the filesystem."
 
+[features]
+# Exposes the e2fsprogs-output parsers for `fuzz/`; builds nothing else.
+fuzzing = []
+
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
 thiserror = { workspace = true }

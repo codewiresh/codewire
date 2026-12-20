@@ -15,17 +15,17 @@ const VERITY_METADATA_ALIGNMENT: u64 = 64 * 1024;
 /// The free block ranges `dumpe2fs` reports, merged where adjacent:
 /// every group must report its free blocks, and every range must lie in
 /// the filesystem.
-pub(crate) fn free_ranges(output: &[u8]) -> Result<Vec<(u64, u64)>, Error> {
+pub fn free_ranges(output: &[u8]) -> Result<Vec<(u64, u64)>, Error> {
     let unreadable = || Error::Unreadable("dumpe2fs");
     let text = std::str::from_utf8(output).map_err(|_| unreadable())?;
-    let mut block_count = None;
+    // The same header `block_count` reads: the first `Block count:` line,
+    // whichever the group reports follow.
+    let block_count = block_count(output)?;
     let mut groups = 0_u64;
     let mut reports = 0_u64;
     let mut ranges = Vec::new();
     for line in text.lines() {
-        if let Some(count) = line.strip_prefix("Block count:") {
-            block_count = Some(count.trim().parse::<u64>().map_err(|_| unreadable())?);
-        } else if line.starts_with("Group ") && line.contains(": (Blocks ") {
+        if line.starts_with("Group ") && line.contains(": (Blocks ") {
             groups += 1;
         } else if let Some(list) = line.strip_prefix("  Free blocks:") {
             reports += 1;
@@ -47,7 +47,6 @@ pub(crate) fn free_ranges(output: &[u8]) -> Result<Vec<(u64, u64)>, Error> {
             }
         }
     }
-    let block_count = block_count.ok_or_else(unreadable)?;
     if groups == 0 || groups != reports || ranges.iter().any(|(_, last)| *last >= block_count) {
         return Err(unreadable());
     }
@@ -68,7 +67,7 @@ pub(crate) fn merge_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     merged
 }
 
-pub(crate) fn block_count(output: &[u8]) -> Result<u64, Error> {
+pub fn block_count(output: &[u8]) -> Result<u64, Error> {
     String::from_utf8_lossy(output)
         .lines()
         .find_map(|line| line.strip_prefix("Block count:"))
@@ -77,7 +76,7 @@ pub(crate) fn block_count(output: &[u8]) -> Result<u64, Error> {
 }
 
 /// The filesystem's block size, one of ext4's: 1, 2, 4 or 64 KiB.
-pub(crate) fn block_size(output: &[u8]) -> Result<u64, Error> {
+pub fn block_size(output: &[u8]) -> Result<u64, Error> {
     String::from_utf8_lossy(output)
         .lines()
         .find_map(|line| line.strip_prefix("Block size:"))
@@ -88,7 +87,7 @@ pub(crate) fn block_size(output: &[u8]) -> Result<u64, Error> {
 
 /// Every inode `dumpe2fs` reports in use from the first ordinary one:
 /// each group's inodes but its free ones.
-pub(crate) fn used_inodes(output: &[u8]) -> Result<Vec<u64>, Error> {
+pub fn used_inodes(output: &[u8]) -> Result<Vec<u64>, Error> {
     let unreadable = || Error::Unreadable("dumpe2fs");
     let text = std::str::from_utf8(output).map_err(|_| unreadable())?;
     let header = |name: &str| {
@@ -100,7 +99,16 @@ pub(crate) fn used_inodes(output: &[u8]) -> Result<Vec<u64>, Error> {
         .filter(|count| *count > 0)
         .ok_or_else(unreadable)?;
     let first = header("First inode:").ok_or_else(unreadable)?;
-    let count = header("Inode count:").ok_or_else(unreadable)?;
+    let count = header("Inode count:")
+        .filter(|count| *count < u64::MAX)
+        .ok_or_else(unreadable)?;
+    // A group number names a block of `per_group` inodes below `count`, and
+    // `count < u64::MAX` leaves room for `high + 1` at the end of the last
+    // group. Refusing groups at or past `count / per_group` and capping
+    // reports at `groups` keeps every product and sum below inside `u64`; a
+    // crafted filesystem steers what dumpe2fs prints, and a wrapped bound
+    // would select the wrong inodes to stat rather than refuse the output.
+    let groups = count / per_group;
     let mut group = None;
     let mut used = Vec::new();
     let mut reports = 0_u64;
@@ -112,13 +120,17 @@ pub(crate) fn used_inodes(output: &[u8]) -> Result<Vec<u64>, Error> {
                 rest.split(':')
                     .next()
                     .and_then(|number| number.trim().parse::<u64>().ok())
+                    .filter(|number| *number < groups)
                     .ok_or_else(unreadable)?,
             );
         } else if let Some(list) = line.strip_prefix("  Free inodes:") {
             let group = group.take().ok_or_else(unreadable)?;
+            if reports >= groups {
+                return Err(unreadable());
+            }
             reports += 1;
             let start = group * per_group + 1;
-            let end = start + per_group - 1;
+            let end = start + (per_group - 1);
             let mut free = Vec::new();
             for item in list
                 .split(',')
@@ -135,13 +147,14 @@ pub(crate) fn used_inodes(output: &[u8]) -> Result<Vec<u64>, Error> {
             }
             free.sort_unstable();
             let mut next = start;
-            for (low, high) in free.into_iter().chain([(end + 1, end + 1)]) {
+            for (low, high) in free {
                 used.extend((next..low).filter(|inode| *inode >= first));
                 next = next.max(high + 1);
             }
+            used.extend((next..=end).filter(|inode| *inode >= first));
         }
     }
-    if reports == 0 || reports * per_group != count {
+    if reports == 0 || reports.checked_mul(per_group) != Some(count) {
         return Err(unreadable());
     }
     Ok(used)
