@@ -24,6 +24,18 @@ pub fn credential_scope(member: &MemberFacts) -> Option<WorkspaceCredentialScope
     if !member.has_spec {
         return None;
     }
+    let is_metal_v2 = member.namespace.as_deref()
+        == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+        && member
+            .labels
+            .get(crate::sandbox::RUNTIME_PROFILE_LABEL)
+            .map(String::as_str)
+            == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2);
+    if is_metal_v2 {
+        // `metal-v2` VMs carry no Kubernetes Pod volumes or containers; they
+        // authenticate via worker-attested `cwmv2.daemon.*` Pod-scope tokens.
+        return Some(WorkspaceCredentialScope::Pod);
+    }
     let is_confidential = member
         .labels
         .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)

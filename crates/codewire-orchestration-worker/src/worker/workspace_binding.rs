@@ -782,7 +782,9 @@ async fn check_bindable_runtime(
     let pod_identity = observation.chain.member().clone();
     let sandbox_uid = observation.chain.runtime_uid().to_owned();
 
-    if env.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2 {
+    if env.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        || backend.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+    {
         let Some(member) = runtime
             .observe_member(&claim.placement, &pod_identity.name)
             .await?
