@@ -26,6 +26,8 @@ readonly -a JOURNEYS=(
 # default serial matrix so the full matrix never runs them twice.
 readonly -a ONLY_JOURNEYS=(
   dev-ux-walkthrough-core
+  dev-ux-walkthrough-pages
+  dev-ux-walkthrough-terminal
   dev-ux-walkthrough-lifecycle
   dev-application-all-scopes-part2
   dev-application-all-scopes-only
@@ -279,7 +281,7 @@ readiness_reason() {
     local-platform-mesh)
       local_platform_mesh_ready || { printf '%s' 'explicit normal CLI/local platform/Mesh inputs unavailable'; return 1; }
       ;;
-    dev-application-all-scopes|dev-ux-walkthrough-core|dev-ux-walkthrough-lifecycle|dev-application-all-scopes-part2|dev-application-all-scopes-only)
+    dev-application-all-scopes|dev-ux-walkthrough-core|dev-ux-walkthrough-pages|dev-ux-walkthrough-terminal|dev-ux-walkthrough-lifecycle|dev-application-all-scopes-part2|dev-application-all-scopes-only)
       dev_application_all_scopes_ready || {
         printf '%s' 'explicit normal CLI/Dev API inputs unavailable'; return 1;
       }
@@ -426,6 +428,32 @@ start_fixed_child() {
         "$ROOT/scripts/ci/verify/runtime-dev-smoke.sh" \
           --admin-oidc --cw-bin "$ACCEPTANCE_NORMAL_CW_BIN" \
           --only ux-walkthrough-core
+      ;;
+    dev-ux-walkthrough-pages)
+      start_isolated_child "${browser_auth_env[@]}" \
+        CODEWIRE_SERVER_URL="${CODEWIRE_SERVER_URL:-}" \
+        EXPECTED_CODEWIRE_DEV_SERVER_URL="${EXPECTED_CODEWIRE_DEV_SERVER_URL:-}" \
+        EXPECTED_CODEWIRE_ADMIN_EMAIL="${EXPECTED_CODEWIRE_ADMIN_EMAIL:-}" \
+        EXPECTED_CODEWIRE_ADMIN_USER_ID="${EXPECTED_CODEWIRE_ADMIN_USER_ID:-}" \
+        EXPECTED_CODEWIRE_ORGANIZATION_ID="${EXPECTED_CODEWIRE_ORGANIZATION_ID:-}" \
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
+        SMOKE_TMP_PARENT="${SMOKE_TMP_PARENT:-}" \
+        "$ROOT/scripts/ci/verify/runtime-dev-smoke.sh" \
+          --admin-oidc --cw-bin "$ACCEPTANCE_NORMAL_CW_BIN" \
+          --only ux-walkthrough-pages
+      ;;
+    dev-ux-walkthrough-terminal)
+      start_isolated_child "${browser_auth_env[@]}" \
+        CODEWIRE_SERVER_URL="${CODEWIRE_SERVER_URL:-}" \
+        EXPECTED_CODEWIRE_DEV_SERVER_URL="${EXPECTED_CODEWIRE_DEV_SERVER_URL:-}" \
+        EXPECTED_CODEWIRE_ADMIN_EMAIL="${EXPECTED_CODEWIRE_ADMIN_EMAIL:-}" \
+        EXPECTED_CODEWIRE_ADMIN_USER_ID="${EXPECTED_CODEWIRE_ADMIN_USER_ID:-}" \
+        EXPECTED_CODEWIRE_ORGANIZATION_ID="${EXPECTED_CODEWIRE_ORGANIZATION_ID:-}" \
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
+        SMOKE_TMP_PARENT="${SMOKE_TMP_PARENT:-}" \
+        "$ROOT/scripts/ci/verify/runtime-dev-smoke.sh" \
+          --admin-oidc --cw-bin "$ACCEPTANCE_NORMAL_CW_BIN" \
+          --only ux-walkthrough-terminal
       ;;
     dev-ux-walkthrough-lifecycle)
       start_isolated_child "${browser_auth_env[@]}" \

@@ -1283,7 +1283,7 @@ async function desktop(page: Page, detailPath: string, rows: Locator, send: (com
   }
 }
 
-export type DevUxWalkthroughSlice = "all" | "core" | "lifecycle";
+export type DevUxWalkthroughSlice = "all" | "core" | "pages" | "terminal" | "lifecycle";
 
 export async function runDevUxWalkthrough(page: Page, options: {
   slug: string; userId: string; orgId: string; owned: OwnedUxSandbox; deadline: number;
@@ -1306,7 +1306,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
     });
   });
   const socketsOf = (id: string | null) => terminalSockets.filter((socket) => socket.sessionId === id);
-  if (slice === "lifecycle") {
+  if (slice === "lifecycle" || slice === "terminal") {
     await page.setViewportSize({ width: 1440, height: 900 });
     await visit(page, `/${slug}/new/`);
   } else {
@@ -1331,6 +1331,9 @@ export async function runDevUxWalkthrough(page: Page, options: {
       await createForm(page, slug, userId, orgId, width);
     }
     await page.setViewportSize({ width: 1440, height: 900 });
+    if (slice === "pages") {
+      return;
+    }
   }
   let previewPattern = "";
   await stage("create-sandbox", async () => {
@@ -1955,7 +1958,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
     if (deletions.length && await retryHolds("setup-retry-delete", deletions)) passed("setup-retry-delete", started);
     await failing.close();
   };
-  if (slice !== "core") {
+  if (slice !== "core" && slice !== "terminal") {
     await desktop(page, detailPath, rows, send);
     await runLifecycleLiveState();
   }

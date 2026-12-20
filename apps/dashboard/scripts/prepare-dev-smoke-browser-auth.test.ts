@@ -433,6 +433,8 @@ test("UX is opt-in and refuses arbitrary argument values", async () => {
   expect(helper.parseOptions([...value.args, "--ux-walkthrough", "enabled"]).uxWalkthrough).toBe(true);
   expect(helper.parseOptions([...value.args, "--ux-walkthrough", "enabled"]).uxWalkthroughSlice).toBe("all");
   expect(helper.parseOptions([...value.args, "--ux-walkthrough", "core"]).uxWalkthroughSlice).toBe("core");
+  expect(helper.parseOptions([...value.args, "--ux-walkthrough", "pages"]).uxWalkthroughSlice).toBe("pages");
+  expect(helper.parseOptions([...value.args, "--ux-walkthrough", "terminal"]).uxWalkthroughSlice).toBe("terminal");
   expect(helper.parseOptions([...value.args, "--ux-walkthrough", "lifecycle"]).uxWalkthroughSlice).toBe("lifecycle");
   for (const extra of [["--ux-walkthrough", "false"], ["--ux-walkthrough"],
     ["--ux-walkthrough", "enabled", "--ux-walkthrough", "enabled"]]) {

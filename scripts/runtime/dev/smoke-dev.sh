@@ -525,7 +525,7 @@ while (($# > 0)); do
     --only)
       [[ $# -ge 2 ]] || die "--only requires a phase"
       case "$2" in
-        kube|exec|coco|docker|docker-store|doctor|ssh|tailnet-ssh|derp-ssh|websocket-ssh|host-key|ssh-burst|app-preview|resize-guest|application-secrets|application-secrets-all-scopes|application-secrets-all-scopes-lifecycle|application-secrets-all-scopes-only|ux-walkthrough-core|ux-walkthrough-lifecycle|provider-ssh)
+        kube|exec|coco|docker|docker-store|doctor|ssh|tailnet-ssh|derp-ssh|websocket-ssh|host-key|ssh-burst|app-preview|resize-guest|application-secrets|application-secrets-all-scopes|application-secrets-all-scopes-lifecycle|application-secrets-all-scopes-only|ux-walkthrough-core|ux-walkthrough-pages|ux-walkthrough-terminal|ux-walkthrough-lifecycle|provider-ssh)
           SMOKE_ONLY_PHASES+=("$2")
           ;;
         *)
@@ -1312,6 +1312,14 @@ ux_walkthrough_core_selected() {
   [[ "${#SMOKE_ONLY_PHASES[@]}" == 1 && "${SMOKE_ONLY_PHASES[0]}" == ux-walkthrough-core ]]
 }
 
+ux_walkthrough_pages_selected() {
+  [[ "${#SMOKE_ONLY_PHASES[@]}" == 1 && "${SMOKE_ONLY_PHASES[0]}" == ux-walkthrough-pages ]]
+}
+
+ux_walkthrough_terminal_selected() {
+  [[ "${#SMOKE_ONLY_PHASES[@]}" == 1 && "${SMOKE_ONLY_PHASES[0]}" == ux-walkthrough-terminal ]]
+}
+
 ux_walkthrough_lifecycle_selected() {
   [[ "${#SMOKE_ONLY_PHASES[@]}" == 1 && "${SMOKE_ONLY_PHASES[0]}" == ux-walkthrough-lifecycle ]]
 }
@@ -1351,7 +1359,7 @@ validate_application_secrets_options() {
 }
 
 validate_application_all_scopes_options() {
-  if ! application_all_scopes_selected && ! ux_walkthrough_core_selected && ! ux_walkthrough_lifecycle_selected; then
+  if ! application_all_scopes_selected && ! ux_walkthrough_core_selected && ! ux_walkthrough_pages_selected && ! ux_walkthrough_terminal_selected && ! ux_walkthrough_lifecycle_selected; then
     die 'application-secrets-all-scopes must be the sole selected phase'
   fi
   [[ "$SMOKE_AUTH_MODE" == admin-oidc && -z "$CODEWIRE_ADMIN_OAUTH_CONFIG_DIR" &&
@@ -1433,6 +1441,10 @@ prepare_dev_smoke_browser_login() {
   # Provider-SSH and other browser login consumers retain their existing scope.
   if ux_walkthrough_core_selected; then
     ux_args=(--ux-walkthrough core)
+  elif ux_walkthrough_pages_selected; then
+    ux_args=(--ux-walkthrough pages)
+  elif ux_walkthrough_terminal_selected; then
+    ux_args=(--ux-walkthrough terminal)
   elif ux_walkthrough_lifecycle_selected || application_all_scopes_lifecycle_selected; then
     ux_args=(--ux-walkthrough lifecycle)
   elif application_all_scopes_selected && ! application_all_scopes_only_selected; then
@@ -5711,14 +5723,14 @@ main() {
   if [[ -n "$DEV_SMOKE_BROWSER_AUTH_CREDENTIAL_FILE" ]]; then
     [[ ${#SMOKE_ONLY_PHASES[@]} == 1 ]] ||
       die 'browser automation supports only the all-scope or provider-SSH acceptance journey'
-    if ! application_all_scopes_selected && ! ux_walkthrough_core_selected && ! ux_walkthrough_lifecycle_selected && ! provider_ssh_selected; then
+    if ! application_all_scopes_selected && ! ux_walkthrough_core_selected && ! ux_walkthrough_pages_selected && ! ux_walkthrough_terminal_selected && ! ux_walkthrough_lifecycle_selected && ! provider_ssh_selected; then
       die 'browser automation supports only the all-scope or provider-SSH acceptance journey'
     fi
   fi
   require_uint SMOKE_CLEANUP_ATTEMPTS "$SMOKE_CLEANUP_ATTEMPTS"
   require_uint SMOKE_CLEANUP_RETRY_DELAY "$SMOKE_CLEANUP_RETRY_DELAY"
   ((SMOKE_CLEANUP_ATTEMPTS >= 1)) || die 'SMOKE_CLEANUP_ATTEMPTS must be at least 1'
-  if ux_walkthrough_core_selected || ux_walkthrough_lifecycle_selected; then
+  if ux_walkthrough_core_selected || ux_walkthrough_pages_selected || ux_walkthrough_terminal_selected || ux_walkthrough_lifecycle_selected; then
     SMOKE_SKIP_KUBE=1
     validate_application_all_scopes_options
     prepare_fresh_oauth_cli

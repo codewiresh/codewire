@@ -38,7 +38,7 @@ export const BROWSER_CONTRACT = Object.freeze({
   signOut: /^sign out of this browser$/i,
 });
 
-type UxWalkthroughSlice = "all" | "core" | "lifecycle";
+type UxWalkthroughSlice = "all" | "core" | "pages" | "terminal" | "lifecycle";
 
 type Options = {
   cwBin: string;
@@ -127,7 +127,7 @@ export function parseOptions(argv: string[]): Options {
   if (uxRaw !== undefined) {
     uxWalkthrough = true;
     if (uxRaw === "enabled") uxWalkthroughSlice = "all";
-    else if (uxRaw === "core" || uxRaw === "lifecycle") uxWalkthroughSlice = uxRaw;
+    else if (uxRaw === "core" || uxRaw === "pages" || uxRaw === "terminal" || uxRaw === "lifecycle") uxWalkthroughSlice = uxRaw;
     else fail("invalid-arguments");
   }
   if ([...accepted].some((key) => !values.has(key))) fail("invalid-arguments");
