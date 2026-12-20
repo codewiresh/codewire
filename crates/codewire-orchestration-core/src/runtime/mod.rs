@@ -250,19 +250,6 @@ pub trait RuntimePools: Send + Sync {
     /// `Sandbox` still references them. Run by one replica at a time.
     async fn drain_legacy_pools(&self, placement: &Placement) -> anyhow::Result<PoolPass>;
 
-    /// Whether the observed runtime was born of `pool` exactly as wanted: the
-    /// claim names the pool, the runtime is the pool's rendering, and the
-    /// incarnation booted from its revision. `Ok` only after a full
-    /// comparison finds no difference; anything unreadable, missing or
-    /// different is `Err` with where it differs. A placement without pools
-    /// can vouch for nothing and is always `Err`.
-    async fn pool_birth(
-        &self,
-        placement: &Placement,
-        pool: &WantedPool,
-        observation: &RuntimeObservation,
-    ) -> Result<(), String>;
-
     /// How many hosts at `placement` can run a confidential member now, or
     /// `None` when that can't be known (#4281). Orchestration bounds how many
     /// confidential activations run at once from it. A placement without

@@ -40,7 +40,7 @@ use crate::runtime::{
     ClaimRef, Placement, RuntimeDriver, RuntimeObservation, VerifiedChain, VolumeRef,
 };
 use crate::sandbox::client::{WorkspacePodIdentity, WorkspacePvc};
-use crate::sandbox::warm_pool::{LAUNCH_TYPE_LABEL, is_warm_pool_name};
+use crate::sandbox::warm_pool::is_warm_pool_name;
 use crate::start_metrics::{CreateMilestone, StartPath, StartProfile};
 
 /// Environments examined per pass.
@@ -713,19 +713,22 @@ const DENIED_VOLUME: &str = "workspace volume";
 const DENIED_SCOPE: &str = "credential scope";
 const DENIED_CAPTURE: &str = "bootstrap capture";
 const DENIED_ENVIRONMENT_ID: &str = "environment id is not a canonical UUID";
-/// Program #2238 C3: a pool-born Sandbox's first bind found a spec other than
-/// this environment's expected rendering.
+/// Legacy `SandboxWarmPool` adoption is retired (#7414); any unbound
+/// `cw-pool-*` claim is refused definitively.
 const DENIED_POOL_RENDERING: &str = "pool rendering";
 
-/// Whether this environment or any environment ever bound `sandbox_uid`.
-async fn sandbox_binding_history(
+/// Whether any binding, live or released, ever named this Sandbox for this
+/// environment. A Sandbox bound once has held tenant data.
+pub(crate) async fn sandbox_ever_bound(
     pool: &PgPool,
     environment_id: &str,
     sandbox_uid: &str,
-) -> anyhow::Result<(bool, bool)> {
-    Ok(sqlx::query_as(
-        "SELECT COALESCE(BOOL_OR(environment_id = $1), FALSE), COUNT(*) > 0
-           FROM sandbox_workspace_bindings WHERE sandbox_uid = $2",
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM sandbox_workspace_bindings
+             WHERE environment_id = $1 AND sandbox_uid = $2
+         )",
     )
     .bind(environment_id)
     .bind(sandbox_uid)
@@ -733,25 +736,11 @@ async fn sandbox_binding_history(
     .await?)
 }
 
-/// Whether any binding, live or released, ever named this Sandbox for this
-/// environment. A Sandbox bound once has held tenant data.
-#[cfg(test)]
-pub(crate) async fn sandbox_ever_bound(
-    pool: &PgPool,
-    environment_id: &str,
-    sandbox_uid: &str,
-) -> anyhow::Result<bool> {
-    Ok(sandbox_binding_history(pool, environment_id, sandbox_uid)
-        .await?
-        .0)
-}
-
 /// What one checked attempt would record, before the fenced write.
 struct CheckedBinding {
     record: BindingRecord,
     pod: WorkspacePodIdentity,
     pod_ip: String,
-    /// Warm only for the first bind of an adopted warm-pool member.
     path: StartPath,
 }
 
@@ -764,7 +753,6 @@ struct CheckedBinding {
 async fn check_bindable_runtime(
     runtime: &dyn RuntimeDriver,
     pool: &PgPool,
-    cfg: Option<&SandboxWorkerCfg>,
     env: &EnvironmentRow,
     backend: &BackendFacts,
     chain: &VerifiedChain,
@@ -854,21 +842,18 @@ async fn check_bindable_runtime(
     // (#3629); their results are judged in the order of the sections.
     let pool_born = is_warm_pool_name(&observation.pool);
     let volume = backend.volume(backend.workspace_pvc_uid.clone());
-    let (member, binding_history, pvc) = tokio::join!(
+    let (member, ever_bound, pvc) = tokio::join!(
         runtime.observe_member(&claim.placement, &pod_identity.name),
         async {
             if pool_born {
-                sandbox_binding_history(pool, &env.id, &sandbox_uid).await
+                sandbox_ever_bound(pool, &env.id, &sandbox_uid).await
             } else {
-                Ok((true, true))
+                Ok(true)
             }
         },
         runtime.workspace_volume(&claim.placement, &volume),
     );
-    let (ever_bound, bound_by_any) = match binding_history {
-        Ok(pair) => pair,
-        Err(error) => return Err(error),
-    };
+    let ever_bound = ever_bound?;
 
     // §5.2: re-read the Pod.
     let Some(member) = member? else {
@@ -882,16 +867,16 @@ async fn check_bindable_runtime(
     if !images_match(&observation.runtime, &member) {
         return refuse(BindRefused::Denied(DENIED_IMAGES), scope, true);
     }
-    // Program #2238 C3: the first bind of a pool-born Sandbox (its Claim
-    // selects a shared `cw-pool-` pool) requires it born of this
-    // environment's own pool ([`pool_born`]).
-    if pool_born
-        && !ever_bound
-        && let Err((reason, definitive)) =
-            pool_born::born_of_its_pool(runtime, cfg, env, &claim.placement, observation, &member)
-                .await
-    {
-        return refuse(BindRefused::Denied(reason), scope, definitive);
+    // Legacy SandboxWarmPool adoption is retired (#7414); fail closed on any
+    // unbound `cw-pool-*` claim while still allowing already-bound legacy
+    // claims to rebind during Phase 2 drain.
+    if pool_born && !ever_bound {
+        tracing::warn!(
+            env = %env.id,
+            pool = %observation.pool,
+            "refusing first bind of retired legacy SandboxWarmPool claim"
+        );
+        return refuse(BindRefused::Denied(DENIED_POOL_RENDERING), scope, true);
     }
     // §5.4: the workspace PVC, by UID. A resolution error may be an API
     // failure, so it refuses without deleting; the Pod mounting another claim
@@ -914,20 +899,7 @@ async fn check_bindable_runtime(
     let Some(captured) = captured else {
         return refuse(BindRefused::Denied(DENIED_CAPTURE), scope, true);
     };
-    // Review L2: an adopted member's launch-type label outlives its first
-    // bind; a restart of the same Sandbox is not a warm start.
-    let adopted = StartPath::from_launch_type(
-        observation
-            .runtime
-            .labels
-            .get(LAUNCH_TYPE_LABEL)
-            .map(String::as_str),
-    );
-    let path = if pool_born && adopted == StartPath::Warm && !bound_by_any {
-        StartPath::Warm
-    } else {
-        StartPath::Cold
-    };
+    let path = StartPath::Cold;
     let pod_ip = if member.ip.is_empty() {
         observation.member.ip.clone()
     } else {
@@ -1029,8 +1001,7 @@ async fn record_workspace_binding_with_notify(
     let pool = authority.pool();
     let facts = fast_bind::resolve_backend_facts(pool, env, backend, read.is_some()).await?;
     let placement = Placement::new(&facts.namespace);
-    let checked = match check_bindable_runtime(runtime, pool, cfg, env, &facts, chain, read).await?
-    {
+    let checked = match check_bindable_runtime(runtime, pool, env, &facts, chain, read).await? {
         Ok(checked) => checked,
         Err((reason, scope, definitive)) => {
             if definitive
@@ -1860,7 +1831,6 @@ pub(crate) mod fast_bind;
 #[cfg(test)]
 pub(crate) use fast_bind::bind_before_ready;
 pub(crate) use fast_bind::{FastBindContext, bind_before_ready_with};
-mod pool_born;
 mod wake;
 pub(crate) use checks::{
     credential_scope, environment_scope_capture, images_match, member_still_observed,

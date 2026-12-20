@@ -799,28 +799,6 @@ impl FakeKube {
     }
 }
 
-/// The pool a pool-born environment's member comes from, as the driver
-/// renders it.
-fn pool_rendering(
-    cfg: &SandboxWorkerCfg,
-    env: &EnvironmentRow,
-) -> Result<crate::sandbox::warm_pool::WarmPoolObjects> {
-    Ok(crate::runtime::kubernetes::warm_pools::render_pool(
-        &cfg.into(),
-        NAMESPACE,
-        &pool_born::pool_born_rendering(
-            cfg,
-            env,
-            &crate::egress::own_mode::SandboxMode {
-                name: String::new(),
-                broker: cfg.hosted_egress.enabled,
-            },
-        )?
-        .0,
-    )?
-    .objects)
-}
-
 fn observed(environment: &str, pod_uid: &str) -> crate::runtime::VerifiedChain {
     crate::runtime::VerifiedChain::for_test(
         &sandbox_uid(environment),
@@ -1927,103 +1905,17 @@ fn pool_cfg() -> SandboxWorkerCfg {
     }
 }
 
-async fn pool_shape(pool: &PgPool, environment: &str) -> Result<()> {
-    sqlx::query(
-        "UPDATE environments SET cpu_millicores = 1000, memory_mb = 4096, disk_gb = 10 \
-          WHERE id = $1",
-    )
-    .bind(environment)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// The converged chain of [`FakeKube::runtime`], made pool-born: the Claim
-/// selects the shared pool and the Sandbox is that pool's rendering (as the
-/// controller copies it, with the identity labels adoption adds); the Pod
-/// runs the rendered images, its workspace container booted from the pool
-/// revision.
-fn pool_born(
-    environment: &str,
-    pod_uid: &str,
-    objects: &crate::sandbox::warm_pool::WarmPoolObjects,
-    warm: bool,
-) -> FakeKube {
-    let rendering = &objects.template;
+/// A converged legacy `SandboxClaim` chain whose claim selects a retired
+/// `cw-pool-*` `SandboxWarmPool`.
+fn legacy_pool_born(environment: &str, pod_uid: &str) -> FakeKube {
     let fake = FakeKube::runtime(environment, pod_uid, WorkspaceCredentialScope::Pod);
     let name = format!("sandbox-{environment}");
     fake.update(
         &format!("{CLAIMS_API}/{NAMESPACE}/sandboxclaims/{name}"),
-        |claim| claim["spec"]["warmPoolRef"] = json!({ "name": objects.name }),
-    );
-    let images_of = |field: &str| -> Vec<(String, String)> {
-        rendering["spec"]["podTemplate"]["spec"][field]
-            .as_array()
-            .map(|containers| {
-                containers
-                    .iter()
-                    .map(|container| {
-                        (
-                            container["name"].as_str().unwrap().to_owned(),
-                            container["image"].as_str().unwrap().to_owned(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let images = images_of("containers");
-    // The Pod runs the rendering's init containers too (the Docker data init
-    // since #3611), and the bind checks their images like the containers'.
-    let init_images = images_of("initContainers");
-    fake.update(
-        &format!("{SANDBOXES_API}/{NAMESPACE}/sandboxes/{name}"),
-        |sandbox| {
-            let labels = sandbox["spec"]["podTemplate"]["metadata"]["labels"].clone();
-            // As the controller stores it: canonical quantities, no empty values.
-            sandbox["spec"] = crate::sandbox::warm_pool::controller_copy(rendering)["spec"].clone();
-            for (key, value) in labels.as_object().unwrap() {
-                sandbox["spec"]["podTemplate"]["metadata"]["labels"][key] = value.clone();
-            }
-            if warm {
-                sandbox["metadata"]["labels"] = json!({ "agents.x-k8s.io/launch-type": "warm" });
-            }
+        |claim| {
+            claim["spec"]["warmPoolRef"] = json!({ "name": "cw-pool-1000m-4096mi-10gi-0a1b2c3d" });
         },
     );
-    fake.update(&pod_path(environment), |pod| {
-        // A member's Pod is its Sandbox's template as the controller stored
-        // it, plus the workspace claim it mounts: the rendering's containers,
-        // security contexts, volumes and revision marker, exactly.
-        let mut spec = crate::sandbox::warm_pool::controller_copy(rendering)["spec"]["podTemplate"]
-            ["spec"]
-            .clone();
-        spec["volumes"].as_array_mut().unwrap().push(json!({
-            "name": "workspace",
-            "persistentVolumeClaim": { "claimName": format!("workspace-{name}") },
-        }));
-        pod["spec"] = spec;
-        pod["status"]["containerStatuses"] = json!(
-            images
-                .iter()
-                .map(|(name, image)| json!({
-                    "name": name, "image": image, "imageID": image, "ready": true,
-                    "started": true, "restartCount": 0,
-                }))
-                .collect::<Vec<_>>()
-        );
-        if !init_images.is_empty() {
-            pod["status"]["initContainerStatuses"] = json!(
-                init_images
-                    .iter()
-                    .map(|(name, image)| json!({
-                        "name": name, "image": image, "imageID": image, "ready": true,
-                        "restartCount": 0,
-                        "state": { "terminated": { "exitCode": 0, "reason": "Completed" } },
-                    }))
-                    .collect::<Vec<_>>()
-            );
-        }
-    });
     fake
 }
 
@@ -2051,101 +1943,34 @@ async fn enforced_with(
     .await
 }
 
-/// Program #2238 C3: a pool-born Sandbox's first bind requires its Claim to
-/// name the environment's own pool, its spec to be exactly that pool's
-/// rendering, and its Pod to have booted from that pool revision (review
-/// M1: an annotation-only change cannot pass). Without the configuration to
-/// render it the bind is refused and nothing is deleted; an altered member
-/// is a definitive failure whose unbound Pod is deleted by UID.
+/// #7414: legacy `SandboxWarmPool` adoption is retired, so any unbound
+/// `cw-pool-*` claim is definitively refused and its Pod is deleted by UID
+/// (fail-closed) regardless of whether `cfg` is present.
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn db_a_pool_born_first_bind_refuses_anything_but_its_rendering() -> Result<()> {
+async fn db_an_unbound_legacy_pool_born_claim_is_refused_and_deleted_by_uid() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db).await?;
         set_state(&db.pool, ENV_A, "creating").await?;
-        pool_shape(&db.pool, ENV_A).await?;
         let cfg = pool_cfg();
-        let env = load_environment(&db.pool, ENV_A).await?;
-        let rendering = pool_rendering(&cfg, &env)?;
 
-        let unverifiable = pool_born(ENV_A, POD_1, &rendering, true);
-        let error = enforced_with(&db.pool, &unverifiable, None, ENV_A, POD_1, &["creating"])
-            .await
-            .expect_err("a pool-born bind without a rendering was recorded");
-        ensure!(bind_refused(&error) == Some(BindRefused::Denied("pool rendering unverified")));
-        ensure!(unverifiable.deletes().is_empty());
-
-        for (label, change) in [
-            ("host network", json!(true)),
-            ("environment token", json!("synthetic")),
-            ("stale Pod revision", json!("0".repeat(64))),
-            ("other pool", json!("cw-pool-1000m-4096mi-10gi-0a1b2c3d")),
-            // Only the member's own Pod: the isolation check refuses it,
-            // whatever the pool verdict (#3628 PR 5c condition 3).
-            ("automounted token on the Pod", json!(true)),
-        ] {
-            let altered = pool_born(ENV_A, POD_1, &rendering, true);
-            match label {
-                "stale Pod revision" => altered.update(&pod_path(ENV_A), |pod| {
-                    let workspace = pod["spec"]["containers"]
-                        .as_array_mut()
-                        .unwrap()
-                        .iter_mut()
-                        .find(|container| container["name"] == "workspace")
-                        .unwrap();
-                    let marker = workspace["env"]
-                        .as_array_mut()
-                        .unwrap()
-                        .iter_mut()
-                        .find(|entry| entry["name"] == crate::sandbox::warm_pool::POOL_REVISION_ENV)
-                        .unwrap();
-                    marker["value"] = change.clone();
-                }),
-                "automounted token on the Pod" => altered.update(&pod_path(ENV_A), |pod| {
-                    pod["spec"]["automountServiceAccountToken"] = change.clone();
-                }),
-                "other pool" => altered.update(
-                    &format!("{CLAIMS_API}/{NAMESPACE}/sandboxclaims/sandbox-{ENV_A}"),
-                    |claim| claim["spec"]["warmPoolRef"]["name"] = change.clone(),
-                ),
-                _ => altered.update(
-                    &format!("{SANDBOXES_API}/{NAMESPACE}/sandboxes/sandbox-{ENV_A}"),
-                    |sandbox| match label {
-                        "host network" => {
-                            sandbox["spec"]["podTemplate"]["spec"]["hostNetwork"] = change.clone()
-                        }
-                        _ => sandbox["spec"]["podTemplate"]["spec"]["containers"][0]["env"]
-                            .as_array_mut()
-                            .unwrap()
-                            .push(json!({ "name": "CODEWIRE_DAEMON_AUTH_TOKEN", "value": change })),
-                    },
-                ),
-            }
-            let error = enforced_with(&db.pool, &altered, Some(&cfg), ENV_A, POD_1, &["creating"])
+        for (label, maybe_cfg) in [("without cfg", None), ("with cfg", Some(&cfg))] {
+            let member = legacy_pool_born(ENV_A, POD_1);
+            let error = enforced_with(&db.pool, &member, maybe_cfg, ENV_A, POD_1, &["creating"])
                 .await
-                .expect_err("an altered pool-born member was bound");
+                .expect_err("an unbound retired legacy pool claim was bound");
             ensure!(
-                bind_refused(&error) == Some(BindRefused::Denied("pool rendering")),
+                bind_refused(&error) == Some(BindRefused::Denied(DENIED_POOL_RENDERING)),
                 "{label}: {error:#}"
             );
-            let deletes = altered.deletes();
+            let deletes = member.deletes();
             ensure!(
                 deletes.len() == 1 && deletes[0].0 == pod_path(ENV_A),
                 "{label}: {deletes:?}"
             );
             ensure!(deletes[0].1["preconditions"]["uid"] == POD_1, "{label}");
         }
-        // Another environment shape's rendering is not this environment's.
-        sqlx::query("UPDATE environments SET cpu_millicores = 2000 WHERE id = $1")
-            .bind(ENV_A)
-            .execute(&db.pool)
-            .await?;
-        let resized = pool_born(ENV_A, POD_1, &rendering, true);
-        let error = enforced_with(&db.pool, &resized, Some(&cfg), ENV_A, POD_1, &["creating"])
-            .await
-            .expect_err("another shape's member was bound");
-        ensure!(bind_refused(&error) == Some(BindRefused::Denied("pool rendering")));
         ensure!(bindings(&db.pool).await?.is_empty());
         Ok(())
     }
@@ -2153,51 +1978,41 @@ async fn db_a_pool_born_first_bind_refuses_anything_but_its_rendering() -> Resul
     db.finish(result).await
 }
 
-/// Program #2238 C3: the exact rendering binds, and an adopted member binds
-/// as a warm start. Once the environment bound the Sandbox, a later Pod of it
-/// (here after a resize changed the Sandbox) is no longer held to the pool
-/// rendering.
+/// #7414: during Phase 2 drain, an already-bound legacy `cw-pool-*` Sandbox
+/// (which already has a row in `sandbox_workspace_bindings`) continues to
+/// rebind on Pod replacement / restart as `StartPath::Cold`.
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn db_a_pool_born_sandbox_binds_as_its_rendering_and_then_as_its_own() -> Result<()> {
+async fn db_an_already_bound_legacy_pool_born_sandbox_still_rebinds_as_cold() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db).await?;
-        set_state(&db.pool, ENV_A, "creating").await?;
-        pool_shape(&db.pool, ENV_A).await?;
-        let cfg = pool_cfg();
-        let env = load_environment(&db.pool, ENV_A).await?;
-        let rendering = pool_rendering(&cfg, &env)?;
+        set_state(&db.pool, ENV_A, "running").await?;
 
-        let adopted = pool_born(ENV_A, POD_1, &rendering, true);
-        let (outcome, path) =
-            enforced_with(&db.pool, &adopted, Some(&cfg), ENV_A, POD_1, &["creating"]).await?;
-        ensure!(outcome == WriteOutcome::Recorded && path == StartPath::Warm);
-        ensure!(adopted.deletes().is_empty());
+        // Seed a prior binding for this legacy Sandbox, as pre-existing Phase 2
+        // claims have.
+        sqlx::query(
+            "INSERT INTO sandbox_workspace_bindings (
+                 pod_uid, environment_id, namespace, pod_name,
+                 claim_uid, sandbox_uid, workspace_pvc_uid, operation_generation,
+                 managed_credential_clients, credential_scope, bound_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pod', NOW())",
+        )
+        .bind(POD_1)
+        .bind(ENV_A)
+        .bind(NAMESPACE)
+        .bind(format!("sandbox-{ENV_A}"))
+        .bind(claim_uid(ENV_A))
+        .bind(sandbox_uid(ENV_A))
+        .bind(PVC)
+        .bind(GENERATION)
+        .bind(codewire_access::ManagedCredentialClients::default().encode())
+        .execute(&db.pool)
+        .await?;
         ensure!(sandbox_ever_bound(&db.pool, ENV_A, &sandbox_uid(ENV_A)).await?);
 
-        // A cold Sandbox the controller created from the shared template
-        // (no ready member) binds as a cold start.
-        set_state(&db.pool, ENV_B, "creating").await?;
-        pool_shape(&db.pool, ENV_B).await?;
-        let env_b = load_environment(&db.pool, ENV_B).await?;
-        let cold = pool_born(ENV_B, POD_2, &pool_rendering(&cfg, &env_b)?, false);
-        let (outcome, path) =
-            enforced_with(&db.pool, &cold, Some(&cfg), ENV_B, POD_2, &["creating"]).await?;
-        ensure!(outcome == WriteOutcome::Recorded && path == StartPath::Cold);
-
-        // Running, resized in place, and its Pod replaced: the replacement
-        // binds although the Sandbox no longer equals the pool rendering.
-        set_state(&db.pool, ENV_A, "running").await?;
         let replacement_uid = "0b8e3f2a-5c4d-4e6f-9a1b-2c3d4e5f6a7b";
-        let replaced = pool_born(ENV_A, replacement_uid, &rendering, true);
-        replaced.update(
-            &format!("{SANDBOXES_API}/{NAMESPACE}/sandboxes/sandbox-{ENV_A}"),
-            |sandbox| {
-                sandbox["spec"]["podTemplate"]["spec"]["containers"][0]["resources"]["limits"]
-                    ["cpu"] = json!("1500m");
-            },
-        );
+        let replaced = legacy_pool_born(ENV_A, replacement_uid);
         let (outcome, path) = enforced_with(
             &db.pool,
             &replaced,
@@ -2207,9 +2022,8 @@ async fn db_a_pool_born_sandbox_binds_as_its_rendering_and_then_as_its_own() -> 
             &["running"],
         )
         .await?;
-        // Review L2: the adopted Sandbox keeps its launch-type label, but
-        // only its first bind is a warm start.
         ensure!(outcome == WriteOutcome::Recorded && path == StartPath::Cold);
+        ensure!(replaced.deletes().is_empty());
         ensure!(pointer(&db.pool, ENV_A).await?.0.as_deref() == Some(replacement_uid));
         Ok(())
     }
@@ -2227,22 +2041,19 @@ async fn db_an_early_bind_reads_the_chain_once() -> Result<()> {
     let result = async {
         seed(&db).await?;
         set_state(&db.pool, ENV_A, "creating").await?;
-        pool_shape(&db.pool, ENV_A).await?;
         let cfg = pool_cfg();
-        let env = load_environment(&db.pool, ENV_A).await?;
-        let rendering = pool_rendering(&cfg, &env)?;
-        let adopted = pool_born(ENV_A, POD_1, &rendering, true);
+        let cold = FakeKube::runtime(ENV_A, POD_1, WorkspaceCredentialScope::Pod);
         let authority = ActivityAuthority::capture(&db.pool, ENV_A, GENERATION).await?;
-        let driver = adopted.driver_with(&cfg);
+        let driver = cold.driver_with(&cfg);
         let early = tokio::time::timeout(
             Duration::from_secs(5),
             bind_before_ready(driver.as_ref(), Some(&cfg), &authority, &["creating"]),
         )
         .await??
         .ok_or_else(|| anyhow::anyhow!("the early bind did not record"))?;
-        ensure!(early.recorded.path == StartPath::Warm);
+        ensure!(early.recorded.path == StartPath::Cold);
         let name = format!("sandbox-{ENV_A}");
-        let requests = adopted.requests();
+        let requests = cold.requests();
         let gets = |suffix: String| {
             requests
                 .iter()
@@ -2330,84 +2141,6 @@ async fn db_each_call_site_makes_the_reads_it_made_before() -> Result<()> {
     }
     .await;
     db.finish(result).await
-}
-
-/// #3627: a fresh warm bind, then the create loop's first ready action. The
-/// early bind hands back exactly what it checked, the ready action observes
-/// that same runtime, and the bootstrap the full reconcile would check is
-/// current, so the action only confirms convergence and publishes the Pod's
-/// address: reads and one fenced update, with no second bind, no access
-/// stack write and no access probe. A replaced Pod takes the full reconcile,
-/// and the confirmation itself refuses it.
-fn standard_pool_cfg() -> SandboxWorkerCfg {
-    let mut cfg = pool_cfg();
-    cfg.runtime_profile = crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into();
-    let canonical = crate::sandbox::canonical_workspace_runtime_image();
-    let (_, digest) = canonical.rsplit_once('@').unwrap();
-    cfg.standard_runtime = Some(
-        crate::sandbox::template::StandardRuntime::parse(
-            "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
-            &format!(
-                "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
-                 3333333333333333333333333333333333333333333333333333333333333333 \
-                 44444444444444444444444444444444 \
-                 registry.example.invalid/codewire/workspace@{digest}"
-            ),
-        )
-        .unwrap()
-        .unwrap()
-        .with_arbitrary_images(true),
-    );
-    crate::egress::gateway_check::assume_verified();
-    cfg.hosted_egress =
-        crate::egress::own_mode::HostedEgress::on(crate::sandbox::template::HostedEgressTemplate {
-            stream_addr: "10.44.0.89:8089".into(),
-            binding_addr: "10.44.0.87:8087".into(),
-            fence_revision: "2".into(),
-            gateway: crate::sandbox::template::GatewayPeer {
-                namespace: "gateway-proxies".into(),
-                gateway_name: "public".into(),
-                gateway_namespace: "gateway".into(),
-                port: 10443,
-            },
-            derp_tls_port: 8443,
-            gateway_addr: "10.44.0.43:443".into(),
-            derp_addr: "derp.example.test=10.44.0.84:8443".into(),
-            cluster_dns_ip: "10.44.0.10".into(),
-            udp_relay_peers: Vec::new(),
-            oci_mirror_addr: None,
-        });
-    cfg
-}
-
-#[tokio::test]
-async fn standard_pool_born_fixture_passes_born_of_its_pool() {
-    let cfg = standard_pool_cfg();
-    let mut env = pool_env();
-    env.runtime_profile = crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into();
-    let rendering = pool_rendering(&cfg, &env).unwrap();
-    let adopted = pool_born(ENV_A, POD_1, &rendering, true);
-    let driver = adopted.driver_with(&cfg);
-    let placement = Placement::new(NAMESPACE);
-    let observation = driver.observe(&bind_claim(ENV_A)).await.unwrap();
-    pool_born::born_of_its_pool(
-        driver.as_ref(),
-        Some(&cfg),
-        &env,
-        &placement,
-        &observation,
-        &observation.member,
-    )
-    .await
-    .unwrap();
-    crate::worker::create::environment_template_opts(
-        &cfg,
-        "registry.example.test/codewire/workspace:synthetic",
-        "workspace",
-        &env,
-        GENERATION,
-    )
-    .unwrap();
 }
 
 fn claim_path(environment: &str) -> String {
@@ -2690,413 +2423,6 @@ async fn every_link_of_the_chain_is_refused_where_it_was_before() {
             .unwrap()
             .bind_ready
     );
-}
-
-/// The pool a 1000m/4096Mi/10Gi pool-born member of [`pool_cfg`] is wanted as.
-fn wanted_pool() -> crate::runtime::WantedPool {
-    let shape = crate::sandbox::warm_pool::WorkspaceShape {
-        cpu_millicores: 1000,
-        memory_mib: 4096,
-        disk_gib: 10,
-    };
-    crate::runtime::WantedPool {
-        configured: crate::sandbox::warm_pool::ConfiguredShape { shape, members: 0 },
-        profile: None,
-        prewarm_browser: false,
-        allow_unpinned_images: false,
-    }
-}
-
-/// #3628 PR 5c, cw-confidential's conditions 1 and 2: the driver's pool
-/// verdict compares a member with the pool's own rendering, the one the pool
-/// was made from. Untouched it is `Ok`; any single difference, or anything
-/// missing or unreadable, is `Err` naming where.
-#[tokio::test]
-async fn a_pool_birth_is_ok_only_for_the_pools_own_rendering() {
-    let wanted = wanted_pool();
-    let objects = crate::runtime::kubernetes::warm_pools::render_pool(
-        &(&pool_cfg()).into(),
-        NAMESPACE,
-        &wanted,
-    )
-    .unwrap()
-    .objects;
-    // The same render function makes the pool the controller keeps.
-    assert_eq!(
-        objects,
-        crate::worker::create::render_configured_warm_pool(&pool_cfg(), wanted.configured.shape, 0)
-            .unwrap()
-    );
-    let placement = Placement::new(NAMESPACE);
-    let birth = |fake: FakeKube| {
-        let wanted = wanted.clone();
-        let placement = placement.clone();
-        async move {
-            let driver = fake.driver();
-            let observation = driver.observe(&bind_claim(ENV_A)).await.unwrap();
-            driver.pool_birth(&placement, &wanted, &observation).await
-        }
-    };
-    assert_eq!(birth(pool_born(ENV_A, POD_1, &objects, true)).await, Ok(()));
-
-    type Change = fn(&mut serde_json::Value);
-    let sandbox: [(&str, Change); 6] = [
-        ("/spec/podTemplate/spec/runtimeClassName", |o| {
-            o["spec"]["podTemplate"]["spec"]["runtimeClassName"] = json!("runc")
-        }),
-        ("/spec/podTemplate/spec/hostNetwork", |o| {
-            o["spec"]["podTemplate"]["spec"]["hostNetwork"] = json!(true)
-        }),
-        ("/spec/podTemplate/spec/automountServiceAccountToken", |o| {
-            o["spec"]["podTemplate"]["spec"]["automountServiceAccountToken"] = json!(true)
-        }),
-        (
-            "/spec/podTemplate/metadata/annotations/codewire.sh/extra",
-            |o| {
-                o["spec"]["podTemplate"]["metadata"]["annotations"]["codewire.sh/extra"] =
-                    json!("x")
-            },
-        ),
-        ("/spec/volumeClaimTemplates", |o| {
-            o["spec"]["volumeClaimTemplates"] = json!(null)
-        }),
-        ("/spec/podTemplate/spec", |o| {
-            o["spec"].as_object_mut().unwrap().remove("podTemplate");
-        }),
-    ];
-    for (path, change) in sandbox {
-        let fake = pool_born(ENV_A, POD_1, &objects, true);
-        fake.update(&runtime_path(ENV_A), change);
-        let refused = birth(fake).await.expect_err(path);
-        assert!(refused.starts_with(path), "{path}: {refused}");
-    }
-    let other_pool = pool_born(ENV_A, POD_1, &objects, true);
-    other_pool.update(&claim_path(ENV_A), |claim| {
-        claim["spec"]["warmPoolRef"]["name"] = json!("cw-pool-1000m-4096mi-10gi-0a1b2c3d")
-    });
-    assert_eq!(
-        birth(other_pool).await,
-        Err("/spec/warmPoolRef/name".to_owned())
-    );
-    // A Pod without the revision marker is not of this revision.
-    let unmarked = pool_born(ENV_A, POD_1, &objects, true);
-    unmarked.update(&pod_path(ENV_A), |pod| {
-        for container in pod["spec"]["containers"].as_array_mut().unwrap() {
-            if let Some(env) = container["env"].as_array_mut() {
-                env.retain(|entry| entry["name"] != crate::sandbox::warm_pool::POOL_REVISION_ENV);
-            }
-        }
-    });
-    assert_eq!(
-        birth(unmarked).await,
-        Err("pod /spec/containers/workspace/env".to_owned())
-    );
-    // A pool its driver cannot render, here under a diagnostic runtime it
-    // doesn't allow, vouches for nothing.
-    let diagnostic = SandboxWorkerCfg {
-        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_RUNC.into(),
-        ..pool_cfg()
-    };
-    let driver = crate::runtime::kubernetes::KubernetesDriver::shared(
-        pool_born(ENV_A, POD_1, &objects, true).client(),
-        (&diagnostic).into(),
-    );
-    let observation = driver.observe(&bind_claim(ENV_A)).await.unwrap();
-    let refused = driver
-        .pool_birth(&placement, &wanted, &observation)
-        .await
-        .unwrap_err();
-    assert!(refused.starts_with("pool rendering"), "{refused}");
-}
-
-/// [`pool_cfg`] with the hosted egress switch as given and the broker
-/// settings kept (#6070).
-fn pool_cfg_egress(enabled: bool) -> SandboxWorkerCfg {
-    crate::egress::gateway_check::assume_verified();
-    SandboxWorkerCfg {
-        hosted_egress: crate::egress::own_mode::HostedEgress {
-            enabled,
-            broker: Some(crate::sandbox::template::HostedEgressTemplate {
-                stream_addr: "10.44.0.89:8089".into(),
-                binding_addr: "10.44.0.87:8087".into(),
-                fence_revision: "4".into(),
-                gateway: crate::sandbox::template::GatewayPeer {
-                    namespace: "gateway-proxies".into(),
-                    gateway_name: "public".into(),
-                    gateway_namespace: "gateway".into(),
-                    port: 10443,
-                },
-                derp_tls_port: 8443,
-                gateway_addr: "10.44.0.43:443".into(),
-                derp_addr: "derp.example.test=10.44.0.84:8443".into(),
-                cluster_dns_ip: "10.44.0.10".into(),
-                udp_relay_peers: Vec::new(),
-                oci_mirror_addr: None,
-            }),
-        },
-        ..pool_cfg()
-    }
-}
-
-/// #6070, cw-security's amendment 1: the driver judges a member claimed
-/// before a switch and bound after it by its own pool revision, in its own
-/// mode, both ways (the worker then refuses a direct one while the switch is
-/// on, as the test below shows). A whole broker member whose pool
-/// revision wasn't broker is refused, and so is a broker member without the
-/// broker settings.
-#[tokio::test]
-async fn a_pool_birth_is_judged_by_the_members_own_pool_revision_across_a_switch() {
-    let wanted = wanted_pool();
-    let placement = Placement::new(NAMESPACE);
-    let objects = |enabled| {
-        crate::runtime::kubernetes::warm_pools::render_pool(
-            &(&pool_cfg_egress(enabled)).into(),
-            NAMESPACE,
-            &wanted,
-        )
-        .unwrap()
-        .objects
-    };
-    let birth = |fake: FakeKube, cfg: SandboxWorkerCfg| {
-        let wanted = wanted.clone();
-        let placement = placement.clone();
-        async move {
-            let driver =
-                crate::runtime::kubernetes::KubernetesDriver::shared(fake.client(), (&cfg).into());
-            let observation = driver.observe(&bind_claim(ENV_A)).await.unwrap();
-            driver.pool_birth(&placement, &wanted, &observation).await
-        }
-    };
-    let (broker, direct) = (objects(true), objects(false));
-    assert_ne!(broker.name, direct.name);
-    for (born_on, pool) in [(true, &broker), (false, &direct)] {
-        for now_on in [true, false] {
-            assert_eq!(
-                birth(pool_born(ENV_A, POD_1, pool, true), pool_cfg_egress(now_on)).await,
-                Ok(()),
-                "born with the switch {born_on}, bound with it {now_on}"
-            );
-        }
-    }
-    // A whole broker Sandbox in a pool whose template was direct.
-    let mismatched = pool_born(ENV_A, POD_1, &direct, true);
-    mismatched.update(&runtime_path(ENV_A), |sandbox| {
-        let template = &mut sandbox["spec"]["podTemplate"];
-        template["metadata"]["labels"]["codewire.sh/egress"] = json!("broker");
-        template["metadata"]["annotations"]["codewire.sh/egress-fence-revision"] = json!("4");
-        template["spec"]["initContainers"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"name": "hosted-egress-tun"}));
-    });
-    for now_on in [true, false] {
-        assert_eq!(
-            birth(mismatched.clone(), pool_cfg_egress(now_on)).await,
-            Err("/spec/warmPoolRef/name".to_owned()),
-            "{now_on}"
-        );
-    }
-    // A broker member without the broker settings vouches for nothing.
-    let refused = birth(pool_born(ENV_A, POD_1, &broker, true), pool_cfg())
-        .await
-        .unwrap_err();
-    assert!(refused.starts_with("pool rendering"), "{refused}");
-}
-
-/// A standard environment of [`wanted_pool`]'s shape, as its row reads.
-fn pool_env() -> EnvironmentRow {
-    EnvironmentRow {
-        id: ENV_A.into(),
-        org_id: "76169e1f-3bbf-46be-96e0-cac68e0ac910".into(),
-        preset_id: None,
-        env_type: "sandbox".into(),
-        state: "creating".into(),
-        desired_state: "started".into(),
-        isolation_tier: "standard".into(),
-        dedicated_cpu: false,
-        systemd_workspace: false,
-        systemd_environments_enabled: false,
-        runtime_profile: "commodity".into(),
-        storage_layout: Default::default(),
-        never_ran: false,
-        external_cleanup_completed_at: None,
-        cpu_millicores: 1000,
-        memory_mb: 4096,
-        disk_gb: 10,
-        source_snapshot_id: None,
-        ttl_seconds: None,
-        project_spec: Default::default(),
-        operation_generation: GENERATION,
-        projection_selection: Ok(None),
-        managed_credential_clients: Ok(Default::default()),
-    }
-}
-
-/// #6070: a pool-born member's first bind, as the worker judges it. A broker
-/// member binds with the switch on, and with it off while the broker
-/// settings are kept. A direct member binds with the switch off, but with it
-/// on, as after a switch-on, it is refused definitively, so it is deleted and
-/// the create claimed again cold, which renders broker. A broker member
-/// without the broker settings is refused definitively too: it has never
-/// served, and the cold claim is a new create.
-#[tokio::test]
-async fn a_pool_born_first_bind_is_refused_definitively_where_the_create_must_be_claimed_again() {
-    let objects = |cfg: &SandboxWorkerCfg| {
-        crate::runtime::kubernetes::warm_pools::render_pool(&cfg.into(), NAMESPACE, &wanted_pool())
-            .unwrap()
-            .objects
-    };
-    let broker = objects(&pool_cfg_egress(true));
-    let direct = objects(&pool_cfg_egress(false));
-    for (what, pool, cfg, expected) in [
-        ("broker, on", &broker, pool_cfg_egress(true), Ok(())),
-        (
-            "broker, off with the settings",
-            &broker,
-            pool_cfg_egress(false),
-            Ok(()),
-        ),
-        ("direct, off", &direct, pool_cfg_egress(false), Ok(())),
-        (
-            "direct, off without the settings",
-            &direct,
-            pool_cfg(),
-            Ok(()),
-        ),
-        (
-            "direct, on",
-            &direct,
-            pool_cfg_egress(true),
-            Err((DENIED_POOL_RENDERING, true)),
-        ),
-        (
-            "broker, without the settings",
-            &broker,
-            pool_cfg(),
-            Err((DENIED_POOL_RENDERING, true)),
-        ),
-    ] {
-        let fake = pool_born(ENV_A, POD_1, pool, true);
-        let driver =
-            crate::runtime::kubernetes::KubernetesDriver::shared(fake.client(), (&cfg).into());
-        let observation = driver.observe(&bind_claim(ENV_A)).await.unwrap();
-        let verdict = pool_born::born_of_its_pool(
-            driver.as_ref(),
-            Some(&cfg),
-            &pool_env(),
-            &Placement::new(NAMESPACE),
-            &observation,
-            &observation.member,
-        )
-        .await;
-        assert_eq!(verdict, expected, "{what}");
-    }
-}
-
-/// #6070, a create-path refusal of a pool-born member's first bind: the
-/// member's Pod is deleted by its exact UID.
-async fn refused_and_deleted_by_uid(
-    db: &TestDatabase,
-    member: &FakeKube,
-    cfg: &SandboxWorkerCfg,
-) -> Result<()> {
-    let error = enforced_with(&db.pool, member, Some(cfg), ENV_A, POD_1, &["creating"])
-        .await
-        .expect_err("the member was bound");
-    ensure!(
-        bind_refused(&error) == Some(BindRefused::Denied(DENIED_POOL_RENDERING)),
-        "{error:#}"
-    );
-    let deletes = member.deletes();
-    ensure!(
-        deletes.len() == 1 && deletes[0].0 == pod_path(ENV_A),
-        "{deletes:?}"
-    );
-    ensure!(deletes[0].1["preconditions"]["uid"] == POD_1, "{deletes:?}");
-    Ok(())
-}
-
-/// #6070: with the switch on, a direct pool-born member, claimed before the
-/// switch, is refused at its first bind and deleted by UID.
-#[tokio::test]
-#[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn db_a_direct_member_bound_with_the_switch_on_is_deleted_by_uid() -> Result<()> {
-    let db = TestDatabase::create().await?;
-    let result = async {
-        seed(&db).await?;
-        set_state(&db.pool, ENV_A, "creating").await?;
-        pool_shape(&db.pool, ENV_A).await?;
-        let direct = crate::runtime::kubernetes::warm_pools::render_pool(
-            &(&pool_cfg_egress(false)).into(),
-            NAMESPACE,
-            &wanted_pool(),
-        )?
-        .objects;
-        refused_and_deleted_by_uid(
-            &db,
-            &pool_born(ENV_A, POD_1, &direct, true),
-            &pool_cfg_egress(true),
-        )
-        .await
-    }
-    .await;
-    db.finish(result).await
-}
-
-/// #6070: a broker pool-born member whose first bind finds no broker
-/// settings is refused and deleted by UID.
-#[tokio::test]
-#[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn db_a_broker_member_bound_without_the_settings_is_deleted_by_uid() -> Result<()> {
-    let db = TestDatabase::create().await?;
-    let result = async {
-        seed(&db).await?;
-        set_state(&db.pool, ENV_A, "creating").await?;
-        pool_shape(&db.pool, ENV_A).await?;
-        let broker = crate::runtime::kubernetes::warm_pools::render_pool(
-            &(&pool_cfg_egress(true)).into(),
-            NAMESPACE,
-            &wanted_pool(),
-        )?
-        .objects;
-        refused_and_deleted_by_uid(&db, &pool_born(ENV_A, POD_1, &broker, true), &pool_cfg()).await
-    }
-    .await;
-    db.finish(result).await
-}
-
-/// #3628 PR 5c, cw-billing's condition 1: a driver without pools routes every
-/// create cold and vouches for no pool-born member, so its first bind is
-/// refused rather than waved through.
-#[tokio::test]
-#[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn db_a_placement_without_pools_refuses_a_pool_born_first_bind() -> Result<()> {
-    use crate::runtime::RuntimePools;
-
-    let no_pools = crate::runtime::fake::FakeRuntimeDriver::default();
-    let wanted = wanted_pool();
-    let db = TestDatabase::create().await?;
-    let result = async {
-        seed(&db).await?;
-        set_state(&db.pool, ENV_A, "creating").await?;
-        pool_shape(&db.pool, ENV_A).await?;
-        let cfg = pool_cfg();
-        let env = load_environment(&db.pool, ENV_A).await?;
-        let objects = pool_rendering(&cfg, &env)?;
-        // The chain and the Pod as a pool-born member's; only the pool verdict
-        // comes from a placement without pools.
-        let member = pool_born(ENV_A, POD_1, &objects, true);
-        let driver = member.driver();
-        let observation = driver.observe(&bind_claim(ENV_A)).await?;
-        let refused = no_pools
-            .pool_birth(&Placement::new(NAMESPACE), &wanted, &observation)
-            .await
-            .expect_err("a placement without pools vouched for a member");
-        ensure!(refused == "this placement has no pools", "{refused}");
-        Ok(())
-    }
-    .await;
-    db.finish(result).await
 }
 
 async fn seed_with_profiles(db: &TestDatabase, profiles: [(&str, &str); 2]) -> Result<()> {

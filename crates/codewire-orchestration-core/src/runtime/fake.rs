@@ -17,7 +17,6 @@ use super::{
     ResizeState, RuntimeAccess, RuntimeClaims, RuntimeExec, RuntimeLifecycle, RuntimeMember,
     RuntimePools, RuntimeProbe, RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeStream,
     RuntimeTeardown, ScaledDownRuntime, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef,
-    WantedPool,
 };
 use super::{
     Isolation, MemberFacts, NamedNetworkPolicy, NetworkPolicyFacts, RuntimeAttestation,
@@ -128,16 +127,6 @@ pub struct FakeRuntimeDriver {
 
 #[async_trait]
 impl RuntimePools for FakeRuntimeDriver {
-    async fn pool_birth(
-        &self,
-        placement: &Placement,
-        _pool: &WantedPool,
-        _observation: &RuntimeObservation,
-    ) -> Result<(), String> {
-        self.placements.lock().unwrap().push(placement.clone());
-        Err("this placement has no pools".to_owned())
-    }
-
     async fn confidential_hosts(&self, placement: &Placement) -> Option<u32> {
         self.placements.lock().unwrap().push(placement.clone());
         *self.confidential_hosts.lock().unwrap()

@@ -11,7 +11,6 @@ pub mod members;
 mod network_policy_flight;
 pub mod observation;
 mod own_mode;
-pub mod pools;
 pub mod rendering;
 mod suspension;
 pub(crate) mod warm_pool_cache;
@@ -37,8 +36,7 @@ use super::{
     RuntimeAttestation, RuntimeClaims, RuntimeDriver, RuntimeFacts, RuntimeLifecycle,
     RuntimeMember, RuntimeObservation, RuntimeObservations, RuntimePools, RuntimeProbe,
     RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeTeardown, ScaledDownRuntime,
-    VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef, WantedPool,
-    WorkspaceVolume,
+    VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef, WorkspaceVolume,
 };
 #[cfg(test)]
 use super::{ClaimReadiness, ExecTarget};
@@ -159,15 +157,6 @@ fn check_authorized(rendering: &TemplateOpts, authorized: Option<&[u8; 32]>) -> 
 
 #[async_trait]
 impl RuntimePools for KubernetesDriver {
-    async fn pool_birth(
-        &self,
-        placement: &Placement,
-        pool: &WantedPool,
-        observation: &RuntimeObservation,
-    ) -> Result<(), String> {
-        pools::pool_birth(&self.rendering, &placement.namespace, pool, observation)
-    }
-
     async fn confidential_hosts(&self, _placement: &Placement) -> Option<u32> {
         // Nodes are cluster-wide: every placement shares them.
         confidential_hosts::count(&self.client).await

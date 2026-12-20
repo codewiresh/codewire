@@ -35,7 +35,7 @@ use super::{
     RuntimeObservation, RuntimeObservations, RuntimePools, RuntimeProbe, RuntimeResize,
     RuntimeSnapshots, RuntimeStorage, RuntimeStream, RuntimeTeardown, ScaledDownRuntime,
     SnapshotCreateOutcome, VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef,
-    WantedPool, WorkspaceVolume,
+    WorkspaceVolume,
 };
 use crate::egress::reapply::PolicyReapply;
 use crate::sandbox::client::{PodStartTimeline, RuntimeIdentityObservation};
@@ -520,18 +520,6 @@ impl MetalDriver {
 impl RuntimePools for MetalDriver {
     async fn drain_legacy_pools(&self, _placement: &Placement) -> anyhow::Result<PoolPass> {
         Ok(PoolPass::Unchanged)
-    }
-
-    async fn pool_birth(
-        &self,
-        _placement: &Placement,
-        _pool: &WantedPool,
-        _observation: &RuntimeObservation,
-    ) -> Result<(), String> {
-        Err(
-            "metal-v2 uses direct MAP_PRIVATE golden-snapshot forks rather than K8s warm pools"
-                .into(),
-        )
     }
 
     async fn confidential_hosts(&self, _placement: &Placement) -> Option<u32> {

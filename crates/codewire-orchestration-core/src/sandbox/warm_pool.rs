@@ -632,23 +632,6 @@ pub fn without_revision_marker(spec: &Value) -> Value {
     spec
 }
 
-/// The pool revision a Pod spec's workspace container booted with, when it
-/// carries exactly one literal marker.
-pub fn pod_spec_pool_revision(pod_spec: &Value) -> Option<&str> {
-    let workspace = pod_spec["containers"]
-        .as_array()?
-        .iter()
-        .find(|container| container["name"] == "workspace")?;
-    let mut markers = workspace["env"]
-        .as_array()?
-        .iter()
-        .filter(|entry| entry["name"] == POOL_REVISION_ENV);
-    match (markers.next(), markers.next()) {
-        (Some(marker), None) if marker.get("valueFrom").is_none() => marker["value"].as_str(),
-        _ => None,
-    }
-}
-
 /// One rendered pool: the shared SandboxTemplate and its SandboxWarmPool.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WarmPoolObjects {
@@ -748,128 +731,6 @@ pub fn render_warm_pool(
         template,
         pool,
     })
-}
-
-/// The fork removes this from an adopted Sandbox when the pool set it.
-const SAFE_TO_EVICT_ANNOTATION: &str = "cluster-autoscaler.kubernetes.io/safe-to-evict";
-
-/// Program #2238 C3: whether a pool-born Sandbox carries `rendered` (a
-/// SandboxTemplate rendering): an equivalent Pod spec, Pod annotations and
-/// volume claim templates ([`spec_equivalent`]), and every rendered Pod
-/// label. Adoption adds labels and may remove the pool's safe-to-evict
-/// annotation. Anything else that is extra, missing or different refuses
-/// with its JSON path.
-pub fn sandbox_matches_rendering(sandbox: &Value, rendered: &Value) -> Result<(), String> {
-    for path in ["/spec/podTemplate/spec", "/spec/volumeClaimTemplates"] {
-        spec_equivalent(
-            rendered.pointer(path).unwrap_or(&Value::Null),
-            sandbox.pointer(path).unwrap_or(&Value::Null),
-            path,
-        )?;
-    }
-    let annotations = |object: &Value| -> Value {
-        let mut annotations = object
-            .pointer("/spec/podTemplate/metadata/annotations")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        if let Some(map) = annotations.as_object_mut() {
-            map.remove(SAFE_TO_EVICT_ANNOTATION);
-        }
-        annotations
-    };
-    spec_equivalent(
-        &annotations(rendered),
-        &annotations(sandbox),
-        "/spec/podTemplate/metadata/annotations",
-    )?;
-    let live_labels = sandbox.pointer("/spec/podTemplate/metadata/labels");
-    for (key, value) in rendered
-        .pointer("/spec/podTemplate/metadata/labels")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        if live_labels.and_then(|labels| labels.get(key)) != Some(value) {
-            return Err(format!("/spec/podTemplate/metadata/labels/{key}"));
-        }
-    }
-    Ok(())
-}
-
-/// Whether `live` is the stored form of `expected`, a rendered Pod spec
-/// fragment. The API server and the agent-sandbox controller store a spec
-/// differently from its rendering without changing it: the controller copies
-/// a template through typed Go structs, which canonicalize quantities
-/// (`1000m` as `1`, `4096Mi` as `4Gi`) and drop empty `omitempty` fields (an
-/// empty env value), and the CRD may add its scalar defaults (an empty name,
-/// `false`, protocol `TCP`). Anything else that is extra, missing or
-/// different refuses with its JSON path.
-pub fn spec_equivalent(expected: &Value, live: &Value, path: &str) -> Result<(), String> {
-    match (expected, live) {
-        (Value::Object(expected), Value::Object(live)) => {
-            for (key, value) in expected {
-                let at = format!("{path}/{key}");
-                match live.get(key) {
-                    Some(live) => spec_equivalent(value, live, &at)?,
-                    None if omitted_when_empty(value) => {}
-                    None => return Err(at),
-                }
-            }
-            for (key, value) in live {
-                if !expected.contains_key(key) && !crd_default(key, value) {
-                    return Err(format!("{path}/{key}"));
-                }
-            }
-            Ok(())
-        }
-        (Value::Array(expected), Value::Array(live)) if expected.len() == live.len() => expected
-            .iter()
-            .zip(live)
-            .enumerate()
-            .try_for_each(|(index, (expected, live))| {
-                spec_equivalent(expected, live, &format!("{path}/{index}"))
-            }),
-        (Value::String(expected), Value::String(live))
-            if quantity_path(path) && super::client::quantities_equal(expected, live) =>
-        {
-            Ok(())
-        }
-        (expected, live) if expected == live => Ok(()),
-        _ => Err(path.to_owned()),
-    }
-}
-
-/// A rendered value a Go `omitempty` field drops. A rendered `false` is never
-/// one: Kubernetes keeps security-relevant booleans such as
-/// `automountServiceAccountToken` as pointers, so absent means the API
-/// default, which may be `true` (review L1).
-fn omitted_when_empty(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::String(text) => text.is_empty(),
-        Value::Array(items) => items.is_empty(),
-        Value::Object(fields) => fields.is_empty(),
-        Value::Bool(_) | Value::Number(_) => false,
-    }
-}
-
-/// A value the API server may add with its CRD default.
-fn crd_default(key: &str, value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::String(text) => text.is_empty() || (key == "protocol" && text == "TCP"),
-        Value::Bool(flag) => !flag,
-        Value::Array(items) => items.is_empty(),
-        Value::Object(fields) => fields.is_empty(),
-        Value::Number(_) => false,
-    }
-}
-
-/// Resource quantities, which the controller may store canonicalized.
-fn quantity_path(path: &str) -> bool {
-    path.contains("/resources/requests/")
-        || path.contains("/resources/limits/")
-        || path.ends_with("/sizeLimit")
 }
 
 /// Refuse shape inputs that carry any environment state, no binding
@@ -982,39 +843,6 @@ fn kubernetes_name(value: &str) -> bool {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub fn controller_copy(rendered: &Value) -> Value {
-    fn walk(value: &mut Value, path: &str) {
-        match value {
-            Value::Object(fields) => {
-                fields.retain(|key, field| !(key == "value" && field.as_str() == Some("")));
-                for (key, field) in fields.iter_mut() {
-                    walk(field, &format!("{path}/{key}"));
-                }
-            }
-            Value::Array(items) => {
-                for (index, item) in items.iter_mut().enumerate() {
-                    walk(item, &format!("{path}/{index}"));
-                }
-            }
-            Value::String(text) if path.contains("/resources/") => {
-                let canonical = match text.as_str() {
-                    "1000m" => "1",
-                    "2000m" => "2",
-                    "4096Mi" => "4Gi",
-                    "8192Mi" => "8Gi",
-                    other => other,
-                };
-                *text = canonical.to_owned();
-            }
-            _ => {}
-        }
-    }
-    let mut copy = rendered.clone();
-    walk(&mut copy, "");
-    copy
 }
 
 #[cfg(test)]

@@ -22,8 +22,7 @@ use super::{
     RuntimeDriver, RuntimeExec, RuntimeFacts, RuntimeLifecycle, RuntimeMember, RuntimeObservation,
     RuntimeObservations, RuntimePools, RuntimeProbe, RuntimeResize, RuntimeSnapshots,
     RuntimeStorage, RuntimeStream, RuntimeTeardown, ScaledDownRuntime, SnapshotCreateOutcome,
-    VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef, WantedPool,
-    WorkspaceVolume,
+    VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef, WorkspaceVolume,
 };
 use crate::egress::reapply::PolicyReapply;
 use crate::sandbox::host_keys::HostKeyStore;
@@ -168,17 +167,6 @@ impl RuntimePools for RoutingRuntimeDriver {
     async fn drain_legacy_pools(&self, placement: &Placement) -> anyhow::Result<PoolPass> {
         self.driver_for_placement(placement)
             .drain_legacy_pools(placement)
-            .await
-    }
-
-    async fn pool_birth(
-        &self,
-        placement: &Placement,
-        pool: &WantedPool,
-        observation: &RuntimeObservation,
-    ) -> Result<(), String> {
-        self.driver_for_placement(placement)
-            .pool_birth(placement, pool, observation)
             .await
     }
 
