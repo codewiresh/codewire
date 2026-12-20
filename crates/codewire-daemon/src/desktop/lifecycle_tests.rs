@@ -179,7 +179,7 @@ async fn a_start_hands_the_launcher_its_password_and_answers_running_once_it_is_
         v1::DesktopState::Stopped as i32
     );
 
-    let started = fixture.desktop.start().await.unwrap();
+    let started = fixture.desktop.start("").await.unwrap();
     let details = running(&started);
     assert_eq!(details.display, ":1");
     assert_eq!(details.port, u32::from(fixture.port));
@@ -191,7 +191,7 @@ async fn a_start_hands_the_launcher_its_password_and_answers_running_once_it_is_
     // is not run again.
     let read = fixture.desktop.get().await.unwrap();
     assert_eq!(running(&read), details);
-    let again = fixture.desktop.start().await.unwrap();
+    let again = fixture.desktop.start("").await.unwrap();
     assert_eq!(running(&again), details);
     assert_eq!(fixture.launcher_starts(), 1);
 
@@ -254,7 +254,8 @@ async fn a_start_whose_caller_goes_away_still_finishes_and_is_recorded() {
         "sleep 1; echo 'codewire-desktop: display ready'",
     ))
     .await;
-    let abandoned = tokio::time::timeout(Duration::from_millis(150), fixture.desktop.start()).await;
+    let abandoned =
+        tokio::time::timeout(Duration::from_millis(150), fixture.desktop.start("")).await;
     assert!(abandoned.is_err(), "the start answered before the launcher");
 
     let mut desktop = fixture.desktop.get().await.unwrap();
@@ -284,7 +285,7 @@ async fn new_processes_get_the_display_while_the_desktop_runs_and_not_after_it_s
     // Whatever this test's own environment gives a session with no desktop.
     let without = fixture.display_seen_by_a_new_session(&[]).await;
 
-    fixture.desktop.start().await.unwrap();
+    fixture.desktop.start("").await.unwrap();
     assert_eq!(fixture.display_seen_by_a_new_session(&[]).await, ":1");
     assert_eq!(
         fixture.display_seen_by_a_new_session(&["DISPLAY=:7"]).await,
@@ -300,7 +301,7 @@ async fn new_processes_get_the_display_while_the_desktop_runs_and_not_after_it_s
 #[tokio::test]
 async fn a_stop_ends_the_launcher_and_the_next_start_runs_it_again_with_a_new_password() {
     let fixture = Fixture::with_launcher(LAUNCHER).await;
-    let first = fixture.desktop.start().await.unwrap();
+    let first = fixture.desktop.start("").await.unwrap();
     let first = running(&first).clone();
     let first_session = fixture.desktop_session().await.session_id;
 
@@ -319,7 +320,7 @@ async fn a_stop_ends_the_launcher_and_the_next_start_runs_it_again_with_a_new_pa
         v1::DesktopState::Stopped as i32
     );
 
-    let second = fixture.desktop.start().await.unwrap();
+    let second = fixture.desktop.start("").await.unwrap();
     let second = running(&second);
     assert_ne!(second.viewer_password, first.viewer_password);
     assert_eq!(second.viewer_password, fixture.delivered_password());
@@ -334,7 +335,7 @@ async fn a_stop_ends_the_launcher_and_the_next_start_runs_it_again_with_a_new_pa
 #[tokio::test]
 async fn a_launcher_that_ends_fails_the_start_naming_the_display_and_the_port() {
     let fixture = Fixture::with_launcher("#!/bin/sh\nIFS= read -r password\nexit 1\n").await;
-    let refused = fixture.desktop.start().await.unwrap_err();
+    let refused = fixture.desktop.start("").await.unwrap_err();
     assert_eq!(
         refused.code(),
         tonic::Code::FailedPrecondition,
@@ -384,7 +385,7 @@ async fn a_launcher_that_never_says_ready_is_ended_when_the_start_times_out() {
         Duration::from_millis(400),
     )
     .await;
-    let refused = fixture.desktop.start().await.unwrap_err();
+    let refused = fixture.desktop.start("").await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::DeadlineExceeded, "{refused:?}");
     let session = fixture.desktop_session().await;
     let ended = fixture.wait_until_ended(&session.session_id).await;
@@ -400,7 +401,7 @@ async fn a_launcher_that_never_says_ready_is_ended_when_the_start_times_out() {
 async fn a_desktop_that_ends_by_itself_reads_as_stopped_and_new_processes_lose_the_display() {
     let fixture = Fixture::with_launcher(LAUNCHER).await;
     let without = fixture.display_seen_by_a_new_session(&[]).await;
-    fixture.desktop.start().await.unwrap();
+    fixture.desktop.start("").await.unwrap();
     let session = fixture.desktop_session().await;
 
     std::fs::write(fixture.beside_launcher("end"), b"").unwrap();
@@ -427,7 +428,7 @@ async fn an_image_without_a_desktop_is_unavailable_and_says_what_it_lacks() {
             .contains(&*fixture.launcher.to_string_lossy()),
         "{read:?}"
     );
-    let refused = fixture.desktop.start().await.unwrap_err();
+    let refused = fixture.desktop.start("").await.unwrap_err();
     assert_eq!(
         refused.code(),
         tonic::Code::FailedPrecondition,
@@ -464,7 +465,7 @@ async fn an_earlier_session_with_the_desktops_name_is_never_started_as_the_deskt
         .unwrap();
     fixture.wait_until_ended(&earlier.session_id).await;
 
-    let refused = fixture.desktop.start().await.unwrap_err();
+    let refused = fixture.desktop.start("").await.unwrap_err();
     assert_eq!(
         refused.code(),
         tonic::Code::FailedPrecondition,
@@ -488,7 +489,7 @@ async fn a_running_session_that_only_has_the_desktops_name_can_be_stopped() {
         })
         .await
         .unwrap();
-    let refused = fixture.desktop.start().await.unwrap_err();
+    let refused = fixture.desktop.start("").await.unwrap_err();
     assert!(refused.message().contains("is in the way"), "{refused:?}");
 
     // The desktop holds nothing, and the session is ended all the same.

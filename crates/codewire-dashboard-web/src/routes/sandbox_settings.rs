@@ -4,7 +4,9 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse as _, Response},
 };
-use codewire_proto::codewire::v1::{EnvironmentVisibility, UpdateEnvironmentNetworkPolicyRequest};
+use codewire_proto::codewire::v1::{
+    EnvironmentDesktopWallpaper, EnvironmentVisibility, UpdateEnvironmentNetworkPolicyRequest,
+};
 use connectrpc::ErrorCode;
 use serde::Deserialize;
 
@@ -114,6 +116,7 @@ pub(super) async fn fragment(
             editor,
             visibility: environment.visibility,
             can_edit_visibility,
+            desktop_wallpaper: environment.desktop_wallpaper,
             has_personal_sources,
             network_selection: &environment.network_policy,
             network_policies: policy_list.ok(),
@@ -413,6 +416,60 @@ pub(super) async fn update_visibility(
 }
 
 #[derive(Deserialize)]
+pub(super) struct DesktopWallpaperSubmission {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    desktop_wallpaper: String,
+}
+
+pub(super) async fn update_desktop_wallpaper(
+    State(state): State<AppState>,
+    Path((slug, environment_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(form): Form<DesktopWallpaperSubmission>,
+) -> Response {
+    if !canonical_environment_id(&environment_id)
+        || !codewire_server_core::organization_slug::valid_organization_slug(&slug)
+    {
+        return error_page(WebError::NotFound);
+    }
+    let path = terminal_path(&slug, &environment_id);
+    let (_, organization, cookie) = match action_context_without_rail(
+        &state,
+        &headers,
+        &slug,
+        &form.csrf,
+        path.clone(),
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    let desktop_wallpaper = match form.desktop_wallpaper.trim() {
+        "anime" => EnvironmentDesktopWallpaper::Anime,
+        "black" => EnvironmentDesktopWallpaper::Black,
+        _ => return mutation_redirect(path, "", "desktop-wallpaper-change-failed", &headers),
+    };
+    match environment_connect::set_desktop_wallpaper(
+        &state,
+        cookie,
+        organization.id,
+        environment_id,
+        desktop_wallpaper,
+    )
+    .await
+    {
+        Ok(_) => mutation_redirect(path, "desktop-wallpaper-updated", "", &headers),
+        Err(error) if error.code == ErrorCode::Unauthenticated => login_redirect(&path, &headers),
+        Err(error) if error.code == ErrorCode::PermissionDenied => {
+            mutation_redirect(path, "", "desktop-wallpaper-not-authorized", &headers)
+        }
+        Err(_) => mutation_redirect(path, "", "desktop-wallpaper-change-failed", &headers),
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct IdentityGroupGrantSubmission {
     #[serde(rename = "_csrf")]
     csrf: String,
@@ -638,6 +695,7 @@ mod tests {
                 editor: None,
                 visibility: "private",
                 can_edit_visibility: true,
+                desktop_wallpaper: "anime",
                 has_personal_sources: false,
                 network_selection: wire,
                 network_policies: None,
@@ -661,10 +719,12 @@ mod tests {
             let order = [
                 at("data-workspace-detail-open=\"resources\""),
                 at("data-workspace-detail-open=\"privacy\""),
+                at("data-workspace-detail-open=\"wallpaper\""),
                 at("data-workspace-detail-open=\"network\""),
                 at("data-workspace-detail-open=\"ports\""),
                 at("data-workspace-detail=\"resources\" hidden"),
                 at("data-workspace-detail=\"privacy\""),
+                at("data-workspace-detail=\"wallpaper\" hidden"),
                 at("data-workspace-detail=\"network\" hidden"),
                 at("data-workspace-detail=\"ports\" hidden"),
                 at("id=\"sandbox-ports-content\""),
@@ -675,7 +735,7 @@ mod tests {
             assert_eq!(
                 html.matches("data-workspace-detail-back aria-label=\"Back to Sandbox settings\"")
                     .count(),
-                5
+                6
             );
             assert!(html.contains("data-workspace-ports-summary>Loading preview ports…</span>"));
         }
@@ -887,6 +947,7 @@ mod tests {
             editor: None,
             visibility: "private",
             can_edit_visibility: true,
+            desktop_wallpaper: "anime",
             has_personal_sources: false,
             network_selection: "hosted-default",
             network_policies: None,
@@ -908,6 +969,7 @@ mod tests {
             editor: None,
             visibility: "private",
             can_edit_visibility: true,
+            desktop_wallpaper: "anime",
             has_personal_sources: false,
             network_selection: "hosted-default",
             network_policies: None,
@@ -1071,6 +1133,7 @@ mod tests {
             editor: None,
             visibility: "private",
             can_edit_visibility: true,
+            desktop_wallpaper: "anime",
             has_personal_sources: false,
             network_selection: "hosted-default",
             network_policies: None,
@@ -1096,6 +1159,7 @@ mod tests {
             editor: None,
             visibility: "private",
             can_edit_visibility: false,
+            desktop_wallpaper: "anime",
             has_personal_sources: false,
             network_selection: "hosted-default",
             network_policies: None,

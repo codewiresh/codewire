@@ -131,6 +131,8 @@ pub struct CreateEnvironmentBody {
     pub labels: super::environment_labels::Labels,
     /// Sandbox visibility (`private` or `organization`).
     pub visibility: super::environments::EnvironmentVisibility,
+    /// XFCE desktop wallpaper mode (`anime` or `black`).
+    pub desktop_wallpaper: super::environments::EnvironmentDesktopWallpaper,
     /// Phase 2 opt-in `sandbox:spawn` ancestry and bounds (#7192).
     pub spawn: super::spawn::SpawnConfig,
     pub inline_created_audit: Option<inline_warm::PendingCreatedAudit>,
@@ -1124,11 +1126,11 @@ async fn insert_environment_attempt(
                  labels, visibility,
                  parent_environment_id, root_environment_id,
                  spawn_depth, spawn_max_depth, spawn_max_children,
-                 region, cell_id, dedicated_cpu, storage_layout, id)
+                 region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                  CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                  $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                 $24, $25, $26, $27, $28, $32, $33, $34, $35, $36)
+                 $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37)
              RETURNING id
          ),
          lease_ins AS (
@@ -1331,11 +1333,11 @@ async fn insert_environment_attempt(
                             labels, visibility,
                             parent_environment_id, root_environment_id,
                             spawn_depth, spawn_max_depth, spawn_max_children,
-                            region, cell_id, dedicated_cpu, storage_layout, id)
+                            region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper)
                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                             CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                            $24, $25, $26, $27, $28, $32, $33, $34, $35, $36)
+                            $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37)
                         RETURNING id, state, desired_state, recoverable, state_changed_at,
                                   retry_count, environment_operation_generation, shutdown_at,
                                   total_running_seconds, created_at, protected
@@ -1393,6 +1395,7 @@ async fn insert_environment_attempt(
                     .bind(p.body.dedicated_cpu)
                     .bind(p.runtime.storage_layout.as_str())
                     .bind(&pregenerated_env_id)
+                    .bind(p.body.desktop_wallpaper.as_str())
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(insert_refused)?;
@@ -1420,11 +1423,11 @@ async fn insert_environment_attempt(
                                 labels, visibility,
                                 parent_environment_id, root_environment_id,
                                 spawn_depth, spawn_max_depth, spawn_max_children,
-                                region, cell_id, dedicated_cpu, storage_layout, id)
+                                region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper)
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                                 CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                                $24, $25, $26, $27, $28, $32, $33, $34, $35, $36)
+                                $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37)
                             RETURNING *
                        ),
                        access_ins AS (
@@ -1478,6 +1481,7 @@ async fn insert_environment_attempt(
                     .bind(p.body.dedicated_cpu)
                     .bind(p.runtime.storage_layout.as_str())
                     .bind(&pregenerated_env_id)
+                    .bind(p.body.desktop_wallpaper.as_str())
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(insert_refused)?;
@@ -1542,6 +1546,7 @@ async fn insert_environment_attempt(
             .bind(p.body.dedicated_cpu)
             .bind(p.runtime.storage_layout.as_str())
             .bind(&pregenerated_env_id)
+            .bind(p.body.desktop_wallpaper.as_str())
             .fetch_one(&mut *transaction)
             .await
             .map_err(insert_refused)?;
@@ -1714,6 +1719,7 @@ fn build_plain_inserted_environment(
         disk_gb: p.disk_gb,
         isolation_tier: p.isolation_tier.to_owned(),
         dedicated_cpu,
+        desktop_wallpaper: p.body.desktop_wallpaper,
         total_running_seconds: row.try_get("total_running_seconds")?,
         created_at: format_time(row.try_get("created_at")?),
         started_at: None,

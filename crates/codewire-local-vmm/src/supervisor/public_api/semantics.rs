@@ -133,6 +133,8 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(62, "idle_stop_at", ZERO),
     // Per-VM reserved (1:1) host CPU is hosted-only; a local VM runs on this host (#7982).
     field(63, "dedicated_cpu", ZERO),
+    // Per-sandbox XFCE desktop wallpaper preference is hosted-only; local VMs default to anime.
+    field(64, "desktop_wallpaper", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[
@@ -512,6 +514,10 @@ pub(super) const ENVIRONMENT_RPC_SEMANTICS: &[RpcSemantics] = &[
     ),
     rpc(
         proto::ENVIRONMENT_SERVICE_SET_ENVIRONMENT_VISIBILITY_SPEC,
+        RpcBehavior::UnimplementedPlatformOnly,
+    ),
+    rpc(
+        proto::ENVIRONMENT_SERVICE_SET_ENVIRONMENT_DESKTOP_WALLPAPER_SPEC,
         RpcBehavior::UnimplementedPlatformOnly,
     ),
     rpc(

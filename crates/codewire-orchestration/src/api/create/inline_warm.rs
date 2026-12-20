@@ -780,6 +780,7 @@ mod tests {
             org_id: "org-1".to_owned(),
             created_by: "user-1".to_owned(),
             visibility: crate::api::environments::EnvironmentVisibility::Private,
+            desktop_wallpaper: Default::default(),
             preset_id: None,
             env_type: "sandbox".to_owned(),
             name: Some("env-abcd".to_owned()),

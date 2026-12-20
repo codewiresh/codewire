@@ -20,11 +20,85 @@ readonly here
 runtime_dir=$(mktemp -d /tmp/codewire-desktop.XXXXXX)
 readonly runtime_dir
 export XDG_RUNTIME_DIR=$runtime_dir
-# The image's defaults for the session come first: they keep it from starting
-# an SSH or GPG agent of its own, so the desktop uses the workspace's. The
-# settings service is started by the bus, so this is set before the bus is.
-export XDG_CONFIG_DIRS="$here/xdg:${XDG_CONFIG_DIRS:-/etc/xdg}"
+# Stage an XDG defaults overlay in runtime_dir so /opt/codewire/desktop stays
+# read-only and user-customized ~/.config settings still win.
+# CODEWIRE_DESKTOP_WALLPAPER selects the mode:
+#   - anime (default): pick a random wallpaper from share/wallpapers (falling back to wallpaper.svg)
+#   - black: solid pure black background with no image
+configure_wallpaper_overlay() {
+  local template="$here/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+  [[ -r "$template" ]] || return 0
 
+  local overlay_dir="$runtime_dir/xdg/xfce4/xfconf/xfce-perchannel-xml"
+  mkdir -p "$overlay_dir"
+
+  local mode="${1:-${CODEWIRE_DESKTOP_WALLPAPER:-anime}}"
+  if [[ "$mode" == "black" ]]; then
+    cat >"$overlay_dir/xfce4-desktop.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+
+<channel name="xfce4-desktop" version="1.0">
+  <property name="backdrop" type="empty">
+    <property name="screen0" type="empty">
+      <property name="monitorVNC-0" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0"/>
+            <value type="double" value="0"/>
+            <value type="double" value="0"/>
+            <value type="double" value="1"/>
+          </property>
+        </property>
+      </property>
+      <property name="monitor0" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="image-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0"/>
+            <value type="double" value="0"/>
+            <value type="double" value="0"/>
+            <value type="double" value="1"/>
+          </property>
+        </property>
+      </property>
+    </property>
+  </property>
+  <property name="desktop-icons" type="empty">
+    <property name="style" type="int" value="0"/>
+  </property>
+</channel>
+EOF
+    return 0
+  fi
+
+  local chosen="$here/share/wallpaper.svg"
+  if [[ -x "$here/pick-wallpaper" ]]; then
+    local picked=''
+    if picked=$("$here/pick-wallpaper" "$here") && [[ -n "$picked" ]]; then
+      chosen=$picked
+    fi
+  fi
+
+  local escaped=$chosen
+  escaped=${escaped//&/&amp;}
+  escaped=${escaped//</&lt;}
+  escaped=${escaped//>/&gt;}
+  escaped=${escaped//\"/&quot;}
+
+  local placeholder='/opt/codewire/desktop/share/wallpaper.svg'
+  local remaining
+  remaining=$(<"$template")
+  local result=''
+  while [[ "$remaining" == *"$placeholder"* ]]; do
+    result+="${remaining%%"$placeholder"*}$escaped"
+    remaining="${remaining#*"$placeholder"}"
+  done
+  result+="$remaining"
+  printf '%s\n' "$result" >"$overlay_dir/xfce4-desktop.xml"
+}
 # The password is never an argument or an environment variable, here or in
 # any child, and is never printed. It protects nothing; the built-in macOS
 # viewer will not open a desktop without one.
@@ -35,8 +109,17 @@ if [[ ! "$password" =~ ^[a-z0-9]{8}$ ]]; then
   rmdir "$runtime_dir"
   exit 1
 fi
+wallpaper_mode=''
+IFS= read -r -t 0.1 wallpaper_mode || true
 (umask 077 && tigervncpasswd -f <<<"$password" >"$runtime_dir/vnc-password")
 unset password
+
+configure_wallpaper_overlay "$wallpaper_mode"
+
+# The image's defaults for the session come first: they keep it from starting
+# an SSH or GPG agent of its own, so the desktop uses the workspace's. The
+# settings service is started by the bus, so this is set before the bus is.
+export XDG_CONFIG_DIRS="$runtime_dir/xdg:$here/xdg:${XDG_CONFIG_DIRS:-/etc/xdg}"
 
 # Each child gets a parent-death signal: a stop kills only this process, and
 # a child that outlived it would keep the display and its listener.

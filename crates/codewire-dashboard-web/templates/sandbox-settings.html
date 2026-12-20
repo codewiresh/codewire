@@ -19,6 +19,11 @@
     </span>
     <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
   </button>
+  <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="wallpaper">
+    <span class="cw-sandbox-section-name">Desktop wallpaper</span>
+    <span class="cw-sandbox-section-value" data-workspace-wallpaper-summary>{{ self.desktop_wallpaper_summary() }}</span>
+    <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+  </button>
   <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="network">
     <span class="cw-sandbox-section-name">Network policy</span>
     <span class="cw-sandbox-section-value" data-workspace-network-summary>{{ self.network_selection_label() }}</span>
@@ -104,6 +109,33 @@
       <div><dt>Organization admins</dt><dd data-workspace-privacy-admins>{% if self.is_organization_visible() %}Full access{% else %}Billing, audit logs, Stop and Delete only{% endif %}</dd></div>
     </dl>
     {% if can_edit_visibility %}<div class="cw-sandbox-inline-actions"><button class="cw-button cw-button--accent cw-button--pill" type="submit" hidden data-workspace-privacy-save>Save privacy</button></div>{% endif %}
+  </form>
+</section>
+<section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-wallpaper" data-workspace-detail="wallpaper" hidden>
+  <header class="cw-create-section-label cw-sandbox-subpage-header">
+    <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
+    <h3 id="sandbox-edit-wallpaper" tabindex="-1">Desktop wallpaper</h3>
+  </header>
+  <form class="cw-sandbox-inline" id="workspace-desktop-wallpaper" method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/desktop-wallpaper">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <div class="cw-privacy-option-list" role="radiogroup" aria-label="Desktop wallpaper">
+      <label class="cw-privacy-option">
+        <span class="cw-privacy-option-copy">
+          <strong>Anime</strong>
+          <small>Pick a random anime wallpaper each time the Sandbox desktop starts.</small>
+        </span>
+        <input class="cw-radio" type="radio" name="desktop_wallpaper" value="anime"{% if !self.is_black_wallpaper() %} checked{% endif %}>
+      </label>
+      <label class="cw-privacy-option">
+        <span class="cw-privacy-option-copy">
+          <strong>Black</strong>
+          <small>Solid black desktop background.</small>
+        </span>
+        <input class="cw-radio" type="radio" name="desktop_wallpaper" value="black"{% if self.is_black_wallpaper() %} checked{% endif %}>
+      </label>
+    </div>
+    <p class="cw-panel-help">Changes take effect the next time the Sandbox desktop starts.</p>
+    <div class="cw-sandbox-inline-actions"><button class="cw-button cw-button--accent cw-button--pill" type="submit" data-workspace-wallpaper-save>Save wallpaper</button></div>
   </form>
 </section>
 <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-network" data-workspace-detail="network" hidden>

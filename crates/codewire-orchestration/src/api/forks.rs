@@ -542,6 +542,7 @@ pub(crate) async fn admit_fork_environment(
         spawn: Default::default(),
         labels: input.labels.clone(),
         visibility: input.visibility,
+        desktop_wallpaper: Default::default(),
         inline_created_audit: None,
         prewarm_browser: false,
         runtime_profile: None,

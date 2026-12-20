@@ -581,6 +581,7 @@ mod tests {
             editor: None,
             visibility: "private",
             can_edit_visibility: true,
+            desktop_wallpaper: "anime",
             has_personal_sources: false,
             network_selection: "hosted-default",
             network_policies: None,

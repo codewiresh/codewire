@@ -1417,6 +1417,7 @@ mod tests {
                 id: id.into(),
                 created_by: "user-fixture".into(),
                 visibility: "private",
+                desktop_wallpaper: "anime",
                 lifecycle_only: false,
                 name: name.into(),
                 state,

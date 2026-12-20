@@ -74,6 +74,10 @@ pub(super) fn create_body(
         visibility: crate::api::environments::EnvironmentVisibility::from_create_proto(
             request.visibility,
         )?,
+        desktop_wallpaper:
+            crate::api::environments::EnvironmentDesktopWallpaper::from_create_proto(
+                request.desktop_wallpaper,
+            )?,
         spawn: crate::api::spawn::resolve_human_spawn_config(
             request.allow_spawn,
             request.spawn_max_depth,

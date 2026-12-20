@@ -165,20 +165,27 @@ for a debugging port other than 9222 is refused.
 
 ## The look
 
-A started desktop looks like Codewire: the wordmark on a dark background as
-the wallpaper; one dark panel along the top with the applications menu, a
-terminal, Chromium, the file manager, the open windows and a clock; dark
+A started desktop has one dark panel along the top with the applications menu,
+a terminal, Chromium, the file manager, the open windows and a clock; dark
 window frames and controls; and one terminal already open, in `/workspace`,
 in the dashboard terminal's colours, titled "Terminal". There are no desktop
-icons, no second panel and no log-out or workspace buttons. The wallpaper
-fills the screen at any size, and the wordmark on it stays whole at every
-shape from 4:3 to 21:9 (#6161).
+icons, no second panel and no log-out or workspace buttons.
+
+Each Sandbox has a `desktop_wallpaper` setting (`anime` by default, or `black`),
+selectable at creation and in Sandbox Settings. On each desktop start, when set
+to `anime`, the launcher picks a wallpaper at random from the 6 shipped anime
+wallpapers under `/opt/codewire/desktop/share/wallpapers/` (falling back to the
+Codewire wordmark `wallpaper.svg` if the directory is missing or empty) and
+exposes it through a per-start `XDG_CONFIG_DIRS` overlay in the runtime
+directory (`image-style=5`, zoomed). When set to `black`, the overlay configures
+a solid pure-black background (`image-style=0`).
 
 These are defaults the image ships and the launcher puts first, not a
 locked configuration. XFCE copies some of them into the home the first time
 a desktop starts, the panel's layout among them, so a user's own changes
-persist with the home, and a later image's defaults do not replace what a
-home already holds. The assets are files in the image: nothing is fetched.
+(including setting a custom wallpaper) persist with the home, and a later
+start's random default does not replace what a home already holds. The assets
+are files in the image: nothing is fetched.
 
 ## What the daemon does
 

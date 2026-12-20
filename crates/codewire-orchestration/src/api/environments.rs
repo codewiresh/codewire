@@ -110,6 +110,7 @@ pub struct Environment {
     pub disk_gb: i32,
     pub isolation_tier: String,
     pub dedicated_cpu: bool,
+    pub desktop_wallpaper: EnvironmentDesktopWallpaper,
     pub total_running_seconds: i32,
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -241,6 +242,7 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
     e.region, e.cell_id,
     e.cpu_millicores, e.memory_mb, e.disk_gb, e.isolation_tier,
     (e.dedicated_cpu OR e.isolation_tier = 'confidential' OR COALESCE((SELECT o.dedicated_cpu FROM organizations AS o WHERE o.id = e.org_id), false)) AS dedicated_cpu,
+    e.desktop_wallpaper,
     e.total_running_seconds,
     e.created_at, e.started_at, e.stopped_at, e.destroyed_at,
     e.protected, e.deletion_requested_at, e.deletion_grace_until,
@@ -293,6 +295,13 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
     let visibility = EnvironmentVisibility::parse(&visibility_raw).ok_or_else(|| {
         sqlx::Error::Decode(std::io::Error::other("invalid stored environment visibility").into())
     })?;
+    let desktop_wallpaper_raw: String = row.try_get("desktop_wallpaper")?;
+    let desktop_wallpaper =
+        EnvironmentDesktopWallpaper::parse(&desktop_wallpaper_raw).ok_or_else(|| {
+            sqlx::Error::Decode(
+                std::io::Error::other("invalid stored environment desktop_wallpaper").into(),
+            )
+        })?;
     Ok(Environment {
         id: row.try_get("id")?,
         org_id: row.try_get("org_id")?,
@@ -358,6 +367,7 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
         disk_gb: row.try_get("disk_gb")?,
         isolation_tier: row.try_get("isolation_tier")?,
         dedicated_cpu: row.try_get("dedicated_cpu")?,
+        desktop_wallpaper,
         total_running_seconds: row.try_get("total_running_seconds")?,
         created_at: format_time(row.try_get("created_at")?),
         started_at: format_time_opt(row.try_get("started_at")?),
@@ -1755,9 +1765,12 @@ mod idle_suspend;
 mod start;
 #[cfg(test)]
 pub(crate) use start::require_selected_secret_project_environment;
+mod desktop_wallpaper;
 mod suspend;
 mod visibility;
 
+pub use desktop_wallpaper::EnvironmentDesktopWallpaper;
+pub(crate) use desktop_wallpaper::set_environment_desktop_wallpaper_core;
 pub use visibility::EnvironmentVisibility;
 pub(crate) use visibility::{
     require_environment_lifecycle_access, set_environment_visibility_core,
@@ -2081,6 +2094,7 @@ mod tests {
             memory_mb: 4096,
             disk_gb: 10,
             dedicated_cpu: false,
+            desktop_wallpaper: EnvironmentDesktopWallpaper::Anime,
             total_running_seconds: 0,
             created_at: "2026-06-12T00:00:00Z".into(),
             started_at: None,

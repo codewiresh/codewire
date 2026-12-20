@@ -628,7 +628,7 @@ async fn start_desktop_with_retry(
             })?
             .map_err(crate::connect::environment_browser::daemon_error)?;
             daemon
-                .start_desktop()
+                .start_desktop("anime")
                 .await
                 .map_err(|_| AppError::Upstream("failed to start headed browser desktop".into()))?;
             Ok::<_, AppError>(())

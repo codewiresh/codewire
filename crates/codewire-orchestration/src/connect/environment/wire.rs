@@ -108,6 +108,7 @@ pub(super) fn proto_environment(
         spawn_max_children: environment.spawn_max_children,
         region: environment.region,
         dedicated_cpu: environment.dedicated_cpu,
+        desktop_wallpaper: environment.desktop_wallpaper.to_proto().into(),
         ..Default::default()
     })
 }
@@ -203,6 +204,7 @@ mod tests {
             memory_mb: 4096,
             disk_gb: 20,
             dedicated_cpu: false,
+            desktop_wallpaper: Default::default(),
             total_running_seconds: 0,
             created_at: changed_at.to_rfc3339(),
             started_at: None,

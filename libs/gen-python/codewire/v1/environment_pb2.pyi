@@ -138,6 +138,12 @@ class EnvironmentMetricsWindow(int, metaclass=_enum_type_wrapper.EnumTypeWrapper
     ENVIRONMENT_METRICS_WINDOW_6H: _ClassVar[EnvironmentMetricsWindow]
     ENVIRONMENT_METRICS_WINDOW_24H: _ClassVar[EnvironmentMetricsWindow]
     ENVIRONMENT_METRICS_WINDOW_7D: _ClassVar[EnvironmentMetricsWindow]
+
+class EnvironmentDesktopWallpaper(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    ENVIRONMENT_DESKTOP_WALLPAPER_UNSPECIFIED: _ClassVar[EnvironmentDesktopWallpaper]
+    ENVIRONMENT_DESKTOP_WALLPAPER_ANIME: _ClassVar[EnvironmentDesktopWallpaper]
+    ENVIRONMENT_DESKTOP_WALLPAPER_BLACK: _ClassVar[EnvironmentDesktopWallpaper]
 ENVIRONMENT_STATE_UNSPECIFIED: EnvironmentState
 ENVIRONMENT_STATE_PENDING: EnvironmentState
 ENVIRONMENT_STATE_PENDING_BUILD: EnvironmentState
@@ -218,9 +224,12 @@ ENVIRONMENT_METRICS_WINDOW_1H: EnvironmentMetricsWindow
 ENVIRONMENT_METRICS_WINDOW_6H: EnvironmentMetricsWindow
 ENVIRONMENT_METRICS_WINDOW_24H: EnvironmentMetricsWindow
 ENVIRONMENT_METRICS_WINDOW_7D: EnvironmentMetricsWindow
+ENVIRONMENT_DESKTOP_WALLPAPER_UNSPECIFIED: EnvironmentDesktopWallpaper
+ENVIRONMENT_DESKTOP_WALLPAPER_ANIME: EnvironmentDesktopWallpaper
+ENVIRONMENT_DESKTOP_WALLPAPER_BLACK: EnvironmentDesktopWallpaper
 
 class Environment(_message.Message):
-    __slots__ = ("id", "org_id", "created_by", "preset_id", "type", "name", "state", "desired_state", "error_reason", "recoverable", "state_changed_at", "retry_count", "setup_phase", "setup_complete", "setup_error", "ttl_seconds", "shutdown_at", "cpu_millicores", "memory_mb", "disk_gb", "total_running_seconds", "created_at", "started_at", "stopped_at", "destroyed_at", "protected", "deletion_requested_at", "deletion_grace_until", "preset_name", "network", "ports", "isolation_tier", "operation_generation", "source_selection", "network_state", "network_failure", "error_code", "network_policy", "stop_reason", "idle_stop_seconds", "idle_stop_enforced", "restarted_at", "restart_cause", "host", "idle_suspend_seconds", "suspended_at", "idle_hibernate_seconds", "hibernated_at", "hibernate_reason", "hibernate_fallback_reason", "labels", "tailscale", "visibility", "network_access", "parent_environment_id", "root_environment_id", "spawn_depth", "spawn_max_depth", "spawn_max_children", "region", "idle_stop_at", "dedicated_cpu")
+    __slots__ = ("id", "org_id", "created_by", "preset_id", "type", "name", "state", "desired_state", "error_reason", "recoverable", "state_changed_at", "retry_count", "setup_phase", "setup_complete", "setup_error", "ttl_seconds", "shutdown_at", "cpu_millicores", "memory_mb", "disk_gb", "total_running_seconds", "created_at", "started_at", "stopped_at", "destroyed_at", "protected", "deletion_requested_at", "deletion_grace_until", "preset_name", "network", "ports", "isolation_tier", "operation_generation", "source_selection", "network_state", "network_failure", "error_code", "network_policy", "stop_reason", "idle_stop_seconds", "idle_stop_enforced", "restarted_at", "restart_cause", "host", "idle_suspend_seconds", "suspended_at", "idle_hibernate_seconds", "hibernated_at", "hibernate_reason", "hibernate_fallback_reason", "labels", "tailscale", "visibility", "network_access", "parent_environment_id", "root_environment_id", "spawn_depth", "spawn_max_depth", "spawn_max_children", "region", "idle_stop_at", "dedicated_cpu", "desktop_wallpaper")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -290,6 +299,7 @@ class Environment(_message.Message):
     REGION_FIELD_NUMBER: _ClassVar[int]
     IDLE_STOP_AT_FIELD_NUMBER: _ClassVar[int]
     DEDICATED_CPU_FIELD_NUMBER: _ClassVar[int]
+    DESKTOP_WALLPAPER_FIELD_NUMBER: _ClassVar[int]
     id: str
     org_id: str
     created_by: str
@@ -352,7 +362,8 @@ class Environment(_message.Message):
     region: str
     idle_stop_at: _timestamp_pb2.Timestamp
     dedicated_cpu: bool
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., created_by: _Optional[str] = ..., preset_id: _Optional[str] = ..., type: _Optional[str] = ..., name: _Optional[str] = ..., state: _Optional[_Union[EnvironmentState, str]] = ..., desired_state: _Optional[_Union[DesiredState, str]] = ..., error_reason: _Optional[str] = ..., recoverable: bool = ..., state_changed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., retry_count: _Optional[int] = ..., setup_phase: _Optional[int] = ..., setup_complete: bool = ..., setup_error: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., shutdown_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., cpu_millicores: _Optional[int] = ..., memory_mb: _Optional[int] = ..., disk_gb: _Optional[int] = ..., total_running_seconds: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., started_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., stopped_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., destroyed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., protected: bool = ..., deletion_requested_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., deletion_grace_until: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., preset_name: _Optional[str] = ..., network: _Optional[str] = ..., ports: _Optional[_Iterable[_Union[_port_pb2.Port, _Mapping]]] = ..., isolation_tier: _Optional[_Union[IsolationTier, str]] = ..., operation_generation: _Optional[int] = ..., source_selection: _Optional[_Union[EnvironmentSourceSelection, _Mapping]] = ..., network_state: _Optional[_Union[NetworkAttachmentState, str]] = ..., network_failure: _Optional[_Union[NetworkAttachmentFailure, str]] = ..., error_code: _Optional[str] = ..., network_policy: _Optional[_Union[_network_policy_pb2.EnvironmentNetworkPolicy, _Mapping]] = ..., stop_reason: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_stop_enforced: bool = ..., restarted_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., restart_cause: _Optional[str] = ..., host: _Optional[_Union[EnvironmentHost, _Mapping]] = ..., idle_suspend_seconds: _Optional[int] = ..., suspended_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., idle_hibernate_seconds: _Optional[int] = ..., hibernated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., hibernate_reason: _Optional[str] = ..., hibernate_fallback_reason: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., tailscale: _Optional[_Union[_tailscale_pb2.EnvironmentTailscaleStatus, _Mapping]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., network_access: _Optional[_Union[_mesh_peer_pb2.MeshNetworkAccess, str]] = ..., parent_environment_id: _Optional[str] = ..., root_environment_id: _Optional[str] = ..., spawn_depth: _Optional[int] = ..., spawn_max_depth: _Optional[int] = ..., spawn_max_children: _Optional[int] = ..., region: _Optional[str] = ..., idle_stop_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., dedicated_cpu: bool = ...) -> None: ...
+    desktop_wallpaper: EnvironmentDesktopWallpaper
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., created_by: _Optional[str] = ..., preset_id: _Optional[str] = ..., type: _Optional[str] = ..., name: _Optional[str] = ..., state: _Optional[_Union[EnvironmentState, str]] = ..., desired_state: _Optional[_Union[DesiredState, str]] = ..., error_reason: _Optional[str] = ..., recoverable: bool = ..., state_changed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., retry_count: _Optional[int] = ..., setup_phase: _Optional[int] = ..., setup_complete: bool = ..., setup_error: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., shutdown_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., cpu_millicores: _Optional[int] = ..., memory_mb: _Optional[int] = ..., disk_gb: _Optional[int] = ..., total_running_seconds: _Optional[int] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., started_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., stopped_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., destroyed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., protected: bool = ..., deletion_requested_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., deletion_grace_until: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., preset_name: _Optional[str] = ..., network: _Optional[str] = ..., ports: _Optional[_Iterable[_Union[_port_pb2.Port, _Mapping]]] = ..., isolation_tier: _Optional[_Union[IsolationTier, str]] = ..., operation_generation: _Optional[int] = ..., source_selection: _Optional[_Union[EnvironmentSourceSelection, _Mapping]] = ..., network_state: _Optional[_Union[NetworkAttachmentState, str]] = ..., network_failure: _Optional[_Union[NetworkAttachmentFailure, str]] = ..., error_code: _Optional[str] = ..., network_policy: _Optional[_Union[_network_policy_pb2.EnvironmentNetworkPolicy, _Mapping]] = ..., stop_reason: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_stop_enforced: bool = ..., restarted_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., restart_cause: _Optional[str] = ..., host: _Optional[_Union[EnvironmentHost, _Mapping]] = ..., idle_suspend_seconds: _Optional[int] = ..., suspended_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., idle_hibernate_seconds: _Optional[int] = ..., hibernated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., hibernate_reason: _Optional[str] = ..., hibernate_fallback_reason: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., tailscale: _Optional[_Union[_tailscale_pb2.EnvironmentTailscaleStatus, _Mapping]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., network_access: _Optional[_Union[_mesh_peer_pb2.MeshNetworkAccess, str]] = ..., parent_environment_id: _Optional[str] = ..., root_environment_id: _Optional[str] = ..., spawn_depth: _Optional[int] = ..., spawn_max_depth: _Optional[int] = ..., spawn_max_children: _Optional[int] = ..., region: _Optional[str] = ..., idle_stop_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., dedicated_cpu: bool = ..., desktop_wallpaper: _Optional[_Union[EnvironmentDesktopWallpaper, str]] = ...) -> None: ...
 
 class EnvironmentHost(_message.Message):
     __slots__ = ("id", "name")
@@ -402,7 +413,7 @@ class ListEnvironmentsResponse(_message.Message):
     def __init__(self, environments: _Optional[_Iterable[_Union[Environment, _Mapping]]] = ..., next_page_token: _Optional[str] = ..., poll_interval: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class CreateEnvironmentRequest(_message.Message):
-    __slots__ = ("org_id", "preset_id", "name", "ttl_seconds", "isolation_tier", "project_spec", "expected_profile_revision", "confirm_personal_credentials", "confirm_personal_secrets", "omit_application_previews", "network", "source_snapshot_id", "organization", "network_policy", "placement", "request_id", "idle_stop_seconds", "idle_suspend_seconds", "idle_hibernate_seconds", "labels", "tailscale", "visibility", "network_access", "allow_spawn", "spawn_max_depth", "spawn_max_children", "region", "dedicated_cpu", "import_spec")
+    __slots__ = ("org_id", "preset_id", "name", "ttl_seconds", "isolation_tier", "project_spec", "expected_profile_revision", "confirm_personal_credentials", "confirm_personal_secrets", "omit_application_previews", "network", "source_snapshot_id", "organization", "network_policy", "placement", "request_id", "idle_stop_seconds", "idle_suspend_seconds", "idle_hibernate_seconds", "labels", "tailscale", "visibility", "network_access", "allow_spawn", "spawn_max_depth", "spawn_max_children", "region", "dedicated_cpu", "import_spec", "desktop_wallpaper")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -439,6 +450,7 @@ class CreateEnvironmentRequest(_message.Message):
     REGION_FIELD_NUMBER: _ClassVar[int]
     DEDICATED_CPU_FIELD_NUMBER: _ClassVar[int]
     IMPORT_SPEC_FIELD_NUMBER: _ClassVar[int]
+    DESKTOP_WALLPAPER_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     preset_id: str
     name: str
@@ -468,7 +480,8 @@ class CreateEnvironmentRequest(_message.Message):
     region: str
     dedicated_cpu: bool
     import_spec: _environment_import_pb2.EnvironmentImportSpec
-    def __init__(self, org_id: _Optional[str] = ..., preset_id: _Optional[str] = ..., name: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., isolation_tier: _Optional[_Union[IsolationTier, str]] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., expected_profile_revision: _Optional[int] = ..., confirm_personal_credentials: bool = ..., confirm_personal_secrets: bool = ..., omit_application_previews: bool = ..., network: _Optional[str] = ..., source_snapshot_id: _Optional[str] = ..., organization: _Optional[str] = ..., network_policy: _Optional[str] = ..., placement: _Optional[_Union[EnvironmentPlacement, _Mapping]] = ..., request_id: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_suspend_seconds: _Optional[int] = ..., idle_hibernate_seconds: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., tailscale: _Optional[_Union[_tailscale_pb2.CreateEnvironmentTailscaleSelection, _Mapping]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., network_access: _Optional[_Union[_mesh_peer_pb2.MeshNetworkAccess, str]] = ..., allow_spawn: bool = ..., spawn_max_depth: _Optional[int] = ..., spawn_max_children: _Optional[int] = ..., region: _Optional[str] = ..., dedicated_cpu: bool = ..., import_spec: _Optional[_Union[_environment_import_pb2.EnvironmentImportSpec, _Mapping]] = ...) -> None: ...
+    desktop_wallpaper: EnvironmentDesktopWallpaper
+    def __init__(self, org_id: _Optional[str] = ..., preset_id: _Optional[str] = ..., name: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., isolation_tier: _Optional[_Union[IsolationTier, str]] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., expected_profile_revision: _Optional[int] = ..., confirm_personal_credentials: bool = ..., confirm_personal_secrets: bool = ..., omit_application_previews: bool = ..., network: _Optional[str] = ..., source_snapshot_id: _Optional[str] = ..., organization: _Optional[str] = ..., network_policy: _Optional[str] = ..., placement: _Optional[_Union[EnvironmentPlacement, _Mapping]] = ..., request_id: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_suspend_seconds: _Optional[int] = ..., idle_hibernate_seconds: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., tailscale: _Optional[_Union[_tailscale_pb2.CreateEnvironmentTailscaleSelection, _Mapping]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., network_access: _Optional[_Union[_mesh_peer_pb2.MeshNetworkAccess, str]] = ..., allow_spawn: bool = ..., spawn_max_depth: _Optional[int] = ..., spawn_max_children: _Optional[int] = ..., region: _Optional[str] = ..., dedicated_cpu: bool = ..., import_spec: _Optional[_Union[_environment_import_pb2.EnvironmentImportSpec, _Mapping]] = ..., desktop_wallpaper: _Optional[_Union[EnvironmentDesktopWallpaper, str]] = ...) -> None: ...
 
 class EnvironmentPlacement(_message.Message):
     __slots__ = ("host", "region")
@@ -1448,6 +1461,22 @@ class SetEnvironmentVisibilityResponse(_message.Message):
     VISIBILITY_FIELD_NUMBER: _ClassVar[int]
     visibility: EnvironmentVisibility
     def __init__(self, visibility: _Optional[_Union[EnvironmentVisibility, str]] = ...) -> None: ...
+
+class SetEnvironmentDesktopWallpaperRequest(_message.Message):
+    __slots__ = ("org_id", "environment_id", "desktop_wallpaper")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    DESKTOP_WALLPAPER_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    environment_id: str
+    desktop_wallpaper: EnvironmentDesktopWallpaper
+    def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., desktop_wallpaper: _Optional[_Union[EnvironmentDesktopWallpaper, str]] = ...) -> None: ...
+
+class SetEnvironmentDesktopWallpaperResponse(_message.Message):
+    __slots__ = ("desktop_wallpaper",)
+    DESKTOP_WALLPAPER_FIELD_NUMBER: _ClassVar[int]
+    desktop_wallpaper: EnvironmentDesktopWallpaper
+    def __init__(self, desktop_wallpaper: _Optional[_Union[EnvironmentDesktopWallpaper, str]] = ...) -> None: ...
 
 class ForkEnvironmentRequest(_message.Message):
     __slots__ = ("org_id", "source_environment_id", "name", "ttl_seconds", "project_spec", "expected_profile_revision", "confirm_personal_credentials", "confirm_personal_secrets", "omit_application_previews", "network", "network_policy", "organization", "request_id", "idle_stop_seconds", "idle_suspend_seconds", "idle_hibernate_seconds", "labels", "visibility", "region")

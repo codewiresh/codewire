@@ -104,6 +104,8 @@ service EnvironmentService {
   // Changes who in the organization can see and use a Sandbox. Switching from
   // ORGANIZATION to PRIVATE ends active non-creator streams on it.
   rpc SetEnvironmentVisibility(SetEnvironmentVisibilityRequest) returns (SetEnvironmentVisibilityResponse);
+  // Changes a Sandbox's XFCE desktop wallpaper mode (`anime` vs `black`).
+  rpc SetEnvironmentDesktopWallpaper(SetEnvironmentDesktopWallpaperRequest) returns (SetEnvironmentDesktopWallpaperResponse);
   rpc ListEnvironmentAccess(ListEnvironmentAccessRequest) returns (ListEnvironmentAccessResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
@@ -292,6 +294,8 @@ message Environment {
   // Whether this Sandbox reserves dedicated (1:1) host CPU (Reserved VM,
   // Confidential VM, or organization-wide dedicated CPU).
   bool dedicated_cpu = 63;
+  // XFCE desktop wallpaper mode for this Sandbox (`anime` or `black`).
+  EnvironmentDesktopWallpaper desktop_wallpaper = 64;
 }
 
 // The host an environment runs on, as it is now.
@@ -445,6 +449,9 @@ message CreateEnvironmentRequest {
   // via EnvironmentImportService. Mutually exclusive with `source_snapshot_id`
   // and `isolation_tier == ISOLATION_TIER_CONFIDENTIAL`.
   EnvironmentImportSpec import_spec = 48;
+  // XFCE desktop wallpaper mode for this Sandbox. Unspecified defaults to
+  // ENVIRONMENT_DESKTOP_WALLPAPER_ANIME.
+  EnvironmentDesktopWallpaper desktop_wallpaper = 49;
 }
 
 // An environment's placement (#3609, #7668). At most one field is set.
@@ -1135,6 +1142,24 @@ message SetEnvironmentVisibilityRequest {
 
 message SetEnvironmentVisibilityResponse {
   EnvironmentVisibility visibility = 1;
+}
+
+enum EnvironmentDesktopWallpaper {
+  ENVIRONMENT_DESKTOP_WALLPAPER_UNSPECIFIED = 0;
+  // Pick a random anime wallpaper from the workspace image on each desktop start.
+  ENVIRONMENT_DESKTOP_WALLPAPER_ANIME = 1;
+  // Solid black desktop background.
+  ENVIRONMENT_DESKTOP_WALLPAPER_BLACK = 2;
+}
+
+message SetEnvironmentDesktopWallpaperRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  EnvironmentDesktopWallpaper desktop_wallpaper = 3;
+}
+
+message SetEnvironmentDesktopWallpaperResponse {
+  EnvironmentDesktopWallpaper desktop_wallpaper = 1;
 }
 
 // Clones a running or suspended `standard` Sandbox directly into a new Sandbox

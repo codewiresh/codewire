@@ -1288,6 +1288,10 @@ fn sandbox_routes() -> Router<AppState> {
             post(sandbox_settings::update_visibility).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
+            "/{slug}/{environment_id}/_actions/desktop-wallpaper",
+            post(sandbox_settings::update_desktop_wallpaper).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/{slug}/{environment_id}/_actions/identity-groups/grant",
             post(sandbox_settings::grant_identity_group).layer(DefaultBodyLimit::max(2048)),
         )

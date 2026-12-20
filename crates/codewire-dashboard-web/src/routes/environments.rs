@@ -182,6 +182,7 @@ struct EnvironmentSubmission {
     tailscale_control_url: String,
     tailscale_accept_routes: bool,
     visibility: String,
+    desktop_wallpaper: String,
     placement: String,
     region: String,
     source_snapshot_id: String,
@@ -332,6 +333,8 @@ impl EnvironmentSubmission {
             tailscale_control_url: take(&mut values, "tailscale_control_url"),
             tailscale_accept_routes: !take(&mut values, "tailscale_accept_routes").is_empty(),
             visibility: normalize_visibility(&take(&mut values, "visibility")).to_owned(),
+            desktop_wallpaper: normalize_desktop_wallpaper(&take(&mut values, "desktop_wallpaper"))
+                .to_owned(),
             placement: take(&mut values, "placement").trim().to_owned(),
             region: take(&mut values, "region").trim().to_owned(),
             source_snapshot_id: take(&mut values, "source_snapshot_id").trim().to_owned(),
@@ -409,6 +412,7 @@ impl EnvironmentSubmission {
             tailscale_accept_routes: self.tailscale_accept_routes,
             tailscale_connections: None,
             visibility: normalize_visibility(&self.visibility).to_owned(),
+            desktop_wallpaper: normalize_desktop_wallpaper(&self.desktop_wallpaper).to_owned(),
             image: input.image.trim().to_owned(),
             repositories: repository_rows(&input.repositories),
             install_command: input.install_command.clone(),
@@ -678,6 +682,11 @@ impl EnvironmentSubmission {
         request.visibility = match self.visibility.trim() {
             "organization" => codewire_proto::codewire::v1::EnvironmentVisibility::Organization,
             _ => codewire_proto::codewire::v1::EnvironmentVisibility::Private,
+        }
+        .into();
+        request.desktop_wallpaper = match self.desktop_wallpaper.trim() {
+            "black" => codewire_proto::codewire::v1::EnvironmentDesktopWallpaper::Black,
+            _ => codewire_proto::codewire::v1::EnvironmentDesktopWallpaper::Anime,
         }
         .into();
         Some(request)
@@ -2208,6 +2217,14 @@ pub(super) fn normalize_visibility(value: &str) -> &'static str {
     }
 }
 
+pub(super) fn normalize_desktop_wallpaper(value: &str) -> &'static str {
+    if value.trim() == "black" {
+        "black"
+    } else {
+        "anime"
+    }
+}
+
 /// Confidential actions follow the deployment's switch. Whether the
 /// organization has opted in, and the caller is its member, is the server's
 /// decision; it refuses with its reason.
@@ -2605,6 +2622,7 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         tailscale_accept_routes: true,
         tailscale_connections: None,
         visibility: "private".to_owned(),
+        desktop_wallpaper: "anime".to_owned(),
         image: codewire_workspace_image::PUBLIC_IMAGE.to_owned(),
         repositories: vec![EnvironmentRepositoryFormRow {
             index: 100,
@@ -3000,6 +3018,9 @@ pub(super) fn page_message(value: &str) -> &'static str {
         "network-policy-updated" => "Network policy saved.",
         "tailscale-updated" => "Tailscale settings updated.",
         "visibility-updated" => "Sandbox privacy saved.",
+        "desktop-wallpaper-updated" => {
+            "Desktop wallpaper saved. Takes effect on next desktop start."
+        }
         "identity-group-granted" => "Identity group granted.",
         "identity-group-revoked" => "Identity group revoked.",
         _ => "",
@@ -3140,6 +3161,12 @@ pub(super) fn page_error(value: &str) -> &'static str {
             "Sandbox privacy could not be saved. Open Edit again to review the current setting."
         }
         "visibility-not-authorized" => "Only the Sandbox owner can change its privacy.",
+        "desktop-wallpaper-change-failed" => {
+            "Could not update the desktop wallpaper right now. Try again."
+        }
+        "desktop-wallpaper-not-authorized" => {
+            "You do not have permission to change this Sandbox's desktop wallpaper."
+        }
         "identity-groups-not-authorized" => {
             "Only an organization owner or admin can change identity groups."
         }
@@ -4065,6 +4092,7 @@ mod tests {
                 id: "env-test".into(),
                 created_by: "user-1".into(),
                 visibility: "private",
+                desktop_wallpaper: "anime",
                 lifecycle_only: false,
                 name: "Confidential test".into(),
                 state: "running",
@@ -4175,6 +4203,7 @@ mod tests {
             id: id.into(),
             created_by: "user-1".into(),
             visibility: "private",
+            desktop_wallpaper: "anime",
             lifecycle_only: false,
             name: "Resize test".into(),
             state: "running",
@@ -6674,6 +6703,7 @@ mod tests {
                 id: env_id.into(),
                 created_by: "user-1".into(),
                 visibility: "private",
+                desktop_wallpaper: "anime",
                 lifecycle_only: false,
                 name: "stop-menu-test".into(),
                 state: "running",

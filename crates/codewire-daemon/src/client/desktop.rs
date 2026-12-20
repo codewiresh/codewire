@@ -11,7 +11,7 @@ impl SessionClient {
         let mut client = self.inner.clone();
         desktop(
             client
-                .start_desktop(self.authorized(v1::StartDesktopRequest {}))
+                .start_desktop(self.authorized(v1::StartDesktopRequest::default()))
                 .await?
                 .into_inner()
                 .desktop,

@@ -164,7 +164,30 @@
           </span>
           <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
         </button>
+        <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="wallpaper">
+          <span class="cw-sandbox-section-name">Desktop wallpaper</span>
+          <span class="cw-sandbox-section-value" data-sandbox-summary>{{ form.desktop_wallpaper_summary() }}</span>
+          <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+        </button>
       </div>
+      <section class="cw-sandbox-inline" data-sandbox-detail="wallpaper" aria-label="Desktop wallpaper">
+        <div class="cw-privacy-option-list" role="radiogroup" aria-label="Desktop wallpaper">
+          <label class="cw-privacy-option">
+            <span class="cw-privacy-option-copy">
+              <strong>Anime</strong>
+              <small>Pick a random anime wallpaper each time the Sandbox desktop starts.</small>
+            </span>
+            <input class="cw-radio" type="radio" name="desktop_wallpaper" value="anime"{% if form.desktop_wallpaper_selected("anime") %} checked{% endif %}>
+          </label>
+          <label class="cw-privacy-option">
+            <span class="cw-privacy-option-copy">
+              <strong>Black</strong>
+              <small>Solid black desktop background.</small>
+            </span>
+            <input class="cw-radio" type="radio" name="desktop_wallpaper" value="black"{% if form.desktop_wallpaper_selected("black") %} checked{% endif %}>
+          </label>
+        </div>
+      </section>
       <section class="cw-sandbox-inline cw-privacy-page" data-sandbox-detail="privacy" data-org-name="{{ organization.name }}" aria-label="Privacy">
         <div class="cw-privacy-option-list" role="radiogroup" aria-label="Sandbox privacy">
           <label class="cw-privacy-option">

@@ -2044,7 +2044,7 @@ async fn a_daemon_in_an_image_without_a_desktop_reports_it_unavailable() {
     assert!(desktop.running.is_none());
 
     let refused = client
-        .start_desktop(v1::StartDesktopRequest {})
+        .start_desktop(v1::StartDesktopRequest::default())
         .await
         .unwrap_err();
     assert_eq!(

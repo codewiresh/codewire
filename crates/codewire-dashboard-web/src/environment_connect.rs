@@ -5,16 +5,17 @@ use codewire_proto::codewire::{
     console::v1::{EnvironmentSetupServiceClient, GetEnvironmentCreateOptionsRequest},
     v1::{
         CreateEnvironmentRequest, CreatePortRequest, DeleteEnvironmentRequest, DeletePortRequest,
-        DesiredState, Environment, EnvironmentMetricsWindow, EnvironmentResizeExecutionMode,
-        EnvironmentResizeOperation, EnvironmentResizeOperationState, EnvironmentResizePlan,
-        EnvironmentResources, EnvironmentServiceClient, EnvironmentSourcesUpdateOutcome,
-        EnvironmentState, EnvironmentVisibility, GetEnvironmentRequest,
-        GetEnvironmentResizeOperationRequest, GetEnvironmentTrustReportRequest,
-        ListEnvironmentsRequest, ListPortsRequest, PlanEnvironmentResizeRequest, Port, PortAccess,
-        PortServiceClient, ResizeEnvironmentRequest, SetEnvironmentVisibilityRequest,
-        StartEnvironmentRequest, StopEnvironmentRequest, StreamEnvironmentMetricsRequest,
-        StreamEnvironmentMetricsResponse, StreamLogsRequest, StreamLogsResponse,
-        UpdateEnvironmentSourcesRequest,
+        DesiredState, Environment, EnvironmentDesktopWallpaper, EnvironmentMetricsWindow,
+        EnvironmentResizeExecutionMode, EnvironmentResizeOperation,
+        EnvironmentResizeOperationState, EnvironmentResizePlan, EnvironmentResources,
+        EnvironmentServiceClient, EnvironmentSourcesUpdateOutcome, EnvironmentState,
+        EnvironmentVisibility, GetEnvironmentRequest, GetEnvironmentResizeOperationRequest,
+        GetEnvironmentTrustReportRequest, ListEnvironmentsRequest, ListPortsRequest,
+        PlanEnvironmentResizeRequest, Port, PortAccess, PortServiceClient,
+        ResizeEnvironmentRequest, SetEnvironmentDesktopWallpaperRequest,
+        SetEnvironmentVisibilityRequest, StartEnvironmentRequest, StopEnvironmentRequest,
+        StreamEnvironmentMetricsRequest, StreamEnvironmentMetricsResponse, StreamLogsRequest,
+        StreamLogsResponse, UpdateEnvironmentSourcesRequest,
     },
 };
 use connectrpc::{ConnectError, client::ClientConfig};
@@ -719,6 +720,28 @@ pub(crate) async fn set_visibility(
         .unwrap_or(EnvironmentVisibility::Private))
 }
 
+pub(crate) async fn set_desktop_wallpaper(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: String,
+    environment_id: String,
+    desktop_wallpaper: EnvironmentDesktopWallpaper,
+) -> Result<EnvironmentDesktopWallpaper, ConnectError> {
+    let response = environment_client(state, cookie)
+        .set_environment_desktop_wallpaper(SetEnvironmentDesktopWallpaperRequest {
+            org_id,
+            environment_id,
+            desktop_wallpaper: desktop_wallpaper.into(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(response
+        .desktop_wallpaper
+        .as_known()
+        .unwrap_or(EnvironmentDesktopWallpaper::Anime))
+}
+
 pub(crate) async fn update_environment_sources(
     state: &AppState,
     cookie: HeaderValue,
@@ -1231,6 +1254,10 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
         visibility: match environment.visibility.as_known() {
             Some(EnvironmentVisibility::Organization) => "organization",
             _ => "private",
+        },
+        desktop_wallpaper: match environment.desktop_wallpaper.as_known() {
+            Some(EnvironmentDesktopWallpaper::Black) => "black",
+            _ => "anime",
         },
         lifecycle_only: false,
         name: display_name,

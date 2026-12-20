@@ -268,9 +268,12 @@ case "$*" in
   *) exit 99 ;;
 esac
 EOF
-mkdir -p "$work/desktop/share" "$work/desktop/xdg/xfce4/panel" "$work/desktop/xdg/autostart" \
+mkdir -p "$work/desktop/share/wallpapers" "$work/desktop/xdg/xfce4/panel" "$work/desktop/xdg/autostart" \
   "$work/themes/Codewire/gtk-3.0" "$work/chromium-lib" "$work/apt/sources.list.d"
+cp "$ROOT/images/workspace/desktop/pick-wallpaper" "$work/desktop/pick-wallpaper"
+chmod 0755 "$work/desktop/pick-wallpaper"
 touch "$work/desktop/share/wallpaper.svg" "$work/desktop/share/codewire.svg" \
+  "$work/desktop/share/wallpapers/01-sample.jpg" \
   "$work/desktop/xdg/xfce4/panel/default.xml" "$work/desktop/xdg/autostart/codewire-terminal.desktop" \
   "$work/desktop/xdg/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml" \
   "$work/themes/Codewire/gtk-3.0/gtk.css" "$work/chromium-lib/chromium"
@@ -558,7 +561,7 @@ for desktop_failure in missing-launcher missing-defaults writable-launcher wrong
   bus-in-tmp abstract-bus ssh-agent gpg-agent agent-replaced lingers leaves-a-child \
   starts-without-a-password server-asks-for-nothing password-file-open password-in-arguments \
   password-in-environment password-printed leaves-the-password-file never-says-ready \
-  no-wallpaper no-theme chromium-setuid-helper chromium-sandbox-off chromium-any-debugging-port \
+  no-wallpaper no-wallpaper-picker empty-wallpapers no-theme chromium-setuid-helper chromium-sandbox-off chromium-any-debugging-port \
   chromium-refuses-9222 chromium-silent-refusal chromium-passes-inherited-flags debian-source-left \
   chromium-crashes chromium-renders-nothing; do
   reset_desktop
@@ -595,6 +598,8 @@ for desktop_failure in missing-launcher missing-defaults writable-launcher wrong
       leaves-the-password-file) FAKE_DESKTOP_LINGERS=password-file FAKE_DESKTOP_STOP_POLLS=5 ;;
       never-says-ready) FAKE_DESKTOP_START=silent ;;
       no-wallpaper) rm "$work/desktop/share/wallpaper.svg" ;;
+      no-wallpaper-picker) chmod -x "$work/desktop/pick-wallpaper" ;;
+      empty-wallpapers) rm -f "$work/desktop/share/wallpapers/"* ;;
       no-theme) rm "$work/themes/Codewire/gtk-3.0/gtk.css" ;;
       chromium-setuid-helper)
         touch "$work/chromium-lib/chrome-sandbox"
@@ -624,9 +629,10 @@ for desktop_failure in missing-launcher missing-defaults writable-launcher wrong
       fail "desktop failure $desktop_failure came from an earlier check"
   )
   assert_no_launcher "$desktop_failure"
-  chmod 0755 "$work/desktop/start"
+  chmod 0755 "$work/desktop/start" "$work/desktop/pick-wallpaper"
   touch "$work/desktop/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml" \
-    "$work/desktop/share/wallpaper.svg" "$work/themes/Codewire/gtk-3.0/gtk.css"
+    "$work/desktop/share/wallpaper.svg" "$work/desktop/share/wallpapers/01-sample.jpg" \
+    "$work/themes/Codewire/gtk-3.0/gtk.css"
   rm -f "$work/chromium-lib/chrome-sandbox" "$work/apt/sources.list.d/chromium.sources"
   cp "$CHROMIUM_DEFAULTS" "$work/chromium-flags"
   [[ -e "$work/bin/Xvnc" ]] || ln -s agent "$work/bin/Xvnc"
@@ -839,4 +845,70 @@ status=$?
 set -e
 [[ "$status" -eq 42 ]] || fail 'Rust dispatcher lost the tool exit status'
 
-echo 'workspace agent PID and Rust dispatcher contracts: OK'
+# Exercise the real desktop wallpaper picker and per-start XDG overlay.
+real_desktop="$ROOT/images/workspace/desktop"
+shipped_wallpapers=("$real_desktop"/share/wallpapers/*.jpg)
+[[ "${#shipped_wallpapers[@]}" -eq 6 ]] ||
+  fail "expected 6 shipped desktop wallpapers, found ${#shipped_wallpapers[@]}"
+declare -A seen_wallpapers=()
+for _ in $(seq 1 25); do
+  picked="$("$real_desktop/pick-wallpaper" "$real_desktop")"
+  [[ "$picked" == "$real_desktop/share/wallpapers/"*.jpg && -f "$picked" && -r "$picked" ]] ||
+    fail "pick-wallpaper returned invalid path: $picked"
+  seen_wallpapers["$picked"]=1
+done
+[[ "${#seen_wallpapers[@]}" -ge 2 ]] ||
+  fail 'pick-wallpaper did not vary across 25 draws from 6 wallpapers'
+
+# Missing or empty wallpaper directories fall back cleanly to wallpaper.svg.
+fallback_root="$work/desktop-fallback"
+mkdir -p "$fallback_root/share"
+touch "$fallback_root/share/wallpaper.svg"
+picked="$("$real_desktop/pick-wallpaper" "$fallback_root")"
+[[ "$picked" = "$fallback_root/share/wallpaper.svg" ]] ||
+  fail "missing wallpapers dir did not fall back to wallpaper.svg: $picked"
+mkdir -p "$fallback_root/share/wallpapers"
+touch "$fallback_root/share/wallpapers/README.txt"
+picked="$("$real_desktop/pick-wallpaper" "$fallback_root")"
+[[ "$picked" = "$fallback_root/share/wallpaper.svg" ]] ||
+  fail "empty wallpapers dir did not fall back to wallpaper.svg: $picked"
+
+# Exercise the overlay helper in desktop/start with a path that needs XML escaping.
+overlay_root="$work/desktop-overlay"
+overlay_runtime="$work/desktop-overlay-runtime"
+mkdir -p "$overlay_root/share/wallpapers" "$overlay_root/xdg/xfce4/xfconf/xfce-perchannel-xml" "$overlay_runtime"
+cp "$real_desktop/pick-wallpaper" "$overlay_root/pick-wallpaper"
+cp "$real_desktop/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml" \
+  "$overlay_root/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+touch "$overlay_root/share/wallpaper.svg" "$overlay_root/share/wallpapers/rain&shine.jpg"
+bash -euo pipefail -c '
+  here=$1
+  runtime_dir=$2
+  eval "$(sed -n "/^configure_wallpaper_overlay()/,/^}/p" "$3")"
+  configure_wallpaper_overlay
+' _ "$overlay_root" "$overlay_runtime" "$real_desktop/start"
+overlay_xml="$overlay_runtime/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+[[ -f "$overlay_xml" ]] || fail 'configure_wallpaper_overlay did not write xfce4-desktop.xml'
+[[ "$(grep -cF "value=\"$overlay_root/share/wallpapers/rain&amp;shine.jpg\"" "$overlay_xml")" -eq 2 ]] ||
+  fail 'configure_wallpaper_overlay did not escape and apply wallpaper to both monitors'
+grep -Fq 'value="/opt/codewire/desktop/share/wallpaper.svg"' \
+  "$overlay_root/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml" ||
+  fail 'configure_wallpaper_overlay mutated the template xfce4-desktop.xml'
+
+# Black mode writes a solid black overlay with image-style=0 and no last-image.
+overlay_black_runtime="$work/desktop-overlay-black-runtime"
+mkdir -p "$overlay_black_runtime"
+CODEWIRE_DESKTOP_WALLPAPER=black bash -euo pipefail -c '
+  here=$1
+  runtime_dir=$2
+  eval "$(sed -n "/^configure_wallpaper_overlay()/,/^}/p" "$3")"
+  configure_wallpaper_overlay
+' _ "$overlay_root" "$overlay_black_runtime" "$real_desktop/start"
+black_xml="$overlay_black_runtime/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+[[ -f "$black_xml" ]] || fail 'configure_wallpaper_overlay (black) did not write xfce4-desktop.xml'
+[[ "$(grep -cF 'name="image-style" type="int" value="0"' "$black_xml")" -eq 2 ]] ||
+  fail 'configure_wallpaper_overlay (black) did not set image-style=0 on both monitors'
+! grep -Fq 'last-image' "$black_xml" ||
+  fail 'configure_wallpaper_overlay (black) unexpectedly set last-image'
+
+echo 'workspace agent PID, Rust dispatcher and desktop wallpaper contracts: OK'

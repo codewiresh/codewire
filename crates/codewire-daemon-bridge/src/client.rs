@@ -232,9 +232,14 @@ impl DaemonClient {
     /// The desktop calls return the daemon's answer and its refusal as they
     /// came, for [`crate::desktop`] to vet: a refusal's message is the
     /// workload's own text.
-    pub async fn start_desktop(&self) -> Result<Option<v1::Desktop>, tonic::Status> {
+    pub async fn start_desktop(
+        &self,
+        wallpaper: &str,
+    ) -> Result<Option<v1::Desktop>, tonic::Status> {
         let mut client = self.inner.clone();
-        let request = self.authorized(v1::StartDesktopRequest {});
+        let request = self.authorized(v1::StartDesktopRequest {
+            wallpaper: wallpaper.to_owned(),
+        });
         Ok(client.start_desktop(request).await?.into_inner().desktop)
     }
 

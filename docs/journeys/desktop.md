@@ -263,18 +263,19 @@ browser sign-in. Production serves the same dashboard image
   ```
 
 - **Proof:**
-  - the picture shows the Codewire wordmark on a dark background, one dark
-    panel along the top with the applications menu, a terminal, Chromium,
-    the file manager and a clock, and one open terminal in the dashboard
-    terminal's colours whose prompt is in `/workspace`; no desktop icons,
-    no second panel;
+  - the picture shows one of the 20 shipped anime wallpapers filling the
+    screen (not yet observed), one dark panel along the top with the
+    applications menu, a terminal, Chromium, the file manager and a clock, and
+    one open terminal in the dashboard terminal's colours whose prompt is in
+    `/workspace`; no desktop icons, no second panel;
   - the terminal was there without anyone opening it: `xdotool search`
     prints its window before any input was sent;
   - a window opened from the panel has a dark frame and dark controls;
+  - stopping and starting the desktop again without customizing the wallpaper
+    can pick another wallpaper from the 20-image set (not yet observed);
   - after the user's change and a restart of the desktop, the change is
     still there: the home keeps it;
-  - at another size the wallpaper still fills the screen and the wordmark
-    is whole.
+  - at another size the wallpaper still fills the screen cleanly.
 - **Gotchas:** an environment whose home already held a desktop's settings
   shows those, by design; walk the first-start state in a new environment.
 - **Observed:** partly, a first start only, in the 2026-11-22 walks on Dev and

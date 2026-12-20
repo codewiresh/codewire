@@ -130,6 +130,7 @@ pub(crate) struct SandboxSettingsTemplate<'a> {
     pub(crate) editor: Option<crate::view::EnvironmentSourcesEditView>,
     pub(crate) visibility: &'a str,
     pub(crate) can_edit_visibility: bool,
+    pub(crate) desktop_wallpaper: &'a str,
     pub(crate) has_personal_sources: bool,
     pub(crate) network_selection: &'a str,
     pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
@@ -141,6 +142,18 @@ pub(crate) struct SandboxSettingsTemplate<'a> {
 }
 
 impl SandboxSettingsTemplate<'_> {
+    pub(crate) fn is_black_wallpaper(&self) -> bool {
+        self.desktop_wallpaper == "black"
+    }
+
+    pub(crate) fn desktop_wallpaper_summary(&self) -> &'static str {
+        if self.is_black_wallpaper() {
+            "Black"
+        } else {
+            "Anime"
+        }
+    }
+
     pub(crate) fn sources_summary(&self) -> String {
         let Some(editor) = self.editor.as_ref() else {
             return "None".to_owned();

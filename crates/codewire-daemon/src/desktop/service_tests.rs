@@ -47,7 +47,7 @@ async fn the_desktop_calls_need_the_daemons_token() {
     let (service, _listener) = service(temp.path()).await;
     for refused in [
         service
-            .start_desktop(Request::new(v1::StartDesktopRequest {}))
+            .start_desktop(Request::new(v1::StartDesktopRequest::default()))
             .await
             .map(|_| ()),
         service
@@ -89,7 +89,7 @@ async fn the_generic_session_calls_neither_take_the_desktops_name_nor_drive_its_
     assert_eq!(taken.code(), Code::InvalidArgument, "{taken:?}");
 
     service
-        .start_desktop(authorized(v1::StartDesktopRequest {}))
+        .start_desktop(authorized(v1::StartDesktopRequest::default()))
         .await
         .unwrap();
     let sessions = service

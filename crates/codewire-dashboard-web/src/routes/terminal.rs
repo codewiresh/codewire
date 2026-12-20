@@ -277,6 +277,7 @@ mod tests {
                 id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into(),
                 created_by: "synthetic-account".into(),
                 visibility: "private",
+                desktop_wallpaper: "anime",
                 lifecycle_only: false,
                 name: "demo".into(),
                 state,

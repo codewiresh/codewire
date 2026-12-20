@@ -126,6 +126,9 @@ const (
 	// EnvironmentServiceSetEnvironmentVisibilityProcedure is the fully-qualified name of the
 	// EnvironmentService's SetEnvironmentVisibility RPC.
 	EnvironmentServiceSetEnvironmentVisibilityProcedure = "/codewire.v1.EnvironmentService/SetEnvironmentVisibility"
+	// EnvironmentServiceSetEnvironmentDesktopWallpaperProcedure is the fully-qualified name of the
+	// EnvironmentService's SetEnvironmentDesktopWallpaper RPC.
+	EnvironmentServiceSetEnvironmentDesktopWallpaperProcedure = "/codewire.v1.EnvironmentService/SetEnvironmentDesktopWallpaper"
 	// EnvironmentServiceListEnvironmentAccessProcedure is the fully-qualified name of the
 	// EnvironmentService's ListEnvironmentAccess RPC.
 	EnvironmentServiceListEnvironmentAccessProcedure = "/codewire.v1.EnvironmentService/ListEnvironmentAccess"
@@ -218,6 +221,8 @@ type EnvironmentServiceClient interface {
 	// Changes who in the organization can see and use a Sandbox. Switching from
 	// ORGANIZATION to PRIVATE ends active non-creator streams on it.
 	SetEnvironmentVisibility(context.Context, *connect.Request[v1.SetEnvironmentVisibilityRequest]) (*connect.Response[v1.SetEnvironmentVisibilityResponse], error)
+	// Changes a Sandbox's XFCE desktop wallpaper mode (`anime` vs `black`).
+	SetEnvironmentDesktopWallpaper(context.Context, *connect.Request[v1.SetEnvironmentDesktopWallpaperRequest]) (*connect.Response[v1.SetEnvironmentDesktopWallpaperResponse], error)
 	ListEnvironmentAccess(context.Context, *connect.Request[v1.ListEnvironmentAccessRequest]) (*connect.Response[v1.ListEnvironmentAccessResponse], error)
 	GrantEnvironmentAccess(context.Context, *connect.Request[v1.GrantEnvironmentAccessRequest]) (*connect.Response[v1.GrantEnvironmentAccessResponse], error)
 	RevokeEnvironmentAccess(context.Context, *connect.Request[v1.RevokeEnvironmentAccessRequest]) (*connect.Response[v1.RevokeEnvironmentAccessResponse], error)
@@ -434,6 +439,12 @@ func NewEnvironmentServiceClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(environmentServiceMethods.ByName("SetEnvironmentVisibility")),
 			connect.WithClientOptions(opts...),
 		),
+		setEnvironmentDesktopWallpaper: connect.NewClient[v1.SetEnvironmentDesktopWallpaperRequest, v1.SetEnvironmentDesktopWallpaperResponse](
+			httpClient,
+			baseURL+EnvironmentServiceSetEnvironmentDesktopWallpaperProcedure,
+			connect.WithSchema(environmentServiceMethods.ByName("SetEnvironmentDesktopWallpaper")),
+			connect.WithClientOptions(opts...),
+		),
 		listEnvironmentAccess: connect.NewClient[v1.ListEnvironmentAccessRequest, v1.ListEnvironmentAccessResponse](
 			httpClient,
 			baseURL+EnvironmentServiceListEnvironmentAccessProcedure,
@@ -478,43 +489,44 @@ func NewEnvironmentServiceClient(httpClient connect.HTTPClient, baseURL string, 
 
 // environmentServiceClient implements EnvironmentServiceClient.
 type environmentServiceClient struct {
-	listEnvironments              *connect.Client[v1.ListEnvironmentsRequest, v1.ListEnvironmentsResponse]
-	createEnvironment             *connect.Client[v1.CreateEnvironmentRequest, v1.CreateEnvironmentResponse]
-	forkEnvironment               *connect.Client[v1.ForkEnvironmentRequest, v1.ForkEnvironmentResponse]
-	getEnvironment                *connect.Client[v1.GetEnvironmentRequest, v1.GetEnvironmentResponse]
-	getEnvironmentProjectSpec     *connect.Client[v1.GetEnvironmentProjectSpecRequest, v1.GetEnvironmentProjectSpecResponse]
-	planEnvironmentResize         *connect.Client[v1.PlanEnvironmentResizeRequest, v1.PlanEnvironmentResizeResponse]
-	resizeEnvironment             *connect.Client[v1.ResizeEnvironmentRequest, v1.ResizeEnvironmentResponse]
-	getEnvironmentResizeOperation *connect.Client[v1.GetEnvironmentResizeOperationRequest, v1.GetEnvironmentResizeOperationResponse]
-	deleteEnvironment             *connect.Client[v1.DeleteEnvironmentRequest, v1.DeleteEnvironmentResponse]
-	stopEnvironment               *connect.Client[v1.StopEnvironmentRequest, v1.StopEnvironmentResponse]
-	startEnvironment              *connect.Client[v1.StartEnvironmentRequest, v1.StartEnvironmentResponse]
-	suspendEnvironment            *connect.Client[v1.SuspendEnvironmentRequest, v1.SuspendEnvironmentResponse]
-	resumeEnvironment             *connect.Client[v1.ResumeEnvironmentRequest, v1.ResumeEnvironmentResponse]
-	updateEnvironmentSources      *connect.Client[v1.UpdateEnvironmentSourcesRequest, v1.UpdateEnvironmentSourcesResponse]
-	protectEnvironment            *connect.Client[v1.ProtectEnvironmentRequest, v1.ProtectEnvironmentResponse]
-	unprotectEnvironment          *connect.Client[v1.UnprotectEnvironmentRequest, v1.UnprotectEnvironmentResponse]
-	cancelEnvironmentDeletion     *connect.Client[v1.CancelEnvironmentDeletionRequest, v1.CancelEnvironmentDeletionResponse]
-	extendEnvironmentTtl          *connect.Client[v1.ExtendEnvironmentTtlRequest, v1.ExtendEnvironmentTtlResponse]
-	setEnvironmentIdleStop        *connect.Client[v1.SetEnvironmentIdleStopRequest, v1.SetEnvironmentIdleStopResponse]
-	setEnvironmentIdleSuspend     *connect.Client[v1.SetEnvironmentIdleSuspendRequest, v1.SetEnvironmentIdleSuspendResponse]
-	setEnvironmentIdleHibernate   *connect.Client[v1.SetEnvironmentIdleHibernateRequest, v1.SetEnvironmentIdleHibernateResponse]
-	hibernateEnvironment          *connect.Client[v1.HibernateEnvironmentRequest, v1.HibernateEnvironmentResponse]
-	setEnvironmentStartupScript   *connect.Client[v1.SetEnvironmentStartupScriptRequest, v1.SetEnvironmentStartupScriptResponse]
-	updateEnvironmentLabels       *connect.Client[v1.UpdateEnvironmentLabelsRequest, v1.UpdateEnvironmentLabelsResponse]
-	getEnvironmentTrustReport     *connect.Client[v1.GetEnvironmentTrustReportRequest, v1.GetEnvironmentTrustReportResponse]
-	getEnvironmentHostKey         *connect.Client[v1.GetEnvironmentHostKeyRequest, v1.GetEnvironmentHostKeyResponse]
-	getEnvironmentDaemonStatus    *connect.Client[v1.GetEnvironmentDaemonStatusRequest, v1.GetEnvironmentDaemonStatusResponse]
-	streamEnvironmentDaemonLogs   *connect.Client[v1.StreamEnvironmentDaemonLogsRequest, v1.StreamEnvironmentDaemonLogsResponse]
-	repairEnvironmentDaemon       *connect.Client[v1.RepairEnvironmentDaemonRequest, v1.RepairEnvironmentDaemonResponse]
-	retryEnvironmentSetup         *connect.Client[v1.RetryEnvironmentSetupRequest, v1.RetryEnvironmentSetupResponse]
-	setEnvironmentVisibility      *connect.Client[v1.SetEnvironmentVisibilityRequest, v1.SetEnvironmentVisibilityResponse]
-	listEnvironmentAccess         *connect.Client[v1.ListEnvironmentAccessRequest, v1.ListEnvironmentAccessResponse]
-	grantEnvironmentAccess        *connect.Client[v1.GrantEnvironmentAccessRequest, v1.GrantEnvironmentAccessResponse]
-	revokeEnvironmentAccess       *connect.Client[v1.RevokeEnvironmentAccessRequest, v1.RevokeEnvironmentAccessResponse]
-	watchEnvironmentCreate        *connect.Client[v1.WatchEnvironmentCreateRequest, v1.WatchEnvironmentCreateResponse]
-	streamLogs                    *connect.Client[v1.StreamLogsRequest, v1.StreamLogsResponse]
-	streamEnvironmentMetrics      *connect.Client[v1.StreamEnvironmentMetricsRequest, v1.StreamEnvironmentMetricsResponse]
+	listEnvironments               *connect.Client[v1.ListEnvironmentsRequest, v1.ListEnvironmentsResponse]
+	createEnvironment              *connect.Client[v1.CreateEnvironmentRequest, v1.CreateEnvironmentResponse]
+	forkEnvironment                *connect.Client[v1.ForkEnvironmentRequest, v1.ForkEnvironmentResponse]
+	getEnvironment                 *connect.Client[v1.GetEnvironmentRequest, v1.GetEnvironmentResponse]
+	getEnvironmentProjectSpec      *connect.Client[v1.GetEnvironmentProjectSpecRequest, v1.GetEnvironmentProjectSpecResponse]
+	planEnvironmentResize          *connect.Client[v1.PlanEnvironmentResizeRequest, v1.PlanEnvironmentResizeResponse]
+	resizeEnvironment              *connect.Client[v1.ResizeEnvironmentRequest, v1.ResizeEnvironmentResponse]
+	getEnvironmentResizeOperation  *connect.Client[v1.GetEnvironmentResizeOperationRequest, v1.GetEnvironmentResizeOperationResponse]
+	deleteEnvironment              *connect.Client[v1.DeleteEnvironmentRequest, v1.DeleteEnvironmentResponse]
+	stopEnvironment                *connect.Client[v1.StopEnvironmentRequest, v1.StopEnvironmentResponse]
+	startEnvironment               *connect.Client[v1.StartEnvironmentRequest, v1.StartEnvironmentResponse]
+	suspendEnvironment             *connect.Client[v1.SuspendEnvironmentRequest, v1.SuspendEnvironmentResponse]
+	resumeEnvironment              *connect.Client[v1.ResumeEnvironmentRequest, v1.ResumeEnvironmentResponse]
+	updateEnvironmentSources       *connect.Client[v1.UpdateEnvironmentSourcesRequest, v1.UpdateEnvironmentSourcesResponse]
+	protectEnvironment             *connect.Client[v1.ProtectEnvironmentRequest, v1.ProtectEnvironmentResponse]
+	unprotectEnvironment           *connect.Client[v1.UnprotectEnvironmentRequest, v1.UnprotectEnvironmentResponse]
+	cancelEnvironmentDeletion      *connect.Client[v1.CancelEnvironmentDeletionRequest, v1.CancelEnvironmentDeletionResponse]
+	extendEnvironmentTtl           *connect.Client[v1.ExtendEnvironmentTtlRequest, v1.ExtendEnvironmentTtlResponse]
+	setEnvironmentIdleStop         *connect.Client[v1.SetEnvironmentIdleStopRequest, v1.SetEnvironmentIdleStopResponse]
+	setEnvironmentIdleSuspend      *connect.Client[v1.SetEnvironmentIdleSuspendRequest, v1.SetEnvironmentIdleSuspendResponse]
+	setEnvironmentIdleHibernate    *connect.Client[v1.SetEnvironmentIdleHibernateRequest, v1.SetEnvironmentIdleHibernateResponse]
+	hibernateEnvironment           *connect.Client[v1.HibernateEnvironmentRequest, v1.HibernateEnvironmentResponse]
+	setEnvironmentStartupScript    *connect.Client[v1.SetEnvironmentStartupScriptRequest, v1.SetEnvironmentStartupScriptResponse]
+	updateEnvironmentLabels        *connect.Client[v1.UpdateEnvironmentLabelsRequest, v1.UpdateEnvironmentLabelsResponse]
+	getEnvironmentTrustReport      *connect.Client[v1.GetEnvironmentTrustReportRequest, v1.GetEnvironmentTrustReportResponse]
+	getEnvironmentHostKey          *connect.Client[v1.GetEnvironmentHostKeyRequest, v1.GetEnvironmentHostKeyResponse]
+	getEnvironmentDaemonStatus     *connect.Client[v1.GetEnvironmentDaemonStatusRequest, v1.GetEnvironmentDaemonStatusResponse]
+	streamEnvironmentDaemonLogs    *connect.Client[v1.StreamEnvironmentDaemonLogsRequest, v1.StreamEnvironmentDaemonLogsResponse]
+	repairEnvironmentDaemon        *connect.Client[v1.RepairEnvironmentDaemonRequest, v1.RepairEnvironmentDaemonResponse]
+	retryEnvironmentSetup          *connect.Client[v1.RetryEnvironmentSetupRequest, v1.RetryEnvironmentSetupResponse]
+	setEnvironmentVisibility       *connect.Client[v1.SetEnvironmentVisibilityRequest, v1.SetEnvironmentVisibilityResponse]
+	setEnvironmentDesktopWallpaper *connect.Client[v1.SetEnvironmentDesktopWallpaperRequest, v1.SetEnvironmentDesktopWallpaperResponse]
+	listEnvironmentAccess          *connect.Client[v1.ListEnvironmentAccessRequest, v1.ListEnvironmentAccessResponse]
+	grantEnvironmentAccess         *connect.Client[v1.GrantEnvironmentAccessRequest, v1.GrantEnvironmentAccessResponse]
+	revokeEnvironmentAccess        *connect.Client[v1.RevokeEnvironmentAccessRequest, v1.RevokeEnvironmentAccessResponse]
+	watchEnvironmentCreate         *connect.Client[v1.WatchEnvironmentCreateRequest, v1.WatchEnvironmentCreateResponse]
+	streamLogs                     *connect.Client[v1.StreamLogsRequest, v1.StreamLogsResponse]
+	streamEnvironmentMetrics       *connect.Client[v1.StreamEnvironmentMetricsRequest, v1.StreamEnvironmentMetricsResponse]
 }
 
 // ListEnvironments calls codewire.v1.EnvironmentService.ListEnvironments.
@@ -672,6 +684,12 @@ func (c *environmentServiceClient) SetEnvironmentVisibility(ctx context.Context,
 	return c.setEnvironmentVisibility.CallUnary(ctx, req)
 }
 
+// SetEnvironmentDesktopWallpaper calls
+// codewire.v1.EnvironmentService.SetEnvironmentDesktopWallpaper.
+func (c *environmentServiceClient) SetEnvironmentDesktopWallpaper(ctx context.Context, req *connect.Request[v1.SetEnvironmentDesktopWallpaperRequest]) (*connect.Response[v1.SetEnvironmentDesktopWallpaperResponse], error) {
+	return c.setEnvironmentDesktopWallpaper.CallUnary(ctx, req)
+}
+
 // ListEnvironmentAccess calls codewire.v1.EnvironmentService.ListEnvironmentAccess.
 func (c *environmentServiceClient) ListEnvironmentAccess(ctx context.Context, req *connect.Request[v1.ListEnvironmentAccessRequest]) (*connect.Response[v1.ListEnvironmentAccessResponse], error) {
 	return c.listEnvironmentAccess.CallUnary(ctx, req)
@@ -774,6 +792,8 @@ type EnvironmentServiceHandler interface {
 	// Changes who in the organization can see and use a Sandbox. Switching from
 	// ORGANIZATION to PRIVATE ends active non-creator streams on it.
 	SetEnvironmentVisibility(context.Context, *connect.Request[v1.SetEnvironmentVisibilityRequest]) (*connect.Response[v1.SetEnvironmentVisibilityResponse], error)
+	// Changes a Sandbox's XFCE desktop wallpaper mode (`anime` vs `black`).
+	SetEnvironmentDesktopWallpaper(context.Context, *connect.Request[v1.SetEnvironmentDesktopWallpaperRequest]) (*connect.Response[v1.SetEnvironmentDesktopWallpaperResponse], error)
 	ListEnvironmentAccess(context.Context, *connect.Request[v1.ListEnvironmentAccessRequest]) (*connect.Response[v1.ListEnvironmentAccessResponse], error)
 	GrantEnvironmentAccess(context.Context, *connect.Request[v1.GrantEnvironmentAccessRequest]) (*connect.Response[v1.GrantEnvironmentAccessResponse], error)
 	RevokeEnvironmentAccess(context.Context, *connect.Request[v1.RevokeEnvironmentAccessRequest]) (*connect.Response[v1.RevokeEnvironmentAccessResponse], error)
@@ -986,6 +1006,12 @@ func NewEnvironmentServiceHandler(svc EnvironmentServiceHandler, opts ...connect
 		connect.WithSchema(environmentServiceMethods.ByName("SetEnvironmentVisibility")),
 		connect.WithHandlerOptions(opts...),
 	)
+	environmentServiceSetEnvironmentDesktopWallpaperHandler := connect.NewUnaryHandler(
+		EnvironmentServiceSetEnvironmentDesktopWallpaperProcedure,
+		svc.SetEnvironmentDesktopWallpaper,
+		connect.WithSchema(environmentServiceMethods.ByName("SetEnvironmentDesktopWallpaper")),
+		connect.WithHandlerOptions(opts...),
+	)
 	environmentServiceListEnvironmentAccessHandler := connect.NewUnaryHandler(
 		EnvironmentServiceListEnvironmentAccessProcedure,
 		svc.ListEnvironmentAccess,
@@ -1089,6 +1115,8 @@ func NewEnvironmentServiceHandler(svc EnvironmentServiceHandler, opts ...connect
 			environmentServiceRetryEnvironmentSetupHandler.ServeHTTP(w, r)
 		case EnvironmentServiceSetEnvironmentVisibilityProcedure:
 			environmentServiceSetEnvironmentVisibilityHandler.ServeHTTP(w, r)
+		case EnvironmentServiceSetEnvironmentDesktopWallpaperProcedure:
+			environmentServiceSetEnvironmentDesktopWallpaperHandler.ServeHTTP(w, r)
 		case EnvironmentServiceListEnvironmentAccessProcedure:
 			environmentServiceListEnvironmentAccessHandler.ServeHTTP(w, r)
 		case EnvironmentServiceGrantEnvironmentAccessProcedure:
@@ -1232,6 +1260,10 @@ func (UnimplementedEnvironmentServiceHandler) RetryEnvironmentSetup(context.Cont
 
 func (UnimplementedEnvironmentServiceHandler) SetEnvironmentVisibility(context.Context, *connect.Request[v1.SetEnvironmentVisibilityRequest]) (*connect.Response[v1.SetEnvironmentVisibilityResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.EnvironmentService.SetEnvironmentVisibility is not implemented"))
+}
+
+func (UnimplementedEnvironmentServiceHandler) SetEnvironmentDesktopWallpaper(context.Context, *connect.Request[v1.SetEnvironmentDesktopWallpaperRequest]) (*connect.Response[v1.SetEnvironmentDesktopWallpaperResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.EnvironmentService.SetEnvironmentDesktopWallpaper is not implemented"))
 }
 
 func (UnimplementedEnvironmentServiceHandler) ListEnvironmentAccess(context.Context, *connect.Request[v1.ListEnvironmentAccessRequest]) (*connect.Response[v1.ListEnvironmentAccessResponse], error) {

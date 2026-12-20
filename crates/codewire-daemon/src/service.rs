@@ -832,8 +832,9 @@ impl DaemonService for DaemonServiceImpl {
         self.authorize(&request)?;
         self.require_guest()?;
         self.require_non_confidential_control_plane(&request)?;
+        let wallpaper = request.into_inner().wallpaper;
         Ok(Response::new(v1::StartDesktopResponse {
-            desktop: Some(self.desktop.start().await?),
+            desktop: Some(self.desktop.start(&wallpaper).await?),
         }))
     }
 
@@ -3501,7 +3502,7 @@ mod tests {
         );
         assert_eq!(
             service
-                .start_desktop(authorized(v1::StartDesktopRequest {}))
+                .start_desktop(authorized(v1::StartDesktopRequest::default()))
                 .await
                 .unwrap_err()
                 .code(),
@@ -4025,7 +4026,7 @@ mod tests {
         // Desktop and browser control RPCs are refused with PermissionDenied.
         assert_eq!(
             client
-                .start_desktop(v1::StartDesktopRequest {})
+                .start_desktop(v1::StartDesktopRequest::default())
                 .await
                 .unwrap_err()
                 .code(),

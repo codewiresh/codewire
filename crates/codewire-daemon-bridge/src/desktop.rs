@@ -96,6 +96,18 @@ pub trait DesktopBackend: Clone + Send + Sync + 'static {
         call: DesktopCall,
     ) -> Result<DaemonClient, connectrpc::ConnectError>;
 
+    /// Which wallpaper mode ("anime" or "black") to pass to the daemon on
+    /// `StartDesktop`. Defaults to `"anime"` when a backend has no stored
+    /// per-environment preference (such as local VMs).
+    async fn wallpaper(
+        &self,
+        _ctx: &RequestContext,
+        _org_id: &str,
+        _environment_id: &str,
+    ) -> String {
+        "anime".to_owned()
+    }
+
     /// A daemon that is not ready, lacks the capability or cannot be
     /// reached, before any desktop call was made.
     fn daemon_error(
@@ -180,7 +192,11 @@ where
                 DesktopCall::Start,
             )
             .await?;
-        let desktop = match daemon.start_desktop().await {
+        let wallpaper = self
+            .backend
+            .wallpaper(&ctx, request.org_id, request.environment_id)
+            .await;
+        let desktop = match daemon.start_desktop(&wallpaper).await {
             // The daemon's sentence says which refusal this is, and is not
             // read. Its state does: an image with no desktop reads
             // unavailable, and anything else left the desktop unstarted.

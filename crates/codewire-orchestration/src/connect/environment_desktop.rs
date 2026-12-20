@@ -47,6 +47,19 @@ impl DesktopBackend for PlatformDesktopBackend {
             .map_err(|error| render(&error, request_id(ctx)))
     }
 
+    async fn wallpaper(&self, _ctx: &RequestContext, org_id: &str, environment_id: &str) -> String {
+        sqlx::query_scalar::<_, String>(
+            "SELECT desktop_wallpaper FROM environments WHERE id = $1 AND org_id = $2",
+        )
+        .bind(environment_id)
+        .bind(org_id)
+        .fetch_optional(&self.state.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "anime".to_owned())
+    }
+
     fn daemon_error(
         &self,
         error: DaemonClientError,

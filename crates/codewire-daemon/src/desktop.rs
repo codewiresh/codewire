@@ -159,26 +159,30 @@ impl Desktop {
     /// finishes even if this caller goes away: one abandoned halfway would
     /// leave a launcher running that nothing records, and a reader told
     /// `starting` for good.
-    pub(crate) async fn start(&self) -> Result<v1::Desktop, Status> {
+    pub(crate) async fn start(&self, wallpaper: &str) -> Result<v1::Desktop, Status> {
         self.available().map_err(|reason| {
             Status::failed_precondition(format!(
                 "this environment's image has no desktop: {reason}"
             ))
         })?;
+        let wallpaper = match wallpaper {
+            "black" => "black",
+            _ => "anime",
+        };
         let desktop = self.clone();
-        tokio::spawn(async move { desktop.start_recorded().await })
+        tokio::spawn(async move { desktop.start_recorded(wallpaper).await })
             .await
             .map_err(unfinished)?
     }
 
-    async fn start_recorded(&self) -> Result<v1::Desktop, Status> {
+    async fn start_recorded(&self, wallpaper: &str) -> Result<v1::Desktop, Status> {
         let mut current = self.inner.current.lock().await;
         let desktop = self.observe(&mut current).await;
         if desktop.state == v1::DesktopState::Running as i32 {
             return Ok(desktop);
         }
         self.inner.starting.store(true, Ordering::Release);
-        let started = self.launch().await;
+        let started = self.launch(wallpaper).await;
         self.inner.starting.store(false, Ordering::Release);
         let (running, desktop) = started?;
         *current = Some(running);
@@ -254,16 +258,18 @@ impl Desktop {
         in_state(v1::DesktopState::Stopped)
     }
 
-    async fn launch(&self) -> Result<(Running, v1::Desktop), Status> {
+    async fn launch(&self, wallpaper: &str) -> Result<(Running, v1::Desktop), Status> {
         let viewer_password = viewer_password();
         let session = self.launch_session().await?;
         let session_id = session.session_id.clone();
         let started = async {
-            let mut line = viewer_password.clone().into_bytes();
-            line.push(b'\n');
+            let mut input = viewer_password.clone().into_bytes();
+            input.push(b'\n');
+            input.extend_from_slice(wallpaper.as_bytes());
+            input.push(b'\n');
             self.inner
                 .engine
-                .desktop_input(&session_id, line)
+                .desktop_input(&session_id, input)
                 .await
                 .map_err(status)?;
             self.wait_until_ready(&session).await

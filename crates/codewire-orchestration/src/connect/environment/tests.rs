@@ -719,6 +719,7 @@ fn test_environment(state: &str, setup_complete: bool) -> Environment {
         desired_state: "started".into(),
         isolation_tier: "standard".into(),
         dedicated_cpu: false,
+        desktop_wallpaper: Default::default(),
         error_reason: None,
         error_code: None,
         stop_reason: None,

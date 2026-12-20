@@ -1835,6 +1835,14 @@ impl proto::EnvironmentService for SupervisorRpc {
         unsupported()
     }
 
+    async fn set_environment_desktop_wallpaper(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, proto::SetEnvironmentDesktopWallpaperRequest>,
+    ) -> ServiceResult<proto::SetEnvironmentDesktopWallpaperResponse> {
+        unsupported()
+    }
+
     async fn get_environment_trust_report(
         &self,
         _ctx: RequestContext,

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Pick one desktop wallpaper at random from <desktop-root>/share/wallpapers,
+# falling back to <desktop-root>/share/wallpaper.svg when none are present.
+set -euo pipefail
+
+desktop_root=${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
+wallpaper_dir="$desktop_root/share/wallpapers"
+fallback="$desktop_root/share/wallpaper.svg"
+
+candidates=()
+if [[ -d "$wallpaper_dir" ]]; then
+  shopt -s nullglob
+  for path in "$wallpaper_dir"/*.jpg "$wallpaper_dir"/*.jpeg "$wallpaper_dir"/*.png "$wallpaper_dir"/*.webp "$wallpaper_dir"/*.svg; do
+    if [[ -f "$path" && -r "$path" ]]; then
+      candidates+=("$path")
+    fi
+  done
+  shopt -u nullglob
+fi
+
+if (( ${#candidates[@]} == 0 )); then
+  printf '%s\n' "$fallback"
+  exit 0
+fi
+
+if command -v shuf >/dev/null 2>&1; then
+  printf '%s\n' "${candidates[@]}" | shuf -n 1
+else
+  printf '%s\n' "${candidates[RANDOM % ${#candidates[@]}]}"
+fi

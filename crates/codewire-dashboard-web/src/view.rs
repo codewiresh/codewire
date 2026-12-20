@@ -1707,6 +1707,7 @@ pub(crate) struct EnvironmentRow {
     pub(crate) id: String,
     pub(crate) created_by: String,
     pub(crate) visibility: &'static str,
+    pub(crate) desktop_wallpaper: &'static str,
     pub(crate) lifecycle_only: bool,
     pub(crate) name: String,
     pub(crate) state: &'static str,
@@ -2857,6 +2858,7 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) tailscale_accept_routes: bool,
     pub(crate) tailscale_connections: Option<crate::tailscale_connect::TailscaleConnectionsList>,
     pub(crate) visibility: String,
+    pub(crate) desktop_wallpaper: String,
     pub(crate) image: String,
     pub(crate) repositories: Vec<EnvironmentRepositoryFormRow>,
     pub(crate) install_command: String,
@@ -3182,6 +3184,23 @@ impl EnvironmentCreateFormView {
             format!("Organization · {org_name}")
         } else {
             "Private · Only you".to_owned()
+        }
+    }
+
+    pub(crate) fn desktop_wallpaper_selected(&self, value: &str) -> bool {
+        let current = if self.desktop_wallpaper == "black" {
+            "black"
+        } else {
+            "anime"
+        };
+        current == value
+    }
+
+    pub(crate) fn desktop_wallpaper_summary(&self) -> &'static str {
+        if self.desktop_wallpaper == "black" {
+            "Black"
+        } else {
+            "Anime"
         }
     }
 

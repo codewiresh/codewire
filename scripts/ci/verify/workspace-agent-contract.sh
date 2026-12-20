@@ -496,18 +496,30 @@ desktop_is_gone() {
 test -f "$desktop_root/start"
 test ! -L "$desktop_root/start"
 test -x "$desktop_root/start"
+test -f "$desktop_root/pick-wallpaper"
+test ! -L "$desktop_root/pick-wallpaper"
+test -x "$desktop_root/pick-wallpaper"
 test -f "$desktop_root/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml"
 invalid_desktop="$(find "$desktop_root" -xdev \( ! -uid 0 -o \( \( -type f -o -type d \) -perm /022 \) \) -print -quit)"
 test -z "$invalid_desktop"
 for tool in Xvnc tigervncpasswd setpriv dbus-daemon startxfce4 xfce4-session xfce4-terminal xdotool scrot xrandr; do
   test -x "$system_bin_root/$tool" || desktop_fail "the image lacks $tool"
 done
-# The desktop's look: its wallpaper, panel, appearance and the terminal it
-# opens at the start.
+# The desktop's look: its wallpaper set, fallback, panel, appearance and the
+# terminal it opens at the start.
 for part in share/wallpaper.svg share/codewire.svg xdg/xfce4/panel/default.xml \
   xdg/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml xdg/autostart/codewire-terminal.desktop; do
   test -f "$desktop_root/$part" || desktop_fail "the image lacks the desktop's $part"
 done
+test -d "$desktop_root/share/wallpapers" || desktop_fail 'the image lacks the desktop wallpaper directory'
+picked_wallpaper="$("$desktop_root/pick-wallpaper" "$desktop_root")"
+case "$picked_wallpaper" in
+  "$desktop_root/share/wallpapers/"*)
+    test -f "$picked_wallpaper" && test -r "$picked_wallpaper" ||
+      desktop_fail "pick-wallpaper returned unreadable path: $picked_wallpaper" ;;
+  *)
+    desktop_fail "pick-wallpaper did not select from share/wallpapers: $picked_wallpaper" ;;
+esac
 test -f "$themes_root/Codewire/gtk-3.0/gtk.css" || desktop_fail 'the image lacks the desktop appearance theme'
 
 # The browser. It has no setuid sandbox helper and no flag that turns its

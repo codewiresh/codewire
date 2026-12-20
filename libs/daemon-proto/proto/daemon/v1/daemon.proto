@@ -498,7 +498,11 @@ message DesktopRunning {
   string viewer_password = 4 [debug_redact = true];
 }
 
-message StartDesktopRequest {}
+message StartDesktopRequest {
+  // Desktop wallpaper mode: empty or "anime" picks a random shipped wallpaper;
+  // "black" uses a solid black background.
+  string wallpaper = 1;
+}
 
 message StartDesktopResponse {
   Desktop desktop = 1;

@@ -42,6 +42,7 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     61: "region",
     62: "idle_stop_at",
     63: "dedicated_cpu",
+    64: "desktop_wallpaper",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -71,6 +72,7 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     46: "region",
     47: "dedicated_cpu",
     48: "import_spec",
+    49: "desktop_wallpaper",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {
@@ -193,6 +195,7 @@ def environment_to_dict(message: Message) -> dict[str, Any]:
         ("network_state", "NETWORK_ATTACHMENT_STATE_"),
         ("network_failure", "NETWORK_ATTACHMENT_FAILURE_"),
         ("network_access", "MESH_NETWORK_ACCESS_"),
+        ("desktop_wallpaper", "ENVIRONMENT_DESKTOP_WALLPAPER_"),
     ):
         # Absent when unspecified, like the REST resource.
         if int(getattr(message, field)) == 0:
