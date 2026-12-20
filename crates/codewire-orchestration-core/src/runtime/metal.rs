@@ -1027,6 +1027,7 @@ impl RuntimeObservations for MetalDriver {
         Ok(self
             .find_vm(member_name)
             .await?
+            .filter(|(_, rec)| !matches!(rec.phase, VmPhase::Stopped | VmPhase::Terminated))
             .map(|(_, rec)| Self::record_to_member_facts(placement, &rec)))
     }
 

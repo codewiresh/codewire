@@ -1239,4 +1239,19 @@ async fn metal_driver_and_routing_attest_scoped_daemon_and_egress_tokens() {
         false,
     )
     .expect("attested metal-v2 VM must pass egress stream admission");
+
+    // Stopping the VM makes observe_member return None so release_workspace_binding
+    // observes the bound member absent and StopEnvironment transitions to stopped.
+    router
+        .scale_down(&created.claim)
+        .await
+        .expect("scale_down stops metal VM");
+    assert!(
+        router
+            .observe_member(&created.claim.placement, &vm_id)
+            .await
+            .expect("observe_member after stop")
+            .is_none(),
+        "stopped metal-v2 VM must not be reported as a live member"
+    );
 }

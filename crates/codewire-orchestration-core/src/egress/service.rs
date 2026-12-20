@@ -451,12 +451,26 @@ impl EgressServiceState {
         if !self.sandbox_whole_broker(guest, facts, binding).await? {
             return Ok(Some(lockdown::LockdownRefusal::NotBrokerMode));
         }
-        let isolation = Isolation::of_tier(&binding.isolation_tier)
-            .map_err(|error| unavailable("read the environment's isolation", error))?;
         let runtime_class = facts
             .spec_json
             .get("runtimeClassName")
             .and_then(serde_json::Value::as_str);
+        // `metal-v2` VMs live in the synthetic `metal-v2` namespace with
+        // per-VM netns + TAP broker isolation enforced by `cw-metal-worker`
+        // rather than Kubernetes `NetworkPolicy` objects. `sandbox_whole_broker`
+        // above already verified `pod_whole_broker(facts)` and the binding UIDs.
+        if guest.namespace == crate::sandbox::template::RUNTIME_CLASS_METAL_V2
+            && runtime_class == Some(crate::sandbox::template::RUNTIME_CLASS_METAL_V2)
+        {
+            if binding.has_lockdown_refusal
+                && let Err(error) = reports::clear_lockdown_refusal(&self.pool, &guest.uid).await
+            {
+                tracing::warn!(%error, pod = %guest.name, "clearing a passed lockdown's refusal failed");
+            }
+            return Ok(None);
+        }
+        let isolation = Isolation::of_tier(&binding.isolation_tier)
+            .map_err(|error| unavailable("read the environment's isolation", error))?;
         let rendered = self
             .attestation
             .rendered_workspace_network_policy(
@@ -576,8 +590,14 @@ impl EgressServiceState {
                 .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
                 .map(String::as_str)
                 == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL);
+        let is_metal_v2 = guest.namespace == crate::sandbox::template::RUNTIME_CLASS_METAL_V2
+            && facts
+                .spec_json
+                .get("runtimeClassName")
+                .and_then(serde_json::Value::as_str)
+                == Some(crate::sandbox::template::RUNTIME_CLASS_METAL_V2);
         if facts.controllers.is_empty()
-            && (is_direct_warm || is_direct_confidential)
+            && (is_direct_warm || is_direct_confidential || is_metal_v2)
             && binding.claim_uid == binding.pod_uid
             && binding.sandbox_uid == binding.pod_uid
         {

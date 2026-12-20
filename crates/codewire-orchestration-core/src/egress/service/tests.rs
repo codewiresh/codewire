@@ -3014,3 +3014,59 @@ async fn confidential_sandbox_egress_interception_defaults_off_and_supports_opt_
     assert!(!svc_on.intercepts(None, Some(&conf_decided_off)).unwrap());
     assert!(svc_off.intercepts(None, Some(&conf_decided_on)).unwrap());
 }
+
+#[tokio::test]
+async fn metal_v2_lockdown_refusal_accepts_broker_vm_and_refuses_unlabelled_or_mismatched_uids() {
+    let cluster = Cluster::healthy();
+    let svc = state(&cluster, Arc::new(Unbound), None);
+    let pod_uid = "33333333-3333-4333-8333-333333333333";
+    let guest = GuestPod {
+        namespace: crate::sandbox::template::RUNTIME_CLASS_METAL_V2.into(),
+        name: "sandbox-metal-lockdown".into(),
+        uid: pod_uid.into(),
+    };
+    let mut facts = guest_facts(&svc).await;
+    facts.name = Some(guest.name.clone());
+    facts.namespace = Some(guest.namespace.clone());
+    facts.uid = Some(pod_uid.into());
+    facts.controllers.clear();
+    facts.has_spec = true;
+    facts.spec_json = json!({
+        "runtimeClassName": crate::sandbox::template::RUNTIME_CLASS_METAL_V2,
+    });
+    facts.labels.insert(
+        crate::egress::admission::EGRESS_MODE_LABEL.into(),
+        crate::egress::admission::EGRESS_MODE_BROKER.into(),
+    );
+    let mut binding = decided(Some(false));
+    binding.pod_uid = pod_uid.into();
+    binding.claim_uid = pod_uid.into();
+    binding.sandbox_uid = pod_uid.into();
+
+    // Valid broker-labelled metal-v2 VM with matching direct UIDs passes without K8s NetworkPolicies.
+    assert_eq!(
+        svc.lockdown_refusal(&guest, &facts, &binding)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Unlabelled metal-v2 VM is refused with NotBrokerMode.
+    let mut unlabelled = facts.clone();
+    unlabelled.labels.clear();
+    assert_eq!(
+        svc.lockdown_refusal(&guest, &unlabelled, &binding)
+            .await
+            .unwrap(),
+        Some(lockdown::LockdownRefusal::NotBrokerMode)
+    );
+
+    // Mismatched sandbox_uid is refused fail-closed with NotBrokerMode.
+    binding.sandbox_uid = "44444444-4444-4444-8444-444444444444".into();
+    assert_eq!(
+        svc.lockdown_refusal(&guest, &facts, &binding)
+            .await
+            .unwrap(),
+        Some(lockdown::LockdownRefusal::NotBrokerMode)
+    );
+}
