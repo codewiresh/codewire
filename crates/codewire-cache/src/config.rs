@@ -2,10 +2,12 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use url::{Host, Url};
 
+use crate::disk_lru::DEFAULT_LOCAL_CACHE_MAX_BYTES;
 use crate::token::SigningKeyRing;
 
 /// Default maximum cached object size (64 MiB).
@@ -27,6 +29,8 @@ pub struct CacheConfig {
     pub max_object_bytes: u64,
     pub max_inflight_body_bytes: u64,
     pub policy_cache_ttl_secs: u64,
+    pub local_cache_dir: Option<PathBuf>,
+    pub local_cache_max_bytes: u64,
     pub s3: S3Config,
     pub signing_keys: SigningKeyRing,
 }
@@ -116,6 +120,16 @@ impl CacheConfig {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_POLICY_CACHE_TTL_SECS)
             .clamp(1, 5);
+        let local_cache_dir = std::env::var("CACHE_LOCAL_DIR")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let local_cache_max_bytes = std::env::var("CACHE_LOCAL_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_LOCAL_CACHE_MAX_BYTES);
 
         let s3 = S3Config {
             endpoint: required_env("CACHE_S3_ENDPOINT")?
@@ -154,6 +168,8 @@ impl CacheConfig {
             max_object_bytes,
             max_inflight_body_bytes,
             policy_cache_ttl_secs,
+            local_cache_dir,
+            local_cache_max_bytes,
             s3,
             signing_keys,
         })

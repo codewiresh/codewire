@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use anyhow::Context;
 use codewire_cache::config::CacheConfig;
+use codewire_cache::disk_lru::DiskLruObjectStore;
 use codewire_cache::jwks::HttpJwksProvider;
 use codewire_cache::policy::{CachedPolicyStore, PgPolicyStore};
 use codewire_cache::routes::{CacheAppState, build_router, inflight_body_budget};
-use codewire_cache::storage::S3ObjectStore;
+use codewire_cache::storage::{ObjectStore, S3ObjectStore};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -32,7 +33,28 @@ async fn main() -> anyhow::Result<()> {
         Duration::from_secs(cfg.policy_cache_ttl_secs),
     ));
     let jwks = Arc::new(HttpJwksProvider::new(cfg.allowlisted_issuers.clone()));
-    let storage = Arc::new(S3ObjectStore::new(cfg.s3.clone()).context("init S3 object store")?);
+    let s3_storage: Arc<dyn ObjectStore> =
+        Arc::new(S3ObjectStore::new(cfg.s3.clone()).context("init S3 object store")?);
+    let storage: Arc<dyn ObjectStore> = match cfg.local_cache_dir.clone() {
+        Some(dir) => {
+            tracing::info!(
+                dir = %dir.display(),
+                max_bytes = cfg.local_cache_max_bytes,
+                "enabling node-local NVMe LRU cache tier"
+            );
+            Arc::new(
+                DiskLruObjectStore::open(
+                    dir,
+                    cfg.local_cache_max_bytes,
+                    cfg.max_object_bytes,
+                    s3_storage,
+                )
+                .await
+                .context("init local NVMe LRU cache")?,
+            )
+        }
+        None => s3_storage,
+    };
 
     let state = Arc::new(CacheAppState {
         cache_origin: cfg.cache_origin.clone(),

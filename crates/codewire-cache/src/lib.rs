@@ -3,6 +3,7 @@
 //! with unified OIDC authentication (docs/dev/BUILD-CACHE.md, #5935).
 
 pub mod config;
+pub mod disk_lru;
 pub mod jwks;
 pub mod oidc;
 pub mod policy;
