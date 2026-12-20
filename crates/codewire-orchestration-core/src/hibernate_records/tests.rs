@@ -67,6 +67,11 @@ fn the_runtimes_hibernate_restore_and_fallback_records_are_read_in_order() {
         HibernatedRecord::from_metadata_json(&hib.to_metadata_json()),
         Some(hib.clone())
     );
+    let (_, failed) = parsed
+        .last_hibernate_failed()
+        .expect("hibernate-failed record");
+    assert_eq!(failed.reason, "hibernate-timed-out");
+    assert_eq!(failed.at_unix_ms, 1_764_249_300_000);
     assert!(matches!(
         parsed.last_restore_outcome(3),
         Some(HibernateRecord::Restored(_))

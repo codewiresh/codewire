@@ -102,7 +102,7 @@ pub(crate) async fn stop_direct_environment(
     let stored_hibernate = hibernate::load_hibernate_state(&ctx.pool, env_id)
         .await
         .ok();
-    let armed_hibernate = hibernate::arm_pre_stop_hibernate(
+    let arm_outcome = hibernate::arm_pre_stop_hibernate(
         ctx,
         runtime,
         &env.runtime_profile,
@@ -116,7 +116,7 @@ pub(crate) async fn stop_direct_environment(
     .await;
 
     let hibernated_outcome = if !backend.pod_name.trim().is_empty() {
-        let stop_timeout = hibernate::scale_down_timeout(armed_hibernate.as_ref(), DELETED_TIMEOUT);
+        let stop_timeout = hibernate::scale_down_timeout(arm_outcome.armed(), DELETED_TIMEOUT);
         let scaled_down_token = tokio_util::sync::CancellationToken::new();
         let (delete_result, outcome) = tokio::join!(
             async {
@@ -135,17 +135,25 @@ pub(crate) async fn stop_direct_environment(
                 result
             },
             async {
-                if let Some(armed) = armed_hibernate.as_ref() {
-                    hibernate::observe_hibernate_during_scale_down(
-                        runtime,
-                        &placement,
-                        env_id,
-                        armed,
-                        scaled_down_token.clone(),
-                    )
-                    .await
-                } else {
-                    None
+                match &arm_outcome {
+                    hibernate::ArmHibernateOutcome::Armed(armed) => {
+                        hibernate::observe_hibernate_during_scale_down(
+                            runtime,
+                            &placement,
+                            env_id,
+                            armed,
+                            scaled_down_token.clone(),
+                        )
+                        .await
+                    }
+                    hibernate::ArmHibernateOutcome::Fallback { reason } => {
+                        hibernate::HibernateStopOutcome::Fallback {
+                            reason: (*reason).to_owned(),
+                        }
+                    }
+                    hibernate::ArmHibernateOutcome::NotRequested => {
+                        hibernate::HibernateStopOutcome::NotRequested
+                    }
                 }
             }
         );
@@ -155,7 +163,17 @@ pub(crate) async fn stop_direct_environment(
         }
         outcome
     } else {
-        None
+        match arm_outcome {
+            hibernate::ArmHibernateOutcome::Fallback { reason } => {
+                hibernate::HibernateStopOutcome::Fallback {
+                    reason: reason.to_owned(),
+                }
+            }
+            hibernate::ArmHibernateOutcome::Armed(_)
+            | hibernate::ArmHibernateOutcome::NotRequested => {
+                hibernate::HibernateStopOutcome::NotRequested
+            }
+        }
     };
 
     release_workspace_binding(runtime, authority, STOP_MUTATION_STATES).await?;

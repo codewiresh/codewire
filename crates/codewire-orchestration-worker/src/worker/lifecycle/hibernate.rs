@@ -88,13 +88,50 @@ pub(super) struct ArmedHibernate {
     pub(super) pod_name: String,
 }
 
+/// Result of attempting to arm hibernate-on-SIGTERM before scaling a Pod down.
+#[derive(Debug, Clone)]
+pub(super) enum ArmHibernateOutcome {
+    /// Ordinary stop or non-`standard` profile; hibernate was not requested.
+    NotRequested,
+    /// Daemon accepted `Hibernate` and `pod-runtime` is armed for SIGTERM.
+    Armed(ArmedHibernate),
+    /// Hibernate was requested on a `standard` Sandbox, but arming failed and
+    /// the stop will fall back to a plain stop with `reason`.
+    Fallback { reason: &'static str },
+}
+
+impl ArmHibernateOutcome {
+    pub(super) fn armed(&self) -> Option<&ArmedHibernate> {
+        match self {
+            Self::Armed(armed) => Some(armed),
+            Self::NotRequested | Self::Fallback { .. } => None,
+        }
+    }
+}
+
+/// Final host-observed outcome of a stop with respect to hibernate state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HibernateStopOutcome {
+    /// Ordinary stop or non-`standard` profile; hibernate was not requested.
+    NotRequested,
+    /// Host-side runtime emitted a valid `vm-hibernate-record {"event":"hibernated"}`.
+    Hibernated {
+        reason: &'static str,
+        record: HibernatedRecord,
+    },
+    /// Hibernate was requested but failed; completed as a plain stop with a
+    /// clear fallback reason surfaced to callers and operators.
+    Fallback { reason: String },
+}
+
 /// Step 1 (before `scale_down`): invokes `DaemonService.Hibernate` to drop old
 /// Pod credentials and arm hibernate-on-SIGTERM in `pod-runtime`, and captures
 /// the target Pod name whose logs will be polled concurrently with
 /// `wait_scaled_down` after `scale_down` delivers SIGTERM.
 ///
-/// Returns `None` on non-`standard` profiles, ordinary stops, or any daemon
-/// refusal/error so the caller completes a plain stop instead.
+/// Returns [`ArmHibernateOutcome::NotRequested`] on non-`standard` profiles or
+/// ordinary stops, and [`ArmHibernateOutcome::Fallback`] on any daemon
+/// refusal/error so the caller completes a plain stop and surfaces the reason.
 pub(super) async fn arm_pre_stop_hibernate(
     ctx: &WorkerContext,
     runtime: &dyn RuntimeDriver,
@@ -103,11 +140,13 @@ pub(super) async fn arm_pre_stop_hibernate(
     env_id: &str,
     pod_name_hint: &str,
     stop_reason: Option<&str>,
-) -> Option<ArmedHibernate> {
+) -> ArmHibernateOutcome {
     if runtime_profile != RUNTIME_PROFILE_STANDARD {
-        return None;
+        return ArmHibernateOutcome::NotRequested;
     }
-    let reason = hibernate_reason_for_stop(stop_reason)?;
+    let Some(reason) = hibernate_reason_for_stop(stop_reason) else {
+        return ArmHibernateOutcome::NotRequested;
+    };
     let placement = Placement::new(namespace);
     let pod_name = if !pod_name_hint.trim().is_empty() {
         pod_name_hint.trim().to_owned()
@@ -120,7 +159,9 @@ pub(super) async fn arm_pre_stop_hibernate(
                     error = %error,
                     "environment.stop: could not resolve pod name to observe hibernate record"
                 );
-                return None;
+                return ArmHibernateOutcome::Fallback {
+                    reason: "pod-name-unresolved",
+                };
             }
         }
     };
@@ -140,7 +181,9 @@ pub(super) async fn arm_pre_stop_hibernate(
                 error = %error,
                 "environment.stop: daemon hibernate call failed; falling back to plain stop"
             );
-            return None;
+            return ArmHibernateOutcome::Fallback {
+                reason: "daemon-hibernate-call-failed",
+            };
         }
     };
     if answer != DaemonHibernate::Accepted {
@@ -149,9 +192,11 @@ pub(super) async fn arm_pre_stop_hibernate(
             answer = ?answer,
             "environment.stop: daemon did not accept hibernate; falling back to plain stop"
         );
-        return None;
+        return ArmHibernateOutcome::Fallback {
+            reason: "daemon-hibernate-refused",
+        };
     }
-    Some(ArmedHibernate { reason, pod_name })
+    ArmHibernateOutcome::Armed(ArmedHibernate { reason, pod_name })
 }
 
 /// Step 2 (after `scale_down` delivers SIGTERM, running concurrently with
@@ -160,14 +205,16 @@ pub(super) async fn arm_pre_stop_hibernate(
 ///
 /// Stops as soon as `hibernated` or `hibernate-failed` is observed, or does one
 /// final read once `scaled_down` cancels after the Pod terminates. Returns
-/// `Some((reason, record))` ONLY on a valid host-observed `hibernated` record.
+/// [`HibernateStopOutcome::Hibernated`] ONLY on a valid host-observed
+/// `hibernated` record; otherwise returns [`HibernateStopOutcome::Fallback`]
+/// with the exact runtime failure reason.
 pub(super) async fn observe_hibernate_during_scale_down(
     runtime: &dyn RuntimeDriver,
     placement: &Placement,
     env_id: &str,
     armed: &ArmedHibernate,
     scaled_down: tokio_util::sync::CancellationToken,
-) -> Option<(&'static str, HibernatedRecord)> {
+) -> HibernateStopOutcome {
     let deadline = tokio::time::Instant::now() + HIBERNATE_RECORD_WAIT;
     loop {
         if let Ok(log) = runtime
@@ -194,26 +241,33 @@ pub(super) async fn observe_hibernate_during_scale_down(
                     memory_bytes = record.memory_bytes,
                     "environment.stop: observed host-side vm-hibernate-record hibernated"
                 );
-                return Some((armed.reason, record.clone()));
+                return HibernateStopOutcome::Hibernated {
+                    reason: armed.reason,
+                    record: record.clone(),
+                };
             }
-            if parsed
-                .records()
-                .iter()
-                .any(|entry| matches!(entry, HibernateRecord::HibernateFailed(_)))
-            {
+            if let Some((_, failed)) = parsed.last_hibernate_failed() {
                 tracing::warn!(
                     environment_id = env_id,
+                    pod_name = %armed.pod_name,
+                    reason = %failed.reason,
+                    at_unix_ms = failed.at_unix_ms,
                     "environment.stop: runtime reported hibernate-failed; completing plain stop"
                 );
-                return None;
+                return HibernateStopOutcome::Fallback {
+                    reason: failed.reason.clone(),
+                };
             }
         }
         if scaled_down.is_cancelled() || tokio::time::Instant::now() >= deadline {
             tracing::warn!(
                 environment_id = env_id,
+                pod_name = %armed.pod_name,
                 "environment.stop: pod terminated without host-observed vm-hibernate-record; completing plain stop"
             );
-            return None;
+            return HibernateStopOutcome::Fallback {
+                reason: "hibernate-record-missing".to_owned(),
+            };
         }
         tokio::select! {
             () = scaled_down.cancelled() => {
@@ -259,26 +313,65 @@ pub(super) async fn mark_hibernated(
     Ok(())
 }
 
+/// Persists `hibernate_fallback_reason` when a hibernate-requested stop fell
+/// back to a plain stop, clearing any stale hibernated metadata.
+async fn record_hibernate_fallback(
+    authority: &ActivityAuthority,
+    env_id: &str,
+    fallback_reason: &str,
+) -> anyhow::Result<()> {
+    authority
+        .execute_for_states(
+            &["stopping", "stopped"],
+            sqlx::query(
+                "UPDATE environments
+                    SET hibernated_at = NULL,
+                        hibernate_reason = NULL,
+                        hibernate_record = NULL,
+                        hibernate_fallback_reason = $2
+                  WHERE id = $1 AND state IN ('stopping', 'stopped')",
+            )
+            .bind(env_id)
+            .bind(fallback_reason),
+        )
+        .await?;
+    Ok(())
+}
+
 /// Finalizes hibernate state after a stop: marks the environment hibernated
 /// when a host-observed `hibernated` record was captured, or discards any
-/// parked hibernate interception CA when the stop fell back to a plain stop
-/// (#7009).
+/// parked hibernate interception CA and surfaces `hibernate_fallback_reason`
+/// when a hibernate stop fell back to a plain stop (#7009, #8320).
 pub(super) async fn finalize_stop_hibernate(
     pool: &PgPool,
     authority: &ActivityAuthority,
     env_id: &str,
-    outcome: Option<(&str, HibernatedRecord)>,
+    outcome: HibernateStopOutcome,
 ) {
-    if let Some((reason, record)) = outcome {
-        if let Err(error) = mark_hibernated(authority, env_id, reason, &record).await {
-            tracing::warn!(
-                environment_id = env_id,
-                error = %error,
-                "environment.stop: mark hibernated failed"
-            );
+    match outcome {
+        HibernateStopOutcome::Hibernated { reason, record } => {
+            if let Err(error) = mark_hibernated(authority, env_id, reason, &record).await {
+                tracing::warn!(
+                    environment_id = env_id,
+                    error = %error,
+                    "environment.stop: mark hibernated failed"
+                );
+            }
         }
-    } else {
-        discard_hibernated_interception_ca(pool, env_id).await;
+        HibernateStopOutcome::Fallback { reason } => {
+            discard_hibernated_interception_ca(pool, env_id).await;
+            if let Err(error) = record_hibernate_fallback(authority, env_id, &reason).await {
+                tracing::warn!(
+                    environment_id = env_id,
+                    reason = %reason,
+                    error = %error,
+                    "environment.stop: record hibernate fallback reason failed"
+                );
+            }
+        }
+        HibernateStopOutcome::NotRequested => {
+            discard_hibernated_interception_ca(pool, env_id).await;
+        }
     }
 }
 
@@ -594,6 +687,97 @@ mod tests {
             scale_down_timeout(Some(&armed), default),
             HIBERNATE_DELETED_TIMEOUT
         );
+    }
+
+    #[tokio::test]
+    async fn observe_hibernate_surfaces_exact_hibernate_failed_reason() {
+        let runtime = crate::runtime::fake::FakeRuntimeDriver::default();
+        let line = format!(
+            "2026-12-20T13:24:35.943417378Z {}{{\"at_unix_ms\":1797773075943,\"event\":\"hibernate-failed\",\"reason\":\"missing-ram-blob-upload-grant\"}}\n",
+            hibernate_records::RECORD_MARKER
+        );
+        *runtime.runtime_log.lock().unwrap() = Some(Ok(line.into_bytes()));
+        let armed = ArmedHibernate {
+            reason: "user",
+            pod_name: "sbx-block-1".into(),
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        let outcome = observe_hibernate_during_scale_down(
+            &runtime,
+            &Placement::new("dev-sandboxes"),
+            "env-1",
+            &armed,
+            token,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            HibernateStopOutcome::Fallback {
+                reason: "missing-ram-blob-upload-grant".to_owned(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_hibernate_surfaces_missing_record_when_pod_exits_without_record() {
+        let runtime = crate::runtime::fake::FakeRuntimeDriver::default();
+        *runtime.runtime_log.lock().unwrap() = Some(Ok(
+            b"2026-12-20T13:24:35Z standard runtime: shutting down\n".to_vec(),
+        ));
+        let armed = ArmedHibernate {
+            reason: "user",
+            pod_name: "sbx-empty-1".into(),
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let outcome = observe_hibernate_during_scale_down(
+            &runtime,
+            &Placement::new("dev-sandboxes"),
+            "env-2",
+            &armed,
+            token,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            HibernateStopOutcome::Fallback {
+                reason: "hibernate-record-missing".to_owned(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_hibernate_returns_hibernated_record_on_success() {
+        let runtime = crate::runtime::fake::FakeRuntimeDriver::default();
+        let line = format!(
+            "2026-12-20T13:24:35.943417378Z {}{{\"event\":\"hibernated\",\"restore_generation\":3,\"vmm_sha256\":\"{}\",\"runtime_image_digest\":\"sha256:{}\",\"image_disk_id\":\"{}\",\"build_id\":\"{}\",\"memory_bytes\":4294967296,\"at_unix_ms\":1797773075943}}\n",
+            hibernate_records::RECORD_MARKER,
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+            "d".repeat(32),
+        );
+        *runtime.runtime_log.lock().unwrap() = Some(Ok(line.into_bytes()));
+        let armed = ArmedHibernate {
+            reason: "user",
+            pod_name: "sbx-ok-1".into(),
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        let outcome = observe_hibernate_during_scale_down(
+            &runtime,
+            &Placement::new("dev-sandboxes"),
+            "env-3",
+            &armed,
+            token,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            HibernateStopOutcome::Hibernated {
+                reason: "user",
+                record
+            } if record.restore_generation == 3 && record.memory_bytes == 4_294_967_296
+        ));
     }
 
     #[tokio::test]

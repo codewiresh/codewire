@@ -385,7 +385,7 @@ pub async fn handle_environment_stop(
         .await;
     }
 
-    let mut hibernated_outcome = None;
+    let mut hibernated_outcome = hibernate::HibernateStopOutcome::NotRequested;
     let claim = backend.as_ref().map(|b| workspace_claim(&env, b));
     if let (Some(backend), Some(claim)) = (backend.as_ref(), claim.as_ref()) {
         let runtime = ctx.require_runtime()?;
@@ -394,7 +394,7 @@ pub async fn handle_environment_stop(
             let stored_hibernate = hibernate::load_hibernate_state(&ctx.pool, env_id)
                 .await
                 .ok();
-            let armed_hibernate = hibernate::arm_pre_stop_hibernate(
+            let arm_outcome = hibernate::arm_pre_stop_hibernate(
                 ctx,
                 runtime,
                 &env.runtime_profile,
@@ -429,10 +429,7 @@ pub async fn handle_environment_stop(
                                 claim,
                                 &backend.pod_name,
                                 &previous,
-                                hibernate::scale_down_timeout(
-                                    armed_hibernate.as_ref(),
-                                    DELETED_TIMEOUT,
-                                ),
+                                hibernate::scale_down_timeout(arm_outcome.armed(), DELETED_TIMEOUT),
                             ),
                         )
                         .await;
@@ -440,17 +437,25 @@ pub async fn handle_environment_stop(
                     result
                 },
                 async {
-                    if let Some(armed) = armed_hibernate.as_ref() {
-                        hibernate::observe_hibernate_during_scale_down(
-                            runtime,
-                            &claim.placement,
-                            env_id,
-                            armed,
-                            scaled_down_token.clone(),
-                        )
-                        .await
-                    } else {
-                        None
+                    match &arm_outcome {
+                        hibernate::ArmHibernateOutcome::Armed(armed) => {
+                            hibernate::observe_hibernate_during_scale_down(
+                                runtime,
+                                &claim.placement,
+                                env_id,
+                                armed,
+                                scaled_down_token.clone(),
+                            )
+                            .await
+                        }
+                        hibernate::ArmHibernateOutcome::Fallback { reason } => {
+                            hibernate::HibernateStopOutcome::Fallback {
+                                reason: (*reason).to_owned(),
+                            }
+                        }
+                        hibernate::ArmHibernateOutcome::NotRequested => {
+                            hibernate::HibernateStopOutcome::NotRequested
+                        }
                     }
                 }
             );

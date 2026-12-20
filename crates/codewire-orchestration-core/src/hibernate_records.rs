@@ -146,6 +146,17 @@ impl Read {
             })
     }
 
+    /// Returns the last host-observed `hibernate-failed` record in the read, if any.
+    pub fn last_hibernate_failed(&self) -> Option<(i64, &HibernateFailedRecord)> {
+        self.logged
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.record {
+                HibernateRecord::HibernateFailed(record) => Some((entry.at_unix_ms, record)),
+                _ => None,
+            })
+    }
+
     /// Returns the last host-observed `restored` or `fallback` record for
     /// `restore_generation`, if any.
     pub fn last_restore_outcome(&self, restore_generation: u64) -> Option<&HibernateRecord> {
