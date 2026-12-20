@@ -153,15 +153,24 @@ pub(in crate::runtime) enum Decision {
     Conflict,
 }
 
-/// The binding's headers, lowercase.
+/// The binding's headers, normalized to ASCII lowercase per RFC 9110.
 pub(super) fn bound_headers(binding: &HostBinding) -> Vec<HeaderName> {
     match binding.presentation() {
         Presentation::Header { headers, .. } => headers
             .iter()
-            .filter_map(|bound| HeaderName::from_bytes(bound.as_str().as_bytes()).ok())
+            .filter_map(|bound| {
+                HeaderName::from_bytes(bound.as_str().to_ascii_lowercase().as_bytes()).ok()
+            })
             .collect(),
         Presentation::Basic { .. } | Presentation::BasicUser => vec![header::AUTHORIZATION],
     }
+}
+
+/// RFC 9110 ASCII case-insensitive header name match.
+fn header_matches(bound: &[HeaderName], name: &HeaderName) -> bool {
+    bound
+        .iter()
+        .any(|candidate| candidate.as_str().eq_ignore_ascii_case(name.as_str()))
 }
 
 /// Whether `carried`, whose only placeholder is `grant`'s at `found`, holds
@@ -196,7 +205,7 @@ pub(in crate::runtime) fn decide_for_binding(
         match place {
             Place::Query => return Decision::Outside(OutsideBinding::Query),
             Place::Body => return Decision::Outside(OutsideBinding::Body),
-            Place::Header(name) if !bound.contains(name) => {
+            Place::Header(name) if !header_matches(&bound, name) => {
                 return Decision::Outside(outside_header(carried.headers, name, &ct_eq));
             }
             Place::Header(_) => {}
@@ -230,7 +239,7 @@ pub(in crate::runtime) fn decide_for_binding(
     }
     if CREDENTIAL_HEADERS
         .iter()
-        .any(|name| !bound.contains(name) && carried.headers.contains_key(name))
+        .any(|name| !header_matches(&bound, name) && carried.headers.contains_key(name))
     {
         return Decision::Conflict;
     }

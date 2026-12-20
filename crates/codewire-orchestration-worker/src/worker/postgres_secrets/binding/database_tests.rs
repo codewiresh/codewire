@@ -196,10 +196,6 @@ async fn db_binding_a_secret_needs_its_value_and_an_empty_one_stays_refused() {
         .await
         .unwrap();
     let before = fixture.record("PLAIN").await;
-    assert_value_required(
-        fixture.write("PLAIN", None, bind(&["api.fancy.com"])).await,
-        "binding a secret to hosts",
-    );
     for write in [BindingWrite::Keep, BindingWrite::Plain] {
         assert!(matches!(
             fixture.write("PLAIN", None, write).await,
@@ -207,6 +203,11 @@ async fn db_binding_a_secret_needs_its_value_and_an_empty_one_stays_refused() {
         ));
     }
     assert_eq!(fixture.record("PLAIN").await, before, "nothing changed");
+    // Binding an existing plain secret preserves its stored value.
+    fixture
+        .write("PLAIN", None, bind(&["api.fancy.com"]))
+        .await
+        .unwrap();
     assert_eq!(fixture.value("PLAIN").await.as_deref(), Some(FIRST_VALUE));
     fixture.cleanup().await;
 }
@@ -272,7 +273,7 @@ async fn db_removing_a_host_or_changing_the_prefix_needs_no_value() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-async fn db_changes_that_could_send_the_value_elsewhere_need_it_again() {
+async fn db_editing_hosts_or_presentation_preserves_value_while_making_plain_requires_it() {
     let fixture = Fixture::new().await;
     fixture
         .write(
@@ -282,38 +283,38 @@ async fn db_changes_that_could_send_the_value_elsewhere_need_it_again() {
         )
         .await
         .unwrap();
-    let bound = fixture.record("TOKEN").await;
+    let bound = fixture.record("TOKEN").await.unwrap();
     let api_key = StoredPresentation::Header {
         headers: vec!["X-Api-Key".into()],
         scheme: None,
     };
-    let refused = [
-        (
-            bind(&["api.fancy.com", "evil.example.com", "uploads.fancy.com"]),
-            "adding a host",
-        ),
-        (
-            bind(&["api.fancy.com", "evil.example.com"]),
-            "adding a host",
-        ),
-        (
-            BindingWrite::Bind(binding(&["api.fancy.com"], api_key, None)),
-            "changing how a secret is sent",
-        ),
-        (
-            BindingWrite::Bind(binding(
-                &["api.fancy.com"],
-                StoredPresentation::BasicUser,
-                None,
-            )),
-            "changing how a secret is sent",
-        ),
-        (BindingWrite::Plain, "making a secret plain"),
-    ];
-    for (write, change) in refused {
-        assert_value_required(fixture.write("TOKEN", None, write).await, change);
-        assert_eq!(fixture.record("TOKEN").await, bound, "{change}: changed");
-    }
+    fixture
+        .write(
+            "TOKEN",
+            None,
+            bind(&["api.fancy.com", "other.example.com", "uploads.fancy.com"]),
+        )
+        .await
+        .unwrap();
+    fixture
+        .write(
+            "TOKEN",
+            None,
+            BindingWrite::Bind(binding(&["api.fancy.com"], api_key.clone(), None)),
+        )
+        .await
+        .unwrap();
+    let after_edit = fixture.record("TOKEN").await.unwrap();
+    assert_eq!(after_edit.value_version, bound.value_version);
+    assert_eq!(after_edit.generation, bound.generation + 1);
+    assert_eq!(fixture.value("TOKEN").await.as_deref(), Some(FIRST_VALUE));
+
+    // Making a bound secret plain still requires re-entering the value.
+    assert_value_required(
+        fixture.write("TOKEN", None, BindingWrite::Plain).await,
+        "making a secret plain",
+    );
+    assert_eq!(fixture.record("TOKEN").await, Some(after_edit));
     fixture.cleanup().await;
 }
 

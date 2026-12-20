@@ -600,18 +600,13 @@ pub enum BindingWrite {
     Plain,
 }
 
-/// Whether changing a secret's binding from `before` to `after` needs its
-/// value entered again (`None` is plain): adding a host, the first one
-/// included, replacing one, changing the presentation, and making it plain.
-/// Removing some of its hosts and changing the prefix don't.
+/// Whether changing an existing secret's binding from `before` to `after`
+/// needs its value entered again (`None` is plain): only making a bound secret
+/// plain requires re-entering the value so an editor cannot expose a bound
+/// secret directly to Sandbox processes. Editing hosts, header, scheme/prefix,
+/// or binding a plain secret preserves the stored value.
 pub fn change_needs_value(before: Option<&HostBinding>, after: Option<&HostBinding>) -> bool {
-    match (before, after) {
-        (None, None) => false,
-        (None, Some(_)) | (Some(_), None) => true,
-        (Some(before), Some(after)) => {
-            before.presentation != after.presentation || !after.hosts.is_subset(&before.hosts)
-        }
-    }
+    matches!((before, after), (Some(_), None))
 }
 
 /// Whether the change moves the binding's generation, which changes its

@@ -1060,3 +1060,70 @@ async fn departed_or_disabled_creator_refuses_bound_secret_by_name() {
         assert_eq!(run.leases.audits.lock().unwrap()[0].4, expected_code);
     }
 }
+
+/// Bound HTTP header names match ASCII case-insensitively per RFC 9110
+/// (e.g. configured `xi-api-key` matches `Xi-Api-Key` and `XI-API-KEY`),
+/// while wrong header names and wrong hosts are still refused.
+#[tokio::test]
+async fn mixed_case_bound_header_names_match_case_insensitively() {
+    let ours = placeholder();
+    let expected_value = std::str::from_utf8(VALUE).unwrap();
+
+    for configured in ["xi-api-key", "Xi-Api-Key", "XI-API-KEY"] {
+        let presentation = header_presentation(&[configured], "none");
+        for incoming in ["xi-api-key", "Xi-Api-Key", "XI-API-KEY"] {
+            let run = run(
+                vec![fancy()],
+                presentation.clone(),
+                request(HOST, &[(incoming, ours.clone())], "", b""),
+            )
+            .await;
+            assert!(
+                run.result.is_ok(),
+                "configured={configured} incoming={incoming}: {:?}",
+                run.result.as_ref().err()
+            );
+            assert_eq!(run.refused_with(), None);
+            let sent = run.sent();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                sent_header(&sent[0], "xi-api-key"),
+                [expected_value],
+                "configured={configured} incoming={incoming}"
+            );
+            assert_eq!(run.leases.values.load(Ordering::Relaxed), 1);
+            assert_eq!(run.leases.audits.lock().unwrap()[0].4, "swapped");
+        }
+
+        // Wrong header names are still refused with placeholder_outside_binding.
+        for wrong_header in ["x-api-key", "Authorization", "xi-api-key-extra"] {
+            let run = run(
+                vec![fancy()],
+                presentation.clone(),
+                request(HOST, &[(wrong_header, ours.clone())], "", b""),
+            )
+            .await;
+            assert_eq!(
+                run.refused_with().as_deref(),
+                Some("placeholder_outside_binding"),
+                "configured={configured} wrong_header={wrong_header}"
+            );
+            assert!(run.sent().is_empty());
+            assert_eq!(run.leases.values.load(Ordering::Relaxed), 0);
+        }
+
+        // Wrong host with matching mixed-case header is still refused.
+        let wrong_host = run(
+            vec![fancy()],
+            presentation,
+            request(OTHER_HOST, &[("Xi-Api-Key", ours.clone())], "", b""),
+        )
+        .await;
+        assert_eq!(
+            wrong_host.refused_with().as_deref(),
+            Some("secret_not_bound_to_host")
+        );
+        assert!(wrong_host.sent().is_empty());
+        assert_eq!(wrong_host.leases.values.load(Ordering::Relaxed), 0);
+    }
+}

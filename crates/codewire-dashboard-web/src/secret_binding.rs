@@ -46,75 +46,76 @@ impl SecretBindingView {
         let preset = binding.preset;
         let prefix = binding.prefix;
 
-        let (presentation, presentation_kind, sent_as, header, scheme, username) =
-            match binding.presentation {
-                Some(Presentation::Header(header_proto)) => {
-                    let headers = if header_proto.headers.is_empty() {
-                        vec![DEFAULT_BOUND_HEADER.to_owned()]
-                    } else {
-                        header_proto.headers
-                    };
-                    let scheme_opt = match header_proto.scheme.as_deref() {
-                        None => Some(DEFAULT_BOUND_SCHEME.to_owned()),
-                        Some(value) if value.eq_ignore_ascii_case("none") => None,
-                        Some(value) => Some(value.to_owned()),
-                    };
-                    let header_label = headers.join(", ");
-                    let sent_as = match &scheme_opt {
-                        Some(word) => format!("{header_label}: {word}"),
-                        None => header_label.clone(),
-                    };
-                    let scheme_field = scheme_opt.clone().unwrap_or_else(|| "none".to_owned());
-                    (
-                        StoredPresentation::Header {
-                            headers,
-                            scheme: scheme_opt,
-                        },
-                        "header",
-                        sent_as,
-                        header_label,
-                        scheme_field,
-                        String::new(),
-                    )
-                }
-                Some(Presentation::Basic(basic)) => {
-                    let username = if basic.username.is_empty() {
-                        codewire_access::DEFAULT_BASIC_USERNAME.to_owned()
-                    } else {
-                        basic.username
-                    };
-                    let sent_as = format!("Basic ({username})");
-                    (
-                        StoredPresentation::Basic {
-                            username: username.clone(),
-                        },
-                        "basic",
-                        sent_as,
-                        String::new(),
-                        String::new(),
-                        username,
-                    )
-                }
-                Some(Presentation::BasicUser(_)) => (
-                    StoredPresentation::BasicUser,
-                    "basic_user",
-                    "Basic (secret as username)".to_owned(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                ),
-                None => (
+        let (presentation, presentation_kind, sent_as, header, scheme, username) = match binding
+            .presentation
+        {
+            Some(Presentation::Header(header_proto)) => {
+                let headers = if header_proto.headers.is_empty() {
+                    vec![DEFAULT_BOUND_HEADER.to_owned()]
+                } else {
+                    header_proto.headers
+                };
+                let scheme_opt = match header_proto.scheme.as_deref() {
+                    None => Some(DEFAULT_BOUND_SCHEME.to_owned()),
+                    Some(value) if value.is_empty() || value.eq_ignore_ascii_case("none") => None,
+                    Some(value) => Some(value.to_owned()),
+                };
+                let header_label = headers.join(", ");
+                let sent_as = match &scheme_opt {
+                    Some(word) => format!("{header_label}: {word}"),
+                    None => header_label.clone(),
+                };
+                let scheme_field = scheme_opt.clone().unwrap_or_default();
+                (
                     StoredPresentation::Header {
-                        headers: vec![DEFAULT_BOUND_HEADER.to_owned()],
-                        scheme: Some(DEFAULT_BOUND_SCHEME.to_owned()),
+                        headers,
+                        scheme: scheme_opt,
                     },
                     "header",
-                    format!("{DEFAULT_BOUND_HEADER}: {DEFAULT_BOUND_SCHEME}"),
-                    DEFAULT_BOUND_HEADER.to_owned(),
-                    DEFAULT_BOUND_SCHEME.to_owned(),
+                    sent_as,
+                    header_label,
+                    scheme_field,
                     String::new(),
-                ),
-            };
+                )
+            }
+            Some(Presentation::Basic(basic)) => {
+                let username = if basic.username.is_empty() {
+                    codewire_access::DEFAULT_BASIC_USERNAME.to_owned()
+                } else {
+                    basic.username
+                };
+                let sent_as = format!("Basic ({username})");
+                (
+                    StoredPresentation::Basic {
+                        username: username.clone(),
+                    },
+                    "basic",
+                    sent_as,
+                    String::new(),
+                    String::new(),
+                    username,
+                )
+            }
+            Some(Presentation::BasicUser(_)) => (
+                StoredPresentation::BasicUser,
+                "basic_user",
+                "Basic (secret as username)".to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+            None => (
+                StoredPresentation::Header {
+                    headers: vec![DEFAULT_BOUND_HEADER.to_owned()],
+                    scheme: Some(DEFAULT_BOUND_SCHEME.to_owned()),
+                },
+                "header",
+                format!("{DEFAULT_BOUND_HEADER}: {DEFAULT_BOUND_SCHEME}"),
+                DEFAULT_BOUND_HEADER.to_owned(),
+                DEFAULT_BOUND_SCHEME.to_owned(),
+                String::new(),
+            ),
+        };
 
         let delivery_summary = format_delivery_summary(&hosts, &preset);
         let stored = StoredBinding {
@@ -305,23 +306,24 @@ pub(crate) fn resolve_secret_write(
         return None;
     };
 
+    let kept_existing_preset = matches!(mode, "hosts" | "edit")
+        && existing.is_some_and(|current| current.preset == preset_name);
     let presentation = build_presentation(
         form,
         preset,
+        kept_existing_preset,
         &presentation_raw,
         &headers_list,
         scheme_raw,
         username_raw,
         existing,
     )?;
-    let kept_existing_preset = matches!(mode, "hosts" | "edit")
-        && existing.is_some_and(|current| current.preset == preset_name);
     let prefix = if !prefix_raw.is_empty() {
         Some(prefix_raw.to_owned())
     } else if kept_existing_preset {
-        // The Hosts form pre-fills the existing prefix, so an empty input on
-        // the same preset clears the prefix rather than silently restoring the
-        // preset default.
+        // The Edit/Hosts form pre-fills the existing prefix, so an empty input
+        // on the same preset clears the prefix rather than silently restoring
+        // the preset default.
         None
     } else if let Some(preset) = preset {
         preset.prefix.map(str::to_owned)
@@ -344,19 +346,11 @@ pub(crate) fn resolve_secret_write(
         }
     };
 
+    let is_existing_edit = matches!(mode, "edit" | "hosts" | "protect");
     let needs_value =
-        existing.is_none() || change_needs_value(existing_parsed.as_ref(), Some(&parsed));
+        !is_existing_edit || change_needs_value(existing_parsed.as_ref(), Some(&parsed));
     if needs_value && value.is_empty() {
-        form.value_error = if mode == "protect" {
-            "Enter the value again: protecting sends it only to these hosts.".to_owned()
-        } else if mode == "edit" && existing.is_none() {
-            "Enter the value again: making this secret proxy-injected sends it only to these hosts."
-                .to_owned()
-        } else if mode == "hosts" || (mode == "edit" && existing.is_some()) {
-            "Adding a host or changing how it is sent needs the value again.".to_owned()
-        } else {
-            "Enter a secret value. Values are never shown again.".to_owned()
-        };
+        form.value_error = "Enter a secret value. Values are never shown again.".to_owned();
         return None;
     }
     if !value.is_empty()
@@ -423,9 +417,11 @@ fn resolve_remove_host(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_presentation(
     form: &mut SecretFormView,
     preset: Option<&codewire_access::BindingPreset>,
+    kept_existing_preset: bool,
     presentation_raw: &str,
     headers_list: &[String],
     scheme_raw: &str,
@@ -474,10 +470,13 @@ fn build_presentation(
         None
     } else if !scheme_raw.is_empty() {
         Some(scheme_raw.to_owned())
-    } else if let Some(preset) = preset {
+    } else if !kept_existing_preset
+        && headers_list.is_empty()
+        && let Some(preset) = preset
+    {
         preset.scheme.map(str::to_owned)
     } else {
-        Some(DEFAULT_BOUND_SCHEME.to_owned())
+        None
     };
     Some(StoredPresentation::Header { headers, scheme })
 }
@@ -664,7 +663,7 @@ mod tests {
         .unwrap();
         assert_eq!(multi.delivery_summary, "Bound to api.fancy.com +1");
         assert_eq!(multi.sent_as, "X-Api-Key");
-        assert_eq!(multi.scheme, "none");
+        assert_eq!(multi.scheme, "");
         assert_eq!(multi.prefix, "ft_");
     }
 
@@ -744,22 +743,23 @@ mod tests {
             form.header_error
         );
 
-        // Protect requires value re-entry.
+        // Protect on an existing secret preserves the stored value when left blank.
         let mut form = SecretFormView::default();
-        assert!(
-            resolve_secret_write(
-                &mut form,
-                BindingSubmission {
-                    mode: "protect",
-                    preset: "stripe",
-                    ..Default::default()
-                },
-                "",
-                None,
-            )
-            .is_none()
+        let protected_without_value = resolve_secret_write(
+            &mut form,
+            BindingSubmission {
+                mode: "protect",
+                preset: "stripe",
+                ..Default::default()
+            },
+            "",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            protected_without_value.binding.unwrap().hosts,
+            ["api.stripe.com"]
         );
-        assert!(!form.value_error.is_empty());
 
         // Valid preset protect with value succeeds.
         let mut form = SecretFormView::default();
@@ -1047,5 +1047,70 @@ mod tests {
             .is_none()
         );
         assert!(!form.value_error.is_empty());
+    }
+
+    #[test]
+    fn edit_host_header_and_empty_prefix_without_value_and_reload_empty() {
+        let existing = SecretBindingView::from_proto(SecretBinding {
+            hosts: vec!["api.elevenlabs.io".into()],
+            presentation: Some(Presentation::Header(Box::new(SecretHeaderPresentation {
+                headers: vec!["xi-api-key".into()],
+                scheme: Some("none".into()),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        })
+        .unwrap();
+        // Reloading an empty prefix renders as "" — never "Bearer" or "none".
+        assert_eq!(existing.scheme, "");
+        assert_eq!(existing.sent_as, "xi-api-key");
+
+        // Editing host, header, and leaving prefix blank with empty value succeeds.
+        let mut form = SecretFormView::default();
+        let edited = resolve_secret_write(
+            &mut form,
+            BindingSubmission {
+                mode: "edit",
+                delivery: "bound",
+                hosts: "api.elevenlabs.io\napi2.elevenlabs.io",
+                header: "Xi-Api-Key",
+                scheme: "",
+                ..Default::default()
+            },
+            "",
+            Some(&existing),
+        )
+        .unwrap();
+        let binding = edited.binding.unwrap();
+        assert_eq!(binding.hosts, ["api.elevenlabs.io", "api2.elevenlabs.io"]);
+        assert!(matches!(
+            binding.presentation,
+            Some(Presentation::Header(ref h))
+                if h.headers == ["Xi-Api-Key"] && h.scheme.as_deref() == Some("none")
+        ));
+
+        // Round-tripping the saved binding keeps scheme empty on reopen.
+        let reloaded = SecretBindingView::from_proto(binding).unwrap();
+        assert_eq!(reloaded.scheme, "");
+        assert_eq!(reloaded.sent_as, "Xi-Api-Key");
+
+        // Replacing the value when non-empty still works alongside metadata edits.
+        let mut form = SecretFormView::default();
+        let replaced = resolve_secret_write(
+            &mut form,
+            BindingSubmission {
+                mode: "edit",
+                delivery: "bound",
+                hosts: "api.elevenlabs.io",
+                header: "xi-api-key",
+                scheme: "",
+                ..Default::default()
+            },
+            "synthetic-new-elevenlabs-key",
+            Some(&existing),
+        )
+        .unwrap();
+        assert!(!replaced.plain);
+        assert!(replaced.binding.is_some());
     }
 }

@@ -3425,23 +3425,21 @@ secret (`require_manage_role`, `require_manage`). The binding is the user's
 own statement. Codewire never infers one from a key's name or value, and
 never adopts a header it sees a placeholder in.
 
-**Re-entering the value.** These changes need the value entered again in
-the same request, so an editor of a shared secret can't send its existing
-value to a host of their own or read it in an environment:
+**Re-entering the value.** Updating a secret's host binding, header name,
+prefix/scheme, placeholder prefix, or binding an existing plain secret keeps
+its stored value untouched when the value is omitted. Only changes that could
+expose a previously host-bound value still need the value entered again in the
+same request:
 
-- adding a host, the first one included (making a plain secret bound), and
-  replacing one (removing one host and adding another in one request);
-- changing the presentation, header, scheme or user name, including through
-  a `--preset` that changes any of them;
-- removing the last host (making a bound secret plain);
+- removing the last host (making a bound secret plain), so an editor of a
+  shared secret can't read a bound secret in an environment;
 - changing a bound secret's key name or scope, if `set` or a move ever
   allows it, since that changes its slot.
 
-Removing a host while others remain, and changing the prefix, need no
-value. A bound secret can't be renamed: a rename changes its slot and
-carries no value, so it is refused (`secret_bound_rename`) with the step to
-take instead, setting the new key with the value and deleting the old one.
-The dashboard offers no Rename on a bound key.
+A bound secret can't be renamed: a rename changes its slot and carries no
+value, so it is refused (`secret_bound_rename`) with the step to take instead,
+setting the new key with the value and deleting the old one. The dashboard
+offers no Rename on a bound key.
 
 **Refusals when setting a secret.** Each is a 400 that changes nothing, with
 a stable code and a sentence that names what the person gave:

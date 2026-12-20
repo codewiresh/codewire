@@ -163,28 +163,25 @@ fn while_host_bound_secrets_are_off_a_bind_is_refused_and_plain_writes_work() {
 }
 
 #[test]
-fn binding_a_secret_needs_its_value() {
+fn binding_a_new_secret_needs_its_value_while_existing_preserves_it() {
     let store = Store::new();
-    store
-        .write("KEY", Some("synthetic"), BindingWrite::Keep)
-        .unwrap();
-    assert_value_required(
-        store.write("KEY", None, bind(&["api.example.com"])),
-        "binding a secret to hosts",
-    );
     assert_value_required(
         store.write("NEW", None, bind(&["api.example.com"])),
         "binding a secret to hosts",
     );
-    assert_eq!(store.listed("KEY").unwrap().binding, None);
+    store
+        .write("KEY", Some("synthetic"), BindingWrite::Keep)
+        .unwrap();
+    let (_, version) = store.record("KEY").unwrap();
     let bound = store
-        .write("KEY", Some("synthetic"), bind(&["api.example.com"]))
+        .write("KEY", None, bind(&["api.example.com"]))
         .unwrap();
     assert_eq!(
         bound.binding,
         Some(binding(&["api.example.com"], bearer(), None))
     );
     assert_eq!(bound.binding_generation, 1);
+    assert_eq!(store.record("KEY").unwrap().1, version);
     assert_eq!(store.listed("KEY").unwrap(), bound);
 }
 
@@ -208,59 +205,61 @@ fn removing_a_host_or_changing_the_prefix_needs_no_value() {
     assert_eq!(prefixed.binding.unwrap().prefix.as_deref(), Some("sk_"));
     assert_eq!(prefixed.binding_generation, 2);
     // The value was never touched, and the binding kept its id.
-    assert_eq!(store.record("KEY"), Some((id, version)));
+    assert_eq!(store.record("KEY"), Some((id.clone(), version)));
 }
 
 #[test]
-fn changes_that_could_send_the_value_elsewhere_need_it_again() {
+fn editing_hosts_or_presentation_preserves_value_while_making_plain_requires_it() {
     let store = Store::new();
     store
         .write("KEY", Some("synthetic"), bind(&["api.a.example"]))
         .unwrap();
-    assert_value_required(
-        store.write("KEY", None, bind(&["api.a.example", "api.b.example"])),
-        "adding a host",
-    );
-    assert_value_required(
-        store.write("KEY", None, bind(&["api.b.example"])),
-        "adding a host",
-    );
-    assert_value_required(
-        store.write(
+    let (id, version) = store.record("KEY").unwrap();
+
+    // Adding/replacing hosts and changing header/scheme need no value and preserve the stored value.
+    let added = store
+        .write("KEY", None, bind(&["api.a.example", "api.b.example"]))
+        .unwrap();
+    assert_eq!(added.binding_generation, 1);
+    assert_eq!(store.record("KEY"), Some((id.clone(), version)));
+
+    let reheadered = store
+        .write(
             "KEY",
             None,
             BindingWrite::Bind(binding(
-                &["api.a.example"],
+                &["api.b.example"],
                 StoredPresentation::Header {
                     headers: vec!["X-Api-Key".into()],
                     scheme: None,
                 },
                 None,
             )),
-        ),
-        "changing how a secret is sent",
-    );
+        )
+        .unwrap();
+    assert_eq!(reheadered.binding_generation, 2);
+    assert_eq!(store.record("KEY"), Some((id.clone(), version)));
+
+    // Making a bound secret plain still requires re-entering the value.
     assert_value_required(
         store.write("KEY", None, BindingWrite::Plain),
         "making a secret plain",
     );
     assert_eq!(
         store.listed("KEY").unwrap().binding,
-        Some(binding(&["api.a.example"], bearer(), None))
+        Some(binding(
+            &["api.b.example"],
+            StoredPresentation::Header {
+                headers: vec!["X-Api-Key".into()],
+                scheme: None,
+            },
+            None,
+        ))
     );
-    // With the value, each is made.
-    let added = store
-        .write(
-            "KEY",
-            Some("synthetic"),
-            bind(&["api.a.example", "api.b.example"]),
-        )
-        .unwrap();
-    assert_eq!(added.binding_generation, 1);
     let plain = store
         .write("KEY", Some("synthetic"), BindingWrite::Plain)
         .unwrap();
-    assert_eq!((plain.binding, plain.binding_generation), (None, 2));
+    assert_eq!((plain.binding, plain.binding_generation), (None, 3));
 }
 
 #[test]

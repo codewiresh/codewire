@@ -86,7 +86,7 @@ fn binding_a_plain_key_needs_its_value_and_takes_the_defaults() {
 }
 
 #[test]
-fn adding_a_host_adds_to_the_hosts_and_needs_the_value() {
+fn adding_a_host_adds_to_the_hosts_and_needs_no_value() {
     let added = planned(
         &["--host", "api.other.example"],
         bound_key(&["api.fancy.com"], None),
@@ -95,7 +95,7 @@ fn adding_a_host_adds_to_the_hosts_and_needs_the_value() {
         added.after.unwrap().hosts,
         ["api.fancy.com", "api.other.example"]
     );
-    assert_eq!(added.value, ValueNeed::Again(Reentry::AddHost));
+    assert_eq!(added.value, ValueNeed::None);
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn removing_the_last_host_says_how_to_make_it_plain() {
 }
 
 #[test]
-fn a_new_header_or_scheme_needs_the_value() {
+fn a_new_header_or_scheme_needs_no_value() {
     let changed = planned(
         &["--header", "X-Api-Key", "--scheme", "none"],
         bound_key(&["api.fancy.com"], None),
@@ -151,7 +151,7 @@ fn a_new_header_or_scheme_needs_the_value() {
             scheme: None,
         }
     );
-    assert_eq!(changed.value, ValueNeed::Again(Reentry::Presentation));
+    assert_eq!(changed.value, ValueNeed::None);
     let scheme_only = planned(&["--scheme", "token"], bound_key(&["api.fancy.com"], None));
     assert_eq!(
         scheme_only.after.unwrap().presentation,

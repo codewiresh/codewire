@@ -156,7 +156,7 @@ impl PostgresSecretStore {
                 if before.is_none() && after.is_none() {
                     return Err(SecretWriteError::EmptyValue);
                 }
-                if before.is_none() || change_needs_value(before.as_ref(), after.as_ref()) {
+                if row.is_none() || change_needs_value(before.as_ref(), after.as_ref()) {
                     return Err(SecretWriteError::ValueRequired(change_words(
                         before.as_ref(),
                         after.as_ref(),

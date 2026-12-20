@@ -189,10 +189,10 @@ test("personal secrets Add dialog switches smoothly between plain and host-bound
   expect(hostsLabelBox && previewBox).toBeTruthy();
   expect(Math.abs(previewBox!.x - hostsLabelBox!.x)).toBeLessThanOrEqual(1);
 
-  // Switching preset to linear updates auto-filled fields cleanly.
+  // Switching preset to linear updates auto-filled fields cleanly (empty prefix = no prefix).
   await dialog.getByLabel(/Preset/).selectOption("linear");
   await expect(dialog.locator("#add-secret-hosts")).toHaveValue("api.linear.app");
-  await expect(dialog.locator("#add-secret-scheme")).toHaveValue("none");
+  await expect(dialog.locator("#add-secret-scheme")).toHaveValue("");
   await expect(dialog.locator("#add-secret-prefix")).toHaveValue("lin_api_");
 
   // Switching presentation to basic hides header/scheme, updates Sent as help, and enables username.
@@ -237,9 +237,43 @@ test("personal secrets Add dialog switches smoothly between plain and host-bound
   await expect(editDialog.getByRole("button", { name: "Remove", exact: true })).toHaveCount(0);
   await expect(editDialog.getByLabel("Key", { exact: true })).toHaveValue("FANCY_TOKEN");
   await expect(editDialog.getByLabel("Allowed hosts", { exact: true })).toHaveValue("api.fancy.com\napi2.fancy.com");
+  await expect(editDialog.locator("#secret-4-edit-scheme")).toHaveValue("");
   await expect(editDialog.getByLabel("Value", { exact: true })).not.toHaveAttribute("required", "");
+  await expect(editDialog.getByLabel("Value", { exact: true })).toHaveAttribute("placeholder", "••••••••••••");
+  await expect(editDialog.locator("[data-secret-value-help]")).toHaveText("Leave blank to keep current value.");
+  await expect(editDialog.locator("[data-secret-preview]")).toContainText("send X-Api-Key.");
   await fits(page, editDialog);
   await artifactScreenshot(page, "personal-secret-edit-bound.png");
+
+  // Editing hosts, header, and leaving prefix + value blank submits without requiring value.
+  await editDialog.getByLabel("Allowed hosts", { exact: true }).fill("api.elevenlabs.io");
+  await editDialog.locator("#secret-4-edit-header").fill("xi-api-key");
+  await expect(editDialog.locator("#secret-4-edit-scheme")).toHaveValue("");
+  await expect(editDialog.locator("[data-secret-preview]")).toContainText("send xi-api-key.");
+  await editDialog.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => posts.length).toBe(2);
+  expect(posts[1].fields).toEqual({
+    _csrf: "design-fixture-only",
+    account_id: "fixture-personal-account",
+    key: "FANCY_TOKEN",
+    new_key: "FANCY_TOKEN",
+    mode: "edit",
+    delivery: "bound",
+    preset: "",
+    presentation: "header",
+    hosts: "api.elevenlabs.io",
+    header: "xi-api-key",
+    scheme: "",
+    prefix: "ft_",
+    value: "",
+  });
+
+  // Replacing value when non-empty still submits the new value.
+  await editDialog.getByLabel("Value", { exact: true }).fill("synthetic-replaced-value");
+  await editDialog.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => posts.length).toBe(3);
+  expect(posts[2].fields.value).toBe("synthetic-replaced-value");
+  await editDialog.getByLabel("Value", { exact: true }).fill("");
 
   // Editing Key on a bound secret updates the live preview and requires re-entering Value.
   await editDialog.getByLabel("Key", { exact: true }).fill("FANCY_TOKEN_NEW");

@@ -3649,13 +3649,6 @@ impl SecretRow {
             .unwrap_or("Authorization: Bearer")
     }
 
-    pub(crate) fn hosts(&self) -> &[String] {
-        self.binding
-            .as_ref()
-            .map(|binding| binding.hosts.as_slice())
-            .unwrap_or(&[])
-    }
-
     pub(crate) fn hosts_text(&self) -> &str {
         self.binding
             .as_ref()

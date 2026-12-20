@@ -331,22 +331,22 @@ fn widening_or_redirecting_a_binding_needs_the_value() {
         Some("ft_"),
     );
 
-    assert!(change_needs_value(None, Some(&one)), "plain to bound");
     assert!(change_needs_value(Some(&one), None), "bound to plain");
-    assert!(change_needs_value(Some(&one), Some(&two)), "a host added");
+
+    assert!(!change_needs_value(None, Some(&one)), "plain to bound");
+    assert!(!change_needs_value(Some(&one), Some(&two)), "a host added");
     assert!(
-        change_needs_value(Some(&one), Some(&other)),
+        !change_needs_value(Some(&one), Some(&other)),
         "a host replaced"
     );
     assert!(
-        change_needs_value(Some(&one), Some(&x_key)),
+        !change_needs_value(Some(&one), Some(&x_key)),
         "another header"
     );
     assert!(
-        change_needs_value(Some(&one), Some(&basic)),
+        !change_needs_value(Some(&one), Some(&basic)),
         "another presentation"
     );
-
     assert!(!change_needs_value(None, None), "plain stays plain");
     assert!(
         !change_needs_value(Some(&two), Some(&one)),

@@ -232,13 +232,23 @@ async fn db_organization_secrets_bind_for_owners_and_admins_only() {
         .await
         .unwrap();
 
+    set_secret_core(state, &admin, org, "TOKEN", "", bind(&two_hosts))
+        .await
+        .unwrap();
+    set_secret_core(state, &admin, org, "TOKEN", "", bind(&["api.fancy.com"]))
+        .await
+        .unwrap();
+
     let (status, code, detail) =
-        refusal(set_secret_core(state, &admin, org, "TOKEN", "", bind(&two_hosts)).await);
+        refusal(set_secret_core(state, &admin, org, "TOKEN", "", BindingWrite::Plain).await);
     assert_eq!(
         (status, code),
         (StatusCode::BAD_REQUEST, SECRET_VALUE_REQUIRED)
     );
-    assert_eq!(detail, "adding a host needs the secret's value again");
+    assert_eq!(
+        detail,
+        "making a secret plain needs the secret's value again"
+    );
     let (status, code, detail) =
         refusal(set_secret_core(state, &owner, org, "OTHER", VALUE, bind(&[RESERVED])).await);
     assert_eq!(

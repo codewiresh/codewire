@@ -48,7 +48,7 @@ fn stored_binding(binding: &SecretBindingView<'_>) -> StoredBinding {
             },
             scheme: match header.scheme {
                 None => Some(DEFAULT_BOUND_SCHEME.to_owned()),
-                Some(word) if word.eq_ignore_ascii_case(NO_SCHEME) => None,
+                Some(word) if word.is_empty() || word.eq_ignore_ascii_case(NO_SCHEME) => None,
                 Some(word) => Some(word.to_owned()),
             },
         },

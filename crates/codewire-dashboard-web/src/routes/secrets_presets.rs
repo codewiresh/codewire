@@ -286,7 +286,7 @@ pub(super) async fn set_secret(
     let key = submission.key.trim().to_owned();
     let is_row_action = matches!(
         mode.as_str(),
-        "protect" | "hosts" | "remove_host" | "plain" | "value"
+        "edit" | "protect" | "hosts" | "remove_host" | "plain" | "value"
     );
     let mut form = SecretFormView {
         key: key.clone(),
@@ -305,8 +305,8 @@ pub(super) async fn set_secret(
             String::new()
         },
         action_mode: if is_row_action {
-            if mode == "remove_host" || mode == "plain" {
-                "hosts".to_owned()
+            if matches!(mode.as_str(), "remove_host" | "plain") {
+                "edit".to_owned()
             } else {
                 mode.clone()
             }
@@ -323,7 +323,10 @@ pub(super) async fn set_secret(
     let is_add_mode = matches!(mode.as_str(), "" | "add");
     let existing = if form.key_error.is_empty()
         && (is_add_mode
-            || matches!(mode.as_str(), "protect" | "hosts" | "remove_host" | "plain")
+            || matches!(
+                mode.as_str(),
+                "edit" | "protect" | "hosts" | "remove_host" | "plain"
+            )
             || (mode == "value" && !submission.value.is_empty()))
     {
         match secrets_presets_connect::secrets(&state, cookie.clone(), &organization.id, scope)
@@ -1188,11 +1191,14 @@ mod tests {
         .expect("render secret bucket");
         assert!(!secret_body.contains("<script>secret-key</script>"));
         assert!(secret_body.contains("Plain in environment"));
-        assert!(secret_body.contains("Save host binding"));
+        assert!(secret_body.contains("Save changes"));
+        assert!(secret_body.contains("placeholder=\"••••••••••••\""));
+        assert!(secret_body.contains("Leave blank to keep current value."));
+        assert!(!secret_body.contains("Replacement value"));
         assert_eq!(secret_body.matches("maxlength=\"255\"").count(), 2);
         assert!(!secret_body.contains("maxlength=\"256\""));
 
-        // Bound secrets show "Bound to <hosts>", offer Hosts + Make plain, and omit Rename (#4003).
+        // Bound secrets show "Bound to <hosts>", offer unified Edit with direct host/header/prefix inputs, and omit Rename (#4003).
         let bound_binding = crate::secret_binding::SecretBindingView::from_proto(
             codewire_proto::codewire::v1::SecretBinding {
                 hosts: vec!["api.fancy.com".into(), "api2.fancy.com".into()],
@@ -1217,8 +1223,9 @@ mod tests {
         .expect("render bound secret bucket");
         assert!(bound_body.contains("Bound to api.fancy.com +1 · preset stripe"));
         assert!(bound_body.contains(">Edit</button>"));
-        assert!(bound_body.contains("Host binding"));
-        assert!(bound_body.contains("Make plain"));
+        assert!(bound_body.contains("placeholder=\"••••••••••••\""));
+        assert!(bound_body.contains("data-secret-header"));
+        assert!(bound_body.contains("data-secret-scheme"));
         assert!(!bound_body.contains(">Rename</button>"));
     }
 }

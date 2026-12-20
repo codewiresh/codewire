@@ -184,7 +184,7 @@ fn plan(
             if before.is_none() && after.is_none() {
                 return Err(LocalCredentialError::InvalidWorkloadSecret);
             }
-            if before.is_none() || change_needs_value(before.as_ref(), after.as_ref()) {
+            if current.is_none() || change_needs_value(before.as_ref(), after.as_ref()) {
                 return Err(LocalCredentialError::SecretValueRequired(change_words(
                     before.as_ref(),
                     after.as_ref(),

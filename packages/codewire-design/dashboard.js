@@ -2405,7 +2405,7 @@ if (app) {
   const presets = {
     stripe: { hosts: "api.stripe.com", header: "Authorization", scheme: "Bearer", prefix: "sk_" },
     huggingface: { hosts: "huggingface.co", header: "Authorization", scheme: "Bearer", prefix: "hf_" },
-    linear: { hosts: "api.linear.app", header: "Authorization", scheme: "none", prefix: "lin_api_" },
+    linear: { hosts: "api.linear.app", header: "Authorization", scheme: "", prefix: "lin_api_" },
   };
   const deliveryCopy = {
     plain: "Injected as an environment variable inside Sandboxes.",
@@ -2415,19 +2415,14 @@ if (app) {
   const valueHelpFor = (initialDelivery, delivery, renaming) => {
     if (initialDelivery === "bound") {
       if (delivery !== "bound") {
-        return "Enter the value again to switch back to a plain environment variable (UTF-8 text, up to 64 KiB). Every process in a Sandbox can read a plain secret directly from the environment.";
+        return "Enter the value again to switch back to a plain environment variable. Every process in a Sandbox can read a plain secret directly from the environment.";
       }
       return renaming
-        ? "Enter the value again to rename a proxy-injected secret (printable ASCII, up to 8 KiB). Changing the key creates a new proxy slot."
-        : "Enter a new value to replace it (printable ASCII, up to 8 KiB), or leave blank when only removing hosts or changing the prefix. Renaming the key, adding a host, or changing how it is sent requires the value again.";
+        ? "Enter the value again to rename a proxy-injected secret. Changing the key creates a new proxy slot."
+        : "Leave blank to keep current value.";
     }
     if (initialDelivery === "plain") {
-      if (delivery === "bound") {
-        return "Enter the value again: making this secret proxy-injected sends it only to these hosts (printable ASCII, up to 8 KiB). In a cloud Sandbox, requests to these hosts without this secret are refused.";
-      }
-      return renaming
-        ? "Optional when only renaming. Enter a new value to replace it at the same time (UTF-8 text, up to 64 KiB). Never shown after saving."
-        : "Enter a new secret value (UTF-8 text, up to 64 KiB). Never shown after saving. Or edit Key above to rename without changing the value.";
+      return "Leave blank to keep current value.";
     }
     return delivery === "bound"
       ? "Write-only printable ASCII (up to 8 KiB). Never shown after saving. In a cloud Sandbox, requests to these hosts without this secret are refused."
@@ -2542,9 +2537,9 @@ if (app) {
       ? headerField.value.trim()
       : "Authorization";
     const rawScheme = schemeField instanceof HTMLInputElement ? schemeField.value.trim() : "";
-    const sentAs = rawScheme.toLowerCase() === "none"
+    const sentAs = !rawScheme || rawScheme.toLowerCase() === "none"
       ? header
-      : `${header}: ${rawScheme || "Bearer"}`;
+      : `${header}: ${rawScheme}`;
     preview.textContent = `Sandboxes see $${keyName} (${placeholder}); outbound HTTPS requests to ${hostLabel} send ${sentAs}.`;
   };
 
@@ -2562,6 +2557,9 @@ if (app) {
         ? (deliveryControl.value === "bound" ? "bound" : "plain")
         : (form.dataset.secretDelivery || "plain"));
     form.dataset.secretDelivery = delivery;
+    if (hostDriven && deliveryControl instanceof HTMLInputElement) {
+      deliveryControl.value = delivery;
+    }
 
     const hostHelp = form.querySelector("[data-secret-host-help]");
     if (hostHelp instanceof HTMLElement) {
@@ -2590,7 +2588,7 @@ if (app) {
 
     const valueLabel = form.querySelector("[data-secret-value-label]");
     if (valueLabel instanceof HTMLElement) {
-      valueLabel.textContent = delivery === "bound" ? "Token" : "Value";
+      valueLabel.textContent = initialDelivery ? "Value" : (delivery === "bound" ? "Token" : "Value");
     }
 
     const valueHelp = form.querySelector("[data-secret-value-help]");
@@ -2600,15 +2598,18 @@ if (app) {
 
     const valueInput = form.querySelector("[data-secret-value-input]");
     if (valueInput instanceof HTMLInputElement) {
-      const optionalValue =
-        (initialDelivery === "bound" && delivery === "bound" && !renaming)
-        || (initialDelivery === "plain" && delivery === "plain" && renaming);
-      valueInput.required = !optionalValue;
-      valueInput.placeholder = optionalValue
-        ? (initialDelivery === "plain"
-          ? "Leave blank to keep current value"
-          : "Paste new value (or leave blank to keep current)")
-        : (delivery === "bound" ? "Paste token or secret" : "Paste secret value");
+      if (initialDelivery) {
+        const mustReenter =
+          (initialDelivery === "bound" && (delivery !== "bound" || renaming))
+          || (initialDelivery === "plain" && delivery === "plain" && !renaming);
+        valueInput.required = mustReenter;
+        valueInput.placeholder = initialDelivery === "bound" && delivery !== "bound"
+          ? "Paste secret value"
+          : "••••••••••••";
+      } else {
+        valueInput.required = true;
+        valueInput.placeholder = delivery === "bound" ? "Paste token or secret" : "Paste secret value";
+      }
     }
 
     const presentationControl = form.querySelector("[data-secret-presentation-select]");
@@ -2702,8 +2703,8 @@ if (app) {
       form.addEventListener("input", () => sync(form));
       form.addEventListener("reset", () => {
         queueMicrotask(() => {
-          if (presetSelect instanceof HTMLSelectElement) {
-            form.dataset.secretAppliedPreset = presetSelect.value;
+          if (presetControl instanceof HTMLSelectElement) {
+            form.dataset.secretAppliedPreset = presetControl.value;
           }
           sync(form);
         });
