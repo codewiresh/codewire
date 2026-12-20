@@ -11,6 +11,10 @@ description = "Bare-metal Talos worker daemon supervising per-VM confined Cloud 
 name = "cw-metal-worker"
 path = "src/main.rs"
 
+[features]
+default = []
+hosted-guest = ["dep:codewire-local-vmm"]
+
 [dependencies]
 aes-gcm = { workspace = true }
 anyhow = { workspace = true }
@@ -19,8 +23,11 @@ axum = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 codewire-confinement = { workspace = true }
+codewire-local-vmm = { path = "../codewire-local-vmm", optional = true }
 codewire-tls = { workspace = true }
 ed25519-dalek = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
@@ -32,7 +39,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
-zeroize = { workspace = true }
+zeroize = { workspace = true, features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

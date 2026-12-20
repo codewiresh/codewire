@@ -124,6 +124,24 @@ impl VerifiedPodIdentity {
         }
     }
 
+    /// Constructs a [`VerifiedPodIdentity`] for a `metal-v2` VM whose per-VM
+    /// scoped token was attested in constant time by its owning
+    /// `cw-metal-worker` node (#8109).
+    pub fn from_attested_metal_vm(
+        namespace: String,
+        vm_id: String,
+        claim_uid: String,
+        purpose: PodIdentityPurpose,
+    ) -> Self {
+        Self {
+            namespace,
+            pod_name: vm_id,
+            pod_uid: claim_uid,
+            purpose,
+            expires_at_unix: u64::MAX,
+        }
+    }
+
     pub fn namespace(&self) -> &str {
         &self.namespace
     }

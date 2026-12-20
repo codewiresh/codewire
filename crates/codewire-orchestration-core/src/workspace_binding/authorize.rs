@@ -50,9 +50,21 @@ pub(super) fn is_direct_confidential_pod(member: &MemberFacts) -> bool {
         && label(member, LABEL_ENV_ID).is_some_and(|v| !v.is_empty())
 }
 
-/// Whether `member` is any direct Pod (no Sandbox/SandboxClaim CR).
+/// Whether `member` is a `metal-v2` VM managed by `MetalDriver` (#8109):
+/// lives in the `"metal-v2"` placement namespace, carries the `metal-v2`
+/// runtime-profile label, and has a non-empty environment ID label.
+pub(super) fn is_metal_v2_member(member: &MemberFacts) -> bool {
+    member.controllers.is_empty()
+        && member.namespace.as_deref() == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+        && label(member, crate::sandbox::RUNTIME_PROFILE_LABEL)
+            == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+        && label(member, LABEL_ENV_ID).is_some_and(|v| !v.is_empty())
+}
+
+/// Whether `member` is any direct Pod (no Sandbox/SandboxClaim CR) or attested
+/// `metal-v2` VM.
 pub(super) fn is_direct_pod(member: &MemberFacts) -> bool {
-    is_direct_warm_pod(member) || is_direct_confidential_pod(member)
+    is_direct_warm_pod(member) || is_direct_confidential_pod(member) || is_metal_v2_member(member)
 }
 
 /// Direct Pod equivalent of [`bindable_pod`] (#7060, #7414): live, running,

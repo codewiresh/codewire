@@ -1025,3 +1025,215 @@ fn metal_driver_config_enforces_tls_and_rejects_plaintext_when_tls_configured() 
     .expect("config present");
     assert!(cfg.tls.is_some());
 }
+
+#[tokio::test]
+async fn metal_driver_vsock_tunnels_splice_daemon_and_ssh_streams_without_banner_loss() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::UnixListener;
+
+    let (dir, base_url) = spawn_test_worker("tunnel-token").await;
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-v2-test-node-0".into(),
+            base_url,
+        }],
+        auth_token: "tunnel-token".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-tunnel").expect("parse gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+    })
+    .expect("construct MetalDriver");
+
+    let placement = Placement::new("metal-v2");
+    let created = driver
+        .claim_with_details(&placement, &sample_claim("org-tunnel", "env-tunnel"))
+        .await
+        .expect("claim VM");
+    let vm_id = created.claim.name.clone();
+
+    // Bind a mock Cloud Hypervisor hybrid vsock listener at <vm_state_dir>/vsock.sock.
+    let vsock_path = dir.path().join("vms").join(&vm_id).join("vsock.sock");
+    let listener = UnixListener::bind(&vsock_path).expect("bind mock vsock.sock");
+    let server_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.expect("accept vsock");
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.expect("read CONNECT");
+                let mut stream = reader.into_inner();
+                match line.trim() {
+                    "CONNECT 7781" => {
+                        stream.write_all(b"OK 40001\n").await.expect("write OK");
+                        let mut buf = [0_u8; 16];
+                        let n = stream.read(&mut buf).await.expect("read payload");
+                        stream
+                            .write_all(
+                                format!("daemon:{}", String::from_utf8_lossy(&buf[..n])).as_bytes(),
+                            )
+                            .await
+                            .expect("write reply");
+                    }
+                    "CONNECT 7782" => {
+                        // Send OK + immediate SSH banner in a single write to prove zero byte loss.
+                        stream
+                            .write_all(b"OK 40002\nSSH-2.0-Codewire\r\n")
+                            .await
+                            .expect("write OK+banner");
+                        let mut buf = [0_u8; 16];
+                        let n = stream.read(&mut buf).await.expect("read ssh client");
+                        stream.write_all(&buf[..n]).await.expect("echo ssh payload");
+                    }
+                    other => panic!("unexpected vsock CONNECT line: {other:?}"),
+                }
+            });
+        }
+    });
+
+    // 1. Daemon tunnel (vsock port 7781).
+    let mut daemon_stream = driver
+        .daemon_stream(&placement, "env-tunnel")
+        .await
+        .expect("open daemon tunnel");
+    daemon_stream.write_all(b"ping").await.expect("write ping");
+    let mut reply = [0_u8; 32];
+    let n = daemon_stream.read(&mut reply).await.expect("read reply");
+    assert_eq!(&reply[..n], b"daemon:ping");
+    drop(daemon_stream);
+
+    // 2. SSH tunnel (vsock port 7782) with immediate server banner.
+    let mut ssh_stream = driver
+        .ssh_stream(&placement, "env-tunnel")
+        .await
+        .expect("open ssh tunnel");
+    let mut banner = [0_u8; 18];
+    ssh_stream
+        .read_exact(&mut banner)
+        .await
+        .expect("read SSH banner");
+    assert_eq!(&banner, b"SSH-2.0-Codewire\r\n");
+    ssh_stream.write_all(b"hello-ssh").await.expect("write ssh");
+    let mut echoed = [0_u8; 9];
+    ssh_stream
+        .read_exact(&mut echoed)
+        .await
+        .expect("read ssh echo");
+    assert_eq!(&echoed, b"hello-ssh");
+    drop(ssh_stream);
+
+    server_task.await.expect("vsock server task");
+}
+
+#[tokio::test]
+async fn metal_driver_and_routing_attest_scoped_daemon_and_egress_tokens() {
+    use axum::http::HeaderMap;
+    use codewire_server_core::pod_identity::{PodIdentityError, PodIdentityPurpose};
+
+    use crate::runtime::fake::FakeRuntimeDriver;
+    use crate::runtime::routing::RoutingRuntimeDriver;
+
+    let (dir, base_url) = spawn_test_worker("attest-token").await;
+    let metal = Arc::new(
+        MetalDriver::new(MetalDriverConfig {
+            endpoints: vec![MetalWorkerEndpoint {
+                node_name: "metal-v2-test-node-0".into(),
+                base_url,
+            }],
+            auth_token: "attest-token".into(),
+            default_golden_snapshot_id: None,
+            org_gate: MetalV2OrgGate::parse("org-attest").expect("parse gate"),
+            request_timeout: Duration::from_secs(5),
+            tls: None,
+            epoch_authority: None,
+        })
+        .expect("construct MetalDriver"),
+    );
+    let primary = Arc::new(FakeRuntimeDriver::default());
+    let router = RoutingRuntimeDriver::new(primary, Arc::clone(&metal) as Arc<dyn RuntimeDriver>);
+
+    let placement = Placement::new("metal-v2");
+    let created = router
+        .claim_with_details(&placement, &sample_claim("org-attest", "env-attest"))
+        .await
+        .expect("claim VM");
+    let vm_id = created.claim.name.clone();
+    let creds_dir = dir.path().join("vms").join(&vm_id).join("credentials");
+    let daemon_token =
+        std::fs::read_to_string(creds_dir.join("daemon.token")).expect("read daemon.token");
+    let egress_token =
+        std::fs::read_to_string(creds_dir.join("egress.token")).expect("read egress.token");
+    assert!(is_metal_v2_token(&daemon_token));
+    assert!(is_metal_v2_token(&egress_token));
+
+    // Daemon token attests via RoutingRuntimeDriver::review_member_credential.
+    let mut daemon_headers = HeaderMap::new();
+    daemon_headers.insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {daemon_token}").parse().expect("header"),
+    );
+    let verified_member = router
+        .review_member_credential(&daemon_headers)
+        .await
+        .expect("attest metal daemon token");
+    assert_eq!(verified_member.namespace(), "metal-v2");
+    assert_eq!(verified_member.pod_name(), vm_id);
+    assert_eq!(verified_member.pod_uid(), created.claim.uid);
+    assert_eq!(
+        verified_member.purpose(),
+        PodIdentityPurpose::WorkspaceBinding
+    );
+
+    // Egress token attests via RoutingRuntimeDriver::review_egress_guest.
+    let verified_egress = router
+        .review_egress_guest(&egress_token, "dev-sandboxes")
+        .await
+        .expect("attest metal egress token");
+    assert_eq!(verified_egress.namespace(), "metal-v2");
+    assert_eq!(verified_egress.pod_name(), vm_id);
+    assert_eq!(verified_egress.purpose(), PodIdentityPurpose::Egress);
+
+    // Cross-kind token substitution is refused fail-closed.
+    let mut egress_as_member = HeaderMap::new();
+    egress_as_member.insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {egress_token}").parse().expect("header"),
+    );
+    assert_eq!(
+        router.review_member_credential(&egress_as_member).await,
+        Err(PodIdentityError::Unauthenticated)
+    );
+    assert_eq!(
+        router
+            .review_egress_guest(&daemon_token, "dev-sandboxes")
+            .await,
+        Err(PodIdentityError::Unauthenticated)
+    );
+
+    // Attested metal-v2 MemberFacts pass egress stream admission on the owning
+    // node (including broker mode label and sandbox service account).
+    let member = router
+        .attested_member(&verified_member)
+        .await
+        .expect("attested_member")
+        .expect("member facts present");
+    assert_eq!(
+        member.service_account.as_deref(),
+        Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT)
+    );
+    let member_ip: std::net::IpAddr = member.ip.parse().expect("valid virtual ip");
+    crate::egress::admission::admit_guest_for_stream(
+        crate::egress::admission::Reviewed {
+            namespace: verified_egress.namespace(),
+            pod_name: verified_egress.pod_name(),
+            pod_uid: verified_egress.pod_uid(),
+        },
+        &member,
+        "metal-v2-test-node-0",
+        member_ip,
+        "dev-sandboxes",
+        false,
+    )
+    .expect("attested metal-v2 VM must pass egress stream admission");
+}

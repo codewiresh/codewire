@@ -517,9 +517,15 @@ impl WorkspaceBindingState {
             .map_err(identity_error)
     }
 
-    /// §4.3: a reviewed Pod of the sandbox namespace with a canonical UID.
+    /// §4.3: a reviewed Pod of the sandbox namespace (or an attested `metal-v2`
+    /// VM when `MetalDriver` is enabled) with a canonical UID.
     fn in_sandbox_namespace(&self, identity: &VerifiedPodIdentity) -> Result<(), BindError> {
-        if identity.namespace() != self.sandbox_namespace || !canonical_uid(identity.pod_uid()) {
+        let metal_allowed = identity.namespace()
+            == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+            && self.runtime().is_ok_and(|r| r.has_metal_driver());
+        if (identity.namespace() != self.sandbox_namespace && !metal_allowed)
+            || !canonical_uid(identity.pod_uid())
+        {
             if let Ok(runtime) = self.runtime() {
                 runtime.invalidate_pod_attestation(identity.pod_uid());
             }

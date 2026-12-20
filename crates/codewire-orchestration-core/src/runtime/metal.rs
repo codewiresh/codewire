@@ -18,10 +18,12 @@ use codewire_metal_worker::overlay::{
 };
 use codewire_metal_worker::session::SessionRegistry;
 use codewire_metal_worker::types::{
-    AttestRequest, AttestResponse, CreateVmRequest, LaunchMode, NodeCapacity, VmPhase, VmRecord,
-    VmResources,
+    AttestRequest, AttestResponse, AttestTokenKind, CreateVmRequest, LaunchMode,
+    METAL_TUNNEL_PROTOCOL, NodeCapacity, VmPhase, VmRecord, VmResources,
 };
-use codewire_server_core::pod_identity::{PodIdentityError, VerifiedPodIdentity};
+use codewire_server_core::pod_identity::{
+    PodIdentityError, PodIdentityPurpose, VerifiedPodIdentity,
+};
 use uuid::Uuid;
 
 use super::{
@@ -65,10 +67,58 @@ pub use uffd_wake::{UffdLazyWakeReceipt, UffdLazyWakeRequest};
 #[cfg(test)]
 mod tests;
 
+/// Structured prefix for `metal-v2` scoped per-VM credentials so
+/// `RoutingRuntimeDriver` can dispatch them directly to `MetalDriver` without
+/// ever colliding with Kubernetes ServiceAccount JWTs (`eyJ...`).
+pub const METAL_V2_TOKEN_PREFIX: &str = "cwmv2.";
+
+/// Return `true` when `token` carries the `metal-v2` scoped credential prefix.
+pub fn is_metal_v2_token(token: &str) -> bool {
+    token.starts_with(METAL_V2_TOKEN_PREFIX)
+}
+
+/// Extract a Bearer token from HTTP `Authorization` headers when it carries
+/// the `metal-v2` scoped credential prefix.
+pub fn metal_v2_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let raw = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let token = raw.strip_prefix("Bearer ")?.trim();
+    is_metal_v2_token(token).then_some(token)
+}
+
+fn format_metal_v2_token(kind: AttestTokenKind, vm_id: &str) -> String {
+    let kind_label = match kind {
+        AttestTokenKind::Daemon => "daemon",
+        AttestTokenKind::Egress => "egress",
+    };
+    format!(
+        "{METAL_V2_TOKEN_PREFIX}{kind_label}.{vm_id}.{}",
+        Uuid::new_v4().simple()
+    )
+}
+
+fn parse_metal_v2_token(token: &str) -> Option<(AttestTokenKind, &str)> {
+    let rest = token.strip_prefix(METAL_V2_TOKEN_PREFIX)?;
+    let (kind_str, rest) = rest.split_once('.')?;
+    let (vm_id, secret) = rest.split_once('.')?;
+    if vm_id.is_empty() || secret.is_empty() {
+        return None;
+    }
+    let kind = match kind_str {
+        "daemon" => AttestTokenKind::Daemon,
+        "egress" => AttestTokenKind::Egress,
+        _ => return None,
+    };
+    Some((kind, vm_id))
+}
+
 /// [`RuntimeDriver`] talking directly to `cw-metal-worker` DaemonSet nodes
 /// with zero Kubernetes API or kubelet calls on the create hot path.
 pub struct MetalDriver {
     client: reqwest::Client,
+    tunnel_client: reqwest::Client,
     config: MetalDriverConfig,
     next_endpoint: AtomicUsize,
     /// Maps `vm_id` -> endpoint index so observe/stop/destroy hit the owning
@@ -109,8 +159,11 @@ impl MetalDriver {
             "MetalDriver requires a non-empty auth_token"
         );
         let client = tls::build_metal_http_client(config.request_timeout, config.tls.as_ref())?;
+        let tunnel_client =
+            tls::build_metal_tunnel_http_client(config.request_timeout, config.tls.as_ref())?;
         Ok(Self {
             client,
+            tunnel_client,
             config,
             next_endpoint: AtomicUsize::new(0),
             placement_index: Mutex::new(HashMap::new()),
@@ -255,6 +308,18 @@ impl MetalDriver {
         vm_id: &str,
         daemon_token: &str,
     ) -> anyhow::Result<AttestResponse> {
+        self.attest_vm_token_with_kind(vm_id, daemon_token, AttestTokenKind::Daemon)
+            .await
+    }
+
+    /// Attest a VM's scoped daemon or egress token directly against its owning
+    /// `cw-metal-worker` node.
+    pub async fn attest_vm_token_with_kind(
+        &self,
+        vm_id: &str,
+        token: &str,
+        token_kind: AttestTokenKind,
+    ) -> anyhow::Result<AttestResponse> {
         let (idx, _) = self
             .find_vm(vm_id)
             .await?
@@ -267,7 +332,8 @@ impl MetalDriver {
             .bearer_auth(&self.config.auth_token)
             .json(&AttestRequest {
                 vm_id: vm_id.to_owned(),
-                daemon_token: daemon_token.to_owned(),
+                daemon_token: token.to_owned(),
+                token_kind,
             })
             .send()
             .await
@@ -275,6 +341,43 @@ impl MetalDriver {
             .error_for_status()
             .with_context(|| format!("POST {url} status"))?;
         resp.json().await.with_context(|| format!("decode {url}"))
+    }
+
+    async fn open_vm_tunnel(&self, vm_id: &str, target: &str) -> anyhow::Result<RuntimeStream> {
+        let (idx, rec) = self
+            .find_vm(vm_id)
+            .await?
+            .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
+        anyhow::ensure!(
+            rec.phase == VmPhase::Running,
+            "metal VM {vm_id} is in phase {} (expected running)",
+            rec.phase.as_str()
+        );
+        let ep = &self.config.endpoints[idx];
+        let url = format!(
+            "{}/v1/vms/{vm_id}/connect/{target}",
+            ep.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .tunnel_client
+            .get(&url)
+            .version(reqwest::Version::HTTP_11)
+            .bearer_auth(&self.config.auth_token)
+            .header(reqwest::header::CONNECTION, "upgrade")
+            .header(reqwest::header::UPGRADE, METAL_TUNNEL_PROTOCOL)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} (upgrade {METAL_TUNNEL_PROTOCOL})"))?;
+        if resp.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("metal VM tunnel GET {url} returned {status}: {body}");
+        }
+        let upgraded = resp
+            .upgrade()
+            .await
+            .with_context(|| format!("upgrade stream for {url}"))?;
+        Ok(RuntimeStream::from_stream(upgraded))
     }
 
     fn record_to_member(placement: &Placement, rec: &VmRecord) -> RuntimeMember {
@@ -315,6 +418,11 @@ impl MetalDriver {
             crate::sandbox::RUNTIME_PROFILE_LABEL.to_owned(),
             RUNTIME_PROFILE_METAL_V2.to_owned(),
         );
+        labels.insert("codewire.sh/type".to_owned(), "workspace".to_owned());
+        labels.insert(
+            crate::egress::admission::EGRESS_MODE_LABEL.to_owned(),
+            crate::egress::admission::EGRESS_MODE_BROKER.to_owned(),
+        );
         labels.insert(
             "codewire.sh/environment-id".to_owned(),
             rec.environment_id.clone(),
@@ -329,12 +437,19 @@ impl MetalDriver {
             VmPhase::Stopped | VmPhase::Fenced | VmPhase::Terminated => "Succeeded",
         };
         let stable_ip = rec.virtual_ip.to_string();
+        let mut ips = vec![stable_ip.clone()];
+        if let Some(worker_ip) = rec.worker_ip {
+            let worker_ip_str = worker_ip.to_string();
+            if !ips.contains(&worker_ip_str) {
+                ips.push(worker_ip_str);
+            }
+        }
         MemberFacts {
             name: Some(rec.vm_id.clone()),
             namespace: Some(placement.namespace.clone()),
             uid: Some(rec.claim_uid.clone()),
             terminating: rec.phase == VmPhase::Terminated,
-            service_account: None,
+            service_account: Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT.to_owned()),
             controllers: Vec::new(),
             labels,
             annotations: BTreeMap::new(),
@@ -347,8 +462,8 @@ impl MetalDriver {
                 .as_ref()
                 .map(|digest| vec![("workspace".to_owned(), digest.clone())])
                 .unwrap_or_default(),
-            ip: stable_ip.clone(),
-            ips: vec![stable_ip],
+            ip: stable_ip,
+            ips,
             phase: Some(phase_str.to_owned()),
             node_name: Some(rec.node_name.clone()),
             spec_json: serde_json::json!({
@@ -500,8 +615,8 @@ impl RuntimeClaims for MetalDriver {
                 disk_gib,
             },
             launch_mode,
-            daemon_token: Uuid::new_v4().to_string(),
-            egress_token: Uuid::new_v4().to_string(),
+            daemon_token: format_metal_v2_token(AttestTokenKind::Daemon, &vm_id),
+            egress_token: format_metal_v2_token(AttestTokenKind::Egress, &vm_id),
             image_digest: None,
             virtual_ip: Some(virtual_ip),
             tenant_vni: Some(tenant_vni),
@@ -664,16 +779,30 @@ impl RuntimeLifecycle for MetalDriver {
         claim: &ClaimRef,
         _known_member: &str,
         _previous: &[Incarnation],
-        _timeout: Duration,
+        timeout: Duration,
     ) -> anyhow::Result<ScaledDownRuntime> {
-        let (_, rec) = self
-            .find_vm(&claim.name)
-            .await?
-            .ok_or_else(|| anyhow!("metal VM {} not found", claim.name))?;
-        Ok(ScaledDownRuntime::from_verified_driver(
-            rec.vm_id,
-            rec.claim_uid,
-        ))
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let (_, rec) = self
+                .find_vm(&claim.name)
+                .await?
+                .ok_or_else(|| anyhow!("metal VM {} not found", claim.name))?;
+            if matches!(rec.phase, VmPhase::Stopped | VmPhase::Terminated) {
+                return Ok(ScaledDownRuntime::from_verified_driver(
+                    rec.vm_id,
+                    rec.claim_uid,
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!(
+                    "metal VM {} did not reach stopped state within {:?} (phase={})",
+                    claim.name,
+                    timeout,
+                    rec.phase.as_str()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     async fn reconcile_identity(&self, _claim: &ClaimRef) -> anyhow::Result<()> {
@@ -1012,9 +1141,24 @@ impl RuntimeObservations for MetalDriver {
 impl RuntimeAttestation for MetalDriver {
     async fn review_member_credential(
         &self,
-        _headers: &axum::http::HeaderMap,
+        headers: &axum::http::HeaderMap,
     ) -> Result<VerifiedPodIdentity, PodIdentityError> {
-        Err(PodIdentityError::Unavailable)
+        let Some(token) = metal_v2_bearer_token(headers) else {
+            return Err(PodIdentityError::Unauthenticated);
+        };
+        let Some((AttestTokenKind::Daemon, vm_id)) = parse_metal_v2_token(token) else {
+            return Err(PodIdentityError::Unauthenticated);
+        };
+        let resp = self
+            .attest_vm_token_with_kind(vm_id, token, AttestTokenKind::Daemon)
+            .await
+            .map_err(|_| PodIdentityError::Unauthenticated)?;
+        Ok(VerifiedPodIdentity::from_attested_metal_vm(
+            RUNTIME_PROFILE_METAL_V2.to_owned(),
+            resp.record.vm_id,
+            resp.record.claim_uid,
+            PodIdentityPurpose::WorkspaceBinding,
+        ))
     }
 
     async fn attested_member(
@@ -1035,10 +1179,22 @@ impl RuntimeAttestation for MetalDriver {
 
     async fn review_egress_guest(
         &self,
-        _token: &str,
+        token: &str,
         _namespace: &str,
     ) -> Result<VerifiedPodIdentity, PodIdentityError> {
-        Err(PodIdentityError::Unavailable)
+        let Some((AttestTokenKind::Egress, vm_id)) = parse_metal_v2_token(token.trim()) else {
+            return Err(PodIdentityError::Unauthenticated);
+        };
+        let resp = self
+            .attest_vm_token_with_kind(vm_id, token.trim(), AttestTokenKind::Egress)
+            .await
+            .map_err(|_| PodIdentityError::Unauthenticated)?;
+        Ok(VerifiedPodIdentity::from_attested_metal_vm(
+            RUNTIME_PROFILE_METAL_V2.to_owned(),
+            resp.record.vm_id,
+            resp.record.claim_uid,
+            PodIdentityPurpose::Egress,
+        ))
     }
 
     async fn attested_pod(
@@ -1452,16 +1608,18 @@ impl RuntimeAccess for MetalDriver {
     async fn ssh_stream(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
+        environment_id: &str,
     ) -> anyhow::Result<RuntimeStream> {
-        bail!("direct TCP ssh_stream via eBPF overlay arrives in Milestone 2 (#8109)")
+        let vm_id = Self::vm_id_for_env(environment_id);
+        self.open_vm_tunnel(&vm_id, "ssh").await
     }
 
     async fn daemon_stream(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
+        environment_id: &str,
     ) -> anyhow::Result<RuntimeStream> {
-        bail!("direct TCP daemon_stream via eBPF overlay arrives in Milestone 2 (#8109)")
+        let vm_id = Self::vm_id_for_env(environment_id);
+        self.open_vm_tunnel(&vm_id, "daemon").await
     }
 }

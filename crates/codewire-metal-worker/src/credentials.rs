@@ -21,6 +21,7 @@ use crate::error::WorkerError;
 pub struct ScopedVmCredentials {
     dir: PathBuf,
     daemon_token_sha256: [u8; 32],
+    egress_token_sha256: [u8; 32],
 }
 
 impl ScopedVmCredentials {
@@ -57,6 +58,7 @@ impl ScopedVmCredentials {
         Ok(Self {
             dir,
             daemon_token_sha256: sha256_bytes(daemon_token.as_bytes()),
+            egress_token_sha256: sha256_bytes(egress_token.as_bytes()),
         })
     }
 
@@ -65,6 +67,13 @@ impl ScopedVmCredentials {
     pub fn verify_daemon_token(&self, candidate: &str) -> bool {
         let candidate_hash = sha256_bytes(candidate.as_bytes());
         bool::from(self.daemon_token_sha256.ct_eq(&candidate_hash))
+    }
+
+    /// Verify a presented egress token in constant time against this VM's
+    /// scoped egress token digest.
+    pub fn verify_egress_token(&self, candidate: &str) -> bool {
+        let candidate_hash = sha256_bytes(candidate.as_bytes());
+        bool::from(self.egress_token_sha256.ct_eq(&candidate_hash))
     }
 
     /// Overwrite and remove the VM's credential files on teardown.

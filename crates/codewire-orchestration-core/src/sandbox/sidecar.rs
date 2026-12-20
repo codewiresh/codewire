@@ -148,6 +148,16 @@ pub struct PortForwardedStream {
 }
 
 impl PortForwardedStream {
+    pub fn from_stream<S>(stream: S) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self {
+            stream: Box::new(stream),
+            _pf: None,
+        }
+    }
+
     pub fn into_parts(self) -> (Box<dyn AsyncReadWrite>, Option<kube::api::Portforwarder>) {
         (self.stream, self._pf)
     }

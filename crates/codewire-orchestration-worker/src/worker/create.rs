@@ -2912,9 +2912,6 @@ pub(super) async fn reconcile_runtime_identity_for_pod(
         ),
     )
     .await?;
-    if env.runtime_profile == RUNTIME_PROFILE_METAL_V2 {
-        return authority.ensure_for_states(states).await;
-    }
     if let Some(recorded) = bind_workspace_runtime(
         runtime,
         Some(&ctx.sandbox_cfg),

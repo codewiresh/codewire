@@ -1,6 +1,7 @@
 //! Axum HTTP/2 internal control API for `cw-metal-worker` (#8109).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
@@ -9,6 +10,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use codewire_tls::TlsPeer;
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::UnixStream;
 
 use crate::admission::PROMETHEUS_CONTENT_TYPE;
 use crate::credentials::constant_time_token_eq;
@@ -22,7 +26,8 @@ use crate::migration::{
 };
 use crate::overlay::OverlayRouteEntry;
 use crate::types::{
-    AttestRequest, AttestResponse, CreateVmRequest, NodeCapacity, SnapshotVmRequest,
+    AttestRequest, AttestResponse, CreateVmRequest, HOSTED_DAEMON_INGRESS_VSOCK_PORT,
+    HOSTED_SSH_INGRESS_VSOCK_PORT, METAL_TUNNEL_PROTOCOL, NodeCapacity, SnapshotVmRequest,
     SnapshotVmResponse, VmRecord,
 };
 use crate::uffd::{CHUNK_SHA256_HEADER, ChunkManifest, SNAPSHOT_ORG_HEADER, UffdPagerStats};
@@ -105,6 +110,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/vms/{vm_id}/suspend", post(suspend_vm))
         .route("/v1/vms/{vm_id}/resume", post(resume_vm))
         .route("/v1/vms/{vm_id}/snapshot", post(snapshot_vm))
+        .route("/v1/vms/{vm_id}/connect/{target}", get(connect_vm_tunnel))
         .route("/v1/vms/{vm_id}/uffd/stats", get(get_vm_uffd_stats))
         .route("/v1/vms/{vm_id}/uffd/fault", post(post_vm_uffd_fault))
         .route("/v1/vms/{vm_id}/migrate/prepare", post(prepare_migration))
@@ -432,4 +438,125 @@ async fn get_snapshot_chunk(
         resp_headers.insert(HeaderName::from_static(CHUNK_SHA256_HEADER), val);
     }
     Ok((StatusCode::OK, resp_headers, bytes).into_response())
+}
+
+const VSOCK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_VSOCK_HANDSHAKE_LINE_BYTES: usize = 128;
+
+async fn open_hybrid_vsock(
+    socket_path: &std::path::Path,
+    port: u32,
+) -> Result<UnixStream, WorkerError> {
+    let connect_fut = async {
+        let mut stream = UnixStream::connect(socket_path).await.map_err(|err| {
+            WorkerError::Vmm(format!(
+                "connect VM vsock socket {}: {err}",
+                socket_path.display()
+            ))
+        })?;
+        let req = format!("CONNECT {port}\n");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("write vsock CONNECT {port}: {err}")))?;
+        // Read byte-by-byte until '\n' so any immediate guest banner (e.g. SSH
+        // version string) stays unread on the socket for bidirectional copy.
+        let mut line = Vec::with_capacity(32);
+        let mut byte = [0_u8; 1];
+        loop {
+            let n = stream
+                .read(&mut byte)
+                .await
+                .map_err(|err| WorkerError::Vmm(format!("read vsock handshake: {err}")))?;
+            if n == 0 {
+                return Err(WorkerError::Vmm(
+                    "VM vsock socket closed before handshake completed".into(),
+                ));
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
+            if line.len() >= MAX_VSOCK_HANDSHAKE_LINE_BYTES {
+                return Err(WorkerError::Vmm(
+                    "VM vsock handshake response exceeded maximum length".into(),
+                ));
+            }
+            line.push(byte[0]);
+        }
+        let reply = String::from_utf8_lossy(&line);
+        if !reply.starts_with("OK ") {
+            return Err(WorkerError::Vmm(format!(
+                "VM vsock rejected CONNECT {port}: {reply}"
+            )));
+        }
+        Ok(stream)
+    };
+    tokio::time::timeout(VSOCK_HANDSHAKE_TIMEOUT, connect_fut)
+        .await
+        .map_err(|_| WorkerError::Vmm(format!("timed out connecting VM vsock port {port}")))?
+}
+
+async fn connect_vm_tunnel(
+    State(state): State<ServerState>,
+    Path((vm_id, target)): Path<(String, String)>,
+    req: Request,
+) -> Result<Response, WorkerError> {
+    require_auth(req.headers(), &state.auth_token)?;
+    let upgrade_proto = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default();
+    if !upgrade_proto.eq_ignore_ascii_case(METAL_TUNNEL_PROTOCOL) {
+        return Err(WorkerError::InvalidRequest(format!(
+            "missing required Upgrade: {METAL_TUNNEL_PROTOCOL} header"
+        )));
+    }
+    let vsock_port = match target.as_str() {
+        "daemon" => HOSTED_DAEMON_INGRESS_VSOCK_PORT,
+        "ssh" => HOSTED_SSH_INGRESS_VSOCK_PORT,
+        other => {
+            return Err(WorkerError::InvalidRequest(format!(
+                "unsupported tunnel target {other:?}; expected \"daemon\" or \"ssh\""
+            )));
+        }
+    };
+    let vsock_path = state.manager.vm_vsock_socket(&vm_id)?;
+    let mut vsock_stream = open_hybrid_vsock(&vsock_path, vsock_port).await?;
+
+    let on_upgrade = hyper::upgrade::on(req);
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                let mut client = TokioIo::new(upgraded);
+                if let Err(err) =
+                    tokio::io::copy_bidirectional(&mut client, &mut vsock_stream).await
+                {
+                    tracing::debug!(
+                        vm_id = %vm_id,
+                        target = %target,
+                        error = %err,
+                        "metal VM tunnel ended with IO error"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    vm_id = %vm_id,
+                    target = %target,
+                    error = %err,
+                    "metal VM tunnel HTTP upgrade failed"
+                );
+            }
+        }
+    });
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    resp_headers.insert(
+        header::UPGRADE,
+        HeaderValue::from_static(METAL_TUNNEL_PROTOCOL),
+    );
+    Ok((StatusCode::SWITCHING_PROTOCOLS, resp_headers).into_response())
 }

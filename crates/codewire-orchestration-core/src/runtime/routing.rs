@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::metal::{MetalDriver, MetalDriverConfig};
+use super::metal::{MetalDriver, MetalDriverConfig, is_metal_v2_token, metal_v2_bearer_token};
 use super::{
     BoundPodHint, CaptureStage, ClaimCreated, ClaimReadiness, ClaimRef, ClearingOpts,
     ClearingProgress, DeferredDaemonServiceOp, DirectPodAttestationExpectation, ExecTarget,
@@ -751,7 +751,11 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         codewire_server_core::pod_identity::VerifiedPodIdentity,
         codewire_server_core::pod_identity::PodIdentityError,
     > {
-        self.primary.review_member_credential(headers).await
+        if metal_v2_bearer_token(headers).is_some() {
+            self.metal.review_member_credential(headers).await
+        } else {
+            self.primary.review_member_credential(headers).await
+        }
     }
 
     async fn review_member_credential_live(
@@ -761,7 +765,11 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         codewire_server_core::pod_identity::VerifiedPodIdentity,
         codewire_server_core::pod_identity::PodIdentityError,
     > {
-        self.primary.review_member_credential_live(headers).await
+        if metal_v2_bearer_token(headers).is_some() {
+            self.metal.review_member_credential_live(headers).await
+        } else {
+            self.primary.review_member_credential_live(headers).await
+        }
     }
 
     async fn attested_member(
@@ -833,7 +841,11 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         codewire_server_core::pod_identity::VerifiedPodIdentity,
         codewire_server_core::pod_identity::PodIdentityError,
     > {
-        self.primary.review_egress_guest(token, namespace).await
+        if is_metal_v2_token(token.trim()) {
+            self.metal.review_egress_guest(token, namespace).await
+        } else {
+            self.primary.review_egress_guest(token, namespace).await
+        }
     }
 
     async fn attested_pod(

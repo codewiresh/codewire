@@ -143,7 +143,10 @@ pub fn guest_on_node_for_stream(
     sandbox_namespace: &str,
     allow_oci_cache_build: bool,
 ) -> Result<(), GuestRefusal> {
-    if identity.namespace != sandbox_namespace {
+    let is_metal_v2 = identity.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        && label(guest, crate::sandbox::RUNTIME_PROFILE_LABEL)
+            == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2);
+    if identity.namespace != sandbox_namespace && !is_metal_v2 {
         return Err(GuestRefusal::WrongNamespace);
     }
     if guest.name.as_deref() != Some(identity.pod_name)

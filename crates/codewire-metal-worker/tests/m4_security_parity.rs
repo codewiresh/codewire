@@ -752,6 +752,7 @@ async fn m4_epoch_fencing_rejects_split_brain_and_stale_replayed_rpcs() {
                     serde_json::to_vec(&AttestRequest {
                         vm_id: vm_id.into(),
                         daemon_token: daemon_token.clone(),
+                        token_kind: Default::default(),
                     })
                     .expect("json"),
                 ))
@@ -788,6 +789,7 @@ async fn m4_epoch_fencing_rejects_split_brain_and_stale_replayed_rpcs() {
                     serde_json::to_vec(&AttestRequest {
                         vm_id: vm_id.into(),
                         daemon_token,
+                        token_kind: Default::default(),
                     })
                     .expect("json"),
                 ))
@@ -1537,6 +1539,7 @@ async fn m4_auth_middleware_fails_closed_across_all_protected_routes_and_credent
     let json_attest = serde_json::to_vec(&AttestRequest {
         vm_id: "sandbox-auth-1".into(),
         daemon_token: "tok".into(),
+        token_kind: Default::default(),
     })
     .expect("json");
     let json_transfer = serde_json::to_vec(&TransferMigrationRequest {
@@ -1792,37 +1795,42 @@ async fn m4_p0_8_migration_tunnel_binds_strictly_within_configured_port_range() 
 
     use codewire_metal_worker::migration_tunnel::MigrationTunnelServer;
 
-    // Pick a high free 2-port range for deterministic testing.
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("probe");
-    let base_port = probe.local_addr().expect("addr").port();
-    drop(probe);
-    let end_port = base_port.saturating_add(1);
-
-    let first = MigrationTunnelServer::bind_in_port_range(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V4(Ipv4Addr::new(10, 240, 0, 5)),
-        base_port,
-        end_port,
-    )
-    .await
-    .expect("bind first port in range");
+    // Bind directly without pre-binding probe sockets (which a concurrent
+    // fork()-based confinement test in this binary could inherit across drop).
+    let (base_port, end_port, first, second) = {
+        let mut bound = None;
+        for candidate in (22_000..=29_000).step_by(2) {
+            let Ok(first) = MigrationTunnelServer::bind_in_port_range(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::new(10, 240, 0, 5)),
+                candidate,
+                candidate + 1,
+            )
+            .await
+            else {
+                continue;
+            };
+            let Ok(second) = MigrationTunnelServer::bind_in_port_range(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::new(10, 240, 0, 5)),
+                candidate,
+                candidate + 1,
+            )
+            .await
+            else {
+                drop(first);
+                continue;
+            };
+            bound = Some((candidate, candidate + 1, first, second));
+            break;
+        }
+        bound.expect("bind two migration tunnel servers in a 2-port range")
+    };
     assert_eq!(
         first.advertise_addr().ip(),
         IpAddr::V4(Ipv4Addr::new(10, 240, 0, 5))
     );
     assert!((base_port..=end_port).contains(&first.advertise_addr().port()));
-
-    // Second concurrent migration skips the occupied port and uses the next port in range.
-    let second = MigrationTunnelServer::bind_in_port_range(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V4(Ipv4Addr::new(10, 240, 0, 5)),
-        base_port,
-        end_port,
-    )
-    .await
-    .expect("bind second port in range");
     assert_ne!(
         first.advertise_addr().port(),
         second.advertise_addr().port()

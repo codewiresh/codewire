@@ -373,8 +373,27 @@ async fn main() -> anyhow::Result<()> {
 
     let cgroups = Arc::new(LinuxCgroupV2Manager::new(cgroup_root));
     let netns = Arc::new(LinuxNetnsManager::new(netns_dir));
-    let vmm = Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary));
-    let manager = Arc::new(
+    let vmm: Arc<dyn codewire_metal_worker::vmm::VmmBackend> = {
+        #[cfg(feature = "hosted-guest")]
+        {
+            if let Some(hosted) =
+                codewire_metal_worker::hosted_guest::HostedGuestVmmBackend::from_env(
+                    config.state_root.clone(),
+                )
+                .context("initialize hosted-guest VMM backend")?
+            {
+                tracing::info!("cw-metal-worker hosted-guest VMM backend enabled");
+                Arc::new(hosted)
+            } else {
+                Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary))
+            }
+        }
+        #[cfg(not(feature = "hosted-guest"))]
+        {
+            Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary))
+        }
+    };
+    let mut manager =
         MetalVmManager::new_with_epoch_verifier(config, cgroups, netns, vmm, epoch_verifier)
             .context("initialize cw-metal-worker VM manager")?
             .with_uid_reuse_cooldown(Duration::from_secs(uid_reuse_cooldown_secs))
@@ -382,8 +401,15 @@ async fn main() -> anyhow::Result<()> {
             .with_tap_isolation(Arc::clone(&tap_ebpf))
             .with_peer_auth_token(peer_auth_token)
             .with_migration_tunnel_addrs(migration_bind_ip, migration_advertise_ip)
-            .with_migration_tunnel_port_range(migration_port_start, migration_port_end),
-    );
+            .with_migration_tunnel_port_range(migration_port_start, migration_port_end);
+    if let Some(ip) = std::env::var("CW_METAL_WORKER_IP")
+        .ok()
+        .or_else(|| std::env::var("POD_IP").ok())
+        .and_then(|raw| raw.trim().parse::<Ipv4Addr>().ok())
+    {
+        manager = manager.with_worker_ip(ip);
+    }
+    let manager = Arc::new(manager);
     #[cfg(target_os = "linux")]
     {
         let ringbuf_enforcer = Arc::clone(&tap_ebpf);

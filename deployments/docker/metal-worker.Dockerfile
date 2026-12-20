@@ -112,7 +112,7 @@ RUN --mount=type=cache,id=codewire-metal-worker-cargo-registry,target=/usr/local
     --mount=type=secret,id=aws_shared_credentials \
     find Cargo.toml Cargo.lock crates proto libs/daemon-proto -type f -exec touch {} + && \
     codewire-rust-build cargo build --locked --profile "$CODEWIRE_RUST_PROFILE" \
-      -p codewire-metal-worker --bin cw-metal-worker \
+      -p codewire-metal-worker --features hosted-guest --bin cw-metal-worker \
     && mkdir -p /out \
     && cp "target/$CODEWIRE_RUST_PROFILE/cw-metal-worker" /out/cw-metal-worker
 

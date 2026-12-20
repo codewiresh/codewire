@@ -77,7 +77,32 @@ pub(super) fn build_metal_http_client(
     timeout: Duration,
     tls: Option<&MetalTlsConfig>,
 ) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(timeout);
+    build_metal_http_client_inner(Some(timeout), timeout, false, tls)
+}
+
+/// Build an HTTP/1.1-only `reqwest::Client` for long-lived `Upgrade` stream
+/// tunnels (`daemon_stream` and `ssh_stream`) with bounded connect timeout and
+/// no whole-request body timeout.
+pub(super) fn build_metal_tunnel_http_client(
+    connect_timeout: Duration,
+    tls: Option<&MetalTlsConfig>,
+) -> anyhow::Result<reqwest::Client> {
+    build_metal_http_client_inner(None, connect_timeout, true, tls)
+}
+
+fn build_metal_http_client_inner(
+    request_timeout: Option<Duration>,
+    connect_timeout: Duration,
+    http1_only: bool,
+    tls: Option<&MetalTlsConfig>,
+) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().connect_timeout(connect_timeout);
+    if let Some(timeout) = request_timeout {
+        builder = builder.timeout(timeout);
+    }
+    if http1_only {
+        builder = builder.http1_only();
+    }
     if let Some(tls) = tls {
         if let Some(ca_path) = &tls.ca_cert_path {
             let ca_pem = std::fs::read(ca_path)
@@ -191,6 +216,7 @@ mod tests {
                 disk_gib: 20,
             },
             guest_ip: "100.96.0.10".into(),
+            worker_ip: None,
             daemon_addr: "100.96.0.10:8080".into(),
             ssh_addr: "100.96.0.10:2222".into(),
             phase,

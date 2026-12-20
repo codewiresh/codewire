@@ -565,7 +565,7 @@ pub async fn daemon_channel_for_runtime(
     .await
 }
 
-pub(crate) async fn daemon_channel_for_runtime_with_budget(
+pub async fn daemon_channel_for_runtime_with_budget(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
     session_secret: &str,
@@ -580,6 +580,13 @@ pub(crate) async fn daemon_channel_for_runtime_with_budget(
     if let Some(override_endpoint) = endpoints.and_then(|o| o.override_for(environment_id)) {
         let channel =
             connect_daemon_endpoint(environment_id, override_endpoint.to_owned(), budget).await?;
+        return Ok((channel, token));
+    }
+    if namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        && let Some(runtime) = runtime
+    {
+        let channel =
+            connect_metal_daemon_channel(runtime, namespace, environment_id, budget).await?;
         return Ok((channel, token));
     }
     let verified_pod_ip =
@@ -954,6 +961,63 @@ async fn connect_daemon_endpoint_with_timeout(
         channel.clone(),
         Instant::now(),
     );
+    Ok(channel)
+}
+
+#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
+pub async fn connect_metal_daemon_channel(
+    runtime: &dyn RuntimeDriver,
+    namespace: &str,
+    environment_id: &str,
+    budget: DaemonRequestBudget,
+) -> AppResult<Channel> {
+    let stream = runtime
+        .daemon_stream(&Placement::new(namespace), environment_id)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                environment_id,
+                %error,
+                "open metal-v2 daemon tunnel failed"
+            );
+            AppError::Upstream("environment daemon is unavailable".into())
+        })?;
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(stream)));
+    let channel = Endpoint::from_static("http://codewire-metal-tunnel")
+        .connect_timeout(DAEMON_CONNECT_TIMEOUT)
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(DAEMON_HTTP2_KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(DAEMON_HTTP2_KEEP_ALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
+        .initial_stream_window_size(Some(4 * 1024 * 1024))
+        .initial_connection_window_size(Some(8 * 1024 * 1024))
+        .executor(codewire_server_core::span_free::DetachedExecutor);
+    let channel = match budget.timeout() {
+        Some(timeout) => channel.timeout(timeout),
+        None => channel,
+    }
+    .connect_with_connector(tower::service_fn(move |_| {
+        let slot = std::sync::Arc::clone(&slot);
+        async move {
+            let taken = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "metal-v2 daemon tunnel already consumed",
+                    )
+                })?;
+            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(taken))
+        }
+    }))
+    .await
+    .map_err(|error| {
+        let error = daemon_connect_failure(error);
+        tracing::warn!(environment_id, %error, "connect metal-v2 daemon channel failed");
+        AppError::Upstream("environment daemon is unavailable".into())
+    })?;
     Ok(channel)
 }
 

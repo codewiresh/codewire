@@ -413,6 +413,7 @@ async fn worker_blocks_unverified_target_unpause_and_permanently_fences_source_e
         target.attest_vm(&AttestRequest {
             vm_id: "sandbox-mig-1".into(),
             daemon_token: "dst-daemon-secret".into(),
+            token_kind: Default::default(),
         }),
         Err(WorkerError::EpochFencingViolation(_))
     ));
@@ -438,6 +439,7 @@ async fn worker_blocks_unverified_target_unpause_and_permanently_fences_source_e
         source.attest_vm(&AttestRequest {
             vm_id: "sandbox-mig-1".into(),
             daemon_token: "src-daemon-secret".into(),
+            token_kind: Default::default(),
         }),
         Err(WorkerError::StaleEpoch { .. })
     ));
@@ -677,6 +679,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
         .attest_vm(&AttestRequest {
             vm_id: "sandbox-rb-1".into(),
             daemon_token: "rb-daemon".into(),
+            token_kind: Default::default(),
         })
         .expect("source attestation remains valid after transfer rollback");
 

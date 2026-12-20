@@ -94,20 +94,6 @@ crates/codewire-dashboard-web/**
 !crates/codewire-dashboard-web/benches/*.rs
 !crates/codewire-dashboard-web/benches/*/main.rs
 
-crates/codewire-local-vmm/**
-!crates/codewire-local-vmm/Cargo.toml
-!crates/codewire-local-vmm/build.rs
-!crates/codewire-local-vmm/src/lib.rs
-!crates/codewire-local-vmm/src/main.rs
-!crates/codewire-local-vmm/src/bin/*.rs
-!crates/codewire-local-vmm/src/bin/*/main.rs
-!crates/codewire-local-vmm/examples/*.rs
-!crates/codewire-local-vmm/examples/*/main.rs
-!crates/codewire-local-vmm/tests/*.rs
-!crates/codewire-local-vmm/tests/*/main.rs
-!crates/codewire-local-vmm/benches/*.rs
-!crates/codewire-local-vmm/benches/*/main.rs
-
 crates/codewire-mesh/**
 !crates/codewire-mesh/Cargo.toml
 !crates/codewire-mesh/build.rs
@@ -136,16 +122,3 @@ crates/codewire-types/**
 !crates/codewire-types/benches/*.rs
 !crates/codewire-types/benches/*/main.rs
 
-crates/codewire-workspace-access/**
-!crates/codewire-workspace-access/Cargo.toml
-!crates/codewire-workspace-access/build.rs
-!crates/codewire-workspace-access/src/lib.rs
-!crates/codewire-workspace-access/src/main.rs
-!crates/codewire-workspace-access/src/bin/*.rs
-!crates/codewire-workspace-access/src/bin/*/main.rs
-!crates/codewire-workspace-access/examples/*.rs
-!crates/codewire-workspace-access/examples/*/main.rs
-!crates/codewire-workspace-access/tests/*.rs
-!crates/codewire-workspace-access/tests/*/main.rs
-!crates/codewire-workspace-access/benches/*.rs
-!crates/codewire-workspace-access/benches/*/main.rs

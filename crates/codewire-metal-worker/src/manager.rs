@@ -30,8 +30,8 @@ use crate::overlay::{
 };
 use crate::tap_ebpf::{TapIsolationConfig, TapIsolationEnforcer};
 use crate::types::{
-    AttestRequest, AttestResponse, CreateVmRequest, LaunchMode, NodeCapacity, SnapshotVmRequest,
-    SnapshotVmResponse, VmPhase, VmRecord, validate_vm_id,
+    AttestRequest, AttestResponse, AttestTokenKind, CreateVmRequest, LaunchMode, NodeCapacity,
+    SnapshotVmRequest, SnapshotVmResponse, VmPhase, VmRecord, validate_vm_id,
 };
 use crate::uffd::{ChunkManifest, ChunkSource, InMemoryChunkStore, UffdPagerStats};
 use crate::uffd_peer::{
@@ -115,6 +115,8 @@ pub struct MetalVmManager {
     chunk_store: Arc<InMemoryChunkStore>,
     /// Optional bearer token used when fetching UFFD chunks from peer workers.
     peer_auth_token: Option<Arc<String>>,
+    /// Optional pod/host IPv4 address of this worker reported on [`VmRecord`].
+    worker_ip: Option<Ipv4Addr>,
     active_vms: AtomicU32,
     used_vcpus: AtomicU32,
     used_memory_mib: AtomicU32,
@@ -173,6 +175,7 @@ impl MetalVmManager {
             migration_port_range: (0, 0),
             chunk_store: Arc::new(InMemoryChunkStore::new()),
             peer_auth_token: None,
+            worker_ip: None,
             active_vms: AtomicU32::new(0),
             used_vcpus: AtomicU32::new(0),
             used_memory_mib: AtomicU32::new(0),
@@ -244,6 +247,13 @@ impl MetalVmManager {
         let tap_metrics = self.tap_ebpf.metrics().render_prometheus()?;
         out.push_str(&tap_metrics);
         Ok(out)
+    }
+
+    /// Record this worker's pod/host IPv4 address on created [`VmRecord`]s so
+    /// control-plane peer checks can verify attested connections from this node.
+    pub fn with_worker_ip(mut self, ip: Ipv4Addr) -> Self {
+        self.worker_ip = Some(ip);
+        self
     }
 
     /// Configure the bearer token presented when fetching snapshot manifests
@@ -493,6 +503,7 @@ impl MetalVmManager {
                 return Err((err, resources));
             }
         };
+        let _ = fs::write(vm_state_dir.join("claim.uid"), req.claim_uid.as_bytes());
 
         let cgroup = match self.cgroups.create(&req.vm_id, resources) {
             Ok(cg) => cg,
@@ -715,6 +726,7 @@ impl MetalVmManager {
             netns_name: netns.name.clone(),
             guest_ip: netns.guest_ip.clone(),
             virtual_ip,
+            worker_ip: self.worker_ip,
             tenant_vni,
             migration_epoch,
             daemon_addr,
@@ -1296,12 +1308,53 @@ impl MetalVmManager {
                 req.vm_id
             )));
         }
-        if !vm.credentials.verify_daemon_token(&req.daemon_token) {
+        if matches!(vm.record.phase, VmPhase::Fenced | VmPhase::Terminated) {
+            return Err(WorkerError::Unauthorized);
+        }
+        let valid = match req.token_kind {
+            AttestTokenKind::Daemon => vm.credentials.verify_daemon_token(&req.daemon_token),
+            AttestTokenKind::Egress => vm.credentials.verify_egress_token(&req.daemon_token),
+        };
+        if !valid {
             return Err(WorkerError::Unauthorized);
         }
         Ok(AttestResponse {
             record: vm.record.clone(),
         })
+    }
+
+    /// Resolve the host-side Cloud Hypervisor hybrid vsock Unix socket path
+    /// for a running, unfenced VM (`<vm_state_dir>/vsock.sock`).
+    pub fn vm_vsock_socket(&self, vm_id: &str) -> Result<PathBuf, WorkerError> {
+        let shard = self
+            .shard_for(vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let vm = match shard.get(vm_id) {
+            Some(ShardSlot::Ready(vm)) => vm,
+            _ => {
+                if let Some(fenced_epoch) = self.fenced_epoch_for(vm_id) {
+                    return Err(WorkerError::StaleEpoch {
+                        vm_id: vm_id.to_owned(),
+                        active_epoch: fenced_epoch.saturating_add(1),
+                        presented_epoch: fenced_epoch,
+                    });
+                }
+                return Err(WorkerError::NotFound(vm_id.to_owned()));
+            }
+        };
+        if vm.pending_migration.is_some() {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "VM {vm_id} is staged for migration and cannot accept tunnel connections"
+            )));
+        }
+        if vm.record.phase != VmPhase::Running {
+            return Err(WorkerError::InvalidStateTransition {
+                from: vm.record.phase.as_str(),
+                action: "connect",
+            });
+        }
+        Ok(vm.vm_state_dir.join("vsock.sock"))
     }
 
     pub fn capacity(&self) -> NodeCapacity {

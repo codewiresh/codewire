@@ -794,6 +794,62 @@ async fn check_bindable_runtime(
     let pod_identity = observation.chain.member().clone();
     let sandbox_uid = observation.chain.runtime_uid().to_owned();
 
+    if env.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2 {
+        let Some(member) = runtime
+            .observe_member(&claim.placement, &pod_identity.name)
+            .await?
+        else {
+            return refuse(BindRefused::PodChanged, None, false);
+        };
+        let profile_ok = member
+            .labels
+            .get(crate::sandbox::RUNTIME_PROFILE_LABEL)
+            .map(String::as_str)
+            == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2);
+        if !profile_ok
+            || member.uid.as_deref() != Some(pod_identity.uid.as_str())
+            || member.terminating
+            || !member.is_running()
+        {
+            return refuse(
+                BindRefused::PodChanged,
+                Some(WorkspaceCredentialScope::Pod),
+                false,
+            );
+        }
+        let Some(captured) = pod_scope_capture(env) else {
+            return refuse(
+                BindRefused::Denied(DENIED_CAPTURE),
+                Some(WorkspaceCredentialScope::Pod),
+                true,
+            );
+        };
+        let pod_ip = if member.ip.is_empty() {
+            observation.member.ip.clone()
+        } else {
+            member.ip.clone()
+        };
+        return Ok(Ok(CheckedBinding {
+            path: StartPath::Cold,
+            record: BindingRecord {
+                environment_id: env.id.clone(),
+                organization_id: env.org_id.clone(),
+                pod_uid: pod_identity.uid.clone(),
+                namespace: backend.namespace.clone(),
+                pod_name: pod_identity.name.clone(),
+                claim_uid: backend.claim_uid.clone(),
+                sandbox_uid,
+                workspace_pvc_uid: None,
+                operation_generation: captured.operation_generation,
+                projection_selection_sha256: captured.projection_selection_sha256,
+                managed_credential_clients: captured.managed_credential_clients,
+                credential_scope: WorkspaceCredentialScope::Pod,
+            },
+            pod: pod_identity,
+            pod_ip,
+        }));
+    }
+
     // The reads below depend only on the §5.1 chain, so they run together
     // (#3629); their results are judged in the order of the sections.
     let pool_born = is_warm_pool_name(&observation.pool);

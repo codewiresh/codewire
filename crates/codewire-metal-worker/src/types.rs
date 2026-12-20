@@ -149,6 +149,11 @@ pub struct VmRecord {
     /// Stable tenant-scoped virtual IP on the eBPF/Geneve overlay that never
     /// changes across live migrations.
     pub virtual_ip: Ipv4Addr,
+    /// Optional pod/host IP of the owning `cw-metal-worker` instance so
+    /// control-plane `workspace_binding` and `cw-egress` peer checks admit
+    /// attested connections originating from this worker.
+    #[serde(default)]
+    pub worker_ip: Option<Ipv4Addr>,
     /// 24-bit Geneve Virtual Network Identifier scoped to `organization_id`.
     pub tenant_vni: u32,
     /// Monotonically increasing cryptographic migration epoch (`1` on create).
@@ -187,17 +192,39 @@ pub struct NodeCapacity {
     pub custom_kernel_modules: bool,
 }
 
-/// Request to attest a VM's scoped daemon token (`POST /v1/attest`).
+/// HTTP Upgrade protocol token used for authenticated `MetalDriver` <->
+/// `cw-metal-worker` guest vsock stream tunnels (`daemon` and `ssh`).
+pub const METAL_TUNNEL_PROTOCOL: &str = "cw-metal-tunnel";
+/// Guest vsock port accepting hosted `cw-daemon` gRPC ingress connections
+/// (matches `codewire_vmm_guest_probe::hosted_control::HOSTED_DAEMON_INGRESS_VSOCK_PORT`).
+pub const HOSTED_DAEMON_INGRESS_VSOCK_PORT: u32 = 7_781;
+/// Guest vsock port accepting hosted `sshd` ingress connections
+/// (matches `codewire_vmm_guest_probe::hosted_control::HOSTED_SSH_INGRESS_VSOCK_PORT`).
+pub const HOSTED_SSH_INGRESS_VSOCK_PORT: u32 = 7_782;
+
+/// Which per-VM scoped credential is being attested on `POST /v1/attest`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttestTokenKind {
+    #[default]
+    Daemon,
+    Egress,
+}
+
+/// Request to attest a VM's scoped daemon or egress token (`POST /v1/attest`).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AttestRequest {
     pub vm_id: String,
     pub daemon_token: String,
+    #[serde(default)]
+    pub token_kind: AttestTokenKind,
 }
 
 impl std::fmt::Debug for AttestRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AttestRequest")
             .field("vm_id", &self.vm_id)
+            .field("token_kind", &self.token_kind)
             .field("daemon_token", &"[REDACTED]")
             .finish()
     }
@@ -283,6 +310,7 @@ mod tests {
         let attest = AttestRequest {
             vm_id: "sandbox-1".into(),
             daemon_token: "super-secret-attest-token".into(),
+            token_kind: AttestTokenKind::Daemon,
         };
         let attest_dbg = format!("{attest:?}");
         assert!(!attest_dbg.contains("super-secret-attest-token"));

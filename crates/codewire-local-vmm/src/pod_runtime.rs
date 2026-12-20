@@ -47,6 +47,7 @@ mod guest_log;
 mod hibernate;
 mod hosted;
 pub mod live_migration;
+pub mod metal_guest;
 mod oci_pull;
 pub mod ram_blob;
 mod settings;

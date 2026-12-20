@@ -909,6 +909,11 @@ async fn daemon_channel_for_target(
     state: &ApiState,
     target: &super::proxy::SandboxTarget,
 ) -> AppResult<(Channel, String)> {
+    let is_metal_v2 = target.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        && state
+            .environment_daemon_endpoints
+            .override_for(&target.environment_id)
+            .is_none();
     let endpoint = state.environment_daemon_endpoints.endpoint_for_pod(
         &target.namespace,
         &target.environment_id,
@@ -929,10 +934,32 @@ async fn daemon_channel_for_target(
             );
             AppError::InternalMsg("failed to authorize environment daemon".into())
         })?;
+        if is_metal_v2 && let Some(runtime) = state.runtime.as_deref() {
+            let channel = crate::daemon_rpc::connect_metal_daemon_channel(
+                runtime,
+                &target.namespace,
+                &target.environment_id,
+                DaemonRequestBudget::Control,
+            )
+            .await?;
+            return Ok((channel, token));
+        }
         return daemon_channel_for_endpoint_with_token(
             &target.environment_id,
             endpoint,
             token,
+            DaemonRequestBudget::Control,
+        )
+        .await;
+    }
+    if is_metal_v2 && let Some(runtime) = state.runtime.as_deref() {
+        return crate::daemon_rpc::daemon_channel_for_runtime_with_budget(
+            &state.pool,
+            Some(runtime),
+            &state.session_secret,
+            Some(&state.environment_daemon_endpoints),
+            &target.namespace,
+            &target.environment_id,
             DaemonRequestBudget::Control,
         )
         .await;
