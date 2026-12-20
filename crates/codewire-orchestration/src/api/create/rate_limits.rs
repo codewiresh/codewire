@@ -276,9 +276,15 @@ pub(super) async fn load_create_org_admission_context(
              JOIN organizations o ON o.id = m.org_id
              LEFT JOIN environment_quotas q ON q.org_id = o.id
              LEFT JOIN org_subscriptions os ON os.org_id = o.id
-             LEFT JOIN billing_plan_definitions d
-               ON d.plan_key = os.plan
-              AND os.status IN ('active', 'trialing', 'past_due')
+             LEFT JOIN billing_plan_definitions d ON d.plan_key = CASE
+                 WHEN os.org_id IS NOT NULL THEN
+                     CASE
+                         WHEN os.status IN ('active', 'trialing', 'past_due') THEN os.plan
+                         ELSE NULL
+                     END
+                 WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_plan
+                 ELSE NULL
+             END
              LEFT JOIN billing_plan_definitions pd ON pd.plan_key = "#,
         effective_rate_limit_plan_join_sql!(),
         "\n            WHERE m.org_id = $1 AND m.user_id = $2",

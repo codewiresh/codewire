@@ -1169,6 +1169,11 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
             note: "<script>alert('reason')</script>".into(),
         }],
         has_explicit_quota,
+        quota_source: if has_explicit_quota {
+            "Custom organization override".into()
+        } else {
+            "Derived from Pro plan".into()
+        },
         confidential_environments: Some(false),
         effective_quota: QuotaView {
             sandboxes: limit(200, "200"),
@@ -1246,15 +1251,22 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
     ));
     assert!(!body.contains("_actions/confidential"));
     // The defaults form: labelled, starting at the stored defaults, and
-    // saying that the Unlimited rate card has no limits.
+    // explaining that active plans derive their own defaults and Unlimited has no limits.
     assert!(body.contains(r#"action="/admin/organizations/_actions/defaults/set""#));
     assert!(body.contains(r#"<input type="hidden" name="_csrf" value="csrf-safe">"#));
-    assert!(body.contains("Defaults for organizations without their own quota"));
-    assert!(body.contains("An organization on the Unlimited rate card has no limits."));
+    assert!(body.contains(
+        "Fallback quota defaults (organizations without an active plan or custom override)"
+    ));
+    assert!(body.contains("Total concurrent (across all active sandboxes)."));
+    assert!(body.contains("an organization on the Unlimited rate card has no limits"));
     for (label, name, value) in [
-        ("Concurrent sandboxes", "sandboxes", "200"),
-        ("CPU (millicores)", "cpu_millicores", "400000"),
-        ("Memory (MiB)", "memory_mb", "1600000"),
+        ("Total concurrent sandboxes", "sandboxes", "200"),
+        (
+            "Total concurrent CPU (millicores)",
+            "cpu_millicores",
+            "400000",
+        ),
+        ("Total concurrent memory (MiB)", "memory_mb", "1600000"),
     ] {
         assert!(
             body.contains(&format!(
@@ -1351,15 +1363,30 @@ fn admin_organization_template_shows_billing_quota_usage_and_escapes_upstream_da
         assert!(!body.contains("<unsafe@example.test>"));
         assert!(!body.contains("<plan>"));
         // Usage against the effective limits, as a description list.
-        assert!(body.contains("<dt>Sandboxes</dt><dd>3 <small>of 200</small></dd>"));
+        assert!(body.contains("Total concurrent (across all active sandboxes)."));
+        assert!(
+            body.contains("<dt>Total concurrent sandboxes</dt><dd>3 <small>of 200</small></dd>")
+        );
+        assert!(
+            body.contains(
+                "<dt>Total concurrent CPU</dt><dd>6 vCPU <small>of 400 vCPU</small></dd>"
+            )
+        );
+        assert!(body.contains(
+            "<dt>Total concurrent memory</dt><dd>24 GiB <small>of 1562.5 GiB</small></dd>"
+        ));
         assert!(!body.contains("<dt>Environments</dt>"));
         assert!(body.contains("<dt>Effective plan</dt><dd>unlimited</dd>"));
         assert!(body.contains("<dt>Billing exempt</dt><dd>Yes</dd>"));
         // Every quota control is labelled and starts at the effective value.
         for (label, name, value) in [
-            ("Concurrent sandboxes", "sandboxes", "200"),
-            ("CPU (millicores)", "cpu_millicores", "400000"),
-            ("Memory (MiB)", "memory_mb", "1600000"),
+            ("Total concurrent sandboxes", "sandboxes", "200"),
+            (
+                "Total concurrent CPU (millicores)",
+                "cpu_millicores",
+                "400000",
+            ),
+            ("Total concurrent memory (MiB)", "memory_mb", "1600000"),
         ] {
             assert!(
                 body.contains(&format!(
@@ -1397,8 +1424,12 @@ fn admin_organization_template_shows_billing_quota_usage_and_escapes_upstream_da
             has_explicit_quota
         );
         assert_eq!(
-            body.contains("No quota of its own: the defaults apply."),
+            body.contains("Effective cap: Derived from Pro plan."),
             !has_explicit_quota
+        );
+        assert_eq!(
+            body.contains("Effective cap: Custom organization override."),
+            has_explicit_quota
         );
     }
 }

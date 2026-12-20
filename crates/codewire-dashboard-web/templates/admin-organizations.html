@@ -28,12 +28,12 @@
         {% if !message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ message }}</p>{% endif %}
         {% if !error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ error }}</p>{% endif %}
         <section class="cw-section" aria-labelledby="defaults-heading">
-          <header class="cw-section-header"><div><h2 id="defaults-heading" class="cw-section-title">Defaults for organizations without their own quota</h2><p class="cw-section-description">Every organization without its own quota gets these limits. An organization on the Unlimited rate card has no limits.</p></div></header>
+          <header class="cw-section-header"><div><h2 id="defaults-heading" class="cw-section-title">Fallback quota defaults (organizations without an active plan or custom override)</h2><p class="cw-section-description">Total concurrent (across all active sandboxes). Organizations on an active billing plan derive their default caps from their plan (Pay as you go, Pro, Max, Ultra); an organization on the Unlimited rate card has no limits, and a custom organization override always wins. These fallback defaults apply only when an organization has neither a custom override nor an active billing plan.</p></div></header>
             <form class="cw-catalog-form" method="post" action="/admin/organizations/_actions/defaults/set" aria-labelledby="defaults-heading">
               <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-              <label class="cw-field"><span>Concurrent sandboxes</span><input class="cw-input" type="number" name="sandboxes" min="-1" step="1" value="{{ defaults.sandboxes.value }}" required></label>
-              <label class="cw-field"><span>CPU (millicores)</span><input class="cw-input" type="number" name="cpu_millicores" min="-1" step="1" value="{{ defaults.cpu_millicores.value }}" required></label>
-              <label class="cw-field"><span>Memory (MiB)</span><input class="cw-input" type="number" name="memory_mb" min="-1" step="1" value="{{ defaults.memory_mb.value }}" required></label>
+              <label class="cw-field"><span>Total concurrent sandboxes</span><input class="cw-input" type="number" name="sandboxes" min="-1" step="1" value="{{ defaults.sandboxes.value }}" required></label>
+              <label class="cw-field"><span>Total concurrent CPU (millicores)</span><input class="cw-input" type="number" name="cpu_millicores" min="-1" step="1" value="{{ defaults.cpu_millicores.value }}" required></label>
+              <label class="cw-field"><span>Total concurrent memory (MiB)</span><input class="cw-input" type="number" name="memory_mb" min="-1" step="1" value="{{ defaults.memory_mb.value }}" required></label>
               <p class="cw-muted">Now {{ defaults.sandboxes.display }} sandboxes, {{ defaults.cpu_millicores.display }} and {{ defaults.memory_mb.display }}. Each limit is a positive number, or -1 for unlimited. Saving writes an audit entry.</p>
               <div class="cw-form-action"><button class="cw-button" type="submit">Save defaults</button></div>
             </form>

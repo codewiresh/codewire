@@ -1206,7 +1206,7 @@ pub(super) fn quota_response(
 fn quota_message(value: &str) -> &'static str {
     match value {
         "quota-saved" => "Environment quota saved.",
-        "quota-cleared" => "Environment quota cleared; the defaults apply.",
+        "quota-cleared" => "Custom organization quota cleared; plan-derived defaults apply.",
         "features-saved" => "Organization settings saved.",
         "features-unchanged" => "No setting changed.",
         "rate-card-saved" => "Rate card saved.",

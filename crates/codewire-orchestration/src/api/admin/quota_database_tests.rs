@@ -456,3 +456,179 @@ async fn db_quota_defaults_apply_to_organizations_without_their_own_quota() -> R
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_plan_derived_quotas_upgrade_and_override_precedence() -> Result<()> {
+    use crate::api::environments::{NO_QUOTA, OrgEnvironmentUsage, QuotaRequest, admission};
+    use crate::runtime::RuntimeBackend;
+    use codewire_server_core::credit_enforcement::CreditEnforcement;
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db).await?;
+        let pool = &db.pool;
+
+        // Change global fallback defaults away from plan caps to prove active
+        // plans derive directly from billing_plan_definitions instead of mixing
+        // in environment_quota_defaults.
+        let global_defaults = AdminEnvironmentQuota {
+            max_concurrent_environments: 120,
+            max_concurrent_sandbox: 120,
+            max_cpu_millicores: -1,
+            max_memory_mb: 1_048_576,
+        };
+        set_default_environment_quota_core(pool, ADMIN, global_defaults)
+            .await
+            .map_err(app_error)?;
+
+        // Active PAYG plan: 10 sandboxes / 80 vCPU / 160 GiB.
+        sqlx::query(
+            "INSERT INTO org_subscriptions (id, org_id, plan, status, updated_at) \
+             VALUES ('sub-plan-quota', $1, 'payg', 'active', NOW())",
+        )
+        .bind(ORGANIZATION)
+        .execute(pool)
+        .await?;
+
+        let expected_payg = AdminEnvironmentQuota {
+            max_concurrent_environments: 10,
+            max_concurrent_sandbox: 10,
+            max_cpu_millicores: 80_000,
+            max_memory_mb: 163_840,
+        };
+        let payg_view = get_organization_environment_quota_core(pool, ORGANIZATION)
+            .await
+            .map_err(app_error)?;
+        ensure!(payg_view.explicit.is_none());
+        ensure!(payg_view.effective == expected_payg, "{payg_view:?}");
+        ensure!(
+            AdminEnvironmentQuota::from(get_org_quota(pool, ORGANIZATION).await?) == expected_payg
+        );
+
+        // Explicit per-org override on PAYG (25 sandboxes / 200 vCPU / 400 GiB)
+        // wins over the PAYG plan default without changing the org's plan.
+        let custom_override = AdminEnvironmentQuota {
+            max_concurrent_environments: 25,
+            max_concurrent_sandbox: 25,
+            max_cpu_millicores: 200_000,
+            max_memory_mb: 409_600,
+        };
+        set_organization_environment_quota_core(pool, ADMIN, ORGANIZATION, custom_override)
+            .await
+            .map_err(app_error)?;
+        let overridden = get_organization_environment_quota_core(pool, ORGANIZATION)
+            .await
+            .map_err(app_error)?;
+        ensure!(overridden.explicit == Some(custom_override));
+        ensure!(overridden.effective == custom_override);
+        ensure!(
+            AdminEnvironmentQuota::from(get_org_quota(pool, ORGANIZATION).await?)
+                == custom_override
+        );
+
+        // Admission honors the explicit override past the PAYG 10-sandbox cap.
+        let mut tx = pool.begin().await?;
+        admission::check_plan_in(
+            &mut tx,
+            ORGANIZATION,
+            OrgEnvironmentUsage {
+                active_total: 10,
+                active_sandbox: 10,
+                total_cpu: 80_000,
+                total_memory_mb: 163_840,
+            },
+            &QuotaRequest {
+                credit_enforcement: CreditEnforcement::On,
+                quota: get_org_quota(pool, ORGANIZATION).await?,
+                env_type: "sandbox",
+                backend: RuntimeBackend::Kubernetes,
+                cpu_millicores: 8_000,
+                memory_mb: 16_384,
+                disk_gb: 10,
+            },
+        )
+        .await
+        .map_err(app_error)?;
+        tx.rollback().await?;
+
+        // Clearing the override falls back to PAYG plan-derived defaults, and
+        // admission once again enforces the 10-sandbox PAYG cap.
+        ensure!(
+            clear_organization_environment_quota_core(pool, ADMIN, ORGANIZATION)
+                .await
+                .map_err(app_error)?
+        );
+        let after_clear = get_organization_environment_quota_core(pool, ORGANIZATION)
+            .await
+            .map_err(app_error)?;
+        ensure!(after_clear.explicit.is_none());
+        ensure!(after_clear.effective == expected_payg, "{after_clear:?}");
+
+        let mut tx = pool.begin().await?;
+        let refused = admission::check_plan_in(
+            &mut tx,
+            ORGANIZATION,
+            OrgEnvironmentUsage {
+                active_total: 10,
+                active_sandbox: 10,
+                total_cpu: 80_000,
+                total_memory_mb: 163_840,
+            },
+            &QuotaRequest {
+                credit_enforcement: CreditEnforcement::On,
+                quota: get_org_quota(pool, ORGANIZATION).await?,
+                env_type: "sandbox",
+                backend: RuntimeBackend::Kubernetes,
+                cpu_millicores: 4_000,
+                memory_mb: 8_192,
+                disk_gb: 10,
+            },
+        )
+        .await;
+        ensure!(
+            refused.is_err(),
+            "PAYG must refuse 11th sandbox after clear"
+        );
+        tx.rollback().await?;
+
+        // Upgrading to Pro updates effective quota automatically to 50 / 400 vCPU / 800 GiB.
+        sqlx::query(
+            "UPDATE org_subscriptions SET plan = 'pro', updated_at = NOW() WHERE org_id = $1",
+        )
+        .bind(ORGANIZATION)
+        .execute(pool)
+        .await?;
+        let expected_pro = AdminEnvironmentQuota {
+            max_concurrent_environments: 50,
+            max_concurrent_sandbox: 50,
+            max_cpu_millicores: 400_000,
+            max_memory_mb: 819_200,
+        };
+        let pro_view = get_organization_environment_quota_core(pool, ORGANIZATION)
+            .await
+            .map_err(app_error)?;
+        ensure!(pro_view.explicit.is_none());
+        ensure!(pro_view.effective == expected_pro, "{pro_view:?}");
+
+        // Upgrading to Ultra updates effective quota automatically to unlimited (-1).
+        sqlx::query(
+            "UPDATE org_subscriptions SET plan = 'ultra', updated_at = NOW() WHERE org_id = $1",
+        )
+        .bind(ORGANIZATION)
+        .execute(pool)
+        .await?;
+        let ultra_view = get_organization_environment_quota_core(pool, ORGANIZATION)
+            .await
+            .map_err(app_error)?;
+        ensure!(ultra_view.explicit.is_none());
+        ensure!(
+            ultra_view.effective == AdminEnvironmentQuota::from(NO_QUOTA),
+            "{ultra_view:?}"
+        );
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

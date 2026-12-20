@@ -159,6 +159,7 @@ struct OrgPlanEnforcementRow {
     max_vcpu: Option<i32>,
     max_memory_gib: Option<i32>,
     max_disk_gib: Option<i32>,
+    has_explicit_quota: bool,
 }
 
 fn check_plan_shape_limits(
@@ -216,15 +217,25 @@ async fn load_org_plan_enforcement(
     sqlx::query_as(
         r#"SELECT o.rate_card,
                   o.slug,
-                  os.status AS sub_status,
+                  CASE
+                      WHEN os.org_id IS NOT NULL THEN os.status
+                      WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_status
+                      ELSE NULL
+                  END AS sub_status,
                   d.display_name AS plan_display_name,
                   d.max_concurrent_sandboxes,
                   d.max_vcpu,
                   d.max_memory_gib,
-                  d.max_disk_gib
+                  d.max_disk_gib,
+                  (q.org_id IS NOT NULL) AS has_explicit_quota
            FROM organizations o
+           LEFT JOIN environment_quotas q ON q.org_id = o.id
            LEFT JOIN org_subscriptions os ON os.org_id = o.id
-           LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
+           LEFT JOIN billing_plan_definitions d ON d.plan_key = CASE
+               WHEN os.org_id IS NOT NULL THEN os.plan
+               WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_plan
+               ELSE NULL
+           END
            WHERE o.id = $1"#,
     )
     .bind(org_id)
@@ -397,6 +408,13 @@ pub struct OrgQuotaState {
 }
 
 impl OrgQuotaState {
+    pub fn has_explicit_quota(&self) -> bool {
+        self.quota_max_environments.is_some()
+            && self.quota_max_sandbox.is_some()
+            && self.quota_max_cpu_millicores.is_some()
+            && self.quota_max_memory_mb.is_some()
+    }
+
     fn as_plan_row(&self) -> OrgPlanEnforcementRow {
         OrgPlanEnforcementRow {
             rate_card: self.rate_card.clone(),
@@ -407,11 +425,13 @@ impl OrgQuotaState {
             max_vcpu: self.max_vcpu,
             max_memory_gib: self.max_memory_gib,
             max_disk_gib: self.max_disk_gib,
+            has_explicit_quota: self.has_explicit_quota(),
         }
     }
 
     /// Whether monthly plan enforcement imposes a finite concurrent-sandbox
-    /// cap on `(env_type, backend)`.
+    /// cap on `(env_type, backend)`. Explicit per-organization overrides in
+    /// `environment_quotas` take precedence over plan concurrency caps.
     pub fn has_finite_plan_concurrency_limit(
         &self,
         env_type: &str,
@@ -419,6 +439,7 @@ impl OrgQuotaState {
     ) -> bool {
         backend.platform_compute()
             && self.rate_card != UNLIMITED_RATE_CARD
+            && !self.has_explicit_quota()
             && env_type == "sandbox"
             && self.plan_display_name.is_some()
             && self.max_concurrent_sandboxes.is_some()
@@ -476,7 +497,7 @@ impl OrgQuotaState {
             let Some(concurrent) = self.max_concurrent_sandboxes else {
                 return NO_QUOTA;
             };
-            return resolve_plan_quota(concurrent, self.max_vcpu, self.max_memory_gib, defaults);
+            return resolve_plan_quota(concurrent, self.max_vcpu, self.max_memory_gib);
         }
         defaults
     }
@@ -558,7 +579,11 @@ const ORG_QUOTA_STATE_SELECT: &str = r#"SELECT o.suspended_at IS NOT NULL AS sus
                   o.cloud_activated_at IS NULL AS cloud_waiting,
                   o.rate_card,
                   o.slug,
-                  os.status AS sub_status,
+                  CASE
+                      WHEN os.org_id IS NOT NULL THEN os.status
+                      WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_status
+                      ELSE NULL
+                  END AS sub_status,
                   d.plan_key,
                   d.display_name AS plan_display_name,
                   d.max_concurrent_sandboxes,
@@ -582,7 +607,11 @@ const ORG_QUOTA_STATE_SELECT: &str = r#"SELECT o.suspended_at IS NOT NULL AS sus
            LEFT JOIN environment_quotas q ON q.org_id = o.id
            LEFT JOIN environment_quota_defaults qd ON qd.singleton
            LEFT JOIN org_subscriptions os ON os.org_id = o.id
-           LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan"#;
+           LEFT JOIN billing_plan_definitions d ON d.plan_key = CASE
+               WHEN os.org_id IS NOT NULL THEN os.plan
+               WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_plan
+               ELSE NULL
+           END"#;
 
 /// Acquires the per-organization transaction-scoped quota admission advisory
 /// lock so concurrent finite-quota creates, starts, and resizes serialize
@@ -724,7 +753,11 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                       o.cloud_activated_at IS NULL AS cloud_waiting,
                       o.rate_card,
                       o.slug,
-                      os.status AS sub_status,
+                      CASE
+                          WHEN os.org_id IS NOT NULL THEN os.status
+                          WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_status
+                          ELSE NULL
+                      END AS sub_status,
                       d.plan_key,
                       d.display_name AS plan_display_name,
                       d.max_concurrent_sandboxes,
@@ -759,7 +792,11 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                  LEFT JOIN environment_quotas q ON q.org_id = o.id
                  LEFT JOIN environment_quota_defaults qd ON qd.singleton
                  LEFT JOIN org_subscriptions os ON os.org_id = o.id
-                 LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
+                 LEFT JOIN billing_plan_definitions d ON d.plan_key = CASE
+                     WHEN os.org_id IS NOT NULL THEN os.plan
+                     WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_plan
+                     ELSE NULL
+                 END
                  LEFT JOIN billing_credit_balances b ON b.organization_id = o.id
                 WHERE o.id = $1
                   AND o.deletion_state = 'active'
@@ -905,7 +942,8 @@ fn evaluate_plan_enforcement(
         request.memory_mb,
         request.disk_gb,
     )?;
-    if let Some(display_name) = row.plan_display_name.as_deref()
+    if !row.has_explicit_quota
+        && let Some(display_name) = row.plan_display_name.as_deref()
         && request.env_type == "sandbox"
         && let Some(limit) = row.max_concurrent_sandboxes
         && usage.active_sandbox >= i64::from(limit)
@@ -1313,13 +1351,25 @@ mod tests {
         plan_capped.sub_status = Some("active".into());
         plan_capped.plan_key = Some("pro".into());
         plan_capped.plan_display_name = Some("Pro".into());
-        plan_capped.max_concurrent_sandboxes = Some(10);
-        plan_capped.quota_max_environments = Some(-1);
-        plan_capped.quota_max_sandbox = Some(-1);
-        plan_capped.quota_max_cpu_millicores = Some(-1);
-        plan_capped.quota_max_memory_mb = Some(-1);
+        plan_capped.max_concurrent_sandboxes = Some(50);
+        plan_capped.max_vcpu = Some(8);
+        plan_capped.max_memory_gib = Some(16);
         assert!(plan_capped.requires_exclusive_org_lock("sandbox", RuntimeBackend::Kubernetes));
-        assert!(!plan_capped.requires_exclusive_org_lock("sandbox", RuntimeBackend::Host));
+        assert!(plan_capped.requires_exclusive_org_lock("sandbox", RuntimeBackend::Host));
+
+        // Explicit unlimited override wins over the plan's finite concurrency cap.
+        let mut plan_overridden_unlimited = plan_capped.clone();
+        plan_overridden_unlimited.quota_max_environments = Some(-1);
+        plan_overridden_unlimited.quota_max_sandbox = Some(-1);
+        plan_overridden_unlimited.quota_max_cpu_millicores = Some(-1);
+        plan_overridden_unlimited.quota_max_memory_mb = Some(-1);
+        assert!(
+            !plan_overridden_unlimited
+                .requires_exclusive_org_lock("sandbox", RuntimeBackend::Kubernetes)
+        );
+        assert!(
+            !plan_overridden_unlimited.requires_exclusive_org_lock("sandbox", RuntimeBackend::Host)
+        );
 
         let mut custom_unbounded = base_org_state("regular");
         custom_unbounded.quota_max_environments = Some(-1);
@@ -1449,13 +1499,16 @@ mod tests {
     }
 
     #[test]
-    fn org_quota_state_sharded_caps_takes_tighter_of_quota_and_plan() {
+    fn org_quota_state_sharded_caps_respects_plan_and_explicit_override() {
         let mut state = base_org_state("regular");
         state.sub_status = Some("active".into());
         state.plan_key = Some("pro".into());
         state.plan_display_name = Some("Pro".into());
         state.max_concurrent_sandboxes = Some(50);
+        state.max_vcpu = Some(8);
+        state.max_memory_gib = Some(16);
 
+        // Without an explicit override, plan concurrency clamps a looser passed quota.
         let looser_quota = OrgQuota {
             max_concurrent_environments: 200,
             max_concurrent_sandbox: 200,
@@ -1474,6 +1527,90 @@ mod tests {
         };
         let caps = state.sharded_caps(tighter_quota, "sandbox", RuntimeBackend::Kubernetes);
         assert_eq!(caps.max_sandbox, 24);
+
+        // With an explicit per-org override, the override wins over the plan cap.
+        state.quota_max_environments = Some(200);
+        state.quota_max_sandbox = Some(200);
+        state.quota_max_cpu_millicores = Some(800_000);
+        state.quota_max_memory_mb = Some(1_638_400);
+        let override_quota = state.resolve_effective_quota();
+        let override_caps =
+            state.sharded_caps(override_quota, "sandbox", RuntimeBackend::Kubernetes);
+        assert_eq!(override_caps.max_total, 200);
+        assert_eq!(override_caps.max_sandbox, 200);
+        assert_eq!(override_caps.max_cpu_millicores, 800_000);
+        assert_eq!(override_caps.max_memory_mb, 1_638_400);
+    }
+
+    #[test]
+    fn org_quota_state_derives_plan_defaults_and_falls_back_on_override_clear() {
+        let mut state = base_org_state("regular");
+        // Even if legacy global defaults are set higher/lower, active plan drives caps.
+        state.default_max_environments = Some(10);
+        state.default_max_sandbox = Some(50);
+        state.default_max_cpu_millicores = Some(32_000);
+        state.default_max_memory_mb = Some(65_536);
+
+        // PAYG: 10 sandboxes, 80 vCPU, 160 GiB
+        state.sub_status = Some("active".into());
+        state.plan_key = Some("payg".into());
+        state.plan_display_name = Some("Pay as you go".into());
+        state.max_concurrent_sandboxes = Some(10);
+        state.max_vcpu = Some(8);
+        state.max_memory_gib = Some(16);
+        let payg = state.resolve_effective_quota();
+        assert_eq!(payg.max_concurrent_environments, 10);
+        assert_eq!(payg.max_concurrent_sandbox, 10);
+        assert_eq!(payg.max_cpu_millicores, 80_000);
+        assert_eq!(payg.max_memory_mb, 163_840);
+
+        // Even with raised/unlimited global defaults, PAYG stays derived from PAYG plan.
+        state.default_max_cpu_millicores = Some(-1);
+        state.default_max_memory_mb = Some(1_048_576);
+        let payg_unchanged = state.resolve_effective_quota();
+        assert_eq!(payg_unchanged.max_cpu_millicores, 80_000);
+        assert_eq!(payg_unchanged.max_memory_mb, 163_840);
+
+        // Explicit per-org override wins over PAYG plan.
+        state.quota_max_environments = Some(25);
+        state.quota_max_sandbox = Some(25);
+        state.quota_max_cpu_millicores = Some(200_000);
+        state.quota_max_memory_mb = Some(409_600);
+        let overridden = state.resolve_effective_quota();
+        assert_eq!(overridden.max_concurrent_sandbox, 25);
+        assert_eq!(overridden.max_cpu_millicores, 200_000);
+        assert_eq!(overridden.max_memory_mb, 409_600);
+
+        // Clearing override falls back to PAYG plan-derived defaults.
+        state.quota_max_environments = None;
+        state.quota_max_sandbox = None;
+        state.quota_max_cpu_millicores = None;
+        state.quota_max_memory_mb = None;
+        let restored = state.resolve_effective_quota();
+        assert_eq!(restored.max_concurrent_sandbox, 10);
+        assert_eq!(restored.max_cpu_millicores, 80_000);
+        assert_eq!(restored.max_memory_mb, 163_840);
+
+        // Upgrading to Pro updates effective quota automatically.
+        state.plan_key = Some("pro".into());
+        state.plan_display_name = Some("Pro".into());
+        state.max_concurrent_sandboxes = Some(50);
+        let pro = state.resolve_effective_quota();
+        assert_eq!(pro.max_concurrent_sandbox, 50);
+        assert_eq!(pro.max_cpu_millicores, 400_000);
+        assert_eq!(pro.max_memory_mb, 819_200);
+
+        // Upgrading to Ultra (None concurrent cap) gives unlimited.
+        state.plan_key = Some("ultra".into());
+        state.plan_display_name = Some("Ultra".into());
+        state.max_concurrent_sandboxes = None;
+        state.max_vcpu = Some(16);
+        state.max_memory_gib = Some(32);
+        let ultra = state.resolve_effective_quota();
+        assert_eq!(ultra.max_concurrent_environments, -1);
+        assert_eq!(ultra.max_concurrent_sandbox, -1);
+        assert_eq!(ultra.max_cpu_millicores, -1);
+        assert_eq!(ultra.max_memory_mb, -1);
     }
 
     #[test]

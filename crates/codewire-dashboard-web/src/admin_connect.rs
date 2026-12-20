@@ -330,6 +330,7 @@ pub(crate) struct AdminOrganizationView {
     pub(crate) auto_top_up_cents: i32,
     pub(crate) credit_entries: Vec<AdminCreditRow>,
     pub(crate) has_explicit_quota: bool,
+    pub(crate) quota_source: String,
     pub(crate) effective_quota: QuotaView,
     /// Opted in to confidential environments (#2497); `None` while the
     /// billing service that owns the opt-in cannot be read.
@@ -904,6 +905,11 @@ pub(crate) async fn organization(
     let billing = response.billing.into_option().unwrap_or_default();
     let quota = response.quota.into_option().unwrap_or_default();
     let usage = response.usage.into_option().unwrap_or_default();
+    let quota_source = quota_source_label(
+        &billing.rate_card,
+        quota.explicit.is_set(),
+        &billing.effective_plan,
+    );
     Ok(AdminOrganizationView {
         agent_chat: organization.agent_chat,
         automations: organization.automations,
@@ -990,6 +996,7 @@ pub(crate) async fn organization(
             })
             .collect(),
         has_explicit_quota: quota.explicit.is_set(),
+        quota_source,
         effective_quota: quota_view(quota.effective.into_option().unwrap_or_default()),
         active_sandboxes: usage.active_sandboxes,
         used_cpu: cpu_text(usage.cpu_millicores),
@@ -1248,6 +1255,26 @@ fn effective_concurrent_sandboxes(environments: i32, sandboxes: i32) -> i32 {
         (_, b) if b > 0 => b,
         (a, _) if a > 0 => a,
         (_, b) => b,
+    }
+}
+
+pub(crate) fn quota_source_label(
+    rate_card: &str,
+    has_explicit_quota: bool,
+    effective_plan: &str,
+) -> String {
+    if rate_card.trim().eq_ignore_ascii_case("unlimited") {
+        return "Unlimited rate card (no quota)".to_owned();
+    }
+    if has_explicit_quota {
+        return "Custom organization override".to_owned();
+    }
+    match effective_plan.trim().to_ascii_lowercase().as_str() {
+        "payg" => "Derived from Pay as you go plan".to_owned(),
+        "pro" => "Derived from Pro plan".to_owned(),
+        "max" => "Derived from Max plan".to_owned(),
+        "ultra" => "Derived from Ultra plan".to_owned(),
+        _ => "Fallback defaults (no active plan)".to_owned(),
     }
 }
 
@@ -1587,5 +1614,37 @@ mod tests {
         assert_eq!(message.max_concurrent_sandbox, 25);
         assert_eq!(message.max_cpu_millicores, 16_000);
         assert_eq!(message.max_memory_mb, 32_768);
+    }
+
+    #[test]
+    fn quota_source_label_distinguishes_unlimited_override_plan_and_fallback() {
+        assert_eq!(
+            quota_source_label("unlimited", true, "payg"),
+            "Unlimited rate card (no quota)"
+        );
+        assert_eq!(
+            quota_source_label("regular", true, "payg"),
+            "Custom organization override"
+        );
+        assert_eq!(
+            quota_source_label("regular", false, "payg"),
+            "Derived from Pay as you go plan"
+        );
+        assert_eq!(
+            quota_source_label("regular", false, "pro"),
+            "Derived from Pro plan"
+        );
+        assert_eq!(
+            quota_source_label("regular", false, "max"),
+            "Derived from Max plan"
+        );
+        assert_eq!(
+            quota_source_label("regular", false, "ultra"),
+            "Derived from Ultra plan"
+        );
+        assert_eq!(
+            quota_source_label("regular", false, ""),
+            "Fallback defaults (no active plan)"
+        );
     }
 }
