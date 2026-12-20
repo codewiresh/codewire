@@ -5,6 +5,7 @@ namespace: prod
 
 resources:
   - deployment.yaml
+  - pdb.yaml
   - service.yaml
 
 labels:

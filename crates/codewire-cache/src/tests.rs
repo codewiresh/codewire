@@ -15,6 +15,7 @@ use tower::ServiceExt as _;
 
 use crate::config::{DEFAULT_MAX_INFLIGHT_BODY_BYTES, DEFAULT_MAX_OBJECT_BYTES};
 use crate::jwks::{JwkKey, JwksError, JwksProvider};
+use crate::metrics::CacheMetrics;
 use crate::policy::{CachedPolicyStore, OidcRule, OrgCacheState, PolicyError, PolicyStore};
 use crate::routes::{CacheAppState, build_router, inflight_body_budget};
 use crate::scope::sha256_hex;
@@ -31,6 +32,7 @@ const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
 struct FakePolicyStore {
     orgs: RwLock<HashMap<String, OrgCacheState>>,
     rules: RwLock<Vec<OidcRule>>,
+    unhealthy: std::sync::atomic::AtomicBool,
 }
 
 impl FakePolicyStore {
@@ -104,6 +106,7 @@ impl FakePolicyStore {
         Self {
             orgs: RwLock::new(orgs),
             rules: RwLock::new(rules),
+            unhealthy: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -132,6 +135,13 @@ impl PolicyStore for FakePolicyStore {
             .collect();
         matched.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
         Ok(matched)
+    }
+
+    async fn health_check(&self) -> Result<(), PolicyError> {
+        if self.unhealthy.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PolicyError::Unavailable("simulated db outage".to_owned()));
+        }
+        Ok(())
     }
 }
 
@@ -217,6 +227,7 @@ fn harness_with_limits(max_object_bytes: u64, max_inflight_body_bytes: u64) -> T
         jwks: jwks_provider.clone(),
         signer,
         storage: storage.clone(),
+        metrics: Arc::new(CacheMetrics::new()),
     });
 
     TestHarness {
@@ -737,5 +748,163 @@ async fn put_enforces_max_object_bytes_and_global_inflight_budget() -> anyhow::R
     );
     let body = get_resp.into_body().collect().await?.to_bytes();
     assert_eq!(body.as_ref(), vec![b'z'; 48].as_slice());
+    Ok(())
+}
+
+#[tokio::test]
+async fn v1_endpoints_set_no_store_and_json_rejection_on_malformed_oidc() -> anyhow::Result<()> {
+    let h = harness();
+
+    // Missing required `jwt` field returns JSON 422 with Cache-Control: no-store.
+    let bad_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/auth/oidc/exchange")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"org_id":"00000000-0000-0000-0000-000000000000"}"#,
+        ))?;
+    let bad_resp = h.app.clone().oneshot(bad_req).await?;
+    assert_eq!(bad_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        bad_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        bad_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let body: Value = serde_json::from_slice(&bad_resp.into_body().collect().await?.to_bytes())?;
+    assert!(body.get("error").and_then(Value::as_str).is_some());
+
+    // Unauthenticated WebDAV and CAS responses also carry Cache-Control: no-store.
+    for uri in [
+        "/v1/webdav/test",
+        "/v1/cas/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())?;
+        let resp = h.app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn readyz_checks_policy_store_health() -> anyhow::Result<()> {
+    let h = harness();
+
+    let ok_resp = h
+        .app
+        .clone()
+        .oneshot(Request::builder().uri("/readyz").body(Body::empty())?)
+        .await?;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    h.policy_store
+        .unhealthy
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err_resp = h
+        .app
+        .clone()
+        .oneshot(Request::builder().uri("/readyz").body(Body::empty())?)
+        .await?;
+    assert_eq!(err_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn metrics_endpoint_tracks_oidc_webdav_cas_and_bytes() -> anyhow::Result<()> {
+    let h = harness();
+
+    let jwt = sign_eddsa_jwt(
+        "ci-k1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "sub": "repo:codewire/codewire:ref:refs/heads/main",
+            "aud": format!("{CACHE_ORIGIN}/orgs/{ORG_A}"),
+            "exp": Utc::now().timestamp() + 300,
+            "repository": "codewire/codewire",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push",
+        }),
+    );
+    let (status, body) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": jwt })).await?;
+    assert_eq!(status, StatusCode::OK);
+    let bearer = format!("Bearer {}", body["token"].as_str().expect("token"));
+
+    // WebDAV miss -> put (5 bytes) -> hit (5 bytes)
+    let _ = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/webdav/m/k1")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())?,
+        )
+        .await?;
+    let _ = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/v1/webdav/m/k1")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::from("hello"))?,
+        )
+        .await?;
+    let _ = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/webdav/m/k1")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())?,
+        )
+        .await?;
+
+    let metrics_resp = h
+        .app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty())?)
+        .await?;
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let text = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await?
+            .to_bytes()
+            .to_vec(),
+    )?;
+    assert!(text.contains(r#"codewire_cache_oidc_exchanges_total{outcome="ok"} 1"#));
+    assert!(
+        text.contains(r#"codewire_cache_operations_total{protocol="webdav",outcome="miss"} 1"#)
+    );
+    assert!(text.contains(r#"codewire_cache_operations_total{protocol="webdav",outcome="put"} 1"#));
+    assert!(text.contains(r#"codewire_cache_operations_total{protocol="webdav",outcome="hit"} 1"#));
+    assert!(text.contains(r#"codewire_cache_bytes_total{direction="upload"} 5"#));
+    assert!(text.contains(r#"codewire_cache_bytes_total{direction="download"} 5"#));
     Ok(())
 }

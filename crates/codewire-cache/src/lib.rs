@@ -5,6 +5,7 @@
 pub mod config;
 pub mod disk_lru;
 pub mod jwks;
+pub mod metrics;
 pub mod oidc;
 pub mod policy;
 pub mod routes;

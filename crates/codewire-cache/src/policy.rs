@@ -43,6 +43,9 @@ pub enum PolicyError {
 pub trait PolicyStore: Send + Sync {
     async fn org_state(&self, org_id: &str) -> Result<Option<OrgCacheState>, PolicyError>;
     async fn oidc_rules(&self, org_id: &str, issuer: &str) -> Result<Vec<OidcRule>, PolicyError>;
+    async fn health_check(&self) -> Result<(), PolicyError> {
+        Ok(())
+    }
 }
 
 pub struct PgPolicyStore {
@@ -119,6 +122,17 @@ impl PolicyStore for PgPolicyStore {
                 max_ttl_secs: r.max_ttl_secs,
             })
             .collect())
+    }
+
+    async fn health_check(&self) -> Result<(), PolicyError> {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sqlx::query("SELECT 1").execute(&self.pool),
+        )
+        .await
+        .map_err(|_| PolicyError::Unavailable("database readiness check timed out".to_owned()))?
+        .map_err(|e| PolicyError::Unavailable(e.to_string()))?;
+        Ok(())
     }
 }
 
@@ -207,5 +221,9 @@ impl CachedPolicyStore {
         issuer: &str,
     ) -> Result<Vec<OidcRule>, PolicyError> {
         self.inner.oidc_rules(org_id, issuer).await
+    }
+
+    pub async fn health_check(&self) -> Result<(), PolicyError> {
+        self.inner.health_check().await
     }
 }

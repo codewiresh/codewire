@@ -32,7 +32,7 @@ Written first for Slice 1 (#5935); every step is **not yet observed**.
      `--event-name pull_request_target`; confirm the server refuses with
      `InvalidArgument`.
   3. Add a `main` writer rule (`--write-scope main --read-scopes main --ref refs/heads/main --ref-type branch --event-name push --repository org/repo`)
-     and a PR rule (`--write-scope-template 'pr/${pr}' --read-scopes main --event-name pull_request --repository org/repo`).
+     and a PR rule (`--write-scope 'pr/${pr}' --read-scopes main --event-name pull_request --repository org/repo`).
   4. Run `cw cache oidc list` and confirm both rules appear in priority order.
   5. Run `cw cache purge --scope pr/1` and remove a rule with `cw cache oidc rm <id>`.
 - **Proof:** refusal message on unsafe rule, created rule IDs in `list`, and

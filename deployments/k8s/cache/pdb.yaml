@@ -1,0 +1,12 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: codewire-cache
+  namespace: prod
+spec:
+  # Keep at least one cache replica serving through voluntary disruptions such as node drains.
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: codewire
+      app.kubernetes.io/component: cache

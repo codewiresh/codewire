@@ -110,7 +110,7 @@ organization/sandbox kill switches and rate limits.
 | `/healthz`, `/readyz` | `GET` | Liveness and readiness probes |
 | `/v1/auth/oidc/exchange` | `POST` | Exchange Sandbox or CI OIDC JWT for a Cache Token |
 | `/v1/webdav/{*path}` | `HEAD`, `GET`, `PUT`, `MKCOL` | `sccache` and HTTP WebDAV cache (`MKCOL` returns `201`) |
-| `/v1/cas/{sha256}` | `HEAD`, `GET`, `PUT` | Content-addressed digest-verified blob cache (max 2 GiB) |
+| `/v1/cas/{sha256}` | `HEAD`, `GET`, `PUT` | Content-addressed digest-verified blob cache (default 64 MiB max per object, configurable via `CACHE_MAX_OBJECT_BYTES`) |
 
 ## 4. In-Sandbox Daemon Loopback Proxy
 

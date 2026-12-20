@@ -7,6 +7,7 @@ use anyhow::Context;
 use codewire_cache::config::CacheConfig;
 use codewire_cache::disk_lru::DiskLruObjectStore;
 use codewire_cache::jwks::HttpJwksProvider;
+use codewire_cache::metrics::CacheMetrics;
 use codewire_cache::policy::{CachedPolicyStore, PgPolicyStore};
 use codewire_cache::routes::{CacheAppState, build_router, inflight_body_budget};
 use codewire_cache::storage::{ObjectStore, S3ObjectStore};
@@ -65,6 +66,7 @@ async fn main() -> anyhow::Result<()> {
         jwks,
         signer: cfg.signing_keys,
         storage,
+        metrics: Arc::new(CacheMetrics::new()),
     });
 
     let app = build_router(state);
@@ -73,7 +75,32 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("bind {}", cfg.listen_addr))?;
     tracing::info!(addr = %cfg.listen_addr, origin = %cfg.cache_origin, "codewire-cache listening");
     axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .context("serve codewire-cache")?;
+    tracing::info!("codewire-cache shutdown complete");
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => tracing::info!("received SIGINT, draining codewire-cache"),
+        () = terminate => tracing::info!("received SIGTERM, draining codewire-cache"),
+    }
 }
