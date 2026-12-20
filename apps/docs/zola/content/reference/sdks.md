@@ -1,7 +1,7 @@
 ---
 title: SDKs
 description: Install the Go, Python, TypeScript, and Rust SDKs, configure API keys or user tokens, attach personal profiles, and run tested examples.
-updated: 2026-12-16
+updated: 2026-12-20
 weight: 11
 ---
 
@@ -220,6 +220,168 @@ let request = CreateEnvironmentRequest {
 let env = codewire
     .create_environment_with_profile(request, "work", true)
     .await?;
+```
+
+{% end %}
+
+## Artifacts
+
+Publish immutable, versioned files from your code or agents, inspect and list
+them in an Artifacts-enabled organization, share them with organization members,
+download bytes with client-side SHA-256 verification, hand off a specific
+version to a running Sandbox, and delete them when no longer needed.
+
+- **Atomic chunked upload:** `upload` streams chunks, sends the SHA-256 digest
+  on commit, and aborts the staged upload automatically on error so partial
+  versions are never exposed. Pass `artifact_id` / `artifactId` / `ArtifactID`
+  to publish a new version of an existing artifact.
+- **Verified download:** `download` and `download_stream` / `downloadStream` /
+  `DownloadStream` verify the committed SHA-256 digest across all streamed
+  chunks and fail if the bytes do not match.
+- **Organization gate & visibility:** Artifacts is off by default per
+  organization; new artifacts default to creator-only (`private`) visibility
+  and can be shared to organization members (`org_members`).
+
+| Operation | Go (`client.Artifacts`) | Python (`client.artifacts`) | TypeScript (`client.artifacts`) | Rust (`codewire.artifacts()`) |
+| --- | --- | --- | --- | --- |
+| Upload | `Upload` / `UploadReader` | `upload` / `upload_file` | `upload` | `upload` |
+| List | `List` | `list` | `list` | `list` |
+| Get metadata | `Get` | `get` | `get` | `get` |
+| Download | `Download` / `DownloadStream` | `download` / `download_stream` | `download` / `downloadStream` | `download` / `download_stream` |
+| Share / revoke | `UpdateVisibility` | `update_visibility` | `updateVisibility` | `update_visibility` |
+| Send to Sandbox | `SendToSandbox` | `send_to_sandbox` | `sendToSandbox` | `send_to_sandbox` |
+| Delete | `Delete` | `delete` | `delete` | `delete` |
+
+{% tabs(labels=["Go", "Python", "TypeScript", "Rust"]) %}
+
+```go
+client := codewire.New("")
+
+uploaded, err := client.Artifacts.Upload(
+	ctx,
+	"report.md",
+	[]byte("# Build Report\nAll checks passed.\n"),
+	&codewire.ArtifactUploadOptions{Title: "Build Report"},
+)
+if err != nil {
+	return err
+}
+fmt.Println(uploaded.ViewerURL)
+
+items, err := client.Artifacts.List(ctx, &codewire.ArtifactListOptions{Limit: 20})
+detail, err := client.Artifacts.Get(ctx, uploaded.Artifact.ID, nil)
+_, err = client.Artifacts.UpdateVisibility(ctx, uploaded.Artifact.ID, codewire.ArtifactVisibilityOrgMembers)
+
+downloaded, err := client.Artifacts.Download(ctx, uploaded.Artifact.ID, &codewire.ArtifactDownloadOptions{Version: 1})
+_, err = client.Artifacts.SendToSandbox(ctx, uploaded.Artifact.ID, sandboxID, &codewire.SendArtifactToSandboxOptions{
+	Version:         1,
+	DestinationPath: "/workspace/report.md",
+})
+err = client.Artifacts.Delete(ctx, uploaded.Artifact.ID)
+```
+
+<!-- tab -->
+
+```python
+from codewire import Codewire
+
+with Codewire() as client:
+    uploaded = client.artifacts.upload(
+        "report.md",
+        "# Build Report\nAll checks passed.\n",
+        title="Build Report",
+    )
+    print(uploaded["viewer_url"])
+
+    items = client.artifacts.list(limit=20)
+    detail = client.artifacts.get(uploaded["artifact"]["id"])
+    client.artifacts.update_visibility(uploaded["artifact"]["id"], "org_members")
+
+    downloaded = client.artifacts.download(uploaded["artifact"]["id"], version=1)
+    client.artifacts.send_to_sandbox(
+        uploaded["artifact"]["id"],
+        sandbox_id,
+        version=1,
+        destination_path="/workspace/report.md",
+    )
+    client.artifacts.delete(uploaded["artifact"]["id"])
+```
+
+<!-- tab -->
+
+```ts
+import { Codewire } from "@codewire/sdk";
+
+const client = new Codewire();
+try {
+  const uploaded = await client.artifacts.upload(
+    "report.md",
+    "# Build Report\nAll checks passed.\n",
+    { title: "Build Report" },
+  );
+  console.log(uploaded.viewerUrl);
+
+  const items = await client.artifacts.list({ limit: 20 });
+  const detail = await client.artifacts.get(uploaded.artifact.id);
+  await client.artifacts.updateVisibility(uploaded.artifact.id, "org_members");
+
+  const { version, data } = await client.artifacts.download(uploaded.artifact.id, { version: 1 });
+  await client.artifacts.sendToSandbox(uploaded.artifact.id, sandboxId, {
+    version: 1,
+    destinationPath: "/workspace/report.md",
+  });
+  await client.artifacts.delete(uploaded.artifact.id);
+} finally {
+  client.close();
+}
+```
+
+<!-- tab -->
+
+```rust
+use codewire::{
+    ArtifactVisibility, Codewire, ListArtifactsOptions, SendArtifactToSandboxOptions,
+    UploadArtifactOptions,
+};
+
+let codewire = Codewire::from_env()?;
+let artifacts = codewire.artifacts();
+
+let uploaded = artifacts
+    .upload(
+        "report.md",
+        "# Build Report\nAll checks passed.\n",
+        UploadArtifactOptions {
+            title: Some("Build Report".into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+let artifact_id = uploaded.artifact.unwrap().id;
+
+let items = artifacts
+    .list(ListArtifactsOptions {
+        limit: Some(20),
+        ..Default::default()
+    })
+    .await?;
+let detail = artifacts.get(&artifact_id, None).await?;
+artifacts
+    .update_visibility(&artifact_id, ArtifactVisibility::OrgMembers)
+    .await?;
+
+let downloaded = artifacts.download(&artifact_id, Some(1)).await?;
+artifacts
+    .send_to_sandbox(
+        &artifact_id,
+        &sandbox_id,
+        SendArtifactToSandboxOptions {
+            version_number: Some(1),
+            destination_path: Some("/workspace/report.md".into()),
+        },
+    )
+    .await?;
+artifacts.delete(&artifact_id).await?;
 ```
 
 {% end %}
