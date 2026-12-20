@@ -81,11 +81,22 @@ pub(crate) struct ManagedVm {
     pub(crate) uffd_session: Option<Arc<ActiveUffdSession>>,
 }
 
+pub(crate) struct LaunchingVm {
+    pub(crate) record: VmRecord,
+    pub(crate) credentials: ScopedVmCredentials,
+}
+
 pub(crate) enum ShardSlot {
     /// Reserved before provisioning touches disk, cgroups, or netns so a
     /// racing duplicate create is rejected immediately without clobbering
     /// live VM resources.
     Provisioning,
+    /// Admitted and booting inside `vmm.launch()`. Exposing the record and
+    /// hashed credentials here allows the guest daemon's initial
+    /// `BindWorkspace` and `EgressService::Admit` calls to attest on attempt #1
+    /// instead of hitting `401 unauthenticated` retries while `vmm.launch()`
+    /// awaits terminal stage readiness.
+    Launching(Box<LaunchingVm>),
     Ready(Box<ManagedVm>),
 }
 
@@ -447,7 +458,10 @@ impl MetalVmManager {
             .shard_for(vm_id)
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if matches!(shard.get(vm_id), Some(ShardSlot::Provisioning)) {
+        if matches!(
+            shard.get(vm_id),
+            Some(ShardSlot::Provisioning | ShardSlot::Launching(_))
+        ) {
             shard.remove(vm_id);
         }
     }
@@ -652,6 +666,59 @@ impl MetalVmManager {
             return Err((err, resources));
         }
 
+        let migration_epoch = req.migration_epoch.unwrap_or(INITIAL_MIGRATION_EPOCH);
+        let daemon_addr = if req.virtual_ip.is_some() {
+            format!("{virtual_ip}:{GUEST_DAEMON_PORT}")
+        } else {
+            netns.daemon_addr.clone()
+        };
+        let ssh_addr = if req.virtual_ip.is_some() {
+            format!("{virtual_ip}:{GUEST_SSH_PORT}")
+        } else {
+            netns.ssh_addr.clone()
+        };
+
+        let mut record = VmRecord {
+            vm_id: req.vm_id.clone(),
+            environment_id: req.environment_id,
+            organization_id: req.organization_id,
+            claim_uid: req.claim_uid,
+            operation_generation: req.operation_generation,
+            node_name: self.config.node_name.clone(),
+            phase: VmPhase::Creating,
+            resources,
+            uid: uid_slot.uid,
+            gid: uid_slot.gid,
+            cgroup_path: cgroup.path.display().to_string(),
+            netns_name: netns.name.clone(),
+            guest_ip: netns.guest_ip.clone(),
+            virtual_ip,
+            worker_ip: self.worker_ip,
+            tenant_vni,
+            migration_epoch,
+            daemon_addr,
+            ssh_addr,
+            shared_memory_disabled: true,
+            pagemap_verified: self.pagemap_verified,
+            image_digest: req.image_digest,
+            created_at: Utc::now(),
+            stopped_at: None,
+        };
+
+        {
+            let mut shard = self
+                .shard_for(&req.vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            shard.insert(
+                req.vm_id.clone(),
+                ShardSlot::Launching(Box::new(LaunchingVm {
+                    record: record.clone(),
+                    credentials: credentials.clone(),
+                })),
+            );
+        }
+
         let vmm_handle = match self.vmm.launch(&launch_spec).await {
             Ok(handle) => handle,
             Err(err) => {
@@ -680,44 +747,7 @@ impl MetalVmManager {
             return Err((err, resources));
         }
 
-        let migration_epoch = req.migration_epoch.unwrap_or(INITIAL_MIGRATION_EPOCH);
-        let daemon_addr = if req.virtual_ip.is_some() {
-            format!("{virtual_ip}:{GUEST_DAEMON_PORT}")
-        } else {
-            netns.daemon_addr.clone()
-        };
-        let ssh_addr = if req.virtual_ip.is_some() {
-            format!("{virtual_ip}:{GUEST_SSH_PORT}")
-        } else {
-            netns.ssh_addr.clone()
-        };
-
-        let record = VmRecord {
-            vm_id: req.vm_id.clone(),
-            environment_id: req.environment_id,
-            organization_id: req.organization_id,
-            claim_uid: req.claim_uid,
-            operation_generation: req.operation_generation,
-            node_name: self.config.node_name.clone(),
-            phase: VmPhase::Running,
-            resources,
-            uid: uid_slot.uid,
-            gid: uid_slot.gid,
-            cgroup_path: cgroup.path.display().to_string(),
-            netns_name: netns.name.clone(),
-            guest_ip: netns.guest_ip.clone(),
-            virtual_ip,
-            worker_ip: self.worker_ip,
-            tenant_vni,
-            migration_epoch,
-            daemon_addr,
-            ssh_addr,
-            shared_memory_disabled: true,
-            pagemap_verified: self.pagemap_verified,
-            image_digest: req.image_digest,
-            created_at: Utc::now(),
-            stopped_at: None,
-        };
+        record.phase = VmPhase::Running;
 
         let managed = ManagedVm {
             record: record.clone(),
@@ -749,6 +779,7 @@ impl MetalVmManager {
             .unwrap_or_else(PoisonError::into_inner);
         match shard.get(vm_id) {
             Some(ShardSlot::Ready(vm)) => Ok(vm.record.clone()),
+            Some(ShardSlot::Launching(vm)) => Ok(vm.record.clone()),
             _ => Err(WorkerError::NotFound(vm_id.to_owned())),
         }
     }
@@ -759,6 +790,7 @@ impl MetalVmManager {
             let guard = shard.lock().unwrap_or_else(PoisonError::into_inner);
             records.extend(guard.values().filter_map(|slot| match slot {
                 ShardSlot::Ready(vm) => Some(vm.record.clone()),
+                ShardSlot::Launching(vm) => Some(vm.record.clone()),
                 ShardSlot::Provisioning => None,
             }));
         }
@@ -1143,7 +1175,7 @@ impl MetalVmManager {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             match shard.get(vm_id) {
-                Some(ShardSlot::Provisioning) => {
+                Some(ShardSlot::Provisioning | ShardSlot::Launching(_)) => {
                     return Err(WorkerError::InvalidStateTransition {
                         from: "creating",
                         action: "destroy",
@@ -1208,8 +1240,20 @@ impl MetalVmManager {
             .shard_for(&req.vm_id)
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let vm = match shard.get(&req.vm_id) {
-            Some(ShardSlot::Ready(vm)) => vm,
+        let (record, credentials) = match shard.get(&req.vm_id) {
+            Some(ShardSlot::Ready(vm)) => {
+                if vm.pending_migration.is_some() {
+                    return Err(WorkerError::EpochFencingViolation(format!(
+                        "VM {} is staged for migration and not yet epoch-committed",
+                        req.vm_id
+                    )));
+                }
+                if matches!(vm.record.phase, VmPhase::Fenced | VmPhase::Terminated) {
+                    return Err(WorkerError::Unauthorized);
+                }
+                (&vm.record, &vm.credentials)
+            }
+            Some(ShardSlot::Launching(vm)) => (&vm.record, &vm.credentials),
             _ => {
                 if let Some(fenced_epoch) = self.fenced_epoch_for(&req.vm_id) {
                     return Err(WorkerError::StaleEpoch {
@@ -1221,24 +1265,15 @@ impl MetalVmManager {
                 return Err(WorkerError::NotFound(req.vm_id.clone()));
             }
         };
-        if vm.pending_migration.is_some() {
-            return Err(WorkerError::EpochFencingViolation(format!(
-                "VM {} is staged for migration and not yet epoch-committed",
-                req.vm_id
-            )));
-        }
-        if matches!(vm.record.phase, VmPhase::Fenced | VmPhase::Terminated) {
-            return Err(WorkerError::Unauthorized);
-        }
         let valid = match req.token_kind {
-            AttestTokenKind::Daemon => vm.credentials.verify_daemon_token(&req.daemon_token),
-            AttestTokenKind::Egress => vm.credentials.verify_egress_token(&req.daemon_token),
+            AttestTokenKind::Daemon => credentials.verify_daemon_token(&req.daemon_token),
+            AttestTokenKind::Egress => credentials.verify_egress_token(&req.daemon_token),
         };
         if !valid {
             return Err(WorkerError::Unauthorized);
         }
         Ok(AttestResponse {
-            record: vm.record.clone(),
+            record: record.clone(),
         })
     }
 
@@ -1422,4 +1457,206 @@ fn prepare_cow_restore_dir(
     }
 
     Ok(restore_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::cgroup::InMemoryCgroupManager;
+    use crate::ch_api::MigrationTransportUrl;
+    use crate::netns::InMemoryNetnsManager;
+    use crate::types::{AttestRequest, AttestTokenKind, CreateVmRequest, LaunchMode, VmResources};
+    use crate::uid_pool::DEFAULT_UID_BASE;
+    use crate::vmm::{MigrationTransferStats, VmmBackend, VmmHandle, VmmLaunchSpec};
+
+    struct ControlledVmmBackend {
+        started: Notify,
+        release: Notify,
+        fail_launch: AtomicBool,
+    }
+
+    #[async_trait]
+    impl VmmBackend for ControlledVmmBackend {
+        async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            if self.fail_launch.load(Ordering::SeqCst) {
+                return Err(WorkerError::Vmm("synthetic launch failure".into()));
+            }
+            Ok(VmmHandle {
+                pid: 42_000,
+                api_socket: spec.vm_state_dir.join("ch.sock"),
+            })
+        }
+
+        async fn pause(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn snapshot(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination_dir: &Path,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn receive_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _receiver_url: &MigrationTransportUrl,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn send_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination_url: &MigrationTransportUrl,
+        ) -> Result<MigrationTransferStats, WorkerError> {
+            Ok(MigrationTransferStats {
+                bytes_transferred: 0,
+                transfer_duration_ms: 0,
+                sparse_pagemap_enabled: true,
+            })
+        }
+
+        async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn destroy(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_launch_releases_launching_slot_and_clears_attestation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kernel_path = dir.path().join("vmlinux");
+        std::fs::write(&kernel_path, b"synthetic-kernel").expect("write dummy kernel");
+        let vmm = Arc::new(ControlledVmmBackend {
+            started: Notify::new(),
+            release: Notify::new(),
+            fail_launch: AtomicBool::new(true),
+        });
+        let manager = Arc::new(
+            MetalVmManager::new(
+                WorkerConfig {
+                    node_name: "metal-test-0".into(),
+                    state_root: dir.path().to_path_buf(),
+                    kernel_path,
+                    snapshot_root: dir.path().join("snapshots"),
+                    total_vcpus: 8,
+                    total_memory_mib: 8192,
+                    max_vms: 8,
+                    uid_base: DEFAULT_UID_BASE,
+                },
+                Arc::new(InMemoryCgroupManager::default()),
+                Arc::new(InMemoryNetnsManager::default()),
+                Arc::clone(&vmm) as Arc<dyn VmmBackend>,
+            )
+            .expect("init manager"),
+        );
+
+        let make_req = || CreateVmRequest {
+            vm_id: "sandbox-launch-cleanup".into(),
+            environment_id: "env-launch-cleanup".into(),
+            organization_id: "org-test".into(),
+            claim_uid: "11111111-1111-4111-8111-111111111111".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 1024,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "daemon-tok-valid".into(),
+            egress_token: "egress-tok-valid".into(),
+            image_digest: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+        };
+
+        let mgr_task = Arc::clone(&manager);
+        let create_handle = tokio::spawn(async move { mgr_task.create_vm(make_req()).await });
+
+        // Wait until vmm.launch() is executing with ShardSlot::Launching installed.
+        tokio::time::timeout(Duration::from_secs(5), vmm.started.notified())
+            .await
+            .expect("vmm.launch must start promptly");
+
+        let launching = manager
+            .get_vm("sandbox-launch-cleanup")
+            .expect("get_vm during launch");
+        assert_eq!(launching.phase, VmPhase::Creating);
+        manager
+            .attest_vm(&AttestRequest {
+                vm_id: "sandbox-launch-cleanup".into(),
+                daemon_token: "daemon-tok-valid".into(),
+                token_kind: AttestTokenKind::Daemon,
+            })
+            .expect("attest_vm succeeds during launch with valid token");
+        assert!(matches!(
+            manager.attest_vm(&AttestRequest {
+                vm_id: "sandbox-launch-cleanup".into(),
+                daemon_token: "wrong-token".into(),
+                token_kind: AttestTokenKind::Daemon,
+            }),
+            Err(WorkerError::Unauthorized)
+        ));
+
+        // Fail launch and ensure ShardSlot::Launching is completely removed.
+        vmm.release.notify_one();
+        let err = create_handle
+            .await
+            .expect("join create")
+            .expect_err("launch must fail");
+        assert!(matches!(err, WorkerError::Vmm(_)));
+
+        assert!(matches!(
+            manager.get_vm("sandbox-launch-cleanup"),
+            Err(WorkerError::NotFound(_))
+        ));
+        assert!(matches!(
+            manager.attest_vm(&AttestRequest {
+                vm_id: "sandbox-launch-cleanup".into(),
+                daemon_token: "daemon-tok-valid".into(),
+                token_kind: AttestTokenKind::Daemon,
+            }),
+            Err(WorkerError::NotFound(_))
+        ));
+
+        // A subsequent retry create_vm with the same vm_id must succeed cleanly.
+        vmm.fail_launch.store(false, Ordering::SeqCst);
+        let mgr_retry = Arc::clone(&manager);
+        let retry_handle = tokio::spawn(async move { mgr_retry.create_vm(make_req()).await });
+        tokio::time::timeout(Duration::from_secs(5), vmm.started.notified())
+            .await
+            .expect("retry vmm.launch must start promptly");
+        vmm.release.notify_one();
+        let record = retry_handle
+            .await
+            .expect("join retry")
+            .expect("retry create_vm succeeds after failed launch cleanup");
+        assert_eq!(record.phase, VmPhase::Running);
+    }
 }

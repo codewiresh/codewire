@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_DAEMON_GUEST_PORT, HostedSettings, HostedTokens, HostedWorkspaceInit,
@@ -55,6 +55,19 @@ pub struct MetalHostedGuestConfig {
     pub hosted_env: BTreeMap<String, String>,
 }
 
+/// Shape inputs for booting an unclaimed standby VM (zero tenant identity or
+/// tokens) prior to [`activate_metal_hosted_standby`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetalHostedStandbySpec {
+    /// Short per-VM engine root (kept short so `<engine_root>/vms/<uuid>/vsock.sock`
+    /// stays well below Linux's 108-byte `sun_path` limit).
+    pub engine_root: PathBuf,
+    pub vcpus: u32,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+}
+
 /// Per-VM launch inputs passed by `cw-metal-worker` to boot one hosted guest.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,6 +82,25 @@ pub struct MetalHostedVmSpec {
     pub disk_gib: u32,
     pub daemon_token: String,
     pub egress_token: String,
+}
+
+/// Pre-booted standby VM waiting at the vsock hosted-control gate with full
+/// `HostedWorkspaceInit::Systemd` and zero tenant identity, org, env, or tokens.
+pub struct MetalHostedStandbyVm {
+    running: RunningVm,
+    log_forwarder: guest_log::GuestLogForwarder,
+}
+
+impl MetalHostedStandbyVm {
+    pub fn pid(&self) -> u32 {
+        self.running.process_identity().pid
+    }
+
+    pub async fn stop(mut self) -> Result<(), PodRuntimeError> {
+        self.log_forwarder.abort();
+        let _ = self.running.stop().await?;
+        Ok(())
+    }
 }
 
 /// Live hosted guest VM managed by `cw-metal-worker`.
@@ -101,12 +133,14 @@ impl MetalHostedVm {
     }
 }
 
-/// Boot a full Codewire hosted guest (`cw-daemon` + `sshd` + `cw-egress` broker)
-/// using `CloudHypervisorRunner` and wait for guest terminal readiness.
-pub async fn boot_metal_hosted_vm(
+/// Boot an unclaimed standby VM (`prepare_hosted` + `runner.start` with full
+/// `HostedWorkspaceInit::Systemd`) and stop at the vsock `hosted::hand_over`
+/// gate with zero tenant state.
+pub async fn boot_metal_hosted_standby(
     cfg: &MetalHostedGuestConfig,
-    spec: &MetalHostedVmSpec,
-) -> Result<MetalHostedVm, PodRuntimeError> {
+    spec: &MetalHostedStandbySpec,
+) -> Result<MetalHostedStandbyVm, PodRuntimeError> {
+    let t_boot = Instant::now();
     let engine_root = ensure_private_dir(&spec.engine_root)?;
     let run_directory = ensure_private_dir(&engine_root.join("run"))?;
     let paths = PodPaths {
@@ -186,6 +220,50 @@ pub async fn boot_metal_hosted_vm(
         false,
     )?;
 
+    let t_prepare = Instant::now();
+    let prepared = runner
+        .prepare_hosted(
+            request,
+            settings.egress_mode.hosted(),
+            settings.workspace_init,
+        )
+        .await?;
+    let prepare_ms = t_prepare.elapsed().as_millis();
+    let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
+    let t_start = Instant::now();
+    let running = match runner.start(prepared).await {
+        Ok(running) => running,
+        Err(error) => {
+            log_forwarder.abort();
+            return Err(error.into());
+        }
+    };
+    let start_ms = t_start.elapsed().as_millis();
+    eprintln!(
+        "metal-hosted-timing: phase=standby vcpus={} memory_mib={} disk_gib={} prepare_ms={} start_ms={} standby_total_ms={}",
+        spec.vcpus,
+        spec.memory_mib,
+        spec.disk_gib,
+        prepare_ms,
+        start_ms,
+        t_boot.elapsed().as_millis(),
+    );
+
+    Ok(MetalHostedStandbyVm {
+        running,
+        log_forwarder,
+    })
+}
+
+/// Activate an already-started standby VM by handing over tenant settings +
+/// tokens, starting the per-VM broker network worker, and waiting for guest
+/// terminal readiness.
+pub async fn activate_metal_hosted_standby(
+    standby: MetalHostedStandbyVm,
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalHostedVmSpec,
+) -> Result<MetalHostedVm, PodRuntimeError> {
+    let t_activate = Instant::now();
     let hosted_settings = build_hosted_settings(cfg, spec)?;
     let tokens = HostedTokens {
         binding: spec.daemon_token.clone(),
@@ -196,28 +274,20 @@ pub async fn boot_metal_hosted_vm(
         .validate()
         .map_err(|_| PodRuntimeError::Setting("metal hosted daemon tokens"))?;
 
-    let prepared = runner
-        .prepare_hosted(
-            request,
-            settings.egress_mode.hosted(),
-            settings.workspace_init,
-        )
-        .await?;
-    let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
-    let mut running = match runner.start(prepared).await {
-        Ok(running) => running,
-        Err(error) => {
-            log_forwarder.abort();
-            return Err(error.into());
-        }
-    };
+    let MetalHostedStandbyVm {
+        mut running,
+        log_forwarder,
+    } = standby;
 
+    let t_hand_over = Instant::now();
     if let Err(error) = hosted::hand_over(&running, hosted_settings, tokens).await {
         log_forwarder.abort();
         let _ = running.stop().await;
         return Err(error);
     }
+    let hand_over_ms = t_hand_over.elapsed().as_millis();
 
+    let t_net = Instant::now();
     if let Err(error) = running
         .start_network_worker(&cfg.cw_binary, BOOT_TIMEOUT)
         .await
@@ -226,7 +296,9 @@ pub async fn boot_metal_hosted_vm(
         let _ = running.stop().await;
         return Err(error.into());
     }
+    let network_worker_ms = t_net.elapsed().as_millis();
 
+    let t_stage = Instant::now();
     let stage = match running
         .authenticated_guest_terminal_stage(Duration::from_secs(90))
         .await
@@ -238,16 +310,57 @@ pub async fn boot_metal_hosted_vm(
             return Err(error.into());
         }
     };
+    let terminal_stage_ms = t_stage.elapsed().as_millis();
     if stage.is_failure() {
         log_forwarder.abort();
         let _ = running.stop().await;
         return Err(PodRuntimeError::GuestFailed(format!("{stage:?}")));
     }
 
+    eprintln!(
+        "metal-hosted-timing: phase=activate vm_id={} hand_over_ms={} network_worker_ms={} terminal_stage_ms={} activate_total_ms={}",
+        spec.vm_id,
+        hand_over_ms,
+        network_worker_ms,
+        terminal_stage_ms,
+        t_activate.elapsed().as_millis(),
+    );
+
     Ok(MetalHostedVm {
         running,
         guest_log_task: Some(log_forwarder.into_task()),
     })
+}
+
+/// Boot a full Codewire hosted guest (`cw-daemon` + `sshd` + `cw-egress` broker)
+/// using `CloudHypervisorRunner` and wait for guest terminal readiness.
+pub async fn boot_metal_hosted_vm(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalHostedVmSpec,
+) -> Result<MetalHostedVm, PodRuntimeError> {
+    // Validate settings and tokens up front before booting Cloud Hypervisor so
+    // bad specs fail fast without spinning up a VM.
+    let _ = build_hosted_settings(cfg, spec)?;
+    let tokens = HostedTokens {
+        binding: spec.daemon_token.clone(),
+        credential: Some(spec.daemon_token.clone()),
+        egress: Some(spec.egress_token.clone()),
+    };
+    tokens
+        .validate()
+        .map_err(|_| PodRuntimeError::Setting("metal hosted daemon tokens"))?;
+
+    let standby = boot_metal_hosted_standby(
+        cfg,
+        &MetalHostedStandbySpec {
+            engine_root: spec.engine_root.clone(),
+            vcpus: spec.vcpus,
+            memory_mib: spec.memory_mib,
+            disk_gib: spec.disk_gib,
+        },
+    )
+    .await?;
+    activate_metal_hosted_standby(standby, cfg, spec).await
 }
 
 fn build_hosted_settings(

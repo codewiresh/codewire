@@ -611,20 +611,41 @@ impl RuntimeClaims for MetalDriver {
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
         };
 
+        // Record the target worker before awaiting `POST /v1/vms` so guest
+        // daemon `BindWorkspace` and `EgressService::Admit` attestation calls
+        // that arrive while `vmm.launch()` awaits terminal readiness hit the
+        // owning worker on attempt #1 instead of scanning or retrying.
+        self.record_vm_endpoint(&vm_id, idx);
         let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
-        let record: VmRecord = self
+        let response = match self
             .client
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&req)
             .send()
             .await
-            .with_context(|| format!("POST {url}"))?
-            .error_for_status()
-            .with_context(|| format!("POST {url} status"))?
+            .with_context(|| format!("POST {url}"))
+            .and_then(|resp| {
+                resp.error_for_status()
+                    .with_context(|| format!("POST {url} status"))
+            }) {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.forget_vm_endpoint(&vm_id);
+                return Err(err);
+            }
+        };
+        let record: VmRecord = match response
             .json()
             .await
-            .with_context(|| format!("decode {url}"))?;
+            .with_context(|| format!("decode {url}"))
+        {
+            Ok(record) => record,
+            Err(err) => {
+                self.forget_vm_endpoint(&vm_id);
+                return Err(err);
+            }
+        };
 
         self.register_initial_overlay_route(&record, idx).await?;
         self.record_vm_endpoint(&record.vm_id, idx);

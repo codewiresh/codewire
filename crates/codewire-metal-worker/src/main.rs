@@ -389,8 +389,10 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .context("initialize hosted-guest VMM backend")?
             {
+                let hosted = Arc::new(hosted);
+                hosted.start_warm_pool();
                 tracing::info!("cw-metal-worker hosted-guest VMM backend enabled");
-                Arc::new(hosted)
+                hosted
             } else {
                 Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary))
             }

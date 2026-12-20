@@ -39,7 +39,7 @@ const SHIM_ADDRESS_NAME: &str = "CODEWIRE_WORKSPACE_SHIM_ADDR";
 
 /// How long a just-started guest may take to listen for its settings.
 const HAND_OVER_TIMEOUT: Duration = Duration::from_secs(60);
-const HAND_OVER_RETRY: Duration = Duration::from_millis(100);
+const HAND_OVER_RETRY: Duration = Duration::from_millis(25);
 const MAX_ROOT_FILE_BYTES: u64 = 64 * 1024;
 const MAX_TOKEN_BYTES: u64 = 16 * 1024;
 
