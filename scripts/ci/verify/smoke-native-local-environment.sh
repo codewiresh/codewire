@@ -649,7 +649,7 @@ socket_dir_of() {
   python3 -I "$SOURCE_ROOT/scripts/dev/native_socket_dir.py" "$1"
 }
 SOCKET_DIR="$(socket_dir_of "$STATE_ROOT")" || die 'native socket directory is unavailable'
-ENGINE_SOCKET_DIR="$(socket_dir_of "$STATE_ROOT/engine")" || die 'native socket directory is unavailable'
+ENGINE_SOCKET_DIR="$(socket_dir_of "$STATE_ROOT/engine.noindex")" || die 'native socket directory is unavailable'
 # The credential authority listens in its root's socket directory (#2745).
 CREDENTIAL_SOCKET_DIR="$(socket_dir_of "$CREDENTIAL_ROOT")" || die 'native socket directory is unavailable'
 readonly SOCKET_DIR ENGINE_SOCKET_DIR CREDENTIAL_SOCKET_DIR
@@ -1525,7 +1525,7 @@ run_egress_interception_smoke() {
     paired=0
     for _attempt in {1..150}; do
       paired="$(grep -Ec ' event=front_door_pairing( .*)? outcome=paired( |$)' \
-        "$STATE_ROOT/logs/runner-$ENVIRONMENT_ID.log" || true)"
+        "$STATE_ROOT/logs.noindex/runner-$ENVIRONMENT_ID.log" || true)"
       [[ "$paired" -gt "$renewal" ]] && break
       sleep 0.2
     done
@@ -2421,11 +2421,11 @@ run_application_secret_smoke() {
   # The build record identifies OCI/setup intent. The disk's storage generation
   # also binds the immutable skill seed, so read the runner's admitted identity.
   root_generation="$(jq -er '.root_generation | select(test("^[0-9a-f]{64}$"))' \
-    "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/state.json")"
-  root_file="$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/generations/$root_generation/root.raw"
+    "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/state.json")"
+  root_file="$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/generations/$root_generation/root.raw"
   root_identity="$(stat -c '%d:%i:%s' "$root_file")"
   run_cw run --no-tty -- /bin/sh -lc 'printf "%s\n" app-workspace-preserved > /workspace/native-app-workspace-proof'
-  generation="$(jq -er '.generation' "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/state.json")"
+  generation="$(jq -er '.generation' "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/state.json")"
   for phase in a b clear; do
     case "$phase" in
       a) expected="$APP_SECRET_SHA_A"; project_id="$APP_SECRET_PROJECT_A_ID" ;;
@@ -2434,7 +2434,7 @@ run_application_secret_smoke() {
         journal="$(native_database_value journal_summary)"
         run_cw_expect_failure update --local "$NAME" --secrets "local:$APP_SECRET_PROJECT_B" \
           --user-secrets local --output json
-        [[ "$(jq -er '.generation' "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/state.json")" == "$generation" &&
+        [[ "$(jq -er '.generation' "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/state.json")" == "$generation" &&
            "$(native_database_value journal_summary)" == "$journal" ]] ||
           die 'unconfirmed source update changed the running generation or admitted an operation'
         run_cw update --local "$NAME" --secrets "local:$APP_SECRET_PROJECT_B" \
@@ -2465,7 +2465,7 @@ run_application_secret_smoke() {
       .skill_snapshot == $skills and .skill_snapshot_generation == 1
     ' "$LAST_STDOUT" >/dev/null || die 'source update changed an unrelated pin or did not replace the exact source'
     [[ "$(native_database_value built_workspace_identity)" == "$built" &&
-       "$(jq -er '.root_generation' "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/state.json")" == "$root_generation" &&
+       "$(jq -er '.root_generation' "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/state.json")" == "$root_generation" &&
        "$(stat -c '%d:%i:%s' "$root_file")" == "$root_identity" ]] ||
       die 'source-only update rebuilt the installed root or changed immutable setup/skill intent'
     run_cw run --no-tty -- /bin/sh /workspace/fixtures/app-secrets-check.sh \
@@ -2542,7 +2542,7 @@ run_native_managed_agent_smoke() {
     journey_args+=(--runtime-a "$MANAGED_AGENT_UPDATE_A_LOCK" --image-a "$MANAGED_AGENT_CW_IMAGE_RECEIPT"
       --sha256-a "$MANAGED_AGENT_UPDATE_A_SHA256" --runtime-b "$MANAGED_AGENT_UPDATE_RUNTIME_LOCK"
       --image-b "$MANAGED_AGENT_UPDATE_IMAGE_RECEIPT" --sha256-b "$MANAGED_AGENT_UPDATE_SHA256"
-      --vm-state "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/state.json"
+      --vm-state "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/state.json"
       --runner-socket "$SOCKET_DIR/runners/$ENVIRONMENT_ID.sock")
   else
     journey_args+=(--cw-image-receipt "$MANAGED_AGENT_CW_IMAGE_RECEIPT")
@@ -2895,7 +2895,7 @@ wait_for_environment_state() {
 }
 
 recorded_vmm_pid() {
-  jq -er '.process.pid' "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/state.json"
+  jq -er '.process.pid' "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/state.json"
 }
 
 kill_recorded_process() {
@@ -2906,7 +2906,7 @@ kill_recorded_process() {
     return
   fi
   /usr/bin/env python3 - \
-    "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/state.json" \
+    "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/state.json" \
     "$kind" <<'PY'
 import json
 import hashlib
@@ -3120,11 +3120,11 @@ assert_direct_share_processes() {
   local generation_manifest virtiofsd_sha256 virtiofsd_executable index source socket pid_file pid
   local no_new_privileges effective_capabilities seccomp_mode argument host_uid host_gid
   local -a argv=()
-  generation_manifest="$STATE_ROOT/engine/runtime-artifacts/generations/$ORIGINAL_ARTIFACT_GENERATION.json"
+  generation_manifest="$STATE_ROOT/engine.noindex/runtime-artifacts/generations/$ORIGINAL_ARTIFACT_GENERATION.json"
   virtiofsd_sha256="$(jq -er '.virtiofsd.sha256 | select(test("^[0-9a-f]{64}$"))' \
     "$generation_manifest")" || die 'cached runtime generation is missing virtiofsd'
   virtiofsd_executable="$(realpath -e -- \
-    "$STATE_ROOT/engine/runtime-artifacts/blobs/x-$virtiofsd_sha256")" ||
+    "$STATE_ROOT/engine.noindex/runtime-artifacts/blobs/x-$virtiofsd_sha256")" ||
     die 'cached virtiofsd executable is unavailable'
   host_uid="$(id -u)"
   host_gid="$(id -g)"
@@ -3183,7 +3183,7 @@ assert_direct_share_processes_stopped() {
 }
 
 runtime_artifact_manifest_count() {
-  find "$STATE_ROOT/engine/runtime-artifacts/generations" \
+  find "$STATE_ROOT/engine.noindex/runtime-artifacts/generations" \
     -mindepth 1 -maxdepth 1 -type f -name '*.json' -printf '%f\n' |
     awk 'END { print NR }'
 }
@@ -3647,7 +3647,7 @@ if ! RUNNER_ARTIFACT_GENERATION="$(native_database_value runner_artifact_generat
 fi
 [[ "$RUNNER_ARTIFACT_GENERATION" == "$ORIGINAL_ARTIFACT_GENERATION" ]] ||
   die "initial runner artifact generation $RUNNER_ARTIFACT_GENERATION does not match active generation $ORIGINAL_ARTIFACT_GENERATION"
-[[ -f "$STATE_ROOT/engine/runtime-artifacts/generations/$ORIGINAL_ARTIFACT_GENERATION.json" ]] ||
+[[ -f "$STATE_ROOT/engine.noindex/runtime-artifacts/generations/$ORIGINAL_ARTIFACT_GENERATION.json" ]] ||
   die 'active runtime artifact generation manifest is missing'
 [[ "$(runtime_artifact_manifest_count)" == 1 ]] ||
   die 'initial runtime artifact cache contains an unexpected generation'
@@ -3655,10 +3655,10 @@ fi
 ENVIRONMENT_ID="$(native_database_value environment_id)"
 RUNNER_PID="$(native_database_value runner_pid)"
 [[ -d "/proc/$RUNNER_PID" ]] || die 'persisted runner PID is not live'
-[[ -d "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID" ]] || die 'owned VM state directory is missing'
-[[ ! -e "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/seed/seed.raw" ]] ||
+[[ -d "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID" ]] || die 'owned VM state directory is missing'
+[[ ! -e "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/seed/seed.raw" ]] ||
   die 'one-boot guest seed remained after readiness'
-[[ -z "$(find "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/generations" -name setup.raw -print -quit)" ]] ||
+[[ -z "$(find "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/generations" -name setup.raw -print -quit)" ]] ||
   die 'credential-free one-boot setup pack remained after readiness'
 if [[ "$MANAGED_CREDENTIAL_BROKER" -eq 1 ]]; then
   [[ ! -e "$SMOKE_RUNTIME/codewire/workload-secrets-v1" ]] ||
@@ -4160,7 +4160,7 @@ jq -e '
 ' "$LAST_STDOUT" >/dev/null || die 'native daemon ready status drifted'
 
 log 'checking read-only orphan inventory without adoption or cleanup'
-ORPHAN_SENTINEL="$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/unknown-object"
+ORPHAN_SENTINEL="$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/unknown-object"
 printf 'do-not-adopt-or-delete\n' >"$ORPHAN_SENTINEL"
 chmod 0600 "$ORPHAN_SENTINEL"
 run_cw doctor local --output json
@@ -4224,13 +4224,13 @@ MEMORY_KIB="$(awk '$1 == "MemTotal:" { print $2 }' "$LAST_STDOUT")"
 [[ "$MEMORY_KIB" =~ ^[0-9]+$ && "$MEMORY_KIB" -ge 15000000 && "$MEMORY_KIB" -le 17500000 ]] ||
   die "guest MemTotal is not consistent with 16 GiB: ${MEMORY_KIB:-missing} KiB"
 
-DOCKER_DISK_PATH="$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/disks/docker.raw"
+DOCKER_DISK_PATH="$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/disks/docker.raw"
 [[ -f "$DOCKER_DISK_PATH" && ! -L "$DOCKER_DISK_PATH" ]] ||
   die 'dedicated Docker data disk is not an exact regular file'
 [[ "$(stat -c '%s' "$DOCKER_DISK_PATH")" == 1073741824 ]] ||
   die 'dedicated Docker data disk is not exactly 1 GiB'
 [[ "$(stat -c '%d:%i' "$DOCKER_DISK_PATH")" != \
-   "$(stat -c '%d:%i' "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/disks/state.raw")" ]] ||
+   "$(stat -c '%d:%i' "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/disks/state.raw")" ]] ||
   die 'Docker and workspace state disks share an inode'
 
 log 'checking private guest Docker build, run, Compose, pulls, and VM-only publication'
@@ -4287,14 +4287,14 @@ done
 
 log 'checking explicit native restart and persistent workspace identity'
 PRE_RESTART_VMM_PID="$(recorded_vmm_pid)"
-PRE_RESTART_GENERATION="$(jq -er '.generation' "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/state.json")"
+PRE_RESTART_GENERATION="$(jq -er '.generation' "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/state.json")"
 run_cw restart --local "$NAME" --output json
 jq -e '.name == "native-smoke" and .state == "running"' "$LAST_STDOUT" >/dev/null ||
   die 'explicit native restart did not return the running environment'
 wait_for_journal_complete ||
   die 'explicit native restart returned before its lifecycle journal became terminal'
 POST_RESTART_VMM_PID="$(recorded_vmm_pid)"
-POST_RESTART_GENERATION="$(jq -er '.generation' "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/state.json")"
+POST_RESTART_GENERATION="$(jq -er '.generation' "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/state.json")"
 [[ "$POST_RESTART_VMM_PID" != "$PRE_RESTART_VMM_PID" &&
    -d "/proc/$POST_RESTART_VMM_PID" ]] ||
   die 'explicit native restart did not replace the VMM process'
@@ -4428,7 +4428,7 @@ REPLACEMENT_RUNNER_PID="$(native_database_value runner_pid)"
   die 'replacement runner did not use the environment-pinned runtime generation'
 [[ "$(runtime_artifact_manifest_count)" == 1 ]] ||
   die 'restart admitted the advanced installed artifact lock unexpectedly'
-[[ -f "$STATE_ROOT/engine/runtime-artifacts/generations/$ORIGINAL_ARTIFACT_GENERATION.json" ]] ||
+[[ -f "$STATE_ROOT/engine.noindex/runtime-artifacts/generations/$ORIGINAL_ARTIFACT_GENERATION.json" ]] ||
   die 'restart removed the environment-pinned runtime generation manifest'
 RUNNER_PID="$REPLACEMENT_RUNNER_PID"
 assert_direct_share_processes
@@ -4494,7 +4494,7 @@ RUNNER_PID="$(native_database_value runner_pid)"
 
 log 'checking exact 2-vCPU, 16-GiB VMM death classification and daemon repair'
 VMM_PID="$(recorded_vmm_pid)" || die 'persisted VMM process identity was not readable'
-VMM_GENERATION="$(jq -er '.generation' "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/state.json")" ||
+VMM_GENERATION="$(jq -er '.generation' "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/state.json")" ||
   die 'persisted VMM generation was not readable'
 [[ "$(kill_recorded_process vmm)" == "$VMM_PID" ]] ||
   die 'pidfd VMM kill did not target the persisted process identity'
@@ -4528,7 +4528,7 @@ jq -e '
 RECOVERED_VMM_PID="$(recorded_vmm_pid)" || die 'restarted VMM identity was not readable'
 [[ "$RECOVERED_VMM_PID" != "$VMM_PID" && -d "/proc/$RECOVERED_VMM_PID" ]] ||
   die 'VMM death recovery did not produce a new live VMM process'
-RECOVERED_VMM_GENERATION="$(jq -er '.generation' "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/state.json")" ||
+RECOVERED_VMM_GENERATION="$(jq -er '.generation' "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/state.json")" ||
   die 'repaired VMM generation was not readable'
 [[ "$RECOVERED_VMM_GENERATION" -eq $((VMM_GENERATION + 1)) ]] ||
   die 'daemon repair did not rotate the VMM generation exactly once'
@@ -4595,7 +4595,7 @@ jq -e '
   .memory == "12Gi" and
   .disk == "21Gi"
 ' "$LAST_STDOUT" >/dev/null || die 'native resize result drifted'
-[[ "$(stat -c '%s' "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/disks/state.raw")" == 22548578304 ]] ||
+[[ "$(stat -c '%s' "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/disks/state.raw")" == 22548578304 ]] ||
   die 'native state disk file did not grow to 21 GiB'
 [[ "$(native_database_value resize_operation)" == 'restart:completed:9' ]] ||
   die 'native resize journal did not commit all nine effect checkpoints'
@@ -4628,14 +4628,14 @@ DELETED_SUPERVISOR_PID="$(find_exact_supervisor_pid)" ||
   die 'final deletion did not retain exactly the per-user supervisor socket'
 [[ -z "$(find "$ENGINE_SOCKET_DIR" -type s -print)" ]] ||
   die 'a VM socket remained after delete'
-[[ -z "$(find "$STATE_ROOT/engine/vms" -mindepth 1 -print -quit)" ]] || die 'owned VM disk or state remained after delete'
-[[ -z "$(find "$STATE_ROOT/engine/trash" -mindepth 1 -print -quit)" ]] ||
+[[ -z "$(find "$STATE_ROOT/engine.noindex/vms" -mindepth 1 -print -quit)" ]] || die 'owned VM disk or state remained after delete'
+[[ -z "$(find "$STATE_ROOT/engine.noindex/trash" -mindepth 1 -print -quit)" ]] ||
   die 'owned VM trash generation remained after delete'
-[[ -z "$(find "$STATE_ROOT/engine/runtime-artifacts/generations" -mindepth 1 -print -quit)" ]] ||
+[[ -z "$(find "$STATE_ROOT/engine.noindex/runtime-artifacts/generations" -mindepth 1 -print -quit)" ]] ||
   die 'runtime artifact generation remained after delete'
-[[ -z "$(find "$STATE_ROOT/engine/runtime-artifacts/blobs" -mindepth 1 -print -quit)" ]] ||
+[[ -z "$(find "$STATE_ROOT/engine.noindex/runtime-artifacts/blobs" -mindepth 1 -print -quit)" ]] ||
   die 'runtime artifact blob remained after delete'
-[[ -z "$(find "$STATE_ROOT/engine/content/blobs" -mindepth 1 -print -quit)" ]] ||
+[[ -z "$(find "$STATE_ROOT/engine.noindex/content/blobs" -mindepth 1 -print -quit)" ]] ||
   die 'workspace image or repository content blob remained after delete'
 [[ "$(native_database_value empty)" == yes ]] ||
   die 'native environment state entry remained after delete'
@@ -4699,7 +4699,7 @@ jq -e '
   (.workspace_plan | test("^[0-9a-f]{64}$"))
 ' "$LAST_STDOUT" >/dev/null || die 'copy-mode environment metadata drifted'
 COPY_ENVIRONMENT_ID="$(native_database_value environment_id)"
-[[ ! -e "$STATE_ROOT/engine/vms/$COPY_ENVIRONMENT_ID/disks/docker.raw" ]] ||
+[[ ! -e "$STATE_ROOT/engine.noindex/vms/$COPY_ENVIRONMENT_ID/disks/docker.raw" ]] ||
   die 'Docker-disabled environment created a Docker data disk'
 printf 'host changed after copy creation\n' >"$WORKSPACE/data.txt"
 printf 'host-only after copy\n' >"$WORKSPACE/host-only.txt"

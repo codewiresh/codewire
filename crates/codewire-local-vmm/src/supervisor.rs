@@ -256,7 +256,7 @@ struct LinuxCapabilityData {
 
 impl NativeRuntimeConfig {
     fn engine_root(&self) -> PathBuf {
-        self.root.join("engine")
+        self.root.join(crate::engine_root::ENGINE_DIRECTORY)
     }
 
     /// Each runtime artifact store directory that is not this user's own with
@@ -537,6 +537,9 @@ pub async fn serve_supervisor_with_identity(
         ],
     );
     let (store, state) = SupervisorStore::open(&root)?;
+    // Ensure engine.noindex/ (and on macOS its Time Machine exclusion on vms/)
+    // only after the supervisor lock is held and any .noindex migration ran.
+    crate::engine_root::prepare(&root)?;
     let retained_images = retained_images::load(&store, log.as_ref())?;
     let network_policies = Arc::new(
         crate::network_policy_store::NetworkPolicyStore::open(&root)
@@ -631,7 +634,7 @@ pub async fn serve_supervisor_with_identity(
     // engine's sockets current for as long as the supervisor lives (#2735).
     let refreshed = [
         config.socket_dir(),
-        crate::socket_dir::predicted(&config.root.join("engine")),
+        crate::socket_dir::predicted(&config.engine_root()),
     ];
     let refresher = tokio::spawn(async move {
         let mut interval = tokio::time::interval(crate::socket_dir::REFRESH_INTERVAL);
@@ -739,7 +742,8 @@ fn orphan_inventory_response(
     #[cfg(all(target_os = "linux", feature = "synthetic-oci-input-smoke"))]
     let retained_content = {
         let mut retained_content = retained_content;
-        let engine = root.open_private_directory(Path::new("engine"), 0o700)?;
+        let engine =
+            root.open_private_directory(Path::new(crate::engine_root::ENGINE_DIRECTORY), 0o700)?;
         let content = ContentStore::create(&engine)?;
         if let Some(image) = crate::oci::load_synthetic_image_pin(&engine, &content)
             .map_err(|_| SupervisorError::InvalidState)?
@@ -9645,7 +9649,6 @@ fn prepare_runtime_root(path: &Path) -> Result<PrivateRoot, SupervisorError> {
         }
         Err(error) => return Err(error.into()),
     };
-    crate::engine_root::prepare(&root)?;
     prepare_runner_socket_dir(root.path())?;
     Ok(root)
 }
@@ -9666,7 +9669,7 @@ fn spawn_supervisor(
 ) -> Result<Child, SupervisorError> {
     // Its bounded owner-only log, not /dev/null: the supervisor's exit error or
     // panic and its closed diagnostic events (#2595).
-    let (stdout, stderr) = diagnostic_log::child_stdio(root, diagnostic_log::SUPERVISOR_LOG);
+    let (stdout, stderr) = diagnostic_log::supervisor_child_stdio(root);
     let mut command = crate::swept_command(&config.executable, &[]);
     command
         .arg("__native-supervisor")

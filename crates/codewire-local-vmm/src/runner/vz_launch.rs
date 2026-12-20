@@ -186,6 +186,8 @@ impl CloudHypervisorRunner {
             configuration.encode()?,
             restore_input,
             checkpointing.as_mut(),
+            self.artifacts.kernel.sha256(),
+            self.artifacts.initramfs.sha256(),
         )?;
         prepared.paths.open_vm_root()?.atomic_replace(
             Path::new(crate::vz::CONFIG_NAME),
@@ -260,15 +262,23 @@ fn restoring(
     configuration: Vec<u8>,
     restore_input: Option<&checkpoint::RestoreInput>,
     checkpointing: Option<&mut crate::vz::Checkpointing>,
+    current_kernel_sha256: &str,
+    current_initramfs_sha256: &str,
 ) -> Result<Vec<u8>, RunnerError> {
     match (restore_input, checkpointing) {
         (None, _) => Ok(configuration),
         (Some(_), None) => Err(RunnerError::Checkpoint(
             "this VM's helper cannot restore a VM checkpoint",
         )),
-        (Some(input), Some(checkpointing)) => checkpointing.restoring(
-            checkpoint::restore_configuration(&input.captured, &configuration, &input.state)?,
-        ),
+        (Some(input), Some(checkpointing)) => {
+            checkpointing.restoring(checkpoint::restore_configuration(
+                &input.captured,
+                &configuration,
+                &input.state,
+                current_kernel_sha256,
+                current_initramfs_sha256,
+            )?)
+        }
     }
 }
 

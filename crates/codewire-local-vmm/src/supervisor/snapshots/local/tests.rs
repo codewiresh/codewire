@@ -655,7 +655,7 @@ fn reconciliation_brings_rows_and_directories_into_agreement_both_ways() {
     let root = parent.path().join("runtime");
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    let engine = root.join("engine");
+    let engine = root.join(crate::engine_root::ENGINE_DIRECTORY);
     fs::create_dir(&engine).unwrap();
     fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
     let store = SnapshotStore::open(&PrivateRoot::open(&root).unwrap()).unwrap();
@@ -1208,7 +1208,7 @@ fn fake_snapshot_dir(engine: &Path, name: &str) -> PathBuf {
 fn private_runtime() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().join("runtime");
-    let engine = root.join("engine");
+    let engine = root.join(crate::engine_root::ENGINE_DIRECTORY);
     fs::create_dir_all(engine.join(SNAPSHOTS_DIRECTORY)).unwrap();
     for directory in [&root, &engine, &engine.join(SNAPSHOTS_DIRECTORY)] {
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();

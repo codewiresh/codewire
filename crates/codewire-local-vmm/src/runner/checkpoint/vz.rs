@@ -243,12 +243,18 @@ pub(in crate::runner) fn restore_input(
 /// (`VZErrorDomain` 12 otherwise), so each disk's serial, order and access,
 /// the CPUs, the memory, the boot artifacts and the command line must equal
 /// the checkpoint's, and neither has a share. Paths may differ: a fork's
-/// disks are its own. The result is this boot's configuration with the
-/// checkpoint's machine identifier and `restoreState` set.
+/// disks are its own, and migrating `engine/` to `engine.noindex/` moves the
+/// blob store without re-sealing the checkpoint's `vz.json` (#5830). Boot
+/// artifacts are therefore compared by their verified SHA-256 content digest
+/// in the `blobs/` store rather than by full path. The result is this boot's
+/// configuration with the checkpoint's machine identifier and `restoreState`
+/// set.
 pub(in crate::runner) fn restore_configuration(
     captured: &[u8],
     current: &[u8],
     restore_state: &Path,
+    current_kernel_sha256: &str,
+    current_initramfs_sha256: &str,
 ) -> Result<Vec<u8>, RunnerError> {
     use serde_json::{Map, Value};
     let parse = |bytes: &[u8]| {
@@ -284,18 +290,31 @@ pub(in crate::runner) fn restore_configuration(
             .and_then(Value::as_array)
             .is_some_and(Vec::is_empty)
     };
-    let same = [
-        "cpuCount",
-        "memoryMiB",
-        "kernel",
-        "initialRamdisk",
-        "commandLine",
+    let same = ["cpuCount", "memoryMiB", "commandLine"]
+        .iter()
+        .all(|key| captured.get(*key).is_some() && captured.get(*key) == current.get(*key));
+    let same_boot_artifacts = [
+        ("kernel", current_kernel_sha256),
+        ("initialRamdisk", current_initramfs_sha256),
     ]
     .iter()
-    .all(|key| captured.get(*key).is_some() && captured.get(*key) == current.get(*key));
+    .all(|(key, expected_sha256)| {
+        is_sha256_hex(expected_sha256)
+            && captured
+                .get(*key)
+                .and_then(Value::as_str)
+                .and_then(artifact_blob_digest)
+                == Some(*expected_sha256)
+            && current
+                .get(*key)
+                .and_then(Value::as_str)
+                .and_then(artifact_blob_digest)
+                == Some(*expected_sha256)
+    });
     if devices(&captured).is_none()
         || devices(&captured) != devices(&current)
         || !same
+        || !same_boot_artifacts
         || !no_shares(&captured)
         || !no_shares(&current)
     {
@@ -323,6 +342,34 @@ pub(in crate::runner) fn restore_configuration(
     );
     serde_json::to_vec(&current)
         .map_err(|_| RunnerError::Checkpoint("this boot's helper configuration is not schema 3"))
+}
+
+/// Extracts the 64-hex SHA-256 digest from an absolute boot-artifact path
+/// inside a `blobs/` directory (`.../blobs/r-<sha256>` or `.../blobs/<sha256>`).
+/// Any non-absolute path, traversal component, non-`blobs` parent, or
+/// non-64-hex filename is refused (#5830).
+fn artifact_blob_digest(path: &str) -> Option<&str> {
+    let path = Path::new(path);
+    let mut components = path.components();
+    if components.next() != Some(std::path::Component::RootDir) {
+        return None;
+    }
+    if components.any(|component| !matches!(component, std::path::Component::Normal(_))) {
+        return None;
+    }
+    if path.parent()?.file_name()?.to_str()? != "blobs" {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    let digest = name.strip_prefix("r-").unwrap_or(name);
+    is_sha256_hex(digest).then_some(digest)
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Condition 7 (cw-security, #4654): the state a restore reads is this VM's
@@ -429,10 +476,12 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), RunnerError> {
 mod tests {
     use super::*;
 
-    fn configuration(
+    fn configuration_with_boot(
         disks: &[(&str, &str, bool)],
         memory: u64,
         identifier: Option<&str>,
+        kernel: &str,
+        initramfs: &str,
     ) -> Vec<u8> {
         let disks: Vec<_> = disks
             .iter()
@@ -441,13 +490,32 @@ mod tests {
             })
             .collect();
         serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 3, "kernel": "/runtime/kernel", "initialRamdisk": "/runtime/initramfs",
+            "schemaVersion": 3, "kernel": kernel, "initialRamdisk": initramfs,
             "commandLine": "console=ttyS0 codewire.clock=rtc", "cpuCount": 2, "memoryMiB": memory,
             "disks": disks, "shares": [], "vsockSocket": "/vm/vsock",
             "machineIdentifier": identifier, "saveState": "/vm/checkpoints/vz-save",
             "restoreState": null, "controlDescriptor": 5,
         }))
         .unwrap()
+    }
+
+    const TEST_KERNEL_SHA: &str =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TEST_INITRD_SHA: &str =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn configuration(
+        disks: &[(&str, &str, bool)],
+        memory: u64,
+        identifier: Option<&str>,
+    ) -> Vec<u8> {
+        configuration_with_boot(
+            disks,
+            memory,
+            identifier,
+            &format!("/root/engine.noindex/runtime-artifacts/blobs/r-{TEST_KERNEL_SHA}"),
+            &format!("/root/engine.noindex/runtime-artifacts/blobs/r-{TEST_INITRD_SHA}"),
+        )
     }
 
     /// Design §4: a restore reproduces the captured device set exactly, on
@@ -475,6 +543,8 @@ mod tests {
                 &captured,
                 &fork,
                 Path::new("/b/checkpoints/in/state.vzsave"),
+                TEST_KERNEL_SHA,
+                TEST_INITRD_SHA,
             )
             .unwrap(),
         )
@@ -488,6 +558,8 @@ mod tests {
                 &captured,
                 current,
                 Path::new("/b/checkpoints/in/state.vzsave"),
+                TEST_KERNEL_SHA,
+                TEST_INITRD_SHA,
             )
         };
         for (current, case) in [
@@ -551,7 +623,112 @@ mod tests {
             restore_configuration(
                 &without_identity,
                 &fork,
-                Path::new("/b/checkpoints/in/state.vzsave")
+                Path::new("/b/checkpoints/in/state.vzsave"),
+                TEST_KERNEL_SHA,
+                TEST_INITRD_SHA,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn restore_compares_boot_artifacts_by_verified_blob_digest_across_noindex_rename() {
+        let disks = &[
+            ("/b/state.raw", "CWSTATE1", false),
+            ("/b/seed.raw", "CWSEED1", true),
+        ];
+        // Captured before the engine/ -> engine.noindex/ migration.
+        let captured = configuration_with_boot(
+            disks,
+            4096,
+            Some("YnBsaXN0MDA="),
+            &format!("/root/engine/runtime-artifacts/blobs/r-{TEST_KERNEL_SHA}"),
+            &format!("/root/engine/runtime-artifacts/blobs/r-{TEST_INITRD_SHA}"),
+        );
+        // Current boot after the migration.
+        let current = configuration_with_boot(
+            disks,
+            4096,
+            None,
+            &format!("/root/engine.noindex/runtime-artifacts/blobs/r-{TEST_KERNEL_SHA}"),
+            &format!("/root/engine.noindex/runtime-artifacts/blobs/r-{TEST_INITRD_SHA}"),
+        );
+        let restored: serde_json::Value = serde_json::from_slice(
+            &restore_configuration(
+                &captured,
+                &current,
+                Path::new("/b/checkpoints/in/state.vzsave"),
+                TEST_KERNEL_SHA,
+                TEST_INITRD_SHA,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            restored["kernel"],
+            format!("/root/engine.noindex/runtime-artifacts/blobs/r-{TEST_KERNEL_SHA}")
+        );
+
+        let other_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        for (bad_kernel, bad_initrd, case) in [
+            (
+                format!("/root/engine/runtime-artifacts/blobs/r-{other_sha}"),
+                format!("/root/engine/runtime-artifacts/blobs/r-{TEST_INITRD_SHA}"),
+                "different kernel digest",
+            ),
+            (
+                format!("/root/engine/runtime-artifacts/blobs/r-{TEST_KERNEL_SHA}"),
+                format!("/root/engine/runtime-artifacts/blobs/r-{other_sha}"),
+                "different initrd digest",
+            ),
+            (
+                format!("/root/engine/runtime-artifacts/other/r-{TEST_KERNEL_SHA}"),
+                format!("/root/engine/runtime-artifacts/blobs/r-{TEST_INITRD_SHA}"),
+                "kernel outside blobs directory",
+            ),
+            (
+                format!("/root/engine/runtime-artifacts/blobs/r-{TEST_KERNEL_SHA}"),
+                format!("/root/engine/runtime-artifacts/other/r-{TEST_INITRD_SHA}"),
+                "initrd outside blobs directory",
+            ),
+            (
+                "/root/engine/runtime-artifacts/blobs/kernel".to_owned(),
+                format!("/root/engine/runtime-artifacts/blobs/r-{TEST_INITRD_SHA}"),
+                "non-sha256 filename in blobs",
+            ),
+            (
+                format!("/root/engine/runtime-artifacts/blobs/../blobs/r-{TEST_KERNEL_SHA}"),
+                format!("/root/engine/runtime-artifacts/blobs/r-{TEST_INITRD_SHA}"),
+                "traversal component in kernel path",
+            ),
+        ] {
+            let bad_captured = configuration_with_boot(
+                disks,
+                4096,
+                Some("YnBsaXN0MDA="),
+                &bad_kernel,
+                &bad_initrd,
+            );
+            assert!(
+                restore_configuration(
+                    &bad_captured,
+                    &current,
+                    Path::new("/b/checkpoints/in/state.vzsave"),
+                    TEST_KERNEL_SHA,
+                    TEST_INITRD_SHA,
+                )
+                .is_err(),
+                "{case}"
+            );
+        }
+        // Current artifact's verified content digest must also match.
+        assert!(
+            restore_configuration(
+                &captured,
+                &current,
+                Path::new("/b/checkpoints/in/state.vzsave"),
+                other_sha,
+                TEST_INITRD_SHA,
             )
             .is_err()
         );

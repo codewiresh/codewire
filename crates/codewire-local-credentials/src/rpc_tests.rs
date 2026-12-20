@@ -2471,7 +2471,7 @@ async fn a_failing_broker_restarts_until_its_environment_stops_it_and_never_afte
         .stop_environment_broker(&environment_id, Some(31))
         .await
         .unwrap();
-    let log_path = config.root.join("logs").join("brokers.log");
+    let log_path = config.root.join("logs.noindex").join("brokers.log");
     let spawned = child_pids.lock().unwrap().clone();
     // Each replacement's lease closes before it is ready while its child
     // still runs, and that is what the log says (#3069).

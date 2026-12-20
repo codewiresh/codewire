@@ -782,6 +782,12 @@ pub enum AuthorityRuntimeError {
     #[error("local credential authority private socket is invalid")]
     InvalidPrivateSocket,
     #[error(
+        "local credential authority root has both {} and {}; refusing to migrate automatically",
+        legacy.display(),
+        current.display()
+    )]
+    ConflictingLogDirectory { legacy: PathBuf, current: PathBuf },
+    #[error(
         "the local credential authority socket path {} is {length} bytes; the limit is {limit}",
         path.display()
     )]

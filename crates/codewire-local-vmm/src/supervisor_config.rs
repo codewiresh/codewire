@@ -276,7 +276,7 @@ impl NativeRuntimeConfig {
     /// where its error code alone can't (#6277).
     pub fn supervisor_log(&self) -> PathBuf {
         self.root
-            .join("logs")
+            .join(crate::diagnostic_log::LOG_DIRECTORY)
             .join(crate::diagnostic_log::SUPERVISOR_LOG)
     }
 
@@ -390,9 +390,10 @@ impl NativeRuntimeConfig {
     /// the path and the limit.
     fn validate_socket_paths(&self) -> Result<(), SupervisorConfigError> {
         let id = "00000000-0000-0000-0000-000000000000";
-        let vm = crate::socket_dir::predicted(&self.root.join("engine"))
-            .join("vms")
-            .join(id);
+        let vm =
+            crate::socket_dir::predicted(&self.root.join(crate::engine_root::ENGINE_DIRECTORY))
+                .join("vms")
+                .join(id);
         for socket in [
             self.supervisor_socket(),
             self.runner_socket(id),

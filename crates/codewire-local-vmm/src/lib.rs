@@ -34,11 +34,15 @@ pub mod darwin;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod diagnostic_log;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use diagnostic_log::LOG_DIRECTORY;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod direct_share;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod egress_broker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod engine_root;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use engine_root::ENGINE_DIRECTORY;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod export_archive;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -1,8 +1,9 @@
 //! The store's schema: creating it, upgrading an older one in place, and
 //! admitting only the exact shapes this supervisor knows. Schema 11 is the
-//! shared codec's tables; 12 adds the runtime binding column and 13 an
-//! environment's labels (#5804), each by `ALTER TABLE`, so a 13 database is
-//! exactly an upgraded 11 or 12 one.
+//! shared codec's tables; 12 adds the runtime binding column, 13 adds an
+//! environment's labels (#5804), and 14 moves `engine/` and `logs/` to
+//! `engine.noindex/` and `logs.noindex/` and rewrites `owned_objects`
+//! prefixes (#5830).
 
 use codewire_project::labels::{Labels, validate_labels};
 
@@ -50,7 +51,10 @@ pub(super) fn upgrade_schema_with_checkpoint(
         if version == LEGACY_DATABASE_SCHEMA_VERSION {
             add_runtime_binding_column(&transaction)?;
         }
-        add_labels_column(&transaction)?;
+        if version < LABELS_SCHEMA_VERSION {
+            add_labels_column(&transaction)?;
+        }
+        rewrite_owned_object_prefixes(&transaction)?;
         checkpoint(MigrationCheckpoint::AfterAlter, &transaction)?;
         transaction.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)?;
     }
@@ -98,6 +102,7 @@ pub(super) fn readable_schema_version(
         || ![
             LEGACY_DATABASE_SCHEMA_VERSION,
             RUNTIME_BINDING_SCHEMA_VERSION,
+            LABELS_SCHEMA_VERSION,
             DATABASE_SCHEMA_VERSION,
         ]
         .contains(&schema_version)
@@ -124,6 +129,14 @@ pub(super) fn validate_schema(connection: &Connection) -> Result<(), SupervisorS
 #[cfg(test)]
 pub(super) fn validate_legacy_schema(connection: &Connection) -> Result<(), SupervisorStoreError> {
     validate_schema_version(connection, LEGACY_DATABASE_SCHEMA_VERSION)
+}
+
+#[cfg(test)]
+pub(super) fn validate_schema_version_for_test(
+    connection: &Connection,
+    version: i64,
+) -> Result<(), SupervisorStoreError> {
+    validate_schema_version(connection, version)
 }
 
 /// Admits a database at exactly `version`. Only a schema 11 database may lack
@@ -209,8 +222,7 @@ pub(super) fn validate_schema_shape(
         return Err(SupervisorStoreError::InvalidDatabase);
     }
     let labels = ("BLOB".to_owned(), 1, Some("X'7B7D'".to_owned()), 0, 0);
-    if version >= DATABASE_SCHEMA_VERSION
-        && column_shape(connection, "labels_json")? != Some(labels)
+    if version >= LABELS_SCHEMA_VERSION && column_shape(connection, "labels_json")? != Some(labels)
     {
         return Err(SupervisorStoreError::InvalidDatabase);
     }
@@ -242,13 +254,13 @@ fn column_shape(
         .optional()?)
 }
 
-/// Each environment's labels from a schema 13 database; an older one has
+/// Each environment's labels from a schema 13 or 14 database; an older one has
 /// none to read.
 pub(super) fn load_labels(
     connection: &Connection,
     state: &mut SupervisorState,
 ) -> Result<(), SupervisorStoreError> {
-    if readable_schema_version(connection)? != DATABASE_SCHEMA_VERSION {
+    if readable_schema_version(connection)? < LABELS_SCHEMA_VERSION {
         return Ok(());
     }
     let mut statement = connection.prepare(

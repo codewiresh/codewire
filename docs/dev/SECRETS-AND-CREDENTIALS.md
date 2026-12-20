@@ -2240,7 +2240,7 @@ restart or manual revision re-bind:
   the advanced revision, reports the same `Applied to …` reach counts in
   `cw credentials --local --profile NAME set|unset`, and records an
   `access_profile_updated` audit line (profile, revision, slot before/after
-  credential IDs, and reach counts; never a value) in `logs/brokers.log` (#6736,
+  credential IDs, and reach counts; never a value) in `logs.noindex/brokers.log` (#6736,
   #6339).
 - **Plain secret edits.** Adding, updating, renaming, or deleting plain
   organization, project, or user secrets takes effect on the next managed
@@ -5644,21 +5644,19 @@ the host never parses the state. Three things differ from Linux:
   store and each VM's `checkpoints/` carry Time Machine's exclusion; that is
   what keeps their contents off a backup disk. Spotlight reads no saved state:
   no importer handles `state.vzsave`, and its never-index marker is ignored
-  on macOS 27, so none is written. A store in a folder Spotlight indexes may
-  have its file names and sizes indexed; the default store, under the hidden
-  `~/.codewire`, was not indexed when tried. Spotlight types a disk image by
-  its `.raw` extension as camera RAW, so in an indexed folder its image
-  importer parses guest-written bytes on the host: every local VM's disks,
-  not only a checkpoint's (#5830). So `cw` warns at local VM setup, create
-  and start when the state root is not in a dot folder or a `.noindex`
-  folder (#5831). Measured on macOS 27.2.1 with a token file one folder
-  below each: `mdfind` found none under a dot folder or a `.noindex` folder,
-  on Spotlight's own indexing or after `mdimport`, and found the one under a
-  plain folder in the home folder both ways. A disk image attached
-  `nobrowse` had indexing off, so that run shows nothing about external
-  volumes. Time Machine excludes the whole `vms/` tree (#5900), as it excludes
-  `checkpoints/` and the snapshot store (an older root from before #5900 gets
-  the exclusion on its next start). A
+  on macOS 27, so none is written. Every guest-written file (VM disks, console
+  logs, checkpoints, the snapshot store and the OCI layout) lives under
+  `engine.noindex/`, and host diagnostic logs live under `logs.noindex/` (and
+  `logs.noindex/` under the credential root for `brokers.log`), which Spotlight
+  skips even when the state root or `CW_MESH_DATA_DIR` sits in a visible folder
+  (#5830). Top-level files in the state root are `.db`, `.lock` or `.json`, none
+  of which has a Spotlight importer. Measured on macOS 27.2.1 with `.raw` disks
+  and token files under `engine.noindex/vms/sub/`: `mdfind` found none on
+  Spotlight's own indexing or after `mdimport`, whereas a plain folder in the
+  home folder was indexed both ways. Time Machine excludes the whole
+  `engine.noindex/vms/` tree (#5900), as it excludes `checkpoints/` and the
+  snapshot store (an existing root gets the exclusion on its next start,
+  including after migrating `engine/` to `engine.noindex/`). A
   capture is refused when the local VM state root is inside a folder a sync service copies (iCloud Drive,
   `~/Library/CloudStorage`), and warned about under `~/Desktop` or
   `~/Documents`, which iCloud may sync.

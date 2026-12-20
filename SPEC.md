@@ -1139,13 +1139,22 @@ Hypervisor API socket, and discovering `kwblk` disks (`/dev/wd[a-z]`) by their
 One supervisor process per user (`cw __native-supervisor`) owns local VM
 lifecycle, state and host ports. Its state is one SQLite database,
 `supervisor.db`, in the state root (`~/.codewire/native-v1` by default,
-`CODEWIRE_NATIVE_STATE_ROOT` overrides it). On macOS, `cw setup --local`,
-`cw create --local` and `cw --local start` warn on stderr when no folder in the
-state root's path is one Spotlight skips, a dot folder or one whose name ends
-in `.noindex`: Spotlight indexes other folders, and its image importer reads
-the VMs' `.raw` disk images there (#5831, until #5830 renames them). The
-warning suggests a `.noindex` folder. `~/Library` is not skipped. Time Machine
-skips the state root's `vms/` tree, marked when it is created and on an
+`CODEWIRE_NATIVE_STATE_ROOT` overrides it). Every guest-written file (VM disks,
+console logs, checkpoints, the snapshot store, trash, setup logs and the OCI
+layout) lives under `engine.noindex/`, and host diagnostic logs live under
+`logs.noindex/`; the local credential authority keeps its broker log under
+`logs.noindex/` in its own root (`~/.codewire/credentials-v1` by default). On
+macOS, Spotlight skips `.noindex` directories, so neither VM `.raw` disk images
+nor logs are read by Spotlight importers even when the state root or
+`CW_MESH_DATA_DIR` sits in a visible folder; top-level files in the state root
+are `.db`, `.lock` or `.json`, none of which has a Spotlight importer (#5830).
+An existing state root with `engine/` and `logs/` is migrated in place at
+supervisor start under the supervisor lock only while no VMM or runner process
+for that root is alive, moving `engine/` then `logs/` before updating
+`owned_objects` and advancing the store schema to 14; a conflicting pair where
+both names exist is refused, and downgrading to a schema-13 supervisor is
+refused. Time Machine
+skips the state root's `engine.noindex/vms/` tree, marked when it is created and on an
 existing root at the supervisor's next start (#5900), as it already skips
 each VM's `checkpoints/` and the snapshot store (#4654). So a
 local VM's disks are not backed up; work kept in Git or in folders shared from

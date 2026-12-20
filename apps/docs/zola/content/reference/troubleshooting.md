@@ -1,7 +1,7 @@
 ---
 title: Troubleshooting
 description: Diagnose and recover cloud sandboxes and local VMs with cw info, cw doctor, cw logs, and cw daemon repair.
-updated: 2026-12-05
+updated: 2026-12-20
 weight: 6
 aliases: ["/guides/troubleshoot-local-vms", "/reference/troubleshooting-hosted"]
 ---
@@ -44,7 +44,7 @@ cw daemon repair ENV         # reconcile daemon without recreating the environme
 | Secret Service unreachable | Start/unlock GNOME Keyring or KWallet (and a D-Bus session bus on headless Linux). |
 | `create_registry_platform` (macOS) | Image lacks `linux/arm64`; pass another `--image`. |
 | `create_guest_docker_tooling_missing` | Image lacks Docker tooling; pass `--no-docker`. |
-| `create_guest_workspace_failed` | `install_command` or `startup_script` exited non-zero; inspect the last 64 KiB locally with `cw logs ENV --setup` (stored mode `0600` under `~/.codewire/native-v1/engine/setup-logs/`). |
+| `create_guest_workspace_failed` | `install_command` or `startup_script` exited non-zero; inspect the last 64 KiB locally with `cw logs ENV --setup` (stored mode `0600` under `~/.codewire/native-v1/engine.noindex/setup-logs/`). |
 | `start_direct_share_changed` | Mounted host folder moved/deleted while stopped; move it back or recreate with `cw rm --local NAME`. |
 
 Failed local creates leave no VM behind (downloaded image layers stay cached for retries; inspect leftovers with `cw doctor local`).

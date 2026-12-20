@@ -1292,9 +1292,9 @@ if [ "$event_selected" = false ]; then
         recognized=true
         ;;
       scripts/checks/repo_policy/licensing.py|scripts/checks/repo_policy/public_addresses.py|scripts/checks/repo_policy/private_hosts.py|\
-      scripts/checks/repo_policy/live_state.py)
-        # The package inventory, the public address and private host guards and the live-state
-        # polling guard run only in
+      scripts/checks/repo_policy/live_state.py|scripts/checks/repo_policy/os-splits.toml)
+        # The package inventory, the public address and private host guards,
+        # the live-state polling guard and the os-splits ledger run only in
         # policy-core; they do not execute contracts, deployments, releases,
         # or runtime security.
         select_token policy

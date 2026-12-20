@@ -31,7 +31,9 @@ use uuid::Uuid;
 use crate::host::path::{PathError, PrivateRoot, current_uid};
 
 /// The directory under the native state root that holds every log.
-pub(crate) const LOG_DIRECTORY: &str = "logs";
+pub const LOG_DIRECTORY: &str = "logs.noindex";
+/// The pre-#5830 log directory name migrated to [`LOG_DIRECTORY`] at schema 14.
+pub(crate) const LEGACY_LOG_DIRECTORY: &str = "logs";
 /// The supervisor's log.
 pub(crate) const SUPERVISOR_LOG: &str = "supervisor.log";
 /// The size at which a log stops growing until its next rotation.
@@ -68,8 +70,18 @@ pub(crate) enum LogField<'a> {
 /// moving earlier content past [`ROTATE_AT_BYTES`] to `<name>.1`, the only
 /// older file. The file appends.
 pub(crate) fn open_child_log(root: &PrivateRoot, name: &str) -> Result<File, DiagnosticLogError> {
-    let directory = Path::new(LOG_DIRECTORY);
-    root.ensure_dir(directory, 0o700)?;
+    open_child_log_in(root, Path::new(LOG_DIRECTORY), true, name)
+}
+
+fn open_child_log_in(
+    root: &PrivateRoot,
+    directory: &Path,
+    create_dir: bool,
+    name: &str,
+) -> Result<File, DiagnosticLogError> {
+    if create_dir {
+        root.ensure_dir(directory, 0o700)?;
+    }
     let logs = root.open_private_directory(directory, 0o700)?;
     let mut current = logs
         .create_regular(Path::new(name), 0o600, false)?
@@ -94,6 +106,27 @@ pub(crate) fn open_child_log(root: &PrivateRoot, name: &str) -> Result<File, Dia
 /// opened safely. A log never decides whether the child starts.
 pub(crate) fn child_stdio(root: &PrivateRoot, name: &str) -> (Stdio, Stdio) {
     match open_child_log(root, name).and_then(|stderr| Ok((stderr.try_clone()?, stderr))) {
+        Ok((stdout, stderr)) => (stdout.into(), stderr.into()),
+        Err(_) => (Stdio::null(), Stdio::null()),
+    }
+}
+
+/// Stdio for a newly spawned supervisor. If the state root still has a
+/// pre-#5830 `logs/` directory and no `logs.noindex/`, open the log inside
+/// `logs/` without creating `logs.noindex/` prematurely; once the supervisor
+/// acquires its lock and renames `logs/` to `logs.noindex/`, the inherited
+/// descriptor follows the moved inode seamlessly.
+pub(crate) fn supervisor_child_stdio(root: &PrivateRoot) -> (Stdio, Stdio) {
+    let legacy_exists = std::fs::symlink_metadata(root.path().join(LEGACY_LOG_DIRECTORY)).is_ok();
+    let current_exists = std::fs::symlink_metadata(root.path().join(LOG_DIRECTORY)).is_ok();
+    let opened = match (legacy_exists, current_exists) {
+        (true, false) => {
+            open_child_log_in(root, Path::new(LEGACY_LOG_DIRECTORY), false, SUPERVISOR_LOG)
+        }
+        (true, true) => return (Stdio::null(), Stdio::null()),
+        (false, _) => open_child_log(root, SUPERVISOR_LOG),
+    };
+    match opened.and_then(|stderr| Ok((stderr.try_clone()?, stderr))) {
         Ok((stdout, stderr)) => (stdout.into(), stderr.into()),
         Err(_) => (Stdio::null(), Stdio::null()),
     }

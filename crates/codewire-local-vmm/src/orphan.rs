@@ -57,18 +57,23 @@ fn inventory_runtime_artifacts(
     orphans: &mut Vec<OrphanEntry>,
 ) {
     orphans.extend(
-        runtime_artifact_diagnostics(&runtime_root.path().join("engine"), retained)
-            .into_iter()
-            .map(|diagnostic| OrphanEntry {
-                reclaimable_bytes: if diagnostic.reclaimable {
-                    allocated_bytes(&diagnostic.path).unwrap_or(0)
-                } else {
-                    0
-                },
-                kind: diagnostic.kind,
-                path: diagnostic.path,
-                reason: diagnostic.reason,
-            }),
+        runtime_artifact_diagnostics(
+            &runtime_root
+                .path()
+                .join(crate::engine_root::ENGINE_DIRECTORY),
+            retained,
+        )
+        .into_iter()
+        .map(|diagnostic| OrphanEntry {
+            reclaimable_bytes: if diagnostic.reclaimable {
+                allocated_bytes(&diagnostic.path).unwrap_or(0)
+            } else {
+                0
+            },
+            kind: diagnostic.kind,
+            path: diagnostic.path,
+            reason: diagnostic.reason,
+        }),
     );
 }
 
@@ -77,7 +82,10 @@ fn inventory_content(
     retained: &BTreeMap<String, u64>,
     orphans: &mut Vec<OrphanEntry>,
 ) {
-    let content = runtime_root.path().join("engine/content");
+    let content = runtime_root
+        .path()
+        .join(crate::engine_root::ENGINE_DIRECTORY)
+        .join("content");
     let blobs = content.join("blobs");
     let Ok(content_metadata) = fs::symlink_metadata(&content) else {
         return;
@@ -214,7 +222,10 @@ fn inventory_vms(
     environments: &BTreeMap<Uuid, u64>,
     orphans: &mut Vec<OrphanEntry>,
 ) {
-    let path = runtime_root.path().join("engine/vms");
+    let path = runtime_root
+        .path()
+        .join(crate::engine_root::ENGINE_DIRECTORY)
+        .join("vms");
     let mut found = BTreeSet::new();
     let Ok(entries) = fs::read_dir(&path) else {
         for id in environments.keys() {
@@ -292,7 +303,10 @@ fn inventory_trash(
     known: &BTreeSet<String>,
     orphans: &mut Vec<OrphanEntry>,
 ) {
-    let path = runtime_root.path().join("engine/trash");
+    let path = runtime_root
+        .path()
+        .join(crate::engine_root::ENGINE_DIRECTORY)
+        .join("trash");
     let Ok(entries) = fs::read_dir(path) else {
         return;
     };
@@ -426,9 +440,15 @@ mod tests {
         let root = parent.path().join("runtime");
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        for path in ["engine", "engine/vms", "engine/trash", "runners"] {
-            fs::create_dir(root.join(path)).unwrap();
-            fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = crate::engine_root::ENGINE_DIRECTORY;
+        for path in [
+            engine.to_owned(),
+            format!("{engine}/vms"),
+            format!("{engine}/trash"),
+            "runners".to_owned(),
+        ] {
+            fs::create_dir(root.join(&path)).unwrap();
+            fs::set_permissions(root.join(&path), fs::Permissions::from_mode(0o700)).unwrap();
         }
         let root = PrivateRoot::open(&root).unwrap();
         (parent, root)
@@ -439,15 +459,16 @@ mod tests {
         let (_parent, root) = runtime_root();
         let expected_id = Uuid::new_v4();
         let unknown_id = Uuid::new_v4();
-        let unknown = root.path().join("engine/vms").join(unknown_id.to_string());
+        let engine = root.path().join(crate::engine_root::ENGINE_DIRECTORY);
+        let unknown = engine.join("vms").join(unknown_id.to_string());
         fs::create_dir(&unknown).unwrap();
         fs::set_permissions(&unknown, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(unknown.join("data"), b"orphan").unwrap();
         let trash_name = format!("delete-{}-{}", Uuid::new_v4(), Uuid::new_v4());
-        let trash = root.path().join("engine/trash").join(&trash_name);
+        let trash = engine.join("trash").join(&trash_name);
         fs::create_dir(&trash).unwrap();
         fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
-        let snapshot_trash = root.path().join("engine/trash").join(format!(
+        let snapshot_trash = engine.join("trash").join(format!(
             "snapshot-delete-{}-{}",
             Uuid::new_v4(),
             Uuid::new_v4()
@@ -480,13 +501,16 @@ mod tests {
         assert!(unknown.join("data").exists());
         assert!(trash.exists());
         assert!(snapshot_trash.exists());
-        assert!(!root.path().join("engine/runtime-artifacts").exists());
+        assert!(!engine.join("runtime-artifacts").exists());
     }
 
     #[test]
     fn inventory_reports_only_unreferenced_or_unsafe_content_objects() {
         let (_parent, root) = runtime_root();
-        let content = root.path().join("engine/content");
+        let content = root
+            .path()
+            .join(crate::engine_root::ENGINE_DIRECTORY)
+            .join("content");
         let blobs = content.join("blobs");
         for path in [&content, &blobs] {
             fs::create_dir(path).unwrap();
@@ -554,7 +578,10 @@ mod tests {
     #[test]
     fn inventory_reports_runtime_artifacts_without_overstating_reclaimability() {
         let (_parent, root) = runtime_root();
-        let store = root.path().join("engine/runtime-artifacts");
+        let store = root
+            .path()
+            .join(crate::engine_root::ENGINE_DIRECTORY)
+            .join("runtime-artifacts");
         let blobs = store.join("blobs");
         let generations = store.join("generations");
         for path in [&store, &blobs, &generations] {

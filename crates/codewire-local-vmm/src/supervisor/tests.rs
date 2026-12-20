@@ -608,7 +608,8 @@ pub(super) fn test_supervisor_core(
     fs::create_dir(&root_path).unwrap();
     fs::set_permissions(&root_path, fs::Permissions::from_mode(0o700)).unwrap();
     let root = PrivateRoot::open(&root_path).unwrap();
-    root.ensure_dir(Path::new("engine"), 0o700).unwrap();
+    root.ensure_dir(Path::new(crate::engine_root::ENGINE_DIRECTORY), 0o700)
+        .unwrap();
     prepare_runner_socket_dir(root.path()).unwrap();
     let lock = SupervisorLock::acquire(&root).unwrap();
     let (store, _) = SupervisorStore::open(&root).unwrap();
@@ -1532,7 +1533,8 @@ fn test_supervisor_core_after_host_reboot(
     fs::create_dir(&root_path).unwrap();
     fs::set_permissions(&root_path, fs::Permissions::from_mode(0o700)).unwrap();
     let root = PrivateRoot::open(&root_path).unwrap();
-    root.ensure_dir(Path::new("engine"), 0o700).unwrap();
+    root.ensure_dir(Path::new(crate::engine_root::ENGINE_DIRECTORY), 0o700)
+        .unwrap();
     prepare_runner_socket_dir(root.path()).unwrap();
     let (store, _) = SupervisorStore::open_for_boot(&root, "boot-before").unwrap();
     let environment_id = environment.id;
@@ -5641,11 +5643,12 @@ async fn staging_boundary_collects_only_unreferenced_root_and_content_storage() 
     fs::create_dir(&root_path).unwrap();
     fs::set_permissions(&root_path, fs::Permissions::from_mode(0o700)).unwrap();
     let root = PrivateRoot::open(&root_path).unwrap();
-    root.ensure_dir(Path::new("engine"), 0o700).unwrap();
+    root.ensure_dir(Path::new(crate::engine_root::ENGINE_DIRECTORY), 0o700)
+        .unwrap();
     prepare_runner_socket_dir(root.path()).unwrap();
     let lock = SupervisorLock::acquire(&root).unwrap();
     let (store, _) = SupervisorStore::open(&root).unwrap();
-    let engine = PrivateRoot::open(&root_path.join("engine")).unwrap();
+    let engine = PrivateRoot::open(&root_path.join(crate::engine_root::ENGINE_DIRECTORY)).unwrap();
     let (active_artifact, active_kernel) =
         install_test_artifact_generation(&engine, b"current-kernel");
     let (stale_artifact, stale_kernel) = install_test_artifact_generation(&engine, b"stale-kernel");

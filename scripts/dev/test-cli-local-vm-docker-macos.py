@@ -112,7 +112,7 @@ class DockerJourney(local_vm.LocalVmJourney):
         return self.call("run", "--in", local_vm.NAME, "--no-tty", "--", "sh", "-c", script, ok=ok, timeout=timeout)
 
     def docker_disk(self):
-        disks = list((self.home / ".codewire/native-v1/engine/vms" / self.environment_id).rglob("docker.raw"))
+        disks = list((self.home / ".codewire/native-v1/engine.noindex/vms" / self.environment_id).rglob("docker.raw"))
         assert len(disks) == 1, disks
         return disks[0]
 

@@ -387,7 +387,7 @@ impl Lifecycle {
 
     /// Which start the lifecycle recorded for each spawned child, in order.
     fn spawned_as(&self) -> Vec<String> {
-        let log = std::fs::read_to_string(self.directory.path().join("logs/brokers.log"))
+        let log = std::fs::read_to_string(self.directory.path().join("logs.noindex/brokers.log"))
             .unwrap_or_default();
         log.lines()
             .filter(|line| line.contains(" event=broker_spawned "))
@@ -401,7 +401,7 @@ impl Lifecycle {
 
     /// What the lifecycle recorded each ready child left unresolved, in order.
     fn ready_unresolved(&self) -> Vec<String> {
-        let log = std::fs::read_to_string(self.directory.path().join("logs/brokers.log"))
+        let log = std::fs::read_to_string(self.directory.path().join("logs.noindex/brokers.log"))
             .unwrap_or_default();
         log.lines()
             .filter(|line| line.contains(" event=broker_ready "))
@@ -415,7 +415,8 @@ impl Lifecycle {
 
     /// The reason the lifecycle recorded for ending the child `pid`.
     fn end_reason(&self, pid: u32) -> Option<String> {
-        let log = std::fs::read_to_string(self.directory.path().join("logs/brokers.log")).ok()?;
+        let log =
+            std::fs::read_to_string(self.directory.path().join("logs.noindex/brokers.log")).ok()?;
         let pid = format!(" pid={pid} ");
         log.lines()
             .filter(|line| line.contains(" event=broker_ended ") && line.contains(&pid))
@@ -665,7 +666,7 @@ async fn a_broker_that_ended_at_its_first_step_is_recorded_with_its_exit_and_its
         ..Arc::into_inner(RenewalSpawner::new(BTreeSet::new())).unwrap()
     });
     let lifecycle = Lifecycle::start(Arc::clone(&spawner));
-    let log = lifecycle.directory.path().join("logs/brokers.log");
+    let log = lifecycle.directory.path().join("logs.noindex/brokers.log");
     let not_ready = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let lines = std::fs::read_to_string(&log).unwrap_or_default();

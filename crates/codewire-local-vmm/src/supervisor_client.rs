@@ -1421,7 +1421,7 @@ fn operation_error_hint(error_code: &str) -> &'static str {
         }
         "create_guest_workspace_failed" => " (the workspace could not start inside the VM)",
         "create_credential_broker_unavailable" | "start_credential_broker_unavailable" => {
-            " (the VM's credentials could not be served: its credential broker never connected; the broker log, logs/brokers.log in your local credential state, says why)"
+            " (the VM's credentials could not be served: its credential broker never connected; the broker log, logs.noindex/brokers.log in your local credential state, says why)"
         }
         "create_nested_repository_tracked" => {
             " (a repository's destination is a path that the repository it sits inside tracks, or lies under one of that repository's files; choose a destination the outer repository does not track)"
@@ -1454,7 +1454,7 @@ fn operation_error_hint(error_code: &str) -> &'static str {
             " (this VM checkpoint was taken with agent interception on and cannot be restored without it; start or recreate the environment instead)"
         }
         "create_state_disk_not_cleared" | "start_state_disk_not_cleared" => {
-            " (this VM's state disk may still hold a sign-in from a boot without agent interception, and clearing it failed at the step logs/supervisor.log in the local VM state root names; start it again, or sign the provider out and pass --start-with-uncleared-disk once, which a platform profile refuses, or recreate it)"
+            " (this VM's state disk may still hold a sign-in from a boot without agent interception, and clearing it failed at the step logs.noindex/supervisor.log in the local VM state root names; start it again, or sign the provider out and pass --start-with-uncleared-disk once, which a platform profile refuses, or recreate it)"
         }
         "create_checkpoint_disk_uncleared" | "start_checkpoint_disk_uncleared" => {
             " (this VM checkpoint may hold an earlier sign-in on its disk, which a restore can't clear; sign the provider out and pass --start-with-uncleared-disk once, which a platform profile refuses, or remove it with `cw checkpoint rm`)"

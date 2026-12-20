@@ -19,7 +19,7 @@ Updated 2026-12-18.
 | `mac-vm-intercept` | boots observed on #4916 on #5124 (268f2709e), 5 of 5; serving partly observed on a scratch merge with the placeholder seed (245992e87); a platform profile observed on #6279 (75ef753cf3) | not yet observed |
 | `mac-vm-refresh` | a real Claude sign-in observed on a development build of #5957 (6636e3589f), and a synthetic one | not yet observed (#5539) |
 | `local-vm-git-mounted` | not yet observed ([local-vm-git.md](local-vm-git.md), #5478) | not yet observed |
-| `mac-vm-indexed-root` | the warning observed on a development build of #5831 (84a45bb16); a completed create not yet observed | not yet observed |
+| `mac-vm-indexed-root` | not yet observed (#5830: `.noindex` migration and Spotlight exclusion replacing the #5831 warning) | not yet observed |
 | `mac-vm-backup-excluded` | observed on a development build of #5900 (84a45bb16), a new root and an older one | not yet observed |
 | `mac-vm-image-disk` | observed on a development build of #6825 (first build, warm reuse, isolation, retention, prune, missing disk, v0.4.43 compat; mid-build kill not yet observed) | not yet observed |
 | `mac-vm-systemd` | observed on v0.4.80 (`212e0a8e0b`, #6880: `systemd` PID 1, system + user managers, masked units, guest Docker, SSH + HTTP credential forwarding, `stop`/`start`, `alpine:3.20` custom `--image` fallback) | not yet observed |
@@ -415,43 +415,35 @@ Issues: #5537, #5539. The rule is in
   after `cw --local start` found Claude's and Codex's login files, and
   `claude -p` never said `Not logged in`.
 
-## 7. `mac-vm-indexed-root`: a state root Spotlight may index is warned about
+## 7. `mac-vm-indexed-root`: local VM disks and logs stay out of Spotlight in a visible root
 
-Issues: #5831, #5830.
+Issues: #5830, #5831.
 
-- **Entry points:** `cw setup --local`, `cw create --local` and
-  `cw --local start`.
-- **States to exercise:** the default state root under `~/.codewire`; a
-  visible one set with `CODEWIRE_NATIVE_STATE_ROOT`, such as
-  `~/cw-visible/native-v1`; and one under a `.noindex` folder, such as
-  `~/vms.noindex/native-v1`.
-- **Driving it:** set the override in the walk's throwaway `HOME`, then run
-  each entry point once with it and once without.
-- **Proof:** with the visible root, each command prints one warning on
-  stderr naming the root: Spotlight may index that folder, and its image
-  importer reads the VM's disks there, so keep the state root in a folder
-  whose name ends in `.noindex`, or in a dot folder such as the default
-  `~/.codewire`. The command still completes, and with `--output json` its
-  stdout is still only the JSON. With the default root and the `.noindex` root, no
-  warning is printed. A dot folder or a `.noindex` folder anywhere in the
-  path counts.
-- **Gotchas:** the warning goes by the path alone; it does not ask
-  Spotlight. `~/Library` is not a folder Spotlight skips. The rule was
-  measured with `mdfind` on macOS 27.2.1
-  ([SECRETS-AND-CREDENTIALS.md](../dev/SECRETS-AND-CREDENTIALS.md)); external
-  volumes were not. It goes away once #5830 gives the disks an
-  extension no importer claims.
+- **Entry points:** `cw setup --local`, `cw create --local`, `cw --local start`,
+  `cw snapshot`, and checkpoint restore.
+- **States to exercise:** a fresh visible state root set with
+  `CODEWIRE_NATIVE_STATE_ROOT` (such as `~/cw-visible/native-v1`) and visible
+  `CW_MESH_DATA_DIR`; an existing pre-#5830 root with `engine/`, `logs/`,
+  `credentials-v1/logs/`, a stopped VM, a disk snapshot, and a VM checkpoint.
+- **Driving it:**
+  1. Start the new `cw` against the pre-#5830 root while no VM or runner is
+     running.
+  2. Start the migrated VM, fork the snapshot, and restore the checkpoint.
+  3. Run `mdfind -name` and `mdimport` against the visible state root and
+     `credentials-v1`, and verify `tmutil isexcluded` on `engine.noindex/vms`.
+  4. Try opening the migrated root with the previous (schema-13) `cw`.
+- **Proof:**
+  - `engine/` is moved to `engine.noindex/`, `logs/` to `logs.noindex/`, and
+    `credentials-v1/logs/` to `credentials-v1/logs.noindex/`.
+  - No Spotlight warning is printed on stderr even in a visible folder.
+  - The VM starts, the snapshot forks, and the Mac checkpoint restores without
+    re-sealing `vz.json`.
+  - `mdfind` finds no `.raw` disks or `.log` files under `engine.noindex/` or
+    `logs.noindex/`, and `tmutil isexcluded` still reports `[Excluded]` for
+    `engine.noindex/vms`.
+  - The previous `cw` refuses the migrated schema-14 root.
 - **Observed:**
-  - macOS 27.2.1, a development `cw` at 84a45bb16 with no runtime installed,
-    2026-11-22: `cw create --local --yes --output json` against four state
-    roots. A visible root under a new folder in the home folder, and an older
-    visible root, each printed the warning once on stderr, naming the root.
-    The default root under the walk `HOME`'s `.codewire` and a root under
-    `x.noindex` printed none. Each create then stopped on the scratch
-    project's missing Git remote (`invalid repositories.source`), with
-    nothing on stdout.
-  - A create that completes, its JSON on stdout, and `cw setup --local` and
-    `cw --local start` with a visible root: not yet observed.
+  - Not yet observed on macOS 27 or macOS 26.
 
 ## 8. `mac-vm-backup-excluded`: a local VM's disks stay out of Time Machine
 

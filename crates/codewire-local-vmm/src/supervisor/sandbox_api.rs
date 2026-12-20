@@ -497,7 +497,7 @@ fn supervisor_vm_sandbox_api_dirs(
     supervisor_root: &Path,
     environment_id: Uuid,
 ) -> Option<(PathBuf, PathBuf)> {
-    let engine_root = supervisor_root.join("engine");
+    let engine_root = supervisor_root.join(crate::engine_root::ENGINE_DIRECTORY);
     let sockets = crate::socket_dir::prepare(&engine_root).ok()?;
     let vm_name = environment_id.to_string();
     let vm_sockets_dir =
@@ -1614,7 +1614,7 @@ mod tests {
         let parent = tempfile::tempdir().expect("tempdir");
         std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let supervisor_root = parent.path().join("native-state");
-        let engine_root = supervisor_root.join("engine");
+        let engine_root = supervisor_root.join(crate::engine_root::ENGINE_DIRECTORY);
         std::fs::create_dir_all(&engine_root).unwrap();
         std::fs::set_permissions(&supervisor_root, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&engine_root, std::fs::Permissions::from_mode(0o700)).unwrap();

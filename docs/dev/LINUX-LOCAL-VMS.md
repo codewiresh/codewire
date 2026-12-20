@@ -692,8 +692,8 @@ a VM that this cw starts its credentials.
   only that the store is still the previous cw's and switches once no local
   VM runs, and it offers nothing.
 - **What the logs say.** A start that fails says why in two places, the
-  runner's log (`logs/runner-ID.log` under the local VM state) and the
-  credential service's broker log (`logs/brokers.log` under the credential
+  runner's log (`logs.noindex/runner-ID.log` under the local VM state) and the
+  credential service's broker log (`logs.noindex/brokers.log` under the credential
   state):
   - **The helper that ended.** When a helper process of the VM ended during
     the start, the runner's `vm_start_failed` line carries `helper_exit=`:
@@ -747,7 +747,7 @@ a VM that this cw starts its credentials.
     says `kind=runner.no_protocol`. The log replaces every space and `=`
     of that word with `_`, as it does in any value.
   - **After a failed create.** The VM is removed, and the runner's log of
-    the failed start is kept as `logs/runner-failed-create-NAME.log`, moved
+    the failed start is kept as `logs.noindex/runner-failed-create-NAME.log`, moved
     there by a rename. The next failed create of that name replaces it, and
     a create of that name that succeeds removes it, so a retry or a second
     create running beside it loses nothing.

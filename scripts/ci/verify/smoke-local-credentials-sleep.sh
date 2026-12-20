@@ -58,10 +58,10 @@ cleanup() {
   if [[ "$status" -ne 0 && -f "$LOG" ]]; then
     {
       echo "=== brokers.log (tail) ==="
-      tail -n 40 "$SMOKE_HOME/.codewire/credentials-v1/logs/brokers.log" 2>/dev/null || true
+      tail -n 40 "$SMOKE_HOME/.codewire/credentials-v1/logs.noindex/brokers.log" 2>/dev/null || true
       echo "=== supervisor.log (tail) ==="
-      tail -n 40 "$SMOKE_HOME/.codewire/native-v1/logs/supervisor.log" 2>/dev/null || true
-      for rlog in "$SMOKE_HOME/.codewire/native-v1/logs"/runner-*.log; do
+      tail -n 40 "$SMOKE_HOME/.codewire/native-v1/logs.noindex/supervisor.log" 2>/dev/null || true
+      for rlog in "$SMOKE_HOME/.codewire/native-v1/logs.noindex"/runner-*.log; do
         [[ -f "$rlog" ]] || continue
         echo "=== $(basename "$rlog") (tail) ==="
         tail -n 40 "$rlog" 2>/dev/null || true
@@ -242,7 +242,7 @@ step_cw hibernate hibernate --local "$VM1"
 [[ "$(vm_effective_state "$VM1")" == hibernated ]] ||
   step_fail hibernate "VM $VM1 is not hibernated (state=$(vm_effective_state "$VM1"))"
 
-VM_DIR="$SMOKE_HOME/.codewire/native-v1/engine/vms/$VM1_ID"
+VM_DIR="$SMOKE_HOME/.codewire/native-v1/engine.noindex/vms/$VM1_ID"
 HIB_DIR="$VM_DIR/hibernate"
 CKPT_DIR="$VM_DIR/checkpoints/in"
 [[ -d "$HIB_DIR" ]] || step_fail hibernate "hibernate directory missing: $HIB_DIR"

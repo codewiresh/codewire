@@ -10,19 +10,19 @@ require_boot_intercepts() {
   # were there before; the runner's log starts again at each boot, so a
   # pairing in it is this boot's.
   local label="$1" decisions decision paired=0 front_doors
-  jq -e '.intercept == true' "$STATE_ROOT/engine/vms/$ENVIRONMENT_ID/state.json" >/dev/null ||
+  jq -e '.intercept == true' "$STATE_ROOT/engine.noindex/vms/$ENVIRONMENT_ID/state.json" >/dev/null ||
     die "$label: the VM's recorded state does not say it intercepts"
-  decisions="$(grep -Ec ' event=egress_intercept( |$)' "$STATE_ROOT/logs/supervisor.log" || true)"
+  decisions="$(grep -Ec ' event=egress_intercept( |$)' "$STATE_ROOT/logs.noindex/supervisor.log" || true)"
   [[ "$decisions" -gt "$INTERCEPT_DECISIONS_SEEN" ]] ||
     die "$label: the supervisor logged no interception decision for this boot"
   INTERCEPT_DECISIONS_SEEN="$decisions"
-  decision="$(grep -E ' event=egress_intercept( |$)' "$STATE_ROOT/logs/supervisor.log" | tail -n 1)"
+  decision="$(grep -E ' event=egress_intercept( |$)' "$STATE_ROOT/logs.noindex/supervisor.log" | tail -n 1)"
   [[ -n "$decision" && "$decision" != *' skipped='* ]] ||
     die "$label: the supervisor did not turn interception on for this boot: ${decision:-no decision logged}"
   # Up to a minute, for a loaded host; a boot that paired does not wait.
   for _attempt in {1..300}; do
     paired="$(grep -Ec ' event=front_door_pairing( .*)? outcome=paired( |$)' \
-      "$STATE_ROOT/logs/runner-$ENVIRONMENT_ID.log" || true)"
+      "$STATE_ROOT/logs.noindex/runner-$ENVIRONMENT_ID.log" || true)"
     [[ "$paired" -ge 1 ]] && break
     sleep 0.2
   done

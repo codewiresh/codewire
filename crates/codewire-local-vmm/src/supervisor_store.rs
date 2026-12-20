@@ -41,8 +41,12 @@ use crate::workspace_generation::WorkspaceGenerationRecord;
 use crate::workspace_plan::WorkspacePlan;
 
 mod host_credential_bridge;
+mod noindex_migration;
 mod retained_images;
 mod schema;
+use self::noindex_migration::{
+    check_no_legacy_conflicts, migrate_directories_with_checkpoint, rewrite_owned_object_prefixes,
+};
 use self::schema::*;
 
 pub(crate) const DATABASE_FILE: &str = "supervisor.db";
@@ -52,7 +56,8 @@ const HOST_REBOOT_WORKSPACE_TRANSITIONS_KEY: &str = "host_reboot_workspace_trans
 const DATABASE_APPLICATION_ID: i64 = 0x4357_564d; // "CWVM"
 const LEGACY_DATABASE_SCHEMA_VERSION: i64 = 11;
 const RUNTIME_BINDING_SCHEMA_VERSION: i64 = 12;
-const DATABASE_SCHEMA_VERSION: i64 = 13;
+const LABELS_SCHEMA_VERSION: i64 = 13;
+const DATABASE_SCHEMA_VERSION: i64 = 14;
 const LINUX_PLATFORM: &str = "linux-v1";
 const RUNTIME_BINDING_COLUMN_SQL: &str = "cw_runtime_binding_json BLOB NULL";
 const MAXIMUM_RUNTIME_BINDING_BYTES: usize = 512;
@@ -271,8 +276,14 @@ impl SupervisorStore {
         let (connection, initialize) = open_database(root)?;
         configure_connection(&connection)?;
         if initialize {
+            check_no_legacy_conflicts(root)?;
             initialize_schema(&connection)?;
         } else {
+            let version = readable_schema_version(&connection)?;
+            if version < DATABASE_SCHEMA_VERSION {
+                let state = load_state(&connection)?;
+                migrate_directories_with_checkpoint(root, &state, |_| Ok(()))?;
+            }
             upgrade_schema(&connection)?;
         }
         validate_database(&connection)?;
@@ -1261,7 +1272,11 @@ fn write_state(
             "DELETE FROM owned_objects WHERE environment_id = ?1",
             [environment.id.to_string()],
         )?;
-        let vm = format!("engine/vms/{}", environment.id);
+        let vm = format!(
+            "{}/vms/{}",
+            crate::engine_root::ENGINE_DIRECTORY,
+            environment.id
+        );
         for (kind, relative_path, identity_json) in [
             ("vm_tree", vm.clone(), None::<Vec<u8>>),
             ("state_disk", format!("{vm}/disks/state.raw"), None),
@@ -1294,7 +1309,11 @@ fn write_state(
             StoredEnvironmentState::Starting | StoredEnvironmentState::Error
         ) && environment.generation == 0
         {
-            let relative_path = format!("engine/provision-{}", environment.id);
+            let relative_path = format!(
+                "{}/provision-{}",
+                crate::engine_root::ENGINE_DIRECTORY,
+                environment.id
+            );
             transaction.execute(
                 "INSERT INTO owned_objects(
                    environment_id, kind, relative_path, identity_json, lifecycle
@@ -1911,6 +1930,25 @@ mod tests {
             skill_snapshot: None,
             image_disk: None,
         }
+    }
+
+    pub(super) fn tests_support_environment(
+        id: Uuid,
+        runner_process: Option<ProcessIdentity>,
+    ) -> EnvironmentRecord {
+        let mut env = environment(
+            StoredEnvironmentState::Stopped,
+            runner_process.as_ref().map(|_| "boot-a"),
+        );
+        env.id = id;
+        if let (Some(runner), Some(process)) = (&mut env.runner, runner_process) {
+            runner.process = process;
+        }
+        env
+    }
+
+    pub(super) fn tests_support_state(environment: EnvironmentRecord) -> SupervisorState {
+        state(environment)
     }
 
     fn environment(
@@ -3301,7 +3339,7 @@ mod tests {
             object,
             (
                 "docker_disk".to_owned(),
-                format!("engine/vms/{environment_id}/disks/docker.raw").into_bytes(),
+                format!("engine.noindex/vms/{environment_id}/disks/docker.raw").into_bytes(),
                 "active".to_owned(),
             )
         );
@@ -3521,7 +3559,8 @@ mod tests {
         assert_eq!(objects.len(), 2);
         assert!(objects.iter().any(|(kind, path)| {
             kind == "state_disk"
-                && path == format!("engine/vms/{}/disks/state.raw", environment.id).as_bytes()
+                && path
+                    == format!("engine.noindex/vms/{}/disks/state.raw", environment.id).as_bytes()
         }));
     }
 
@@ -3652,7 +3691,7 @@ mod tests {
         assert_eq!(
             staging,
             (
-                format!("engine/provision-{environment_id}").into_bytes(),
+                format!("engine.noindex/provision-{environment_id}").into_bytes(),
                 "staging".to_owned(),
             )
         );

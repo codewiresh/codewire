@@ -1993,7 +1993,12 @@ mod tests {
             std::time::Instant::now(),
         );
 
-        let log = std::fs::read_to_string(root.path().join("logs").join(&name)).unwrap();
+        let log = std::fs::read_to_string(
+            root.path()
+                .join(crate::diagnostic_log::LOG_DIRECTORY)
+                .join(&name),
+        )
+        .unwrap();
         let lines = log.lines().collect::<Vec<_>>();
         let expected = [
             "detail=guest_setup_failed guest_stage=setup_failed daemon_ready=0",
@@ -2066,7 +2071,12 @@ mod tests {
             );
         }
 
-        let log = std::fs::read_to_string(root.path().join("logs").join(&name)).unwrap();
+        let log = std::fs::read_to_string(
+            root.path()
+                .join(crate::diagnostic_log::LOG_DIRECTORY)
+                .join(&name),
+        )
+        .unwrap();
         let lines = log.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), failures.len(), "{log}");
         for (line, (_, detail)) in lines.iter().zip(&failures) {

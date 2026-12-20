@@ -48,7 +48,7 @@ pub fn exports_dir(state_root: &Path) -> PathBuf {
 /// Path to a local VM's persistent `state.raw` disk under `state_root`.
 pub fn local_vm_state_disk_path(state_root: &Path, vm_id: Uuid) -> PathBuf {
     state_root
-        .join("engine")
+        .join(crate::engine_root::ENGINE_DIRECTORY)
         .join("vms")
         .join(vm_id.to_string())
         .join("disks")

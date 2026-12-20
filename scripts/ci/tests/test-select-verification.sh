@@ -957,6 +957,8 @@ run_present_paths_case repo_live_state_guard pull_request refs/pull/4762/head fa
   'policy security security_js' scripts/checks/repo_policy/live_state.py
 run_present_paths_case live_state_allowlist pull_request refs/pull/4763/head false \
   'policy security security_js' scripts/checks/contracts/live-state-allowlist.json
+run_present_paths_case os_splits_ledger pull_request refs/pull/5830/head false \
+  'policy security security_js' scripts/checks/repo_policy/os-splits.toml
 run_paths_case repo_license_with_other_policy pull_request refs/pull/2202/head false \
   'contracts contracts_proto deploy go_consumer_interop go_support policy release confidential_script_tests security security_idp_kek security_js' \
   scripts/checks/repo_policy/licensing.py scripts/checks/repo_policy/mesh.py

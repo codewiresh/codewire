@@ -81,7 +81,7 @@ pub async fn import_synthetic_oci_archive(
         return Err(SyntheticOciImportError::StateRootNotFresh);
     }
     drop(state_entries);
-    let engine_path = root.create_dir(Path::new("engine"), 0o700)?;
+    let engine_path = root.create_dir(Path::new(crate::engine_root::ENGINE_DIRECTORY), 0o700)?;
     let engine = PrivateRoot::open(&engine_path)?;
     let store = ContentStore::create(&engine)?;
     let imported = async {
@@ -715,7 +715,7 @@ mod tests {
         );
         let root = PrivateRoot::open(&state_root).unwrap();
         let engine = root
-            .open_private_directory(Path::new("engine"), 0o700)
+            .open_private_directory(Path::new(crate::engine_root::ENGINE_DIRECTORY), 0o700)
             .unwrap();
         let store = ContentStore::create(&engine).unwrap();
         let pin = load_synthetic_image_pin(&engine, &store).unwrap().unwrap();
@@ -739,7 +739,12 @@ mod tests {
             reference,
             format!("{SYNTHETIC_REFERENCE_PREFIX}{}", fixture.source_digest)
         );
-        assert!(state_root.join("engine").join(PIN_FILE).is_file());
+        assert!(
+            state_root
+                .join(crate::engine_root::ENGINE_DIRECTORY)
+                .join(PIN_FILE)
+                .is_file()
+        );
     }
 
     #[tokio::test]
@@ -756,7 +761,11 @@ mod tests {
             Err(SyntheticOciImportError::StateRootNotFresh)
         ));
         assert_eq!(fs::read(state_root.join("existing")).unwrap(), b"unchanged");
-        assert!(!state_root.join("engine").exists());
+        assert!(
+            !state_root
+                .join(crate::engine_root::ENGINE_DIRECTORY)
+                .exists()
+        );
     }
 
     #[tokio::test]
@@ -771,7 +780,7 @@ mod tests {
         );
         let root = PrivateRoot::open(&state_root).unwrap();
         let engine = root
-            .open_private_directory(Path::new("engine"), 0o700)
+            .open_private_directory(Path::new(crate::engine_root::ENGINE_DIRECTORY), 0o700)
             .unwrap();
         assert!(!engine.path().join(PIN_FILE).exists());
         let store = ContentStore::create(&engine).unwrap();
@@ -793,7 +802,12 @@ mod tests {
             import_synthetic_oci_archive(input(&fixture, state_root.clone())).await,
             Err(SyntheticOciImportError::UnexpectedClosure)
         ));
-        assert!(!state_root.join("engine").join(PIN_FILE).exists());
+        assert!(
+            !state_root
+                .join(crate::engine_root::ENGINE_DIRECTORY)
+                .join(PIN_FILE)
+                .exists()
+        );
     }
 
     #[tokio::test]
@@ -824,7 +838,12 @@ mod tests {
                 RegistryResolverError::UnsupportedPlatform
             ))
         ));
-        assert!(!state_root.join("engine").join(PIN_FILE).exists());
+        assert!(
+            !state_root
+                .join(crate::engine_root::ENGINE_DIRECTORY)
+                .join(PIN_FILE)
+                .exists()
+        );
     }
 
     #[tokio::test]

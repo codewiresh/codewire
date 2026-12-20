@@ -1,19 +1,27 @@
-//! The state root's `engine/` directory, which holds each local VM's tree
-//! under `vms/`. On a Mac that tree carries Time Machine's backup exclusion,
+//! The state root's `engine.noindex/` directory, which holds each local VM's
+//! tree under `vms/`. The `.noindex` suffix keeps Spotlight out of guest disks
+//! and console logs even when the state root sits in a visible folder (#5830).
+//! On a Mac the `vms/` tree also carries Time Machine's backup exclusion,
 //! as `tmutil addexclusion` writes it, so a VM's disks and the sign-ins
 //! delivered onto its state disk never reach a backup (#5900). The supervisor
-//! sets it at every start: a new root has it before its first VM, and a root
-//! from before #5900 has it from its next start.
+//! sets it at every start: a new root has it before its first VM, and an
+//! existing or newly migrated root has it from its next start.
 
 use std::path::Path;
 
 use crate::host::path::PrivateRoot;
 use crate::supervisor::SupervisorError;
 
-/// Ensure `engine/` under the supervisor's root, and on a Mac its `vms/`
-/// tree, kept out of Time Machine.
+/// The directory under the native state root that holds all VM trees,
+/// snapshots, checkpoints, setup logs, runtime artifacts and OCI content.
+pub const ENGINE_DIRECTORY: &str = "engine.noindex";
+/// The pre-#5830 directory name migrated to [`ENGINE_DIRECTORY`] at schema 14.
+pub(crate) const LEGACY_ENGINE_DIRECTORY: &str = "engine";
+
+/// Ensure `engine.noindex/` under the supervisor's root, and on a Mac its
+/// `vms/` tree, kept out of Time Machine.
 pub(crate) fn prepare(root: &PrivateRoot) -> Result<(), SupervisorError> {
-    let engine = root.ensure_dir(Path::new("engine"), 0o700)?;
+    let engine = root.ensure_dir(Path::new(ENGINE_DIRECTORY), 0o700)?;
     #[cfg(target_os = "macos")]
     {
         let vms = PrivateRoot::open(&engine)?.ensure_dir(Path::new("vms"), 0o700)?;
@@ -43,16 +51,17 @@ mod tests {
         let new = private_tempdir();
         let root = PrivateRoot::create(&new.path().join("native-v1")).unwrap();
         prepare(&root).unwrap();
-        let vms = root.path().join("engine").join("vms");
+        let vms = root.path().join(ENGINE_DIRECTORY).join("vms");
         assert!(excluded_from_backup(&vms).unwrap());
         prepare(&root).unwrap();
         assert!(excluded_from_backup(&vms).unwrap());
 
-        // A root from before #5900: its VM tree exists, without the attribute.
+        // A root whose VM tree exists without the exclusion attribute.
         let older = private_tempdir();
         let root = PrivateRoot::create(&older.path().join("native-v1")).unwrap();
         let engine =
-            PrivateRoot::open(&root.ensure_dir(Path::new("engine"), 0o700).unwrap()).unwrap();
+            PrivateRoot::open(&root.ensure_dir(Path::new(ENGINE_DIRECTORY), 0o700).unwrap())
+                .unwrap();
         let vms = engine.ensure_dir(Path::new("vms"), 0o700).unwrap();
         PrivateRoot::open(&vms)
             .unwrap()

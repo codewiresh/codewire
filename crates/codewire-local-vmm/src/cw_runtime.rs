@@ -587,23 +587,21 @@ impl CwRuntimeStore {
         self.open_catalog_held_until(generation, Instant::now() + PREPARATION_TIMEOUT)
     }
 
-    /// Reopen only the path derived from this authoritative private store.
-    /// Persisted paths never authorize a filesystem read or a replacement.
+    /// Reopen only the path derived from this authoritative private store by
+    /// generation. Persisted paths never authorize a filesystem read or a
+    /// replacement, and migrating `engine/` to `engine.noindex/` keeps stopped
+    /// VMs startable because the returned attachment carries this store's
+    /// authoritative path (#5830).
     pub fn revalidate_attachment(
         &self,
         attachment: &AdmittedCwRuntimeDisk,
     ) -> Result<AdmittedCwRuntimeDisk, CwRuntimeError> {
         attachment.validate_metadata()?;
-        let path = self
-            .catalogs
-            .path()
-            .join(&attachment.generation)
-            .join("runtime.raw");
-        if attachment.path != path {
-            return Err(CwRuntimeError::InvalidManifest);
-        }
         let admitted = self.open_catalog(&attachment.generation)?;
-        if &admitted != attachment {
+        if admitted.generation != attachment.generation
+            || admitted.identity != attachment.identity
+            || admitted.manifest != attachment.manifest
+        {
             return Err(CwRuntimeError::DiskChanged);
         }
         Ok(admitted)
@@ -1630,6 +1628,9 @@ mod tests {
         let saved: AdmittedCwRuntimeDisk =
             serde_json::from_slice(&serde_json::to_vec(&disk).unwrap()).unwrap();
         assert_eq!(store.revalidate_attachment(&saved).unwrap(), disk);
+        // A tampered or pre-.noindex path never authorizes a filesystem read:
+        // revalidation opens by generation from this store and returns the
+        // authoritative catalog path (#5830).
         let mut foreign = saved.clone();
         foreign.path = task
             .path()
@@ -1637,8 +1638,13 @@ mod tests {
             .join(&saved.generation)
             .join("runtime.raw");
         assert!(foreign.validate_metadata().is_ok());
+        let revalidated = store.revalidate_attachment(&foreign).unwrap();
+        assert_eq!(revalidated, disk);
+        assert_eq!(revalidated.path, disk.path);
+        let mut malformed_path = saved.clone();
+        malformed_path.path = task.path().join("foreign").join("wrong-name.raw");
         assert!(matches!(
-            store.revalidate_attachment(&foreign),
+            store.revalidate_attachment(&malformed_path),
             Err(CwRuntimeError::InvalidManifest)
         ));
         let mut changed = saved;

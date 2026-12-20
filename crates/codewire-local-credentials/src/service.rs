@@ -333,6 +333,7 @@ where
     }
     // The persistence singleton lock is held before a stale endpoint is ever
     // removed, so a losing process cannot unlink the live authority socket.
+    crate::broker_log::migrate_log_directory(&authority_root)?;
     let (incoming, socket_identity) = bind_owner_only(&config)?;
     #[cfg(test)]
     if let Some(listening) = listening {

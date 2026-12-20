@@ -1257,7 +1257,10 @@ fn uncleared_disk_refusals_name_the_ways_out() {
         "start_state_disk_not_cleared",
     ] {
         let hint = operation_error_hint(code);
-        assert!(hint.contains("logs/supervisor.log"), "{code}: {hint}");
+        assert!(
+            hint.contains("logs.noindex/supervisor.log"),
+            "{code}: {hint}"
+        );
         assert!(hint.contains("recreate it"), "{code}: {hint}");
     }
     assert!(operation_error_hint("start_checkpoint_disk_uncleared").contains("cw checkpoint rm"));

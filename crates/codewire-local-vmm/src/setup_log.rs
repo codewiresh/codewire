@@ -165,7 +165,7 @@ pub fn has_failed_create_setup_log(config: &NativeRuntimeConfig, name: &str) -> 
 fn open_engine_root_if_exists(
     config: &NativeRuntimeConfig,
 ) -> Result<Option<PrivateRoot>, SetupLogStoreError> {
-    let path = config.root.join("engine");
+    let path = config.root.join(crate::engine_root::ENGINE_DIRECTORY);
     match PrivateRoot::open(&path) {
         Ok(root) => Ok(Some(root)),
         Err(error) if crate::state::path_error_is_not_found(&error) => Ok(None),
@@ -258,7 +258,7 @@ mod tests {
     fn test_root() -> (tempfile::TempDir, PrivateRoot) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let path = dir.path().join("engine");
+        let path = dir.path().join(crate::engine_root::ENGINE_DIRECTORY);
         let root = PrivateRoot::create(&path).unwrap();
         (dir, root)
     }

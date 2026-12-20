@@ -243,7 +243,7 @@ log_since() {
 # VALUE. The spec names that line as the record of what a broker serves
 # (docs/dev/SECRETS-AND-CREDENTIALS.md, "What is recorded").
 broker_ready_with() {
-  local value="$1" skip="$2" seconds="$3" log="$SMOKE_HOME/.codewire/credentials-v1/logs/brokers.log"
+  local value="$1" skip="$2" seconds="$3" log="$SMOKE_HOME/.codewire/credentials-v1/logs.noindex/brokers.log"
   for ((waited = 0; waited < seconds; waited += 2)); do
     if grep -F ' event=broker_ready ' "$log" 2>/dev/null | tail -n "+$((skip + 1))" |
       sed -n 's/.* unresolved=//p' | grep -qxF -- "$value"; then
@@ -316,7 +316,7 @@ step_provider_unresolved() {
   done
   step_cw "$step" stop --local "$name"
   step_cw "$step" start --local "$name"
-  ready="$(grep -cF ' event=broker_ready ' "$SMOKE_HOME/.codewire/credentials-v1/logs/brokers.log")"
+  ready="$(grep -cF ' event=broker_ready ' "$SMOKE_HOME/.codewire/credentials-v1/logs.noindex/brokers.log")"
   [[ "$(vm_state "$name")" == running ]] || step_fail "$step" 'the VM did not start again'
   # The names resolve again: the same file, rewritten in place.
   cat /etc/resolv.conf >"$unanswered"

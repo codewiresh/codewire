@@ -221,14 +221,17 @@ mod tests {
     fn test_config() -> (tempfile::TempDir, NativeRuntimeConfig) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("native-v1");
-        std::fs::create_dir_all(root.join("engine")).unwrap();
+        std::fs::create_dir_all(root.join(codewire_local_vmm::ENGINE_DIRECTORY)).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-            std::fs::set_permissions(root.join("engine"), std::fs::Permissions::from_mode(0o700))
-                .unwrap();
+            std::fs::set_permissions(
+                root.join(codewire_local_vmm::ENGINE_DIRECTORY),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
         }
         let config = NativeRuntimeConfig {
             root: root.clone(),
@@ -245,7 +248,7 @@ mod tests {
     #[test]
     fn failed_install_attaches_exit_code_last_lines_and_logs_setup_hint() {
         let (_dir, config) = test_config();
-        let engine_dir = config.root.join("engine");
+        let engine_dir = config.root.join(codewire_local_vmm::ENGINE_DIRECTORY);
         let setup_dir = engine_dir.join(SETUP_LOG_DIRECTORY);
         std::fs::create_dir_all(&setup_dir).unwrap();
         #[cfg(unix)]
@@ -326,7 +329,7 @@ mod tests {
     #[test]
     fn write_environment_setup_log_is_ignored_when_exit_was_zero() {
         let (_dir, config) = test_config();
-        let engine_dir = config.root.join("engine");
+        let engine_dir = config.root.join(codewire_local_vmm::ENGINE_DIRECTORY);
         let setup_dir = engine_dir.join(SETUP_LOG_DIRECTORY);
         std::fs::create_dir_all(&setup_dir).unwrap();
         #[cfg(unix)]
@@ -364,7 +367,7 @@ mod tests {
     #[tokio::test]
     async fn failed_create_lifecycle_failure_keeps_next_step_out_of_sentence() {
         let (_dir, config) = test_config();
-        let engine_dir = config.root.join("engine");
+        let engine_dir = config.root.join(codewire_local_vmm::ENGINE_DIRECTORY);
         let setup_dir = engine_dir.join(SETUP_LOG_DIRECTORY);
         std::fs::create_dir_all(&setup_dir).unwrap();
         #[cfg(unix)]
@@ -434,7 +437,7 @@ mod tests {
     #[test]
     fn failed_start_with_state_preserves_setup_detail_and_single_next_step() {
         let (_dir, config) = test_config();
-        let engine_dir = config.root.join("engine");
+        let engine_dir = config.root.join(codewire_local_vmm::ENGINE_DIRECTORY);
         let setup_dir = engine_dir.join(SETUP_LOG_DIRECTORY);
         std::fs::create_dir_all(&setup_dir).unwrap();
         #[cfg(unix)]
@@ -491,7 +494,7 @@ mod tests {
     #[test]
     fn unrelated_failure_codes_do_not_attach_stale_setup_log() {
         let (_dir, config) = test_config();
-        let engine_dir = config.root.join("engine");
+        let engine_dir = config.root.join(codewire_local_vmm::ENGINE_DIRECTORY);
         let setup_dir = engine_dir.join(SETUP_LOG_DIRECTORY);
         std::fs::create_dir_all(&setup_dir).unwrap();
         #[cfg(unix)]

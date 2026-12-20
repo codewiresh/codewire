@@ -299,7 +299,7 @@ async fn local_profile_edit_reports_reach_returns_not_selected_on_unset_and_audi
 
     // Structured audit log records every edit by profile, revision, slot
     // before/after credential IDs and reach counts — never any secret value.
-    let log_path = config.root.join("logs").join("brokers.log");
+    let log_path = config.root.join("logs.noindex").join("brokers.log");
     let logged = fs::read_to_string(&log_path).unwrap();
     assert!(
         logged.contains(&format!(

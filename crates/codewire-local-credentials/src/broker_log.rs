@@ -2,7 +2,7 @@
 //!
 //! A broker may end without a word, and the authority restarts it on a
 //! backoff. This log keeps one line per lifecycle event under the credential
-//! root (`logs/brokers.log`, 0600) so a failing environment can be diagnosed
+//! root (`logs.noindex/brokers.log`, 0600) so a failing environment can be diagnosed
 //! from the product: when a child started, whether it became ready, and how
 //! it ended (exit code or signal, the lease channel's typed outcome, the
 //! restart delay chosen, and the broker's own exit line). Only fixed event
@@ -30,7 +30,56 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The file starts over (keeping one previous file) beyond this size.
 const MAX_BYTES: u64 = 1024 * 1024;
+/// The directory under the credential root that holds `brokers.log` (#5830).
+pub const LOG_DIRECTORY: &str = "logs.noindex";
+const LEGACY_LOG_DIRECTORY: &str = "logs";
 const FILE: &str = "brokers.log";
+
+/// Atomically migrates a pre-#5830 `logs/` directory under the credential root
+/// to `logs.noindex/`. Refuses if both exist without deleting either.
+pub(crate) fn migrate_log_directory(
+    root: &Path,
+) -> Result<(), crate::transport::AuthorityRuntimeError> {
+    let legacy = root.join(LEGACY_LOG_DIRECTORY);
+    let current = root.join(LOG_DIRECTORY);
+    let legacy_meta = match fs::symlink_metadata(&legacy) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(crate::transport::AuthorityRuntimeError::InvalidPrivatePath),
+    };
+    let current_exists = match fs::symlink_metadata(&current) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(crate::transport::AuthorityRuntimeError::InvalidPrivatePath),
+    };
+    match (legacy_meta, current_exists) {
+        (Some(_), true) => Err(
+            crate::transport::AuthorityRuntimeError::ConflictingLogDirectory { legacy, current },
+        ),
+        (None, _) => Ok(()),
+        (Some(meta), false) => {
+            if !meta.file_type().is_dir() {
+                return Err(crate::transport::AuthorityRuntimeError::InvalidPrivatePath);
+            }
+            match rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &legacy,
+                rustix::fs::CWD,
+                &current,
+                rustix::fs::RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => Ok(()),
+                Err(rustix::io::Errno::EXIST) => Err(
+                    crate::transport::AuthorityRuntimeError::ConflictingLogDirectory {
+                        legacy,
+                        current,
+                    },
+                ),
+                Err(_) => Err(crate::transport::AuthorityRuntimeError::InvalidPrivatePath),
+            }
+        }
+    }
+}
 
 pub(crate) struct BrokerLog {
     path: Option<PathBuf>,
@@ -38,10 +87,10 @@ pub(crate) struct BrokerLog {
 }
 
 impl BrokerLog {
-    /// `logs/brokers.log` under the credential root.
+    /// `logs.noindex/brokers.log` under the credential root.
     pub(crate) fn in_root(root: &Path) -> Self {
         Self {
-            path: Some(root.join("logs").join(FILE)),
+            path: Some(root.join(LOG_DIRECTORY).join(FILE)),
             write: Mutex::new(()),
         }
     }
@@ -362,7 +411,7 @@ mod tests {
             ],
         );
         log.record("broker_spawned", &[("pid", &42_u32)]);
-        let path = root.path().join("logs/brokers.log");
+        let path = root.path().join("logs.noindex/brokers.log");
         let text = fs::read_to_string(&path).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 2, "{text}");
@@ -484,7 +533,7 @@ mod tests {
         let mut tail = log.tail(child.stderr.take().unwrap(), &"env-1", 3, Some(42));
         child.wait().await.unwrap();
         assert_eq!(tail.exit_line(true).await, "");
-        let text = fs::read_to_string(root.path().join("logs/brokers.log")).unwrap();
+        let text = fs::read_to_string(root.path().join("logs.noindex/brokers.log")).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 1, "{text}");
         assert!(
@@ -519,7 +568,7 @@ mod tests {
             start + std::time::Duration::from_secs(240),
         );
         refusals.refused("codex", reason, start + LOGIN_REFUSAL_INTERVAL);
-        let text = fs::read_to_string(root.path().join("logs/brokers.log")).unwrap();
+        let text = fs::read_to_string(root.path().join("logs.noindex/brokers.log")).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 3, "{text}");
         assert!(
@@ -531,5 +580,53 @@ mod tests {
         assert!(
             lines[2].contains(" event=codex_login_refused ") && lines[2].ends_with(" held_back=2")
         );
+    }
+
+    #[test]
+    fn migrate_log_directory_moves_legacy_logs_and_is_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join(LEGACY_LOG_DIRECTORY);
+        let current = root.path().join(LOG_DIRECTORY);
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join(FILE), b"time_unix_ms=1 event=prior\n").unwrap();
+
+        migrate_log_directory(root.path()).unwrap();
+        assert!(!legacy.exists());
+        assert!(current.is_dir());
+        assert_eq!(
+            fs::read_to_string(current.join(FILE)).unwrap(),
+            "time_unix_ms=1 event=prior\n"
+        );
+        // Second call is a no-op.
+        migrate_log_directory(root.path()).unwrap();
+        assert!(current.is_dir());
+    }
+
+    #[test]
+    fn migrate_log_directory_refuses_when_both_exist_without_deleting_either() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join(LEGACY_LOG_DIRECTORY);
+        let current = root.path().join(LOG_DIRECTORY);
+        fs::create_dir(&legacy).unwrap();
+        fs::create_dir(&current).unwrap();
+        fs::write(legacy.join(FILE), b"old\n").unwrap();
+        fs::write(current.join(FILE), b"new\n").unwrap();
+
+        let err = migrate_log_directory(root.path()).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            matches!(
+                err,
+                crate::transport::AuthorityRuntimeError::ConflictingLogDirectory { .. }
+            ),
+            "{message}"
+        );
+        assert!(message.contains(&legacy.display().to_string()), "{message}");
+        assert!(
+            message.contains(&current.display().to_string()),
+            "{message}"
+        );
+        assert_eq!(fs::read_to_string(legacy.join(FILE)).unwrap(), "old\n");
+        assert_eq!(fs::read_to_string(current.join(FILE)).unwrap(), "new\n");
     }
 }

@@ -30,6 +30,14 @@ pub enum SupervisorStoreError {
     OperationNotFound,
     #[error("native supervisor is stopping after a failed operation")]
     Stopping,
+    #[error(
+        "native supervisor state root has both {legacy} and {current}; refusing to migrate automatically"
+    )]
+    ConflictingMigrationPath { legacy: PathBuf, current: PathBuf },
+    #[error(
+        "native supervisor cannot migrate the state root while a local VM or runner is still alive ({reason})"
+    )]
+    LiveProcessBlocksMigration { reason: String },
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
