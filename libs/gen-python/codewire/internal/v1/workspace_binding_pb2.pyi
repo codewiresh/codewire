@@ -69,14 +69,16 @@ class BindWorkspaceResponse(_message.Message):
     def __init__(self, environment_id: _Optional[str] = ..., pod_uid: _Optional[str] = ..., operation_generation: _Optional[int] = ..., daemon_credential: _Optional[str] = ..., projection_selection_sha256: _Optional[str] = ..., managed_credential_clients: _Optional[str] = ..., access: _Optional[_Union[WorkspaceAccess, _Mapping]] = ..., working_directory: _Optional[str] = ..., defaults: _Optional[_Union[WorkspaceDefaults, _Mapping]] = ..., server_url: _Optional[str] = ..., interception: bool = ..., host_key_recorded: bool = ..., build_cache: _Optional[_Union[BuildCacheAttachment, _Mapping]] = ...) -> None: ...
 
 class BuildCacheAttachment(_message.Message):
-    __slots__ = ("cache_origin", "org_id", "read_only")
+    __slots__ = ("cache_origin", "org_id", "read_only", "cache_endpoint")
     CACHE_ORIGIN_FIELD_NUMBER: _ClassVar[int]
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     READ_ONLY_FIELD_NUMBER: _ClassVar[int]
+    CACHE_ENDPOINT_FIELD_NUMBER: _ClassVar[int]
     cache_origin: str
     org_id: str
     read_only: bool
-    def __init__(self, cache_origin: _Optional[str] = ..., org_id: _Optional[str] = ..., read_only: bool = ...) -> None: ...
+    cache_endpoint: str
+    def __init__(self, cache_origin: _Optional[str] = ..., org_id: _Optional[str] = ..., read_only: bool = ..., cache_endpoint: _Optional[str] = ...) -> None: ...
 
 class WorkspaceDefaults(_message.Message):
     __slots__ = ("environment", "git")

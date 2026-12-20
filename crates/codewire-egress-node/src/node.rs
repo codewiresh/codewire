@@ -14,7 +14,7 @@ use crate::launch::ProcessLaunch;
 use crate::orchestration::Orchestration;
 use crate::reporter::Reporter;
 use crate::settings::NodeSettings;
-use crate::supervisor::{Signals, supervisor_with_oci_mirror};
+use crate::supervisor::{Signals, supervisor_with_platform_peers};
 
 /// The guests' stream port, on the Pod network (`codewire-egress`, 8089/TCP).
 pub const STREAM_PORT: u16 = 8089;
@@ -129,14 +129,16 @@ async fn serve(settings: NodeSettings, image: OwnImage) -> ExitCode {
     tracing::info!(
         port = STREAM_PORT,
         oci_mirror_addr = settings.oci_mirror_addr.map(|addr| addr.to_string()),
+        cache_addr = settings.cache_addr.map(|addr| addr.to_string()),
         "cw-egress serves guest streams"
     );
-    let drained = supervisor_with_oci_mirror(
+    let drained = supervisor_with_platform_peers(
         streams,
         signals,
         launch,
         Arc::clone(&orchestration),
         settings.oci_mirror_addr,
+        settings.cache_addr,
     )
     .await;
     tracing::info!(

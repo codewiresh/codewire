@@ -28,6 +28,10 @@ pub const REFUSED_ADDRESSES: &str = "CODEWIRE_EGRESS_REFUSED_ADDRESSES";
 /// (e.g. `10.44.0.50:5000`), allowed strictly on Phase 1 `Assignment::ImagePull`
 /// streams and never on unbound or bound workload streams.
 pub const OCI_MIRROR_ADDR: &str = "CODEWIRE_EGRESS_OCI_MIRROR_ADDR";
+/// Optional literal IPv4:port of the in-cluster node-local `codewire-cache`
+/// service (e.g. `10.44.0.51:8092`), allowed as a TCP-only platform peer on
+/// `Assignment::Bound` streams and never on unbound or image-pull streams.
+pub const CACHE_ADDR: &str = "CODEWIRE_EGRESS_CACHE_ADDR";
 
 #[derive(Debug)]
 pub struct NodeSettings {
@@ -38,6 +42,7 @@ pub struct NodeSettings {
     pub drain: Duration,
     pub refused: HostAddressSet,
     pub oci_mirror_addr: Option<SocketAddrV4>,
+    pub cache_addr: Option<SocketAddrV4>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -58,6 +63,8 @@ pub enum SettingsError {
     TooManyRefused(HostAddressError),
     #[error("{OCI_MIRROR_ADDR} must be a literal non-loopback IPv4:port: {0}")]
     OciMirrorAddress(String),
+    #[error("{CACHE_ADDR} must be a literal non-loopback IPv4:port: {0}")]
+    CacheAddress(String),
 }
 
 impl NodeSettings {
@@ -105,6 +112,14 @@ impl NodeSettings {
                     .map_err(|_| SettingsError::OciMirrorAddress(raw))
             })
             .transpose()?;
+        let cache_addr = value(CACHE_ADDR)
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty())
+            .map(|raw| {
+                codewire_egress_policy::platform_peer(&raw)
+                    .map_err(|_| SettingsError::CacheAddress(raw))
+            })
+            .transpose()?;
         Ok(Self {
             orchestration_url,
             orchestration_address,
@@ -114,6 +129,7 @@ impl NodeSettings {
             refused: HostAddressSet::with_prefixes([], refused)
                 .map_err(SettingsError::TooManyRefused)?,
             oci_mirror_addr,
+            cache_addr,
         })
     }
 }
@@ -333,6 +349,32 @@ mod tests {
             assert_eq!(
                 settings(&with(OCI_MIRROR_ADDR, bad)).unwrap_err(),
                 SettingsError::OciMirrorAddress(bad.to_owned()),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_addr_is_optional_and_refuses_invalid_targets() {
+        assert_eq!(settings(&BASE).unwrap().cache_addr, None);
+        assert_eq!(settings(&with(CACHE_ADDR, "   ")).unwrap().cache_addr, None);
+        assert_eq!(
+            settings(&with(CACHE_ADDR, "10.44.131.207:8092"))
+                .unwrap()
+                .cache_addr,
+            Some("10.44.131.207:8092".parse().unwrap())
+        );
+        for bad in [
+            "127.0.0.1:8092",
+            "169.254.169.254:8092",
+            "0.0.0.0:8092",
+            "10.44.131.207:0",
+            "codewire-cache.dev.svc:8092",
+            "[fd00::50]:8092",
+        ] {
+            assert_eq!(
+                settings(&with(CACHE_ADDR, bad)).unwrap_err(),
+                SettingsError::CacheAddress(bad.to_owned()),
                 "{bad}"
             );
         }

@@ -163,6 +163,11 @@ message BuildCacheAttachment {
   // (e.g. built-in locked policy); the loopback proxy refuses writes and
   // requests a read-only Cache Token.
   bool read_only = 3;
+  // Optional in-cluster HTTP base URL for the node-local NVMe cache service
+  // (e.g. http://10.0.0.10:8092). When non-empty, the daemon loopback
+  // proxy routes HTTP requests here while keeping the OIDC JWT audience
+  // pinned to cache_origin.
+  string cache_endpoint = 4;
 }
 
 // WorkspaceDefaults is the configuration the bound daemon writes into the

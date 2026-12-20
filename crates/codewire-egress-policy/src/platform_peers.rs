@@ -40,6 +40,16 @@ impl CompiledPolicy {
         Self::compile_document(document)
     }
 
+    /// Clones this compiled policy and adds one validated in-cluster platform
+    /// peer (e.g. node-local `codewire-cache`) as a TCP-only peer for bound
+    /// workload streams. Never used on unbound warm members.
+    pub fn with_platform_peer(&self, peer: SocketAddrV4) -> Result<Self, PolicyError> {
+        let validated = parse(&peer.to_string())?;
+        let mut document = self.document.clone();
+        document.platform_peers.push(validated.to_string());
+        Self::compile_document(document)
+    }
+
     /// A broker's own bootstrap: the document its runner wrote, which may
     /// name platform peers. No workload's policy reaches this.
     pub fn compile_bootstrap(document: PolicyDocument) -> Result<Self, PolicyError> {

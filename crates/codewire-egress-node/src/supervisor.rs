@@ -180,6 +180,7 @@ struct Pods<L, S> {
     launch: Arc<L>,
     signer: Arc<S>,
     oci_mirror_addr: Option<SocketAddrV4>,
+    cache_addr: Option<SocketAddrV4>,
     signals: Signals,
     /// Ends every pair when admission is lost outside a drain.
     stop_all: CancellationToken,
@@ -194,12 +195,14 @@ impl<L: Launch, S: LeafSigner> Pods<L, S> {
         launch: L,
         signer: Arc<S>,
         oci_mirror_addr: Option<SocketAddrV4>,
+        cache_addr: Option<SocketAddrV4>,
         signals: Signals,
     ) -> Self {
         Self {
             launch: Arc::new(launch),
             signer,
             oci_mirror_addr,
+            cache_addr,
             signals,
             stop_all: CancellationToken::new(),
             running: HashMap::new(),
@@ -224,6 +227,7 @@ impl<L: Launch, S: LeafSigner> Pods<L, S> {
             launch: Arc::clone(&self.launch),
             signer: Arc::clone(&self.signer),
             oci_mirror_addr: self.oci_mirror_addr,
+            cache_addr: self.cache_addr,
             stop: running.stop.clone(),
             signals: self.signals.clone(),
         };
@@ -291,13 +295,27 @@ pub async fn supervisor<L: Launch, S: LeafSigner>(
 /// Like [`supervisor`], additionally allowing `oci_mirror_addr` as a TCP-only
 /// peer strictly on Phase 1 `Assignment::ImagePull` streams.
 pub async fn supervisor_with_oci_mirror<L: Launch, S: LeafSigner>(
-    mut admitted: mpsc::Receiver<AdmittedStream>,
+    admitted: mpsc::Receiver<AdmittedStream>,
     signals: Signals,
     launch: L,
     signer: Arc<S>,
     oci_mirror_addr: Option<SocketAddrV4>,
 ) -> Drained {
-    let mut pods = Pods::new(launch, signer, oci_mirror_addr, signals.clone());
+    supervisor_with_platform_peers(admitted, signals, launch, signer, oci_mirror_addr, None).await
+}
+
+/// Like [`supervisor`], additionally allowing `oci_mirror_addr` on Phase 1
+/// `Assignment::ImagePull` streams and `cache_addr` on `Assignment::Bound`
+/// streams as TCP-only platform peers.
+pub async fn supervisor_with_platform_peers<L: Launch, S: LeafSigner>(
+    mut admitted: mpsc::Receiver<AdmittedStream>,
+    signals: Signals,
+    launch: L,
+    signer: Arc<S>,
+    oci_mirror_addr: Option<SocketAddrV4>,
+    cache_addr: Option<SocketAddrV4>,
+) -> Drained {
+    let mut pods = Pods::new(launch, signer, oci_mirror_addr, cache_addr, signals.clone());
     let mut admitting = true;
     while admitting || !pods.tasks.is_empty() {
         tokio::select! {

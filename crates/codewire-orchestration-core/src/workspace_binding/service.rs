@@ -951,10 +951,16 @@ impl WorkspaceBindingState {
                         } else {
                             false
                         };
+                        let cache_endpoint = std::env::var("CODEWIRE_CACHE_INTERNAL_ENDPOINT")
+                            .ok()
+                            .map(|v| v.trim().to_owned())
+                            .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+                            .unwrap_or_default();
                         Some(BuildCacheAttachment {
                             cache_origin,
                             org_id,
                             read_only,
+                            cache_endpoint,
                             ..Default::default()
                         })
                     }

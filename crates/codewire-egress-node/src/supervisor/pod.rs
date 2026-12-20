@@ -23,6 +23,9 @@ pub(super) struct Pod<L, S> {
     /// Optional in-cluster pull-through OCI mirror allowed strictly on
     /// `Assignment::ImagePull` streams.
     pub(super) oci_mirror_addr: Option<SocketAddrV4>,
+    /// Optional in-cluster node-local `codewire-cache` endpoint allowed as a
+    /// TCP-only platform peer on `Assignment::Bound` streams.
+    pub(super) cache_addr: Option<SocketAddrV4>,
     /// The Pod's stream was replaced, or admission is gone.
     pub(super) stop: CancellationToken,
     pub(super) signals: Signals,
@@ -62,6 +65,7 @@ impl Enforcing {
         assignment: Assignment,
         pod_uid: Uuid,
         oci_mirror_addr: Option<SocketAddrV4>,
+        cache_addr: Option<SocketAddrV4>,
     ) -> Result<Self, InterceptionRefusal> {
         match assignment {
             Assignment::Unbound { .. } => Ok(Self {
@@ -116,10 +120,25 @@ impl Enforcing {
                     ),
                     Interception::Off | Interception::On(_) => {}
                 }
+                let effective_policy = match cache_addr {
+                    Some(cache) => match policy.policy.with_platform_peer(cache) {
+                        Ok(augmented) => augmented,
+                        Err(error) => {
+                            tracing::warn!(
+                                %pod_uid,
+                                %cache,
+                                %error,
+                                "ignoring invalid build cache peer for bound stream"
+                            );
+                            policy.policy
+                        }
+                    },
+                    None => policy.policy,
+                };
                 Ok(Self {
                     environment: Some(environment_id),
                     reference: Some(policy.reference),
-                    policy: policy.policy,
+                    policy: effective_policy,
                     revision: policy.revision,
                     intercepts: interception.pair()?,
                     image_pull: false,
@@ -200,6 +219,7 @@ enum End {
 struct Session<'a, P, S> {
     pod_uid: Uuid,
     oci_mirror_addr: Option<SocketAddrV4>,
+    cache_addr: Option<SocketAddrV4>,
     /// The front door's leaves, for a pair with one. They end with it.
     leaves: Option<Renewal<S>>,
     pair: &'a mut P,
@@ -271,7 +291,12 @@ impl<L: Launch, S: LeafSigner> Pod<L, S> {
             events,
             trace_context,
         } = admitted;
-        let started = match Enforcing::of(assignment, pod_uid, self.oci_mirror_addr) {
+        let started = match Enforcing::of(
+            assignment,
+            pod_uid,
+            self.oci_mirror_addr,
+            self.cache_addr,
+        ) {
             // Logged where it was decided; no process is started.
             Err(_) => Err(End::Lost),
             Ok(enforcing) => {
@@ -323,6 +348,7 @@ impl<L: Launch, S: LeafSigner> Pod<L, S> {
                 let end = Session {
                     pod_uid,
                     oci_mirror_addr: self.oci_mirror_addr,
+                    cache_addr: self.cache_addr,
                     leaves,
                     pair: &mut pair,
                     enforcing,
@@ -568,8 +594,13 @@ impl<P: Pair, S: LeafSigner> Session<'_, P, S> {
         let latest = self.changes.borrow_and_update().clone();
         let next = match latest {
             // Logged where it was decided.
-            Ok(assignment) => Enforcing::of(assignment, self.pod_uid, self.oci_mirror_addr)
-                .map_err(|_| End::Lost)?,
+            Ok(assignment) => Enforcing::of(
+                assignment,
+                self.pod_uid,
+                self.oci_mirror_addr,
+                self.cache_addr,
+            )
+            .map_err(|_| End::Lost)?,
             Err(_) => return Err(End::Failed(FailureCode::PolicyDigestMismatch)),
         };
         let change = self.enforcing.change_to(&next);

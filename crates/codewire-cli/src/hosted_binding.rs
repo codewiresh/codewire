@@ -117,6 +117,7 @@ impl AttemptError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BuildCacheBinding {
     pub cache_origin: String,
+    pub cache_endpoint: Option<String>,
     pub org_id: String,
     pub read_only: bool,
 }
@@ -144,9 +145,13 @@ fn parse_build_cache(
 ) -> Option<BuildCacheBinding> {
     let origin = codewire_daemon_proto::sandbox_server_origin(&cache.cache_origin);
     let org_id = cache.org_id.trim();
+    let cache_endpoint = Some(cache.cache_endpoint.trim())
+        .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+        .map(str::to_owned);
     match (origin, !org_id.is_empty()) {
         (Some(cache_origin), true) => Some(BuildCacheBinding {
             cache_origin: cache_origin.to_owned(),
+            cache_endpoint,
             org_id: org_id.to_owned(),
             read_only: cache.read_only,
         }),
