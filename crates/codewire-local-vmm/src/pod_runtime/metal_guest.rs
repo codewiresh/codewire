@@ -159,7 +159,7 @@ pub async fn boot_metal_hosted_vm(
             VmState::New
         },
         egress_mode: EgressMode::Broker,
-        workspace_init: HostedWorkspaceInit::Image,
+        workspace_init: HostedWorkspaceInit::Systemd,
         restore_generation: None,
         runtime_image_digest: None,
         oci_pull_only: false,
@@ -186,7 +186,13 @@ pub async fn boot_metal_hosted_vm(
         false,
     )?;
 
-    let prepared = runner.prepare(request).await?;
+    let prepared = runner
+        .prepare_hosted(
+            request,
+            settings.egress_mode.hosted(),
+            settings.workspace_init,
+        )
+        .await?;
     let log_forwarder = guest_log::forward(&prepared.paths().vsock_socket)?;
     let mut running = match runner.start(prepared).await {
         Ok(running) => running,
