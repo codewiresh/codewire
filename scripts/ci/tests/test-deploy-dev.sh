@@ -216,8 +216,11 @@ assert_build_half() {
       || grep -Fq 'CODEWIRE_CI_SCCACHE_BUCKET_UNTRUSTED' <<<"$job"; then
     fail "$half half consumes the untrusted cache"
   fi
-  grep -Fq "          CODEWIRE_RUNTIME_CARRY_FORWARD: '0'" <<<"$job" ||
-    fail "$half half carry-forward must stay gated until codewire/deploy accepts carried provenance"
+  grep -Fq "          CODEWIRE_RUNTIME_CARRY_FORWARD: '1'" <<<"$job" ||
+    fail "$half half must enable verified runtime carry-forward (#2353)"
+  if grep -Fq "          CODEWIRE_RUNTIME_CARRY_FORWARD: '0'" <<<"$job"; then
+    fail "$half half must not disable verified runtime carry-forward"
+  fi
   # shellcheck disable=SC2016 # Match the literal workflow expression.
   grep -Fq '          CODEWIRE_DEPLOY_BASELINE_SHA: ${{ needs.deploy-selection.outputs.baseline_sha }}' \
     <<<"$job" || fail "$half half does not receive the planner-certified deployed baseline"

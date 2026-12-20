@@ -177,12 +177,13 @@ jobs:
           SCCACHE_ENDPOINT: ${{ vars.CODEWIRE_R2_CACHE_ENDPOINT }}
           CODEWIRE_SCCACHE_PREFIX: protected/codewire/v1
           CODEWIRE_SCCACHE_CREDENTIALS_FILE: ${{ runner.temp }}/codewire-sccache-r2-protected.aws
-          # Trusted planner change context for selective rebuilds. A family
-          # the planner certifies unaffected carries its exact deployed
-          # digest forward instead of rebuilding. The gate stays 0 until
-          # codewire/deploy accepts carried provenance (issue #2353); every
-          # ambiguity fails closed to a full source build.
-          CODEWIRE_RUNTIME_CARRY_FORWARD: '0'
+          # Trusted planner change context for selective rebuilds (#2353). A
+          # family the planner certifies unaffected carries its exact deployed
+          # digest forward instead of rebuilding; codewire/deploy verifies the
+          # signed dev.codewire.built-from-sha annotation, SLSA vcs.revision,
+          # Git ancestry, and planner state. Every ambiguity fails closed to a
+          # full source build.
+          CODEWIRE_RUNTIME_CARRY_FORWARD: '1'
           CODEWIRE_DEPLOY_BASELINE_SHA: ${{ needs.deploy-selection.outputs.baseline_sha }}
           CODEWIRE_IMAGE_STATE_DASHBOARD: ${{ needs.deploy-selection.outputs.dashboard_image_state }}
           CODEWIRE_IMAGE_STATE_DERP: ${{ needs.deploy-selection.outputs.derp_image_state }}
@@ -236,8 +237,8 @@ jobs:
           SCCACHE_ENDPOINT: ${{ vars.CODEWIRE_R2_CACHE_ENDPOINT }}
           CODEWIRE_SCCACHE_PREFIX: protected/codewire/v1
           CODEWIRE_SCCACHE_CREDENTIALS_FILE: ${{ runner.temp }}/codewire-sccache-r2-protected.aws
-          # Carry-forward stays gated (issue #2353); see the service images.
-          CODEWIRE_RUNTIME_CARRY_FORWARD: '0'
+          # Verified carry-forward enabled (#2353); see the service images.
+          CODEWIRE_RUNTIME_CARRY_FORWARD: '1'
           CODEWIRE_DEPLOY_BASELINE_SHA: ${{ needs.deploy-selection.outputs.baseline_sha }}
           CODEWIRE_IMAGE_STATE_DAEMON: ${{ needs.deploy-selection.outputs.daemon_image_state }}
         run: scripts/ci/images/build-push-runtime-images.sh daemon
