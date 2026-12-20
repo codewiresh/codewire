@@ -7,6 +7,11 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 description = "TLS front door for an environment's bound egress hosts, with a per-environment CA"
 
+[features]
+# Exposes the ClientHello SNI and HTTP request routing parsers for `fuzz/`;
+# builds nothing else.
+fuzzing = []
+
 [dependencies]
 bytes = { workspace = true }
 codewire-egress-policy = { workspace = true }

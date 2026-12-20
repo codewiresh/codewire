@@ -17,14 +17,16 @@ const HANDSHAKE_CLIENT_HELLO: u8 = 1;
 const EXTENSION_SERVER_NAME: usize = 0;
 const NAME_TYPE_HOST_NAME: usize = 0;
 
-pub(crate) enum Hello {
+#[derive(Debug, Eq, PartialEq)]
+pub enum Hello {
     /// A complete ClientHello and its host_name, if it has one.
     ClientHello { server_name: Option<Vec<u8>> },
     /// Anything else, including a stream that ends before a whole ClientHello.
     NotClientHello,
 }
 
-pub(crate) enum HelloError {
+#[derive(Debug, Eq, PartialEq)]
+pub enum HelloError {
     /// A ClientHello that would need more than [`MAX_CLIENT_HELLO_BYTES`].
     TooLarge,
     Io,
@@ -33,10 +35,7 @@ pub(crate) enum HelloError {
 /// Reads handshake records into `read` until they hold a whole ClientHello.
 /// Never reads past the record it needs, nor past [`MAX_CLIENT_HELLO_BYTES`];
 /// `read` always holds exactly the bytes taken from `stream`.
-pub(crate) async fn read_client_hello<S>(
-    stream: &mut S,
-    read: &mut BytesMut,
-) -> Result<Hello, HelloError>
+pub async fn read_client_hello<S>(stream: &mut S, read: &mut BytesMut) -> Result<Hello, HelloError>
 where
     S: AsyncRead + Unpin,
 {

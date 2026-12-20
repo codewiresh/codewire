@@ -20,6 +20,13 @@ codewire-netstack = { path = "../crates/codewire-netstack" }
 codewire-tailnet = { path = "../crates/codewire-tailnet" }
 codewire-ext4-scrub = { path = "../crates/codewire-ext4-scrub", features = ["fuzzing"] }
 codewire-network-session = { path = "../crates/codewire-network-session" }
+codewire-egress-front-door = { path = "../crates/codewire-egress-front-door", features = ["fuzzing"] }
+codewire-credential-bridge = { path = "../crates/codewire-credential-bridge" }
+codewire-daemon-proto = { path = "../crates/codewire-daemon-proto" }
+axum = { version = "0.8", default-features = false }
+bytes = "1"
+http = "1"
+tokio = { version = "1", features = ["io-util", "time"] }
 uuid = "=1.23.2"
 libfuzzer-sys = "=0.4.13"
 
@@ -68,6 +75,20 @@ bench = false
 [[bin]]
 name = "network_session_frame"
 path = "fuzz_targets/network_session_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_front_door"
+path = "fuzz_targets/egress_front_door.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "credential_bridge_ingress"
+path = "fuzz_targets/credential_bridge_ingress.rs"
 test = false
 doc = false
 bench = false

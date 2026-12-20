@@ -12,6 +12,8 @@ targets for the parsers that read bytes Codewire does not control.
 | `netstack_dns_question` | `codewire_netstack::parse_ipv4_dns_question`, `build_ipv4_dns_response` | the guest |
 | `ext4_scrub_tool_output` | `codewire_ext4_scrub`'s `dumpe2fs` and `debugfs` output parsers: `free_ranges`, `used_inodes`, `block_count`, `block_size`, `parse_extent` | a crafted filesystem on a restored Block volume, through e2fsprogs |
 | `network_session_frame` | `codewire_network_session`'s `encoded_network_frame_len`, `NetworkSession::decode_frame`/`decode_packet`, and the hosted hello parsers `decode_prefix`, `body_len`, `decode_body`, `decode_answer` | the guest, before anything about its stream is trusted |
+| `egress_front_door` | `codewire_egress_front_door`'s TLS ClientHello SNI parser (`read_client_hello`) and HTTP/1.1 & HTTP/2 host-binding/upgrade router (`route`) | the guest, on raw TCP before TLS and decrypted HTTP before credential injection |
+| `credential_bridge_ingress` | `codewire_credential_bridge`'s HTTP request classifiers (`classify_http_request`, `classify_intercepted_request`) and `FrontDoorRouter` protobuf envelope/session router | the guest environment's HTTP requests and front-door bridge frames |
 
 Each target asserts that its parser or preprocessor never panics, plus a
 property of what it accepts, written in the target's header comment. The CLI

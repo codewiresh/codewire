@@ -51,6 +51,12 @@ pub use hyper::body::Incoming;
 pub use rustls::sign::CertifiedKey;
 pub use signed::SignedLeaves;
 
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing {
+    pub use crate::hello::{Hello, HelloError, read_client_hello};
+    pub use crate::serve::{Route, route};
+}
+
 /// The most bytes read while looking for a ClientHello. A real one is a few
 /// hundred bytes to a few KiB, even with post-quantum key shares.
 pub const MAX_CLIENT_HELLO_BYTES: usize = 16 * 1024;

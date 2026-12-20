@@ -44,7 +44,7 @@ pub(crate) struct Connection<B> {
 
 /// What a request may become, decided before the back end sees it.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Route {
+pub enum Route {
     Ordinary,
     WebSocket,
 }
@@ -201,7 +201,7 @@ impl<B: Backend> Connection<B> {
 
 /// Checks a request before the back end sees it and puts its URI in origin
 /// form. `Err` is the status to answer with instead.
-pub(crate) fn route<T>(
+pub fn route<T>(
     request: &mut Request<T>,
     host: &str,
     port: u16,
