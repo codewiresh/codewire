@@ -5481,7 +5481,6 @@ if (app) {
   const FULL_NAV_ACTION_RE = /\/_actions\/(sign-out|delete-account|sign-in-methods\/connect|github\/(authorize|install)|(gmail|slack|notion)\/start|portal|switch-plan|accept)(\/|$|\?)/;
   const SETTINGS_URL_RE = /^\/(settings(\/.*)?|[^/]+\/(members|billing|api-keys|presets|secrets|network-policies|tailscale)(\/.*)?)$/;
   const FIXTURE_SETTINGS_URL_RE = /\/reference\/fixtures\/(settings-[a-z0-9-]+\.html|organization-(members|billing|api-keys|presets|secrets|network-policies|tailscale)\.html|application-secrets\.html|network-policies\.html|tailscale-connections\.html)$/;
-  const EXCLUDED_RAIL_RE = /^\/(admin(\/|$)|[^/]+\/(snapshots\/)?$)|\/reference\/fixtures\/(sandboxes|snapshots|admin-[a-z0-9-]+)\.html$/;
   const DEFAULT_ICON_SPRITE = "/assets/codewire/icons-v2.svg";
   const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -5653,21 +5652,23 @@ if (app) {
     const sourceNav = doc.querySelector(".cw-context-nav-links");
     if (!sourceNav || !railSlot) return;
     const nav = sourceNav.cloneNode(true);
-    // Remove Admin section and workspace-only links (Sandboxes, Snapshots) from the modal rail.
+    // Remove sections and links explicitly excluded from the modal rail (Admin, workspace-only links).
+    nav.querySelectorAll("[data-settings-modal-exclude]").forEach((el) => el.remove());
     const adminHeading = nav.querySelector("#settings-admin-title");
     if (adminHeading) {
       const adminList = adminHeading.nextElementSibling;
       adminHeading.remove();
       if (adminList?.tagName === "UL") adminList.remove();
     }
+    // Keep only Settings routes in the modal rail; never rely on a path-exclusion regex that can strip /settings/.
     nav.querySelectorAll("a.cw-nav-link").forEach((link) => {
       const href = link.getAttribute("href") || "";
-      let pathname = href;
-      try { pathname = new URL(href, window.location.href).pathname; } catch {}
-      if (EXCLUDED_RAIL_RE.test(pathname)) {
+      if (!isSettingsRoute(href)) {
         link.closest("li")?.remove();
         return;
       }
+      let pathname = href;
+      try { pathname = new URL(href, window.location.href).pathname; } catch {}
       if (!link.querySelector(".cw-icon")) {
         const label = document.createElement("span");
         label.textContent = link.textContent.trim();

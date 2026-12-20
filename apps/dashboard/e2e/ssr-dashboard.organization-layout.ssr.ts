@@ -629,3 +629,118 @@ test("settings modal secondary screen preserves form.cw-dialog-body, external su
   expect(tsParams.get("name")).toBe("corp-tailnet");
   expect(tsParams.get("provider")).toBe("tailscale");
 });
+
+test("settings modal rail preserves Account and all real-route Settings links while excluding workspace and Admin links", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+
+  const realRoutes: { path: string; label: string; scope: "personal" | "organization"; section: string }[] = [
+    { path: "/settings/", label: "Account", scope: "personal", section: "account" },
+    { path: "/settings/credentials/", label: "Credentials", scope: "personal", section: "credentials" },
+    { path: "/settings/api-keys/", label: "API keys", scope: "personal", section: "api-keys" },
+    { path: "/settings/invitations/", label: "Invitations", scope: "personal", section: "invitations" },
+    { path: "/acme/presets/", label: "Presets", scope: "organization", section: "presets" },
+    { path: "/acme/secrets/", label: "Secrets", scope: "organization", section: "secrets" },
+    { path: "/acme/network-policies/", label: "Network policies", scope: "organization", section: "network-policies" },
+    { path: "/acme/tailscale/", label: "Tailscale", scope: "organization", section: "tailscale" },
+    { path: "/acme/api-keys/", label: "API keys", scope: "organization", section: "api-keys" },
+    { path: "/acme/members/", label: "Members", scope: "organization", section: "members" },
+    { path: "/acme/billing/", label: "Billing", scope: "organization", section: "billing" },
+  ];
+
+  const renderRealSettingsDoc = (active: typeof realRoutes[number], includeExcludeAttr: boolean) => {
+    const excludeAttr = includeExcludeAttr ? " data-settings-modal-exclude" : "";
+    const personalItems = realRoutes
+      .filter((r) => r.scope === "personal")
+      .map((r) => `<li><a class="cw-nav-link" href="${r.path}"${r.path === active.path ? ' aria-current="page"' : ""}>${r.label}</a></li>`)
+      .join("");
+    const orgItems = [
+      `<li${excludeAttr}><a class="cw-nav-link" href="/acme/">Sandboxes</a></li>`,
+      `<li${excludeAttr}><a class="cw-nav-link" href="/acme/snapshots/">Snapshots</a></li>`,
+      ...realRoutes
+        .filter((r) => r.scope === "organization")
+        .map((r) => `<li><a class="cw-nav-link" href="${r.path}"${r.path === active.path ? ' aria-current="page"' : ""}>${r.label}</a></li>`),
+    ].join("");
+    return `<!doctype html><html lang="en"><body>
+      <aside class="cw-context-nav"><nav class="cw-context-nav-links" aria-label="Settings">
+        <h3 id="settings-personal-title" class="cw-section-label">Personal</h3>
+        <ul aria-labelledby="settings-personal-title">${personalItems}</ul>
+        <h3 id="settings-organization-title" class="cw-section-label">Organization · Acme</h3>
+        <ul aria-labelledby="settings-organization-title">${orgItems}</ul>
+        <h3 id="settings-admin-title" class="cw-section-label"${excludeAttr}>Admin</h3>
+        <ul aria-labelledby="settings-admin-title"${excludeAttr}>
+          <li><a class="cw-nav-link" href="/admin/">Overview</a></li>
+          <li><a class="cw-nav-link" href="/admin/accounts/">Accounts</a></li>
+          <li><a class="cw-nav-link" href="/admin/organizations/">Organizations</a></li>
+          <li><a class="cw-nav-link" href="/admin/rate-limits/">Rate limits</a></li>
+          <li><a class="cw-nav-link" href="/admin/billing/">Billing catalog</a></li>
+          <li><a class="cw-nav-link" href="/admin/pricing/">Pricing</a></li>
+          <li><a class="cw-nav-link" href="/admin/audit/">Audit log</a></li>
+          <li><a class="cw-nav-link" href="/admin/feedback/">Feedback</a></li>
+        </ul>
+      </nav></aside>
+      <div class="cw-context-main cw-settings-content">
+        <header class="cw-page-header cw-page-header--stacked">
+          <div class="cw-page-header-row"><h1 class="cw-page-title">${active.label} (${active.scope})</h1></div>
+        </header>
+      </div>
+    </body></html>`;
+  };
+
+  let includeExcludeAttr = true;
+  await page.route("**/{settings/**,acme/**,settings-account.html}", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const target = pathname.endsWith("settings-account.html")
+      ? realRoutes[0]
+      : realRoutes.find((r) => r.path === pathname);
+    if (!target) {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: renderRealSettingsDoc(target, includeExcludeAttr),
+    });
+  });
+
+  await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
+  // Rewrite the trigger href to the real server path /settings/ so opening the modal exercises real routes end-to-end.
+  await page.evaluate(() => {
+    document.querySelectorAll<HTMLAnchorElement>("a[data-settings-modal-trigger]").forEach((a) => {
+      a.setAttribute("href", "/settings/");
+    });
+  });
+
+  for (const mode of [true, false]) {
+    includeExcludeAttr = mode;
+    await page.keyboard.press("Control+Shift+,");
+    const modal = page.locator("dialog[data-settings-modal]");
+    await expect(modal).toBeVisible();
+    await expect(modal.locator(".cw-settings-modal-pane h1.cw-page-title")).toHaveText("Account (personal)");
+
+    const rail = modal.locator(".cw-settings-modal-body > .cw-context-nav");
+    // Every required Personal and Organization Settings item must remain present, with an icon.
+    const expectedHrefs = realRoutes.map((r) => r.path);
+    const actualHrefs = await rail.locator("a.cw-nav-link").evaluateAll((links) =>
+      links.map((a) => a.getAttribute("href")),
+    );
+    expect(actualHrefs).toEqual(expectedHrefs);
+    await expect(rail.locator("a.cw-nav-link svg.cw-icon")).toHaveCount(expectedHrefs.length);
+
+    // Workspace-only links and Admin section must be excluded from the modal rail.
+    await expect(rail.locator('a[href="/acme/"], a[href="/acme/snapshots/"], a[href^="/admin/"]')).toHaveCount(0);
+    await expect(rail.locator("#settings-admin-title")).toHaveCount(0);
+
+    // Navigate through every real Settings route in the modal rail, ending back on Account (/settings/).
+    for (const target of [...realRoutes.slice(1), realRoutes[0]]) {
+      await rail.locator(`a.cw-nav-link[href="${target.path}"]`).click();
+      await expect(modal.locator(".cw-settings-modal-pane h1.cw-page-title")).toHaveText(`${target.label} (${target.scope})`);
+      await expect(rail.locator(`a.cw-nav-link[href="${target.path}"]`)).toHaveAttribute("aria-current", "page");
+      await expect.poll(() => new URL(page.url()).pathname).toBe(target.path);
+    }
+
+    await page.keyboard.press("Escape");
+    await expect(modal).toBeHidden();
+  }
+});

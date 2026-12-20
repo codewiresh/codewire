@@ -1847,6 +1847,67 @@ mod tests {
         assert_eq!(article("member"), "a member");
         assert_eq!(approved_delete_account_error("unknown"), "");
     }
+
+    #[test]
+    fn settings_sidebar_inventory_and_modal_exclusions_match_contract() {
+        let mut view = dashboard_view();
+        view.has_selected_organization = true;
+        view.selected_organization_name = "Acme".into();
+        view.selected_organization_slug = "acme".into();
+        view.selected_organization_url = "/acme/".into();
+        view.is_admin = true;
+        let settings = SettingsPageView {
+            csrf_token: "csrf".into(),
+            ..Default::default()
+        };
+        let body = SettingsTemplate {
+            view: &view,
+            settings: &settings,
+        }
+        .render()
+        .expect("render account settings with org and admin");
+
+        let nav_start = body
+            .find(r#"<nav class="cw-context-nav-links""#)
+            .expect("settings navigation");
+        let nav_end = body[nav_start..].find("</nav>").expect("end of nav") + nav_start;
+        let nav = &body[nav_start..nav_end];
+
+        for expected in [
+            r#"<li><a class="cw-nav-link" href="/settings/" aria-current="page">Account</a></li>"#,
+            r#"<li><a class="cw-nav-link" href="/settings/credentials/">Credentials</a></li>"#,
+            r#"<li><a class="cw-nav-link" href="/settings/api-keys/">API keys</a></li>"#,
+            r#"<li><a class="cw-nav-link" href="/settings/invitations/">Invitations</a></li>"#,
+            r#"<li data-settings-modal-exclude><a class="cw-nav-link" href="/acme/">Sandboxes</a></li>"#,
+            r#"<li data-settings-modal-exclude><a class="cw-nav-link" href="/acme/snapshots/">Snapshots</a></li>"#,
+            r#"<li><a class="cw-nav-link" href="/acme/presets/">Presets</a></li>"#,
+            r#"<li><a class="cw-nav-link" href="/acme/secrets/">Secrets</a></li>"#,
+            r#"<li><a class="cw-nav-link" href="/acme/network-policies/">Network policies</a></li>"#,
+            r#"<li><a class="cw-nav-link" href="/acme/tailscale/">Tailscale</a></li>"#,
+            r#"<li><a class="cw-nav-link" href="/acme/api-keys/">API keys</a></li>"#,
+            r#"<li><a class="cw-nav-link" href="/acme/members/">Members</a></li>"#,
+            r#"<li><a class="cw-nav-link" href="/acme/billing/">Billing</a></li>"#,
+            r#"<h3 id="settings-admin-title" class="cw-section-label" data-settings-modal-exclude>Admin</h3>"#,
+            r#"<ul aria-labelledby="settings-admin-title" data-settings-modal-exclude>"#,
+            r#"href="/admin/">Overview</a>"#,
+            r#"href="/admin/accounts/">Accounts</a>"#,
+            r#"href="/admin/organizations/">Organizations</a>"#,
+            r#"href="/admin/rate-limits/">Rate limits</a>"#,
+            r#"href="/admin/billing/">Billing catalog</a>"#,
+            r#"href="/admin/pricing/">Pricing</a>"#,
+            r#"href="/admin/audit/">Audit log</a>"#,
+            r#"href="/admin/feedback/">Feedback</a>"#,
+        ] {
+            assert!(nav.contains(expected), "settings nav missing {expected}");
+        }
+
+        // Personal and Organization Settings links must never carry data-settings-modal-exclude.
+        assert!(
+            !nav.contains(
+                r#"data-settings-modal-exclude><a class="cw-nav-link" href="/settings/""#
+            )
+        );
+    }
 }
 
 #[cfg(test)]
