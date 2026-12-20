@@ -850,10 +850,21 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         name: &str,
     ) -> anyhow::Result<Option<MemberFacts>> {
         if namespace == RUNTIME_PROFILE_METAL_V2 || self.has_metal_key(name) {
-            self.metal.attested_pod(namespace, name).await
-        } else {
-            self.primary.attested_pod(namespace, name).await
+            return self
+                .metal
+                .attested_pod(RUNTIME_PROFILE_METAL_V2, name)
+                .await;
         }
+        if let Some(facts) = self.primary.attested_pod(namespace, name).await? {
+            return Ok(Some(facts));
+        }
+        // Multi-replica egress RPCs (`ReportEnforcement`, `WatchAssignment`)
+        // name a `metal-v2` VM using the default sandbox namespace on a replica
+        // whose in-memory `metal_keys` map did not create it. Fall back to
+        // `MetalDriver` only after the primary runtime reports not found.
+        self.metal
+            .attested_pod(RUNTIME_PROFILE_METAL_V2, name)
+            .await
     }
 
     async fn attested_pod_live(
@@ -862,10 +873,17 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         name: &str,
     ) -> anyhow::Result<Option<MemberFacts>> {
         if namespace == RUNTIME_PROFILE_METAL_V2 || self.has_metal_key(name) {
-            self.metal.attested_pod_live(namespace, name).await
-        } else {
-            self.primary.attested_pod_live(namespace, name).await
+            return self
+                .metal
+                .attested_pod_live(RUNTIME_PROFILE_METAL_V2, name)
+                .await;
         }
+        if let Some(facts) = self.primary.attested_pod_live(namespace, name).await? {
+            return Ok(Some(facts));
+        }
+        self.metal
+            .attested_pod_live(RUNTIME_PROFILE_METAL_V2, name)
+            .await
     }
 
     fn invalidate_pod_attestation(&self, pod_uid: &str) {

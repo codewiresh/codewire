@@ -347,7 +347,9 @@ impl EgressServiceState {
     }
 
     /// The named guest Pod, if it is a broker-mode workspace on `node`.
-    async fn guest_on_node(&self, guest: &GuestPod, node: &str) -> Result<(), ConnectError> {
+    /// Returns the resolved [`GuestPod`] (preserving `"metal-v2"` when the
+    /// attested member is a `metal-v2` VM).
+    async fn guest_on_node(&self, guest: &GuestPod, node: &str) -> Result<GuestPod, ConnectError> {
         self.guest_on_node_checked(guest, node, false, false).await
     }
 
@@ -358,7 +360,7 @@ impl EgressServiceState {
         guest: &GuestPod,
         node: &str,
         allow_oci_cache_build: bool,
-    ) -> Result<(), ConnectError> {
+    ) -> Result<GuestPod, ConnectError> {
         self.guest_on_node_checked(guest, node, false, allow_oci_cache_build)
             .await
     }
@@ -369,7 +371,7 @@ impl EgressServiceState {
         guest: &GuestPod,
         node: &str,
         allow_oci_cache_build: bool,
-    ) -> Result<(), ConnectError> {
+    ) -> Result<GuestPod, ConnectError> {
         self.guest_on_node_checked(guest, node, true, allow_oci_cache_build)
             .await
     }
@@ -380,7 +382,7 @@ impl EgressServiceState {
         node: &str,
         live: bool,
         allow_oci_cache_build: bool,
-    ) -> Result<(), ConnectError> {
+    ) -> Result<GuestPod, ConnectError> {
         let facts = if live {
             self.attestation
                 .attested_pod_live(&guest.namespace, &guest.name)
@@ -392,8 +394,24 @@ impl EgressServiceState {
         }
         .map_err(|error| unavailable("read the guest Pod", error))?
         .ok_or_else(denied)?;
+        let resolved = if facts.namespace.as_deref()
+            == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+            && facts
+                .labels
+                .get(crate::sandbox::RUNTIME_PROFILE_LABEL)
+                .map(String::as_str)
+                == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+        {
+            GuestPod {
+                namespace: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+                name: guest.name.clone(),
+                uid: guest.uid.clone(),
+            }
+        } else {
+            guest.clone()
+        };
         admission::guest_on_node_for_stream(
-            guest.reviewed(),
+            resolved.reviewed(),
             &facts,
             node,
             &self.sandbox_namespace,
@@ -401,10 +419,11 @@ impl EgressServiceState {
         )
         .map_err(|refusal| {
             self.attestation
-                .invalidate_pod_name_attestation(&guest.namespace, &guest.name);
-            tracing::info!(?refusal, pod = %guest.name, "egress guest refused");
+                .invalidate_pod_name_attestation(&resolved.namespace, &resolved.name);
+            tracing::info!(?refusal, pod = %resolved.name, "egress guest refused");
             denied()
-        })
+        })?;
+        Ok(resolved)
     }
 
     /// The out-of-band half of the self-check (#4000 P6, #4964): the
@@ -1178,7 +1197,7 @@ impl Watch {
         if tokio::time::Instant::now() >= self.caller.expires_at {
             return Err(expired());
         }
-        result
+        result.map(|_| ())
     }
 }
 
@@ -1371,7 +1390,8 @@ impl EgressService for EgressConnectService {
         let caller = self.state.caller(&ctx, CallerUse::HeldStream).await?;
         let request = request.view();
         let guest = self.state.named_guest(request.pod_name, request.pod_uid);
-        self.state
+        let guest = self
+            .state
             .guest_on_node_for_stream(&guest, &caller.node, request.image_pull)
             .await?;
         let first = self
@@ -1532,7 +1552,7 @@ impl EgressService for EgressConnectService {
             if let Ok(uid) = uuid::Uuid::parse_str(&guest.uid) {
                 tracing::Span::current().record("pod_uid", tracing::field::display(uid));
             }
-            self.state.guest_on_node(&guest, &node).await?;
+            let guest = self.state.guest_on_node(&guest, &node).await?;
             let Some(binding) = self.state.live_binding(&guest).await? else {
                 return Err(denied());
             };
