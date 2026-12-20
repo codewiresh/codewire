@@ -452,6 +452,7 @@ fn a_card_on_file_asks_for_credit() {
         cloud_activation_pending: false,
         assistant_channels: false,
         artifacts: false,
+        mesh_inbox: false,
     });
     let mut form = super::super::environments::default_create_form(CSRF.into(), true);
     form.credit_refusal = Some(crate::billing_banner::CreditRefusal {

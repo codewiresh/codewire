@@ -38,6 +38,8 @@ mod credit_database_tests;
 mod dedicated_cpu_database_tests;
 #[cfg(test)]
 mod gvisor_database_tests;
+#[cfg(test)]
+mod mesh_inbox_database_tests;
 pub mod migrate;
 pub mod node_maintenance;
 #[cfg(test)]
@@ -183,6 +185,7 @@ pub struct AdminOrg {
     pub tailscale: bool,
     pub artifacts: bool,
     pub rex_hub: bool,
+    pub mesh_inbox: bool,
 }
 
 /// Shared global organization query used by AdminService.
@@ -191,7 +194,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, dedicated_cpu,
                   agent_chat, automations_enabled, gvisor_environments_enabled,
                   assistant_channels_enabled, artifacts_enabled,
-                  rex_hub_enabled
+                  rex_hub_enabled, mesh_inbox_enabled
            FROM organizations
            ORDER BY name ASC"#,
     )
@@ -224,6 +227,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
             tailscale: true,
             artifacts: r.try_get("artifacts_enabled").map_err(AppError::from)?,
             rex_hub: r.try_get("rex_hub_enabled").map_err(AppError::from)?,
+            mesh_inbox: r.try_get("mesh_inbox_enabled").map_err(AppError::from)?,
         });
     }
 
@@ -1265,6 +1269,60 @@ pub(crate) async fn set_organization_rex_hub_core(
     Ok(previous)
 }
 
+/// Updates the organization Agent Mesh Inbox switch and its audit entry in one transaction.
+pub(crate) async fn set_organization_mesh_inbox_core(
+    pool: &sqlx::PgPool,
+    actor_user_id: &str,
+    organization_id: &str,
+    mesh_inbox: bool,
+) -> AppResult<bool> {
+    let failure = |action: &'static str| {
+        move |error| {
+            tracing::error!(error = %error, action, "admin: organization mesh_inbox");
+            AppError::InternalMsg(
+                "failed to update the organization's Agent Mesh Inbox setting".into(),
+            )
+        }
+    };
+    let mut transaction = pool.begin().await.map_err(failure("start the update"))?;
+    let previous: Option<bool> =
+        sqlx::query_scalar("SELECT mesh_inbox_enabled FROM organizations WHERE id = $1 FOR UPDATE")
+            .bind(organization_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(failure("read the organization"))?;
+    let previous = previous.ok_or_else(|| AppError::NotFound("organization not found".into()))?;
+    if previous == mesh_inbox {
+        return Ok(previous);
+    }
+    sqlx::query(
+        "UPDATE organizations SET mesh_inbox_enabled = $2, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(organization_id)
+    .bind(mesh_inbox)
+    .execute(&mut *transaction)
+    .await
+    .map_err(failure("update the organization"))?;
+    sqlx::query(
+        r#"INSERT INTO audit_logs (id, timestamp, action, user_id, metadata, severity)
+           VALUES (gen_random_uuid()::text, NOW(), 'admin.organization.mesh_inbox_set', $1, $2, 'warn')"#,
+    )
+    .bind(actor_user_id)
+    .bind(serde_json::json!({
+        "organization_id": organization_id,
+        "previous": previous,
+        "mesh_inbox": mesh_inbox,
+    }))
+    .execute(&mut *transaction)
+    .await
+    .map_err(failure("record the audit entry"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(failure("commit the update"))?;
+    Ok(previous)
+}
+
 /// Shared quota read used by AdminService.
 pub(crate) async fn get_organization_environment_quota_core(
     pool: &sqlx::PgPool,
@@ -1563,6 +1621,7 @@ pub struct AdminOrganizationOverview {
     pub tailscale: bool,
     pub artifacts: bool,
     pub rex_hub: bool,
+    pub mesh_inbox: bool,
     pub members: Vec<AdminOrganizationMember>,
     pub billing: AdminOrganizationBilling,
     /// The rate card, credit balance and newest ledger entries (#3381).
@@ -1593,12 +1652,13 @@ pub(crate) async fn get_organization_overview_core(
         bool,
         bool,
         bool,
+        bool,
     );
     let organization: Option<OrganizationRow> = sqlx::query_as(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, billing_exempt,
                   dedicated_cpu, agent_chat, automations_enabled, gvisor_environments_enabled,
                   assistant_channels_enabled, artifacts_enabled,
-                  rex_hub_enabled
+                  rex_hub_enabled, mesh_inbox_enabled
            FROM organizations WHERE id = $1"#,
     )
     .bind(organization_id)
@@ -1620,6 +1680,7 @@ pub(crate) async fn get_organization_overview_core(
         assistant_channels,
         artifacts,
         rex_hub,
+        mesh_inbox,
     )) = organization
     else {
         return Err(AppError::NotFound("organization not found".into()));
@@ -1721,6 +1782,7 @@ pub(crate) async fn get_organization_overview_core(
         tailscale: true,
         artifacts,
         rex_hub,
+        mesh_inbox,
         members,
         billing: AdminOrganizationBilling {
             billing_plan,

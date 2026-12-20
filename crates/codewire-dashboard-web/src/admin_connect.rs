@@ -15,9 +15,9 @@ use codewire_admin_proto::codewire::admin::v1::{
     SetOrganizationAssistantChannelsRequest, SetOrganizationAutomationsRequest,
     SetOrganizationConfidentialEnvironmentsRequest, SetOrganizationDedicatedCpuRequest,
     SetOrganizationEnvironmentQuotaRequest, SetOrganizationGvisorEnvironmentsRequest,
-    SetOrganizationRateCardRequest, SetOrganizationRexHubRequest, SetPlanArchivedRequest,
-    SetPriceArchivedRequest, SuspendAccountRequest, UnsuspendAccountRequest, UpdatePlanRequest,
-    UpdatePriceRequest, UpdateSettingRequest,
+    SetOrganizationMeshInboxRequest, SetOrganizationRateCardRequest, SetOrganizationRexHubRequest,
+    SetPlanArchivedRequest, SetPriceArchivedRequest, SuspendAccountRequest,
+    UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest, UpdateSettingRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -317,6 +317,7 @@ pub(crate) struct AdminOrganizationView {
     pub(crate) assistant_channels: bool,
     pub(crate) artifacts: bool,
     pub(crate) rex_hub: bool,
+    pub(crate) mesh_inbox: bool,
     /// The card's name, as the page shows it.
     pub(crate) rate_card: String,
     pub(crate) rate_cards: Vec<RateCardOption>,
@@ -917,6 +918,7 @@ pub(crate) async fn organization(
         assistant_channels: organization.assistant_channels,
         artifacts: organization.artifacts,
         rex_hub: organization.rex_hub,
+        mesh_inbox: organization.mesh_inbox,
         confidential_environments: confidential
             .as_ref()
             .map(|ids| ids.contains(&organization.id)),
@@ -1145,6 +1147,22 @@ pub(crate) async fn set_organization_rex_hub(
         .set_organization_rex_hub(SetOrganizationRexHubRequest {
             organization_id: organization_id.to_owned(),
             rex_hub,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn set_organization_mesh_inbox(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization_id: &str,
+    mesh_inbox: bool,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .set_organization_mesh_inbox(SetOrganizationMeshInboxRequest {
+            organization_id: organization_id.to_owned(),
+            mesh_inbox,
             ..Default::default()
         })
         .await?;

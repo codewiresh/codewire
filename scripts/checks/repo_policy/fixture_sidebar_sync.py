@@ -427,6 +427,7 @@ class SidebarFixtureSpec:
     is_admin: bool = False
     selected_organization_automations: bool = True
     selected_organization_artifacts: bool = True
+    selected_organization_mesh_inbox: bool = True
     updates_enabled: bool = True
     updates_active: bool = False
     user_name: str = "Example user"

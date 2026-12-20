@@ -26,6 +26,7 @@ fn organization(can_admin: bool) -> OrganizationContext {
         cloud_activation_pending: false,
         assistant_channels: false,
         artifacts: false,
+        mesh_inbox: false,
     })
 }
 

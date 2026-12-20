@@ -123,6 +123,9 @@ message Organization {
   bool artifacts = 16;
   // Whether this organization has access to per-Mesh virtual Rex servers.
   bool rex_hub = 17;
+  // Whether this organization has access to the Agent Mesh Inbox & Orbit view
+  // (`/{slug}/messages/`).
+  bool mesh_inbox = 18;
 }
 
 message OrganizationMembership {

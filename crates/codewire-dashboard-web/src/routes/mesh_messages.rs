@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 use crate::{
+    error::WebError,
     mesh_connect::{self, MeshInboxMessageRow, MeshNetworkSummaryRow, MeshPeerRow},
-    response::render_page,
+    response::{error_page, render_page},
     routes::organization_governance::{
         action_context, connect_page_error, get_context_without_rail,
     },
@@ -485,6 +486,9 @@ pub(super) async fn page(
             Ok(context) => context,
             Err(response) => return response,
         };
+    if !organization.mesh_inbox {
+        return error_page(WebError::NotFound);
+    }
     let (inbox, load_error) = match load_messages_view(
         &state,
         cookie,
@@ -545,6 +549,9 @@ pub(super) async fn fragment(
             Ok(context) => context,
             Err(response) => return response,
         };
+    if !organization.mesh_inbox {
+        return error_page(WebError::NotFound);
+    }
     let inbox = match load_messages_view(
         &state,
         cookie,
@@ -598,6 +605,9 @@ pub(super) async fn send_action(
             Ok(context) => context,
             Err(response) => return response,
         };
+    if !organization.mesh_inbox {
+        return error_page(WebError::NotFound);
+    }
     let text = submission.text.trim();
     if text.is_empty() {
         return redirect_with_flash(&base_url, "", "empty-message");
@@ -655,6 +665,9 @@ pub(super) async fn ack_action(
             Ok(context) => context,
             Err(response) => return response,
         };
+    if !organization.mesh_inbox {
+        return error_page(WebError::NotFound);
+    }
 
     if submission.ack_all.trim() == "1" {
         let networks =
@@ -742,6 +755,7 @@ mod tests {
             selected_organization_slug: "codewire".into(),
             selected_organization_url: "/codewire/".into(),
             selected_organization_artifacts: true,
+            selected_organization_mesh_inbox: true,
             new_organization_url: "/organizations/new/".into(),
             settings_url: "/codewire/settings/".into(),
             ..DashboardView::default()
@@ -763,6 +777,7 @@ mod tests {
             cloud_activation_pending: false,
             assistant_channels: false,
             artifacts: true,
+            mesh_inbox: true,
         });
         (view, org)
     }
@@ -833,5 +848,30 @@ mod tests {
         assert!(html.contains("/codewire/messages/_actions/ack"));
         assert!(!html.contains("onclick="));
         assert!(!html.contains("onchange="));
+    }
+
+    #[test]
+    fn sidebar_omits_messages_dock_and_search_when_mesh_inbox_disabled() {
+        let (mut view, org) = sample_view();
+        view.selected_organization_mesh_inbox = false;
+        let inbox = build_view(
+            "attention",
+            String::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let html = MeshMessagesTemplate {
+            view: &view,
+            organization: &org,
+            inbox,
+            notice: String::new(),
+            error: String::new(),
+            csrf_token: "csrf-test".into(),
+        }
+        .render()
+        .expect("render mesh messages template");
+        assert!(!html.contains(r#"href="/codewire/messages/""#));
     }
 }

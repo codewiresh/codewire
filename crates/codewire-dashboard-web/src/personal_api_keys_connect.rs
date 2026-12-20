@@ -141,6 +141,7 @@ fn organization_rows(
             cloud_activation_pending: organization.cloud_activation_pending,
             assistant_channels: organization.assistant_channels,
             artifacts: organization.artifacts,
+            mesh_inbox: organization.mesh_inbox,
             slug: organization.slug,
             role,
             can_admin: matches!(role, "Owner" | "Admin")

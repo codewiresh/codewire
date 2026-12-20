@@ -88,6 +88,7 @@ fn organization(cloud_activation_pending: bool) -> OrganizationContext {
         cloud_activation_pending,
         assistant_channels: false,
         artifacts: false,
+        mesh_inbox: false,
     })
 }
 

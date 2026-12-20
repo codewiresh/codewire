@@ -453,6 +453,7 @@ mod tests {
             cloud_activation_pending: false,
             assistant_channels: false,
             artifacts: false,
+            mesh_inbox: false,
         })
     }
 

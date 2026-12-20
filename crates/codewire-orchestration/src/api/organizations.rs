@@ -148,6 +148,7 @@ pub struct OrgWithMembers {
     pub tailscale: bool,
     pub artifacts: bool,
     pub rex_hub: bool,
+    pub mesh_inbox: bool,
 }
 
 pub(crate) async fn get_organization_core(
@@ -164,7 +165,7 @@ pub(crate) async fn get_organization_core(
                   deletion_state, deletion_operation_id, deletion_failure_code,
                   agent_chat, automations_enabled, gvisor_environments_enabled,
                   assistant_channels_enabled, artifacts_enabled,
-                  rex_hub_enabled,
+                  rex_hub_enabled, mesh_inbox_enabled,
                   cloud_activated_at IS NULL AS cloud_activation_pending
            FROM organizations WHERE id = $1"#,
     )
@@ -251,6 +252,9 @@ pub(crate) async fn get_organization_core(
             .try_get("artifacts_enabled")
             .map_err(AppError::from)?,
         rex_hub: org_row.try_get("rex_hub_enabled").map_err(AppError::from)?,
+        mesh_inbox: org_row
+            .try_get("mesh_inbox_enabled")
+            .map_err(AppError::from)?,
     })
 }
 
@@ -1262,6 +1266,7 @@ pub struct OrgWithRole {
     pub tailscale: bool,
     pub artifacts: bool,
     pub rex_hub: bool,
+    pub mesh_inbox: bool,
 }
 
 #[derive(Debug)]
@@ -1347,7 +1352,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
                          o.gvisor_environments_enabled,
                          o.cloud_activated_at IS NULL AS cloud_activation_pending,
                          o.assistant_channels_enabled,
-                         o.artifacts_enabled, o.rex_hub_enabled,
+                         o.artifacts_enabled, o.rex_hub_enabled, o.mesh_inbox_enabled,
                          ARRAY(SELECT a.assignment FROM org_member_assignments a
                                 WHERE a.org_member_id = m.id) AS assignments
                   FROM organizations o
@@ -1403,6 +1408,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
             tailscale: true,
             artifacts: r.try_get("artifacts_enabled").map_err(AppError::from)?,
             rex_hub: r.try_get("rex_hub_enabled").map_err(AppError::from)?,
+            mesh_inbox: r.try_get("mesh_inbox_enabled").map_err(AppError::from)?,
         });
     }
     Ok(result)
@@ -1491,6 +1497,7 @@ mod tests {
             tailscale: false,
             artifacts: false,
             rex_hub: false,
+            mesh_inbox: false,
         }
     }
 

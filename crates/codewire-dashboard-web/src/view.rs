@@ -1451,6 +1451,8 @@ pub(crate) struct DashboardView {
     pub(crate) selected_organization_tailscale: bool,
     /// Active organization opted in to Codewire Artifacts (#8074).
     pub(crate) selected_organization_artifacts: bool,
+    /// Active organization opted in to the Agent Mesh Inbox & Orbit view.
+    pub(crate) selected_organization_mesh_inbox: bool,
     pub(crate) sandboxes: Vec<EnvironmentRow>,
     pub(crate) recent_sandboxes: Vec<EnvironmentRow>,
     pub(crate) sandbox_rail_available: bool,
@@ -1525,6 +1527,7 @@ impl DashboardView {
         self.selected_organization_assistant_channels = organization.assistant_channels;
         self.selected_organization_tailscale = organization.tailscale;
         self.selected_organization_artifacts = organization.artifacts;
+        self.selected_organization_mesh_inbox = organization.mesh_inbox;
         self.sandbox_total = sandboxes.len();
         self.sandbox_running = sandboxes
             .iter()
@@ -1584,6 +1587,8 @@ pub(crate) struct OrganizationRow {
     pub(crate) assistant_channels: bool,
     /// Organization opted in to Codewire Artifacts (#8074).
     pub(crate) artifacts: bool,
+    /// Organization opted in to the Agent Mesh Inbox & Orbit view.
+    pub(crate) mesh_inbox: bool,
 }
 
 impl OrganizationRow {
@@ -1621,6 +1626,7 @@ mod organization_row_tests {
             cloud_activation_pending: false,
             assistant_channels: false,
             artifacts: false,
+            mesh_inbox: false,
         };
         assert_eq!(row("Alpha team").display_name(), "Alpha team");
         assert_eq!(row("  ").display_name(), "alpha-team");
@@ -1641,6 +1647,7 @@ pub(crate) struct OrganizationContext {
     pub(crate) cloud_activation_pending: bool,
     pub(crate) assistant_channels: bool,
     pub(crate) artifacts: bool,
+    pub(crate) mesh_inbox: bool,
     pub(crate) environments_url: String,
     pub(crate) presets_url: String,
     pub(crate) secrets_url: String,
@@ -1665,6 +1672,7 @@ impl OrganizationContext {
             cloud_activation_pending: row.cloud_activation_pending,
             assistant_channels: row.assistant_channels,
             artifacts: row.artifacts,
+            mesh_inbox: row.mesh_inbox,
             environments_url: format!("{local_base}/"),
             presets_url: format!("{local_base}/presets/"),
             secrets_url: format!("{local_base}/secrets/"),

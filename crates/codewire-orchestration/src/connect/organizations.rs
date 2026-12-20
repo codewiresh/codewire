@@ -492,6 +492,7 @@ fn proto_membership(membership: OrgWithRole) -> AppResult<OrganizationMembership
         tailscale: membership.tailscale,
         artifacts: membership.artifacts,
         rex_hub: membership.rex_hub,
+        mesh_inbox: membership.mesh_inbox,
         ..Default::default()
     };
     let trial_ends_at = membership
@@ -545,6 +546,7 @@ fn proto_organization_with_members(
         tailscale: organization.tailscale,
         artifacts: organization.artifacts,
         rex_hub: organization.rex_hub,
+        mesh_inbox: organization.mesh_inbox,
         ..Default::default()
     };
     Ok(GetOrganizationResponse {
@@ -693,6 +695,7 @@ mod tests {
             tailscale: false,
             artifacts: false,
             rex_hub: false,
+            mesh_inbox: false,
         })
         .unwrap();
         let json = serde_json::to_value(response).unwrap();

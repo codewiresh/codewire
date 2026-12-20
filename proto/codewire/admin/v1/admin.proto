@@ -165,6 +165,12 @@ service AdminService {
   rpc SetOrganizationRexHub(SetOrganizationRexHubRequest)
       returns (SetOrganizationRexHubResponse);
 
+  // SetOrganizationMeshInbox enables or disables the Agent Mesh Inbox & Orbit
+  // view (`/{slug}/messages/`) for one organization and writes an audit entry
+  // when that value changes.
+  rpc SetOrganizationMeshInbox(SetOrganizationMeshInboxRequest)
+      returns (SetOrganizationMeshInboxResponse);
+
   // ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
   // standard runtime gating has been retired and `standard` is controlled by
   // the deployment's default runtime profile for all organizations. Returns all
@@ -300,6 +306,7 @@ message Organization {
   bool tailscale = 12;
   bool artifacts = 13;
   bool rex_hub = 14;
+  bool mesh_inbox = 15;
 }
 
 message ListOrganizationsRequest {}
@@ -775,6 +782,17 @@ message SetOrganizationRexHubResponse {
   string organization_id = 1;
   bool rex_hub = 2;
   bool previous_rex_hub = 3;
+}
+
+message SetOrganizationMeshInboxRequest {
+  string organization_id = 1;
+  bool mesh_inbox = 2;
+}
+
+message SetOrganizationMeshInboxResponse {
+  string organization_id = 1;
+  bool mesh_inbox = 2;
+  bool previous_mesh_inbox = 3;
 }
 
 message ListStandardRuntimeOrganizationsRequest {}

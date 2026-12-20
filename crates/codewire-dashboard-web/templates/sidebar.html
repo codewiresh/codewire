@@ -72,7 +72,7 @@
 
   {% if !view.selected_organization_slug.is_empty() %}
   <div class="cw-sidebar-dock" role="toolbar" aria-label="Workspace sections">
-    <a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/messages/" aria-label="{{ view.i18n.t("nav.messages") }}" title="{{ view.i18n.t("nav.messages") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chat"/></svg></a>
+    {% if view.selected_organization_mesh_inbox %}<a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/messages/" aria-label="{{ view.i18n.t("nav.messages") }}" title="{{ view.i18n.t("nav.messages") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chat"/></svg></a>{% endif %}
     <a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/networks/" aria-label="{{ view.i18n.t("nav.mesh_networks") }}" title="{{ view.i18n.t("nav.mesh_networks") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-mesh"/></svg></a>
     {% if view.selected_organization_automations %}<a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/automations/" aria-label="{{ view.i18n.t("nav.automations") }}" title="{{ view.i18n.t("nav.automations") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-spark"/></svg></a>{% endif %}
     {% if view.selected_organization_artifacts %}<a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/artifacts/" aria-label="Artifacts" title="Artifacts"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-layers"/></svg></a>{% endif %}
@@ -115,7 +115,7 @@
         <li><a href="{{ view.selected_organization_url }}" data-search-item data-search-text="sandboxes environments all">All Sandboxes</a></li>
         <li><a href="/{{ view.selected_organization_slug }}/snapshots/" data-search-item data-search-text="snapshots disks restore fork">Snapshots</a></li>
         <li><a href="/{{ view.selected_organization_slug }}/hosts/" data-settings-modal-trigger data-search-item data-search-text="hosts nodes byom">Hosts</a></li>
-        <li><a href="/{{ view.selected_organization_slug }}/messages/" data-search-item data-search-text="messages inbox mesh agent orbit chat">Messages</a></li>
+        {% if view.selected_organization_mesh_inbox %}<li><a href="/{{ view.selected_organization_slug }}/messages/" data-search-item data-search-text="messages inbox mesh agent orbit chat">Messages</a></li>{% endif %}
         <li><a href="/{{ view.selected_organization_slug }}/networks/" data-search-item data-search-text="mesh networks agent peers policy">Mesh Networks</a></li>
         {% if view.selected_organization_automations %}<li><a href="/{{ view.selected_organization_slug }}/automations/" data-search-item data-search-text="automations schedules">Automations</a></li>{% endif %}
         {% if view.selected_organization_artifacts %}<li><a href="/{{ view.selected_organization_slug }}/artifacts/" data-search-item data-search-text="artifacts reports files publish">Artifacts</a></li>{% endif %}

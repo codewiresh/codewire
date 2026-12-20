@@ -85,6 +85,7 @@ pub(crate) async fn organizations(
                             cloud_activation_pending: organization.cloud_activation_pending,
                             assistant_channels: organization.assistant_channels,
                             artifacts: organization.artifacts,
+                            mesh_inbox: organization.mesh_inbox,
                         })
                     })
                     .collect())

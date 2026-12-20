@@ -1398,6 +1398,7 @@ mod tests {
                 cloud_activation_pending: false,
                 assistant_channels: false,
                 artifacts: false,
+                mesh_inbox: false,
             }
         }
 
@@ -1542,6 +1543,7 @@ mod tests {
             selected_organization_url: "#sandbox-inventory".into(),
             selected_organization_automations: true,
             selected_organization_artifacts: true,
+            selected_organization_mesh_inbox: true,
             sandboxes: vec![
                 sandbox_row(
                     "00000000-0000-0000-0000-000000000001",
@@ -1646,6 +1648,7 @@ mod tests {
             selected_organization_url: "sandboxes-empty.html".into(),
             selected_organization_automations: true,
             selected_organization_artifacts: true,
+            selected_organization_mesh_inbox: true,
             sandbox_rail_available: true,
             updates_enabled: true,
             ..crate::view::DashboardView::default()
