@@ -186,6 +186,16 @@ pub async fn boot_metal_hosted_vm(
         false,
     )?;
 
+    let hosted_settings = build_hosted_settings(cfg, spec)?;
+    let tokens = HostedTokens {
+        binding: spec.daemon_token.clone(),
+        credential: Some(spec.daemon_token.clone()),
+        egress: Some(spec.egress_token.clone()),
+    };
+    tokens
+        .validate()
+        .map_err(|_| PodRuntimeError::Setting("metal hosted daemon tokens"))?;
+
     let prepared = runner
         .prepare_hosted(
             request,
@@ -200,35 +210,6 @@ pub async fn boot_metal_hosted_vm(
             log_forwarder.abort();
             return Err(error.into());
         }
-    };
-
-    let mut env_map = cfg.hosted_env.clone();
-    env_map.insert(
-        "CODEWIRE_WORKSPACE_SHIM_ADDR".to_owned(),
-        format!("127.0.0.1:{HOSTED_DAEMON_GUEST_PORT}"),
-    );
-    env_map.insert("CODEWIRE_POD_NAME".to_owned(), spec.vm_id.clone());
-    env_map.insert("CODEWIRE_POD_UID".to_owned(), spec.claim_uid.clone());
-    env_map
-        .entry("HOME".to_owned())
-        .or_insert_with(|| "/home/codewire".to_owned());
-    env_map
-        .entry("USER".to_owned())
-        .or_insert_with(|| "codewire".to_owned());
-
-    let hosted_settings = HostedSettings {
-        environment: env_map,
-        binding_tls_roots: read_optional_roots(&cfg.binding_tls_roots_dir)?,
-        coordinator_extra_roots: BTreeMap::new(),
-    };
-    hosted_settings
-        .validate()
-        .map_err(|_| PodRuntimeError::Setting("metal hosted daemon settings"))?;
-
-    let tokens = HostedTokens {
-        binding: spec.daemon_token.clone(),
-        credential: Some(spec.daemon_token.clone()),
-        egress: Some(spec.egress_token.clone()),
     };
 
     if let Err(error) = hosted::hand_over(&running, hosted_settings, tokens).await {
@@ -269,6 +250,34 @@ pub async fn boot_metal_hosted_vm(
     })
 }
 
+fn build_hosted_settings(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalHostedVmSpec,
+) -> Result<HostedSettings, PodRuntimeError> {
+    let mut env_map = cfg.hosted_env.clone();
+    env_map.insert(
+        "CODEWIRE_WORKSPACE_SHIM_ADDR".to_owned(),
+        format!("127.0.0.1:{HOSTED_DAEMON_GUEST_PORT}"),
+    );
+    env_map.insert("CODEWIRE_POD_UID".to_owned(), spec.claim_uid.clone());
+    env_map
+        .entry("HOME".to_owned())
+        .or_insert_with(|| "/home/codewire".to_owned());
+    env_map
+        .entry("USER".to_owned())
+        .or_insert_with(|| "codewire".to_owned());
+
+    let hosted_settings = HostedSettings {
+        environment: env_map,
+        binding_tls_roots: read_optional_roots(&cfg.binding_tls_roots_dir)?,
+        coordinator_extra_roots: BTreeMap::new(),
+    };
+    hosted_settings
+        .validate()
+        .map_err(|_| PodRuntimeError::Setting("metal hosted daemon settings"))?;
+    Ok(hosted_settings)
+}
+
 fn read_optional_roots(dir: &std::path::Path) -> Result<BTreeMap<String, String>, PodRuntimeError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -288,4 +297,73 @@ fn read_optional_roots(dir: &std::path::Path) -> Result<BTreeMap<String, String>
         out.insert(name.to_owned(), text);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config(hosted_env: BTreeMap<String, String>) -> MetalHostedGuestConfig {
+        MetalHostedGuestConfig {
+            runtime_root: PathBuf::from("/opt/codewire/runtime/runtime"),
+            cw_binary: PathBuf::from("/opt/codewire/runtime/cw"),
+            image_disk_dir: PathBuf::from("/image"),
+            workspace_image: "registry.example.test/codewire/workspace:dev".to_owned(),
+            image_disk_id: "img-test".to_owned(),
+            image_disk_build_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            platform_peers: vec![],
+            binding_tls_roots_dir: PathBuf::from("/nonexistent/binding-roots"),
+            hosted_env,
+        }
+    }
+
+    fn sample_spec() -> MetalHostedVmSpec {
+        MetalHostedVmSpec {
+            engine_root: PathBuf::from("/var/lib/cw-metal-worker/r/0"),
+            vm_id: "sandbox-test".to_owned(),
+            claim_uid: "11111111-2222-3333-4444-555555555555".to_owned(),
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+            daemon_token: "cwmv2.daemon.payload.sig".to_owned(),
+            egress_token: "cwmv2.egress.payload.sig".to_owned(),
+        }
+    }
+
+    #[test]
+    fn build_hosted_settings_passes_validation_with_standard_env() {
+        let mut env = BTreeMap::new();
+        for (k, v) in [
+            (
+                "CODEWIRE_WORKSPACE_BINDING_URL",
+                "https://codewire-orchestration-workspace-binding.dev.svc.cluster.local:8087",
+            ),
+            ("CODEWIRE_WORKSPACE_BINDING_ADDR", "10.44.173.213:8087"),
+            ("CODEWIRE_EGRESS_STREAM_ADDR", "10.44.76.238:8089"),
+            ("CODEWIRE_API_ADDR", "10.44.0.44:443"),
+            ("CODEWIRE_DERP_ADDR", "derp.example.test=10.44.247.174:8443"),
+            ("CODEWIRE_CLUSTER_DNS_IP", "10.44.0.10"),
+        ] {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+        let settings = build_hosted_settings(&sample_config(env), &sample_spec())
+            .expect("standard hosted env must validate");
+        assert_eq!(
+            settings
+                .environment
+                .get("CODEWIRE_POD_UID")
+                .map(String::as_str),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert!(!settings.environment.contains_key("CODEWIRE_POD_NAME"));
+    }
+
+    #[test]
+    fn build_hosted_settings_rejects_disallowed_env_name() {
+        let mut env = BTreeMap::new();
+        env.insert("CODEWIRE_POD_NAME".to_owned(), "sandbox-test".to_owned());
+        let err = build_hosted_settings(&sample_config(env), &sample_spec())
+            .expect_err("unknown env var must fail validation");
+        assert!(err.to_string().contains("metal hosted daemon settings"));
+    }
 }
