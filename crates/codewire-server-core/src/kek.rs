@@ -258,10 +258,11 @@ impl AtomicWriterDataDir {
 }
 
 /// Kubernetes's atomic writer deliberately exposes a sticky `01777` mount
-/// root. Accept that otherwise-writable mode only when the root has the exact
-/// same-owner `..data` indirection to one confined, non-writable revision
-/// directory. Conventional keyring directories retain the stricter mode
-/// requirement.
+/// root, or `03777` when the Pod specifies an `fsGroup` and kubelet sets the
+/// setgid bit on the volume root. Accept those otherwise-writable modes only
+/// when the root has the exact same-owner `..data` indirection to one
+/// confined, non-writable revision directory. Conventional keyring directories
+/// retain the stricter mode requirement.
 fn atomic_writer_data_dir(
     canonical_dir: &Path,
     dir_metadata: &fs::Metadata,
@@ -269,7 +270,7 @@ fn atomic_writer_data_dir(
     if dir_metadata.mode() & 0o022 == 0 {
         return Ok(None);
     }
-    if dir_metadata.mode() & 0o7777 != 0o1777 {
+    if !matches!(dir_metadata.mode() & 0o7777, 0o1777 | 0o3777) {
         return Err(KekKeyringError::new("keyring-directory-mode", None));
     }
 
@@ -408,37 +409,102 @@ mod tests {
     }
 
     #[test]
+    fn accepts_fsgroup_kubernetes_secret_layouts() {
+        for (root_mode, revision_mode, file_mode) in [
+            (0o3777, 0o2755, 0o440),
+            (0o3777, 0o2750, 0o440),
+            (0o2750, 0o2750, 0o440),
+        ] {
+            let dir = make_atomic_writer_keyring();
+            let revision = dir.join(ATOMIC_REVISION);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(root_mode)).unwrap();
+            fs::set_permissions(&revision, fs::Permissions::from_mode(revision_mode)).unwrap();
+            fs::set_permissions(revision.join("v1"), fs::Permissions::from_mode(file_mode))
+                .unwrap();
+
+            let keyring = KekKeyring::load(&dir, "v1").unwrap();
+            assert_eq!(keyring.active_id(), "v1");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn rejects_writable_or_tampered_atomic_writer_layouts() {
-        let direct = std::env::temp_dir().join(format!(
-            "codewire-core-kek-sticky-direct-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&direct);
-        fs::create_dir(&direct).unwrap();
-        fs::set_permissions(&direct, fs::Permissions::from_mode(0o1777)).unwrap();
-        fs::write(direct.join("v1"), "00").unwrap();
-        assert!(load_error(&direct).contains("failure_class=keyring-directory-mode"));
-        fs::remove_dir_all(direct).unwrap();
+        for direct_mode in [0o1777, 0o3777] {
+            let direct = std::env::temp_dir().join(format!(
+                "codewire-core-kek-sticky-direct-{direct_mode:o}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&direct);
+            fs::create_dir(&direct).unwrap();
+            fs::set_permissions(&direct, fs::Permissions::from_mode(direct_mode)).unwrap();
+            fs::write(direct.join("v1"), "00").unwrap();
+            assert!(load_error(&direct).contains("failure_class=keyring-directory-mode"));
+            fs::remove_dir_all(direct).unwrap();
+        }
 
-        let unexpected_root_bits = make_atomic_writer_keyring();
-        fs::set_permissions(&unexpected_root_bits, fs::Permissions::from_mode(0o3777)).unwrap();
-        assert!(load_error(&unexpected_root_bits).contains("failure_class=keyring-directory-mode"));
-        fs::remove_dir_all(unexpected_root_bits).unwrap();
+        for bad_root_mode in [0o5777, 0o7777, 0o2777, 0o0777, 0o2775] {
+            let unexpected_root_bits = make_atomic_writer_keyring();
+            fs::set_permissions(
+                &unexpected_root_bits,
+                fs::Permissions::from_mode(bad_root_mode),
+            )
+            .unwrap();
+            assert!(
+                load_error(&unexpected_root_bits).contains("failure_class=keyring-directory-mode"),
+                "mode {bad_root_mode:o} should be rejected"
+            );
+            fs::remove_dir_all(unexpected_root_bits).unwrap();
+        }
 
-        let writable_revision = make_atomic_writer_keyring();
-        let revision = fs::canonicalize(writable_revision.join("..data")).unwrap();
-        fs::set_permissions(&revision, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(load_error(&writable_revision).contains("failure_class=keyring-directory-mode"));
-        fs::remove_dir_all(writable_revision).unwrap();
+        for bad_revision_mode in [0o777, 0o2775] {
+            let writable_revision = make_atomic_writer_keyring();
+            fs::set_permissions(&writable_revision, fs::Permissions::from_mode(0o3777)).unwrap();
+            let revision = fs::canonicalize(writable_revision.join("..data")).unwrap();
+            fs::set_permissions(&revision, fs::Permissions::from_mode(bad_revision_mode)).unwrap();
+            assert!(
+                load_error(&writable_revision).contains("failure_class=keyring-directory-mode"),
+                "revision mode {bad_revision_mode:o} should be rejected"
+            );
+            fs::remove_dir_all(writable_revision).unwrap();
+        }
 
-        let writable_file = make_atomic_writer_keyring();
-        fs::set_permissions(
-            writable_file.join(ATOMIC_REVISION).join("v1"),
-            fs::Permissions::from_mode(0o666),
-        )
-        .unwrap();
-        assert!(load_error(&writable_file).contains("failure_class=key-file-atomic-target"));
-        fs::remove_dir_all(writable_file).unwrap();
+        for bad_file_mode in [0o666, 0o660, 0o646] {
+            let writable_file = make_atomic_writer_keyring();
+            fs::set_permissions(&writable_file, fs::Permissions::from_mode(0o3777)).unwrap();
+            fs::set_permissions(
+                writable_file.join(ATOMIC_REVISION).join("v1"),
+                fs::Permissions::from_mode(bad_file_mode),
+            )
+            .unwrap();
+            assert!(
+                load_error(&writable_file).contains("failure_class=key-file-atomic-target"),
+                "key file mode {bad_file_mode:o} should be rejected"
+            );
+            fs::remove_dir_all(writable_file).unwrap();
+        }
+
+        for bad_file_mode in [0o660, 0o646] {
+            let dir = std::env::temp_dir().join(format!(
+                "codewire-core-kek-direct-writable-{bad_file_mode:o}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o2750)).unwrap();
+            let key_path = dir.join("v1");
+            fs::write(
+                &key_path,
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            )
+            .unwrap();
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(bad_file_mode)).unwrap();
+            assert!(
+                load_error(&dir).contains("failure_class=key-file-mode"),
+                "direct key file mode {bad_file_mode:o} should be rejected"
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
 
         let wrong_link = make_atomic_writer_keyring();
         fs::remove_file(wrong_link.join("v1")).unwrap();
