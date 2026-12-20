@@ -533,8 +533,8 @@ spec:
       message: direct Pods run under commodity, standard, gvisor, or identity-labeled confidential (Kind adds diagnostic runtimes); confidential is never pooled
     # Standard Pod shape (pool mode = new + image-disk; identity-labeled direct
     # cold/restore/start = new or existing, with image-disk or oci-pull).
-    # Direct raw-Block clearing Pods on runtimeClassName=standard are validated
-    # by the dedicated isClearing rule below.
+    # Direct clearing Pods on runtimeClassName=standard are validated by the
+    # dedicated isClearing rule below (#8110, #8023).
     - expression: >-
         !variables.isCreate || variables.isClearing || !variables.standardPod || (
         size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'workspace' &&
@@ -719,10 +719,12 @@ spec:
         (c.name == 'mount-workspace' && size(c.volumeDevices) == 1 &&
         c.volumeDevices[0].name == 'workspace'))))
       message: only mount-workspace (or a confidential Pod's workspace container at /dev/codewire-workspace) holds the workspace device
-    # Direct snapshot/checkpoint/fork clearing Pod shape (#7414): one `clear`
-    # container running `cw __snapshot-clear` inside gVisor (or a diagnostic
-    # clearing RuntimeClass on Kind) with zero ingress/egress (enforced by
-    # static cw-snapshot-clearing NetPol).
+    # Direct snapshot/checkpoint/fork clearing Pod shape (#7414, #8110, #8023):
+    # one `clear` container running `cw __snapshot-clear` inside `standard`
+    # (non-root 1000:1000, drop ALL with zero added caps, `--standard-vm*`
+    # entrypoints only, and `hostUsers: false` for Filesystem PVCs), `gvisor`,
+    # or a diagnostic clearing RuntimeClass on Kind, with zero ingress/egress
+    # (enforced by static cw-snapshot-clearing NetPol).
     - expression: >-
         !variables.isClearing || (
         has(variables.pod.restartPolicy) && variables.pod.restartPolicy == 'Never' &&
@@ -732,16 +734,27 @@ spec:
         size(variables.volumes) == 1 && variables.volumes[0].name == 'workspace' &&
         has(variables.volumes[0].persistentVolumeClaim) &&
         (variables.gvisorPod || variables.standardPod || (has(variables.pod.runtimeClassName) ? variables.pod.runtimeClassName : '') in variables.runtimeClasses) &&
+        (!variables.standardPod || (
+        has(variables.pod.securityContext) &&
+        has(variables.pod.securityContext.runAsNonRoot) && variables.pod.securityContext.runAsNonRoot &&
+        has(variables.pod.securityContext.runAsUser) && variables.pod.securityContext.runAsUser == 1000 &&
+        has(variables.pod.securityContext.runAsGroup) && variables.pod.securityContext.runAsGroup == 1000)) &&
         variables.pod.containers.all(c,
         !has(c.args) && !has(c.env) && !has(c.envFrom) &&
         (size(variables.daemonRepositories) == 0 || c.image in variables.localImages ||
         c.image.split('@')[0] in variables.daemonRepositories) &&
         has(c.command) &&
-        (c.command == ['/usr/local/bin/cw', '__snapshot-clear', '/workspace'] ||
+        (variables.standardPod ? (
+        c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm-block', '/dev/codewire-clearing', '--report', '/dev/termination-log'] ||
+        c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm', '/workspace', '--report', '/dev/termination-log'] ||
+        c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm-live-checkpoint', '/workspace', '--report', '/dev/termination-log']
+        ) : (
+        c.command == ['/usr/local/bin/cw', '__snapshot-clear', '/workspace'] ||
         c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--block', '/dev/codewire-clearing', '--report', '/dev/termination-log'] ||
         c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm-block', '/dev/codewire-clearing', '--report', '/dev/termination-log'] ||
         c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm', '/workspace', '--report', '/dev/termination-log'] ||
-        c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm-live-checkpoint', '/workspace', '--report', '/dev/termination-log']) &&
+        c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm-live-checkpoint', '/workspace', '--report', '/dev/termination-log']
+        )) &&
         has(c.securityContext) &&
         !(has(c.securityContext.privileged) && c.securityContext.privileged) &&
         has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
@@ -749,8 +762,9 @@ spec:
         has(c.securityContext.capabilities) &&
         has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop == ['ALL'] &&
         ((!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) ||
-        c.securityContext.capabilities.add == ['DAC_OVERRIDE', 'FOWNER']) &&
-        (!has(c.volumeDevices) || (size(c.volumeDevices) == 1 && c.volumeDevices[0].name == 'workspace' && c.volumeDevices[0].devicePath == '/dev/codewire-clearing'))))
+        (!variables.standardPod && c.securityContext.capabilities.add == ['DAC_OVERRIDE', 'FOWNER'])) &&
+        (!has(c.volumeDevices) || (size(c.volumeDevices) == 1 && c.volumeDevices[0].name == 'workspace' && c.volumeDevices[0].devicePath == '/dev/codewire-clearing')) &&
+        (!variables.standardPod || has(c.volumeDevices) || (has(variables.pod.hostUsers) && !variables.pod.hostUsers))))
       message: a direct clearing Pod runs one clear container with cw __snapshot-clear from the support image inside a VM RuntimeClass with readOnlyRootFilesystem, no privilege escalation, and only its workspace PVC
     # Exact mount-workspace script and volume state mode (new* in pool mode, existing* in start mode).
     - expression: >-

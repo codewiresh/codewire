@@ -298,7 +298,11 @@ pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Val
             }),
         ),
     };
-    let container_security_context = if opts.volume_mode == VolumeMode::StandardVmBlock {
+    let is_standard_vm = matches!(
+        opts.volume_mode,
+        VolumeMode::StandardVm | VolumeMode::StandardVmLiveCheckpoint | VolumeMode::StandardVmBlock
+    );
+    let container_security_context = if is_standard_vm {
         json!({
             "allowPrivilegeEscalation": false,
             "readOnlyRootFilesystem": true,
@@ -326,21 +330,37 @@ pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Val
     for (key, value) in storage.as_object().expect("an object") {
         container[key] = value.clone();
     }
-    let pod_security_context = if opts.volume_mode == VolumeMode::StandardVmBlock {
-        // Non-root with fsGroup 1000 so kubelet grants group RW on the raw
-        // Block device without root or Linux capabilities (#8023).
-        json!({
-            "runAsUser": 1000,
-            "runAsGroup": 1000,
-            "runAsNonRoot": true,
-            "fsGroup": 1000,
-            "seccompProfile": { "type": "RuntimeDefault" },
-        })
-    } else {
-        // Root, because a tenant's files may have any mode, with only the
-        // capabilities that needs. No fsGroup: the kubelet changes nothing on
-        // the volume.
-        json!({ "runAsUser": 0, "runAsGroup": 0 })
+    let pod_security_context = match opts.volume_mode {
+        VolumeMode::StandardVmBlock => {
+            // Non-root with fsGroup 1000 so kubelet grants group RW on the raw
+            // Block device without root or Linux capabilities (#8023).
+            json!({
+                "runAsUser": 1000,
+                "runAsGroup": 1000,
+                "runAsNonRoot": true,
+                "fsGroup": 1000,
+                "seccompProfile": { "type": "RuntimeDefault" },
+            })
+        }
+        VolumeMode::StandardVm | VolumeMode::StandardVmLiveCheckpoint => {
+            // Every file on a `standard` Filesystem PVC is written by
+            // `pod-runtime` as 1000:1000, so clearing runs non-root with zero
+            // Linux capabilities and OnRootMismatch (#8110).
+            json!({
+                "runAsUser": 1000,
+                "runAsGroup": 1000,
+                "runAsNonRoot": true,
+                "fsGroup": 1000,
+                "fsGroupChangePolicy": "OnRootMismatch",
+                "seccompProfile": { "type": "RuntimeDefault" },
+            })
+        }
+        VolumeMode::Filesystem | VolumeMode::Block => {
+            // Root, because a tenant's files may have any mode, with only the
+            // capabilities that needs. No fsGroup: the kubelet changes nothing on
+            // the volume.
+            json!({ "runAsUser": 0, "runAsGroup": 0 })
+        }
     };
     let mut pod_spec = json!({
         "restartPolicy": "Never",
@@ -350,6 +370,15 @@ pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Val
         "securityContext": pod_security_context,
         "containers": [container],
     });
+    // Kubernetes forbids raw Block `volumeDevices` when `hostUsers: false`, so
+    // only Filesystem `standard` clearing Pods isolate the user namespace
+    // (#8110, #8023).
+    if matches!(
+        opts.volume_mode,
+        VolumeMode::StandardVm | VolumeMode::StandardVmLiveCheckpoint
+    ) {
+        pod_spec["hostUsers"] = json!(false);
+    }
     if !opts.runtime_class.is_empty() {
         pod_spec["runtimeClassName"] = opts.runtime_class.into();
     }
@@ -716,6 +745,7 @@ mod tests {
         let template = render_clearing_template(
             "dev-sandboxes",
             &ClearingOpts {
+                runtime_class: "standard",
                 volume_mode: VolumeMode::StandardVm,
                 ..opts()
             },
@@ -727,7 +757,19 @@ mod tests {
         assert_eq!(claim["resources"]["requests"]["storage"], "80Gi");
 
         let pod = &template["spec"]["podTemplate"]["spec"];
-        assert_eq!(pod["runtimeClassName"], "commodity");
+        assert_eq!(pod["runtimeClassName"], "standard");
+        assert_eq!(pod["hostUsers"], false);
+        assert_eq!(
+            pod["securityContext"],
+            json!({
+                "runAsUser": 1000,
+                "runAsGroup": 1000,
+                "runAsNonRoot": true,
+                "fsGroup": 1000,
+                "fsGroupChangePolicy": "OnRootMismatch",
+                "seccompProfile": { "type": "RuntimeDefault" },
+            })
+        );
         let container = &pod["containers"][0];
         assert_eq!(
             container["command"],
@@ -746,6 +788,11 @@ mod tests {
             json!([{ "name": "workspace", "mountPath": "/workspace" }])
         );
         assert!(container.get("volumeDevices").is_none());
+        let security = &container["securityContext"];
+        assert_eq!(security["capabilities"], json!({ "drop": ["ALL"] }));
+        assert_eq!(security["allowPrivilegeEscalation"], false);
+        assert_eq!(security["readOnlyRootFilesystem"], true);
+        assert!(security.get("privileged").is_none());
     }
 
     #[test]
@@ -754,6 +801,7 @@ mod tests {
             "dev-sandboxes",
             &ClearingOpts {
                 kind: CaptureKind::Checkpoint,
+                runtime_class: "standard",
                 volume_mode: VolumeMode::StandardVmLiveCheckpoint,
                 ..opts()
             },
@@ -770,6 +818,7 @@ mod tests {
         let template = render_clearing_template(
             "dev-sandboxes",
             &ClearingOpts {
+                runtime_class: "standard",
                 volume_mode: VolumeMode::StandardVmLiveCheckpoint,
                 ..opts()
             },
@@ -780,7 +829,19 @@ mod tests {
         assert_eq!(claim["resources"]["requests"]["storage"], "80Gi");
 
         let pod = &template["spec"]["podTemplate"]["spec"];
-        assert_eq!(pod["runtimeClassName"], "commodity");
+        assert_eq!(pod["runtimeClassName"], "standard");
+        assert_eq!(pod["hostUsers"], false);
+        assert_eq!(
+            pod["securityContext"],
+            json!({
+                "runAsUser": 1000,
+                "runAsGroup": 1000,
+                "runAsNonRoot": true,
+                "fsGroup": 1000,
+                "fsGroupChangePolicy": "OnRootMismatch",
+                "seccompProfile": { "type": "RuntimeDefault" },
+            })
+        );
         let container = &pod["containers"][0];
         assert_eq!(
             container["command"],
@@ -799,6 +860,11 @@ mod tests {
             json!([{ "name": "workspace", "mountPath": "/workspace" }])
         );
         assert!(container.get("volumeDevices").is_none());
+        let security = &container["securityContext"];
+        assert_eq!(security["capabilities"], json!({ "drop": ["ALL"] }));
+        assert_eq!(security["allowPrivilegeEscalation"], false);
+        assert_eq!(security["readOnlyRootFilesystem"], true);
+        assert!(security.get("privileged").is_none());
     }
 
     #[test]
@@ -919,14 +985,16 @@ mod tests {
     #[test]
     fn render_direct_clearing_objects_matches_all_kinds_and_volume_modes() {
         for kind in CaptureKind::ALL {
-            for mode in [
-                VolumeMode::Filesystem,
-                VolumeMode::Block,
-                VolumeMode::StandardVm,
-                VolumeMode::StandardVmLiveCheckpoint,
+            for (mode, runtime_class) in [
+                (VolumeMode::Filesystem, "gvisor"),
+                (VolumeMode::Block, "gvisor"),
+                (VolumeMode::StandardVm, "standard"),
+                (VolumeMode::StandardVmLiveCheckpoint, "standard"),
+                (VolumeMode::StandardVmBlock, "standard"),
             ] {
                 let clearing_opts = ClearingOpts {
                     kind,
+                    runtime_class,
                     volume_mode: mode,
                     ..opts()
                 };
@@ -971,7 +1039,7 @@ mod tests {
                 );
                 assert_eq!(pod_spec.automount_service_account_token, Some(false));
                 assert_eq!(pod_spec.enable_service_links, Some(false));
-                assert_eq!(pod_spec.runtime_class_name.as_deref(), Some("commodity"));
+                assert_eq!(pod_spec.runtime_class_name.as_deref(), Some(runtime_class));
                 let volumes = pod_spec.volumes.as_deref().unwrap();
                 assert_eq!(volumes.len(), 1);
                 assert_eq!(volumes[0].name, "workspace");
@@ -985,7 +1053,86 @@ mod tests {
                 );
                 assert_eq!(pod_spec.containers.len(), 1);
                 assert_eq!(pod_spec.containers[0].name, "clear");
+                if runtime_class == "standard" {
+                    let pod_sc = pod_spec.security_context.as_ref().unwrap();
+                    assert_eq!(pod_sc.run_as_non_root, Some(true));
+                    assert_eq!(pod_sc.run_as_user, Some(1000));
+                    assert_eq!(pod_sc.run_as_group, Some(1000));
+                    let caps = pod_spec.containers[0]
+                        .security_context
+                        .as_ref()
+                        .unwrap()
+                        .capabilities
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(caps.drop.as_deref(), Some(&["ALL".to_owned()][..]));
+                    assert!(caps.add.is_none());
+                    if mode.is_raw_block() {
+                        assert!(pod_spec.host_users.is_none());
+                    } else {
+                        assert_eq!(pod_spec.host_users, Some(false));
+                    }
+                }
             }
+        }
+    }
+
+    #[test]
+    fn standard_clearing_admission_contract_matches_kustomize_and_helm_vap() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+        let vap_paths = [
+            repo_root.join("deployments/k8s/orchestration/direct-warm-pool-authz.yaml"),
+            repo_root.join(
+                "deployments/helm/codewire/templates/orchestration-direct-warm-pool-authz.yaml",
+            ),
+        ];
+        for path in &vap_paths {
+            let content = std::fs::read_to_string(path)
+                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+            let compact: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                compact.contains(
+                    "!variables.isCreate || variables.isClearing || !variables.standardPod || ( size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'workspace'"
+                ),
+                "{}: non-clearing standard Pods must keep strict workspace/KVM admission rules",
+                path.display()
+            );
+            assert!(
+                compact.contains(
+                    "(variables.gvisorPod || variables.standardPod || (has(variables.pod.runtimeClassName) ? variables.pod.runtimeClassName : '') in variables.runtimeClasses)"
+                ),
+                "{}: clearing Pods must admit standard and gvisor RuntimeClasses",
+                path.display()
+            );
+            assert!(
+                compact.contains(
+                    "(!variables.standardPod || ( has(variables.pod.securityContext) && has(variables.pod.securityContext.runAsNonRoot) && variables.pod.securityContext.runAsNonRoot && has(variables.pod.securityContext.runAsUser) && variables.pod.securityContext.runAsUser == 1000 && has(variables.pod.securityContext.runAsGroup) && variables.pod.securityContext.runAsGroup == 1000))"
+                ),
+                "{}: standard clearing Pods must require non-root 1000:1000 Pod securityContext",
+                path.display()
+            );
+            assert!(
+                compact.contains(
+                    "(variables.standardPod ? ( c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm-block', '/dev/codewire-clearing', '--report', '/dev/termination-log'] || c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm', '/workspace', '--report', '/dev/termination-log'] || c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm-live-checkpoint', '/workspace', '--report', '/dev/termination-log'] )"
+                ),
+                "{}: standard clearing Pods must only admit --standard-vm* clearing entrypoints",
+                path.display()
+            );
+            assert!(
+                compact.contains(
+                    "(!variables.standardPod && c.securityContext.capabilities.add == ['DAC_OVERRIDE', 'FOWNER'])"
+                ),
+                "{}: standard clearing Pods must never add Linux capabilities",
+                path.display()
+            );
+            assert!(
+                compact.contains(
+                    "(!variables.standardPod || has(c.volumeDevices) || (has(variables.pod.hostUsers) && !variables.pod.hostUsers))"
+                ),
+                "{}: Filesystem standard clearing Pods must require hostUsers: false",
+                path.display()
+            );
         }
     }
 }

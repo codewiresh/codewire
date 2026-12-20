@@ -242,22 +242,24 @@ fn effective_clearing_volume_mode(
 
 /// The RuntimeClass a clearing Pod runs under.
 ///
-/// Filesystem `standard` restores (`StandardVm`, `StandardVmLiveCheckpoint`)
-/// run inside gVisor (`runsc`) so untrusted guest filesystems are never parsed
-/// directly on the host kernel (Kata `commodity` was retired in #7506).
+/// All `standard` VM restores (`StandardVm`, `StandardVmLiveCheckpoint`,
+/// `StandardVmBlock`) run non-root (`1000:1000`, `capabilities: drop=[ALL]`,
+/// `readOnlyRootFilesystem`, zero network, no mount, plus `hostUsers: false`
+/// for Filesystem PVCs) under `standard` so standard snapshots, checkpoints,
+/// and forks have zero runtime dependency on `gvisor` worker nodes (#8110,
+/// #8023).
 ///
-/// Raw Block `standard` restores (`StandardVmBlock`, #8023) cannot run under
-/// gVisor because `runsc` does not support raw Kubernetes `volumeDevices`
-/// (`open("/dev/codewire-clearing", O_RDWR)` returns `ENXIO`, causing `e2fsck`
-/// to exit with operational error 8). They run non-root (`1000:1000`,
-/// `capabilities: drop=[ALL]`, `readOnlyRootFilesystem`, zero network, no
-/// mount) on `standard` (`runc`).
+/// Non-`standard` restores (`Filesystem`, `Block` — e.g. `gvisor` sandboxes
+/// on a `standard`-default cluster) continue clearing under `gvisor` (`runsc`)
+/// so untrusted guest filesystems are never parsed directly on the host kernel
+/// (Kata `commodity` was retired in #7506).
 pub(super) fn clearing_runtime_class(profile_runtime_class: &str, volume_mode: VolumeMode) -> &str {
     if profile_runtime_class == RUNTIME_CLASS_STANDARD {
-        if volume_mode == VolumeMode::StandardVmBlock {
-            RUNTIME_CLASS_STANDARD
-        } else {
-            RUNTIME_CLASS_GVISOR
+        match volume_mode {
+            VolumeMode::StandardVm
+            | VolumeMode::StandardVmLiveCheckpoint
+            | VolumeMode::StandardVmBlock => RUNTIME_CLASS_STANDARD,
+            VolumeMode::Filesystem | VolumeMode::Block => RUNTIME_CLASS_GVISOR,
         }
     } else {
         profile_runtime_class
