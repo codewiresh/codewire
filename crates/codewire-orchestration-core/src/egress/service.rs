@@ -693,15 +693,34 @@ impl EgressServiceState {
         })
     }
 
+    fn is_metal_v2(
+        facts: Option<&crate::runtime::MemberFacts>,
+        binding: Option<&LiveBinding>,
+    ) -> bool {
+        facts.is_some_and(|f| {
+            f.namespace.as_deref() == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+                || f.labels
+                    .get(crate::sandbox::RUNTIME_PROFILE_LABEL)
+                    .map(String::as_str)
+                    == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+        }) || binding
+            .is_some_and(|b| b.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+    }
+
     /// Whether interception is enabled by deployment settings for this Pod's
     /// isolation tier: `confidential` sandboxes default to passthrough (`false`)
-    /// unless explicitly opted in via `confidential_interception`.
+    /// unless explicitly opted in via `confidential_interception`, and
+    /// `metal-v2` VMs use broker passthrough until `codewire-credential-service`
+    /// supports non-Kubernetes VM attestation for `EnsureInterceptionCa`.
     fn interception_setting(
         &self,
         facts: Option<&crate::runtime::MemberFacts>,
         binding: Option<&LiveBinding>,
     ) -> bool {
         if !self.interception {
+            return false;
+        }
+        if Self::is_metal_v2(facts, binding) {
             return false;
         }
         if Self::is_confidential(facts, binding) {
