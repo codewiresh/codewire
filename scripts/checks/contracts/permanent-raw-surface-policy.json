@@ -18,6 +18,7 @@
     "/api/admin/organizations/{org_id}/deletion-plan",
     "/api/auth/ad-click",
     "/api/auth/complete-onboarding",
+    "/api/auth/marketing-opt-in",
     "/api/auth/preferred-locale",
     "/api/auth/forget-password",
     "/api/auth/get-session",

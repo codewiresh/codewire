@@ -22,6 +22,10 @@ fn default_cloud_activated() -> bool {
     true
 }
 
+fn default_marketing_opt_in() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct IdentityUser {
     pub(crate) id: String,
@@ -51,6 +55,10 @@ pub(crate) struct IdentityUser {
     created_at: String,
     #[serde(default)]
     preferred_locale: Option<String>,
+    /// Whether the user is opted in to Codewire product-updates newsletters.
+    /// Defaults to `true` when omitted by older IdP responses or fixtures.
+    #[serde(default = "default_marketing_opt_in")]
+    marketing_opt_in: bool,
     #[serde(skip)]
     skip_2fa_setup: bool,
 }
@@ -95,6 +103,10 @@ impl IdentityUser {
         self.preferred_locale
             .as_deref()
             .and_then(crate::i18n::Locale::from_code)
+    }
+
+    pub(crate) fn marketing_opt_in(&self) -> bool {
+        self.marketing_opt_in
     }
 }
 
@@ -289,6 +301,7 @@ mod tests {
             cloud_activated: true,
             created_at: String::new(),
             preferred_locale: None,
+            marketing_opt_in: true,
             skip_2fa_setup: false,
         };
         assert!(matches!(

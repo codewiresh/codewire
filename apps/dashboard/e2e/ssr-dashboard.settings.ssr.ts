@@ -1,4 +1,4 @@
-// covers: src/credentials_connect.rs src/routes/credentials.rs templates/settings-credentials.html
+// covers: src/credentials_connect.rs src/routes/credentials.rs src/routes/email_preferences.rs templates/settings-credentials.html templates/settings.html
 import { expect, test } from "./helpers/test";
 import type { Page } from "@playwright/test";
 import { ensureWorkerIdentity } from "./helpers/worker-identity";
@@ -92,6 +92,47 @@ test.describe.serial("server-rendered settings mutations", () => {
       expect(browserServiceCalls).toEqual([]);
     } finally {
       await cleanupTestOrg(org.slug);
+    }
+  });
+
+  test("toggles product updates email preference on Account Settings", { tag: "@smoke" }, async ({ page, isMobile }) => {
+    test.skip(!!isMobile, "desktop settings mutation contract");
+    const browserServiceCalls = watchBrowserServiceCalls(page);
+
+    await page.goto("/settings/");
+    const section = page.locator("#email-preferences");
+    await expect(section).toBeVisible();
+    const initialAction = section.locator('form[action="/settings/_actions/email-preferences"] button[type="submit"]');
+    const startedSubscribed = (await initialAction.textContent())?.trim() === "Unsubscribe";
+
+    try {
+      if (startedSubscribed) {
+        await initialAction.click();
+        await expect(page).toHaveURL(/\/settings\/\?message=email-preferences-unsubscribed#email-preferences$/);
+        await expect(section.getByRole("status")).toContainText("unsubscribed");
+        await expect(section.locator(".cw-status")).toHaveText("Unsubscribed");
+
+        await section.getByRole("button", { name: "Subscribe" }).click();
+        await expect(page).toHaveURL(/\/settings\/\?message=email-preferences-subscribed#email-preferences$/);
+        await expect(section.getByRole("status")).toContainText("subscribed");
+        await expect(section.locator(".cw-status")).toHaveText("Subscribed");
+      } else {
+        await initialAction.click();
+        await expect(page).toHaveURL(/\/settings\/\?message=email-preferences-subscribed#email-preferences$/);
+        await expect(section.locator(".cw-status")).toHaveText("Subscribed");
+      }
+      expect(browserServiceCalls).toEqual([]);
+    } finally {
+      await page.goto("/settings/");
+      const current = await section
+        .locator('form[action="/settings/_actions/email-preferences"] button[type="submit"]')
+        .textContent();
+      const isSubscribed = current?.trim() === "Unsubscribe";
+      if (isSubscribed !== startedSubscribed) {
+        await section
+          .locator('form[action="/settings/_actions/email-preferences"] button[type="submit"]')
+          .click();
+      }
     }
   });
 });

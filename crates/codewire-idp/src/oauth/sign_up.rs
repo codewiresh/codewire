@@ -334,6 +334,7 @@ async fn complete_signup(
         cloud_activated,
         created_at: format_time(created_at),
         preferred_locale: None,
+        marketing_opt_in: true,
     };
 
     if !enabled {

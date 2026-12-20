@@ -23,6 +23,8 @@ use sqlx::PgPool;
 // The operator's feedback email (#5466) and unplanned Sandbox restart email
 // (#5997) are idp's other outboxes; they share this binary's disposable
 // databases.
+#[path = "invitation_email/audience_sync.rs"]
+mod audience_sync;
 #[path = "invitation_email/feedback_notice.rs"]
 mod feedback_notice;
 #[path = "invitation_email/sandbox_restart_email.rs"]

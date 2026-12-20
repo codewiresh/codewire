@@ -387,6 +387,7 @@ async fn create_account(
             cloud_activated,
             created_at: format_time(created_at),
             preferred_locale: None,
+            marketing_opt_in: true,
         },
         admission,
         verification_token,
@@ -476,6 +477,7 @@ mod tests {
             cloud_activated: true,
             created_at: String::new(),
             preferred_locale: None,
+            marketing_opt_in: true,
         };
 
         let answered =

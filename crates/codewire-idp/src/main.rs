@@ -298,6 +298,21 @@ async fn serve() -> anyhow::Result<()> {
         ),
         &idp_cfg.frontend_url,
     );
+    if let Some(audience_cfg) = codewire_idp::audience_sync::AudienceSyncConfig::from_env()? {
+        let reconcile_interval = audience_cfg.reconcile_interval;
+        tracing::info!(
+            origin = %audience_cfg.origin,
+            newsletter_id = %audience_cfg.newsletter_id,
+            reconcile_interval_secs = reconcile_interval.as_secs(),
+            "liminal audience sync enabled"
+        );
+        let client = codewire_idp::audience_sync::HttpLiminalSyncClient::new(audience_cfg)?;
+        codewire_idp::audience_sync::spawn(
+            pool.clone(),
+            std::sync::Arc::new(client),
+            reconcile_interval,
+        );
+    }
     let two_factor_replacement = codewire_idp::two_factor::replacement_router(
         pool.clone(),
         cfg.session_secret.clone(),

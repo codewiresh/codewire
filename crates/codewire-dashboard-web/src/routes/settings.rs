@@ -109,6 +109,10 @@ pub(super) async fn settings(
     page.settings.error = approved_error(&query.error).to_owned();
     page.settings.account_message = approved_account_message(&query.message).to_owned();
     page.settings.account_error = approved_account_error(&query.error).to_owned();
+    page.settings.email_preferences_message =
+        super::email_preferences::approved_message(&query.message).to_owned();
+    page.settings.email_preferences_error =
+        super::email_preferences::approved_error(&query.error).to_owned();
     page.settings.security_error = approved_security_error(&query.security).to_owned();
     page.settings.organizations_message = approved_organizations_message(&query.message).to_owned();
     page.settings.organizations_error = approved_organizations_error(&query.error).to_owned();
@@ -186,6 +190,7 @@ async fn account_page(
         account_name: identity.display_name().into(),
         account_email: identity.email().into(),
         email_verified: identity.email_verified(),
+        marketing_opt_in: identity.marketing_opt_in(),
         account_created: display_time(Some(identity.created_at())),
         two_factor_enabled: identity.two_factor_enabled(),
         first_sessions_url: format!("{}#sessions", SETTINGS_PATH.to_owned()),

@@ -75,6 +75,7 @@ pub(crate) use session_inventory::{
 
 /// Web session lifetime: 8 hours (`auth.SessionDuration`, 28800s).
 mod email_sign_up;
+mod marketing_opt_in;
 mod sign_up_invitation;
 pub mod signup_email_domain;
 pub mod signup_policy;
@@ -188,6 +189,7 @@ pub(crate) struct UserResponse {
     pub(crate) created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) preferred_locale: Option<String>,
+    pub(crate) marketing_opt_in: bool,
 }
 
 /// Browser-visible session metadata. The bearer capability is delivered only
@@ -298,6 +300,8 @@ pub(crate) struct UserAuthRow {
     pub(crate) cloud_activated: bool,
     #[sqlx(default)]
     pub(crate) preferred_locale: Option<String>,
+    #[sqlx(default)]
+    pub(crate) marketing_opt_in: Option<bool>,
     pub(crate) enabled: bool,
     pub(crate) locked_until: Option<NaiveDateTime>,
     pub(crate) created_at: Option<NaiveDateTime>,
@@ -340,6 +344,8 @@ struct ApiKeySessionRow {
     cloud_activated: bool,
     #[sqlx(default)]
     preferred_locale: Option<String>,
+    #[sqlx(default)]
+    marketing_opt_in: Option<bool>,
     enabled: bool,
     locked_until: Option<NaiveDateTime>,
     created_at: Option<NaiveDateTime>,
@@ -772,6 +778,7 @@ pub(crate) fn user_response(r: UserAuthRow) -> UserResponse {
         cloud_activated: r.cloud_activated,
         created_at: r.created_at.map(format_time).unwrap_or_default(),
         preferred_locale: r.preferred_locale,
+        marketing_opt_in: r.marketing_opt_in.unwrap_or(true),
     }
 }
 
@@ -872,6 +879,7 @@ fn pending_access_user_response(row: &PendingAccessSignupRow) -> UserResponse {
         cloud_activated: false,
         created_at: format_time(row.created_at),
         preferred_locale: None,
+        marketing_opt_in: true,
     }
 }
 
@@ -1021,6 +1029,7 @@ async fn sign_in_checked(
                onboarding_completed_at IS NOT NULL AS onboarding_completed,
                cloud_activated_at IS NOT NULL AS cloud_activated,
                preferred_locale,
+               marketing_opt_in,
                enabled, locked_until, created_at,
                email_vouched_by IS NOT NULL AS email_vouched
         FROM users WHERE email = $1
@@ -1251,6 +1260,7 @@ async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) 
                    u.cli_signed_in_at IS NOT NULL AS cli_signed_in,
                    u.onboarding_completed_at IS NOT NULL AS onboarding_completed,
                    u.cloud_activated_at IS NOT NULL AS cloud_activated,
+                   u.marketing_opt_in,
                    u.enabled, u.locked_until, u.created_at
               FROM api_keys ak
               JOIN users u ON u.id = ak.user_id
@@ -1295,6 +1305,7 @@ async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) 
             onboarding_completed: row.onboarding_completed,
             cloud_activated: row.cloud_activated,
             preferred_locale: row.preferred_locale,
+            marketing_opt_in: row.marketing_opt_in,
             enabled: row.enabled,
             locked_until: row.locked_until,
             created_at: row.created_at,
@@ -1338,6 +1349,7 @@ async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) 
                onboarding_completed_at IS NOT NULL AS onboarding_completed,
                cloud_activated_at IS NOT NULL AS cloud_activated,
                preferred_locale,
+               marketing_opt_in,
                enabled, locked_until, created_at
         FROM users WHERE id = $1 AND enabled
         "#,
@@ -1737,6 +1749,10 @@ fn router_with_state(state: SessionAuthState) -> Router {
         .route("/api/auth/get-session", get(get_session))
         .route("/api/auth/complete-onboarding", post(complete_onboarding))
         .route("/api/auth/preferred-locale", post(set_preferred_locale))
+        .route(
+            "/api/auth/marketing-opt-in",
+            post(marketing_opt_in::set_marketing_opt_in),
+        )
         .route("/api/auth/ad-click", post(record_session_ad_click))
         .merge(session_inventory::router())
         .merge(native_sign_in_inventory::router())
@@ -2050,6 +2066,7 @@ mod tests {
                 cloud_activated: true,
                 created_at: "2021-01-01T00:00:00Z".into(),
                 preferred_locale: None,
+                marketing_opt_in: true,
             },
             session: SessionResponse {
                 id: "s".into(),

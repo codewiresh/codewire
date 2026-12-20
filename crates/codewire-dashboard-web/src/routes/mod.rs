@@ -21,6 +21,7 @@ mod credentials;
 mod dashboard;
 mod desktop;
 mod device;
+mod email_preferences;
 mod environment_drafts;
 mod environments;
 mod github_notice;
@@ -488,6 +489,10 @@ fn settings_routes() -> Router<AppState> {
         .route(
             "/settings/_actions/send-verification",
             post(settings::send_verification_action).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/settings/_actions/email-preferences",
+            post(email_preferences::update_action).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
             "/settings/_actions/sign-in-methods/connect",

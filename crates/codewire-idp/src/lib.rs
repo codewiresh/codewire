@@ -19,6 +19,7 @@ mod abuse_metrics;
 pub mod access_admin;
 pub mod account_admin_delete;
 pub mod admin_bootstrap;
+pub mod audience_sync;
 pub mod auth_requests;
 pub mod auth_session;
 pub mod client_address;

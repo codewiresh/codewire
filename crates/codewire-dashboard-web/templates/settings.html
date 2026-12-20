@@ -40,6 +40,14 @@
             <div><dt>{{ view.i18n.t("settings.account.created") }}</dt><dd>{{ settings.account_created }}</dd></div>
           </dl>
         </section>
+        <section id="email-preferences" class="cw-section" aria-labelledby="email-preferences-title">
+          <header class="cw-section-header"><div><h2 id="email-preferences-title" class="cw-section-title">{{ view.i18n.t("settings.email_preferences.title") }}</h2><p class="cw-section-description">{{ view.i18n.t("settings.email_preferences.description") }}</p></div></header>
+          {% if !settings.email_preferences_message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ settings.email_preferences_message }}</p>{% endif %}
+          {% if !settings.email_preferences_error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ settings.email_preferences_error }}</p>{% endif %}
+          <ul class="cw-row-list">
+            <li class="cw-security-row"><h3>{{ view.i18n.t("settings.email_preferences.newsletter_title") }} {% if settings.marketing_opt_in %}<span class="cw-status cw-status--quiet" data-tone="success">{{ view.i18n.t("settings.email_preferences.subscribed") }}</span>{% else %}<span class="cw-status cw-status--quiet">{{ view.i18n.t("settings.email_preferences.unsubscribed") }}</span>{% endif %}</h3><p>{{ view.i18n.t("settings.email_preferences.newsletter_desc") }}</p><div class="cw-security-actions"><form method="post" action="/settings/_actions/email-preferences"><input type="hidden" name="_csrf" value="{{ settings.csrf_token }}"><input type="hidden" name="marketing_opt_in" value="{% if settings.marketing_opt_in %}false{% else %}true{% endif %}"><button class="cw-text-action" type="submit">{% if settings.marketing_opt_in %}{{ view.i18n.t("settings.email_preferences.unsubscribe") }}{% else %}{{ view.i18n.t("settings.email_preferences.subscribe") }}{% endif %}</button></form></div></li>
+          </ul>
+        </section>
         <section id="appearance" class="cw-section" aria-labelledby="appearance-title">
           <header class="cw-section-header"><div><h2 id="appearance-title" class="cw-section-title">{{ view.i18n.t("settings.appearance.title") }}</h2><p class="cw-section-description">{{ view.i18n.t("settings.appearance.description") }}</p></div></header>
           <div class="cw-appearance-stack">
