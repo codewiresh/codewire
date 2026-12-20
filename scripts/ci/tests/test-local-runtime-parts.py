@@ -671,7 +671,9 @@ class CwRuntimeBuilderTest(unittest.TestCase):
         # producer that never passes CODEWIRE_LOCAL_RUNTIME to the build.
         self.assertIn('cargo-zigbuild --version \\"\\$ZIGBUILD\\"', script)
         self.assertIn("cargo install --locked ", script)
-        self.assertIn('actual_zigbuild=\\"\\$(\\"\\$ZIGBUILD_TOOLS/bin/cargo-zigbuild\\" --version)\\"', script)
+        self.assertIn('install -m 0755 "$ZIGBUILD_TOOLS/bin/cargo-zigbuild" "$work_root/tools/bin/cargo-zigbuild"', script)
+        self.assertIn('actual_zigbuild=\\"\\$(\\"\\$WORK_ROOT/tools/bin/cargo-zigbuild\\" --version)\\"', script)
+        self.assertNotIn('tools_path="$ZIGBUILD_TOOLS/bin"', script)
         self.assertIn("scripts/dev/build-native-managed-agent.py", script)
         self.assertIn("work_root=/tmp/cw-runtime-work", script)
         self.assertIn('--target-dir \\"\\$WORK_ROOT/target\\" --cargo-cache \\"\\$WORK_ROOT/cargo-home\\"', script)

@@ -263,11 +263,11 @@ fi
 groupadd -g "$BUILD_GID" builder 2>/dev/null || true
 # A CI job runs as root, which the image already has.
 getent passwd "$BUILD_UID" >/dev/null || useradd -u "$BUILD_UID" -g "$BUILD_GID" -M -d /nonexistent builder
-# Use fixed, non-symlink container paths for Cargo home, target dir, and
-# zigbuild HOME so sccache Rust keys stay stable across runs instead of
-# embedding randomized host mktemp scratch names (#7909).
+# Use fixed, non-symlink container paths for Cargo home, target dir,
+# cargo-zigbuild, and zigbuild HOME so sccache Rust and C/C++ keys stay stable
+# across runs instead of embedding randomized host mktemp scratch names (#7909).
 work_root=/tmp/cw-runtime-work
-mkdir -p "$work_root/cargo-home" "$work_root/target" "$work_root/home" "$work_root/tools" "$work_root/sccache"
+mkdir -p "$work_root/cargo-home" "$work_root/target" "$work_root/home" "$work_root/tools/bin" "$work_root/sccache"
 if [ -n "${CARGO_CACHE_SEEDED:-}" ]; then
   for subdir in registry/cache registry/index git/db; do
     if [ -d "$SCRATCH/cargo-home/$subdir" ] && [ ! -L "$SCRATCH/cargo-home/$subdir" ]; then
@@ -276,18 +276,22 @@ if [ -n "${CARGO_CACHE_SEEDED:-}" ]; then
     fi
   done
 fi
+if [ -n "${ZIGBUILD_TOOLS:-}" ]; then
+  # Copy (never symlink) cargo-zigbuild to the fixed container path:
+  # cargo-zigbuild hashes std::env::current_exe() (/proc/self/exe) into its
+  # generated zigcc wrapper directory and script, which Cargo forwards in
+  # CARGO_TARGET_*_LINKER and CC_* (both hashed by sccache).
+  install -m 0755 "$ZIGBUILD_TOOLS/bin/cargo-zigbuild" "$work_root/tools/bin/cargo-zigbuild"
+fi
 chown -R "$BUILD_UID:$BUILD_GID" "$work_root"
 tools_path="$work_root/tools/bin"
-if [ -n "${ZIGBUILD_TOOLS:-}" ]; then
-  tools_path="$ZIGBUILD_TOOLS/bin"
-fi
 exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
   env HOME="$work_root/home" CARGO_HOME="$work_root/cargo-home" WORK_ROOT="$work_root" \
   PATH="/opt/zig:$tools_path:/opt/protoc/bin:$sysroot/bin:/usr/bin:/bin" SYSROOT="$sysroot" \
   bash -c "
 set -euo pipefail
 if [ -n \"\${ZIGBUILD_TOOLS:-}\" ]; then
-  actual_zigbuild=\"\$(\"\$ZIGBUILD_TOOLS/bin/cargo-zigbuild\" --version)\"
+  actual_zigbuild=\"\$(\"\$WORK_ROOT/tools/bin/cargo-zigbuild\" --version)\"
   [ \"\$actual_zigbuild\" = \"cargo-zigbuild \$ZIGBUILD\" ] || {
     echo \"build-runtime-cw: --zigbuild-tools reports \$actual_zigbuild, expected cargo-zigbuild \$ZIGBUILD\" >&2
     exit 1
