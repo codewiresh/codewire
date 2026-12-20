@@ -802,6 +802,10 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
             Some(cache) => {
                 let proxy_config = codewire_daemon::cache_proxy::CacheProxyConfig {
                     cache_origin: cache.cache_origin.clone(),
+                    cache_endpoint: std::env::var("CODEWIRE_CACHE_INTERNAL_ENDPOINT")
+                        .ok()
+                        .map(|v| v.trim().to_owned())
+                        .filter(|v| !v.is_empty()),
                     org_id: cache.org_id.clone(),
                     read_only: cache.read_only,
                     read_scopes: None,

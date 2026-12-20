@@ -4,7 +4,10 @@
 //! HTTPRoute, which allows only `/healthz`, `/readyz`, and `/v1/*`).
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::disk_lru::DiskLruStats;
 
 #[derive(Default)]
 pub struct CacheMetrics {
@@ -28,11 +31,18 @@ pub struct CacheMetrics {
 
     pub bytes_uploaded: AtomicU64,
     pub bytes_downloaded: AtomicU64,
+
+    local_tier: Option<Arc<DiskLruStats>>,
 }
 
 impl CacheMetrics {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_local_tier(mut self, stats: Arc<DiskLruStats>) -> Self {
+        self.local_tier = Some(stats);
+        self
     }
 
     pub fn inc(counter: &AtomicU64) {
@@ -150,6 +160,73 @@ impl CacheMetrics {
             load(&self.bytes_downloaded)
         );
 
+        if let Some(ref local) = self.local_tier {
+            let _ = writeln!(
+                out,
+                "# HELP codewire_cache_local_tier_total Total node-local NVMe LRU tier operations by outcome."
+            );
+            let _ = writeln!(out, "# TYPE codewire_cache_local_tier_total counter");
+            let _ = writeln!(
+                out,
+                "codewire_cache_local_tier_total{{outcome=\"hit\"}} {}",
+                load(&local.hits)
+            );
+            let _ = writeln!(
+                out,
+                "codewire_cache_local_tier_total{{outcome=\"miss\"}} {}",
+                load(&local.misses)
+            );
+            let _ = writeln!(
+                out,
+                "codewire_cache_local_tier_total{{outcome=\"put\"}} {}",
+                load(&local.puts)
+            );
+            let _ = writeln!(
+                out,
+                "codewire_cache_local_tier_total{{outcome=\"eviction\"}} {}",
+                load(&local.evictions)
+            );
+            let _ = writeln!(
+                out,
+                "codewire_cache_local_tier_total{{outcome=\"error\"}} {}",
+                load(&local.errors)
+            );
+            let _ = writeln!(
+                out,
+                "# HELP codewire_cache_local_tier_bytes Current bytes stored in the node-local NVMe LRU tier."
+            );
+            let _ = writeln!(out, "# TYPE codewire_cache_local_tier_bytes gauge");
+            let _ = writeln!(
+                out,
+                "codewire_cache_local_tier_bytes {}",
+                load(&local.current_bytes)
+            );
+        }
+
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_prometheus_includes_local_tier_metrics_when_attached() {
+        let local = Arc::new(DiskLruStats::default());
+        local.hits.store(7, Ordering::Relaxed);
+        local.misses.store(2, Ordering::Relaxed);
+        local.puts.store(3, Ordering::Relaxed);
+        local.evictions.store(1, Ordering::Relaxed);
+        local.current_bytes.store(4096, Ordering::Relaxed);
+
+        let text = CacheMetrics::new()
+            .with_local_tier(local)
+            .render_prometheus();
+        assert!(text.contains(r#"codewire_cache_local_tier_total{outcome="hit"} 7"#));
+        assert!(text.contains(r#"codewire_cache_local_tier_total{outcome="miss"} 2"#));
+        assert!(text.contains(r#"codewire_cache_local_tier_total{outcome="put"} 3"#));
+        assert!(text.contains(r#"codewire_cache_local_tier_total{outcome="eviction"} 1"#));
+        assert!(text.contains("codewire_cache_local_tier_bytes 4096"));
     }
 }

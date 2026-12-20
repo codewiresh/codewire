@@ -34,12 +34,27 @@ const MAX_PROXY_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct CacheProxyConfig {
+    /// Canonical cache origin used for the OIDC JWT `aud` (`{cache_origin}/orgs/{org_id}`).
     pub cache_origin: String,
+    /// Optional internal/node-local HTTP base URL (e.g., node-local NVMe cache
+    /// over L4 `platform_peers`). Defaults to `cache_origin` when `None`.
+    pub cache_endpoint: Option<String>,
     pub org_id: String,
     /// Under a `locked` egress policy, `read_only` refuses write requests and
     /// narrows the OIDC exchange to `write_scope: ""`.
     pub read_only: bool,
     pub read_scopes: Option<Vec<String>>,
+}
+
+impl CacheProxyConfig {
+    fn upstream_base(&self) -> &str {
+        self.cache_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.cache_origin)
+            .trim_end_matches('/')
+    }
 }
 
 struct CachedBearer {
@@ -99,10 +114,7 @@ impl<S: IdentityTokenSource> ProxyState<S> {
             .await
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
 
-        let exchange_url = format!(
-            "{}/v1/auth/oidc/exchange",
-            self.config.cache_origin.trim_end_matches('/')
-        );
+        let exchange_url = format!("{}/v1/auth/oidc/exchange", self.config.upstream_base());
         let payload = ExchangePayload {
             org_id: &self.config.org_id,
             jwt: oidc.token.as_str(),
@@ -235,11 +247,7 @@ async fn forward_request<S: IdentityTokenSource>(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let upstream_url = format!(
-        "{}{}",
-        state.config.cache_origin.trim_end_matches('/'),
-        path_and_query
-    );
+    let upstream_url = format!("{}{}", state.config.upstream_base(), path_and_query);
 
     let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_PROXY_BODY_BYTES).await {
         Ok(b) => b,
@@ -377,6 +385,7 @@ mod tests {
         let proxy = CacheLoopbackProxy::spawn(
             CacheProxyConfig {
                 cache_origin: format!("http://{upstream_addr}"),
+                cache_endpoint: None,
                 org_id: "org-1".to_owned(),
                 read_only: true,
                 read_scopes: Some(vec!["main".to_owned()]),
@@ -432,7 +441,13 @@ mod tests {
         let upstream = Router::new()
             .route(
                 "/v1/auth/oidc/exchange",
-                post(|| async move {
+                post(|body: axum::body::Bytes| async move {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).expect("valid exchange json");
+                    assert_eq!(
+                        parsed["jwt"].as_str(),
+                        Some("oidc-jwt-for-https://cache.codewire.sh/orgs/org-1")
+                    );
                     Json(serde_json::json!({
                         "token": "cache-bearer-rw",
                         "expires_at": unix_now() + 1800,
@@ -469,7 +484,8 @@ mod tests {
 
         let proxy = CacheLoopbackProxy::spawn(
             CacheProxyConfig {
-                cache_origin: format!("http://{upstream_addr}"),
+                cache_origin: "https://cache.codewire.sh".to_owned(),
+                cache_endpoint: Some(format!("http://{upstream_addr}")),
                 org_id: "org-1".to_owned(),
                 read_only: false,
                 read_scopes: None,

@@ -36,26 +36,29 @@ async fn main() -> anyhow::Result<()> {
     let jwks = Arc::new(HttpJwksProvider::new(cfg.allowlisted_issuers.clone()));
     let s3_storage: Arc<dyn ObjectStore> =
         Arc::new(S3ObjectStore::new(cfg.s3.clone()).context("init S3 object store")?);
-    let storage: Arc<dyn ObjectStore> = match cfg.local_cache_dir.clone() {
-        Some(dir) => {
-            tracing::info!(
-                dir = %dir.display(),
-                max_bytes = cfg.local_cache_max_bytes,
-                "enabling node-local NVMe LRU cache tier"
-            );
-            Arc::new(
-                DiskLruObjectStore::open(
-                    dir,
-                    cfg.local_cache_max_bytes,
-                    cfg.max_object_bytes,
-                    s3_storage,
-                )
-                .await
-                .context("init local NVMe LRU cache")?,
-            )
-        }
-        None => s3_storage,
-    };
+    let (storage, metrics): (Arc<dyn ObjectStore>, Arc<CacheMetrics>) =
+        match cfg.local_cache_dir.clone() {
+            Some(dir) => {
+                tracing::info!(
+                    dir = %dir.display(),
+                    max_bytes = cfg.local_cache_max_bytes,
+                    "enabling node-local NVMe LRU cache tier"
+                );
+                let lru = Arc::new(
+                    DiskLruObjectStore::open(
+                        dir,
+                        cfg.local_cache_max_bytes,
+                        cfg.max_object_bytes,
+                        s3_storage,
+                    )
+                    .await
+                    .context("init local NVMe LRU cache")?,
+                );
+                let metrics = Arc::new(CacheMetrics::new().with_local_tier(lru.stats()));
+                (lru, metrics)
+            }
+            None => (s3_storage, Arc::new(CacheMetrics::new())),
+        };
 
     let state = Arc::new(CacheAppState {
         cache_origin: cfg.cache_origin.clone(),
@@ -66,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
         jwks,
         signer: cfg.signing_keys,
         storage,
-        metrics: Arc::new(CacheMetrics::new()),
+        metrics,
     });
 
     let app = build_router(state);
