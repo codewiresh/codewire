@@ -26,7 +26,7 @@ impl CodewireClient {
     ) -> Result<EnvironmentDesktopServiceClient<ReqwestConnectTransport>, ClientError> {
         Ok(EnvironmentDesktopServiceClient::new(
             self.transport(),
-            self.config.connect_config()?,
+            self.inner.config.connect_config()?,
         ))
     }
 

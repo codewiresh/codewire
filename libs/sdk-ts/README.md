@@ -72,6 +72,27 @@ try {
 }
 ```
 
+## Artifacts (`client.artifacts`)
+
+Publish, list, inspect, share, download (with SHA-256 verification), hand off to a Sandbox, and delete immutable versioned artifacts:
+
+```ts
+const uploaded = await client.artifacts.upload("report.md", "# Build Report\nAll checks passed.\n", {
+  title: "Build Report",
+});
+console.log(uploaded.viewerUrl);
+
+const listed = await client.artifacts.list({ limit: 20 });
+const detail = await client.artifacts.get(uploaded.artifact.id);
+await client.artifacts.updateVisibility(uploaded.artifact.id, "org_members");
+
+const { version, data } = await client.artifacts.download(uploaded.artifact.id);
+await client.artifacts.sendToSandbox(uploaded.artifact.id, sandbox.id, {
+  destinationPath: "/workspace/report.md",
+});
+await client.artifacts.delete(uploaded.artifact.id);
+```
+
 ## Personal profiles
 
 With a user token in `CODEWIRE_JWT_TOKEN`, pass `profile` and `confirmPersonalCredentials: true` to attach a personal credential profile in one call. The SDK resolves the profile's current revision and pins it automatically; credentials stay behind the proxy as placeholders only. API keys and unconfirmed calls are refused before any request.

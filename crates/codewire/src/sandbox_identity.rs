@@ -24,7 +24,8 @@ impl CodewireClient {
         &self,
         request: GetEnvironmentIdentityGroupsRequest,
     ) -> Result<GetEnvironmentIdentityGroupsResponse, ClientError> {
-        self.sandbox_identity
+        self.inner
+            .sandbox_identity
             .get_environment_identity_groups_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -35,7 +36,8 @@ impl CodewireClient {
         &self,
         request: SetEnvironmentIdentityGroupsRequest,
     ) -> Result<SetEnvironmentIdentityGroupsResponse, ClientError> {
-        self.sandbox_identity
+        self.inner
+            .sandbox_identity
             .set_environment_identity_groups_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -46,7 +48,8 @@ impl CodewireClient {
         &self,
         request: GrantEnvironmentIdentityGroupRequest,
     ) -> Result<GrantEnvironmentIdentityGroupResponse, ClientError> {
-        self.sandbox_identity
+        self.inner
+            .sandbox_identity
             .grant_environment_identity_group_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -57,7 +60,8 @@ impl CodewireClient {
         &self,
         request: RevokeEnvironmentIdentityGroupRequest,
     ) -> Result<RevokeEnvironmentIdentityGroupResponse, ClientError> {
-        self.sandbox_identity
+        self.inner
+            .sandbox_identity
             .revoke_environment_identity_group_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -68,7 +72,8 @@ impl CodewireClient {
         &self,
         request: ListIdentityAuditLogsRequest,
     ) -> Result<ListIdentityAuditLogsResponse, ClientError> {
-        self.sandbox_identity
+        self.inner
+            .sandbox_identity
             .list_identity_audit_logs_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -79,7 +84,8 @@ impl CodewireClient {
         &self,
         request: RegisterIdentityAudienceRequest,
     ) -> Result<RegisterIdentityAudienceResponse, ClientError> {
-        self.sandbox_identity
+        self.inner
+            .sandbox_identity
             .register_identity_audience_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -90,7 +96,8 @@ impl CodewireClient {
         &self,
         request: ListIdentityAudiencesRequest,
     ) -> Result<ListIdentityAudiencesResponse, ClientError> {
-        self.sandbox_identity
+        self.inner
+            .sandbox_identity
             .list_identity_audiences_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -101,7 +108,8 @@ impl CodewireClient {
         &self,
         request: RemoveIdentityAudienceRequest,
     ) -> Result<RemoveIdentityAudienceResponse, ClientError> {
-        self.sandbox_identity
+        self.inner
+            .sandbox_identity
             .remove_identity_audience_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -112,7 +120,8 @@ impl CodewireClient {
         &self,
         request: StopIdentityMintingRequest,
     ) -> Result<StopIdentityMintingResponse, ClientError> {
-        self.sandbox_identity
+        self.inner
+            .sandbox_identity
             .stop_identity_minting_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -123,7 +132,8 @@ impl CodewireClient {
         &self,
         request: ResumeIdentityMintingRequest,
     ) -> Result<ResumeIdentityMintingResponse, ClientError> {
-        self.sandbox_identity
+        self.inner
+            .sandbox_identity
             .resume_identity_minting_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -134,7 +144,8 @@ impl CodewireClient {
         &self,
         request: MintLocalIdentityTokenRequest,
     ) -> Result<MintLocalIdentityTokenResponse, ClientError> {
-        self.sandbox_identity
+        self.inner
+            .sandbox_identity
             .mint_local_identity_token_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())

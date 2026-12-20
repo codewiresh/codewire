@@ -7,7 +7,8 @@ impl CodewireClient {
         &self,
         request: CreateSnapshotRequest,
     ) -> Result<CreateSnapshotResponse, ClientError> {
-        self.snapshots
+        self.inner
+            .snapshots
             .create_snapshot_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -18,7 +19,8 @@ impl CodewireClient {
         &self,
         request: ListSnapshotsRequest,
     ) -> Result<ListSnapshotsResponse, ClientError> {
-        self.snapshots
+        self.inner
+            .snapshots
             .list_snapshots_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -29,7 +31,8 @@ impl CodewireClient {
         &self,
         request: GetSnapshotRequest,
     ) -> Result<GetSnapshotResponse, ClientError> {
-        self.snapshots
+        self.inner
+            .snapshots
             .get_snapshot_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -40,7 +43,8 @@ impl CodewireClient {
         &self,
         request: RenameSnapshotRequest,
     ) -> Result<RenameSnapshotResponse, ClientError> {
-        self.snapshots
+        self.inner
+            .snapshots
             .rename_snapshot_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -51,7 +55,8 @@ impl CodewireClient {
         &self,
         request: DeleteSnapshotRequest,
     ) -> Result<DeleteSnapshotResponse, ClientError> {
-        self.snapshots
+        self.inner
+            .snapshots
             .delete_snapshot_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())

@@ -8,6 +8,7 @@ from codewire._context import ConnectContext
 from codewire._settings import DEFAULT_API_URL, report_once, resolve_settings
 from codewire._transport import ConnectTransport
 from codewire.api_keys import APIKeys
+from codewire.artifacts import Artifacts
 from codewire.audit import Audit
 from codewire.browser import BrowserSessions
 from codewire.access_profiles import AccessProfiles
@@ -83,6 +84,7 @@ class Codewire:
         self.browsers = BrowserSessions(self._context)
         self.presets = Presets(self._context)
         self.api_keys = APIKeys(self._context)
+        self.artifacts = Artifacts(self._context)
         self.secrets = Secrets(self._context)
         self.secret_projects = SecretProjects(self._context)
         self.access_profiles = AccessProfiles(self._context)
@@ -101,6 +103,7 @@ class Codewire:
     def close(self) -> None:
         """Release generated SDK clients without closing a caller-owned client."""
         self.api_keys.close()
+        self.artifacts.close()
         self.access_profiles.close()
         self.network_policies.close()
         self.sandbox_identity.close()

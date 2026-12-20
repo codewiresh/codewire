@@ -8,7 +8,8 @@ impl CodewireClient {
         &self,
         request: SetEnvironmentIdleStopRequest,
     ) -> Result<SetEnvironmentIdleStopResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .set_environment_idle_stop_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -19,7 +20,8 @@ impl CodewireClient {
         &self,
         request: SetEnvironmentIdleSuspendRequest,
     ) -> Result<SetEnvironmentIdleSuspendResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .set_environment_idle_suspend_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -30,7 +32,8 @@ impl CodewireClient {
         &self,
         request: SuspendEnvironmentRequest,
     ) -> Result<SuspendEnvironmentResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .suspend_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -41,7 +44,8 @@ impl CodewireClient {
         &self,
         request: ResumeEnvironmentRequest,
     ) -> Result<ResumeEnvironmentResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .resume_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -52,7 +56,8 @@ impl CodewireClient {
         &self,
         request: SetEnvironmentIdleHibernateRequest,
     ) -> Result<SetEnvironmentIdleHibernateResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .set_environment_idle_hibernate_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -63,7 +68,8 @@ impl CodewireClient {
         &self,
         request: HibernateEnvironmentRequest,
     ) -> Result<HibernateEnvironmentResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .hibernate_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())

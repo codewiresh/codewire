@@ -17,7 +17,8 @@ impl CodewireClient {
         &self,
         request: ListAuditEventsRequest,
     ) -> Result<ListAuditEventsResponse, ClientError> {
-        self.audit
+        self.inner
+            .audit
             .list_audit_events_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())

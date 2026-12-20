@@ -29,7 +29,8 @@ impl CodewireClient {
         &self,
         request: ListSecretsRequest,
     ) -> Result<ListSecretsResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .list_secrets_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -40,7 +41,8 @@ impl CodewireClient {
         &self,
         request: SetSecretRequest,
     ) -> Result<SetSecretResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .set_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -51,7 +53,8 @@ impl CodewireClient {
         &self,
         request: DeleteSecretRequest,
     ) -> Result<DeleteSecretResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .delete_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -62,7 +65,8 @@ impl CodewireClient {
         &self,
         request: RenameSecretRequest,
     ) -> Result<RenameSecretResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .rename_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -73,7 +77,8 @@ impl CodewireClient {
         &self,
         request: ListUserSecretsRequest,
     ) -> Result<ListUserSecretsResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .list_user_secrets_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -84,7 +89,8 @@ impl CodewireClient {
         &self,
         request: SetUserSecretRequest,
     ) -> Result<SetUserSecretResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .set_user_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -95,7 +101,8 @@ impl CodewireClient {
         &self,
         request: DeleteUserSecretRequest,
     ) -> Result<DeleteUserSecretResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .delete_user_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -106,7 +113,8 @@ impl CodewireClient {
         &self,
         request: RenameUserSecretRequest,
     ) -> Result<RenameUserSecretResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .rename_user_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -117,7 +125,8 @@ impl CodewireClient {
         &self,
         request: ListSecretProjectsRequest,
     ) -> Result<ListSecretProjectsResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .list_secret_projects_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -128,7 +137,8 @@ impl CodewireClient {
         &self,
         request: CreateSecretProjectRequest,
     ) -> Result<CreateSecretProjectResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .create_secret_project_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -139,7 +149,8 @@ impl CodewireClient {
         &self,
         request: DeleteSecretProjectRequest,
     ) -> Result<DeleteSecretProjectResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .delete_secret_project_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -150,7 +161,8 @@ impl CodewireClient {
         &self,
         request: ListProjectSecretsRequest,
     ) -> Result<ListProjectSecretsResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .list_project_secrets_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -161,7 +173,8 @@ impl CodewireClient {
         &self,
         request: SetProjectSecretRequest,
     ) -> Result<SetProjectSecretResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .set_project_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -172,7 +185,8 @@ impl CodewireClient {
         &self,
         request: DeleteProjectSecretRequest,
     ) -> Result<DeleteProjectSecretResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .delete_project_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -183,7 +197,8 @@ impl CodewireClient {
         &self,
         request: RenameProjectSecretRequest,
     ) -> Result<RenameProjectSecretResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .rename_project_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -194,7 +209,8 @@ impl CodewireClient {
         &self,
         request: ListSecretProjectEnvironmentsRequest,
     ) -> Result<ListSecretProjectEnvironmentsResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .list_secret_project_environments_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -205,7 +221,8 @@ impl CodewireClient {
         &self,
         request: CreateSecretProjectEnvironmentRequest,
     ) -> Result<CreateSecretProjectEnvironmentResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .create_secret_project_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -216,7 +233,8 @@ impl CodewireClient {
         &self,
         request: RenameSecretProjectEnvironmentRequest,
     ) -> Result<RenameSecretProjectEnvironmentResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .rename_secret_project_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -227,7 +245,8 @@ impl CodewireClient {
         &self,
         request: DeleteSecretProjectEnvironmentRequest,
     ) -> Result<DeleteSecretProjectEnvironmentResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .delete_secret_project_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -238,7 +257,8 @@ impl CodewireClient {
         &self,
         request: ListProjectEnvironmentSecretsRequest,
     ) -> Result<ListProjectEnvironmentSecretsResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .list_project_environment_secrets_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -249,7 +269,8 @@ impl CodewireClient {
         &self,
         request: SetProjectEnvironmentSecretRequest,
     ) -> Result<SetProjectEnvironmentSecretResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .set_project_environment_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -260,7 +281,8 @@ impl CodewireClient {
         &self,
         request: DeleteProjectEnvironmentSecretRequest,
     ) -> Result<DeleteProjectEnvironmentSecretResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .delete_project_environment_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -271,7 +293,8 @@ impl CodewireClient {
         &self,
         request: RenameProjectEnvironmentSecretRequest,
     ) -> Result<RenameProjectEnvironmentSecretResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .rename_project_environment_secret_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -282,7 +305,8 @@ impl CodewireClient {
         &self,
         request: PreviewWorkloadSecretResolutionRequest,
     ) -> Result<PreviewWorkloadSecretResolutionResponse, ClientError> {
-        self.secrets
+        self.inner
+            .secrets
             .preview_workload_secret_resolution_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())

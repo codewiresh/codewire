@@ -17,7 +17,8 @@ impl CodewireClient {
         &self,
         request: ListMeshNetworksRequest,
     ) -> Result<ListMeshNetworksResponse, ClientError> {
-        self.mesh_networks
+        self.inner
+            .mesh_networks
             .list_mesh_networks_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -28,7 +29,8 @@ impl CodewireClient {
         &self,
         request: CreateMeshNetworkRequest,
     ) -> Result<CreateMeshNetworkResponse, ClientError> {
-        self.mesh_networks
+        self.inner
+            .mesh_networks
             .create_mesh_network_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -39,7 +41,8 @@ impl CodewireClient {
         &self,
         request: DeleteMeshNetworkRequest,
     ) -> Result<DeleteMeshNetworkResponse, ClientError> {
-        self.mesh_networks
+        self.inner
+            .mesh_networks
             .delete_mesh_network_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -50,7 +53,8 @@ impl CodewireClient {
         &self,
         request: JoinMeshNetworkRequest,
     ) -> Result<JoinMeshNetworkResponse, ClientError> {
-        self.mesh_networks
+        self.inner
+            .mesh_networks
             .join_mesh_network_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -61,7 +65,8 @@ impl CodewireClient {
         &self,
         request: ListMeshNodesRequest,
     ) -> Result<ListMeshNodesResponse, ClientError> {
-        self.mesh_nodes
+        self.inner
+            .mesh_nodes
             .list_mesh_nodes_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -72,7 +77,8 @@ impl CodewireClient {
         &self,
         request: RevokeMeshNodeRequest,
     ) -> Result<RevokeMeshNodeResponse, ClientError> {
-        self.mesh_nodes
+        self.inner
+            .mesh_nodes
             .revoke_mesh_node_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -86,9 +92,10 @@ impl CodewireClient {
         let options = self
             .auth_options()
             .await?
-            .with_timeout(self.config.unary_timeout())
+            .with_timeout(self.inner.config.unary_timeout())
             .with_max_message_size(MAX_MESH_ENROLLMENT_RESPONSE_BYTES);
-        self.mesh_nodes
+        self.inner
+            .mesh_nodes
             .create_mesh_node_enrollment_with_options(request, options)
             .await
             .map(|response| response.into_owned())
@@ -99,7 +106,8 @@ impl CodewireClient {
         &self,
         request: CreateMeshInviteRequest,
     ) -> Result<CreateMeshInviteResponse, ClientError> {
-        self.mesh_invites
+        self.inner
+            .mesh_invites
             .create_mesh_invite_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -112,10 +120,11 @@ impl CodewireClient {
         &self,
         request: RedeemMeshNodeEnrollmentRequest,
     ) -> Result<RedeemMeshNodeEnrollmentResponse, ClientError> {
-        self.mesh_nodes
+        self.inner
+            .mesh_nodes
             .redeem_mesh_node_enrollment_with_options(
                 request,
-                CallOptions::default().with_timeout(self.config.unary_timeout()),
+                CallOptions::default().with_timeout(self.inner.config.unary_timeout()),
             )
             .await
             .map(|response| response.into_owned())

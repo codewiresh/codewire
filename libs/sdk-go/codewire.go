@@ -25,6 +25,7 @@ type Client struct {
 	Browsers        *BrowserSessionService
 	Presets         *PresetService
 	APIKeys         *APIKeyService
+	Artifacts       *ArtifactService
 	Secrets         *SecretService
 	SecretProjects  *SecretProjectService
 	AccessProfiles  *AccessProfileService
@@ -52,6 +53,7 @@ type Client struct {
 	files                 codewirev1connect.FileServiceClient
 	ports                 codewirev1connect.PortServiceClient
 	apiKeys               codewirev1connect.ApiKeyServiceClient
+	artifacts             codewirev1connect.ArtifactServiceClient
 	presets               codewirev1connect.PresetServiceClient
 	secrets               codewirev1connect.SecretServiceClient
 	accessProfiles        codewirev1connect.AccessProfileServiceClient
@@ -144,6 +146,7 @@ func New(apiKey string, opts ...Option) *Client {
 	c.files = codewirev1connect.NewFileServiceClient(c.httpClient, c.baseURL, connectOptions)
 	c.ports = codewirev1connect.NewPortServiceClient(c.httpClient, c.baseURL, connectOptions)
 	c.apiKeys = codewirev1connect.NewApiKeyServiceClient(c.httpClient, c.baseURL, connectOptions)
+	c.artifacts = codewirev1connect.NewArtifactServiceClient(c.httpClient, c.baseURL, connectOptions)
 	c.presets = codewirev1connect.NewPresetServiceClient(c.httpClient, c.baseURL, connectOptions)
 	c.secrets = codewirev1connect.NewSecretServiceClient(c.httpClient, c.baseURL, connectOptions)
 	c.accessProfiles = codewirev1connect.NewAccessProfileServiceClient(c.httpClient, c.baseURL, connectOptions)
@@ -164,6 +167,7 @@ func New(apiKey string, opts ...Option) *Client {
 	c.Browsers = newBrowserSessionService(c)
 	c.Presets = &PresetService{c}
 	c.APIKeys = &APIKeyService{c}
+	c.Artifacts = &ArtifactService{c}
 	c.Secrets = &SecretService{c}
 	c.SecretProjects = &SecretProjectService{c}
 	c.AccessProfiles = &AccessProfileService{c}

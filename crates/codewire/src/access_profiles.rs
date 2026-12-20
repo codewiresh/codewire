@@ -7,7 +7,8 @@ impl CodewireClient {
         &self,
         request: ListAccessProfilesRequest,
     ) -> Result<ListAccessProfilesResponse, ClientError> {
-        self.access_profiles
+        self.inner
+            .access_profiles
             .list_access_profiles_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -18,7 +19,8 @@ impl CodewireClient {
         &self,
         request: GetAccessProfileRequest,
     ) -> Result<GetAccessProfileResponse, ClientError> {
-        self.access_profiles
+        self.inner
+            .access_profiles
             .get_access_profile_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -29,7 +31,8 @@ impl CodewireClient {
         &self,
         request: CreateAccessProfileRequest,
     ) -> Result<CreateAccessProfileResponse, ClientError> {
-        self.access_profiles
+        self.inner
+            .access_profiles
             .create_access_profile_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -40,7 +43,8 @@ impl CodewireClient {
         &self,
         request: UpdateAccessProfileRequest,
     ) -> Result<UpdateAccessProfileResponse, ClientError> {
-        self.access_profiles
+        self.inner
+            .access_profiles
             .update_access_profile_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -53,7 +57,8 @@ impl CodewireClient {
         &self,
         request: RenameAccessProfileRequest,
     ) -> Result<RenameAccessProfileResponse, ClientError> {
-        self.access_profiles
+        self.inner
+            .access_profiles
             .rename_access_profile_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -64,7 +69,8 @@ impl CodewireClient {
         &self,
         request: DeleteAccessProfileRequest,
     ) -> Result<DeleteAccessProfileResponse, ClientError> {
-        self.access_profiles
+        self.inner
+            .access_profiles
             .delete_access_profile_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -77,7 +83,8 @@ impl CodewireClient {
         &self,
         request: SetDefaultAccessProfileRequest,
     ) -> Result<SetDefaultAccessProfileResponse, ClientError> {
-        self.access_profiles
+        self.inner
+            .access_profiles
             .set_default_access_profile_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -88,7 +95,8 @@ impl CodewireClient {
         &self,
         request: ListAccessProfileRevisionsRequest,
     ) -> Result<ListAccessProfileRevisionsResponse, ClientError> {
-        self.access_profiles
+        self.inner
+            .access_profiles
             .list_access_profile_revisions_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -99,7 +107,8 @@ impl CodewireClient {
         &self,
         request: GetEnvironmentAccessProfileRequest,
     ) -> Result<GetEnvironmentAccessProfileResponse, ClientError> {
-        self.access_profiles
+        self.inner
+            .access_profiles
             .get_environment_access_profile_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())

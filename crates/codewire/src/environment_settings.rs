@@ -11,7 +11,8 @@ impl CodewireClient {
         &self,
         request: ExtendEnvironmentTtlRequest,
     ) -> Result<ExtendEnvironmentTtlResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .extend_environment_ttl_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -24,7 +25,8 @@ impl CodewireClient {
         &self,
         request: UpdateEnvironmentLabelsRequest,
     ) -> Result<UpdateEnvironmentLabelsResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .update_environment_labels_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())

@@ -30,6 +30,7 @@
 //! (sign-in, tailnet, hosted shell) is `codewire-client`, which builds on it.
 
 mod access_profiles;
+mod artifacts;
 mod attach_stream;
 pub mod audit;
 mod auth;
@@ -62,7 +63,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codewire_proto::codewire::v1::{
-    AccessProfileServiceClient, ApiKeyServiceClient, AuditServiceClient,
+    AccessProfileServiceClient, ApiKeyServiceClient, ArtifactServiceClient, AuditServiceClient,
     CredentialMutationServiceClient, CredentialServiceClient, EnvironmentServiceClient,
     EnvironmentSessionServiceClient, ExecServiceClient, FileServiceClient,
     GithubRepositoryServiceClient, MeshInviteServiceClient, MeshNetworkServiceClient,
@@ -73,10 +74,25 @@ use codewire_proto::codewire::v1::{
 use connectrpc::ConnectError;
 use connectrpc::client::{CallOptions, ClientTransport};
 
+pub use artifacts::{
+    ArtifactDownloadStream, Artifacts, DownloadedArtifact, ListArtifactsOptions,
+    SendArtifactToSandboxOptions, UploadArtifactOptions,
+};
 pub use auth::{BearerToken, StaticTokenProvider, TokenProvider};
 pub use buffa::EnumValue;
 pub use buffa_types::{Duration as ProtoDuration, Empty as ProtoEmpty, Timestamp};
 pub use codewire_proto::codewire::bridge::v1 as credential_bridge;
+pub use codewire_proto::codewire::v1::{
+    AbortArtifactUploadRequest, AbortArtifactUploadResponse, ArtifactRenderKind,
+    ArtifactServiceClient as GeneratedArtifactServiceClient, ArtifactSummary, ArtifactVersionInfo,
+    ArtifactVisibility, BeginArtifactUploadRequest, BeginArtifactUploadResponse,
+    CompleteArtifactUploadRequest, CompleteArtifactUploadResponse, DeleteArtifactRequest,
+    DeleteArtifactResponse, DownloadArtifactVersionRequest, DownloadArtifactVersionResponse,
+    GetArtifactVersionRequest, GetArtifactVersionResponse, ListArtifactsRequest,
+    ListArtifactsResponse, SendArtifactToSandboxRequest, SendArtifactToSandboxResponse,
+    UpdateArtifactVisibilityRequest, UpdateArtifactVisibilityResponse, UploadArtifactChunkRequest,
+    UploadArtifactChunkResponse, download_artifact_version_response,
+};
 pub use codewire_proto::codewire::v1::{
     AcceptInvitationRequest, AcceptInvitationResponse, InvitationEmailStatus,
     ListInvitationsRequest, ListInvitationsResponse, ListMembersRequest, ListMembersResponse,
@@ -265,12 +281,20 @@ pub use transport::ReqwestConnectTransport;
 use transport::default_http_client;
 pub use transport_error::{connect_refusal_host_from_request, is_connect_refusal_request};
 /// The one Rust client core consumed by the CLI and future native bindings.
+///
+/// Fields live behind an [`Arc`] so cloning a client is cheap and async
+/// futures that hold a [`CodewireClient`] stay small on the stack.
 #[derive(Clone)]
 pub struct CodewireClient {
+    inner: Arc<CodewireClientInner>,
+}
+
+struct CodewireClientInner {
     config: ClientConfig,
     token_provider: Arc<dyn TokenProvider>,
     http: reqwest::Client,
     api_keys: ApiKeyServiceClient<ReqwestConnectTransport>,
+    artifacts: ArtifactServiceClient<ReqwestConnectTransport>,
     environments: EnvironmentServiceClient<ReqwestConnectTransport>,
     sessions: EnvironmentSessionServiceClient<ReqwestConnectTransport>,
     exec: ExecServiceClient<ReqwestConnectTransport>,
@@ -471,12 +495,12 @@ impl CodewireClient {
     }
 
     pub fn server_url(&self) -> &url::Url {
-        self.config.server_url()
+        self.inner.config.server_url()
     }
 
     /// Resolve the current credential for permanent non-Connect transports.
     pub async fn bearer_token(&self) -> Result<BearerToken, ClientError> {
-        self.token_provider.token().await
+        self.inner.token_provider.token().await
     }
 
     /// Access the permanent raw-HTTP identity-plane client through the same
@@ -485,7 +509,8 @@ impl CodewireClient {
         &self,
         request: ListApiKeysRequest,
     ) -> Result<ListApiKeysResponse, ClientError> {
-        self.api_keys
+        self.inner
+            .api_keys
             .list_api_keys_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -496,7 +521,8 @@ impl CodewireClient {
         &self,
         request: CreateApiKeyRequest,
     ) -> Result<CreateApiKeyResponse, ClientError> {
-        self.api_keys
+        self.inner
+            .api_keys
             .create_api_key_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -507,7 +533,8 @@ impl CodewireClient {
         &self,
         request: UpdateApiKeyRequest,
     ) -> Result<UpdateApiKeyResponse, ClientError> {
-        self.api_keys
+        self.inner
+            .api_keys
             .update_api_key_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -518,7 +545,8 @@ impl CodewireClient {
         &self,
         request: DeleteApiKeyRequest,
     ) -> Result<DeleteApiKeyResponse, ClientError> {
-        self.api_keys
+        self.inner
+            .api_keys
             .delete_api_key_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -529,7 +557,8 @@ impl CodewireClient {
         &self,
         request: ListOrganizationsRequest,
     ) -> Result<ListOrganizationsResponse, ClientError> {
-        self.organizations
+        self.inner
+            .organizations
             .list_organizations_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -540,7 +569,8 @@ impl CodewireClient {
         &self,
         request: CreateOrganizationRequest,
     ) -> Result<CreateOrganizationResponse, ClientError> {
-        self.organizations
+        self.inner
+            .organizations
             .create_organization_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -551,7 +581,8 @@ impl CodewireClient {
         &self,
         request: GetOrganizationRequest,
     ) -> Result<GetOrganizationResponse, ClientError> {
-        self.organizations
+        self.inner
+            .organizations
             .get_organization_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -562,7 +593,8 @@ impl CodewireClient {
         &self,
         request: DeleteOrganizationRequest,
     ) -> Result<DeleteOrganizationResponse, ClientError> {
-        self.organizations
+        self.inner
+            .organizations
             .delete_organization_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -573,7 +605,8 @@ impl CodewireClient {
         &self,
         request: CreateInvitationRequest,
     ) -> Result<CreateInvitationResponse, ClientError> {
-        self.organizations
+        self.inner
+            .organizations
             .create_invitation_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -584,7 +617,8 @@ impl CodewireClient {
         &self,
         request: ListInvitationsRequest,
     ) -> Result<ListInvitationsResponse, ClientError> {
-        self.organizations
+        self.inner
+            .organizations
             .list_invitations_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -595,7 +629,8 @@ impl CodewireClient {
         &self,
         request: RevokeInvitationRequest,
     ) -> Result<RevokeInvitationResponse, ClientError> {
-        self.organizations
+        self.inner
+            .organizations
             .revoke_invitation_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -606,7 +641,8 @@ impl CodewireClient {
         &self,
         request: ListMyInvitationsRequest,
     ) -> Result<ListMyInvitationsResponse, ClientError> {
-        self.organizations
+        self.inner
+            .organizations
             .list_my_invitations_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -617,7 +653,8 @@ impl CodewireClient {
         &self,
         request: AcceptInvitationRequest,
     ) -> Result<AcceptInvitationResponse, ClientError> {
-        self.organizations
+        self.inner
+            .organizations
             .accept_invitation_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -628,7 +665,8 @@ impl CodewireClient {
         &self,
         request: ListMembersRequest,
     ) -> Result<ListMembersResponse, ClientError> {
-        self.organizations
+        self.inner
+            .organizations
             .list_members_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -639,7 +677,8 @@ impl CodewireClient {
         &self,
         request: RemoveMemberRequest,
     ) -> Result<RemoveMemberResponse, ClientError> {
-        self.organizations
+        self.inner
+            .organizations
             .remove_member_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -650,7 +689,8 @@ impl CodewireClient {
         &self,
         request: ListPresetsRequest,
     ) -> Result<ListPresetsResponse, ClientError> {
-        self.presets
+        self.inner
+            .presets
             .list_presets_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -661,7 +701,8 @@ impl CodewireClient {
         &self,
         request: CreatePresetRequest,
     ) -> Result<CreatePresetResponse, ClientError> {
-        self.presets
+        self.inner
+            .presets
             .create_preset_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -672,7 +713,8 @@ impl CodewireClient {
         &self,
         request: DeletePresetRequest,
     ) -> Result<DeletePresetResponse, ClientError> {
-        self.presets
+        self.inner
+            .presets
             .delete_preset_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -683,7 +725,8 @@ impl CodewireClient {
         &self,
         request: ListPortsRequest,
     ) -> Result<ListPortsResponse, ClientError> {
-        self.ports
+        self.inner
+            .ports
             .list_ports_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -694,7 +737,8 @@ impl CodewireClient {
         &self,
         request: CreatePortRequest,
     ) -> Result<CreatePortResponse, ClientError> {
-        self.ports
+        self.inner
+            .ports
             .create_port_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -705,7 +749,8 @@ impl CodewireClient {
         &self,
         request: DeletePortRequest,
     ) -> Result<DeletePortResponse, ClientError> {
-        self.ports
+        self.inner
+            .ports
             .delete_port_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -716,7 +761,8 @@ impl CodewireClient {
         &self,
         request: ListEnvironmentsRequest,
     ) -> Result<ListEnvironmentsResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .list_environments_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -727,7 +773,8 @@ impl CodewireClient {
         &self,
         request: CreateEnvironmentRequest,
     ) -> Result<CreateEnvironmentResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .create_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -738,7 +785,8 @@ impl CodewireClient {
         &self,
         request: ForkEnvironmentRequest,
     ) -> Result<ForkEnvironmentResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .fork_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -749,7 +797,8 @@ impl CodewireClient {
         &self,
         request: GetEnvironmentRequest,
     ) -> Result<GetEnvironmentResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .get_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -762,7 +811,8 @@ impl CodewireClient {
         &self,
         request: UpdateEnvironmentSourcesRequest,
     ) -> Result<UpdateEnvironmentSourcesResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .update_environment_sources_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -773,7 +823,8 @@ impl CodewireClient {
         &self,
         request: ResizeEnvironmentRequest,
     ) -> Result<ResizeEnvironmentResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .resize_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -784,7 +835,8 @@ impl CodewireClient {
         &self,
         request: PlanEnvironmentResizeRequest,
     ) -> Result<PlanEnvironmentResizeResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .plan_environment_resize_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -795,7 +847,8 @@ impl CodewireClient {
         &self,
         request: GetEnvironmentResizeOperationRequest,
     ) -> Result<GetEnvironmentResizeOperationResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .get_environment_resize_operation_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -806,7 +859,8 @@ impl CodewireClient {
         &self,
         request: DeleteEnvironmentRequest,
     ) -> Result<DeleteEnvironmentResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .delete_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -817,7 +871,8 @@ impl CodewireClient {
         &self,
         request: StopEnvironmentRequest,
     ) -> Result<StopEnvironmentResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .stop_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -828,7 +883,8 @@ impl CodewireClient {
         &self,
         request: StartEnvironmentRequest,
     ) -> Result<StartEnvironmentResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .start_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -839,7 +895,8 @@ impl CodewireClient {
         &self,
         request: ProtectEnvironmentRequest,
     ) -> Result<ProtectEnvironmentResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .protect_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -850,7 +907,8 @@ impl CodewireClient {
         &self,
         request: UnprotectEnvironmentRequest,
     ) -> Result<UnprotectEnvironmentResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .unprotect_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -861,7 +919,8 @@ impl CodewireClient {
         &self,
         request: CancelEnvironmentDeletionRequest,
     ) -> Result<CancelEnvironmentDeletionResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .cancel_environment_deletion_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -872,7 +931,8 @@ impl CodewireClient {
         &self,
         request: GetEnvironmentTrustReportRequest,
     ) -> Result<GetEnvironmentTrustReportResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .get_environment_trust_report_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -886,7 +946,8 @@ impl CodewireClient {
         &self,
         request: GetEnvironmentProjectSpecRequest,
     ) -> Result<GetEnvironmentProjectSpecResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .get_environment_project_spec_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -897,7 +958,8 @@ impl CodewireClient {
         &self,
         request: GetEnvironmentHostKeyRequest,
     ) -> Result<GetEnvironmentHostKeyResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .get_environment_host_key_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -908,7 +970,8 @@ impl CodewireClient {
         &self,
         request: GetEnvironmentDaemonStatusRequest,
     ) -> Result<GetEnvironmentDaemonStatusResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .get_environment_daemon_status_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -921,6 +984,7 @@ impl CodewireClient {
         mut on_message: impl FnMut(StreamEnvironmentDaemonLogsResponse) -> bool,
     ) -> Result<(), ClientError> {
         let mut stream = self
+            .inner
             .environments
             .stream_environment_daemon_logs_with_options(request, self.auth_options().await?)
             .await
@@ -941,7 +1005,8 @@ impl CodewireClient {
         &self,
         request: RepairEnvironmentDaemonRequest,
     ) -> Result<RepairEnvironmentDaemonResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .repair_environment_daemon_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -952,7 +1017,8 @@ impl CodewireClient {
         &self,
         request: ListEnvironmentAccessRequest,
     ) -> Result<ListEnvironmentAccessResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .list_environment_access_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -963,7 +1029,8 @@ impl CodewireClient {
         &self,
         request: GrantEnvironmentAccessRequest,
     ) -> Result<GrantEnvironmentAccessResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .grant_environment_access_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -974,7 +1041,8 @@ impl CodewireClient {
         &self,
         request: RevokeEnvironmentAccessRequest,
     ) -> Result<RevokeEnvironmentAccessResponse, ClientError> {
-        self.environments
+        self.inner
+            .environments
             .revoke_environment_access_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -986,6 +1054,7 @@ impl CodewireClient {
         request: WatchEnvironmentCreateRequest,
     ) -> Result<Vec<WatchEnvironmentCreateResponse>, ClientError> {
         let mut stream = self
+            .inner
             .environments
             .watch_environment_create_with_options(request, self.auth_options().await?)
             .await
@@ -1007,6 +1076,7 @@ impl CodewireClient {
         mut on_message: impl FnMut(StreamLogsResponse) -> bool,
     ) -> Result<(), ClientError> {
         let mut stream = self
+            .inner
             .environments
             .stream_logs_with_options(request, self.auth_options().await?)
             .await
@@ -1031,7 +1101,8 @@ impl CodewireClient {
             .and_then(|timeout| Duration::try_from(timeout).ok())
             .filter(|timeout| !timeout.is_zero())
             .unwrap_or(DEFAULT_EXEC_TIMEOUT);
-        self.exec
+        self.inner
+            .exec
             .exec_with_options(request, self.auth_options().await?.with_timeout(timeout))
             .await
             .map(|response| response.into_owned())
@@ -1040,6 +1111,7 @@ impl CodewireClient {
 
     pub async fn run(&self, start: RunStart) -> Result<RunSession, ClientError> {
         let mut stream = self
+            .inner
             .exec
             .run_with_options(self.auth_options().await?)
             .await
@@ -1075,7 +1147,8 @@ impl CodewireClient {
         &self,
         request: LaunchSessionRequest,
     ) -> Result<LaunchSessionResponse, ClientError> {
-        self.sessions
+        self.inner
+            .sessions
             .launch_session_with_options(request, self.session_unary_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -1086,7 +1159,8 @@ impl CodewireClient {
         &self,
         request: ListSessionsRequest,
     ) -> Result<ListSessionsResponse, ClientError> {
-        self.sessions
+        self.inner
+            .sessions
             .list_sessions_with_options(request, self.session_unary_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -1097,7 +1171,8 @@ impl CodewireClient {
         &self,
         request: GetSessionRequest,
     ) -> Result<GetSessionResponse, ClientError> {
-        self.sessions
+        self.inner
+            .sessions
             .get_session_with_options(request, self.session_unary_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -1108,7 +1183,8 @@ impl CodewireClient {
         &self,
         request: StopSessionRequest,
     ) -> Result<StopSessionResponse, ClientError> {
-        self.sessions
+        self.inner
+            .sessions
             .stop_session_with_options(request, self.session_unary_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -1119,7 +1195,8 @@ impl CodewireClient {
         &self,
         request: RestartSessionRequest,
     ) -> Result<RestartSessionResponse, ClientError> {
-        self.sessions
+        self.inner
+            .sessions
             .restart_session_with_options(request, self.session_unary_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -1130,7 +1207,8 @@ impl CodewireClient {
         &self,
         request: SendSessionInputRequest,
     ) -> Result<SendSessionInputResponse, ClientError> {
-        self.sessions
+        self.inner
+            .sessions
             .send_session_input_with_options(
                 request,
                 self.auth_options()
@@ -1146,7 +1224,8 @@ impl CodewireClient {
         &self,
         request: ReadSessionOutputRequest,
     ) -> Result<ReadSessionOutputResponse, ClientError> {
-        self.sessions
+        self.inner
+            .sessions
             .read_session_output_with_options(request, self.session_unary_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -1160,6 +1239,7 @@ impl CodewireClient {
         open: AttachSessionOpen,
     ) -> Result<EnvironmentSessionAttachment, ClientError> {
         let stream = self
+            .inner
             .sessions
             .attach_session_with_options(self.auth_options().await?)
             .await
@@ -1173,21 +1253,21 @@ impl CodewireClient {
     /// supported public API.
     #[doc(hidden)]
     pub fn config(&self) -> &ClientConfig {
-        &self.config
+        &self.inner.config
     }
 
     /// The HTTP client every generated facade shares. For layered crates;
     /// not yet a supported public API.
     #[doc(hidden)]
     pub fn http(&self) -> &reqwest::Client {
-        &self.http
+        &self.inner.http
     }
 
     /// The token provider every call authenticates with. For layered
     /// crates; not yet a supported public API.
     #[doc(hidden)]
     pub fn token_provider(&self) -> &Arc<dyn TokenProvider> {
-        &self.token_provider
+        &self.inner.token_provider
     }
 
     /// Call options carrying the bearer token. For layered crates; not yet
@@ -1195,7 +1275,7 @@ impl CodewireClient {
     #[doc(hidden)]
     pub async fn auth_options(&self) -> Result<CallOptions, ClientError> {
         #[cfg(unix)]
-        if self.config.unix_socket().is_some() {
+        if self.inner.config.unix_socket().is_some() {
             return Ok(CallOptions::default());
         }
         let token = self.bearer_token().await?;
@@ -1208,7 +1288,7 @@ impl CodewireClient {
         Ok(self
             .auth_options()
             .await?
-            .with_timeout(self.config.unary_timeout()))
+            .with_timeout(self.inner.config.unary_timeout()))
     }
 }
 

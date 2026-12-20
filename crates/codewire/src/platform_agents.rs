@@ -56,6 +56,7 @@ impl CodewireClient {
         &self,
     ) -> Result<EnvironmentAgentServiceClient<ReqwestConnectTransport>, ClientError> {
         let config = self
+            .inner
             .config
             .connect_config()?
             .with_default_max_message_size(RECORD_BYTES + 32 * 1024)

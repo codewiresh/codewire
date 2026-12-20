@@ -8,6 +8,7 @@ import unittest
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from unittest.mock import patch
 from test_access_profiles import AccessProfilesTestCase
+from test_artifacts import ArtifactsTest
 from test_network_policies import NetworkPoliciesTestCase
 from test_sandbox_identity import SandboxIdentityTestCase
 from test_audit import AuditTestCase

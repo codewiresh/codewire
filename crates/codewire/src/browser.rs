@@ -35,7 +35,7 @@ impl CodewireClient {
     ) -> Result<EnvironmentBrowserServiceClient<ReqwestConnectTransport>, ClientError> {
         Ok(EnvironmentBrowserServiceClient::new(
             self.transport(),
-            self.config.connect_config()?,
+            self.inner.config.connect_config()?,
         ))
     }
 
@@ -44,7 +44,7 @@ impl CodewireClient {
     ) -> Result<BrowserSessionServiceClient<ReqwestConnectTransport>, ClientError> {
         Ok(BrowserSessionServiceClient::new(
             self.transport(),
-            self.config.connect_config()?,
+            self.inner.config.connect_config()?,
         ))
     }
 

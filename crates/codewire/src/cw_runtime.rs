@@ -208,6 +208,7 @@ impl CodewireClient {
         &self,
     ) -> Result<EnvironmentCwRuntimeServiceClient<ReqwestConnectTransport>, ClientError> {
         let config = self
+            .inner
             .config
             .connect_config()?
             .with_default_max_message_size(CHUNK_BYTES + 1024)

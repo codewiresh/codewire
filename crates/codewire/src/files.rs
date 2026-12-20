@@ -8,7 +8,8 @@ impl CodewireClient {
         &self,
         request: ListFilesRequest,
     ) -> Result<ListFilesResponse, ClientError> {
-        self.files
+        self.inner
+            .files
             .list_files_with_options(request, self.session_unary_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -22,7 +23,8 @@ impl CodewireClient {
         &self,
         request: StatFileRequest,
     ) -> Result<StatFileResponse, ClientError> {
-        self.files
+        self.inner
+            .files
             .stat_file_with_options(request, self.session_unary_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -36,7 +38,8 @@ impl CodewireClient {
         &self,
         request: WriteFilesRequest,
     ) -> Result<WriteFilesResponse, ClientError> {
-        self.files
+        self.inner
+            .files
             .write_files_with_options(request, self.session_unary_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -45,7 +48,8 @@ impl CodewireClient {
 
     /// Creates a directory at `request.path`.
     pub async fn mkdir(&self, request: MkdirRequest) -> Result<MkdirResponse, ClientError> {
-        self.files
+        self.inner
+            .files
             .mkdir_with_options(request, self.session_unary_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -54,7 +58,8 @@ impl CodewireClient {
 
     /// Removes a file, symlink, or directory at `request.path`.
     pub async fn remove(&self, request: RemoveRequest) -> Result<RemoveResponse, ClientError> {
-        self.files
+        self.inner
+            .files
             .remove_with_options(request, self.session_unary_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -71,6 +76,7 @@ impl CodewireClient {
         ClientError,
     > {
         let stream = self
+            .inner
             .files
             .download_file_with_options(request, self.auth_options().await?)
             .await
@@ -95,7 +101,8 @@ impl CodewireClient {
         &self,
         requests: impl futures_util::Stream<Item = UploadFileRequest> + Send + 'static,
     ) -> Result<UploadFileResponse, ClientError> {
-        self.files
+        self.inner
+            .files
             .upload_file_with_options(requests, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -107,7 +114,8 @@ impl CodewireClient {
         &self,
         requests: impl futures_util::Stream<Item = UploadFilePartRequest> + Send + 'static,
     ) -> Result<UploadFilePartResponse, ClientError> {
-        self.files
+        self.inner
+            .files
             .upload_file_part_with_options(requests, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())

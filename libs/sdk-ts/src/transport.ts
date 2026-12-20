@@ -11,6 +11,7 @@ import {
 } from "@connectrpc/connect-node";
 import { createConnectTransport as createWebConnectTransport } from "@connectrpc/connect-web";
 import { ApiKeyService } from "@codewire/proto-ts/gen/codewire/v1/api_key_pb";
+import { ArtifactService } from "@codewire/proto-ts/gen/codewire/v1/artifact_pb";
 import { EnvironmentService } from "@codewire/proto-ts/gen/codewire/v1/environment_pb";
 import { EnvironmentCwRuntimeService } from "@codewire/proto-ts/gen/codewire/v1/environment_cw_runtime_pb";
 import { EnvironmentAgentService } from "@codewire/proto-ts/gen/codewire/v1/environment_agent_pb";
@@ -34,6 +35,7 @@ import { AuditService } from "@codewire/proto-ts/gen/codewire/v1/audit_pb";
 import { CredentialService, CredentialMutationService, GithubRepositoryService } from "@codewire/proto-ts/gen/codewire/v1/credential_pb";
 
 export type ApiKeyClient = Client<typeof ApiKeyService>;
+export type ArtifactClient = Client<typeof ArtifactService>;
 export type EnvironmentClient = Client<typeof EnvironmentService>;
 export type CwRuntimeClient = Client<typeof EnvironmentCwRuntimeService>;
 export type EnvironmentAgentClient = Client<typeof EnvironmentAgentService>;
@@ -65,6 +67,7 @@ export interface CodewireClients {
   sandboxIdentity: SandboxIdentityClient;
   audit: AuditClient;
   apiKeys: ApiKeyClient;
+  artifacts: ArtifactClient;
   environments: EnvironmentClient;
   cwRuntime: CwRuntimeClient;
   cwRuntimeUpdates: CwRuntimeClient;
@@ -570,6 +573,7 @@ export function createCodewireClients(
     sandboxIdentity: createClient(SandboxIdentityService, fetchTransport),
     audit: createClient(AuditService, fetchTransport),
     apiKeys: createClient(ApiKeyService, fetchTransport),
+    artifacts: createClient(ArtifactService, fileTransport),
     environments: createClient(EnvironmentService, fetchTransport),
     cwRuntime: createClient(EnvironmentCwRuntimeService, runtimeUnaryTransport),
     cwRuntimeUpdates: createClient(EnvironmentCwRuntimeService, runtimeUpdateTransport),

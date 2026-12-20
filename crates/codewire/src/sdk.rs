@@ -130,6 +130,11 @@ impl Codewire {
         &self.client
     }
 
+    /// Native Artifacts handle bound to this client and its default organization.
+    pub fn artifacts(&self) -> crate::Artifacts {
+        crate::Artifacts::new(self.clone())
+    }
+
     pub fn org_id(&self) -> &str {
         &self.org_id
     }

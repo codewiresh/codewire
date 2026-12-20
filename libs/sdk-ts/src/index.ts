@@ -3,6 +3,7 @@ import { Sandboxes } from "./sandbox.js";
 import { BrowserSessions } from "./browser.js";
 import { Presets } from "./presets.js";
 import { APIKeys } from "./api-keys.js";
+import { Artifacts } from "./artifacts.js";
 import { Secrets } from "./secrets.js";
 import { SecretProjects } from "./secret-projects.js";
 import { AccessProfiles } from "./access-profiles.js";
@@ -25,6 +26,8 @@ export class Codewire {
   readonly environments: Environments;
   readonly presets: Presets;
   readonly apiKeys: APIKeys;
+  /** Native Artifacts API (`list`, `get`, `upload`, `download`, `downloadStream`, `updateVisibility`, `sendToSandbox`, `delete`). */
+  readonly artifacts: Artifacts;
   readonly secrets: Secrets;
   readonly secretProjects: SecretProjects;
   readonly accessProfiles: AccessProfiles;
@@ -58,6 +61,7 @@ export class Codewire {
     this.browsers = new BrowserSessions(clients.browserSessions, orgId);
     this.presets = new Presets(clients.presets, orgId);
     this.apiKeys = new APIKeys(clients.apiKeys, orgId);
+    this.artifacts = new Artifacts(clients.artifacts, orgId);
     this.secrets = new Secrets(clients.secrets, orgId);
     this.secretProjects = new SecretProjects(clients.secrets, orgId);
     this.accessProfiles = new AccessProfiles(clients.accessProfiles);
@@ -150,6 +154,24 @@ export { Files } from "./files.js";
 export { Organizations } from "./organizations.js";
 export type { OrganizationSummary } from "./organizations.js";
 export { Snapshots } from "./snapshots.js";
+export { Artifacts } from "./artifacts.js";
+export type {
+  ArtifactDownload,
+  ArtifactDownloadOptions,
+  ArtifactDownloadStream,
+  ArtifactGetOptions,
+  ArtifactListOptions,
+  ArtifactRenderKind,
+  ArtifactSummary,
+  ArtifactUploadOptions,
+  ArtifactUploadResult,
+  ArtifactVersion,
+  ArtifactVersionDetail,
+  ArtifactVisibility,
+  ArtifactWritableVisibility,
+  SendArtifactToSandboxOptions,
+  SendArtifactToSandboxResult,
+} from "./artifacts.js";
 export { CwRuntime, CwRuntimeOutcomeUnknownError } from "./cw-runtime.js";
 export { Desktop } from "./desktop.js";
 export type {

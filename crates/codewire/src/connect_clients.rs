@@ -15,6 +15,7 @@ impl CodewireClient {
         let transport =
             ReqwestConnectTransport::new(http.clone(), Some(Arc::clone(&token_provider)));
         let api_key_config = config.connect_config()?;
+        let artifact_config = config.file_transfer_connect_config()?;
         let environment_config = config.connect_config()?;
         let session_config = config.environment_session_connect_config()?;
         let exec_config = config.exec_connect_config()?;
@@ -36,48 +37,57 @@ impl CodewireClient {
         let mesh_node_config = config.mesh_connect_config()?;
         let mesh_invite_config = config.mesh_connect_config()?;
         Ok(Self {
-            config,
-            token_provider,
-            http: http.clone(),
-            api_keys: ApiKeyServiceClient::new(transport.clone(), api_key_config),
-            environments: EnvironmentServiceClient::new(transport.clone(), environment_config),
-            sessions: EnvironmentSessionServiceClient::new(transport.clone(), session_config),
-            exec: ExecServiceClient::new(transport.clone(), exec_config),
-            files: FileServiceClient::new(transport.clone(), file_config),
-            organizations: OrganizationServiceClient::new(transport.clone(), organization_config),
-            presets: PresetServiceClient::new(transport.clone(), preset_config),
-            ports: PortServiceClient::new(transport.clone(), port_config),
-            secrets: SecretServiceClient::new(transport.clone(), secret_config),
-            snapshots: SnapshotServiceClient::new(transport.clone(), snapshot_config),
-            tailscale_connections: TailscaleConnectionServiceClient::new(
-                transport.clone(),
-                tailscale_config,
-            ),
-            access_profiles: AccessProfileServiceClient::new(
-                transport.clone(),
-                access_profile_config,
-            ),
-            network_policies: NetworkPolicyServiceClient::new(
-                transport.clone(),
-                network_policy_config,
-            ),
-            sandbox_identity: SandboxIdentityServiceClient::new(
-                transport.clone(),
-                sandbox_identity_config,
-            ),
-            audit: AuditServiceClient::new(transport.clone(), audit_config),
-            credentials: CredentialServiceClient::new(transport.clone(), credential_config),
-            credential_mutations: CredentialMutationServiceClient::new(
-                transport.clone(),
-                credential_mutation_config,
-            ),
-            github_repositories: GithubRepositoryServiceClient::new(
-                transport.clone(),
-                github_repository_config,
-            ),
-            mesh_networks: MeshNetworkServiceClient::new(transport.clone(), mesh_network_config),
-            mesh_nodes: MeshNodeServiceClient::new(transport.clone(), mesh_node_config),
-            mesh_invites: MeshInviteServiceClient::new(transport, mesh_invite_config),
+            inner: Arc::new(CodewireClientInner {
+                config,
+                token_provider,
+                http: http.clone(),
+                api_keys: ApiKeyServiceClient::new(transport.clone(), api_key_config),
+                artifacts: ArtifactServiceClient::new(transport.clone(), artifact_config),
+                environments: EnvironmentServiceClient::new(transport.clone(), environment_config),
+                sessions: EnvironmentSessionServiceClient::new(transport.clone(), session_config),
+                exec: ExecServiceClient::new(transport.clone(), exec_config),
+                files: FileServiceClient::new(transport.clone(), file_config),
+                organizations: OrganizationServiceClient::new(
+                    transport.clone(),
+                    organization_config,
+                ),
+                presets: PresetServiceClient::new(transport.clone(), preset_config),
+                ports: PortServiceClient::new(transport.clone(), port_config),
+                secrets: SecretServiceClient::new(transport.clone(), secret_config),
+                snapshots: SnapshotServiceClient::new(transport.clone(), snapshot_config),
+                tailscale_connections: TailscaleConnectionServiceClient::new(
+                    transport.clone(),
+                    tailscale_config,
+                ),
+                access_profiles: AccessProfileServiceClient::new(
+                    transport.clone(),
+                    access_profile_config,
+                ),
+                network_policies: NetworkPolicyServiceClient::new(
+                    transport.clone(),
+                    network_policy_config,
+                ),
+                sandbox_identity: SandboxIdentityServiceClient::new(
+                    transport.clone(),
+                    sandbox_identity_config,
+                ),
+                audit: AuditServiceClient::new(transport.clone(), audit_config),
+                credentials: CredentialServiceClient::new(transport.clone(), credential_config),
+                credential_mutations: CredentialMutationServiceClient::new(
+                    transport.clone(),
+                    credential_mutation_config,
+                ),
+                github_repositories: GithubRepositoryServiceClient::new(
+                    transport.clone(),
+                    github_repository_config,
+                ),
+                mesh_networks: MeshNetworkServiceClient::new(
+                    transport.clone(),
+                    mesh_network_config,
+                ),
+                mesh_nodes: MeshNodeServiceClient::new(transport.clone(), mesh_node_config),
+                mesh_invites: MeshInviteServiceClient::new(transport, mesh_invite_config),
+            }),
         })
     }
 
@@ -85,6 +95,9 @@ impl CodewireClient {
     /// token provider for a unary call whose bearer the auth layer refused.
     #[doc(hidden)]
     pub fn transport(&self) -> ReqwestConnectTransport {
-        ReqwestConnectTransport::new(self.http.clone(), Some(Arc::clone(&self.token_provider)))
+        ReqwestConnectTransport::new(
+            self.inner.http.clone(),
+            Some(Arc::clone(&self.inner.token_provider)),
+        )
     }
 }

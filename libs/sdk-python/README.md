@@ -56,6 +56,31 @@ with Sandbox.create() as sandbox:
     print(final.state, final.exit_code)
 ```
 
+## Artifacts (`client.artifacts`)
+
+Publish, list, inspect, share, download (with SHA-256 verification), hand off to a Sandbox, and delete immutable versioned artifacts:
+
+```python
+uploaded = client.artifacts.upload(
+    "report.md",
+    "# Build Report\nAll checks passed.\n",
+    title="Build Report",
+)
+print(uploaded["viewer_url"])
+
+items = client.artifacts.list(limit=20)
+detail = client.artifacts.get(uploaded["artifact"]["id"])
+client.artifacts.update_visibility(uploaded["artifact"]["id"], "org_members")
+
+downloaded = client.artifacts.download(uploaded["artifact"]["id"])
+client.artifacts.send_to_sandbox(
+    uploaded["artifact"]["id"],
+    sandbox.id,
+    destination_path="/workspace/report.md",
+)
+client.artifacts.delete(uploaded["artifact"]["id"])
+```
+
 ## Settings
 
 Each setting comes from the client's arguments, then the process environment, then `.env.local` and `.env` in the working directory, then its default:

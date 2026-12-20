@@ -9,7 +9,8 @@ impl CodewireClient {
         &self,
         request: ListGithubRepositoriesRequest,
     ) -> Result<ListGithubRepositoriesResponse, ClientError> {
-        self.github_repositories
+        self.inner
+            .github_repositories
             .list_github_repositories_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -22,7 +23,8 @@ impl CodewireClient {
     pub async fn list_github_pending_permissions(
         &self,
     ) -> Result<ListGithubPendingPermissionsResponse, ClientError> {
-        self.github_repositories
+        self.inner
+            .github_repositories
             .list_github_pending_permissions_with_options(
                 ListGithubPendingPermissionsRequest::default(),
                 self.auth_options().await?,
@@ -37,7 +39,8 @@ impl CodewireClient {
         &self,
         request: RenameCredentialRequest,
     ) -> Result<RenameCredentialResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .rename_credential_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -50,7 +53,8 @@ impl CodewireClient {
         &self,
         request: RotateApiKeyCredentialRequest,
     ) -> Result<RotateApiKeyCredentialResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .rotate_api_key_credential_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -62,7 +66,8 @@ impl CodewireClient {
         &self,
         request: GenerateSshCredentialRequest,
     ) -> Result<GenerateSshCredentialResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .generate_ssh_credential_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -74,7 +79,8 @@ impl CodewireClient {
         &self,
         request: AddSshCredentialRequest,
     ) -> Result<AddSshCredentialResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .add_ssh_credential_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -87,7 +93,8 @@ impl CodewireClient {
         &self,
         request: AddApiKeyCredentialRequest,
     ) -> Result<AddApiKeyCredentialResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .add_api_key_credential_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -101,7 +108,8 @@ impl CodewireClient {
         &self,
         request: AddRegistryCredentialRequest,
     ) -> Result<AddRegistryCredentialResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .add_registry_credential_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -116,7 +124,8 @@ impl CodewireClient {
         &self,
         request: AddBoundCredentialRequest,
     ) -> Result<AddBoundCredentialResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .add_bound_credential_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -129,7 +138,8 @@ impl CodewireClient {
         &self,
         request: UpdateBoundCredentialRequest,
     ) -> Result<UpdateBoundCredentialResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .update_bound_credential_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -143,7 +153,8 @@ impl CodewireClient {
         &self,
         request: AddClaudeSubscriptionTokenCredentialRequest,
     ) -> Result<AddClaudeSubscriptionTokenCredentialResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .add_claude_subscription_token_credential_with_options(
                 request,
                 self.auth_options().await?,
@@ -160,7 +171,8 @@ impl CodewireClient {
         &self,
         request: StartClaudeSignInRequest,
     ) -> Result<StartClaudeSignInResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .start_claude_sign_in_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -173,7 +185,8 @@ impl CodewireClient {
         &self,
         request: CompleteClaudeSignInRequest,
     ) -> Result<CompleteClaudeSignInResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .complete_claude_sign_in_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -187,7 +200,8 @@ impl CodewireClient {
         &self,
         request: StartAntigravitySignInRequest,
     ) -> Result<StartAntigravitySignInResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .start_antigravity_sign_in_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -200,7 +214,8 @@ impl CodewireClient {
         &self,
         request: CompleteAntigravitySignInRequest,
     ) -> Result<CompleteAntigravitySignInResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .complete_antigravity_sign_in_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -211,7 +226,8 @@ impl CodewireClient {
         &self,
         request: ListCredentialsRequest,
     ) -> Result<ListCredentialsResponse, ClientError> {
-        self.credentials
+        self.inner
+            .credentials
             .list_credentials_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -222,7 +238,8 @@ impl CodewireClient {
         &self,
         request: GetCredentialRequest,
     ) -> Result<GetCredentialResponse, ClientError> {
-        self.credentials
+        self.inner
+            .credentials
             .get_credential_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -233,7 +250,8 @@ impl CodewireClient {
         &self,
         request: RevokeCredentialRequest,
     ) -> Result<RevokeCredentialResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .revoke_credential_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -244,7 +262,8 @@ impl CodewireClient {
         &self,
         request: DeleteCredentialRequest,
     ) -> Result<DeleteCredentialResponse, ClientError> {
-        self.credential_mutations
+        self.inner
+            .credential_mutations
             .delete_credential_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
@@ -270,6 +289,7 @@ impl CodewireClient {
             .await?
             .with_timeout(Duration::from_secs(16 * 60));
         let mut stream = self
+            .inner
             .credential_mutations
             .enroll_codex_with_options(request, options)
             .await
@@ -314,6 +334,7 @@ impl CodewireClient {
             .await?
             .with_timeout(Duration::from_secs(16 * 60));
         let mut stream = self
+            .inner
             .credential_mutations
             .enroll_github_with_options(request, options)
             .await

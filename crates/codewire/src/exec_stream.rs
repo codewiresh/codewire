@@ -18,7 +18,8 @@ impl CodewireClient {
         request: ExecRequest,
         transport_timeout: Duration,
     ) -> Result<ExecResponse, ClientError> {
-        self.exec
+        self.inner
+            .exec
             .exec_with_options(
                 request,
                 self.auth_options().await?.with_timeout(transport_timeout),
@@ -39,6 +40,7 @@ impl CodewireClient {
             options = options.with_timeout(timeout);
         }
         let mut stream = self
+            .inner
             .exec
             .run_with_options(options)
             .await
@@ -83,6 +85,7 @@ impl CodewireClient {
             options = options.with_timeout(timeout);
         }
         let mut stream = self
+            .inner
             .exec
             .stream_exec_with_options(request, options)
             .await
