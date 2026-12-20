@@ -27,6 +27,8 @@ use sqlx::PgPool;
 mod audience_sync;
 #[path = "invitation_email/feedback_notice.rs"]
 mod feedback_notice;
+#[path = "invitation_email/operational_notice.rs"]
+mod operational_notice;
 #[path = "invitation_email/sandbox_restart_email.rs"]
 mod sandbox_restart_email;
 #[path = "invitation_email/sandbox_suspension_email.rs"]

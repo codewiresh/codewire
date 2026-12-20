@@ -10,6 +10,7 @@ use crate::admin_connect::QuotaView;
 use crate::admin_connect::pricing::PricingPageView;
 use crate::admin_connect::rate_limits::RateLimitsPageView;
 use crate::admin_organization_deletion::AdminOrganizationDeletionView;
+use crate::routes::AdminNoticesPageView;
 use crate::view::AccountAccessView;
 use crate::view::AccountRateLimitOverrideView;
 use crate::view::AdminAccountDeletionView;
@@ -128,4 +129,11 @@ pub(crate) struct AdminPricingTemplate<'a> {
 pub(crate) struct AdminRateLimitsTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) page: &'a RateLimitsPageView,
+}
+
+#[derive(Template)]
+#[template(path = "admin-notices.html")]
+pub(crate) struct AdminNoticesTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) page: &'a AdminNoticesPageView,
 }

@@ -234,6 +234,8 @@ async fn serve() -> anyhow::Result<()> {
         email.clone(),
         auth_state.clone(),
     );
+    let operational_notice =
+        codewire_idp::operational_notice::router(pool.clone(), email.clone(), auth_state.clone());
     let two_factor = codewire_idp::two_factor::router(
         pool.clone(),
         cfg.session_secret.clone(),
@@ -281,6 +283,12 @@ async fn serve() -> anyhow::Result<()> {
         std::sync::Arc::new(codewire_idp::maintenance_email::EmailMaintenanceMailer(
             email.clone(),
         )),
+    );
+    codewire_idp::operational_notice::worker::spawn(
+        pool.clone(),
+        std::sync::Arc::new(
+            codewire_idp::operational_notice::worker::EmailOperationalNoticeMailer(email.clone()),
+        ),
     );
     // Unplanned Sandbox restart emails to organization owners (#5997).
     codewire_idp::sandbox_restart_email::spawn(
@@ -338,6 +346,7 @@ async fn serve() -> anyhow::Result<()> {
             .merge(oauth)
             .merge(email_password)
             .merge(access_admin)
+            .merge(operational_notice)
             .merge(account_admin_delete)
             .merge(organization_admin_delete)
             .merge(sign_in_admin)

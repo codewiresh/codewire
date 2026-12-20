@@ -7,6 +7,7 @@
 
 mod ad_conversions;
 mod admin;
+pub(crate) use admin::notices::AdminNoticesPageView;
 mod admin_credit;
 mod agent_attachments;
 mod agent_sessions;
@@ -348,6 +349,17 @@ fn admin_routes() -> Router<AppState> {
         .route("/admin/audit/", get(admin::audit))
         .route("/admin/feedback", get(slash_redirect))
         .route("/admin/feedback/", get(admin::feedback::list))
+        .route("/admin/notices", get(slash_redirect))
+        .route("/admin/notices/", get(admin::notices::page))
+        .route(
+            "/admin/notices/_actions/preview",
+            post(admin::notices::preview),
+        )
+        .route(
+            "/admin/notices/_actions/test-send",
+            post(admin::notices::test_send),
+        )
+        .route("/admin/notices/_actions/send", post(admin::notices::send))
         .route("/admin/pricing", get(slash_redirect))
         .route("/admin/pricing/", get(admin::pricing::page))
         .route(

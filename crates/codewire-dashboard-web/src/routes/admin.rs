@@ -40,6 +40,7 @@ pub(super) mod account_list;
 #[cfg(test)]
 mod billing_tests;
 pub(super) mod feedback;
+pub(crate) mod notices;
 pub(super) mod organization_delete;
 pub(super) mod organization_features;
 pub(super) mod pricing;
@@ -1548,6 +1549,7 @@ mod tests {
             r#"href="/admin/pricing/">Pricing</a>"#,
             r#"href="/admin/audit/">Audit log</a>"#,
             r#"href="/admin/feedback/">Feedback</a>"#,
+            r#"href="/admin/notices/">Operational notices</a>"#,
         ] {
             assert!(admin_html.contains(expected), "missing {expected}");
         }
