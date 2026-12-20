@@ -1,28 +1,39 @@
 //! Full Codewire hosted-guest [`VmmBackend`] for `cw-metal-worker` (#8109 Gate 1).
 //!
 //! Enabled when `CW_METAL_GUEST_RUNTIME_ROOT` is configured on a worker node.
-//! Boots the production Codewire workspace guest (`cw-daemon` + `sshd` +
-//! `cw-egress` broker) via `codewire_local_vmm::pod_runtime::metal_guest` and
-//! exposes each VM's hybrid vsock socket at `<vm_state_dir>/vsock.sock` so
+//! Spawns a per-VM unprivileged supervisor subprocess (dropped to the VM's
+//! dedicated `uid_slot` `200000+` with empty capability sets and
+//! `PR_SET_NO_NEW_PRIVS=1`) that boots the production Codewire workspace guest
+//! (`cw-daemon` + `sshd` + `cw-egress` broker) via
+//! `codewire_local_vmm::pod_runtime::metal_guest`. Exposes each VM's hybrid
+//! vsock socket at `<vm_state_dir>/vsock.sock` so
 //! `GET /v1/vms/{vm_id}/connect/{daemon|ssh}` tunnels directly into the guest.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::net::SocketAddrV4;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt as _, chown, symlink};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
 use async_trait::async_trait;
 use codewire_local_vmm::pod_runtime::metal_guest::{
-    MetalHostedGuestConfig, MetalHostedVm, MetalHostedVmSpec, boot_metal_hosted_vm,
+    MetalHostedGuestConfig, MetalHostedVmSpec, boot_metal_hosted_vm,
 };
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::process::{Child, Command};
 
 use crate::ch_api::{self, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::error::WorkerError;
 use crate::vmm::{MigrationTransferStats, VmmBackend, VmmHandle, VmmLaunchSpec};
+
+/// Internal argv[1] sentinel for the per-VM unprivileged hosted-guest supervisor child.
+pub const HOSTED_SUPERVISOR_ARG: &str = "__metal-hosted-supervisor";
 
 /// Env var enabling full Codewire hosted-guest boot (points to `/opt/codewire/runtime`).
 pub const CW_METAL_GUEST_RUNTIME_ROOT_ENV: &str = "CW_METAL_GUEST_RUNTIME_ROOT";
@@ -51,14 +62,89 @@ const HOSTED_PASSTHROUGH_ENV_KEYS: &[&str] = &[
     "CODEWIRE_CLUSTER_DNS_IP",
 ];
 
+const SUPERVISOR_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostedSupervisorRequest {
+    config: MetalHostedGuestConfig,
+    spec: MetalHostedVmSpec,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum HostedSupervisorReply {
+    Ready {
+        pid: u32,
+        api_socket: PathBuf,
+        vsock_socket: PathBuf,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Entrypoint for the unprivileged per-VM hosted-guest supervisor child.
+///
+/// Reads a single JSON [`HostedSupervisorRequest`] from stdin (so tokens never
+/// appear in argv or `/proc/<pid>/environ`), boots the hosted guest via
+/// `boot_metal_hosted_vm`, writes one JSON [`HostedSupervisorReply`] line to
+/// stdout, and keeps the VM + network worker alive until `SIGTERM`.
+pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
+    let mut raw = Vec::new();
+    tokio::io::stdin()
+        .read_to_end(&mut raw)
+        .await
+        .context("read hosted supervisor request from stdin")?;
+    let req: HostedSupervisorRequest =
+        serde_json::from_slice(&raw).context("decode hosted supervisor request")?;
+
+    let vm = match boot_metal_hosted_vm(&req.config, &req.spec).await {
+        Ok(vm) => vm,
+        Err(err) => {
+            let reply = HostedSupervisorReply::Error {
+                message: err.to_string(),
+            };
+            let line = serde_json::to_string(&reply)?;
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "{line}");
+            let _ = stdout.flush();
+            return Err(anyhow!(err));
+        }
+    };
+
+    let reply = HostedSupervisorReply::Ready {
+        pid: vm.pid(),
+        api_socket: vm.api_socket().to_path_buf(),
+        vsock_socket: vm.vsock_socket().to_path_buf(),
+    };
+    let line = serde_json::to_string(&reply)?;
+    {
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{line}")?;
+        stdout.flush()?;
+    }
+
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("install SIGTERM handler")?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .context("install SIGINT handler")?;
+    tokio::select! {
+        _ = sigterm.recv() => {}
+        _ = sigint.recv() => {}
+    }
+
+    let _ = vm.stop().await;
+    Ok(())
+}
+
 struct ActiveHostedVm {
-    vm: MetalHostedVm,
-    engine_root: PathBuf,
+    child: Child,
     vsock_link: PathBuf,
 }
 
 /// [`VmmBackend`] booting full Codewire hosted guests (`cw-daemon` + `sshd` +
-/// `cw-egress` broker) inside `cw-metal-worker`.
+/// `cw-egress` broker) inside per-VM unprivileged supervisor subprocesses.
 pub struct HostedGuestVmmBackend {
     state_root: PathBuf,
     config: MetalHostedGuestConfig,
@@ -160,6 +246,20 @@ fn required_env(key: &str) -> anyhow::Result<String> {
         })
 }
 
+async fn stop_supervisor_child(mut child: Child) {
+    if let Some(pid) = child.id() {
+        // SAFETY: `pid` is our direct unprivileged child process.
+        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+    if tokio::time::timeout(SUPERVISOR_STOP_TIMEOUT, child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
 #[async_trait]
 impl VmmBackend for HostedGuestVmmBackend {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
@@ -185,17 +285,41 @@ impl VmmBackend for HostedGuestVmmBackend {
                     parent.display()
                 ))
             })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
-                    WorkerError::Vmm(format!(
-                        "chmod hosted engine parent {}: {err}",
-                        parent.display()
-                    ))
-                })?;
-            }
+            // 0711: root-owned, traversable by per-VM UIDs (200000+) without
+            // allowing directory listing or writes to sibling VM slots.
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o711)).map_err(|err| {
+                WorkerError::Vmm(format!(
+                    "chmod hosted engine parent {}: {err}",
+                    parent.display()
+                ))
+            })?;
         }
+        fs::create_dir_all(&engine_root).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "create hosted engine root {}: {err}",
+                engine_root.display()
+            ))
+        })?;
+        fs::set_permissions(&engine_root, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "chmod hosted engine root {}: {err}",
+                engine_root.display()
+            ))
+        })?;
+        chown(
+            &engine_root,
+            Some(spec.uid_slot.uid),
+            Some(spec.uid_slot.gid),
+        )
+        .map_err(|err| {
+            WorkerError::Vmm(format!(
+                "chown hosted engine root {} to {}:{}: {err}",
+                engine_root.display(),
+                spec.uid_slot.uid,
+                spec.uid_slot.gid
+            ))
+        })?;
+
         let vm_spec = MetalHostedVmSpec {
             engine_root: engine_root.clone(),
             vm_id: spec.vm_id.clone(),
@@ -206,37 +330,119 @@ impl VmmBackend for HostedGuestVmmBackend {
             daemon_token,
             egress_token,
         };
-        let vm = boot_metal_hosted_vm(&self.config, &vm_spec)
-            .await
-            .map_err(|err| WorkerError::Vmm(format!("boot hosted guest {}: {err}", spec.vm_id)))?;
+        let req_bytes = serde_json::to_vec(&HostedSupervisorRequest {
+            config: self.config.clone(),
+            spec: vm_spec,
+        })
+        .map_err(|err| WorkerError::Vmm(format!("encode hosted supervisor request: {err}")))?;
+
+        let exe = std::env::current_exe()
+            .map_err(|err| WorkerError::Vmm(format!("resolve current_exe: {err}")))?;
+        let uid = spec.uid_slot.uid;
+        let gid = spec.uid_slot.gid;
+        let mut cmd = Command::new(&exe);
+        cmd.arg(HOSTED_SUPERVISOR_ARG)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        // SAFETY: async-signal-safe syscalls only (setgroups, setresgid,
+        // setresuid, prctl) dropping the child supervisor permanently to the
+        // VM's unprivileged UID/GID with zero capabilities and NoNewPrivs=1.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setgroups(0, std::ptr::null()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setresgid(gid, gid, gid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setresuid(uid, uid, uid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| WorkerError::Vmm(format!("spawn hosted supervisor: {err}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(&req_bytes)
+                .await
+                .map_err(|err| WorkerError::Vmm(format!("write hosted supervisor stdin: {err}")))?;
+            stdin
+                .shutdown()
+                .await
+                .map_err(|err| WorkerError::Vmm(format!("close hosted supervisor stdin: {err}")))?;
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| WorkerError::Vmm("hosted supervisor stdout missing".into()))?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let read_res = reader.read_line(&mut line).await;
+        let reply: HostedSupervisorReply = match read_res {
+            Ok(0) => {
+                let status = child.wait().await.ok();
+                return Err(WorkerError::Vmm(format!(
+                    "hosted supervisor for {} exited before ready (status: {status:?})",
+                    spec.vm_id
+                )));
+            }
+            Ok(_) => serde_json::from_str(line.trim()).map_err(|err| {
+                WorkerError::Vmm(format!(
+                    "decode hosted supervisor reply for {}: {err}",
+                    spec.vm_id
+                ))
+            })?,
+            Err(err) => {
+                stop_supervisor_child(child).await;
+                return Err(WorkerError::Vmm(format!(
+                    "read hosted supervisor reply for {}: {err}",
+                    spec.vm_id
+                )));
+            }
+        };
+
+        let (pid, api_socket, vsock_socket) = match reply {
+            HostedSupervisorReply::Ready {
+                pid,
+                api_socket,
+                vsock_socket,
+            } => (pid, api_socket, vsock_socket),
+            HostedSupervisorReply::Error { message } => {
+                let _ = child.wait().await;
+                return Err(WorkerError::Vmm(format!(
+                    "boot hosted guest {}: {message}",
+                    spec.vm_id
+                )));
+            }
+        };
 
         let vsock_link = spec.vm_state_dir.join("vsock.sock");
         let _ = fs::remove_file(&vsock_link);
-        if let Err(err) = symlink(vm.vsock_socket(), &vsock_link) {
-            let _ = vm.stop().await;
+        if let Err(err) = symlink(&vsock_socket, &vsock_link) {
+            stop_supervisor_child(child).await;
             return Err(WorkerError::Vmm(format!(
                 "symlink vsock socket {}: {err}",
                 vsock_link.display()
             )));
         }
 
-        let handle = VmmHandle {
-            pid: vm.pid(),
-            api_socket: vm.api_socket().to_path_buf(),
-        };
+        let handle = VmmHandle { pid, api_socket };
         self.engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(spec.vm_id.clone(), engine_root.clone());
+            .insert(spec.vm_id.clone(), engine_root);
         let mut guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.insert(
-            spec.vm_id.clone(),
-            ActiveHostedVm {
-                vm,
-                engine_root,
-                vsock_link,
-            },
-        );
+        guard.insert(spec.vm_id.clone(), ActiveHostedVm { child, vsock_link });
         Ok(handle)
     }
 
@@ -306,13 +512,9 @@ impl VmmBackend for HostedGuestVmmBackend {
             .remove(vm_id);
         if let Some(active) = active {
             let _ = fs::remove_file(&active.vsock_link);
-            // Preserve `active.engine_root` so a subsequent `start_vm` resumes
-            // with the VM's persisted workspace state disk intact.
-            active
-                .vm
-                .stop()
-                .await
-                .map_err(|err| WorkerError::Vmm(format!("stop hosted guest {vm_id}: {err}")))?;
+            // Preserve `<state_root>/r/<slot>` so a subsequent `start_vm`
+            // resumes with the VM's persisted workspace state disk intact.
+            stop_supervisor_child(active.child).await;
         }
         Ok(())
     }
@@ -330,15 +532,15 @@ impl VmmBackend for HostedGuestVmmBackend {
             .remove(vm_id);
         if let Some(active) = active {
             let _ = fs::remove_file(&active.vsock_link);
-            let _ = active.vm.stop().await;
-            let _ = fs::remove_dir_all(&active.engine_root);
-        } else if let Some(root) = tracked_root {
-            let _ = fs::remove_dir_all(&root);
+            stop_supervisor_child(active.child).await;
+        }
+        if let Some(engine_root) = tracked_root {
+            let _ = fs::remove_dir_all(&engine_root);
         }
         Ok(())
     }
 
     fn verify_pagemap(&self) -> Result<bool, WorkerError> {
-        Ok(Path::new("/proc/self/pagemap").exists())
+        Ok(fs::metadata("/proc/self/pagemap").is_ok())
     }
 }

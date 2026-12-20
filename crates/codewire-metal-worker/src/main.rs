@@ -160,6 +160,13 @@ where
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(feature = "hosted-guest")]
+    if std::env::args().nth(1).as_deref()
+        == Some(codewire_metal_worker::hosted_guest::HOSTED_SUPERVISOR_ARG)
+    {
+        return codewire_metal_worker::hosted_guest::run_hosted_supervisor_from_stdin().await;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

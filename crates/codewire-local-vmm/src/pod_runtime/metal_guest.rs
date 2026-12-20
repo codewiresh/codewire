@@ -25,7 +25,8 @@ use crate::{CloudHypervisorRunner, RunnerConfig};
 
 /// Static node-level configuration for booting full Codewire hosted guests on
 /// a `cw-metal-worker` node.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetalHostedGuestConfig {
     /// Root containing `artifacts/`, `artifacts.lock`, and `cw-runtime.lock.json`
     /// (typically `/opt/codewire/runtime`).
@@ -55,7 +56,8 @@ pub struct MetalHostedGuestConfig {
 }
 
 /// Per-VM launch inputs passed by `cw-metal-worker` to boot one hosted guest.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetalHostedVmSpec {
     /// Short per-VM engine root (kept short so `<engine_root>/vms/<uuid>/vsock.sock`
     /// stays well below Linux's 108-byte `sun_path` limit).
@@ -105,9 +107,6 @@ pub async fn boot_metal_hosted_vm(
     cfg: &MetalHostedGuestConfig,
     spec: &MetalHostedVmSpec,
 ) -> Result<MetalHostedVm, PodRuntimeError> {
-    if let Some(parent) = spec.engine_root.parent() {
-        ensure_private_dir(parent)?;
-    }
     let engine_root = ensure_private_dir(&spec.engine_root)?;
     let run_directory = ensure_private_dir(&engine_root.join("run"))?;
     let paths = PodPaths {
