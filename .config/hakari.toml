@@ -34,11 +34,14 @@ exact-versions = true
 # through the client codewire-proto, codewire-tailnet and codewire-netstack),
 # the curated DERP image workspace (deployments/docker/derp.Cargo.toml) builds
 # codewire-derp with the same three, and the permissively licensed
-# codewire-oidc stays reusable on its own. Their dependencies still count
-# toward the unified features.
+# codewire-oidc stays reusable on its own. codewire-admin-proto is also
+# excluded because Contracts verification compiles its descriptor_parity test
+# on its own runner without the rest of the workspace. Their dependencies still
+# count toward the unified features.
 [final-excludes]
 workspace-members = [
     "codewire",
+    "codewire-admin-proto",
     "codewire-client",
     "codewire-derp",
     "codewire-netstack",

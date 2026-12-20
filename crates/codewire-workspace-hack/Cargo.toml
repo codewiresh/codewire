@@ -108,7 +108,6 @@ primeorder = { version = "0.14.0", default-features = false, features = ["basepo
 proc-macro2 = { version = "1.0.106" }
 prometheus = { version = "0.14.0" }
 prost = { version = "0.14.4" }
-prost-reflect = { version = "0.16.5", default-features = false, features = ["miette", "text-format"] }
 quote = { version = "1.0.45" }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9.4" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10.1" }
@@ -257,7 +256,6 @@ primeorder = { version = "0.14.0", default-features = false, features = ["basepo
 proc-macro2 = { version = "1.0.106" }
 prometheus = { version = "0.14.0" }
 prost = { version = "0.14.4" }
-prost-reflect = { version = "0.16.5", default-features = false, features = ["miette", "text-format"] }
 quote = { version = "1.0.45" }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9.4" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10.1" }

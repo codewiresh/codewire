@@ -1448,8 +1448,6 @@ version = "0.1.0"
 dependencies = [
  "buffa",
  "buffa-types",
- "codewire-proto",
- "codewire-workspace-hack",
  "connectrpc",
  "connectrpc-build",
  "prost-reflect",
@@ -3293,7 +3291,6 @@ dependencies = [
  "proc-macro2",
  "prometheus",
  "prost",
- "prost-reflect",
  "quote",
  "rand 0.10.1",
  "rand 0.9.4",

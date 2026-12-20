@@ -14,24 +14,46 @@
 //! it is the one contract crate that may depend on the other.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use prost_reflect::{DescriptorPool, DynamicMessage, Value};
 
-/// A crate's name, the set its build compiled, and the files it generates
-/// from.
-const BUILT: [(&str, &[u8], &str); 2] = [
-    (
-        "codewire-proto",
-        codewire_proto::FILE_DESCRIPTOR_SET,
-        codewire_proto::PROTO_FILES,
-    ),
-    (
-        "codewire-admin-proto",
-        codewire_admin_proto::FILE_DESCRIPTOR_SET,
-        codewire_admin_proto::PROTO_FILES,
-    ),
-];
+// Reuse codewire-proto's build script directly so Contracts verification tests
+// the exact protox compilation without compiling codewire-proto's generated
+// Rust types (~80 s local / ~2-5 m on CI).
+#[allow(dead_code)]
+mod customer_proto_build {
+    include!("../../codewire-proto/build.rs");
+}
+
+struct BuiltContract {
+    crate_name: &'static str,
+    descriptor_set: Vec<u8>,
+    proto_files: Vec<String>,
+}
+
+fn built_contracts() -> [BuiltContract; 2] {
+    let proto_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../proto");
+    let (customer_descriptor_set, _) = customer_proto_build::compile_descriptor_set(&proto_root);
+    [
+        BuiltContract {
+            crate_name: "codewire-proto",
+            descriptor_set: customer_descriptor_set,
+            proto_files: customer_proto_build::PROTOS
+                .iter()
+                .map(|file| (*file).to_owned())
+                .collect(),
+        },
+        BuiltContract {
+            crate_name: "codewire-admin-proto",
+            descriptor_set: codewire_admin_proto::FILE_DESCRIPTOR_SET.to_vec(),
+            proto_files: codewire_admin_proto::PROTO_FILES
+                .split(',')
+                .map(str::to_owned)
+                .collect(),
+        },
+    ]
+}
 
 const REFERENCE: &str = "CODEWIRE_BUF_DESCRIPTOR_SET";
 
@@ -124,16 +146,21 @@ fn first_difference(built: &str, pinned: &str) -> String {
 #[ignore = "needs a descriptor set built by the pinned buf; CI's contracts job runs it"]
 fn the_built_descriptor_sets_equal_the_pinned_bufs_once_source_positions_are_dropped() {
     let reference = files(&reference());
-    for (crate_name, built, _) in BUILT {
-        let built = files(built);
-        assert!(!built.is_empty(), "{crate_name}: the built set is empty");
+    for contract in built_contracts() {
+        let built = files(&contract.descriptor_set);
+        assert!(
+            !built.is_empty(),
+            "{}: the built set is empty",
+            contract.crate_name
+        );
         for (name, file) in built {
             let pinned = reference
                 .get(&name)
-                .unwrap_or_else(|| panic!("{crate_name}: the pinned buf has no {name}"));
+                .unwrap_or_else(|| panic!("{}: the pinned buf has no {name}", contract.crate_name));
             assert!(
                 &file == pinned,
-                "{crate_name}: {name} differs from the pinned buf's descriptor"
+                "{}: {name} differs from the pinned buf's descriptor",
+                contract.crate_name
             );
         }
     }
@@ -143,10 +170,10 @@ fn the_built_descriptor_sets_equal_the_pinned_bufs_once_source_positions_are_dro
 #[ignore = "needs a descriptor set built by the pinned buf; CI's contracts job runs it"]
 fn the_built_descriptor_sets_generate_the_same_rust_as_the_pinned_bufs() {
     let reference = reference();
-    for (crate_name, built, names) in BUILT {
-        let names: Vec<&str> = names.split(',').collect();
+    for contract in built_contracts() {
+        let names: Vec<&str> = contract.proto_files.iter().map(String::as_str).collect();
         let (from_built, from_pinned) = std::thread::scope(|scope| {
-            let built_handle = scope.spawn(|| generated(built, &names));
+            let built_handle = scope.spawn(|| generated(&contract.descriptor_set, &names));
             let pinned_handle = scope.spawn(|| generated(&reference, &names));
             (
                 built_handle
@@ -159,19 +186,22 @@ fn the_built_descriptor_sets_generate_the_same_rust_as_the_pinned_bufs() {
         });
         assert!(
             from_built.len() > names.len(),
-            "{crate_name}: {} files were generated for {} protos",
+            "{}: {} files were generated for {} protos",
+            contract.crate_name,
             from_built.len(),
             names.len()
         );
         assert_eq!(
             from_built.keys().collect::<Vec<_>>(),
             from_pinned.keys().collect::<Vec<_>>(),
-            "{crate_name}: the two sets generate different files"
+            "{}: the two sets generate different files",
+            contract.crate_name
         );
         for (file, text) in &from_built {
             assert!(
                 text == &from_pinned[file],
-                "{crate_name}: {file} is generated differently from the pinned buf's descriptor: {}",
+                "{}: {file} is generated differently from the pinned buf's descriptor: {}",
+                contract.crate_name,
                 first_difference(text, &from_pinned[file])
             );
         }

@@ -563,6 +563,7 @@ jobs:
     needs: [verification-selection]
     if: ${{ needs.verification-selection.outputs.contracts_expected == 'true' }}
     env:
+      CARGO_HOME: ${{ github.workspace }}/target/ci-rust-cargo-home
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci-cache/host-debug
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
