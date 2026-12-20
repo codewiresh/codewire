@@ -224,8 +224,9 @@ pub(crate) fn build(
         let has_credit = reads
             .billing
             .is_some_and(|billing| billing.balance_nano_eur > 0);
-        let card = unmetered || has_card || has_credit;
-        let credit_funded = !unmetered && !has_card && has_credit;
+        let has_active_plan = reads.billing.is_some_and(|billing| billing.has_active_plan);
+        let card = unmetered || has_active_plan;
+        let credit_funded = !unmetered && has_active_plan && !has_card && has_credit;
         let sandbox = reads.sandboxes.is_some_and(|sandboxes| sandboxes.ever);
         let done = [cli_signed_in, card, sandbox]
             .into_iter()
@@ -384,6 +385,7 @@ mod tests {
     fn metered(has_card: bool) -> BillingSummary {
         BillingSummary {
             has_card,
+            has_active_plan: has_card,
             metered: true,
             balance_nano_eur: if has_card { 42_180_000_000 } else { 0 },
             month_nano_eur: 17_820_000_000,
@@ -393,6 +395,7 @@ mod tests {
     fn metered_with_balance(has_card: bool, balance_nano_eur: i64) -> BillingSummary {
         BillingSummary {
             has_card,
+            has_active_plan: has_card,
             metered: true,
             balance_nano_eur,
             month_nano_eur: 0,
@@ -566,9 +569,22 @@ mod tests {
             (0, false, false)
         );
 
-        // (b) No card + positive credit balance -> payment step complete via credit.
-        let positive_credit =
+        // (b) No active plan + positive credit balance -> payment step stays incomplete (#7762).
+        let positive_credit_no_plan =
             at(false, metered_with_balance(false, 25_000_000_000), NEVER).unwrap();
+        assert_eq!(
+            (
+                positive_credit_no_plan.done,
+                positive_credit_no_plan.card,
+                positive_credit_no_plan.credit_funded,
+                positive_credit_no_plan.unmetered,
+            ),
+            (0, false, false, false)
+        );
+        // Active plan + positive credit (no card) -> payment step complete via credit.
+        let mut active_plan_credit = metered_with_balance(false, 25_000_000_000);
+        active_plan_credit.has_active_plan = true;
+        let positive_credit = at(false, active_plan_credit, NEVER).unwrap();
         assert_eq!(
             (
                 positive_credit.done,
@@ -578,11 +594,13 @@ mod tests {
             ),
             (1, true, true, false)
         );
-        // With CLI and sandbox also done, positive credit hides the checklist (3 of 3).
+        // With CLI and sandbox also done, an active plan hides the checklist (3 of 3).
+        let mut active_plan_small = metered_with_balance(false, 1);
+        active_plan_small.has_active_plan = true;
         assert_eq!(
-            at(true, metered_with_balance(false, 1), RAN),
+            at(true, active_plan_small, RAN),
             None,
-            "any positive balance completes the payment step"
+            "an active plan completes the billing step"
         );
 
         // (c) Saved card + 0 credit -> payment step complete via card.
@@ -615,6 +633,7 @@ mod tests {
     fn an_unmetered_organization_has_nothing_to_add() {
         let unmetered = BillingSummary {
             has_card: false,
+            has_active_plan: true,
             metered: false,
             balance_nano_eur: 0,
             month_nano_eur: 0,

@@ -2905,11 +2905,34 @@ pub(crate) struct EnvironmentCreateFormView {
     /// The account or organization is locked (e.g. awaiting activation), so
     /// Create Sandbox renders only the lock icon and explanation with no form.
     pub(crate) account_locked: bool,
+    /// Inline plan gate shown instead of the Create form when a metered,
+    /// non-exempt, activated organization has no active Cloud plan (#7762).
+    pub(crate) plan_gate: Option<PlanGateView>,
     /// Active plan resource limits for the organization, when metered.
     pub(crate) plan_limits: Option<crate::billing_connect::PlanResourceLimits>,
     /// Cached gVisor compute discount percentage (`0..=100`), defaulting to
     /// `50%` when unset.
     pub(crate) gvisor_discount_percent: Option<u32>,
+}
+
+/// Inline plan-selection gate shown inside Create Sandbox (`/{slug}/new/`)
+/// when a metered, non-exempt, activated organization has no active plan (#7762).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlanGateView {
+    /// `"none"` (no plan selected) or `"inactive"` (canceled/unpaid/etc.).
+    pub(crate) state: String,
+    pub(crate) credit_balance: Option<String>,
+    pub(crate) signup_credit: Option<String>,
+    pub(crate) has_payment_method: bool,
+    pub(crate) stripe_publishable_key: String,
+    pub(crate) return_to: String,
+    pub(crate) error: String,
+}
+
+impl PlanGateView {
+    pub(crate) fn is_inactive(&self) -> bool {
+        self.state == "inactive"
+    }
 }
 
 /// Repository rows one Create form may submit (indexes `0..MAX`). The browser
@@ -2918,6 +2941,16 @@ pub(crate) struct EnvironmentCreateFormView {
 pub(crate) const MAX_CREATE_REPOSITORIES: usize = 108;
 
 impl EnvironmentCreateFormView {
+    pub(crate) fn plan_gated(&self) -> bool {
+        self.plan_gate.is_some() && !self.has_selected_host_placement()
+    }
+
+    pub(crate) fn first_selectable_host_id(&self) -> Option<&str> {
+        self.hosts
+            .iter()
+            .find(|host| host.selectable)
+            .map(|host| host.id.as_str())
+    }
     /// The product's default workspace image at its public mirror, rendered
     /// as the image field's placeholder so the browser reset control needs no
     /// copy of it. Orchestration resolves it to the same digest at the
@@ -3385,6 +3418,8 @@ pub(crate) struct SandboxStartView {
     pub(crate) hourly: Option<String>,
     /// A card or positive credit balance is on file, so a cloud Sandbox can be created now.
     pub(crate) has_card: bool,
+    /// The organization has an active Cloud plan (or is unmetered / billing-disabled).
+    pub(crate) has_active_plan: bool,
     /// The organization pays for cloud use (billing on and not unmetered).
     pub(crate) metered: bool,
     /// Organization is waiting for cloud capacity activation.

@@ -44,10 +44,28 @@
             </dl>
           </section>
           {% else %}
-          <header class="cw-balance-head" aria-label="Compute credit">
-            <div><p class="cw-muted">Compute credit</p><p class="cw-balance">{% if billing.credit_negative %}<span class="cw-badge" data-tone="warning">{{ billing.credit_balance }}</span>{% else %}{{ billing.credit_balance }}{% endif %}</p></div>
-            {% if !billing.runway.is_empty() %}<p class="cw-muted">{{ billing.runway }}</p>{% endif %}
-          </header>
+          <section class="cw-section cw-plan-card" aria-labelledby="plan-heading">
+            <header class="cw-plan-head">
+              <div class="cw-plan-title-row">
+                <h2 id="plan-heading">No plan selected</h2>
+                <span class="cw-badge" data-tone="warning">Plan required</span>
+              </div>
+              {% if billing.can_manage %}
+              <div class="cw-plan-actions">
+                <button class="cw-button cw-button--small" type="button" data-dialog-open="switch-plan-dialog">Choose a plan</button>
+              </div>
+              {% endif %}
+            </header>
+            <div class="cw-plan-summary">
+              <p>Choose a plan to create cloud sandboxes. Local VMs stay free forever.</p>
+              {% if !billing.runway.is_empty() %}<p class="cw-muted">{{ billing.runway }}</p>{% endif %}
+            </div>
+            <dl class="cw-stat-grid cw-stat-grid--three cw-stat-grid--plain">
+              <div class="cw-stat"><dt>Plan</dt><dd>None</dd></div>
+              <div class="cw-stat"><dt>Compute credit</dt><dd>{% if billing.credit_negative %}<span class="cw-badge" data-tone="warning">{{ billing.credit_balance }}</span>{% else %}{{ billing.credit_balance }}{% endif %}</dd></div>
+              <div class="cw-stat"><dt>Auto top-up</dt><dd>{{ billing.auto_top_up_summary }}</dd></div>
+            </dl>
+          </section>
           {% endif %}
 
           {% if billing.billing_enabled %}<section class="cw-section" aria-labelledby="payment-methods-heading">

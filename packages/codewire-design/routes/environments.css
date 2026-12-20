@@ -963,6 +963,45 @@
   color: var(--fg-primary);
 }
 
+/* Inline plan picker inside Create Sandbox when the organization has no active plan. */
+.cw-drawer--centered[data-plan-gate] {
+  width: min(var(--onboarding-shell-wide), calc(100vw - var(--space-4)));
+}
+.cw-create-plan-gate {
+  display: grid;
+  gap: var(--space-4);
+}
+.cw-create-plan-gate-subtitle {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: var(--text-secondary);
+  line-height: var(--leading-body);
+}
+.cw-create-plan-gate-subtitle strong {
+  color: var(--fg-primary);
+  font-weight: var(--weight-semibold);
+}
+.cw-create-plan-gate-footer {
+  display: grid;
+  gap: var(--space-1-5);
+  text-align: center;
+}
+.cw-create-plan-gate-local,
+.cw-create-plan-gate-host {
+  margin: 0;
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+  line-height: var(--leading-ui);
+}
+.cw-create-plan-gate-host a {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: var(--space-0-5);
+}
+.cw-create-plan-gate-host a:hover {
+  color: var(--fg-primary);
+}
+
 /* Snapshots inventory page and per-Sandbox snapshots dialog. */
 .cw-snapshots-toolbar-actions {
   display: flex;

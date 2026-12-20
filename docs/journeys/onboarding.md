@@ -144,7 +144,11 @@ Updated 2026-12-08. All 9 steps observed on Dev (`#6659`, open sign-up + capacit
   or reorder; **Skip for now — don't add a card today** (below the plans) and
   **Skip adding a card** (inside the PAYG card modal) advance without requiring
   a card so the user can browse the dashboard or run local VMs (`$0` balance
-  until a card is added, #7411; not yet observed); cancelling Checkout returns
+  until a card is added, #7411; not yet observed) — selecting **+ Create
+  Sandbox** later opens the shared 4-card plan picker inline inside the Create
+  Sandbox modal (`/{slug}/new/`) for owners/admins (without a Skip option) and
+  a read-only lock notice for non-admin members (#7762; not yet observed);
+  cancelling Checkout returns
   to Step 2 without activating a plan; `Delete organization` from the
   bottom-left escape bar.
 - **Driving it:**

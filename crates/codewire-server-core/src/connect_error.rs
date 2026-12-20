@@ -467,10 +467,11 @@ fn is_state_conflict_reason(reason: &str) -> bool {
 fn error_info_for(err: &AppError, request_id: Option<&str>) -> Option<ErrorInfo> {
     let code = err.code();
     let hint = err.hint();
-    if code.is_none() && hint.is_none() && request_id.is_none() {
+    let extra = err.metadata();
+    if code.is_none() && hint.is_none() && request_id.is_none() && extra.is_none() {
         return None;
     }
-    let mut metadata = BTreeMap::new();
+    let mut metadata = extra.cloned().unwrap_or_default();
     if let Some(hint) = hint {
         metadata.insert("hint".to_string(), hint.into_owned());
     }

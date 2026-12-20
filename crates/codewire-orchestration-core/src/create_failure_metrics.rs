@@ -164,7 +164,7 @@ impl StartupFailureReason {
 /// Prometheus labels and OTel span attributes without exposing free-form text.
 pub fn app_error_reason(error: &AppError) -> &'static str {
     match error {
-        AppError::Coded { code, .. } => code,
+        AppError::Coded { code, .. } | AppError::CodedWithMetadata { code, .. } => code,
         AppError::NotFound(_) => "not_found",
         AppError::BadRequest(_) => "bad_request",
         AppError::Precondition(_) => "precondition_failed",

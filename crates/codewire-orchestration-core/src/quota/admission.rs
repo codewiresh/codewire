@@ -101,8 +101,9 @@ pub async fn check_credit_in(
     transaction: &mut Transaction<'_, Postgres>,
     org_id: &str,
 ) -> Result<(), AppError> {
-    let credit: Option<(String, i64, i64)> = sqlx::query_as(
+    let credit: Option<(String, bool, i64, i64)> = sqlx::query_as(
         r#"SELECT o.rate_card,
+                  o.billing_exempt,
                   COALESCE(b.balance_nano_eur, 0),
                   CASE
                       WHEN EXISTS (
@@ -136,14 +137,14 @@ pub async fn check_credit_in(
             "the organization's compute credit could not be checked; retry in a moment",
         )
     })?;
-    let Some((rate_card, balance, allowance_remaining)) = credit else {
+    let Some((rate_card, billing_exempt, balance, allowance_remaining)) = credit else {
         return Err(coded(
             StatusCode::NOT_FOUND,
             "org_not_found",
             "organization not found",
         ));
     };
-    if allowance_remaining > 0 {
+    if billing_exempt || allowance_remaining > 0 {
         return Ok(());
     }
     evaluate_credit(&rate_card, balance)
@@ -152,6 +153,7 @@ pub async fn check_credit_in(
 #[derive(Debug, sqlx::FromRow)]
 struct OrgPlanEnforcementRow {
     rate_card: String,
+    billing_exempt: bool,
     slug: String,
     sub_status: Option<String>,
     plan_display_name: Option<String>,
@@ -160,6 +162,12 @@ struct OrgPlanEnforcementRow {
     max_memory_gib: Option<i32>,
     max_disk_gib: Option<i32>,
     has_explicit_quota: bool,
+}
+
+impl OrgPlanEnforcementRow {
+    fn is_unmetered(&self) -> bool {
+        self.rate_card == UNLIMITED_RATE_CARD || self.billing_exempt
+    }
 }
 
 fn check_plan_shape_limits(
@@ -188,26 +196,55 @@ fn check_plan_shape_limits(
     Ok(())
 }
 
+fn plan_selection_url(slug: &str, public_origin: Option<&str>) -> String {
+    let origin = public_origin
+        .map(str::trim)
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty());
+    match origin {
+        Some(origin) => format!("{origin}/{slug}/new/"),
+        None => format!("/{slug}/new/"),
+    }
+}
+
 fn check_plan_status(
     row: &OrgPlanEnforcementRow,
     credit_enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
 ) -> Result<(), AppError> {
-    if credit_enforcement.is_on()
-        && matches!(
-            row.sub_status.as_deref(),
-            Some("canceled" | "unpaid" | "incomplete" | "incomplete_expired" | "paused")
-        )
-    {
-        return Err(coded_owned(
-            StatusCode::PAYMENT_REQUIRED,
-            RefusalReason::PlanRequired.as_coded_str(),
-            format!(
-                "this organization's plan is not active; choose a plan at https://codewire.sh/{}/onboarding/plan (local sandboxes with cw create --local are always free)",
-                row.slug
-            ),
-        ));
+    if !credit_enforcement.is_on() || row.is_unmetered() {
+        return Ok(());
     }
-    Ok(())
+    if matches!(
+        row.sub_status.as_deref(),
+        Some("active" | "trialing" | "past_due")
+    ) {
+        return Ok(());
+    }
+    let is_inactive = matches!(
+        row.sub_status.as_deref(),
+        Some("canceled" | "unpaid" | "incomplete" | "incomplete_expired" | "paused")
+    );
+    let plan_state = if is_inactive { "inactive" } else { "none" };
+    let origin = std::env::var("FRONTEND_URL").ok();
+    let plan_url = plan_selection_url(&row.slug, origin.as_deref());
+    let detail = if is_inactive {
+        format!(
+            "this organization's plan is not active; choose a plan at {plan_url} (local sandboxes with cw create --local are always free)"
+        )
+    } else {
+        format!(
+            "this organization has not selected a billing plan; choose a plan at {plan_url} (local sandboxes with cw create --local are always free)"
+        )
+    };
+    let mut metadata = std::collections::BTreeMap::new();
+    metadata.insert("organization_slug".to_owned(), row.slug.clone());
+    metadata.insert("plan_state".to_owned(), plan_state.to_owned());
+    Err(AppError::CodedWithMetadata {
+        status: StatusCode::PAYMENT_REQUIRED,
+        code: RefusalReason::PlanRequired.as_coded_str(),
+        detail: std::borrow::Cow::Owned(detail),
+        metadata,
+    })
 }
 
 async fn load_org_plan_enforcement(
@@ -216,10 +253,22 @@ async fn load_org_plan_enforcement(
 ) -> Result<Option<OrgPlanEnforcementRow>, AppError> {
     sqlx::query_as(
         r#"SELECT o.rate_card,
+                  o.billing_exempt,
                   o.slug,
                   CASE
-                      WHEN os.org_id IS NOT NULL THEN os.status
-                      WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_status
+                      WHEN EXISTS (
+                          SELECT 1 FROM environment_subscriptions es
+                          WHERE es.org_id = o.id
+                            AND es.plan NOT IN ('', 'none')
+                            AND es.status IN ('active', 'trialing', 'past_due')
+                      ) THEN 'active'
+                      WHEN os.org_id IS NOT NULL AND os.plan NOT IN ('', 'none') THEN os.status
+                      WHEN o.billing_plan NOT IN ('', 'none')
+                           AND o.billing_status IN (
+                               'active', 'trialing', 'past_due',
+                               'canceled', 'unpaid', 'incomplete', 'incomplete_expired', 'paused'
+                           )
+                      THEN o.billing_status
                       ELSE NULL
                   END AS sub_status,
                   d.display_name AS plan_display_name,
@@ -246,8 +295,8 @@ async fn load_org_plan_enforcement(
 
 /// Enforces monthly plan active status and per-sandbox VM shape limits
 /// (`max_vcpu`, `max_memory_gib`, `max_disk_gib`) on in-place and restart
-/// resizes (#6659). Unlimited rate-card organizations and non-cloud
-/// (local/host) runtimes are never restricted.
+/// resizes (#6659). Unlimited rate-card, billing-exempt organizations, and
+/// non-cloud (local/host) runtimes are never restricted.
 pub async fn check_plan_vm_size_in(
     transaction: &mut Transaction<'_, Postgres>,
     org_id: &str,
@@ -263,7 +312,7 @@ pub async fn check_plan_vm_size_in(
     let Some(row) = load_org_plan_enforcement(transaction, org_id).await? else {
         return Ok(());
     };
-    if row.rate_card == UNLIMITED_RATE_CARD {
+    if row.is_unmetered() {
         return Ok(());
     }
     check_plan_status(&row, credit_enforcement)?;
@@ -384,6 +433,7 @@ pub struct OrgQuotaState {
     suspended: bool,
     cloud_waiting: bool,
     rate_card: String,
+    billing_exempt: bool,
     slug: String,
     sub_status: Option<String>,
     plan_key: Option<String>,
@@ -415,9 +465,14 @@ impl OrgQuotaState {
             && self.quota_max_memory_mb.is_some()
     }
 
+    fn is_unmetered(&self) -> bool {
+        self.rate_card == UNLIMITED_RATE_CARD || self.billing_exempt
+    }
+
     fn as_plan_row(&self) -> OrgPlanEnforcementRow {
         OrgPlanEnforcementRow {
             rate_card: self.rate_card.clone(),
+            billing_exempt: self.billing_exempt,
             slug: self.slug.clone(),
             sub_status: self.sub_status.clone(),
             plan_display_name: self.plan_display_name.clone(),
@@ -438,7 +493,7 @@ impl OrgQuotaState {
         backend: crate::runtime::RuntimeBackend,
     ) -> bool {
         backend.platform_compute()
-            && self.rate_card != UNLIMITED_RATE_CARD
+            && !self.is_unmetered()
             && !self.has_explicit_quota()
             && env_type == "sandbox"
             && self.plan_display_name.is_some()
@@ -458,7 +513,7 @@ impl OrgQuotaState {
     /// `environment_quota_defaults` / `org_subscriptions` /
     /// `billing_plan_definitions` state loaded in TX1 (zero extra DB RTTs).
     pub fn resolve_effective_quota(&self) -> OrgQuota {
-        if self.rate_card == UNLIMITED_RATE_CARD {
+        if self.is_unmetered() {
             return NO_QUOTA;
         }
         if let (Some(envs), Some(sandbox), Some(cpu), Some(mem)) = (
@@ -505,7 +560,7 @@ impl OrgQuotaState {
     /// Evaluates compute credit & active plan allowance purely in memory from
     /// the balance and allowance already loaded in TX1 (zero extra DB RTTs).
     pub fn evaluate_loaded_credit(&self) -> Result<(), AppError> {
-        if self.allowance_remaining_nano_usd > 0 {
+        if self.billing_exempt || self.allowance_remaining_nano_usd > 0 {
             return Ok(());
         }
         evaluate_credit(&self.rate_card, self.credit_balance_nano_eur)
@@ -545,7 +600,7 @@ impl OrgQuotaState {
         env_type: &str,
         backend: crate::runtime::RuntimeBackend,
     ) -> bool {
-        if self.rate_card == UNLIMITED_RATE_CARD {
+        if self.is_unmetered() {
             return false;
         }
         if self.has_finite_plan_concurrency_limit(env_type, backend) {
@@ -578,10 +633,22 @@ impl OrgQuotaState {
 const ORG_QUOTA_STATE_SELECT: &str = r#"SELECT o.suspended_at IS NOT NULL AS suspended,
                   o.cloud_activated_at IS NULL AS cloud_waiting,
                   o.rate_card,
+                  o.billing_exempt,
                   o.slug,
                   CASE
-                      WHEN os.org_id IS NOT NULL THEN os.status
-                      WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_status
+                      WHEN EXISTS (
+                          SELECT 1 FROM environment_subscriptions es
+                          WHERE es.org_id = o.id
+                            AND es.plan NOT IN ('', 'none')
+                            AND es.status IN ('active', 'trialing', 'past_due')
+                      ) THEN 'active'
+                      WHEN os.org_id IS NOT NULL AND os.plan NOT IN ('', 'none') THEN os.status
+                      WHEN o.billing_plan NOT IN ('', 'none')
+                           AND o.billing_status IN (
+                               'active', 'trialing', 'past_due',
+                               'canceled', 'unpaid', 'incomplete', 'incomplete_expired', 'paused'
+                           )
+                      THEN o.billing_status
                       ELSE NULL
                   END AS sub_status,
                   d.plan_key,
@@ -705,6 +772,7 @@ struct CombinedCreateAdmissionRow {
     suspended: Option<bool>,
     cloud_waiting: Option<bool>,
     rate_card: Option<String>,
+    billing_exempt: Option<bool>,
     slug: Option<String>,
     sub_status: Option<String>,
     plan_key: Option<String>,
@@ -752,10 +820,22 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                SELECT o.suspended_at IS NOT NULL AS suspended,
                       o.cloud_activated_at IS NULL AS cloud_waiting,
                       o.rate_card,
+                      o.billing_exempt,
                       o.slug,
                       CASE
-                          WHEN os.org_id IS NOT NULL THEN os.status
-                          WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_status
+                          WHEN EXISTS (
+                              SELECT 1 FROM environment_subscriptions es
+                              WHERE es.org_id = o.id
+                                AND es.plan NOT IN ('', 'none')
+                                AND es.status IN ('active', 'trialing', 'past_due')
+                          ) THEN 'active'
+                          WHEN os.org_id IS NOT NULL AND os.plan NOT IN ('', 'none') THEN os.status
+                          WHEN o.billing_plan NOT IN ('', 'none')
+                               AND o.billing_status IN (
+                                   'active', 'trialing', 'past_due',
+                                   'canceled', 'unpaid', 'incomplete', 'incomplete_expired', 'paused'
+                               )
+                          THEN o.billing_status
                           ELSE NULL
                       END AS sub_status,
                       d.plan_key,
@@ -840,6 +920,7 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                   o.suspended,
                   o.cloud_waiting,
                   o.rate_card,
+                  o.billing_exempt,
                   o.slug,
                   o.sub_status,
                   o.plan_key,
@@ -881,6 +962,7 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
             suspended: row.suspended.unwrap_or(false),
             cloud_waiting: row.cloud_waiting.unwrap_or(false),
             rate_card: row.rate_card.unwrap_or_default(),
+            billing_exempt: row.billing_exempt.unwrap_or(false),
             slug: row.slug.unwrap_or_default(),
             sub_status: row.sub_status,
             plan_key: row.plan_key,
@@ -932,7 +1014,7 @@ fn evaluate_plan_enforcement(
     usage: OrgEnvironmentUsage,
     request: &QuotaRequest<'_>,
 ) -> Result<(), AppError> {
-    if row.rate_card == UNLIMITED_RATE_CARD {
+    if row.is_unmetered() {
         return Ok(());
     }
     check_plan_status(row, request.credit_enforcement)?;
@@ -1079,7 +1161,7 @@ pub async fn check_sharded_quota_with_org_state_in(
     let effective_quota = org_state.resolve_effective_quota();
     if request.backend.platform_compute() {
         let plan_row = org_state.as_plan_row();
-        if plan_row.rate_card != UNLIMITED_RATE_CARD {
+        if !plan_row.is_unmetered() {
             check_plan_status(&plan_row, request.credit_enforcement)?;
             check_plan_shape_limits(
                 &plan_row,
@@ -1091,7 +1173,7 @@ pub async fn check_sharded_quota_with_org_state_in(
     }
     let needs_credit_check = request.backend.platform_compute()
         && request.credit_enforcement.is_on()
-        && org_state.rate_card != UNLIMITED_RATE_CARD;
+        && !org_state.is_unmetered();
     if needs_credit_check {
         if org_state.credit_loaded {
             org_state.evaluate_loaded_credit()?;
@@ -1247,7 +1329,7 @@ pub async fn check_quota_with_org_state_in(
     // org is already confirmed on the Unlimited rate card.
     let needs_credit_check = request.backend.platform_compute()
         && request.credit_enforcement.is_on()
-        && org_state.is_none_or(|row| row.rate_card != UNLIMITED_RATE_CARD);
+        && org_state.is_none_or(|row| !row.is_unmetered());
     if needs_credit_check {
         match org_state.filter(|row| row.credit_loaded) {
             Some(row) => row.evaluate_loaded_credit()?,
@@ -1285,6 +1367,7 @@ mod tests {
             suspended: false,
             cloud_waiting: false,
             rate_card: rate_card.to_owned(),
+            billing_exempt: false,
             slug: "acme".to_owned(),
             sub_status: None,
             plan_key: None,
@@ -1641,5 +1724,99 @@ mod tests {
                 .max_concurrent_environments,
             -1
         );
+
+        let mut exempt = base_org_state("regular");
+        exempt.billing_exempt = true;
+        assert!(exempt.evaluate_loaded_credit().is_ok());
+        assert_eq!(
+            exempt.resolve_effective_quota().max_concurrent_environments,
+            -1
+        );
+    }
+
+    #[test]
+    fn check_plan_status_enforces_active_plan_and_unmetered_bypasses() {
+        use codewire_server_core::credit_enforcement::CreditEnforcement;
+
+        let mut state = base_org_state("regular");
+        state.slug = "acme".to_owned();
+
+        // Missing plan (`sub_status == None`) is refused with plan_required + plan_state=none.
+        let err = check_plan_status(&state.as_plan_row(), CreditEnforcement::On)
+            .expect_err("unselected plan must be refused when credit enforcement is on");
+        match &err {
+            AppError::CodedWithMetadata {
+                status,
+                code,
+                detail,
+                metadata,
+            } => {
+                assert_eq!(*status, StatusCode::PAYMENT_REQUIRED);
+                assert_eq!(*code, "plan_required");
+                assert!(detail.contains("/acme/new/"), "{detail}");
+                assert!(detail.contains("cw create --local"), "{detail}");
+                assert_eq!(
+                    metadata.get("organization_slug").map(String::as_str),
+                    Some("acme")
+                );
+                assert_eq!(metadata.get("plan_state").map(String::as_str), Some("none"));
+            }
+            other => panic!("expected CodedWithMetadata, got {other:?}"),
+        }
+
+        // Inactive plan (`canceled`, `unpaid`, `incomplete`, `incomplete_expired`, `paused`)
+        // is refused with plan_state=inactive.
+        for status in [
+            "canceled",
+            "unpaid",
+            "incomplete",
+            "incomplete_expired",
+            "paused",
+        ] {
+            state.sub_status = Some(status.to_owned());
+            let err = check_plan_status(&state.as_plan_row(), CreditEnforcement::On)
+                .expect_err("inactive plan must be refused");
+            match &err {
+                AppError::CodedWithMetadata { metadata, .. } => {
+                    assert_eq!(
+                        metadata.get("plan_state").map(String::as_str),
+                        Some("inactive"),
+                        "status={status}"
+                    );
+                }
+                other => panic!("expected CodedWithMetadata for {status}, got {other:?}"),
+            }
+        }
+
+        // Active / trialing / past_due plans are admitted.
+        for status in ["active", "trialing", "past_due"] {
+            state.sub_status = Some(status.to_owned());
+            assert!(
+                check_plan_status(&state.as_plan_row(), CreditEnforcement::On).is_ok(),
+                "status={status} should be admitted"
+            );
+        }
+
+        // CreditEnforcement::Off, rate_card='unlimited', and billing_exempt=true all bypass.
+        state.sub_status = None;
+        assert!(check_plan_status(&state.as_plan_row(), CreditEnforcement::Off).is_ok());
+
+        let mut unlimited = state.clone();
+        unlimited.rate_card = UNLIMITED_RATE_CARD.to_owned();
+        assert!(check_plan_status(&unlimited.as_plan_row(), CreditEnforcement::On).is_ok());
+
+        let mut exempt = state.clone();
+        exempt.billing_exempt = true;
+        assert!(check_plan_status(&exempt.as_plan_row(), CreditEnforcement::On).is_ok());
+    }
+
+    #[test]
+    fn plan_selection_url_uses_configured_origin_without_hardcoded_host() {
+        assert_eq!(
+            plan_selection_url("acme", Some("https://dev.example.test/")),
+            "https://dev.example.test/acme/new/"
+        );
+        assert_eq!(plan_selection_url("acme", None), "/acme/new/");
+        assert_eq!(plan_selection_url("acme", Some("   ")), "/acme/new/");
     }
 }

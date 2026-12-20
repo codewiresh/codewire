@@ -12,6 +12,7 @@ pub mod config;
 mod console_client;
 mod credit_refusal;
 mod placement_scope;
+mod plan_refusal;
 use placement_scope::validate_placement_scope;
 mod environment_client;
 mod error_report;

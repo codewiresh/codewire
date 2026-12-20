@@ -814,6 +814,7 @@ async fn plan_and_2fa_skip_completed_steps_and_render_incomplete_steps() {
             csrf,
             plan: "payg".into(),
             flow: String::new(),
+            return_to: String::new(),
         }),
     )
     .await;
@@ -1041,6 +1042,7 @@ async fn already_onboarded_new_org_routes_to_plan_only_and_finishes_on_org_home(
             csrf: csrf.clone(),
             plan: "payg".into(),
             flow: "org".into(),
+            return_to: String::new(),
         }),
     )
     .await;
@@ -1673,7 +1675,9 @@ fn capacity_gated_onboarding_templates_match_approved_copy_and_skip_options() {
     assert!(plan.contains("$0 charged today"));
     assert!(plan.contains("Add a card to unlock $20 free compute credit when activated"));
     assert!(plan.contains("Add a card to unlock $20 free credit"));
-    assert!(plan.contains("Skip for now — don’t add a card today"));
+    assert!(
+        plan.contains("Skip for now — browse or use local VMs (cloud sandboxes require a plan)")
+    );
     assert!(plan.contains("Skip adding a card"));
     assert!(plan.contains("cw-onboarding-plan--selected"));
     assert!(plan.contains(r#"data-tone="info">Selected</span>"#));
@@ -1714,7 +1718,10 @@ fn capacity_gated_onboarding_templates_match_approved_copy_and_skip_options() {
     assert!(
         active_offer.contains("Add a card to unlock $20 free compute credit ($0 charged today).")
     );
-    assert!(active_offer.contains("Skip for now — don’t add a card today"));
+    assert!(
+        active_offer
+            .contains("Skip for now — browse or use local VMs (cloud sandboxes require a plan)")
+    );
     assert!(active_offer.contains("Skip adding a card"));
 
     let c6 = make_chrome(6);
@@ -2075,4 +2082,44 @@ async fn onboarding_pro_card_finish_reserves_while_waiting_and_never_activates_p
 
     web.abort();
     mock.abort();
+}
+
+#[test]
+fn safe_plan_return_to_enforces_closed_same_org_allowlist() {
+    let valid_uuid = "123e4567-e89b-42d3-a456-426614174000";
+    assert_eq!(
+        safe_plan_return_to("acme", "/acme/new/").as_deref(),
+        Some("/acme/new/")
+    );
+    assert_eq!(
+        safe_plan_return_to("acme", "/acme/new/?snapshot=snap_123-abc").as_deref(),
+        Some("/acme/new/?snapshot=snap_123-abc")
+    );
+    assert_eq!(
+        safe_plan_return_to("acme", &format!("/acme/new/?creation_draft={valid_uuid}")).as_deref(),
+        Some(format!("/acme/new/?creation_draft={valid_uuid}").as_str())
+    );
+
+    for rejected in [
+        "",
+        "/",
+        "/acme/",
+        "/other/new/",
+        "//evil.example/acme/new/",
+        "https://evil.example/acme/new/",
+        "/acme/new/?snapshot=snap_1&extra=1",
+        "/acme/new/?snapshot=../secret",
+        "/acme/new/?creation_draft=not-a-uuid",
+        "/acme/new/?creation_draft=00000000-0000-0000-0000-000000000000",
+        "/acme/new/?creation_draft=123E4567-E89B-42D3-A456-426614174000",
+        "/acme/new/?other=1",
+        "/acme/new/#frag",
+        "/acme/new/\\evil",
+    ] {
+        assert_eq!(
+            safe_plan_return_to("acme", rejected),
+            None,
+            "expected rejection for {rejected:?}"
+        );
+    }
 }

@@ -63,9 +63,19 @@ plan's concurrency, VM shape, create/start rate, and team-member limits while
 drawing running Sandbox usage from the active cycle's non-rollover monthly
 allowance (`billing_plan_allowances`) before the non-expiring prepaid credit
 balance (`billing_credit_balances`;
-[docs/dev/BILLING.md](docs/dev/BILLING.md), #6659, #7412). Organizations on the
-`unlimited` rate card, self-hosted deployments without Stripe configured, and
-local VMs (`cw create --local`) bypass Cloud plan gating.
+[docs/dev/BILLING.md](docs/dev/BILLING.md), #6659, #7412). Every Cloud Sandbox
+create, start, and resize (`RuntimeBackend::Kubernetes`) requires an active
+organization plan (`payg`, `pro`, `max`, or `ultra`), unless billing is
+disabled, the organization uses the `unlimited` rate card, or
+`organizations.billing_exempt = true` (#7762). Local VMs (`cw create --local`)
+and enrolled BYOM hosts (`RuntimeBackend::Host`) bypass Cloud plan gating.
+When an organization has no active plan, the dashboard Create Sandbox modal
+(`/{slug}/new/`) renders the shared 4-card plan picker inline for owners and
+admins (preserving prefilled `?snapshot=` and authored form drafts across PAYG
+card setup and Stripe Checkout return) and a read-only notice for non-admin
+members; API/Connect calls return `PLAN_REQUIRED` (HTTP `402`
+`"plan_required"`), which `cw` formats with the organization's plan link and
+local-VM fallback (#7762).
 
 Each user account receives the platform's sign-up compute credit once when an
 organization they created adds its first payment card while the setting is

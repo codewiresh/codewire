@@ -86,6 +86,8 @@ pub(super) struct EnvironmentsQuery {
     #[serde(default)]
     snapshot: String,
     #[serde(default)]
+    placement: String,
+    #[serde(default)]
     message: String,
     /// The Sandbox a Delete named, so the list can say what became of it.
     #[serde(default)]
@@ -460,6 +462,7 @@ impl EnvironmentSubmission {
             form_error: String::new(),
             credit_refusal: None,
             account_locked: false,
+            plan_gate: None,
             plan_limits: None,
             gvisor_discount_percent: None,
         }
@@ -980,17 +983,38 @@ async fn render_page(
     let token = page_csrf_token(&headers);
     let mut form = default_create_form(token.clone(), create_open);
     form.account_locked = organization.cloud_activation_pending;
+    if let Some(host_id) = query.placement.strip_prefix("host:")
+        && valid_identifier(host_id)
+    {
+        form.placement = format!("host:{host_id}");
+    }
     if let crate::environment_drafts::DraftReturn::Exact(id) = &draft_return {
         form.draft_id.clone_from(id);
     }
     form.draft_return = draft_return;
+    if create_open && !form.account_locked && !form.has_selected_host_placement() {
+        let return_to = super::onboarding::safe_plan_return_to(&organization.slug, &continuation)
+            .unwrap_or_else(|| format!("/{}/new/", organization.slug));
+        if let Some(mut gate) = crate::billing_connect::create_plan_gate(
+            &state,
+            cookie.clone(),
+            &organization.id,
+            organization.can_admin,
+            return_to,
+        )
+        .await
+        {
+            gate.error = plan_gate_error(&query.error).to_owned();
+            form.plan_gate = Some(gate);
+        }
+    }
     let page = if shell_first {
         form.draft_actor = match crate::environment_drafts::view_actor(&dashboard) {
             Ok(actor) => actor,
             Err(error) => return connect_page_error(error, &continuation, &headers),
         };
         form.draft_organization.clone_from(&organization.id);
-        form.options_loading = !form.account_locked;
+        form.options_loading = !form.account_locked && !form.plan_gated();
         form.show_confidential_controls = state.confidential_storage_enabled;
         form.github_install_url =
             super::credentials::github_app_installation_url(&state.github_app_slug);
@@ -1229,11 +1253,34 @@ pub(super) async fn create_options_fragment(
     form.gvisor_available = organization.gvisor_environments;
     if !form.account_locked {
         let options =
-            match environment_connect::create_options(&state, cookie, &organization.id).await {
+            match environment_connect::create_options(&state, cookie.clone(), &organization.id)
+                .await
+            {
                 Ok(options) => options,
                 Err(_) => return create_options_error(StatusCode::SERVICE_UNAVAILABLE),
             };
         hydrate_options(&mut form, options);
+        let candidate_return = if form.draft_return.requested() {
+            format!("/{}/new/{}", organization.slug, form.draft_return.query())
+        } else if !form.draft_id.is_empty() {
+            format!(
+                "/{}/new/?creation_draft={}",
+                organization.slug, form.draft_id
+            )
+        } else {
+            format!("/{}/new/", organization.slug)
+        };
+        let return_to =
+            super::onboarding::safe_plan_return_to(&organization.slug, &candidate_return)
+                .unwrap_or_else(|| format!("/{}/new/", organization.slug));
+        form.plan_gate = crate::billing_connect::create_plan_gate(
+            &state,
+            cookie,
+            &organization.id,
+            organization.can_admin,
+            return_to,
+        )
+        .await;
     }
     form.show_confidential_controls =
         state.confidential_storage_enabled || form.confidential_available;
@@ -1375,7 +1422,41 @@ pub(super) async fn create(
             login_redirect(&environments_path(&slug), &headers)
         }
         Err(error) => {
-            apply_create_error(&mut form, &error);
+            if connect_error_reason(&error)
+                .as_deref()
+                .and_then(codewire_server_core::connect_error::RefusalReason::from_wire_str)
+                == Some(codewire_server_core::connect_error::RefusalReason::PlanRequired)
+                && !form.has_selected_host_placement()
+            {
+                let candidate_return = if !form.draft_id.is_empty() {
+                    format!(
+                        "/{}/new/?creation_draft={}",
+                        organization.slug, form.draft_id
+                    )
+                } else {
+                    format!("/{}/new/", organization.slug)
+                };
+                let return_to =
+                    super::onboarding::safe_plan_return_to(&organization.slug, &candidate_return)
+                        .unwrap_or_else(|| format!("/{}/new/", organization.slug));
+                form.plan_gate = crate::billing_connect::create_plan_gate(
+                    &state,
+                    cookie,
+                    &organization.id,
+                    organization.can_admin,
+                    return_to.clone(),
+                )
+                .await
+                .or_else(|| {
+                    Some(crate::view::PlanGateView {
+                        state: "none".to_owned(),
+                        return_to,
+                        ..Default::default()
+                    })
+                });
+            } else {
+                apply_create_error(&mut form, &error);
+            }
             render_create_action_page(
                 &state,
                 &headers,
@@ -2672,8 +2753,22 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         form_error: String::new(),
         credit_refusal: None,
         account_locked: false,
+        plan_gate: None,
         plan_limits: None,
         gvisor_discount_percent: None,
+    }
+}
+
+fn plan_gate_error(code: &str) -> &'static str {
+    match code {
+        "payg-card-required" => "Add a payment card to activate Pay as you go.",
+        "checkout-failed" => "Could not start checkout right now. Try again in a moment.",
+        "reconcile-failed" => {
+            "Payment confirmation is still processing. Reload in a moment to continue."
+        }
+        "card-unfinished" => "Your card was saved, but finishing setup failed. Try again.",
+        "card-not-confirmed" => "Your bank did not confirm the card. Nothing was saved.",
+        _ => page_error(code),
     }
 }
 
@@ -4730,6 +4825,7 @@ mod tests {
         let metered = |has_card| SandboxStartView {
             hourly: Some("$0.2091".into()),
             has_card,
+            has_active_plan: true,
             metered: true,
             cloud_activation_pending: false,
             pending_plan: None,

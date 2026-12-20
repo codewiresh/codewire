@@ -80,6 +80,8 @@ fn exhausted() -> GetBillingOverviewResponse {
         billing_enabled: true,
         credit_enforced: true,
         auto_top_up_enabled: true,
+        plan: "payg".into(),
+        status: "active".into(),
         ..Default::default()
     };
     let now = std::time::SystemTime::now()
@@ -97,6 +99,8 @@ fn healthy() -> GetBillingOverviewResponse {
         credit_enforced: true,
         has_payment_method: true,
         auto_top_up_enabled: true,
+        plan: "payg".into(),
+        status: "active".into(),
         credit_balance_nano_eur: 50_000_000_000,
         ..Default::default()
     };
@@ -377,6 +381,51 @@ async fn create_choices_replace_create_with_billing_while_out_of_credit() {
     );
     assert!(!html.contains("/synthetic/billing/"), "{html}");
 
+    // Plan-less metered org: owner sees inline 4-card plan picker with zero Skip
+    // buttons; member sees read-only .cw-create-locked with zero forms/Stripe controls (#7762).
+    let no_plan = GetBillingOverviewResponse {
+        billing_enabled: true,
+        credit_enforced: true,
+        credit_balance_nano_eur: 20_000_000_000,
+        ..Default::default()
+    };
+    let (status, admin_html, _) = create_options(Scenario {
+        role: OrgRole::Owner,
+        overview: Some(no_plan.clone()),
+        running: false,
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        admin_html.contains(r#"data-plan-gate="none""#),
+        "{admin_html}"
+    );
+    assert!(admin_html.contains("Choose a plan"), "{admin_html}");
+    assert!(admin_html.contains("Choose Pro"), "{admin_html}");
+    assert!(admin_html.contains("Choose Max"), "{admin_html}");
+    assert!(admin_html.contains("Choose Ultra"), "{admin_html}");
+    assert!(admin_html.contains("Choose PAYG"), "{admin_html}");
+    assert!(!admin_html.contains("Skip for now"), "{admin_html}");
+    assert!(!admin_html.contains("Skip adding a card"), "{admin_html}");
+
+    let (status, member_html, _) = create_options(Scenario {
+        role: OrgRole::Member,
+        overview: Some(no_plan),
+        running: false,
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        member_html.contains(r#"data-plan-gate="none""#),
+        "{member_html}"
+    );
+    assert!(
+        member_html.contains("Plan required for cloud sandboxes"),
+        "{member_html}"
+    );
+    assert!(!member_html.contains("<form"), "{member_html}");
+    assert!(!member_html.contains("Choose Pro"), "{member_html}");
+
     for overview in [Some(healthy()), None] {
         let (status, html, calls) = create_options(Scenario {
             role: OrgRole::Owner,
@@ -407,6 +456,8 @@ async fn create_says_it_waits_on_the_top_up_while_one_charges() {
         credit_enforced: true,
         has_payment_method: true,
         auto_top_up_enabled: true,
+        plan: "payg".into(),
+        status: "active".into(),
         credit_balance_nano_eur: -1_140_000_000,
         top_up_charging_cents: 2_000,
         ..Default::default()

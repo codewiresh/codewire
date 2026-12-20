@@ -249,6 +249,9 @@ pub(crate) fn trace_id(error: &anyhow::Error) -> Option<&str> {
         if let Some(reworded) = cause.downcast_ref::<crate::reworded::Reworded>() {
             return reworded.trace_id();
         }
+        if let Some(plan) = cause.downcast_ref::<crate::plan_refusal::PlanRequired>() {
+            return plan.trace_id();
+        }
         cause
             .downcast_ref::<codewire_client::ClientError>()
             .and_then(codewire_client::ClientError::trace_id)

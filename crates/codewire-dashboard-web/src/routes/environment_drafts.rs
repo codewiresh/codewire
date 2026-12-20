@@ -578,7 +578,14 @@ mod tests {
             !html.contains("No Sandboxes yet") && !html.contains("Preview URLs are unavailable")
         );
         let initial_calls = calls.lock().unwrap().clone();
-        assert!(initial_calls.iter().all(|path| path == "/api/auth/get-session" || path.ends_with("/ListOrganizations")), "unexpected Create-shell dependencies: {initial_calls:?}");
+        assert!(
+            initial_calls
+                .iter()
+                .all(|path| path == "/api/auth/get-session"
+                    || path.ends_with("/ListOrganizations")
+                    || path.ends_with("/GetBillingOverview")),
+            "unexpected Create-shell dependencies: {initial_calls:?}"
+        );
         let draft_id = html
             .split("data-create-draft-id=\"")
             .nth(1)

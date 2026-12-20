@@ -348,6 +348,7 @@ async fn credit_overview(
 ) -> AppResult<CreditOverview> {
     type Row = (
         String,
+        bool,
         i64,
         i64,
         i64,
@@ -362,7 +363,8 @@ async fn credit_overview(
     );
     let row: Row = sqlx::query_as(
         r#"SELECT
-               o.rate_card, r.cpu_nano_eur_per_vcpu_hour,
+               o.rate_card, o.billing_exempt,
+               r.cpu_nano_eur_per_vcpu_hour,
                r.gvisor_cpu_nano_eur_per_vcpu_hour,
                r.reserved_cpu_nano_eur_per_vcpu_hour,
                r.confidential_cpu_nano_eur_per_vcpu_hour,
@@ -383,6 +385,7 @@ async fn credit_overview(
     .ok_or_else(|| AppError::NotFound("organization not found".into()))?;
     let (
         rate_card,
+        billing_exempt,
         cpu,
         gvisor_cpu,
         reserved_cpu,
@@ -395,7 +398,7 @@ async fn credit_overview(
         exhausted_at,
         has_customer,
     ) = row;
-    let unmetered = rate_card == crate::credit::UNLIMITED_RATE_CARD;
+    let unmetered = rate_card == crate::credit::UNLIMITED_RATE_CARD || billing_exempt;
     let month = crate::usage_cost::month_usage_nano_eur(pool, org_id, month_start).await?;
     let effective_balance = if allowance_remaining_nano_usd > 0 {
         balance.max(0).saturating_add(allowance_remaining_nano_usd)

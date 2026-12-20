@@ -459,8 +459,27 @@
       const html = await readDraftHtml(response);
       if (controller.signal.aborted || state.sequence !== sequence || state.suspended || !form.isConnected || form.dataset.createSubmitting === "true") return;
       const parsed = new DOMParser().parseFromString(html, "text/html");
+      if (parsed.querySelector("script")) throw new Error("invalid options response");
+      const planGateCard = parsed.querySelector("#environment-create-card[data-plan-gate]");
+      if (planGateCard) {
+        const draftState = draftStates.get(form);
+        if (draftState) saveDraft(form, draftState);
+        const currentCard = form.closest("#environment-create-card");
+        if (!currentCard) throw new Error("invalid options response");
+        const container = currentCard.parentElement;
+        currentCard.replaceWith(planGateCard);
+        if (container) {
+          document.getElementById("payg-card-dialog")?.remove();
+          document.querySelector("[data-card-setup]")?.remove();
+          const dialog = parsed.getElementById("payg-card-dialog");
+          const cardSetup = parsed.querySelector("[data-card-setup]");
+          if (dialog) container.append(dialog);
+          if (cardSetup) container.append(cardSetup);
+        }
+        return;
+      }
       const replacement = parsed.querySelector("#environment-create-card [data-environment-form]");
-      if (!replacement || parsed.querySelector("script") || replacement.dataset.createOptionsLoading !== "false" ||
+      if (!replacement || replacement.dataset.createOptionsLoading !== "false" ||
           replacement.dataset.createDraftActor !== form.dataset.createDraftActor ||
           replacement.dataset.createDraftOrganization !== form.dataset.createDraftOrganization ||
           replacement.dataset.createDraftId !== form.dataset.createDraftId ||

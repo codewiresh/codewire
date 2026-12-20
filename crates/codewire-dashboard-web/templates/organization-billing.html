@@ -36,7 +36,8 @@
         {% include "organization-billing-stack.html" %}
         {% if billing.billing_enabled && billing.can_manage %}<dialog class="cw-dialog" id="add-card-dialog" data-dialog aria-labelledby="add-card-title">
           <form class="cw-card-form" method="dialog" data-card-form data-card-dialog>
-            <header class="cw-dialog-header"><h2 id="add-card-title">Add card</h2></header>
+            <input type="hidden" name="plan" value="" data-card-plan-input>
+            <header class="cw-dialog-header"><h2 id="add-card-title" data-card-dialog-title>Add card</h2></header>
             <div class="cw-dialog-body">
               <p class="cw-alert cw-alert--warning" role="alert" data-card-declined hidden></p>
               <div class="cw-card-element" data-card-element></div>
@@ -97,11 +98,15 @@
                   <strong>Pay as you go · $0 / month</strong>
                   <p>Pay per second · Up to 10 sandboxes · 8 vCPU, 16 GB RAM · No monthly fee</p>
                 </div>
+                {% if !billing.has_payment_method && !billing.card_key.is_empty() %}
+                <button class="cw-button cw-button--outline cw-button--small" type="button" data-dialog-open="add-card-dialog" data-card-plan="payg" data-card-title="Add a card for Pay as you go" data-umami-event="billing-switch-plan-click" data-umami-event-plan="payg">Choose PAYG</button>
+                {% else %}
                 <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
                   <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
                   <input type="hidden" name="plan" value="payg">
                   <button class="cw-button cw-button--outline cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="payg"{% if billing.plan_is_active && billing.plan_key == "payg" %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "payg" %}Current{% else %}Choose PAYG{% endif %}</button>
                 </form>
+                {% endif %}
               </div>
             </div>
           </div>

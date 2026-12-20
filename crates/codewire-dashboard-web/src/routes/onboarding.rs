@@ -64,6 +64,8 @@ pub(super) struct PlanQuery {
     flow: String,
     #[serde(default)]
     plan: String,
+    #[serde(default)]
+    return_to: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -72,6 +74,8 @@ pub(super) struct PlanReturnQuery {
     session_id: String,
     #[serde(default)]
     flow: String,
+    #[serde(default)]
+    return_to: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -95,6 +99,8 @@ pub(super) struct ChoosePlanSubmission {
     plan: String,
     #[serde(default)]
     flow: String,
+    #[serde(default)]
+    return_to: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,6 +120,74 @@ pub(super) struct PaygCardFinishSubmission {
     setup_intent: String,
     #[serde(default)]
     plan: String,
+    #[serde(default)]
+    return_to: String,
+}
+
+/// Validates an optional `return_to` path for plan selection against a closed
+/// same-organization Create Sandbox allowlist (#7762):
+/// - `/{slug}/new/`
+/// - `/{slug}/new/?snapshot={valid_id}`
+/// - `/{slug}/new/?creation_draft={canonical_uuid}`
+pub(crate) fn safe_plan_return_to(slug: &str, raw: &str) -> Option<String> {
+    if !valid_organization_slug(slug) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains('#')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let prefix = format!("/{slug}/new/");
+    let rest = trimmed.strip_prefix(&prefix)?;
+    if rest.is_empty() {
+        return Some(prefix);
+    }
+    let query = rest.strip_prefix('?')?;
+    if query.is_empty() || query.contains('&') || query.contains('?') {
+        return None;
+    }
+    let (key, value) = query.split_once('=')?;
+    match key {
+        "snapshot" => {
+            if !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                Some(format!("{prefix}?snapshot={value}"))
+            } else {
+                None
+            }
+        }
+        "creation_draft" => {
+            let parsed = uuid::Uuid::parse_str(value).ok()?;
+            let canonical = parsed.hyphenated().to_string();
+            if canonical == value && !parsed.is_nil() {
+                Some(format!("{prefix}?creation_draft={canonical}"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn plan_return_error_url(
+    slug: &str,
+    return_to: Option<&str>,
+    query_part: &str,
+    org_only: bool,
+) -> String {
+    if let Some(target) = return_to {
+        let sep = if target.contains('?') { '&' } else { '?' };
+        return format!("{target}{sep}{query_part}");
+    }
+    plan_error_url(slug, query_part, org_only)
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -849,6 +923,7 @@ pub(super) async fn choose_plan_action(
         return error_page(WebError::CsrfRejected);
     }
     let org_only = is_org_only_flow(&identity, &form.flow);
+    let return_to = safe_plan_return_to(&org.slug, &form.return_to);
     let facts =
         match billing_connect::onboarding_billing_facts(&state, cookie.clone(), &org.id).await {
             Ok(facts) => facts,
@@ -856,7 +931,10 @@ pub(super) async fn choose_plan_action(
             Err(error) => return error_page(error),
         };
     if !facts.billing_enabled {
-        let next = next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await;
+        let next = match return_to {
+            Some(target) => target,
+            None => next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await,
+        };
         return redirect(next, &headers);
     }
     let plan = form.plan.trim().to_ascii_lowercase();
@@ -866,19 +944,33 @@ pub(super) async fn choose_plan_action(
     if waiting_activation && matches!(plan.as_str(), "payg" | "pro" | "max" | "ultra") {
         return match billing_connect::reserve_plan(&state, cookie.clone(), org.id, plan).await {
             Ok(_) => {
-                let next =
-                    next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await;
+                let next = match return_to {
+                    Some(target) => target,
+                    None => {
+                        next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await
+                    }
+                };
                 crate::security::with_response_cookie(
                     redirect(next, &headers),
                     crate::security::clear_onboarding_plan_cookie(&state.public_origin),
                 )
             }
             Err(error) if error.code == ErrorCode::FailedPrecondition => redirect(
-                plan_error_url(&org.slug, "error=payg-card-required", org_only),
+                plan_return_error_url(
+                    &org.slug,
+                    return_to.as_deref(),
+                    "error=payg-card-required",
+                    org_only,
+                ),
                 &headers,
             ),
             Err(_) => redirect(
-                plan_error_url(&org.slug, "error=checkout-failed", org_only),
+                plan_return_error_url(
+                    &org.slug,
+                    return_to.as_deref(),
+                    "error=checkout-failed",
+                    org_only,
+                ),
                 &headers,
             ),
         };
@@ -886,33 +978,58 @@ pub(super) async fn choose_plan_action(
     match plan.as_str() {
         "payg" => match billing_connect::activate_payg_plan(&state, cookie.clone(), org.id).await {
             Ok(()) => {
-                let next =
-                    next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await;
+                let next = match return_to {
+                    Some(target) => target,
+                    None => {
+                        next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await
+                    }
+                };
                 crate::security::with_response_cookie(
                     redirect(next, &headers),
                     crate::security::clear_onboarding_plan_cookie(&state.public_origin),
                 )
             }
             Err(error) if error.code == ErrorCode::FailedPrecondition => redirect(
-                plan_error_url(&org.slug, "error=payg-card-required", org_only),
+                plan_return_error_url(
+                    &org.slug,
+                    return_to.as_deref(),
+                    "error=payg-card-required",
+                    org_only,
+                ),
                 &headers,
             ),
             Err(_) => redirect(
-                plan_error_url(&org.slug, "error=checkout-failed", org_only),
+                plan_return_error_url(
+                    &org.slug,
+                    return_to.as_deref(),
+                    "error=checkout-failed",
+                    org_only,
+                ),
                 &headers,
             ),
         },
         "pro" | "max" | "ultra" => {
             let origin = state.public_origin.as_str().trim_end_matches('/');
             let flow_suffix = if org_only { "&flow=org" } else { "" };
+            let return_suffix = match return_to.as_deref() {
+                Some(target) => {
+                    let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+                    encoded.append_pair("return_to", target);
+                    format!("&{}", encoded.finish())
+                }
+                None => String::new(),
+            };
             let success_url = format!(
-                "{origin}/{}/onboarding/plan/return?session_id={{CHECKOUT_SESSION_ID}}{flow_suffix}",
+                "{origin}/{}/onboarding/plan/return?session_id={{CHECKOUT_SESSION_ID}}{flow_suffix}{return_suffix}",
                 org.slug
             );
-            let cancel_url = format!(
-                "{origin}/{}/onboarding/plan?canceled=1{flow_suffix}",
-                org.slug
-            );
+            let cancel_url = match return_to.as_deref() {
+                Some(target) => format!("{origin}{target}"),
+                None => format!(
+                    "{origin}/{}/onboarding/plan?canceled=1{flow_suffix}",
+                    org.slug
+                ),
+            };
             match billing_connect::create_plan_checkout(
                 &state,
                 cookie,
@@ -927,7 +1044,12 @@ pub(super) async fn choose_plan_action(
                     let safe = billing_connect::safe_stripe_url(url);
                     if safe.is_empty() {
                         redirect(
-                            plan_error_url(&org.slug, "error=checkout-failed", org_only),
+                            plan_return_error_url(
+                                &org.slug,
+                                return_to.as_deref(),
+                                "error=checkout-failed",
+                                org_only,
+                            ),
                             &headers,
                         )
                     } else {
@@ -935,16 +1057,21 @@ pub(super) async fn choose_plan_action(
                     }
                 }
                 Err(_) => redirect(
-                    plan_error_url(&org.slug, "error=checkout-failed", org_only),
+                    plan_return_error_url(
+                        &org.slug,
+                        return_to.as_deref(),
+                        "error=checkout-failed",
+                        org_only,
+                    ),
                     &headers,
                 ),
             }
         }
         _ => {
-            let url = if org_only {
-                format!("/{}/onboarding/plan?flow=org", org.slug)
-            } else {
-                format!("/{}/onboarding/plan", org.slug)
+            let url = match return_to {
+                Some(target) => target,
+                None if org_only => format!("/{}/onboarding/plan?flow=org", org.slug),
+                None => format!("/{}/onboarding/plan", org.slug),
             };
             redirect(url, &headers)
         }
@@ -1045,6 +1172,8 @@ pub(super) async fn payg_card_finish_action(
         _ => "payg",
     };
     let org_only = is_org_only_flow(&identity, &query.flow);
+    let return_to = safe_plan_return_to(&org.slug, &form.return_to)
+        .or_else(|| safe_plan_return_to(&org.slug, &query.return_to));
     if waiting_activation {
         if let Err(error) =
             billing_connect::reserve_plan(&state, cookie.clone(), org.id, chosen_plan.to_owned())
@@ -1091,7 +1220,10 @@ pub(super) async fn payg_card_finish_action(
             "Card saved, but activating Pay as you go failed. Please try again.",
         );
     }
-    let location = next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await;
+    let location = match return_to {
+        Some(target) => target,
+        None => next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await,
+    };
     crate::security::with_response_cookie(
         private_card_json(
             StatusCode::OK,
@@ -1121,11 +1253,12 @@ pub(super) async fn plan_return(
             Err(response) => return response,
         };
     let org_only = is_org_only_flow(&identity, &query.flow);
+    let return_to = safe_plan_return_to(&org.slug, &query.return_to);
     if query.session_id.trim().is_empty() {
-        let url = if org_only {
-            format!("/{}/onboarding/plan?flow=org", org.slug)
-        } else {
-            format!("/{}/onboarding/plan", org.slug)
+        let url = match return_to {
+            Some(target) => target,
+            None if org_only => format!("/{}/onboarding/plan?flow=org", org.slug),
+            None => format!("/{}/onboarding/plan", org.slug),
         };
         return redirect(url, &headers);
     }
@@ -1133,11 +1266,19 @@ pub(super) async fn plan_return(
         .await
     {
         Ok(()) => {
-            let next = next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await;
+            let next = match return_to {
+                Some(target) => target,
+                None => next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await,
+            };
             redirect(next, &headers)
         }
         Err(_) => redirect(
-            plan_error_url(&org.slug, "error=reconcile-failed", org_only),
+            plan_return_error_url(
+                &org.slug,
+                return_to.as_deref(),
+                "error=reconcile-failed",
+                org_only,
+            ),
             &headers,
         ),
     }

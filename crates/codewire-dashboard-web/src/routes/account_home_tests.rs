@@ -103,6 +103,8 @@ fn card_on_file() -> GetBillingOverviewResponse {
     GetBillingOverviewResponse {
         billing_enabled: true,
         has_payment_method: true,
+        plan: "payg".into(),
+        status: "active".into(),
         credit_balance_nano_eur: 42_180_000_000,
         month_usage_nano_eur: 17_820_000_000,
         ..Default::default()
@@ -436,7 +438,7 @@ async fn the_overview_reads_every_organization_once_and_at_once() {
         "{html}"
     );
     assert!(html.contains("<code>curl -fsSL https://get.codewire.sh | sh</code>"));
-    assert!(html.contains("A card is on file."));
+    assert!(html.contains("Cloud plan active."));
     assert!(html.contains("Created in this organization."));
     assert_eq!(html.matches(r#"<li data-done="true">"#).count(), 2);
     // Its card: the balance, this month and the running count, and the chart.
@@ -587,7 +589,7 @@ fn the_checklist_markup_follows_each_step() {
     assert!(to_do.contains(r#"data-copy-command aria-label="Copy install command""#));
     assert!(to_do.contains("data-copy-prompt"));
     assert!(to_do.contains(
-        r#"<a class="cw-button cw-button--small" href="/example-org/billing/">Add a card</a>"#
+        r#"<a class="cw-button cw-button--small" href="/example-org/new/">Choose a plan</a>"#
     ));
     assert!(to_do.contains(r#"<a class="cw-button cw-button--small cw-button--outline" href="/example-org/new/">Create Machine</a>"#));
     assert!(to_do.contains("<p>From here, or with <code>cw create --cloud</code>.</p>"));
@@ -606,7 +608,7 @@ fn the_checklist_markup_follows_each_step() {
     );
     assert!(done.contains("<p>Signed in from the CLI.</p>"));
     assert!(!done.contains("data-copy-command"));
-    assert!(!done.contains("Add a card</a>"));
+    assert!(!done.contains("Choose a plan</a>"));
 
     let all = render(&AccountOverviewView {
         get_started: None,
@@ -618,7 +620,7 @@ fn the_checklist_markup_follows_each_step() {
     assert!(all.contains(r#"<h3 id="example-org-name">example-org</h3>"#));
 }
 
-/// A member cannot add the card: the step says who can, and offers no link.
+/// A member cannot choose a plan: the step says who can, and offers no link.
 #[test]
 fn a_member_is_told_who_adds_the_card() {
     let html = render(&AccountOverviewView {
@@ -627,10 +629,8 @@ fn a_member_is_told_who_adds_the_card() {
         shared_scale: false,
         scale: None,
     });
-    assert!(
-        html.contains("<p>An organization owner or admin adds a card on the Billing page.</p>")
-    );
-    assert!(!html.contains("Add a card</a>"));
+    assert!(html.contains("<p>An organization owner or admin chooses a plan on Billing.</p>"));
+    assert!(!html.contains("Choose a plan</a>"));
     assert!(!html.contains(r#"href="/example-org/billing/">Add a card"#));
 }
 
@@ -663,7 +663,7 @@ fn an_unmetered_organization_shows_unlimited() {
 /// zero credit completes it.
 #[tokio::test]
 async fn overview_onboarding_payment_step_counts_positive_credit_as_complete() {
-    // (a) No card + 0 credit -> payment step incomplete.
+    // (a) No plan + 0 credit -> plan step incomplete.
     let mut no_card_zero = two_organizations();
     no_card_zero.organizations.truncate(1);
     no_card_zero.organizations[0].overview = Some(GetBillingOverviewResponse {
@@ -682,54 +682,58 @@ async fn overview_onboarding_payment_step_counts_positive_credit_as_complete() {
     assert!(html.contains("0 of 3 done."), "{html}");
     assert!(
         html.contains(
-            r#"<a class="cw-button cw-button--small" href="/first-org/billing/">Add a card</a>"#
+            r#"<a class="cw-button cw-button--small" href="/first-org/new/">Choose a plan</a>"#
         ),
         "{html}"
     );
     assert!(!html.contains("Credit is on file."), "{html}");
-    assert!(!html.contains("A card is on file."), "{html}");
+    assert!(!html.contains("Cloud plan active."), "{html}");
 
-    // (b) No card + positive credit balance -> payment step complete via credit.
-    let mut no_card_credit = two_organizations();
-    no_card_credit.organizations.truncate(1);
-    no_card_credit.organizations[0].overview = Some(GetBillingOverviewResponse {
+    // (b) No plan + positive credit balance -> plan step still incomplete (#7762).
+    let mut no_plan_credit = two_organizations();
+    no_plan_credit.organizations.truncate(1);
+    no_plan_credit.organizations[0].overview = Some(GetBillingOverviewResponse {
         billing_enabled: true,
         has_payment_method: false,
         credit_balance_nano_eur: 25_000_000_000,
         ..Default::default()
     });
     let (status, _, html, _) = get(
-        no_card_credit,
+        no_plan_credit,
         "/dashboard/_fragments/overview?current=first-org",
         session(None),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(html.contains("1 of 3 done."), "{html}");
-    assert!(html.contains("<p>Credit is on file.</p>"), "{html}");
-    assert!(!html.contains("Add a card</a>"), "{html}");
-    assert!(!html.contains("A card is on file."), "{html}");
+    assert!(html.contains("0 of 3 done."), "{html}");
+    assert!(
+        html.contains(
+            r#"<a class="cw-button cw-button--small" href="/first-org/new/">Choose a plan</a>"#
+        ),
+        "{html}"
+    );
 
-    // (c) Saved card + 0 credit -> payment step complete via card.
-    let mut card_zero = two_organizations();
-    card_zero.organizations.truncate(1);
-    card_zero.organizations[0].overview = Some(GetBillingOverviewResponse {
+    // (c) Active plan + saved card -> plan step complete.
+    let mut active_plan = two_organizations();
+    active_plan.organizations.truncate(1);
+    active_plan.organizations[0].overview = Some(GetBillingOverviewResponse {
         billing_enabled: true,
         has_payment_method: true,
+        plan: "payg".into(),
+        status: "active".into(),
         credit_balance_nano_eur: 0,
         ..Default::default()
     });
     let (status, _, html, _) = get(
-        card_zero,
+        active_plan,
         "/dashboard/_fragments/overview?current=first-org",
         session(None),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("1 of 3 done."), "{html}");
-    assert!(html.contains("<p>A card is on file.</p>"), "{html}");
-    assert!(!html.contains("Add a card</a>"), "{html}");
-    assert!(!html.contains("Credit is on file."), "{html}");
+    assert!(html.contains("<p>Cloud plan active.</p>"), "{html}");
+    assert!(!html.contains("Choose a plan</a>"), "{html}");
 }
 
 /// The reviewed design fixtures show exactly what the template renders for
@@ -782,6 +786,7 @@ fn the_design_fixtures_are_what_the_home_renders() {
         &[OrganizationReads {
             billing: Some(BillingSummary {
                 has_card: false,
+                has_active_plan: false,
                 metered: true,
                 balance_nano_eur: 0,
                 month_nano_eur: 0,
@@ -805,6 +810,7 @@ fn the_design_fixtures_are_what_the_home_renders() {
             OrganizationReads {
                 billing: Some(BillingSummary {
                     has_card: true,
+                    has_active_plan: true,
                     metered: true,
                     balance_nano_eur: 42_180_000_000,
                     month_nano_eur: 17_820_000_000,
@@ -821,6 +827,7 @@ fn the_design_fixtures_are_what_the_home_renders() {
             OrganizationReads {
                 billing: Some(BillingSummary {
                     has_card: true,
+                    has_active_plan: true,
                     metered: true,
                     balance_nano_eur: 118_400_000_000,
                     month_nano_eur: 3_100_000_000,
@@ -845,6 +852,7 @@ fn the_design_fixtures_are_what_the_home_renders() {
         &[OrganizationReads {
             billing: Some(BillingSummary {
                 has_card: false,
+                has_active_plan: true,
                 metered: false,
                 balance_nano_eur: 0,
                 month_nano_eur: 4_200_000,

@@ -4264,6 +4264,14 @@ credentials: {profile: user/work}
             .create(&CreateEnvironmentBody::default())
             .await
             .expect("with enforcement off, no credit refuses nothing");
+        // Activate a PAYG plan so plan gating passes and zero-credit enforcement is exercised (#7762).
+        sqlx::query(
+            "UPDATE organizations SET billing_plan = 'payg', billing_status = 'active' WHERE id = $1",
+        )
+        .bind(&fixture.org_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
         fixture.credit_enforcement = CreditEnforcement::On;
         let error = fixture
             .create(&CreateEnvironmentBody::default())

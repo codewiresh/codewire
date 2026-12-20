@@ -81,7 +81,8 @@ impl AutomationRunFailure {
 impl From<AppError> for AutomationRunFailure {
     fn from(error: AppError) -> Self {
         match error {
-            AppError::Coded { code, detail, .. } => Self::new(code, detail),
+            AppError::Coded { code, detail, .. }
+            | AppError::CodedWithMetadata { code, detail, .. } => Self::new(code, detail),
             AppError::Forbidden => Self::new("forbidden", "action is forbidden"),
             AppError::NotFound(detail) => Self::new("not_found", detail),
             AppError::Precondition(detail) => Self::new("precondition_failed", detail),

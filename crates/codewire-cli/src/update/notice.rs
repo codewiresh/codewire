@@ -40,7 +40,10 @@ pub(crate) fn report(
     json: bool,
 ) -> anyhow::Result<()> {
     finish(start(command, matches, json), &result);
-    crate::activation_refusal::report(crate::credit_refusal::report(result, json), json)
+    crate::plan_refusal::report(
+        crate::activation_refusal::report(crate::credit_refusal::report(result, json), json),
+        json,
+    )
 }
 
 /// Starts the check for the command `matches` selected from `command`, or

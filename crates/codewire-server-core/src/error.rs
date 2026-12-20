@@ -101,6 +101,16 @@ pub enum AppError {
         detail: Cow<'static, str>,
     },
 
+    /// Coded error carrying structured `google.rpc.ErrorInfo.metadata` entries
+    /// alongside status, code, and detail.
+    #[error("{detail}")]
+    CodedWithMetadata {
+        status: axum::http::StatusCode,
+        code: &'static str,
+        detail: Cow<'static, str>,
+        metadata: std::collections::BTreeMap<String, String>,
+    },
+
     /// Anything we didn't classify above. The original error is logged at
     /// `error` level; the response detail says "internal error" without
     /// leaking internals.
@@ -129,7 +139,7 @@ impl AppError {
             AppError::Upstream(_) => StatusCode::BAD_GATEWAY,
             AppError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::InternalMsg(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            AppError::Coded { status, .. } => *status,
+            AppError::Coded { status, .. } | AppError::CodedWithMetadata { status, .. } => *status,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -155,12 +165,14 @@ impl AppError {
             AppError::Upstream(_) => Cow::Borrowed("Bad Gateway"),
             AppError::ServiceUnavailable(_) => Cow::Borrowed("Service Unavailable"),
             AppError::InternalMsg(_) => Cow::Borrowed("Internal Server Error"),
-            AppError::Coded { status, .. } => Cow::Owned(
-                status
-                    .canonical_reason()
-                    .unwrap_or("Internal Server Error")
-                    .to_string(),
-            ),
+            AppError::Coded { status, .. } | AppError::CodedWithMetadata { status, .. } => {
+                Cow::Owned(
+                    status
+                        .canonical_reason()
+                        .unwrap_or("Internal Server Error")
+                        .to_string(),
+                )
+            }
             AppError::Internal(_) => Cow::Borrowed("Internal Server Error"),
         }
     }
@@ -175,7 +187,9 @@ impl AppError {
             | AppError::ServiceUnavailable(m)
             | AppError::InternalMsg(m) => m.clone(),
             AppError::Validation { .. } => Cow::Borrowed("validation failed"),
-            AppError::Coded { detail, .. } => detail.clone(),
+            AppError::Coded { detail, .. } | AppError::CodedWithMetadata { detail, .. } => {
+                detail.clone()
+            }
             // Same literals the Go auth middlewares pass to
             // writeMiddlewareError.
             AppError::Unauthorized => Cow::Borrowed("unauthorized"),
@@ -195,7 +209,11 @@ impl AppError {
             // `omitempty` — lets handlers raise a bare status+detail
             // error (e.g. huma's `Error403Forbidden(msg)`) via `Coded`
             // with `code: ""` without emitting a `"code":""` field.
-            AppError::Coded { code, .. } if !code.is_empty() => Some(Cow::Borrowed(code)),
+            AppError::Coded { code, .. } | AppError::CodedWithMetadata { code, .. }
+                if !code.is_empty() =>
+            {
+                Some(Cow::Borrowed(code))
+            }
             _ => None,
         }
     }
@@ -207,7 +225,9 @@ impl AppError {
             AppError::Forbidden => Some(Cow::Borrowed(
                 "Only org owners/admins can perform this action",
             )),
-            AppError::Coded { code, .. } => hint_for_code(code).map(Cow::Borrowed),
+            AppError::Coded { code, .. } | AppError::CodedWithMetadata { code, .. } => {
+                hint_for_code(code).map(Cow::Borrowed)
+            }
             _ => None,
         }
     }
@@ -215,6 +235,13 @@ impl AppError {
     pub(crate) fn errors(&self) -> Option<Vec<ValidationIssue>> {
         match self {
             AppError::Validation { errors } => Some(errors.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn metadata(&self) -> Option<&std::collections::BTreeMap<String, String>> {
+        match self {
+            AppError::CodedWithMetadata { metadata, .. } if !metadata.is_empty() => Some(metadata),
             _ => None,
         }
     }

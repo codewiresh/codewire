@@ -11,14 +11,23 @@ use crate::runtime::RuntimeBackend;
 
 fn coded_code(err: &AppError) -> Option<&str> {
     match err {
-        AppError::Coded { code, .. } => Some(code),
+        AppError::Coded { code, .. } | AppError::CodedWithMetadata { code, .. } => Some(code),
         _ => None,
     }
 }
 
 fn coded_detail(err: &AppError) -> Option<&str> {
     match err {
-        AppError::Coded { detail, .. } => Some(detail.as_ref()),
+        AppError::Coded { detail, .. } | AppError::CodedWithMetadata { detail, .. } => {
+            Some(detail.as_ref())
+        }
+        _ => None,
+    }
+}
+
+fn coded_metadata<'a>(err: &'a AppError, key: &str) -> Option<&'a str> {
+    match err {
+        AppError::CodedWithMetadata { metadata, .. } => metadata.get(key).map(String::as_str),
         _ => None,
     }
 }
@@ -365,8 +374,9 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
         "canceled subscription with $0 credit must return plan_required before credit_exhausted",
     );
     assert_eq!(coded_code(&err), Some("plan_required"));
+    assert_eq!(coded_metadata(&err, "plan_state"), Some("inactive"));
     let detail = coded_detail(&err).unwrap_or_default();
-    assert!(detail.contains("/onboarding/plan"), "{detail}");
+    assert!(detail.contains("/new/"), "{detail}");
     assert!(detail.contains("cw create --local"), "{detail}");
 
     let err = admission::check_plan_vm_size_in(
@@ -382,6 +392,112 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
     .expect_err("canceled subscription refuses cloud resize");
     assert_eq!(coded_code(&err), Some("plan_required"));
     tx.rollback().await.unwrap();
+
+    // Missing plan (`org_subscriptions` deleted, `billing_plan = 'none'`) refuses
+    // Cloud creates and resizes with plan_required (plan_state=none) both at $0 and $20 credit,
+    // while RuntimeBackend::Host stays ungated.
+    sqlx::query("DELETE FROM org_subscriptions WHERE org_id = $1")
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE organizations SET billing_plan = 'none', billing_status = 'none' WHERE id = $1",
+    )
+    .bind(org_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let err = admission::check_quota_in(
+        &mut tx,
+        org_id,
+        req(
+            2_000,
+            4_096,
+            RuntimeBackend::Kubernetes,
+            CreditEnforcement::On,
+        ),
+    )
+    .await
+    .expect_err("missing plan with $0 credit must return plan_required before credit_exhausted");
+    assert_eq!(coded_code(&err), Some("plan_required"));
+    assert_eq!(coded_metadata(&err, "plan_state"), Some("none"));
+
+    admission::check_plan_in(
+        &mut tx,
+        org_id,
+        OrgEnvironmentUsage::default(),
+        &req(2_000, 4_096, RuntimeBackend::Host, CreditEnforcement::On),
+    )
+    .await
+    .expect("BYOM Host runtime bypasses Cloud plan gating");
+    tx.rollback().await.unwrap();
+
+    // Even with $20 prepaid credit (granted through the append-only ledger),
+    // missing plan is still refused with plan_required.
+    sqlx::query(
+        r#"INSERT INTO billing_credit_ledger
+               (organization_id, entry_kind, amount_nano_eur, idempotency_key, actor_user_id, reason)
+           VALUES ($1, 'adjustment', 20000000000, $2, 'test', 'plan-gate test credit')"#,
+    )
+    .bind(org_id)
+    .bind(format!("{org_id}-plan-gate-credit-add"))
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let err = admission::check_quota_in(
+        &mut tx,
+        org_id,
+        req(
+            2_000,
+            4_096,
+            RuntimeBackend::Kubernetes,
+            CreditEnforcement::On,
+        ),
+    )
+    .await
+    .expect_err("missing plan with $20 credit must still return plan_required");
+    assert_eq!(coded_code(&err), Some("plan_required"));
+    assert_eq!(coded_metadata(&err, "plan_state"), Some("none"));
+    tx.rollback().await.unwrap();
+    sqlx::query(
+        r#"INSERT INTO billing_credit_ledger
+               (organization_id, entry_kind, amount_nano_eur, idempotency_key, actor_user_id, reason)
+           VALUES ($1, 'adjustment', -20000000000, $2, 'test', 'plan-gate test credit reset')"#,
+    )
+    .bind(org_id)
+    .bind(format!("{org_id}-plan-gate-credit-reset"))
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // billing_exempt = true bypasses plan_required and credit_exhausted.
+    sqlx::query("UPDATE organizations SET billing_exempt = true WHERE id = $1")
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    admission::check_quota_in(
+        &mut tx,
+        org_id,
+        req(
+            2_000,
+            4_096,
+            RuntimeBackend::Kubernetes,
+            CreditEnforcement::On,
+        ),
+    )
+    .await
+    .expect("billing_exempt organization bypasses plan and credit gating");
+    tx.rollback().await.unwrap();
+    sqlx::query("UPDATE organizations SET billing_exempt = false WHERE id = $1")
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .unwrap();
 
     // Unlimited rate card bypasses plan_required and plan caps.
     sqlx::query("UPDATE organizations SET rate_card = 'unlimited' WHERE id = $1")

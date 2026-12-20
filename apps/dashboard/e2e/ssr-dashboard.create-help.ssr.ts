@@ -159,6 +159,78 @@ test("locked Create Sandbox renders only the lock icon and explanation with zero
   expect(errors).toEqual([]);
 });
 
+test("create sandbox plan gate renders inline 4-card picker for owners/admins with PAYG dialog and zero skip controls", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+
+  const errors: string[] = [];
+  page.on("pageerror", (err) => errors.push(err.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+  page.on("response", (response) => {
+    if (response.status() >= 400) {
+      errors.push(`${response.status()} ${new URL(response.url()).pathname}`);
+    }
+  });
+
+  await page.goto(`${origin}/reference/fixtures/create-sandbox-plan-gate.html`);
+
+  const card = page.locator("#environment-create-card");
+  await expect(card).toBeVisible();
+  await expect(card).toHaveAttribute("data-plan-gate", "none");
+  await expect(card.getByRole("heading", { level: 2, name: "Choose a plan", exact: true })).toBeVisible();
+  await expect(card.locator(".cw-onboarding-plan")).toHaveCount(4);
+  await expect(card.getByRole("button", { name: /skip/i })).toHaveCount(0);
+  await expect(card.getByRole("link", { name: /Create on an enrolled host/ })).toBeVisible();
+
+  const viewport = page.viewportSize()!;
+  const cardBox = (await card.boundingBox())!;
+  expect(cardBox.x).toBeGreaterThanOrEqual(0);
+  expect(cardBox.x + cardBox.width).toBeLessThanOrEqual(viewport.width + 1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+  // Clicking Choose PAYG opens the in-page Stripe card dialog without any Skip button.
+  await card.getByRole("button", { name: "Choose PAYG", exact: true }).click();
+  const dialog = page.locator("#payg-card-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", { name: /skip/i })).toHaveCount(0);
+  await expect(dialog.locator("[data-card-submit]")).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(dialog).toBeHidden();
+
+  expect(errors).toEqual([]);
+});
+
+test("create sandbox plan gate renders read-only lock notice for non-admin members with zero Stripe controls", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+
+  const errors: string[] = [];
+  page.on("pageerror", (err) => errors.push(err.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+
+  await page.goto(`${origin}/reference/fixtures/create-sandbox-plan-gate-member.html`);
+
+  const card = page.locator("#environment-create-card");
+  await expect(card).toBeVisible();
+  await expect(card).toHaveAttribute("data-plan-gate", "none");
+  const locked = card.locator(".cw-create-locked");
+  await expect(locked).toBeVisible();
+  await expect(locked.getByRole("heading", { level: 3, name: "Plan required for cloud sandboxes", exact: true })).toBeVisible();
+  await expect(locked.locator(".cw-create-locked-copy")).toContainText("Ask an organization owner or admin to choose a plan on Billing");
+  await expect(card.locator("form, [data-environment-form], [data-card-setup], input, select, textarea, button")).toHaveCount(0);
+
+  const viewport = page.viewportSize()!;
+  const cardBox = (await card.boundingBox())!;
+  expect(cardBox.x).toBeGreaterThanOrEqual(0);
+  expect(cardBox.x + cardBox.width).toBeLessThanOrEqual(viewport.width + 1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
 test("workspace image choices open as a listbox, filter, and pick by keyboard or pointer", { tag: "@mobile" }, async ({ page }) => {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");

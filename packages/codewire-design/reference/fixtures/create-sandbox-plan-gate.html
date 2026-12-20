@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="../../theme.js"></script>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Create Sandbox fixture, plan gate (owner/admin)</title>
+    <link rel="stylesheet" href="../../styles.css">
+    <link rel="stylesheet" href="../../components.css">
+    <link rel="stylesheet" href="../../routes/dashboard.css">
+    <link rel="stylesheet" href="../../routes/environments.css">
+    <link rel="stylesheet" href="../../routes/billing-admin.css">
+    <script src="../../dashboard.js" defer></script>
+    <script src="../../environments.js" defer></script>
+    <script src="../../sandbox-settings.js" defer></script>
+    <script src="../../billing-cards.js" defer></script>
+  </head>
+  <body class="cw-body" data-dashboard-app data-drawer-open>
+    <main>
+      <a href="index.html" class="cw-muted">← Fixtures</a>
+      <h1>Inventory beneath the sheet</h1>
+      <a href="create-sandbox-plan-gate.html" class="cw-button" data-drawer-trigger>Create Machine</a>
+    </main>
+    <div class="cw-drawer-layer" data-drawer data-create-url="/reference/fixtures/create-sandbox-plan-gate.html" data-close-url="/reference/fixtures/index.html" data-open="true">
+      <div class="cw-drawer-backdrop" data-drawer-close></div>
+      <section id="environment-create-card" class="cw-drawer cw-drawer--centered cw-environment-create cw-sandbox-settings" role="dialog" aria-modal="true" aria-labelledby="environment-create-title" tabindex="-1" data-drawer-panel data-plan-gate="none">
+        <header class="cw-drawer-header">
+          <div class="cw-create-title-row">
+            <h2 id="environment-create-title" tabindex="-1">Choose a plan</h2>
+            <a class="cw-icon-button" href="index.html" data-drawer-close aria-label="Close Choose a plan"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></a>
+          </div>
+        </header>
+        <div class="cw-drawer-body">
+          <div class="cw-create-plan-gate">
+            <p class="cw-create-plan-gate-subtitle">Choose a plan to create cloud sandboxes in <strong>Acme</strong>. Your $20.00 of free compute applies automatically ($0 charged today on Pay as you go). Local VMs stay free forever.</p>
+            <div class="cw-onboarding-plans">
+              <article class="cw-onboarding-plan">
+                <div class="cw-onboarding-plan-body">
+                  <div class="cw-onboarding-plan-head">
+                    <h3 class="cw-onboarding-plan-name">Pro</h3>
+                    <div class="cw-onboarding-plan-price"><span class="cw-onboarding-plan-amount">$40</span><span class="cw-onboarding-plan-unit">/ month</span></div>
+                  </div>
+                  <ul class="cw-onboarding-plan-meta">
+                    <li><strong>$100/mo compute</strong></li>
+                    <li>Up to 50 sandboxes</li>
+                    <li>8 vCPU, 16 GB RAM</li>
+                    <li>Up to 5 teammates</li>
+                  </ul>
+                </div>
+                <form class="cw-onboarding-plan-action" method="post" action="#choose-pro">
+                  <input type="hidden" name="plan" value="pro">
+                  <input type="hidden" name="return_to" value="/acme/new/">
+                  <button class="cw-button cw-button--outline cw-button--pill" type="submit">Choose Pro</button>
+                </form>
+              </article>
+              <article class="cw-onboarding-plan cw-onboarding-plan--featured">
+                <div class="cw-onboarding-plan-body">
+                  <div class="cw-onboarding-plan-head">
+                    <h3 class="cw-onboarding-plan-name">Max</h3>
+                    <div class="cw-onboarding-plan-price"><span class="cw-onboarding-plan-amount">$100</span><span class="cw-onboarding-plan-unit">/ month</span></div>
+                    <span class="cw-badge" data-tone="success">Recommended</span>
+                  </div>
+                  <ul class="cw-onboarding-plan-meta">
+                    <li><strong>$250/mo compute</strong></li>
+                    <li>Unlimited sandboxes</li>
+                    <li>16 vCPU, 32 GB RAM</li>
+                    <li>Unlimited teammates</li>
+                  </ul>
+                </div>
+                <form class="cw-onboarding-plan-action" method="post" action="#choose-max">
+                  <input type="hidden" name="plan" value="max">
+                  <input type="hidden" name="return_to" value="/acme/new/">
+                  <button class="cw-button cw-button--success cw-button--pill" type="submit">Choose Max</button>
+                </form>
+              </article>
+              <article class="cw-onboarding-plan">
+                <div class="cw-onboarding-plan-body">
+                  <div class="cw-onboarding-plan-head">
+                    <h3 class="cw-onboarding-plan-name">Ultra</h3>
+                    <div class="cw-onboarding-plan-price"><span class="cw-onboarding-plan-amount">$500</span><span class="cw-onboarding-plan-unit">/ month</span></div>
+                  </div>
+                  <ul class="cw-onboarding-plan-meta">
+                    <li><strong>$1,250/mo compute</strong></li>
+                    <li>Unlimited sandboxes</li>
+                    <li>16 vCPU, 32 GB RAM</li>
+                    <li>Unlimited teammates</li>
+                  </ul>
+                </div>
+                <form class="cw-onboarding-plan-action" method="post" action="#choose-ultra">
+                  <input type="hidden" name="plan" value="ultra">
+                  <input type="hidden" name="return_to" value="/acme/new/">
+                  <button class="cw-button cw-button--outline cw-button--pill" type="submit">Choose Ultra</button>
+                </form>
+              </article>
+              <article class="cw-onboarding-plan">
+                <div class="cw-onboarding-plan-body">
+                  <div class="cw-onboarding-plan-head">
+                    <h3 class="cw-onboarding-plan-name">Pay as you go</h3>
+                    <div class="cw-onboarding-plan-price"><span class="cw-onboarding-plan-amount">$0</span><span class="cw-onboarding-plan-unit">/ month</span></div>
+                  </div>
+                  <ul class="cw-onboarding-plan-meta">
+                    <li><strong>Pay per second</strong></li>
+                    <li>Up to 10 sandboxes</li>
+                    <li>No monthly fee</li>
+                    <li>$20.00 free credit ready</li>
+                  </ul>
+                </div>
+                <div class="cw-onboarding-plan-action">
+                  <button class="cw-button cw-button--outline cw-button--pill" type="button" data-dialog-open="payg-card-dialog" data-card-plan="payg" data-card-title="Add a card for Pay as you go" data-card-subtitle="You already have $20.00 of free compute ($0 charged today). Add a card with $20 automatic top-up for when your credit runs out." data-card-show-top-up="true">Choose PAYG</button>
+                </div>
+              </article>
+            </div>
+            <div class="cw-create-plan-gate-footer">
+              <p class="cw-onboarding-enterprise">Need higher concurrency, self-hosted support, or SSO? <a href="mailto:hello@codewire.sh">Contact us</a></p>
+              <p class="cw-create-plan-gate-local">Local sandboxes stay free: <code>cw create --local</code></p>
+              <p class="cw-create-plan-gate-host">Running on your own hardware? <a href="create-sandbox.html">Create on an enrolled host →</a></p>
+            </div>
+          </div>
+        </div>
+      </section>
+      <dialog class="cw-dialog" id="payg-card-dialog" data-dialog aria-labelledby="payg-card-title">
+        <form class="cw-card-form" method="dialog" data-card-form data-card-dialog>
+          <input type="hidden" name="plan" value="payg" data-card-plan-input>
+          <header class="cw-dialog-header">
+            <h2 id="payg-card-title" data-card-dialog-title>Add a card for Pay as you go</h2>
+            <p class="cw-muted" data-card-dialog-subtitle>You already have $20.00 of free compute ($0 charged today). Add a card with $20 automatic top-up for when your credit runs out.</p>
+          </header>
+          <div class="cw-dialog-body">
+            <p class="cw-alert cw-alert--warning" role="alert" data-card-declined hidden></p>
+            <div class="cw-card-element" data-card-element></div>
+            <p class="cw-field-error" role="alert" data-card-error hidden></p>
+            <div class="cw-top-up-line" data-card-top-up-row>
+              <input class="cw-switch" type="checkbox" role="switch" id="payg-top-up" name="top_up" value="true" data-card-top-up checked>
+              <label class="cw-label" for="payg-top-up">Automatic top-up ($20)</label>
+              <input type="hidden" name="top_up_amount" value="20" data-card-top-up-amount>
+            </div>
+            <p class="cw-muted" role="status" data-card-status hidden></p>
+          </div>
+          <footer class="cw-dialog-actions">
+            <button class="cw-button cw-button--outline" type="button" data-dialog-close data-card-cancel>Cancel</button>
+            <button class="cw-button" type="submit" data-card-submit>Save card &amp; continue</button>
+          </footer>
+        </form>
+      </dialog>
+      <div hidden data-card-setup data-card-waiting="false" data-card-stripe="" data-card-key="pk_test_fixture" data-card-begin="#payg-begin" data-card-finish="#payg-finish" data-card-return-to="/acme/new/"><input type="hidden" name="_csrf" value="fixture-csrf"></div>
+    </div>
+  </body>
+</html>

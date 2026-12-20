@@ -15,7 +15,13 @@
   // the page's Referer carries only its origin.
   const returned = new URLSearchParams(window.location.search);
   const cardReturn = returned.get("card_return") === "1" && returned.has("redirect_status");
-  if (cardReturn) window.history.replaceState(null, "", window.location.pathname);
+  if (cardReturn) {
+    const cleaned = new URL(window.location.href);
+    ["card_return", "redirect_status", "setup_intent", "setup_intent_client_secret", "plan"].forEach((k) => {
+      cleaned.searchParams.delete(k);
+    });
+    window.history.replaceState(null, "", `${cleaned.pathname}${cleaned.search}`);
+  }
 
   // Client-side Umami billing funnel completion events (in the browser session,
   // complementing server-side `stripe-invoice-paid` revenue attribution).
@@ -43,9 +49,11 @@
     trackBillingEvent("billing-plan-switched");
   }
 
-  const setup = document.querySelector("[data-card-setup]");
-  if (!(setup instanceof HTMLElement)) return;
-  const csrf = () => setup.querySelector('[name="_csrf"]')?.value || "";
+  const getSetup = () => {
+    const el = document.querySelector("[data-card-setup]");
+    return el instanceof HTMLElement ? el : null;
+  };
+  const csrf = () => getSetup()?.querySelector('[name="_csrf"]')?.value || "";
   const t = (key, fallback) => (typeof window.cwT === "function" ? window.cwT(key) : fallback);
   const UNAVAILABLE = t("paymentUnavailable", "The billing service is temporarily unavailable. Try again in a moment.");
   const TIMEOUT = t("paymentTimeout", "Payment is taking longer than expected. Refresh the page to check your balance before trying again.");
@@ -221,7 +229,7 @@
     stripeLoading ||= new Promise((resolve, reject) => {
       if (typeof window.Stripe === "function") return resolve();
       const script = document.createElement("script");
-      script.src = setup.dataset.cardStripe || "";
+      script.src = getSetup()?.dataset.cardStripe || "";
       script.addEventListener("load", () => (typeof window.Stripe === "function" ? resolve() : reject()));
       script.addEventListener("error", () => reject());
       document.head.append(script);
@@ -239,7 +247,8 @@
     form.mounting ||= (async () => {
       if (!form.saving) say(form, "Loading the card form…");
       await loadStripe();
-      if (!setup.dataset.cardKey) throw new Error(OFF);
+      const setup = getSetup();
+      if (!setup?.dataset.cardKey) throw new Error(OFF);
       form.stripe = window.Stripe(setup.dataset.cardKey);
       form.elements = form.stripe.elements({
         mode: "setup", currency: "usd", paymentMethodTypes: ["card"], appearance: appearance(),
@@ -279,10 +288,11 @@
   };
 
   // Where Stripe sends the page back when the bank's check needs a full
-  // redirect: Billing or onboarding Step 2, which finishes the SetupIntent
-  // Stripe names there (preserving any selected onboarding plan).
+  // redirect: Billing, onboarding Step 2, or plan-gated Create Sandbox
+  // (preserving any selected plan, snapshot, or creation_draft).
   const returnUrl = (form) => {
-    const url = new URL(window.location.pathname, window.location.origin);
+    const url = new URL(window.location.href);
+    url.hash = "";
     url.searchParams.set("card_return", "1");
     const plan = form?.region?.querySelector("[data-card-plan-input]")?.value || "";
     if (plan === "pro" || plan === "max" || plan === "ultra" || plan === "payg") {
@@ -324,6 +334,8 @@
           return;
         }
         say(form, isCreditPurchase ? t("paymentSubmitting", "Submitting payment…") : "Saving your card with Stripe…");
+        const setup = getSetup();
+        if (!setup?.dataset.cardBegin) throw new Error(OFF);
         const begun = await post(setup.dataset.cardBegin, choices(form));
         if (typeof begun.client_secret !== "string") throw new Error(UNAVAILABLE);
         // A modal dialog sits in the browser's top layer, above anything
@@ -365,8 +377,11 @@
           }, 1500)
         : 0;
       const planInput = form.region.querySelector("[data-card-plan-input]");
+      const setup = getSetup();
+      if (!setup?.dataset.cardFinish) throw new Error(OFF);
       const finishFields = { setup_intent: form.confirmed };
       if (planInput && planInput.value) finishFields.plan = planInput.value;
+      if (setup.dataset.cardReturnTo) finishFields.return_to = setup.dataset.cardReturnTo;
       let answer;
       try {
         answer = await post(setup.dataset.cardFinish, finishFields);
@@ -403,7 +418,7 @@
       if (planInput && window.umami && typeof window.umami.track === "function") {
         window.umami.track("onboarding-plan-card-saved", {
           plan: planInput.value || "payg",
-          waiting: setup.dataset.cardWaiting === "true",
+          waiting: getSetup()?.dataset.cardWaiting === "true",
         });
       }
       navigating = true;
@@ -465,12 +480,16 @@
       if (action instanceof HTMLButtonElement) action.click();
     }
 
-    // Dynamic plan metadata for unified onboarding card modal (Pro / Max / PAYG).
+    // Dynamic plan metadata for unified onboarding/create/billing card modal (Pro / Max / PAYG).
     const trigger = event.target instanceof Element ? event.target.closest("[data-card-plan]") : null;
     if (trigger instanceof HTMLElement) {
       const targetId = trigger.getAttribute("data-dialog-open");
       const dialog = targetId ? document.getElementById(targetId) : null;
       if (dialog) {
+        const parentDialog = trigger.closest("dialog");
+        if (parentDialog && parentDialog !== dialog && parentDialog.open) {
+          parentDialog.close();
+        }
         const planInput = dialog.querySelector("[data-card-plan-input]");
         const titleEl = dialog.querySelector("[data-card-dialog-title]");
         const subtitleEl = dialog.querySelector("[data-card-dialog-subtitle]");
@@ -481,29 +500,38 @@
         if (topUpRow instanceof HTMLElement) {
           topUpRow.hidden = trigger.dataset.cardShowTopUp === "false";
         }
+        const dialogForm = dialog.querySelector("form[data-card-dialog]");
+        if (dialogForm) bindDialogForm(dialogForm);
       }
     }
   });
 
-  // The Add card dialog mounts Stripe's form when it opens.
-  const dialogForm = document.querySelector("form[data-card-dialog]");
-  if (dialogForm) {
+  // The Add card dialog mounts Stripe's form when it opens; bind both SSR and
+  // fragment-injected dialogs at most once.
+  const boundDialogs = new WeakSet();
+  const bindDialogForm = (dialogForm) => {
+    if (boundDialogs.has(dialogForm)) return;
+    boundDialogs.add(dialogForm);
     const form = formOf(dialogForm);
     syncDialog(form);
     const dialog = dialogForm.closest("dialog");
-    new MutationObserver(() => { if (dialog?.open) mount(form).catch(() => {}); })
-      .observe(dialog, { attributes: true, attributeFilter: ["open"] });
+    if (dialog) {
+      new MutationObserver(() => { if (dialog.open) mount(form).catch(() => {}); })
+        .observe(dialog, { attributes: true, attributeFilter: ["open"] });
+    }
     dialogForm.addEventListener("change", () => syncDialog(form));
     dialogForm.addEventListener("submit", (event) => {
       event.preventDefault();
       if (form.done) window.location.assign(form.done);
       else save(form);
     });
-  }
+  };
+  document.querySelectorAll("form[data-card-dialog]").forEach(bindDialogForm);
 
   // Finishing the returned SetupIntent: billing applies only the choices it
   // stored at Begin, and only once.
   if (cardReturn) {
+    const setup = getSetup();
     const intent = returned.get("setup_intent") || "";
     const plan = returned.get("plan") || "";
     const returnBanner = document.querySelector("[data-card-return-status]");
@@ -514,13 +542,14 @@
       if (returnBannerText) returnBannerText.textContent = text || "";
       else returnBanner.textContent = text || "";
     };
-    if (returned.get("redirect_status") === "succeeded" && /^seti_[A-Za-z0-9]{1,64}$/.test(intent)) {
+    if (setup?.dataset.cardFinish && returned.get("redirect_status") === "succeeded" && /^seti_[A-Za-z0-9]{1,64}$/.test(intent)) {
       showReturnStatus(t("paymentWaiting", "Waiting for payment confirmation…"));
       const stageTimer = window.setTimeout(() => {
         showReturnStatus(t("paymentUpdatingBalance", "Updating your balance…"));
       }, 1500);
       const finishFields = { setup_intent: intent };
       if (plan === "pro" || plan === "max" || plan === "ultra" || plan === "payg") finishFields.plan = plan;
+      if (setup.dataset.cardReturnTo) finishFields.return_to = setup.dataset.cardReturnTo;
       post(setup.dataset.cardFinish, finishFields)
         .then((answer) => {
           window.clearTimeout(stageTimer);
@@ -532,7 +561,7 @@
           window.clearTimeout(stageTimer);
           window.location.assign(`${window.location.pathname}?error=card-unfinished`);
         });
-    } else {
+    } else if (setup) {
       window.location.assign(`${window.location.pathname}?error=card-not-confirmed`);
     }
   }

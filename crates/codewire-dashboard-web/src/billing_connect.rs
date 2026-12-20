@@ -456,6 +456,7 @@ pub(crate) fn sandbox_start_from_overview(
     SandboxStartView {
         hourly: (metered && hourly > 0).then(|| euro_text(hourly)),
         has_card: overview.has_payment_method || overview.credit_balance_nano_eur > 0,
+        has_active_plan: overview_has_active_plan(overview),
         metered,
         cloud_activation_pending: overview.cloud_activation_pending,
         pending_plan: pending_plan_display(&overview.pending_plan).map(str::to_owned),
@@ -476,6 +477,8 @@ pub(crate) fn pending_plan_display(plan: &str) -> Option<&'static str> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BillingSummary {
     pub(crate) has_card: bool,
+    /// The organization has an active Cloud plan (or is unmetered / billing-disabled).
+    pub(crate) has_active_plan: bool,
     /// The organization pays for cloud use: billing on and not unmetered.
     pub(crate) metered: bool,
     pub(crate) balance_nano_eur: i64,
@@ -505,6 +508,7 @@ pub(crate) async fn account_home_overview(
         .into_owned();
     Ok(BillingSummary {
         has_card: overview.has_payment_method,
+        has_active_plan: overview_has_active_plan(&overview),
         metered: overview.billing_enabled && !overview.unmetered,
         balance_nano_eur: overview.credit_balance_nano_eur,
         month_nano_eur: overview.month_usage_nano_eur,
@@ -1272,6 +1276,88 @@ fn card_save_charges_immediately(overview: &GetBillingOverviewResponse) -> bool 
     true
 }
 
+/// Whether `overview` requires selecting or reactivating a plan before
+/// creating Cloud Sandboxes (`Some("none")` or `Some("inactive")`), or
+/// `None` when Cloud Sandboxes are plan-eligible (or gated by activation).
+pub(crate) fn overview_plan_gate_state(
+    overview: &GetBillingOverviewResponse,
+) -> Option<&'static str> {
+    if !overview.billing_enabled || overview.unmetered || overview.cloud_activation_pending {
+        return None;
+    }
+    if overview_has_active_plan(overview) {
+        return None;
+    }
+    let status = overview.status.trim().to_ascii_lowercase();
+    if matches!(
+        status.as_str(),
+        "canceled" | "unpaid" | "incomplete" | "incomplete_expired" | "paused"
+    ) {
+        Some("inactive")
+    } else {
+        Some("none")
+    }
+}
+
+/// Loads inline plan-gate facts for Create Sandbox (`/{slug}/new/` and
+/// `_fragments/create-options`). Returns `None` when the organization is
+/// eligible for Cloud compute or billing is unreachable (backend admission
+/// remains authoritative on create).
+pub(crate) async fn create_plan_gate(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    can_admin: bool,
+    return_to: String,
+) -> Option<crate::view::PlanGateView> {
+    let billing = client(state, cookie);
+    let overview = match tokio::time::timeout(
+        START_TIMEOUT,
+        billing.get_billing_overview(GetBillingOverviewRequest {
+            org_id: org_id.to_owned(),
+            ..Default::default()
+        }),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response.into_owned(),
+        _ => return None,
+    };
+    let gate_state = overview_plan_gate_state(&overview)?;
+    let credit_balance = signup_credit_text(overview.credit_balance_nano_eur);
+    let signup_credit = if !overview.has_payment_method && overview.credit_balance_nano_eur <= 0 {
+        let amount = signup_credit_nano_eur(state).await;
+        signup_credit_text(amount)
+    } else {
+        None
+    };
+    let stripe_publishable_key = if can_admin && !overview.has_payment_method {
+        match tokio::time::timeout(
+            START_TIMEOUT,
+            billing.list_payment_methods(ListPaymentMethodsRequest {
+                org_id: org_id.to_owned(),
+                ..Default::default()
+            }),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response.into_owned().publishable_key,
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    Some(crate::view::PlanGateView {
+        state: gate_state.to_owned(),
+        credit_balance,
+        signup_credit,
+        has_payment_method: overview.has_payment_method,
+        stripe_publishable_key,
+        return_to,
+        error: String::new(),
+    })
+}
+
 /// Whether `overview` shows the organization has already satisfied onboarding
 /// Step 2 (either billing is disabled/unmetered, an active/trialing/past_due
 /// plan is chosen, or an active subscription exists).
@@ -1752,7 +1838,7 @@ mod tests {
             ..credit_view(true)
         });
         let order: Vec<usize> = [
-            r#"<header class="cw-balance-head" aria-label="Compute credit">"#,
+            r#"<section class="cw-section cw-plan-card" aria-labelledby="plan-heading">"#,
             r#"<h2 id="payment-methods-heading" class="cw-section-title">Payment methods</h2>"#,
             r#"<h2 id="top-up-heading" class="cw-section-title">Automatic top-up</h2>"#,
             r#"<h2 id="add-credit-heading" class="cw-section-title">Add credit</h2>"#,
@@ -1763,9 +1849,11 @@ mod tests {
         .map(|part| body.find(part).unwrap_or_else(|| panic!("{part}")))
         .collect();
         assert!(order.is_sorted(), "{order:?}");
-        assert!(body.contains(r#"<p class="cw-balance">$4.20</p>"#));
+        assert!(body.contains("No plan selected"));
+        assert!(body.contains("Choose a plan"));
+        assert!(body.contains("$4.20"));
         assert!(body.contains(r#"<p class="cw-muted">About 2 days at current use</p>"#));
-        // Add card is the page's first action, at primary weight.
+        // Add card is on the payment methods section.
         assert!(body.contains(
             r#"<button class="cw-button" type="button" data-dialog-open="add-card-dialog">Add card</button>"#
         ));
@@ -1773,9 +1861,8 @@ mod tests {
         assert!(body.contains(
             r#"hx-get="/test/_fragments/billing" hx-trigger="codewire:live:credit from:body, codewire:live:resync from:body""#
         ));
-        // No plan, seat or trial language is left, and no hosted setup.
+        // No seat or trial language is left, and no hosted setup.
         for retired in [
-            "Plan",
             "trial",
             "Trial",
             "seat",

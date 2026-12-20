@@ -1,10 +1,11 @@
 {% let account_locked = organization.cloud_activation_pending || form.account_locked %}
-<section id="environment-create-card" class="cw-drawer cw-drawer--centered cw-environment-create cw-sandbox-settings" role="dialog" aria-modal="true" aria-labelledby="environment-create-title" tabindex="-1" data-drawer-panel>
+{% let plan_gated = !account_locked && form.plan_gated() %}
+<section id="environment-create-card" class="cw-drawer cw-drawer--centered cw-environment-create cw-sandbox-settings" role="dialog" aria-modal="true" aria-labelledby="environment-create-title" tabindex="-1" data-drawer-panel{% if plan_gated %}{% if let Some(gate) = form.plan_gate %} data-plan-gate="{{ gate.state }}"{% endif %}{% endif %}>
   <header class="cw-drawer-header">
     <div class="cw-create-title-row">
-      {% if !account_locked %}<button class="cw-icon-button" type="button" hidden data-sandbox-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>{% endif %}
-      <h2 id="environment-create-title" tabindex="-1"{% if !account_locked %} data-sandbox-settings-title{% endif %}>Create Machine</h2>
-      <a class="cw-icon-button" href="{{ organization.environments_url }}" data-drawer-close aria-label="Close Create Machine"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></a>
+      {% if !account_locked && !plan_gated %}<button class="cw-icon-button" type="button" hidden data-sandbox-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>{% endif %}
+      <h2 id="environment-create-title" tabindex="-1"{% if !account_locked && !plan_gated %} data-sandbox-settings-title{% endif %}>{% if plan_gated && organization.can_admin %}Choose a plan{% else %}Create Machine{% endif %}</h2>
+      <a class="cw-icon-button" href="{{ organization.environments_url }}" data-drawer-close aria-label="{% if plan_gated && organization.can_admin %}Close Choose a plan{% else %}Close Create Machine{% endif %}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></a>
     </div>
   </header>
 
@@ -17,6 +18,57 @@
       <p class="cw-create-locked-hint">While you wait, <a href="/docs/install">install the CLI</a> and create free local sandboxes.</p>
     </section>
   </div>
+  {% else if plan_gated %}
+  {% if let Some(gate) = form.plan_gate %}
+  <div class="cw-drawer-body">
+    {% if organization.can_admin %}
+    <div class="cw-create-plan-gate">
+      {% if gate.is_inactive() %}
+      <p class="cw-create-plan-gate-subtitle"><strong>{{ organization.name }}</strong>’s plan is inactive. Choose a plan to resume creating cloud sandboxes.</p>
+      {% else %}
+      <p class="cw-create-plan-gate-subtitle">Choose a plan to create cloud sandboxes in <strong>{{ organization.name }}</strong>.{% if let Some(credit) = gate.credit_balance %} Your {{ credit }} of free compute applies automatically ($0 charged today on Pay as you go).{% endif %} Local VMs stay free forever.</p>
+      {% endif %}
+      {% if !gate.error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ gate.error }}</div>{% endif %}
+      <p class="cw-payment-status cw-payment-status--banner" role="status" aria-live="polite" data-card-return-status hidden><span class="cw-spinner" aria-hidden="true"></span><span data-card-return-status-text></span></p>
+      {% let plan_org_slug = organization.slug.as_str() %}
+      {% let plan_csrf_token = form.csrf_token.as_str() %}
+      {% let plan_org_only = true %}
+      {% let plan_return_to = gate.return_to.as_str() %}
+      {% let plan_selected = "" %}
+      {% let plan_waiting_activation = false %}
+      {% let plan_billing_enabled = true %}
+      {% let plan_has_payment_method = gate.has_payment_method %}
+      {% let plan_stripe_key = gate.stripe_publishable_key.as_str() %}
+      {% let plan_credit_balance = gate.credit_balance.as_deref() %}
+      {% let plan_signup_credit = gate.signup_credit.as_deref() %}
+      {% let plan_allow_skip = false %}
+      {% let plan_heading_h3 = true %}
+      {% include "plan-picker-cards.html" %}
+      <div class="cw-create-plan-gate-footer">
+        <p class="cw-onboarding-enterprise">Need higher concurrency, self-hosted support, or SSO? <a href="mailto:hello@codewire.sh">Contact us</a></p>
+        <p class="cw-create-plan-gate-local">Local sandboxes stay free: <code>cw create --local</code></p>
+        {% if let Some(host_id) = form.first_selectable_host_id() %}
+        <p class="cw-create-plan-gate-host">Running on your own hardware? <a href="/{{ organization.slug }}/new/?placement=host:{{ host_id }}">Create on an enrolled host →</a></p>
+        {% endif %}
+      </div>
+    </div>
+    {% else %}
+    <section class="cw-create-locked" aria-labelledby="create-plan-locked-title">
+      <span class="cw-create-locked-icon" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-lock"/></svg></span>
+      <h3 id="create-plan-locked-title" class="cw-create-locked-title">Plan required for cloud sandboxes</h3>
+      {% if gate.is_inactive() %}
+      <p class="cw-create-locked-copy">{{ organization.name }}’s billing plan is inactive. Ask an organization owner or admin to choose a plan on Billing before creating cloud sandboxes.</p>
+      {% else %}
+      <p class="cw-create-locked-copy">{{ organization.name }} hasn’t selected a billing plan yet. Ask an organization owner or admin to choose a plan on Billing before creating cloud sandboxes.</p>
+      {% endif %}
+      <p class="cw-create-locked-hint">Local sandboxes stay free on your machine: <code>cw create --local</code> (<a href="/docs/install">install the CLI</a>).</p>
+      {% if let Some(host_id) = form.first_selectable_host_id() %}
+      <p class="cw-create-locked-hint">Running on your own hardware? <a href="/{{ organization.slug }}/new/?placement=host:{{ host_id }}">Create on an enrolled host →</a></p>
+      {% endif %}
+    </section>
+    {% endif %}
+  </div>
+  {% endif %}
   {% else %}
   {% let creation_draft_parameter = form.creation_draft_parameter() %}
   <form class="cw-environment-form" method="post" action="/{{ organization.slug }}/_actions/sandboxes/create" autocomplete="off" data-environment-form data-dirty-guard data-create-draft-actor="{{ form.draft_actor }}" data-create-draft-organization="{{ form.draft_organization }}" data-create-draft-id="{{ form.draft_id }}" data-create-draft-exact="{{ form.draft_return.requested() }}" data-create-draft-return="{{ form.draft_return.query() }}" data-create-draft-fresh="{{ form.draft_restore_allowed }}" data-create-draft-restored="{{ form.draft_restored }}" data-create-draft-url="/{{ organization.slug }}/_fragments/create-draft" data-create-options-loading="{{ form.options_loading }}" data-create-options-url="/{{ organization.slug }}/_fragments/create-options">
@@ -371,4 +423,35 @@
       </div>
     </div>
   </template>
+{% endif %}
+{% if plan_gated && organization.can_admin %}
+{% if let Some(gate) = form.plan_gate %}
+{% if !gate.has_payment_method && !gate.stripe_publishable_key.is_empty() %}
+<dialog class="cw-dialog" id="payg-card-dialog" data-dialog aria-labelledby="payg-card-title">
+  <form class="cw-card-form" method="dialog" data-card-form data-card-dialog>
+    <input type="hidden" name="plan" value="payg" data-card-plan-input>
+    <header class="cw-dialog-header">
+      <h2 id="payg-card-title" data-card-dialog-title>Add a card for Pay as you go</h2>
+      <p class="cw-muted" data-card-dialog-subtitle>{% if let Some(credit) = gate.credit_balance %}You already have {{ credit }} of free compute ($0 charged today). Add a card with $20 automatic top-up for when your credit runs out.{% else if let Some(credit) = gate.signup_credit %}Add a card to unlock {{ credit }} free compute credit ($0 charged today). Automatic top-up ($20) only charges when your credit runs out.{% else %}No monthly fee. Add a card with $20 automatic top-up so cloud sandboxes can run per second.{% endif %}</p>
+    </header>
+    <div class="cw-dialog-body">
+      <p class="cw-alert cw-alert--warning" role="alert" data-card-declined hidden></p>
+      <div class="cw-card-element" data-card-element></div>
+      <p class="cw-field-error" role="alert" data-card-error hidden></p>
+      <div class="cw-top-up-line" data-card-top-up-row>
+        <input class="cw-switch" type="checkbox" role="switch" id="payg-top-up" name="top_up" value="true" data-card-top-up checked>
+        <label class="cw-label" for="payg-top-up">Automatic top-up ($20)</label>
+        <input type="hidden" name="top_up_amount" value="20" data-card-top-up-amount>
+      </div>
+      <p class="cw-muted" role="status" data-card-status hidden></p>
+    </div>
+    <footer class="cw-dialog-actions">
+      <button class="cw-button cw-button--outline" type="button" data-dialog-close data-card-cancel>Cancel</button>
+      <button class="cw-button" type="submit" data-card-submit>Save card &amp; continue</button>
+    </footer>
+  </form>
+</dialog>
+<div hidden data-card-setup data-card-waiting="false" data-card-stripe="https://js.stripe.com/v3/" data-card-key="{{ gate.stripe_publishable_key }}" data-card-begin="/{{ organization.slug }}/onboarding/plan/_actions/payg-card-begin" data-card-finish="/{{ organization.slug }}/onboarding/plan/_actions/payg-card-finish?flow=org" data-card-return-to="{{ gate.return_to }}"><input type="hidden" name="_csrf" value="{{ form.csrf_token }}"></div>
+{% endif %}
+{% endif %}
 {% endif %}

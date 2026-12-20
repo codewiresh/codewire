@@ -172,7 +172,8 @@ async fn the_organization_page_renders_its_shell_before_any_inventory() {
             "{path} {calls:?}"
         );
         assert_eq!(count(&calls, "/ListOrganizations"), 1, "{path} {calls:?}");
-        assert_eq!(calls.len(), 2, "{path} {calls:?}");
+        let expected_calls = if path.ends_with("/new/") { 3 } else { 2 };
+        assert_eq!(calls.len(), expected_calls, "{path} {calls:?}");
         assert!(
             html.contains(
                 r#"hx-get="/synthetic/_fragments/sandboxes" hx-trigger="load, codewire:sandbox-list-refresh""#

@@ -10,6 +10,7 @@ use crate::cli_version;
 use crate::config::ResolvedPlatformConfig;
 use crate::credit_refusal::{self, CreditExhausted, RefusedOrganization};
 use crate::organization_client::preset_from_proto;
+use crate::plan_refusal::{self, PlanRequired, PlanState};
 use crate::presentation::*;
 
 mod checkpoints;
@@ -73,18 +74,39 @@ impl EnvironmentClient {
         let reason = error.reason();
         if !matches!(
             reason,
-            Some(credit_refusal::REASON | activation_refusal::REASON)
+            Some(credit_refusal::REASON | activation_refusal::REASON | plan_refusal::REASON)
         ) {
             return display_client_error(error);
         }
-        let organization = self
+        let plan_state = PlanState::from_metadata(
+            error
+                .error_info()
+                .and_then(|info| info.metadata().get("plan_state"))
+                .map(String::as_str),
+        );
+        let trace_id = error.trace_id().map(str::to_owned);
+        let resolved = self
             .inner
             .list_organizations(rpc::ListOrganizationsRequest::default())
             .await
             .ok()
-            .and_then(|response| refused_organization(response.organizations, selector));
+            .and_then(|response| refused_membership(response.organizations, selector));
+        let (organization, is_member) = match resolved {
+            Some((organization, is_member)) => (Some(organization), is_member),
+            None => (None, false),
+        };
         if reason == Some(activation_refusal::REASON) {
             return WaitingForActivation::new(organization).into();
+        }
+        if reason == Some(plan_refusal::REASON) {
+            return PlanRequired::new(
+                organization,
+                is_member,
+                plan_state,
+                self.inner.server_url(),
+                trace_id,
+            )
+            .into();
         }
         CreditExhausted::new(organization, self.inner.server_url()).into()
     }
@@ -156,7 +178,9 @@ impl EnvironmentClient {
             Err(error)
                 if matches!(
                     error.reason(),
-                    Some(credit_refusal::REASON | activation_refusal::REASON)
+                    Some(
+                        credit_refusal::REASON | activation_refusal::REASON | plan_refusal::REASON
+                    )
                 ) =>
             {
                 return Err(ResolvingCreateError::Other(
@@ -416,7 +440,7 @@ impl EnvironmentClient {
         force: bool,
         allow_restart: bool,
     ) -> anyhow::Result<(EnvironmentResizeResult, Option<Duration>)> {
-        let response = self
+        let response = match self
             .inner
             .resize_environment(rpc::ResizeEnvironmentRequest {
                 org_id: org_id.to_string(),
@@ -435,7 +459,10 @@ impl EnvironmentClient {
                 ..Default::default()
             })
             .await
-            .map_err(display_client_error)?;
+        {
+            Ok(response) => response,
+            Err(error) => return Err(self.refusal(error, org_id).await),
+        };
         legacy_environment_resize_response(
             response.operation.into_option(),
             response.environment.into_option(),
@@ -1295,35 +1322,61 @@ pub(crate) fn display_client_error(error: ClientError) -> anyhow::Error {
     if error.reason() == Some(activation_refusal::REASON) {
         return WaitingForActivation::unnamed().into();
     }
+    if error.reason() == Some(plan_refusal::REASON) {
+        let plan_state = PlanState::from_metadata(
+            error
+                .error_info()
+                .and_then(|info| info.metadata().get("plan_state"))
+                .map(String::as_str),
+        );
+        let trace_id = error.trace_id().map(str::to_owned);
+        return PlanRequired::unnamed(plan_state, trace_id).into();
+    }
     crate::commands::refusal::typed(error)
 }
 
 /// The membership `selector` names, by the server's create rule: an ID or
-/// slug, or when empty the caller's only organization.
+/// slug, or when empty the caller's only organization. Also reports whether
+/// the caller holds the non-admin `member` role in that organization.
+fn refused_membership(
+    memberships: Vec<rpc::OrganizationMembership>,
+    selector: &str,
+) -> Option<(RefusedOrganization, bool)> {
+    let selector = selector.trim();
+    let entries = memberships
+        .into_iter()
+        .filter_map(|membership| {
+            let is_member = membership.role.as_known() == Some(rpc::OrgRole::Member);
+            let organization = membership.organization.into_option()?;
+            Some((organization, is_member))
+        })
+        .collect::<Vec<_>>();
+    let (organization, is_member) = if selector.is_empty() {
+        match <[_; 1]>::try_from(entries) {
+            Ok([entry]) => entry,
+            Err(_) => return None,
+        }
+    } else {
+        entries.into_iter().find(|(organization, _)| {
+            organization.id == selector || organization.slug == selector
+        })?
+    };
+    Some((
+        RefusedOrganization {
+            id: organization.id,
+            name: organization.name,
+            slug: organization.slug,
+        },
+        is_member,
+    ))
+}
+
+#[cfg(test)]
 fn refused_organization(
     memberships: Vec<rpc::OrganizationMembership>,
     selector: &str,
 ) -> Option<RefusedOrganization> {
-    let selector = selector.trim();
-    let organizations = memberships
-        .into_iter()
-        .filter_map(|membership| membership.organization.into_option())
-        .collect::<Vec<_>>();
-    let organization = if selector.is_empty() {
-        match <[_; 1]>::try_from(organizations) {
-            Ok([organization]) => organization,
-            Err(_) => return None,
-        }
-    } else {
-        organizations
-            .into_iter()
-            .find(|organization| organization.id == selector || organization.slug == selector)?
-    };
-    Some(RefusedOrganization {
-        id: organization.id,
-        name: organization.name,
-        slug: organization.slug,
-    })
+    refused_membership(memberships, selector).map(|(organization, _)| organization)
 }
 
 /// A log stream failure as the CLI shows it.
@@ -2717,6 +2770,25 @@ credentials: {profile: platform:user/work}
         assert_eq!(
             error.downcast_ref::<CreditExhausted>(),
             Some(&CreditExhausted::unnamed())
+        );
+
+        let plan_refused =
+            connectrpc::ConnectError::new(ErrorCode::FailedPrecondition, "plan required")
+                .with_detail(connectrpc::ErrorDetail::from_message(
+                    "google.rpc.ErrorInfo",
+                    &codewire_proto::google::rpc::ErrorInfo {
+                        reason: plan_refusal::REASON.into(),
+                        domain: "codewire.sh".into(),
+                        metadata: [(String::from("plan_state"), String::from("inactive"))]
+                            .into_iter()
+                            .collect(),
+                        ..Default::default()
+                    },
+                ));
+        let error = display_client_error(ClientError::from(plan_refused));
+        assert_eq!(
+            error.downcast_ref::<PlanRequired>(),
+            Some(&PlanRequired::unnamed(PlanState::Inactive, None))
         );
     }
 

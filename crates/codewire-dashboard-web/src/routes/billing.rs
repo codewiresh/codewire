@@ -74,6 +74,8 @@ pub(super) struct CardFinishSubmission {
     #[serde(rename = "_csrf")]
     csrf: String,
     setup_intent: String,
+    #[serde(default)]
+    plan: String,
 }
 
 /// What the card form's script reads back: where to go next, or what to
@@ -371,8 +373,8 @@ pub(super) async fn finish_card_setup(
     }
     let done = match billing_connect::finish_card_setup(
         &state,
-        cookie,
-        organization.id,
+        cookie.clone(),
+        organization.id.clone(),
         submission.setup_intent,
     )
     .await
@@ -382,8 +384,20 @@ pub(super) async fn finish_card_setup(
             return card_answer_error(StatusCode::BAD_GATEWAY, mutation_error(&error));
         }
     };
+    let activate_payg = submission.plan.trim().eq_ignore_ascii_case("payg");
+    if activate_payg
+        && let Err(error) =
+            billing_connect::activate_payg_plan(&state, cookie, organization.id).await
+    {
+        return card_answer_error(StatusCode::BAD_GATEWAY, mutation_error(&error));
+    }
+    let location = if activate_payg {
+        format!("{path}?message=plan-switched")
+    } else {
+        card_saved_location(&path, &done)
+    };
     Json(CardSetupAnswer {
-        location: card_saved_location(&path, &done),
+        location,
         declined: card_declined(&done).to_owned(),
         ..Default::default()
     })

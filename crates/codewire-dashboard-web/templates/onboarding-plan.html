@@ -26,119 +26,20 @@
           {% endif %}
         </header>
         {% if !error.is_empty() %}<p class="cw-onboarding-notice" data-tone="error" role="alert">{{ error }}</p>{% endif %}
-        <div class="cw-onboarding-plans">
-          <article class="cw-onboarding-plan{% if selected_plan == "pro" %} cw-onboarding-plan--selected{% endif %}">
-            <div class="cw-onboarding-plan-body">
-              <div class="cw-onboarding-plan-head">
-                <h2 class="cw-onboarding-plan-name">Pro</h2>
-                <div class="cw-onboarding-plan-price"><span class="cw-onboarding-plan-amount">$40</span><span class="cw-onboarding-plan-unit">/ month</span></div>
-                {% if selected_plan == "pro" %}<span class="cw-badge" data-tone="info">Selected</span>{% endif %}
-              </div>
-              <ul class="cw-onboarding-plan-meta">
-                <li><strong>$100/mo compute</strong></li>
-                <li>Up to 50 sandboxes</li>
-                <li>8 vCPU, 16 GB RAM</li>
-                <li>Up to 5 teammates</li>
-              </ul>
-            </div>
-            {% if waiting_activation && billing_enabled && !has_payment_method && !stripe_publishable_key.is_empty() %}
-            <div class="cw-onboarding-plan-action">
-              <button class="cw-button cw-button--outline cw-button--pill" type="button" data-dialog-open="payg-card-dialog" data-card-plan="pro" data-card-title="Save a card for Pro" data-card-subtitle="$0 charged today. Your card is saved securely with Stripe and won’t be billed ($40/month) until your account is activated." data-card-show-top-up="false" data-umami-event="onboarding-plan-select" data-umami-event-plan="pro" data-umami-event-waiting="true">Choose Pro</button>
-            </div>
-            {% else %}
-            <form class="cw-onboarding-plan-action" method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/choose">
-              <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-              <input type="hidden" name="plan" value="pro">
-              {% if chrome.org_only %}<input type="hidden" name="flow" value="org">{% endif %}
-              <button class="cw-button cw-button--outline cw-button--pill" type="submit" data-umami-event="onboarding-plan-select" data-umami-event-plan="pro" data-umami-event-waiting="{{ waiting_activation }}">Choose Pro</button>
-            </form>
-            {% endif %}
-          </article>
-
-          <article class="cw-onboarding-plan cw-onboarding-plan--featured{% if selected_plan == "max" %} cw-onboarding-plan--selected{% endif %}">
-            <div class="cw-onboarding-plan-body">
-              <div class="cw-onboarding-plan-head">
-                <h2 class="cw-onboarding-plan-name">Max</h2>
-                <div class="cw-onboarding-plan-price"><span class="cw-onboarding-plan-amount">$100</span><span class="cw-onboarding-plan-unit">/ month</span></div>
-                {% if selected_plan == "max" %}<span class="cw-badge" data-tone="info">Selected</span>{% else %}<span class="cw-badge" data-tone="success">Recommended</span>{% endif %}
-              </div>
-              <ul class="cw-onboarding-plan-meta">
-                <li><strong>$250/mo compute</strong></li>
-                <li>Unlimited sandboxes</li>
-                <li>16 vCPU, 32 GB RAM</li>
-                <li>Unlimited teammates</li>
-              </ul>
-            </div>
-            {% if waiting_activation && billing_enabled && !has_payment_method && !stripe_publishable_key.is_empty() %}
-            <div class="cw-onboarding-plan-action">
-              <button class="cw-button cw-button--success cw-button--pill" type="button" data-dialog-open="payg-card-dialog" data-card-plan="max" data-card-title="Save a card for Max" data-card-subtitle="$0 charged today. Your card is saved securely with Stripe and won’t be billed ($100/month) until your account is activated." data-card-show-top-up="false" data-umami-event="onboarding-plan-select" data-umami-event-plan="max" data-umami-event-waiting="true">Choose Max</button>
-            </div>
-            {% else %}
-            <form class="cw-onboarding-plan-action" method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/choose">
-              <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-              <input type="hidden" name="plan" value="max">
-              {% if chrome.org_only %}<input type="hidden" name="flow" value="org">{% endif %}
-              <button class="cw-button cw-button--success cw-button--pill" type="submit" data-umami-event="onboarding-plan-select" data-umami-event-plan="max" data-umami-event-waiting="{{ waiting_activation }}">Choose Max</button>
-            </form>
-            {% endif %}
-          </article>
-
-          <article class="cw-onboarding-plan{% if selected_plan == "ultra" %} cw-onboarding-plan--selected{% endif %}">
-            <div class="cw-onboarding-plan-body">
-              <div class="cw-onboarding-plan-head">
-                <h2 class="cw-onboarding-plan-name">Ultra</h2>
-                <div class="cw-onboarding-plan-price"><span class="cw-onboarding-plan-amount">$500</span><span class="cw-onboarding-plan-unit">/ month</span></div>
-                {% if selected_plan == "ultra" %}<span class="cw-badge" data-tone="info">Selected</span>{% endif %}
-              </div>
-              <ul class="cw-onboarding-plan-meta">
-                <li><strong>$1,250/mo compute</strong></li>
-                <li>Unlimited sandboxes</li>
-                <li>16 vCPU, 32 GB RAM</li>
-                <li>Unlimited teammates</li>
-              </ul>
-            </div>
-            {% if waiting_activation && billing_enabled && !has_payment_method && !stripe_publishable_key.is_empty() %}
-            <div class="cw-onboarding-plan-action">
-              <button class="cw-button cw-button--outline cw-button--pill" type="button" data-dialog-open="payg-card-dialog" data-card-plan="ultra" data-card-title="Save a card for Ultra" data-card-subtitle="$0 charged today. Your card is saved securely with Stripe and won’t be billed ($500/month) until your account is activated." data-card-show-top-up="false" data-umami-event="onboarding-plan-select" data-umami-event-plan="ultra" data-umami-event-waiting="true">Choose Ultra</button>
-            </div>
-            {% else %}
-            <form class="cw-onboarding-plan-action" method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/choose">
-              <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-              <input type="hidden" name="plan" value="ultra">
-              {% if chrome.org_only %}<input type="hidden" name="flow" value="org">{% endif %}
-              <button class="cw-button cw-button--outline cw-button--pill" type="submit" data-umami-event="onboarding-plan-select" data-umami-event-plan="ultra" data-umami-event-waiting="{{ waiting_activation }}">Choose Ultra</button>
-            </form>
-            {% endif %}
-          </article>
-
-          <article class="cw-onboarding-plan{% if selected_plan == "payg" %} cw-onboarding-plan--selected{% endif %}">
-            <div class="cw-onboarding-plan-body">
-              <div class="cw-onboarding-plan-head">
-                <h2 class="cw-onboarding-plan-name">Pay as you go</h2>
-                <div class="cw-onboarding-plan-price"><span class="cw-onboarding-plan-amount">$0</span><span class="cw-onboarding-plan-unit">/ month</span></div>
-                {% if selected_plan == "payg" %}<span class="cw-badge" data-tone="info">Selected</span>{% endif %}
-              </div>
-              <ul class="cw-onboarding-plan-meta">
-                <li><strong>Pay per second</strong></li>
-                <li>Up to 10 sandboxes</li>
-                <li>No monthly fee</li>
-                <li>{% if let Some(credit) = credit_balance %}{{ credit }} free credit ready{% else if let Some(credit) = signup_credit %}Add a card to unlock {{ credit }} free credit{% else %}Card optional today{% endif %}</li>
-              </ul>
-            </div>
-            {% if !billing_enabled || has_payment_method || stripe_publishable_key.is_empty() %}
-            <form class="cw-onboarding-plan-action" method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/choose">
-              <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
-              <input type="hidden" name="plan" value="payg">
-              {% if chrome.org_only %}<input type="hidden" name="flow" value="org">{% endif %}
-              <button class="cw-button cw-button--outline cw-button--pill" type="submit" data-umami-event="onboarding-plan-select" data-umami-event-plan="payg" data-umami-event-waiting="{{ waiting_activation }}">Choose PAYG</button>
-            </form>
-            {% else %}
-            <div class="cw-onboarding-plan-action">
-              <button class="cw-button cw-button--outline cw-button--pill" type="button" data-dialog-open="payg-card-dialog" data-card-plan="payg" data-card-title="{% if waiting_activation %}Save a card for Pay as you go{% else %}Add a card for Pay as you go{% endif %}" data-card-subtitle="{% if waiting_activation %}{% if let Some(credit) = signup_credit %}$0 charged today. Save a card securely with Stripe to unlock {{ credit }} free compute credit when your account is activated.{% else %}$0 charged today. Your card is saved securely with Stripe and won’t be billed until your account is activated and you run cloud sandboxes.{% endif %}{% else if let Some(credit) = credit_balance %}You already have {{ credit }} of free compute ($0 charged today). Add a card with $20 automatic top-up for when your credit runs out, or skip adding a card for now.{% else if let Some(credit) = signup_credit %}Add a card to unlock {{ credit }} free compute credit ($0 charged today). Automatic top-up ($20) only charges when your credit runs out, or skip adding a card for now.{% else %}No monthly fee. Add a card with $20 automatic top-up so cloud sandboxes can run per second, or skip adding a card for now.{% endif %}" data-card-show-top-up="true" data-umami-event="onboarding-plan-select" data-umami-event-plan="payg" data-umami-event-waiting="{{ waiting_activation }}">Choose PAYG</button>
-            </div>
-            {% endif %}
-          </article>
-        </div>
+        {% let plan_org_slug = chrome.org_slug.as_str() %}
+        {% let plan_csrf_token = chrome.csrf_token.as_str() %}
+        {% let plan_org_only = chrome.org_only %}
+        {% let plan_return_to = "" %}
+        {% let plan_selected = *selected_plan %}
+        {% let plan_waiting_activation = waiting_activation %}
+        {% let plan_billing_enabled = billing_enabled %}
+        {% let plan_has_payment_method = has_payment_method %}
+        {% let plan_stripe_key = *stripe_publishable_key %}
+        {% let plan_credit_balance = credit_balance %}
+        {% let plan_signup_credit = signup_credit %}
+        {% let plan_allow_skip = true %}
+        {% let plan_heading_h3 = false %}
+        {% include "plan-picker-cards.html" %}
 
         <div class="cw-onboarding-skip">
           {% if chrome.org_only %}

@@ -58,6 +58,7 @@ the first Production release after codewire/deploy#245.
 | `billing-plan-quotas` | observed 2026-12-08 (`77066b9dfb`, #6659) | not yet observed |
 | `billing-create-rate-limits` | observed 2026-12-07 at `2176b94711` (#7338) | not yet observed |
 | `billing-signup-credit` | not yet observed (card-gated, #7411) | not yet observed (#7411) |
+| `billing-create-sandbox-plan-gate` | not yet observed (#7762) | not yet observed (#7762) |
 
 ## Before the walk
 
@@ -961,3 +962,32 @@ Issues: #7338, #7536. The configuration and precedence rules are in
 - **Observed:**
   - Dev: not yet observed (card-gated behavior, #7411; prior bare-signup grant was observed 2026-12-09 on `7f56e5c277` before the 2026-12-17 owner decision moved the grant to first card addition).
   - Production: not yet observed (#7411).
+
+## 19. `billing-create-sandbox-plan-gate`: Create Sandbox gated on an active plan (#7762)
+
+- **Entry points:** every dashboard Create Sandbox entry point (`/{slug}/new/`,
+  sidebar, Sandboxes header, empty-state `+ Create Sandbox`, Account Home
+  checklist, and Snapshots), `/{slug}/billing/` (`No plan selected` → `Choose a
+  plan`), and `cw create --cloud` / `cw start` / `cw resize` on an organization
+  without an active plan.
+- **States to exercise:**
+  - metered, non-exempt, activated organization with `plan = 'none'` (both with
+    `$20` credit and `$0` credit) or inactive/canceled plan: Cloud create,
+    start, and resize return `PLAN_REQUIRED` (HTTP `402` `"plan_required"`)
+    before `CREDIT_EXHAUSTED`;
+  - owner/admin opening Create Sandbox sees the shared 4-card plan picker
+    inline inside `#environment-create-card` (omitting onboarding's Skip
+    buttons); completing PAYG (`#payg-card-dialog`, including 3DS) or Stripe
+    Checkout returns to `return_to` and unlocks Create Sandbox in place with
+    `?snapshot=` and authored `sessionStorage` draft fields preserved;
+  - non-admin member sees a read-only `.cw-create-locked` notice with zero
+    Stripe actions, and creates normally once an owner/admin activates a plan;
+  - `cw create --cloud` formats `PLAN_REQUIRED` cleanly in terminal, piped,
+    `NO_COLOR=1`, `TERM=dumb`, and `--output json` output while `cw create
+    --local` and enrolled BYOM hosts (`RuntimeBackend::Host`) stay ungated;
+  - `billing_exempt = true`, `rate_card = 'unlimited'`, billing-disabled
+    deployments, and active (`payg`, `pro`, `max`, `ultra`, `past_due`)
+    organizations open Create Sandbox with zero plan prompts.
+- **Observed:**
+  - Dev: not yet observed (#7762).
+  - Production: not yet observed (#7762).
