@@ -1,0 +1,16 @@
+#!/bin/sh
+# The image's OpenCode CLI lives outside the persistent home, where an in-place
+# upgrade cannot write. Upgrading installs into the persistent home
+# (~/.opencode/bin or ~/.npm-global/bin); this wrapper prefers any
+# user-installed binary there over the shipped copy.
+set -eu
+shipped=/opt/codewire/agents/opencode/opencode
+native="$HOME/.local/bin/opencode"
+opencode_home="$HOME/.opencode/bin/opencode"
+if [ -x "$native" ]; then
+  exec "$native" "$@"
+fi
+if [ -x "$opencode_home" ]; then
+  exec "$opencode_home" "$@"
+fi
+exec "$shipped" "$@"

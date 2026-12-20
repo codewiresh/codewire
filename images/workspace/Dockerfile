@@ -47,6 +47,12 @@ ADD --checksum=sha256:7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f7067
 FROM scratch AS agy-arm64
 ADD --checksum=sha256:561694715657ff8d3e790fd723de0a5e8be624e95f8b839f171cbafdf334ab9b --chmod=0644 \
   https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.20/agy_cli_linux_arm64.tar.gz /agy.tar.gz
+FROM scratch AS opencode-amd64
+ADD --checksum=sha256:66c939505a2f03124afbe472501be419ab12c41458563ae09932c8bc6aa5072e --chmod=0644 \
+  https://github.com/anomalyco/opencode/releases/download/v2.6.6/opencode-linux-x64.tar.gz /opencode.tar.gz
+FROM scratch AS opencode-arm64
+ADD --checksum=sha256:503b9673ef2d38ff0ac9253388b9eb51a239d7d11af2fc8388d9872e0a67bba2 --chmod=0644 \
+  https://github.com/anomalyco/opencode/releases/download/v2.6.6/opencode-linux-arm64.tar.gz /opencode.tar.gz
 FROM scratch AS p10k-src
 ADD --checksum=sha256:d8187d44b697b3a37a8c4896678b4380e717cbf2850179529358348780a2d3d7 --chmod=0644 \
   https://github.com/romkatv/powerlevel10k/archive/refs/tags/v1.20.0.tar.gz /p10k.tar.gz
@@ -59,6 +65,7 @@ ADD --checksum=sha256:32b57eb28bf6d80b280e4020a0045184f8ca897b20b570c12948aa6838
 FROM kubectl-${TARGETARCH} AS workspace-kubectl
 FROM atmos-${TARGETARCH} AS workspace-atmos
 FROM agy-${TARGETARCH} AS workspace-agy
+FROM opencode-${TARGETARCH} AS workspace-opencode
 FROM gitstatusd-${TARGETARCH} AS workspace-gitstatusd
 FROM sccache-${TARGETARCH} AS workspace-sccache
 
@@ -382,7 +389,7 @@ RUN cargo --version && rustc --version && rustfmt --version && cargo clippy --ve
 FROM workspace-base-tools AS workspace-pinned-agents
 USER root
 RUN mkdir -p /opt/codewire/agents/npm/lib /opt/codewire/agents/npm/bin \
-      /opt/codewire/agents/antigravity && \
+      /opt/codewire/agents/antigravity /opt/codewire/agents/opencode && \
     chown -R codewire:codewire /opt/codewire/agents
 USER codewire
 # Antigravity CLI (agy) is a standalone native binary fetched by exact SHA-256
@@ -394,6 +401,15 @@ RUN --mount=type=bind,from=workspace-agy,source=/agy.tar.gz,target=/tmp/agy.tar.
     install -m 0755 /tmp/antigravity /opt/codewire/agents/antigravity/agy && \
     rm -f /tmp/antigravity && \
     test "$(/opt/codewire/agents/antigravity/agy --version)" = '1.5.20'
+# OpenCode CLI is a standalone native binary fetched by exact SHA-256 above.
+# Verify the single expected archive entry before extracting so no extra files
+# enter /opt/codewire/agents/opencode.
+RUN --mount=type=bind,from=workspace-opencode,source=/opencode.tar.gz,target=/tmp/opencode.tar.gz,readonly \
+    test "$(tar -tzf /tmp/opencode.tar.gz)" = 'opencode' && \
+    tar -xzf /tmp/opencode.tar.gz -C /tmp opencode && \
+    install -m 0755 /tmp/opencode /opt/codewire/agents/opencode/opencode && \
+    rm -f /tmp/opencode && \
+    test "$(/opt/codewire/agents/opencode/opencode --version)" = 'opencode v2.6.6'
 # Seed coding agents from the exact versions accepted by the workspace image
 # contract, outside the persistent home mount. Interactive users can install
 # newer versions into their own prefix without sudo; PATH gives those versions

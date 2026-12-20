@@ -111,7 +111,7 @@ for component in / /usr /usr/local "$bin_root"; do
   esac
 done
 
-for agent in codex claude gemini kimi pi codewire-pi-durable amp aider agy; do
+for agent in codex claude gemini kimi pi codewire-pi-durable amp aider agy opencode; do
   executable="$(command -v "$agent")"
   test -n "$executable"
   resolved="$(readlink -f "$executable")"
@@ -125,6 +125,7 @@ for agent in codex claude gemini kimi pi codewire-pi-durable amp aider agy; do
       codewire-pi-durable:/opt/codewire/agents/upgrade/codewire-pi-durable:/opt/codewire/agents/upgrade/codewire-pi-durable) ;;
       gemini:/opt/codewire/agents/npm/bin/gemini:/opt/codewire/agents/npm/lib/node_modules/*) ;;
       kimi:/opt/codewire/agents/upgrade/kimi:/opt/codewire/agents/upgrade/kimi) ;;
+      opencode:/opt/codewire/agents/upgrade/opencode:/opt/codewire/agents/upgrade/opencode) ;;
       pi:/opt/codewire/agents/upgrade/pi:/opt/codewire/agents/upgrade/pi) ;;
       *) printf 'workspace image verification: bundled agent resolved outside its image prefix\n' >&2; exit 1 ;;
     esac

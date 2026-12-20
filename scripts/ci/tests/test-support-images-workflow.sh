@@ -343,6 +343,8 @@ grep -qF 'PIPX_HOME=/opt/codewire/agents/pipx PIPX_BIN_DIR=/opt/codewire/agents/
   <<<"$agents_stage" || fail 'aider is not installed in the fresh agents stage'
 grep -qF 'install -m 0755 /tmp/antigravity /opt/codewire/agents/antigravity/agy' \
   <<<"$pinned_agents_stage" || fail 'agy is not installed in the cached pinned-agents stage'
+grep -qF 'install -m 0755 /tmp/opencode /opt/codewire/agents/opencode/opencode' \
+  <<<"$pinned_agents_stage" || fail 'opencode is not installed in the cached pinned-agents stage'
 grep -qF -- '--mount=type=bind,source=images/workspace/agents,target=/tmp/codewire-agents,readonly' \
   <<<"$pinned_agents_stage" || fail 'agent lockfile inputs are not mounted into the cached pinned-agents stage'
 grep -qF -- '--strict-allow-scripts --no-audit --no-fund' \
@@ -351,6 +353,10 @@ grep -qF 'ADD --checksum=sha256:7a29d559fed896471a846e067023eee84e4bed60654f1dd0
   "$WORKSPACE_DOCKERFILE" || fail 'agy amd64 archive is not checksum-pinned'
 grep -qF 'ADD --checksum=sha256:561694715657ff8d3e790fd723de0a5e8be624e95f8b839f171cbafdf334ab9b' \
   "$WORKSPACE_DOCKERFILE" || fail 'agy arm64 archive is not checksum-pinned'
+grep -qF 'ADD --checksum=sha256:66c939505a2f03124afbe472501be419ab12c41458563ae09932c8bc6aa5072e' \
+  "$WORKSPACE_DOCKERFILE" || fail 'opencode amd64 archive is not checksum-pinned'
+grep -qF 'ADD --checksum=sha256:503b9673ef2d38ff0ac9253388b9eb51a239d7d11af2fc8388d9872e0a67bba2' \
+  "$WORKSPACE_DOCKERFILE" || fail 'opencode arm64 archive is not checksum-pinned'
 grep -qxF 'COPY --from=workspace-pinned-agents --chown=0:0 /opt/codewire/agents/ /opt/codewire/agents/' <<<"$foundation_stage" ||
   fail 'the pinned agents do not reach the cached foundation once, owned by root'
 grep -qxF 'COPY --from=workspace-agents --chown=0:0 /opt/codewire/agents/ /opt/codewire/agents/' "$WORKSPACE_DOCKERFILE" ||
