@@ -25,7 +25,7 @@ use super::admission::{EGRESS_MODE_BROKER, EGRESS_MODE_LABEL};
 use crate::sandbox::template::{
     GVISOR_EGRESS_TUNNEL_CONTAINER, HOSTED_EGRESS_FENCE_REVISION_ANNOTATION,
     HOSTED_EGRESS_TUN_CONTAINER, RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_GVISOR,
-    RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
+    RUNTIME_CLASS_METAL_V2, RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
 };
 
 /// A repair or replacement refused because the Sandbox was made before
@@ -103,6 +103,12 @@ fn whole_broker(labelled: bool, fenced: bool, spec: Option<&Value>) -> bool {
     let runtime_class = spec
         .and_then(|spec| spec.get("runtimeClassName"))
         .and_then(Value::as_str);
+    if runtime_class == Some(RUNTIME_CLASS_METAL_V2) {
+        // `metal-v2` VMs always boot `HostedGuestVmmBackend` in broker mode
+        // with per-VM `cw-egress` network worker + netns isolation; they carry
+        // no Kubernetes fence annotation or TUN initContainer.
+        return labelled;
+    }
     let init_has = |name: &str| {
         spec.and_then(|spec| spec.get("initContainers"))
             .and_then(Value::as_array)
