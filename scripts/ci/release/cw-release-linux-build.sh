@@ -33,6 +33,10 @@ esac
 [ -n "${CW_RELEASE_SOURCE_SHA:-}" ] || unset CW_RELEASE_SOURCE_SHA
 [ -n "${CW_RELEASE_TAG_OBJECT_SHA:-}" ] || unset CW_RELEASE_TAG_OBJECT_SHA
 [ -n "${CARGO_BUILD_JOBS:-}" ] || unset CARGO_BUILD_JOBS
+# With thin LTO on 12-16 Cargo jobs, 32 codegen units balances the LLVM ThinLTO
+# backend across worker threads and trims the codewire-cli / codewire-cli-bin
+# straggler tail without disabling thin LTO (#7909).
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-32}"
 
 # warm: the builder's per-target Cargo target directory, kept between main
 # builds, plus local disk sccache and Zig caches (so mtime touches below never

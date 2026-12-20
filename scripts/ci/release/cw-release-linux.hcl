@@ -47,8 +47,8 @@ variable "CODEWIRE_CARGO_BUILD_JOBS" {
 }
 
 variable "CW_RELEASE_CARGO_BUILD_JOBS" {
-  # The cw compile's own bound, 16 from build-cw-linux.sh; at 8 jobs both
-  # compiles together peaked at 8.47 GiB (dry run 18591).
+  # The cw compile's own bound, per target from build-cw-linux.sh
+  # (16 on dedicated ci-arm64-builder, 12 on ams3-1-trusted-builder-large-0).
   default = ""
 }
 

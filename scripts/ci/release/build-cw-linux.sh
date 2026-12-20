@@ -31,13 +31,17 @@ readonly ZIG_AARCH64_LINUX_SHA256_PIN='958ed7d1e00d0ea76590d27666efbf7a932281b3d
 # Both workflows reuse the per-target Cargo target directory the main builds
 # keep on the builder (owner, 2026-10-21, on infra#1617: "Approve, warm cache").
 readonly CW_RELEASE_TARGET_CACHE_DEFAULT='warm'
-# Cargo jobs for one cw compile on the builder. At 8 jobs with thin LTO the two
-# compiles together peaked at 8.47 GiB and averaged 9.4 busy cores of the
-# builder's 60 (dry run 18591). The builder shrinks to 12 GiB with two steps at
-# once (infra#1534, 2026-10-25: a release that fails is worse than a slow one),
-# so each compile takes 8 again: both together then fit with room to spare. The
-# in-job recovery does not use this: its Cargo takes the runner's own default.
-readonly CW_RELEASE_CARGO_JOBS_DEFAULT=8
+# Cargo jobs for one Linux cw compile on its remote BuildKit builder:
+# - aarch64-unknown-linux-gnu builds alone on ci-arm64-builder (cax41: 16 Ampere
+#   vCPUs, 32 GiB RAM; #7845), so it uses all 16 cores.
+# - x86_64-unknown-linux-musl builds on ams3-1-trusted-builder-large-0 (60 vCPU
+#   burst, 20 GiB RAM, max-parallelism 3) without arm64 beside it; at 8 jobs two
+#   compiles together peaked at 8.47 GiB (dry run 18591), so 12 jobs uses 50%
+#   more parallelism while leaving headroom for build-windows (8 jobs) or a
+#   concurrent Dev image step.
+# The in-job recovery does not use these: its Cargo takes the runner's default.
+readonly CW_RELEASE_X86_64_CARGO_JOBS_DEFAULT=12
+readonly CW_RELEASE_ARM64_CARGO_JOBS_DEFAULT=16
 
 die() {
   echo "build-cw-linux: $*" >&2
@@ -142,8 +146,8 @@ attach_arm64_builder() {
     return 1
   fi
   export CODEWIRE_CARGO_BUILD_JOBS="$TRUSTED_BUILDKIT_CARGO_BUILD_JOBS"
-  printf 'Attached the native arm64 BuildKit builder %s (Cargo jobs %s)\n' \
-    "$ARM64_BUILDKIT_ENDPOINT" "$TRUSTED_BUILDKIT_CARGO_BUILD_JOBS" >&2
+  printf 'Attached the native arm64 BuildKit builder %s (tools Cargo jobs %s, cw Cargo jobs %s)\n' \
+    "$ARM64_BUILDKIT_ENDPOINT" "$TRUSTED_BUILDKIT_CARGO_BUILD_JOBS" "$CW_RELEASE_ARM64_CARGO_JOBS_DEFAULT" >&2
 }
 
 build_remote() {
@@ -168,8 +172,10 @@ build_remote() {
   # cover; it refused cli-release 18343 that way, intermittently. An existing
   # destination is exactly the path the allow names.
   mkdir -m 0700 "$work/export" "$work/docker-config" "$work/trusted-buildkit-tls"
+  local cw_cargo_jobs="$CW_RELEASE_X86_64_CARGO_JOBS_DEFAULT"
   builder="codewire-cw-release-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-$$"
   if [ "$target" = aarch64-unknown-linux-gnu ]; then
+    cw_cargo_jobs="$CW_RELEASE_ARM64_CARGO_JOBS_DEFAULT"
     attach_arm64_builder "$builder" "$work/docker-config" "$work/trusted-buildkit-tls"
   else
     trusted_buildkit_attach "$builder" "$work/docker-config" "$work/trusted-buildkit-tls"
@@ -187,7 +193,7 @@ build_remote() {
       CW_RELEASE_SOURCE_SHA="$source_sha" \
       CW_RELEASE_TAG_OBJECT_SHA="${CW_RELEASE_TAG_OBJECT_SHA:-}" \
       CW_RELEASE_TARGET_CACHE="${CW_RELEASE_TARGET_CACHE:-$CW_RELEASE_TARGET_CACHE_DEFAULT}" \
-      CW_RELEASE_CARGO_BUILD_JOBS="$CW_RELEASE_CARGO_JOBS_DEFAULT" \
+      CW_RELEASE_CARGO_BUILD_JOBS="$cw_cargo_jobs" \
       ZIG_VERSION="$zig_version" ZIG_X86_64_LINUX_SHA256="$zig_sha256" \
       ZIG_AARCH64_LINUX_SHA256="$ZIG_AARCH64_LINUX_SHA256_PIN" \
       CARGO_ZIGBUILD_VERSION="$zigbuild_version" \
