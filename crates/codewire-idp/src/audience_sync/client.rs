@@ -5,9 +5,8 @@
 //! - `DELETE /api/v1/newsletters/{public_id}/subscribers/sync`
 //! - `GET /api/v1/newsletters/{public_id}/unsubscribes?since=<rfc3339>&cursor=<token>`
 //!
-//! Authenticated with `Authorization: Bearer <LIMINAL_API_KEY>` (or
-//! `<LIMINAL_SYNC_API_KEY>` override), reusing the existing Liminal site/blog
-//! API key (`lim_sk_…`) or a newsletter key.
+//! Authenticated with `Authorization: Bearer <LIMINAL_API_KEY>`, reusing the
+//! existing Liminal organization/site API key (`lim_sk_…`).
 
 use std::fmt;
 use std::time::Duration;
@@ -21,9 +20,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 pub const ORIGIN_ENV: &str = "LIMINAL_ORIGIN";
-pub const SYNC_ORIGIN_ENV: &str = "LIMINAL_SYNC_ORIGIN";
 pub const API_KEY_ENV: &str = "LIMINAL_API_KEY";
-pub const SYNC_API_KEY_ENV: &str = "LIMINAL_SYNC_API_KEY";
 pub const NEWSLETTER_ID_ENV: &str = "LIMINAL_NEWSLETTER_ID";
 pub const RECONCILE_INTERVAL_ENV: &str = "LIMINAL_SYNC_RECONCILE_INTERVAL_SECS";
 
@@ -111,18 +108,12 @@ impl AudienceSyncConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let sync_origin = lookup(SYNC_ORIGIN_ENV).filter(|v| !v.trim().is_empty());
-        let sync_api_key = lookup(SYNC_API_KEY_ENV).filter(|v| !v.trim().is_empty());
-        let origin = sync_origin
-            .clone()
-            .or_else(|| lookup(ORIGIN_ENV).filter(|v| !v.trim().is_empty()));
-        let api_key = sync_api_key
-            .clone()
-            .or_else(|| lookup(API_KEY_ENV).filter(|v| !v.trim().is_empty()));
+        let origin = lookup(ORIGIN_ENV).filter(|v| !v.trim().is_empty());
+        let api_key = lookup(API_KEY_ENV).filter(|v| !v.trim().is_empty());
         let newsletter_id = lookup(NEWSLETTER_ID_ENV).filter(|v| !v.trim().is_empty());
         let reconcile_raw = lookup(RECONCILE_INTERVAL_ENV).filter(|v| !v.trim().is_empty());
 
-        if newsletter_id.is_none() && sync_origin.is_none() && sync_api_key.is_none() {
+        if origin.is_none() && api_key.is_none() && newsletter_id.is_none() {
             return Ok(None);
         }
 
@@ -147,7 +138,7 @@ impl AudienceSyncConfig {
                 )?))
             }
             _ => Err(AudienceSyncError::Config(format!(
-                "{ORIGIN_ENV} (or {SYNC_ORIGIN_ENV}), {API_KEY_ENV} (or {SYNC_API_KEY_ENV}), and {NEWSLETTER_ID_ENV} must all be set together when audience sync is enabled"
+                "{ORIGIN_ENV}, {API_KEY_ENV}, and {NEWSLETTER_ID_ENV} must all be set together when audience sync is enabled"
             ))),
         }
     }

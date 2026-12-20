@@ -8,7 +8,7 @@ fn config_parsing_enforces_all_or_nothing_and_redacts_secret() {
     assert!(empty.is_none());
 
     let partial = AudienceSyncConfig::from_lookup(|k| match k {
-        client::SYNC_ORIGIN_ENV => Some("https://cms.example.test".to_owned()),
+        client::ORIGIN_ENV => Some("https://cms.example.test".to_owned()),
         _ => None,
     });
     assert!(partial.is_err());
@@ -45,15 +45,4 @@ fn config_parsing_enforces_all_or_nothing_and_redacts_secret() {
     let debug = format!("{valid_blog_key:?}");
     assert!(!debug.contains("lim_sk_existing_blog_key"));
     assert!(debug.contains("[redacted]"));
-
-    // Also supports explicit `LIMINAL_SYNC_*` overrides.
-    let valid_override = AudienceSyncConfig::from_lookup(|k| match k {
-        client::SYNC_ORIGIN_ENV => Some("https://sync.example.test".to_owned()),
-        client::SYNC_API_KEY_ENV => Some("lim_nsk_override".to_owned()),
-        client::NEWSLETTER_ID_ENV => Some("nl_codewire_updates".to_owned()),
-        _ => None,
-    })
-    .unwrap()
-    .expect("valid override config");
-    assert_eq!(valid_override.origin, "https://sync.example.test");
 }
