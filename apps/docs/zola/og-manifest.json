@@ -1,426 +1,426 @@
 {
   "schema": 1,
-  "template_version": 1,
+  "template_version": 2,
   "width": 1200,
   "height": 630,
   "cards": {
     "/docs": {
-      "file": "og/index.2174da6aab.jpg",
-      "hash": "2174da6aab",
+      "file": "og/index.c9bc95d4b7.jpg",
+      "hash": "c9bc95d4b7",
       "title": "What is Codewire?",
       "description": "Personal Linux computers for AI agents and their humans. Isolated VMs with a credential proxy and network controls, locally or in the cloud."
     },
     "/docs/access": {
-      "file": "og/access.11d57b21cc.jpg",
-      "hash": "11d57b21cc",
+      "file": "og/access.958494e7cb.jpg",
+      "hash": "958494e7cb",
       "title": "Access",
       "description": "Terminal sessions, SSH, VS Code, file copy, ports, Git repositories, and graphical desktops."
     },
     "/docs/access/desktop": {
-      "file": "og/access-desktop.a0fac5a6ad.jpg",
-      "hash": "a0fac5a6ad",
+      "file": "og/access-desktop.1f9e93aac3.jpg",
+      "hash": "1f9e93aac3",
       "title": "Desktop",
       "description": "Start a graphical XFCE desktop with Chromium inside any environment via cw desktop or the dashboard Desktop panel."
     },
     "/docs/access/git": {
-      "file": "og/access-git.8bb4188943.jpg",
-      "hash": "8bb4188943",
+      "file": "og/access-git.c5b8df7051.jpg",
+      "hash": "c5b8df7051",
       "title": "Git repositories",
       "description": "Create environments from private GitHub repositories through the Codewire GitHub App or an SSH key, without a token in the environment."
     },
     "/docs/access/ports": {
-      "file": "og/access-ports.19422b9ae8.jpg",
-      "hash": "19422b9ae8",
+      "file": "og/access-ports.761936076f.jpg",
+      "hash": "761936076f",
       "title": "Ports and preview URLs",
       "description": "Publish a port inside an environment as an HTTPS preview URL (hosted) or on 127.0.0.1 and *.cw.localhost (local VM)."
     },
     "/docs/access/sessions": {
-      "file": "og/access-sessions.b340a6bfda.jpg",
-      "hash": "b340a6bfda",
+      "file": "og/access-sessions.ef465c8e70.jpg",
+      "hash": "ef465c8e70",
       "title": "Terminal sessions",
       "description": "Run commands that outlive your terminal, attach and detach, stream logs, send input, and wait for exit in scripts."
     },
     "/docs/access/ssh-and-vscode": {
-      "file": "og/access-ssh-and-vscode.d21d98119c.jpg",
-      "hash": "d21d98119c",
+      "file": "og/access-ssh-and-vscode.b79175fe96.jpg",
+      "hash": "b79175fe96",
       "title": "SSH, VS Code & files",
       "description": "Connect to any cloud sandbox or local VM with OpenSSH, scp, rsync, cw cp, port forwarding, or VS Code Remote-SSH."
     },
     "/docs/agents": {
-      "file": "og/agents.d3bf2ea2a1.jpg",
-      "hash": "d3bf2ea2a1",
+      "file": "og/agents.682652a088.jpg",
+      "hash": "682652a088",
       "title": "Agents & skills",
       "description": "Run Claude Code, Codex, and other coding agents interactively or as managed conversations, and attach local-VM skills."
     },
     "/docs/agents/amp": {
-      "file": "og/agents-amp.d74dac70fb.jpg",
-      "hash": "d74dac70fb",
+      "file": "og/agents-amp.98e8fe1c54.jpg",
+      "hash": "98e8fe1c54",
       "title": "Amp",
       "description": "Host Sourcegraph Amp self-hosted orbs on Codewire cloud sandboxes, or run the Amp CLI directly in a local VM or cloud sandbox."
     },
     "/docs/agents/claude-code-self-hosted-runner": {
-      "file": "og/agents-claude-code-self-hosted-runner.310f2dcaaf.jpg",
-      "hash": "310f2dcaaf",
+      "file": "og/agents-claude-code-self-hosted-runner.4910d0425f.jpg",
+      "hash": "4910d0425f",
       "title": "Claude Code's self-hosted runner",
       "description": "Run each Claude Code self-hosted session in its own Codewire cloud sandbox with restricted egress, created on demand by the orchestrator hook and removed when the runner exits."
     },
     "/docs/agents/mesh": {
-      "file": "og/agents-mesh.409d775954.jpg",
-      "hash": "409d775954",
+      "file": "og/agents-mesh.68bfa62e05.jpg",
+      "hash": "68bfa62e05",
       "title": "Mesh networks & your own machines",
       "description": "Connect cloud sandboxes, local VMs, and your own Linux machines on one private Mesh network for service-to-service traffic and remote cw --member agents."
     },
     "/docs/agents/run": {
-      "file": "og/agents-run.4948c4b4c5.jpg",
-      "hash": "4948c4b4c5",
+      "file": "og/agents-run.ac493c7005.jpg",
+      "hash": "ac493c7005",
       "title": "Messages, inbox & orchestration",
       "description": "Launch a lead and workers, send tasks with cw msg, read replies with cw inbox, steer or interrupt turns, and resume after stops."
     },
     "/docs/benchmarks": {
-      "file": "og/benchmarks.ee5ba381ab.jpg",
-      "hash": "ee5ba381ab",
+      "file": "og/benchmarks.6f4460c14d.jpg",
+      "hash": "6f4460c14d",
       "title": "Benchmarks",
       "description": "Reproducible Burst-100 Time to Interactive (TTI), warm snapshot boot, and live VM fork/checkpoint latency harnesses for Codewire microVMs, plus independent ComputeSDK leaderboard results."
     },
     "/docs/comparisons": {
-      "file": "og/comparisons.1e7dc75bca.jpg",
-      "hash": "1e7dc75bca",
+      "file": "og/comparisons.80293a1a60.jpg",
+      "hash": "80293a1a60",
       "title": "Comparisons",
       "description": "Architectural comparisons explaining how Codewire microVMs differ from shared-kernel containers for coding agents, sandboxes, and evaluations."
     },
     "/docs/comparisons/microvms-vs-containers": {
-      "file": "og/comparisons-microvms-vs-containers.a23ea1653a.jpg",
-      "hash": "a23ea1653a",
+      "file": "og/comparisons-microvms-vs-containers.a3809c33c6.jpg",
+      "hash": "a3809c33c6",
       "title": "MicroVMs vs containers",
       "description": "Compare hardware-virtualized Codewire microVMs (Cloud Hypervisor KVM) against shared-kernel Linux containers for untrusted agent code, Docker-in-sandbox, systemd, and live forks."
     },
     "/docs/environments": {
-      "file": "og/environments.533fdba0e3.jpg",
-      "hash": "533fdba0e3",
+      "file": "og/environments.07ebbd006b.jpg",
+      "hash": "07ebbd006b",
       "title": "Environments",
       "description": "Isolated Linux VMs on your machine or on the Codewire platform, plus trusted host sessions, all driven by one CLI."
     },
     "/docs/environments/codewire-yaml": {
-      "file": "og/environments-codewire-yaml.d068771a10.jpg",
-      "hash": "d068771a10",
+      "file": "og/environments-codewire-yaml.4f5d973ceb.jpg",
+      "hash": "4f5d973ceb",
       "title": "codewire.yaml",
       "description": "Describe an environment once in codewire.yaml so cw create builds it the same way locally or on the platform."
     },
     "/docs/environments/docker": {
-      "file": "og/environments-docker.8d0af48585.jpg",
-      "hash": "8d0af48585",
+      "file": "og/environments-docker.8cfa7dbbf0.jpg",
+      "hash": "8cfa7dbbf0",
       "title": "Docker inside an environment",
       "description": "Every cloud sandbox and local VM runs its own isolated Docker daemon with no access to your host's Docker socket."
     },
     "/docs/environments/hosts": {
-      "file": "og/environments-hosts.a11d888b6b.jpg",
-      "hash": "a11d888b6b",
+      "file": "og/environments-hosts.2da40c197a.jpg",
+      "hash": "2da40c197a",
       "title": "Hosts",
       "description": "Computers you own that provide VMs for your organization's environments. How a host connects to Codewire, who may use it, and how to set one up."
     },
     "/docs/environments/lifecycle": {
-      "file": "og/environments-lifecycle.2f4dfd9320.jpg",
-      "hash": "2f4dfd9320",
+      "file": "og/environments-lifecycle.934738367c.jpg",
+      "hash": "934738367c",
       "title": "Lifecycle",
       "description": "Stop, start, resize, protect, expire, and remove cloud sandboxes and local VMs."
     },
     "/docs/environments/presets": {
-      "file": "og/environments-presets.49a79baa0b.jpg",
-      "hash": "49a79baa0b",
+      "file": "og/environments-presets.1aec674730.jpg",
+      "hash": "1aec674730",
       "title": "Images & presets",
       "description": "The default Codewire workspace image (Ubuntu 24.04 + systemd + toolchains + Docker + agents), warm snapshots, and org-shared presets for cloud sandboxes."
     },
     "/docs/environments/resources": {
-      "file": "og/environments-resources.2853393dd3.jpg",
-      "hash": "2853393dd3",
+      "file": "og/environments-resources.f5b882e4f7.jpg",
+      "hash": "f5b882e4f7",
       "title": "Resources and limits",
       "description": "Default CPU, memory, and disk sizes, min/max ranges, resizing rules, organization quotas, and billing by state."
     },
     "/docs/install": {
-      "file": "og/install.5c40227311.jpg",
-      "hash": "5c40227311",
+      "file": "og/install.9ac2ff6306.jpg",
+      "hash": "9ac2ff6306",
       "title": "Install and sign in",
       "description": "Install cw on Linux, macOS, or Windows, set up local VMs or sign in, and uninstall."
     },
     "/docs/integrations": {
-      "file": "og/integrations.7085fe257e.jpg",
-      "hash": "7085fe257e",
+      "file": "og/integrations.e7c46a8cc4.jpg",
+      "hash": "e7c46a8cc4",
       "title": "Integrations",
       "description": "Connect Codewire microVMs to agent frameworks, eval and RL harnesses, sandbox routers, and developer tools."
     },
     "/docs/integrations/anchor-browser": {
-      "file": "og/integrations-anchor-browser.d5b5b76d70.jpg",
-      "hash": "d5b5b76d70",
+      "file": "og/integrations-anchor-browser.2144c9e06c.jpg",
+      "hash": "2144c9e06c",
       "title": "Anchor Browser",
       "description": "Run agent and automation code in a locked Codewire cloud sandbox or local VM and drive an Anchor Browser cloud session over HTTPS and CDP, with your Anchor API key held outside the VM."
     },
     "/docs/integrations/harbor": {
-      "file": "og/integrations-harbor.19beaa1005.jpg",
-      "hash": "19beaa1005",
+      "file": "og/integrations-harbor.b25c6c2ad4.jpg",
+      "hash": "b25c6c2ad4",
       "title": "Harbor (Terminal-Bench)",
       "description": "Run Terminal-Bench evaluations and RL rollouts on hardware-isolated Codewire microVMs using the codewire-harbor environment provider."
     },
     "/docs/integrations/herdr": {
-      "file": "og/integrations-herdr.2fe3bf8385.jpg",
-      "hash": "2fe3bf8385",
+      "file": "og/integrations-herdr.83428ba4a3.jpg",
+      "hash": "83428ba4a3",
       "title": "herdr",
       "description": "Open shells and coding agents in Codewire environments as herdr tabs with the Codewire plugin, or reach any environment over SSH from a herdr pane."
     },
     "/docs/integrations/inspect-ai": {
-      "file": "og/integrations-inspect-ai.94eed2373a.jpg",
-      "hash": "94eed2373a",
+      "file": "og/integrations-inspect-ai.ca4082d759.jpg",
+      "hash": "ca4082d759",
       "title": "UK AISI Inspect AI",
       "description": "Run UK AISI Inspect AI evaluations in hardware-isolated Codewire cloud microVMs with the inspect-codewire SandboxEnvironment plugin."
     },
     "/docs/integrations/langchain-deep-agents": {
-      "file": "og/integrations-langchain-deep-agents.d2a8fa0190.jpg",
-      "hash": "d2a8fa0190",
+      "file": "og/integrations-langchain-deep-agents.9d110b4f5b.jpg",
+      "hash": "9d110b4f5b",
       "title": "LangChain Deep Agents",
       "description": "Use langchain-codewire to run LangChain Deep Agents and LangGraph workflows inside hardware-isolated Codewire microVMs with snapshots and egress policies."
     },
     "/docs/integrations/orca": {
-      "file": "og/integrations-orca.6b1161ec1e.jpg",
-      "hash": "6b1161ec1e",
+      "file": "og/integrations-orca.9451389125.jpg",
+      "hash": "9451389125",
       "title": "Orca",
       "description": "Run each Orca workspace in its own Codewire local VM or cloud sandbox with the Codewire plugin, or connect Orca over SSH."
     },
     "/docs/integrations/pi-durable": {
-      "file": "og/integrations-pi-durable.90430dd1b2.jpg",
-      "hash": "90430dd1b2",
+      "file": "og/integrations-pi-durable.491a8a0cde.jpg",
+      "hash": "491a8a0cde",
       "title": "Pi (pi-durable)",
       "description": "Run a durable TypeScript agent with pi-durable and pi-env whose tools execute inside a Codewire microVM over SSH and survive host process restarts."
     },
     "/docs/integrations/rex": {
-      "file": "og/integrations-rex.9ef3a341b7.jpg",
-      "hash": "9ef3a341b7",
+      "file": "og/integrations-rex.da559d165c.jpg",
+      "hash": "da559d165c",
       "title": "Rex",
       "description": "Run a persistent Rex server inside any Codewire environment over SSH, or drive environments from Rex's command palette with the Codewire plugin."
     },
     "/docs/integrations/rivet": {
-      "file": "og/integrations-rivet.edd9b345b9.jpg",
-      "hash": "edd9b345b9",
+      "file": "og/integrations-rivet.d25201701a.jpg",
+      "hash": "d25201701a",
       "title": "Rivet sandbox-agent",
       "description": "Connect Rivet Actors and sandbox-agent to Codewire cloud microVMs using the stateless @codewire/rivet-sandbox provider adapter."
     },
     "/docs/integrations/t3-code": {
-      "file": "og/integrations-t3-code.234c38c57d.jpg",
-      "hash": "234c38c57d",
+      "file": "og/integrations-t3-code.51c0881a72.jpg",
+      "hash": "51c0881a72",
       "title": "T3 Code",
       "description": "Connect T3 Code Desktop to any Codewire cloud sandbox or local VM over SSH, or run a persistent T3 Code server inside an environment for mobile and T3 Connect access."
     },
     "/docs/organizations": {
-      "file": "og/organizations.ba68beffe9.jpg",
-      "hash": "ba68beffe9",
+      "file": "og/organizations.52f1c85a0e.jpg",
+      "hash": "52f1c85a0e",
       "title": "Organizations & teams",
       "description": "Accounts, two-factor sign-in, creating organizations, inviting members, roles, and sharing individual sandboxes."
     },
     "/docs/organizations/api-keys": {
-      "file": "og/organizations-api-keys.7ae67140cc.jpg",
-      "hash": "7ae67140cc",
+      "file": "og/organizations-api-keys.95a663a6ac.jpg",
+      "hash": "95a663a6ac",
       "title": "API keys",
       "description": "Run cloud sandboxes, checks, and agents from CI or scripts with an API key, JSON output, and exit-code checks."
     },
     "/docs/organizations/usage": {
-      "file": "og/organizations-usage.9f767e5d3a.jpg",
-      "hash": "9f767e5d3a",
+      "file": "og/organizations-usage.6cb75b47eb.jpg",
+      "hash": "6cb75b47eb",
       "title": "Usage and costs",
       "description": "Per-second billing for cloud sandboxes, checking balance with cw cost, what happens when credit runs out, and the Billing page."
     },
     "/docs/quickstart": {
-      "file": "og/quickstart.f8ec2b0ccd.jpg",
-      "hash": "f8ec2b0ccd",
+      "file": "og/quickstart.eeccec8492.jpg",
+      "hash": "eeccec8492",
       "title": "Quickstart",
       "description": "Install cw, create a cloud sandbox or local VM, run a Vite app inside it, and open it in your browser."
     },
     "/docs/reference": {
-      "file": "og/reference.44702bbf36.jpg",
-      "hash": "44702bbf36",
+      "file": "og/reference.7070d544b5.jpg",
+      "hash": "7070d544b5",
       "title": "Reference",
       "description": "CLI cheat sheet and command reference, codewire.yaml keys, troubleshooting, statuses and errors, security model, and SDKs."
     },
     "/docs/reference/cli": {
-      "file": "og/reference-cli.7291b00177.jpg",
-      "hash": "7291b00177",
+      "file": "og/reference-cli.8603d21bf4.jpg",
+      "hash": "8603d21bf4",
       "title": "CLI cheat sheet",
       "description": "Everyday cw commands for environments, sessions, agents, ports, files, secrets, credentials, and Mesh networks."
     },
     "/docs/reference/cli/access": {
-      "file": "og/reference-cli-access.dc7cc8792a.jpg",
-      "hash": "dc7cc8792a",
+      "file": "og/reference-cli-access.97e00e8f2c.jpg",
+      "hash": "97e00e8f2c",
       "title": "Access",
       "description": "CLI reference for cw run, exec, ls, attach, logs, send, wait, stop, and restart."
     },
     "/docs/reference/cli/agents": {
-      "file": "og/reference-cli-agents.21647f6f1b.jpg",
-      "hash": "21647f6f1b",
+      "file": "og/reference-cli-agents.15ee3b17f7.jpg",
+      "hash": "15ee3b17f7",
       "title": "Agents",
       "description": "msg, steer, interrupt and inbox for managed Codex and Claude Code conversations."
     },
     "/docs/reference/cli/configuration": {
-      "file": "og/reference-cli-configuration.27e8ccbbda.jpg",
-      "hash": "27e8ccbbda",
+      "file": "og/reference-cli-configuration.54b465a6d2.jpg",
+      "hash": "54b465a6d2",
       "title": "Config, flags & env vars",
       "description": "Global CLI flags, placement rules, where cw stores its files, and every environment variable cw reads."
     },
     "/docs/reference/cli/cw": {
-      "file": "og/reference-cli-cw.cd29b011d0.jpg",
-      "hash": "cd29b011d0",
+      "file": "og/reference-cli-cw.31da8e92d4.jpg",
+      "hash": "31da8e92d4",
       "title": "cw itself",
       "description": "version, install, upgrade, doctor, feedback, config and completion."
     },
     "/docs/reference/cli/environments": {
-      "file": "og/reference-cli-environments.fa40b1994c.jpg",
-      "hash": "fa40b1994c",
+      "file": "og/reference-cli-environments.ee77d7d4a6.jpg",
+      "hash": "ee77d7d4a6",
       "title": "Environments",
       "description": "CLI reference for create, fork, ls, info, trust, start, stop, restart, rm, update, resize, ports, local-https, cp, checkpoint, snapshots, presets, and setup."
     },
     "/docs/reference/cli/hosts": {
-      "file": "og/reference-cli-hosts.853062b4a9.jpg",
-      "hash": "853062b4a9",
+      "file": "og/reference-cli-hosts.6fb0e91d0e.jpg",
+      "hash": "6fb0e91d0e",
       "title": "Hosts",
       "description": "host and hosts, for computers that provide VMs for your organization's environments."
     },
     "/docs/reference/cli/networking": {
-      "file": "og/reference-cli-networking.e315397bb0.jpg",
-      "hash": "e315397bb0",
+      "file": "og/reference-cli-networking.76dd7bbe31.jpg",
+      "hash": "76dd7bbe31",
       "title": "Networking",
       "description": "network, mesh, control and member, and the global --member option for driving an enrolled trusted host."
     },
     "/docs/reference/cli/organizations": {
-      "file": "og/reference-cli-organizations.158a91ce91.jpg",
-      "hash": "158a91ce91",
+      "file": "og/reference-cli-organizations.ca03fa90d3.jpg",
+      "hash": "ca03fa90d3",
       "title": "Organizations",
       "description": "setup, login, logout, whoami, server, auth token, org, api-keys and cost."
     },
     "/docs/reference/cli/secrets-and-credentials": {
-      "file": "og/reference-cli-secrets-and-credentials.e248103a69.jpg",
-      "hash": "e248103a69",
+      "file": "og/reference-cli-secrets-and-credentials.6db213a474.jpg",
+      "hash": "6db213a474",
       "title": "Secrets and credentials",
       "description": "cw secrets for application secrets and cw credentials for provider credentials and profiles."
     },
     "/docs/reference/codewire-yaml": {
-      "file": "og/reference-codewire-yaml.c6a91b0a0a.jpg",
-      "hash": "c6a91b0a0a",
+      "file": "og/reference-codewire-yaml.532ec44fe1.jpg",
+      "hash": "532ec44fe1",
       "title": "codewire.yaml keys",
       "description": "Every key codewire.yaml accepts, with its type and limits."
     },
     "/docs/reference/errors": {
-      "file": "og/reference-errors.e56b63e837.jpg",
-      "hash": "e56b63e837",
+      "file": "og/reference-errors.99f6360100.jpg",
+      "hash": "99f6360100",
       "title": "Statuses and errors",
       "description": "Environment states reported by cw info and the dashboard, plus platform error codes and fixes."
     },
     "/docs/reference/for-agents": {
-      "file": "og/reference-for-agents.04b451d21d.jpg",
-      "hash": "04b451d21d",
+      "file": "og/reference-for-agents.9686ad4950.jpg",
+      "hash": "9686ad4950",
       "title": "Documentation for agents",
       "description": "Every page as Markdown, an index in llms.txt and the whole documentation in llms-full.txt, for agents and other tools that read text."
     },
     "/docs/reference/mcp": {
-      "file": "og/reference-mcp.6a567fbc2f.jpg",
-      "hash": "6a567fbc2f",
+      "file": "og/reference-mcp.b1298504ea.jpg",
+      "hash": "b1298504ea",
       "title": "Hosted MCP server",
       "description": "Connect AI agents to Codewire's hosted Streamable HTTP Model Context Protocol server at /mcp using OAuth 2.1 or API keys."
     },
     "/docs/reference/openssf": {
-      "file": "og/reference-openssf.05a739d43a.jpg",
-      "hash": "05a739d43a",
+      "file": "og/reference-openssf.05f708d3e2.jpg",
+      "hash": "05f708d3e2",
       "title": "OpenSSF security posture",
       "description": "Codewire's OpenSSF Scorecard and Best Practices status, with links to the authoritative results."
     },
     "/docs/reference/sdks": {
-      "file": "og/reference-sdks.137dcfa385.jpg",
-      "hash": "137dcfa385",
+      "file": "og/reference-sdks.be37c37ab5.jpg",
+      "hash": "be37c37ab5",
       "title": "SDKs",
       "description": "Install the Go, Python, TypeScript, and Rust SDKs, configure API keys or user tokens, attach personal profiles, and run tested examples."
     },
     "/docs/reference/security": {
-      "file": "og/reference-security.1c660d9474.jpg",
-      "hash": "1c660d9474",
+      "file": "og/reference-security.ec2b1e356a.jpg",
+      "hash": "ec2b1e356a",
       "title": "Security model",
       "description": "What isolates an environment, where secrets and credentials live, and what each placement does not protect."
     },
     "/docs/reference/troubleshooting": {
-      "file": "og/reference-troubleshooting.9ba9b0c07b.jpg",
-      "hash": "9ba9b0c07b",
+      "file": "og/reference-troubleshooting.da850745b7.jpg",
+      "hash": "da850745b7",
       "title": "Troubleshooting",
       "description": "Diagnose and recover cloud sandboxes and local VMs with cw info, cw doctor, cw logs, and cw daemon repair."
     },
     "/docs/secrets": {
-      "file": "og/secrets.4d552f497e.jpg",
-      "hash": "4d552f497e",
+      "file": "og/secrets.0941b0bd48.jpg",
+      "hash": "0941b0bd48",
       "title": "Secrets and credentials",
       "description": "Provider credentials stay outside your VM behind a proxy; application secrets are env vars your app reads."
     },
     "/docs/secrets/application-secrets": {
-      "file": "og/secrets-application-secrets.b2241af01e.jpg",
-      "hash": "b2241af01e",
+      "file": "og/secrets-application-secrets.c6d1f2a295.jpg",
+      "hash": "c6d1f2a295",
       "title": "Application secrets",
       "description": "Store write-only values like DATABASE_URL at organization, project, or personal scope and inject them into selected environments."
     },
     "/docs/secrets/credential-proxy": {
-      "file": "og/secrets-credential-proxy.dbe2b68ed0.jpg",
-      "hash": "dbe2b68ed0",
+      "file": "og/secrets-credential-proxy.4514808be2.jpg",
+      "hash": "4514808be2",
       "title": "Credential proxy",
       "description": "How Codewire's credential proxy swaps per-environment placeholders on bound HTTPS hosts, redacts responses, and keeps real keys outside the VM."
     },
     "/docs/secrets/credentials": {
-      "file": "og/secrets-credentials.1bfec4c666.jpg",
-      "hash": "1bfec4c666",
+      "file": "og/secrets-credentials.f599e4a470.jpg",
+      "hash": "f599e4a470",
       "title": "Credentials",
       "description": "Connect Codex, Claude, OpenAI, Anthropic, GitHub, and SSH keys outside your VM, then bundle them into a profile."
     },
     "/docs/secrets/egress": {
-      "file": "og/secrets-egress.fa2095f02b.jpg",
-      "hash": "fa2095f02b",
+      "file": "og/secrets-egress.6b4fee624d.jpg",
+      "hash": "6b4fee624d",
       "title": "Egress policies",
       "description": "Control which internet hosts and ports an environment can reach with built-in open, web, and locked policies or custom allowlists."
     },
     "/docs/secrets/sandbox-identity": {
-      "file": "og/secrets-sandbox-identity.a76d8ce90a.jpg",
-      "hash": "a76d8ce90a",
+      "file": "og/secrets-sandbox-identity.59a5a860f7.jpg",
+      "hash": "59a5a860f7",
       "title": "Sandbox identity tokens",
       "description": "A cloud Sandbox gets a short-lived OIDC token that proves which organization's Sandbox it is, for a verifier your organization registered, with no long-lived secret inside it."
     },
     "/docs/update": {
-      "file": "og/update.994a9899a3.jpg",
-      "hash": "994a9899a3",
+      "file": "og/update.4ff967145a.jpg",
+      "hash": "4ff967145a",
       "title": "Update and roll back",
       "description": "Upgrade cw from signed releases, roll back to any previous version without re-downloading, and move local VMs onto the new runtime."
     },
     "/docs/use-cases": {
-      "file": "og/use-cases.8980d3d6d8.jpg",
-      "hash": "8980d3d6d8",
+      "file": "og/use-cases.65c623c75a.jpg",
+      "hash": "65c623c75a",
       "title": "Use cases",
       "description": "End-to-end recipes for coding agents, preview environments, sandboxes, agentic collaboration, and evals & RL."
     },
     "/docs/use-cases/agentic-collaboration": {
-      "file": "og/use-cases-agentic-collaboration.d408a1ef0f.jpg",
-      "hash": "d408a1ef0f",
+      "file": "og/use-cases-agentic-collaboration.af6f39f5a0.jpg",
+      "hash": "af6f39f5a0",
       "title": "Agentic collaboration",
       "description": "Connect agents, services, and your own machines across cloud sandboxes and local VMs on one private Codewire Mesh network."
     },
     "/docs/use-cases/coding-agents": {
-      "file": "og/use-cases-coding-agents.edaffb0afa.jpg",
-      "hash": "edaffb0afa",
+      "file": "og/use-cases-coding-agents.c9832408e4.jpg",
+      "hash": "c9832408e4",
       "title": "Coding agents",
       "description": "Give each coding agent its own isolated VM, run leads and workers in parallel, and come back to their results later."
     },
     "/docs/use-cases/evals-and-rl": {
-      "file": "og/use-cases-evals-and-rl.5c12c5cce1.jpg",
-      "hash": "5c12c5cce1",
+      "file": "og/use-cases-evals-and-rl.b4909145b6.jpg",
+      "hash": "b4909145b6",
       "title": "Evals & RL",
       "description": "Run high-concurrency coding evaluations and reinforcement-learning rollouts on hardware-isolated Codewire microVMs with snapshots, live forks, checkpoints, and locked egress."
     },
     "/docs/use-cases/preview-environments": {
-      "file": "og/use-cases-preview-environments.3a11bd4b3f.jpg",
-      "hash": "3a11bd4b3f",
+      "file": "og/use-cases-preview-environments.c2f7ad09e5.jpg",
+      "hash": "c2f7ad09e5",
       "title": "Preview environments",
       "description": "Spin up a cloud sandbox per branch or pull request with an HTTPS preview URL and automatic TTL cleanup."
     },
     "/docs/use-cases/sandboxes": {
-      "file": "og/use-cases-sandboxes.46e9535931.jpg",
-      "hash": "46e9535931",
+      "file": "og/use-cases-sandboxes.0413d25031.jpg",
+      "hash": "0413d25031",
       "title": "Sandboxes",
       "description": "Run untrusted code or reproducible project environments in an isolated VM, with a copy, clone, or live mount of your workspace and optional credentials."
     }

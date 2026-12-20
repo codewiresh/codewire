@@ -9,7 +9,7 @@
  * automatically invalidate old previews.
  *
  * Usage:
- *   node apps/docs/zola/generate_og.mjs [--force] [--only /docs,/docs/quickstart]
+ *   node apps/docs/zola/generate_og.mjs [--force] [--only /docs,/docs/quickstart] [--site]
  */
 
 import { execFileSync } from "node:child_process";
@@ -19,7 +19,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import process from "node:process";
 
-export const OG_TEMPLATE_VERSION = 1;
+export const OG_TEMPLATE_VERSION = 2;
 const WIDTH = 1200;
 const HEIGHT = 630;
 
@@ -28,8 +28,16 @@ const REPO_ROOT = resolve(SITE_ROOT, "../../..");
 const ROUTES_PATH = join(SITE_ROOT, "routes.toml");
 const MANIFEST_PATH = join(SITE_ROOT, "og-manifest.json");
 const OG_DIR = join(SITE_ROOT, "static/og");
+const SITE_SHARE_PNG_PATH = join(REPO_ROOT, "packages/codewire-design/assets/share-1200x630.png");
 const WORDMARK_PATH = join(SITE_ROOT, "static/codewire-wordmark.svg");
 const FONTS_DIR = join(REPO_ROOT, "crates/codewire-dashboard-web/assets/fonts");
+
+const SITE_SHARE_CARD = {
+  canonical: "",
+  title: "Personal computers for\nagents and humans.",
+  description:
+    "Persistent Linux VMs with a credential proxy and network controls, locally or in the cloud.",
+};
 
 function slugFor(canonical) {
   if (canonical === "/docs") return "index";
@@ -115,8 +123,12 @@ function titleFontSize(title) {
 }
 
 function renderCardHtml({ canonical, title, description, fonts, wordmarkSvg }) {
-  const pathSuffix = canonical === "/docs" ? "/docs" : canonical;
-  const fontSize = titleFontSize(title);
+  const pathSuffix = canonical || "";
+  const titleHtml = String(title)
+    .split("\n")
+    .map((line) => escapeHtml(line))
+    .join("<br>");
+  const fontSize = title.includes("\n") ? 72 : titleFontSize(title);
 
   return `<!doctype html>
 <html lang="en">
@@ -148,147 +160,96 @@ function renderCardHtml({ canonical, title, description, fonts, wordmarkSvg }) {
     width: ${WIDTH}px;
     height: ${HEIGHT}px;
     overflow: hidden;
-    background: #111317;
-    color: #e4e6ec;
+    background: #000000;
+    color: #ffffff;
     font-family: "Schibsted Grotesk", -apple-system, BlinkMacSystemFont, sans-serif;
     -webkit-font-smoothing: antialiased;
-  }
-  .canvas {
-    position: relative;
-    width: ${WIDTH}px;
-    height: ${HEIGHT}px;
-    padding: 28px;
-    background-color: #111317;
-    background-image:
-      radial-gradient(64% 92% at 12% 10%, rgba(231, 225, 203, 0.16) 0%, transparent 72%),
-      radial-gradient(56% 86% at 88% 16%, rgba(124, 198, 235, 0.15) 0%, transparent 70%),
-      radial-gradient(68% 84% at 52% 108%, rgba(174, 181, 196, 0.10) 0%, transparent 74%);
+    text-rendering: geometricPrecision;
   }
   .card {
-    position: relative;
-    width: 100%;
-    height: 100%;
+    width: ${WIDTH}px;
+    height: ${HEIGHT}px;
+    background: #000000;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    padding: 46px 54px 40px;
-    border-radius: 20px;
-    border: 1px solid rgba(231, 225, 203, 0.16);
-    background: linear-gradient(155deg, rgba(24, 27, 33, 0.78) 0%, rgba(17, 19, 23, 0.88) 100%);
-    overflow: hidden;
-  }
-  .motif {
-    position: absolute;
-    right: -64px;
-    top: 108px;
-    width: 390px;
-    height: 360px;
-    opacity: 0.20;
-    pointer-events: none;
+    padding: 76px 88px 68px 88px;
   }
   .top {
-    position: relative;
-    z-index: 2;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 24px;
-  }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 14px;
   }
   .brand svg {
     display: block;
-    height: 46px;
+    height: 40px;
     width: auto;
-    color: #e7e1cb;
+    color: #ffffff;
   }
   .body {
-    position: relative;
-    z-index: 2;
     display: flex;
     flex-direction: column;
     gap: 24px;
-    max-width: 820px;
+    max-width: 1020px;
     margin: auto 0;
-    padding: 4px 0;
   }
   h1 {
     font-size: ${fontSize}px;
-    font-weight: 700;
-    line-height: 1.07;
+    font-weight: 600;
+    line-height: 1.05;
     letter-spacing: -0.032em;
-    color: #ebe6d6;
+    color: #ffffff;
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
   .desc {
-    font-size: 34px;
+    font-size: 27px;
     font-weight: 400;
-    line-height: 1.32;
-    letter-spacing: -0.012em;
-    color: #b7becd;
-    max-width: 810px;
+    line-height: 1.38;
+    letter-spacing: -0.01em;
+    color: rgba(255, 255, 255, 0.72);
+    max-width: 880px;
     display: -webkit-box;
     -webkit-line-clamp: 3;
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
   .foot {
-    position: relative;
-    z-index: 2;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding-top: 22px;
-    border-top: 1px solid rgba(231, 225, 203, 0.12);
+    padding-top: 24px;
+    border-top: 1px solid rgba(255, 255, 255, 0.16);
     font-family: "Geist Mono", monospace;
   }
   .url {
-    font-size: 18px;
-    color: #9ba3b4;
+    font-size: 19px;
+    color: rgba(255, 255, 255, 0.56);
     letter-spacing: -0.01em;
   }
   .url strong {
-    color: #e7e1cb;
-    font-weight: 600;
+    color: #ffffff;
+    font-weight: 500;
   }
 </style>
 </head>
 <body>
-  <div class="canvas">
-    <div class="card">
-      <svg class="motif" viewBox="0 0 390 360" fill="none" aria-hidden="true">
-        <rect x="172" y="34" width="166" height="86" rx="14" stroke="#e7e1cb" stroke-width="1.5"/>
-        <rect x="64" y="154" width="152" height="78" rx="14" stroke="#7cc6eb" stroke-width="1.25" stroke-dasharray="5 5"/>
-        <rect x="242" y="154" width="132" height="78" rx="39" stroke="#aeb5c4" stroke-width="1.25"/>
-        <rect x="148" y="264" width="166" height="66" rx="12" stroke="#aeb5c4" stroke-width="1.25"/>
-        <path d="M255 120 V138 Q255 146 247 146 H148 Q140 146 140 154" stroke="#aeb5c4" stroke-width="1.35"/>
-        <path d="M255 120 V138 Q255 146 263 146 H300 Q308 146 308 154" stroke="#e7e1cb" stroke-width="1.35"/>
-        <path d="M140 232 V248 Q140 256 148 256 H223 Q231 256 231 264" stroke="#7cc6eb" stroke-width="1.35" stroke-dasharray="4 4"/>
-        <circle cx="255" cy="77" r="14" stroke="#e7e1cb" stroke-width="1.35"/>
-        <circle cx="308" cy="193" r="10" stroke="#aeb5c4" stroke-width="1.25"/>
-      </svg>
+  <div class="card">
+    <header class="top">
+      <div class="brand">
+        ${wordmarkSvg}
+      </div>
+    </header>
 
-      <header class="top">
-        <div class="brand">
-          ${wordmarkSvg}
-        </div>
-      </header>
+    <main class="body">
+      <h1>${titleHtml}</h1>
+      <p class="desc">${escapeHtml(description)}</p>
+    </main>
 
-      <main class="body">
-        <h1>${escapeHtml(title)}</h1>
-        <p class="desc">${escapeHtml(description)}</p>
-      </main>
-
-      <footer class="foot">
-        <span class="url"><strong>codewire.sh</strong>${escapeHtml(pathSuffix)}</span>
-      </footer>
-    </div>
+    <footer class="foot">
+      <span class="url"><strong>codewire.sh</strong>${escapeHtml(pathSuffix)}</span>
+    </footer>
   </div>
 </body>
 </html>`;
@@ -355,6 +316,7 @@ function findChromiumExecutable() {
 async function main() {
   const args = process.argv.slice(2);
   const force = args.includes("--force");
+  const renderSite = args.includes("--site");
   const onlyIdx = args.indexOf("--only");
   const onlySet = onlyIdx >= 0 && args[onlyIdx + 1]
     ? new Set(args[onlyIdx + 1].split(",").map((s) => s.trim()).filter(Boolean))
@@ -396,7 +358,7 @@ async function main() {
     return !existsSync(join(OG_DIR, entry.filename));
   });
 
-  if (toRender.length > 0) {
+  if (toRender.length > 0 || renderSite) {
     const chromium = await loadPlaywright();
     const executablePath = findChromiumExecutable();
     const browserEnv = Object.fromEntries(
@@ -424,6 +386,17 @@ async function main() {
           quality: 92,
           omitBackground: false,
         });
+      }
+      if (renderSite) {
+        const html = renderCardHtml({ ...SITE_SHARE_CARD, fonts, wordmarkSvg });
+        await page.setContent(html, { waitUntil: "load" });
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({
+          path: SITE_SHARE_PNG_PATH,
+          type: "png",
+          omitBackground: false,
+        });
+        console.log(`Site OG card rendered: ${SITE_SHARE_PNG_PATH}`);
       }
     } finally {
       await browser.close();

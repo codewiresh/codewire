@@ -82,7 +82,7 @@
 "public.log_in" = "登录"
 "public.sign_up" = "注册"
 "public.menu" = "菜单"
-"home.title" = "Codewire：面向智能体与开发者的沙箱。"
+"home.title" = "Codewire：面向智能体与人类的个人计算机。"
 "home.description" = "面向 AI 智能体与开发者的持久化隔离 Linux 虚拟机，支持本地或云端运行，统一 CLI 与 SDK。"
 "pricing.title" = "定价 — Codewire"
 "pricing.description" = "本地 VM 永久免费。云端方案包含每月计算额度、凭据与密钥代理以及网络出口控制。"

@@ -89,12 +89,12 @@ pub(crate) const DESKTOP_VIEWER_SCRIPT_PATH: &str = "/assets/codewire/desktop-vi
 pub(crate) const LOGO_PATH: &str = "/assets/codewire/logo-v1.svg";
 pub(crate) const BRAND_WORDMARK_PATH: &str = "/assets/codewire/brand-wordmark-v1.svg";
 pub(crate) const BRAND_ICON_PATH: &str = "/assets/codewire/brand-icon-v1.svg";
-/// The image a link to a public page shows when it is shared: the wordmark,
-/// centred inside a 630×630 safe square on a 1200×630 canvas, rendered from
-/// `logo/share-1200x630.svg` with `rsvg-convert`. Emit only one `og:image`
+/// The image a link to a public page shows when it is shared: pure-black
+/// 1200×630 card with white wordmark and headline, rendered with
+/// `node apps/docs/zola/generate_og.mjs --site`. Emit only one `og:image`
 /// tag per page; multiple tags cause Apple's LinkPresentation (iMessage) to
 /// render a split 2-up gallery collage.
-pub(crate) const SHARE_IMAGE_PATH: &str = "/assets/codewire/share-1200x630-v2.png";
+pub(crate) const SHARE_IMAGE_PATH: &str = "/assets/codewire/share-1200x630-v3.png";
 /// 180×180 PNG touch icon rendered from `logo/avatar.svg` with `rsvg-convert`
 /// for iOS/macOS LinkPresentation and Safari.
 pub(crate) const APPLE_TOUCH_ICON_PATH: &str = "/assets/codewire/apple-touch-icon-v1.png";

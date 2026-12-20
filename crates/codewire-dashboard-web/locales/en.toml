@@ -82,7 +82,7 @@
 "public.log_in" = "Log in"
 "public.sign_up" = "Sign up"
 "public.menu" = "Menu"
-"home.title" = "Codewire: Sandboxes for agents and humans."
+"home.title" = "Codewire: Personal computers for agents and humans."
 "home.description" = "Persistent, isolated Linux machines for agents and their humans, on your own computer or in the cloud, with the same CLI and SDK."
 "pricing.title" = "Pricing — Codewire"
 "pricing.description" = "Local VMs are free forever. Cloud plans include monthly compute allowances, Credentials + Secrets Proxy, and Network Egress Controls on every level."

@@ -83,7 +83,7 @@
 "public.log_in" = "ログイン"
 "public.sign_up" = "新規登録"
 "public.menu" = "メニュー"
-"home.title" = "Codewire: エージェントと人間のためのサンドボックス。"
+"home.title" = "Codewire: エージェントと人間のためのパーソナルコンピュータ。"
 "home.description" = "エージェントとその人間のための永続的で分離されたLinuxマシン。ローカルでもクラウドでも、同じCLIとSDKで。"
 "pricing.title" = "料金 — Codewire"
 "pricing.description" = "ローカルVMはずっと無料。クラウドプランには毎月のコンピュート枠、認証情報＋シークレットプロキシ、ネットワークエグレス制御が含まれます。"
