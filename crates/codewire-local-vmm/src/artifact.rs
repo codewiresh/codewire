@@ -263,6 +263,23 @@ impl AdmittedArtifact {
             executable: false,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn admit_test_file(root: &PrivateRoot, name: &str, bytes: &[u8]) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = root.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let spec = ArtifactSpec {
+            path: PathBuf::from(name),
+            sha256: digest,
+            size: u64::try_from(bytes.len()).unwrap(),
+            architecture: ArtifactArchitecture::host().unwrap(),
+        };
+        admit_one(root, &spec, false).unwrap()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

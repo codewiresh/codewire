@@ -241,3 +241,98 @@ fn build_work_sockets_pass_image_build_vm_config_validation() {
     drop(long_opened);
     drop(long_created);
 }
+
+fn minimal_initramfs_with_marker(marker: &[u8]) -> Vec<u8> {
+    let mut init = vec![0; 64];
+    init[..4].copy_from_slice(b"\x7fELF");
+    init.extend_from_slice(marker);
+
+    let mut archive = Vec::new();
+    let push_entry = |out: &mut Vec<u8>, name: &[u8], mode: u32, body: &[u8]| {
+        let namesize = name.len() + 1;
+        let header = format!(
+            "070701{ino:08x}{mode:08x}{uid:08x}{gid:08x}{nlink:08x}{mtime:08x}{filesize:08x}{devmajor:08x}{devminor:08x}{rdevmajor:08x}{rdevminor:08x}{namesize:08x}{check:08x}",
+            ino = 1,
+            mode = mode,
+            uid = 0,
+            gid = 0,
+            nlink = 1,
+            mtime = 0,
+            filesize = body.len(),
+            devmajor = 0,
+            devminor = 0,
+            rdevmajor = 0,
+            rdevminor = 0,
+            namesize = namesize,
+            check = 0,
+        );
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(name);
+        out.push(0);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out.extend_from_slice(body);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    };
+    push_entry(&mut archive, b"init", 0o100_755, &init);
+    push_entry(&mut archive, b"TRAILER!!!", 0, &[]);
+    archive
+}
+
+#[tokio::test]
+async fn image_build_vm_refuses_outdated_guest_seed_abi_before_opening_work() {
+    use crate::artifact::{AdmittedArtifact, AdmittedArtifacts, ArtifactError};
+
+    let (_temp, root) = short_temp_root();
+    let outdated = AdmittedArtifact::admit_test_file(
+        &root,
+        "initramfs-outdated.cpio",
+        &minimal_initramfs_with_marker(b"\0CWGUESTABI\0seed=16;cw_catalog=1;net=2\0"),
+    );
+    let outdated_artifacts = AdmittedArtifacts::for_test(
+        AdmittedArtifact::for_test("/unused/ch"),
+        AdmittedArtifact::for_test("/unused/kernel"),
+        outdated,
+    );
+    let error = run_image_build_vm(
+        &outdated_artifacts,
+        &root,
+        "not-a-uuid",
+        Path::new("/unused/staged.raw"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ImageBuildError::Artifact(ArtifactError::GuestSeedProtocolUnsupported(_))
+        ),
+        "expected GuestSeedProtocolUnsupported, got {error:?}"
+    );
+
+    let current = AdmittedArtifact::admit_test_file(
+        &root,
+        "initramfs-current.cpio",
+        &minimal_initramfs_with_marker(codewire_vmm_guest_probe::GUEST_RUNTIME_ABI_MARKER),
+    );
+    let current_artifacts = AdmittedArtifacts::for_test(
+        AdmittedArtifact::for_test("/unused/ch"),
+        AdmittedArtifact::for_test("/unused/kernel"),
+        current,
+    );
+    let error = run_image_build_vm(
+        &current_artifacts,
+        &root,
+        "not-a-uuid",
+        Path::new("/unused/staged.raw"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, ImageBuildError::InvalidWork),
+        "expected current ABI to pass and reach InvalidWork, got {error:?}"
+    );
+}

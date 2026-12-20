@@ -23,7 +23,7 @@ use super::{
     wait_for_network_progress_attempt,
 };
 use crate::CloudHypervisorRunner;
-use crate::artifact::AdmittedArtifacts;
+use crate::artifact::{AdmittedArtifacts, ArtifactError};
 use crate::artifact_store::RuntimeArtifactStore;
 #[cfg(target_os = "linux")]
 use crate::cloud_hypervisor::{CloudHypervisorConfigError, ImageBuildVmConfig};
@@ -81,6 +81,8 @@ pub enum ImageBuildError {
     #[cfg(target_os = "macos")]
     #[error("the image disk builder's VMM configuration is invalid")]
     Config,
+    #[error(transparent)]
+    Artifact(#[from] ArtifactError),
     #[error("the image disk builder's runtime artifacts are unavailable")]
     ArtifactStore,
     #[error(transparent)]
@@ -397,6 +399,7 @@ pub async fn run_image_build_vm(
     work_name: &str,
     staged_disk: &Path,
 ) -> Result<(), ImageBuildError> {
+    artifacts.require_current_guest_seed_abi()?;
     let work = BuildWork::open(state_root, work_name)?;
     let bytes =
         Zeroizing::new(std::fs::read(&work.seed).map_err(|_| ImageBuildError::InvalidWork)?);
@@ -482,6 +485,7 @@ impl CloudHypervisorRunner {
         content: &ContentStore,
         image: &ResolvedImage,
     ) -> Result<AdmittedImageDisk, ImageBuildError> {
+        self.artifacts.require_current_guest_seed_abi()?;
         let prepared = prepare_image_build(&self.state_root, store, lock, content, image)?;
         let staged_disk = store.staged_disk_path(prepared.staged_name())?;
         run_image_build_vm(

@@ -120,6 +120,10 @@ async fn publish_registry_image(
         .publish
         .as_ref()
         .ok_or_else(|| failure("--image needs --publish"))?;
+    if let Err(error) = runner.require_current_guest_seed_abi() {
+        observation("image_disk.build_error", runner_error_class(&error));
+        return Err(error.into());
+    }
     let pulling = Instant::now();
     let image = match RegistryResolver::new(content)?
         .resolve_anonymous(reference)

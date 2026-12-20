@@ -340,6 +340,14 @@ impl CloudHypervisorRunner {
         preflight().map_err(RunnerError::from)
     }
 
+    /// Reopen the admitted initramfs and verify its guest init matches this
+    /// host's current seed ABI before pulling or staging an image build.
+    pub fn require_current_guest_seed_abi(&self) -> Result<(), RunnerError> {
+        self.artifacts
+            .require_current_guest_seed_abi()
+            .map_err(RunnerError::from)
+    }
+
     /// Reopen the admitted product initramfs and return its exact static
     /// BusyBox payload for a credential-free OCI setup fixture.
     pub fn read_sealed_guest_busybox(&self) -> Result<Vec<u8>, RunnerError> {
