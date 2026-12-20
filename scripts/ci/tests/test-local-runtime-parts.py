@@ -1698,8 +1698,10 @@ class SourcesTest(unittest.TestCase):
     def test_initramfs_inputs_are_the_guest_root_pins(self):
         inputs = sources.load_pins()["initramfs_inputs"]
         script = (ROOT / "scripts/ci/verify/build-local-vmm-initramfs.sh").read_text()
-        for target, prefix, arch, runc in (("aarch64-unknown-linux-musl", "ARM64", "aarch64", "arm64"),
-                                           ("x86_64-unknown-linux-musl", "X86_64", "x86_64", "amd64")):
+        for target, prefix, arch, busybox_rev, runc in (
+            ("aarch64-unknown-linux-musl", "ARM64", "aarch64", "r31", "arm64"),
+            ("x86_64-unknown-linux-musl", "X86_64", "x86_64", "r34", "amd64"),
+        ):
             pins = inputs[target]
             with self.subTest(target=target):
                 self.assertIn(f"readonly {prefix}_RUNC_SHA256='{pins['runc']['sha256']}'", script)
@@ -1707,7 +1709,7 @@ class SourcesTest(unittest.TestCase):
                 self.assertIn(pins["busybox"]["sha256"], script)
                 self.assertIn(pins["busybox"]["url"], script)
                 self.assertEqual(pins["busybox"]["url"], "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/"
-                                                         f"{arch}/busybox-static-1.37.0-r31.apk")
+                                                         f"{arch}/busybox-static-1.37.0-{busybox_rev}.apk")
                 self.assertEqual(pins["busybox"]["member"], "bin/busybox.static")
                 self.assertEqual(pins["runc"]["url"],
                                  f"https://github.com/opencontainers/runc/releases/download/v1.5.1/runc.{runc}")

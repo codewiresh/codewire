@@ -25,12 +25,11 @@ readonly ARM64_RUNC_SHA256='ca70e7dbd6616ca782a59b5d3ac86909123fdaa9fa3f89dcf290
 # and exact aports commit 8c52e01869b07e2731a88b5744d52829974d0fe9:
 # https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/busybox-static-1.37.0-r31.apk
 readonly ARM64_BUSYBOX_SHA256='8fd942e4eb7271171409be6706ced768270bc8006676422e3f92614a3c191421'
-# bin/busybox.static from the same Alpine v3.23 busybox-static 1.37.0-r31 for
-# x86_64. The signed APK has SHA-256
-# 8f0e3a6bc31df93b2f6933ce0b33c880b818c2dff8eb06d3345d1c6e93f3ab59 and the same
-# aports commit:
-# https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/busybox-static-1.37.0-r31.apk
-readonly X86_64_BUSYBOX_SHA256='861096954daffbc5ddf1014378eaed564f3a6b734d068f1bc92bbb9eb7ffbed9'
+# bin/busybox.static from Alpine v3.23 busybox-static 1.37.0-r34 for x86_64.
+# The signed APK has SHA-256
+# 60c7d4e8d9e4db18d4cc19c9765452c940697a39a75d1d540ce36688b24347dc:
+# https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/busybox-static-1.37.0-r34.apk
+readonly X86_64_BUSYBOX_SHA256='cfb7eac98dd47b927e87a5c4efed1a3b5bdebfc8026b4c9cead33fe75962ed17'
 
 usage() {
   printf '%s\n' \

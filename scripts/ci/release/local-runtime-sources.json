@@ -61,10 +61,10 @@
     },
     "x86_64-unknown-linux-musl": {
       "busybox": {
-        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/busybox-static-1.37.0-r31.apk",
-        "sha256": "8f0e3a6bc31df93b2f6933ce0b33c880b818c2dff8eb06d3345d1c6e93f3ab59",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/busybox-static-1.37.0-r34.apk",
+        "sha256": "60c7d4e8d9e4db18d4cc19c9765452c940697a39a75d1d540ce36688b24347dc",
         "member": "bin/busybox.static",
-        "member_sha256": "861096954daffbc5ddf1014378eaed564f3a6b734d068f1bc92bbb9eb7ffbed9"
+        "member_sha256": "cfb7eac98dd47b927e87a5c4efed1a3b5bdebfc8026b4c9cead33fe75962ed17"
       },
       "runc": {
         "url": "https://github.com/opencontainers/runc/releases/download/v1.5.1/runc.amd64",
