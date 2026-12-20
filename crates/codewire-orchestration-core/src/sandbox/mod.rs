@@ -59,8 +59,7 @@ pub fn canonical_workspace_runtime_image() -> &'static str {
 /// the dashboard send. It and the earlier published digests older clients or
 /// stored presets still send all resolve to
 /// [`canonical_workspace_runtime_image`].
-pub const PUBLIC_CANONICAL_WORKSPACE_RUNTIME_IMAGE: &str =
-    codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE;
+pub const PUBLIC_CANONICAL_WORKSPACE_RUNTIME_IMAGE: &str = codewire_workspace_image::PUBLIC_IMAGE;
 
 /// Mirrors `sandbox.IsCanonicalWorkspaceRuntimeImage`.
 pub fn is_canonical_workspace_runtime_image(image_ref: &str) -> bool {

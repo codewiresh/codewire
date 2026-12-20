@@ -196,7 +196,8 @@
         "codewire-mesh": ["crates/codewire-mesh/migrations/**"],
         "codewire-server-core": ["crates/codewire-server-core/migrations/**"]
       },
-      "explicit_inputs": ["rust-toolchain.toml"]
+      "explicit_inputs": ["rust-toolchain.toml"],
+      "exclude_files": ["crates/codewire-workspace-image/src/pin.rs"]
     },
     "cw_runtime_image_asset": {
       "kind": "composite",
@@ -248,7 +249,8 @@
         "crates/codewire-types",
         "crates/codewire-udp-relay",
         "crates/codewire-workspace-hack"
-      ]
+      ],
+      "exclude_files": ["crates/codewire-workspace-image/src/pin.rs"]
     },
     "dashboard_image": {
       "kind": "file-set",
@@ -303,7 +305,8 @@
         "scripts/ci/images/pipeline-identity.sh",
         "scripts/ci/setup/fetch-openbao-harbor-credentials.sh",
         "third_party/sqlx-sqlite-unused/**"
-      ]
+      ],
+      "exclude_files": ["crates/codewire-workspace-image/src/pin.rs"]
     },
     "derp_image": {
       "kind": "file-set",
@@ -348,7 +351,8 @@
         "docker-bake.hcl",
         "proto/**",
         "third_party/sqlx-sqlite-unused/**"
-      ]
+      ],
+      "exclude_files": ["crates/codewire-workspace-image/src/pin.rs"]
     },
     "egress_node_binary": {
       "kind": "rust-package",

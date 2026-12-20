@@ -189,7 +189,7 @@ mod tests {
     #[test]
     fn image_template_config_for_runtime_preserves_previous_canonical_digest_backed_by_standard_disk()
      {
-        let prev_digest = codewire_server_core::runtime_images::workspace_image::PREVIOUS_DIGESTS
+        let prev_digest = codewire_workspace_image::PREVIOUS_DIGESTS
             .first()
             .expect("previous workspace digest");
         let configured_repo = crate::sandbox::runtime_images::configured().workspace_repository();

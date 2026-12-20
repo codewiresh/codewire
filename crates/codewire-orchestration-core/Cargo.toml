@@ -31,6 +31,7 @@ codewire-server-core = { workspace = true, features = ["kubernetes-identity", "o
 codewire-tls = { workspace = true }
 codewire-trustee-custody = { workspace = true }
 codewire-workload-secrets = { workspace = true }
+codewire-workspace-image = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 aws-credential-types = { workspace = true }

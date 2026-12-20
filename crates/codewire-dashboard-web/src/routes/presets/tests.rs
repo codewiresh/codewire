@@ -517,7 +517,7 @@ async fn non_admin_member_cannot_see_or_submit_add_preset() {
 
 #[test]
 fn presets_page_enables_custom_image_inputs_and_validates_refs() {
-    let default_image = codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE;
+    let default_image = codewire_workspace_image::PUBLIC_IMAGE;
     let organization = crate::view::OrganizationContext {
         id: "org-safe".into(),
         name: "Safe organization".into(),
@@ -636,7 +636,7 @@ fn presets_page_enables_custom_image_inputs_and_validates_refs() {
 
 #[test]
 fn apply_preset_project_updates_sets_custom_image_and_defaults_empty_image() {
-    let default_image = codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE;
+    let default_image = codewire_workspace_image::PUBLIC_IMAGE;
     let empty_image_form = PresetFormView {
         install_command: "cargo build".to_owned(),
         ..Default::default()
@@ -705,8 +705,5 @@ async fn create_preset_without_image_defaults_to_canonical_workspace_image() {
     let spec =
         codewire_project_proto::from_proto(created[0].project_spec.clone().into_option().unwrap())
             .unwrap();
-    assert_eq!(
-        spec.image,
-        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
-    );
+    assert_eq!(spec.image, codewire_workspace_image::PUBLIC_IMAGE);
 }

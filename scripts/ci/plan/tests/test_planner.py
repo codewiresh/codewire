@@ -2848,5 +2848,105 @@ class ImageDriverInputTests(unittest.TestCase):
                         )
 
 
+class WorkspacePinCascadeTests(unittest.TestCase):
+    def test_normalized_excluded_files_rejects_unsafe_or_duplicate_entries(self) -> None:
+        self.assertEqual(planner.normalized_excluded_files({}, "rust-package"), [])
+        self.assertEqual(
+            planner.normalized_excluded_files(
+                {"exclude_files": ["crates/codewire-workspace-image/src/pin.rs"]},
+                "rust-package",
+            ),
+            ["crates/codewire-workspace-image/src/pin.rs"],
+        )
+        for bad in (
+            "not-a-list",
+            [""],
+            ["/abs/path.rs"],
+            ["../escape.rs"],
+            ["crates/*/pin.rs"],
+            ["a.rs", "a.rs"],
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(planner.PlannerError):
+                    planner.normalized_excluded_files({"exclude_files": bad}, "rust-package")
+
+    def test_workspace_pin_does_not_cascade_into_egress_support_or_pod_runtime(self) -> None:
+        pin_file = "crates/codewire-workspace-image/src/pin.rs"
+        self.assertEqual(
+            PRODUCTION_GRAPH["artifacts"]["workspace_cw_binary"].get("exclude_files"),
+            [pin_file],
+        )
+        self.assertEqual(
+            PRODUCTION_GRAPH["artifacts"]["cw_runtime_image_asset"].get("exclude_files"),
+            [pin_file],
+        )
+        self.assertNotIn("exclude_files", PRODUCTION_GRAPH["artifacts"]["cw_cli_release_assets"])
+        self.assertIn(pin_file, PRODUCTION_GRAPH["artifacts"]["workspace_disk_image"]["inputs"])
+
+        def fingerprinted_paths(doc: dict) -> set[str]:
+            found: set[str] = set()
+            if isinstance(doc, dict):
+                for item in doc.get("files", []):
+                    if isinstance(item, dict) and isinstance(item.get("path"), str):
+                        found.add(item["path"])
+                if isinstance(doc.get("inputs"), dict):
+                    found |= fingerprinted_paths(doc["inputs"])
+            return found
+
+        # Index tracked files only so untracked .tmp/ scratch FIFOs created by
+        # parallel test runs never cause TreeIndex to fail.
+        tracked = subprocess.check_output(
+            ["git", "-C", str(REPOSITORY_ROOT), "ls-files", "-z"],
+        ).split(b"\0")
+        entries: dict[str, planner.IndexedPath] = {}
+        for raw_rel in tracked:
+            if not raw_rel:
+                continue
+            rel = raw_rel.decode("utf-8")
+            full = REPOSITORY_ROOT / rel
+            if full.is_symlink():
+                entries[rel] = planner.IndexedPath(
+                    rel, "symlink", 0o777, planner.sha256_bytes(os.readlink(full).encode())
+                )
+            elif full.is_file():
+                st = full.stat()
+                entries[rel] = planner.IndexedPath(
+                    rel, "file", st.st_mode & 0o777, planner.sha256_bytes(full.read_bytes())
+                )
+        tree_index = planner.TreeIndex(REPOSITORY_ROOT, _precomputed_entries=entries)
+        cache: dict = {}
+        universes: dict = {}
+        for unaffected in (
+            "egress_node_binary",
+            "egress_image",
+            "workspace_cw_binary",
+            "cw_runtime_image_asset",
+            "workspace_image",
+            "pod_runtime_image",
+            "daemon_image",
+            "mesh_image",
+            "derp_image",
+        ):
+            fp = planner.artifact_fingerprint(
+                unaffected, REPOSITORY_ROOT, PRODUCTION_GRAPH, None, tree_index, cache,
+                cargo_universes=universes,
+            )
+            self.assertNotIn(
+                pin_file,
+                fingerprinted_paths(fp.document),
+                f"{unaffected} must not fingerprint {pin_file}",
+            )
+        for affected in ("cw_cli_release_assets", "workspace_disk_image"):
+            fp = planner.artifact_fingerprint(
+                affected, REPOSITORY_ROOT, PRODUCTION_GRAPH, None, tree_index, cache,
+                cargo_universes=universes,
+            )
+            self.assertIn(
+                pin_file,
+                fingerprinted_paths(fp.document),
+                f"{affected} must still fingerprint {pin_file}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

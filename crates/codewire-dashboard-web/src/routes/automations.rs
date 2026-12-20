@@ -248,7 +248,7 @@ pub(crate) struct AutomationsListPageView {
 
 impl AutomationsListPageView {
     pub(crate) fn default_image(&self) -> &'static str {
-        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+        codewire_workspace_image::PUBLIC_IMAGE
     }
 }
 
@@ -267,7 +267,7 @@ pub(crate) struct AutomationDetailPageView {
 
 impl AutomationDetailPageView {
     pub(crate) fn default_image(&self) -> &'static str {
-        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+        codewire_workspace_image::PUBLIC_IMAGE
     }
 }
 
@@ -390,7 +390,7 @@ fn build_automation_project_spec(
     };
     let spec = codewire_project::ProjectSpec {
         schema_version: codewire_project::PROJECT_SCHEMA_VERSION,
-        image: codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE.to_owned(),
+        image: codewire_workspace_image::PUBLIC_IMAGE.to_owned(),
         repositories,
         working_directory,
         install_command: form.install_command.clone(),

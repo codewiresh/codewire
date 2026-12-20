@@ -2605,7 +2605,7 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         tailscale_accept_routes: true,
         tailscale_connections: None,
         visibility: "private".to_owned(),
-        image: codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE.to_owned(),
+        image: codewire_workspace_image::PUBLIC_IMAGE.to_owned(),
         repositories: vec![EnvironmentRepositoryFormRow {
             index: 100,
             url: String::new(),
@@ -6575,7 +6575,7 @@ mod tests {
             uses_protected_secret_bindings: false,
             official: false,
         }];
-        let default_image = codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE;
+        let default_image = codewire_workspace_image::PUBLIC_IMAGE;
         let html = EnvironmentCreateFormTemplate {
             organization: &organization,
             form: &form,

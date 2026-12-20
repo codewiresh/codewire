@@ -1804,7 +1804,7 @@ impl EnvironmentRow {
     pub(crate) fn is_custom_image(&self) -> bool {
         let trimmed = self.image.trim();
         !trimmed.is_empty()
-            && trimmed != codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+            && trimmed != codewire_workspace_image::PUBLIC_IMAGE
             && !trimmed.starts_with("ghcr.io/codewiresh/workspace@")
             && !trimmed.starts_with("ghcr.io/codewiresh/workspace-systemd@")
     }
@@ -2910,7 +2910,7 @@ impl EnvironmentCreateFormView {
     /// copy of it. Orchestration resolves it to the same digest at the
     /// deployment's configured repository.
     pub(crate) fn default_image(&self) -> &'static str {
-        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+        codewire_workspace_image::PUBLIC_IMAGE
     }
 
     pub(crate) fn uses_custom_image(&self) -> bool {
@@ -4078,7 +4078,7 @@ pub(crate) struct PresetsPageView {
 
 impl PresetsPageView {
     pub(crate) fn default_image(&self) -> &'static str {
-        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+        codewire_workspace_image::PUBLIC_IMAGE
     }
 }
 

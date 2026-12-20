@@ -3461,7 +3461,7 @@ credentials: {profile: user/work}
         // The public mirror of the same digest, earlier published digests that
         // older clients and stored presets still send, and the short workspace
         // names all resolve to the configured repository's reference.
-        use codewire_server_core::runtime_images::workspace_image as pin;
+        use codewire_workspace_image as pin;
         let previous: Vec<String> = pin::PREVIOUS_DIGESTS
             .iter()
             .map(|digest| format!("{}@{digest}", pin::PUBLIC_REPOSITORY))

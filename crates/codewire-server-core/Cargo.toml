@@ -33,7 +33,6 @@ k8s-openapi = { workspace = true, optional = true }
 # The span-free Kubernetes client (span_free.rs) builds kube's connector stack.
 hyper-timeout = { workspace = true, optional = true }
 codewire-daemon-proto = { workspace = true, optional = true }
-codewire-workspace-image = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }

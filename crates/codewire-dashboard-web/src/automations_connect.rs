@@ -79,7 +79,7 @@ impl AutomationRow {
     }
 
     pub(crate) fn default_image(&self) -> &'static str {
-        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE
+        codewire_workspace_image::PUBLIC_IMAGE
     }
 
     pub(crate) fn is_custom_image(&self) -> bool {

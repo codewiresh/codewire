@@ -30,6 +30,7 @@ codewire-proto = { workspace = true }
 codewire-server-core = { workspace = true, features = ["kubernetes-identity", "otel"] }
 codewire-tls = { workspace = true }
 codewire-workload-secrets = { workspace = true }
+codewire-workspace-image = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true, features = ["ws"] }

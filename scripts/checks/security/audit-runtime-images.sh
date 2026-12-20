@@ -148,7 +148,7 @@ cd "$ROOT"
 # Orchestration appends it to the repository a deployment configures
 # (CODEWIRE_WORKSPACE_IMAGE_REPOSITORY); the CLI's and the dashboard's default
 # is the same digest at the public GHCR mirror.
-readonly runtime_defaults='crates/codewire-server-core/src/runtime_images.rs'
+readonly runtime_defaults='crates/codewire-orchestration-core/src/sandbox/mod.rs'
 if ! python3 scripts/ci/images/workspace-image-pin.py show >/dev/null; then
   echo "runtime image audit: the published workspace pin is not well formed" >&2
   exit 1
@@ -227,7 +227,7 @@ fi
 for assertion in \
   "crates/codewire-orchestration-core/src/sandbox/mod.rs:runtime_images::configured().workspace_image()" \
   "crates/codewire-orchestration-core/src/sandbox/runtime_images.rs:workspace_image::image_at(workspace_repository)" \
-  "$runtime_defaults:pub const PUBLIC_WORKSPACE_IMAGE: &str = codewire_workspace_image::PUBLIC_IMAGE;" \
+  "$runtime_defaults:codewire_workspace_image::PUBLIC_IMAGE;" \
   "crates/codewire-cli/src/commands/collaboration.rs:codewire_workspace_image::PUBLIC_IMAGE" \
   "crates/codewire-orchestration-core/src/sandbox/template/mod.rs:$dind_image"; do
   path="${assertion%%:*}"

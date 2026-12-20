@@ -27,6 +27,7 @@ codewire-proto = { workspace = true, features = ["client"] }
 # `otel`: the SSR server continues its API calls' traces when
 # OTEL_EXPORTER_OTLP_ENDPOINT is set (codewire-server-core/src/obs.rs).
 codewire-server-core = { workspace = true, features = ["otel"] }
+codewire-workspace-image = { workspace = true }
 codewire-workload-secrets = { workspace = true }
 connectrpc = { workspace = true, features = ["client"] }
 flate2 = { workspace = true }

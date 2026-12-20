@@ -1142,6 +1142,27 @@ def normalized_excluded_crates(spec: dict[str, Any], artifact_kind: str) -> list
     return crates
 
 
+def normalized_excluded_files(spec: dict[str, Any], artifact_kind: str) -> list[str]:
+    raw = spec.get("exclude_files")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise PlannerError(f"{artifact_kind} exclude_files must be a list")
+    paths: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, str) or not entry:
+            raise PlannerError(f"{artifact_kind} excluded file must be a non-empty string")
+        if "\x00" in entry or "\\" in entry or entry.startswith("/") or any(c in entry for c in "*?["):
+            raise PlannerError(f"unsafe {artifact_kind} excluded file: {entry!r}")
+        normalized = posixpath.normpath(entry)
+        if normalized in ("", ".", "..") or normalized.startswith("../") or normalized != entry:
+            raise PlannerError(f"non-normalized {artifact_kind} excluded file: {entry!r}")
+        paths.append(normalized)
+    if len(paths) != len(set(paths)):
+        raise PlannerError(f"{artifact_kind} exclude_files contains a duplicate")
+    return paths
+
+
 def is_excluded_non_cli_source(path: str, excluded_crates: Iterable[str]) -> bool:
     for crate in excluded_crates:
         prefix = crate + "/"
@@ -1216,12 +1237,14 @@ def file_set_fingerprint(
     *,
     artifact_kind: str = "file-set",
 ) -> ArtifactFingerprint:
-    allowed_fields = {"kind", "inputs", "exclude_non_cli_crates"}
+    allowed_fields = {"kind", "inputs", "exclude_non_cli_crates", "exclude_files"}
     unexpected = sorted(set(spec) - allowed_fields)
     if unexpected:
         raise PlannerError(f"{artifact_kind} has unsupported fields: {unexpected}")
     patterns = normalized_input_patterns(spec, artifact_kind)
     excluded_crates = normalized_excluded_crates(spec, artifact_kind)
+    excluded_files = normalized_excluded_files(spec, artifact_kind)
+    excluded_file_set = set(excluded_files)
     tree_index = index or TreeIndex(tree)
     files: dict[str, dict[str, Any]] = {}
     for pattern in patterns:
@@ -1232,6 +1255,8 @@ def file_set_fingerprint(
                 raise PlannerError(f"{artifact_kind} input is not a regular file: {entry.path}")
             if excluded_crates and is_excluded_non_cli_source(entry.path, excluded_crates):
                 continue
+            if entry.path in excluded_file_set:
+                continue
             files[entry.path] = indexed_file_record(entry)
     document: dict[str, Any] = {
         "patterns": patterns,
@@ -1239,6 +1264,8 @@ def file_set_fingerprint(
     }
     if excluded_crates:
         document["exclude_non_cli_crates"] = excluded_crates
+    if excluded_files:
+        document["exclude_files"] = excluded_files
     return ArtifactFingerprint(sha256_bytes(canonical_json(document)), document)
 
 
@@ -1281,6 +1308,7 @@ def rust_fingerprint(
         for pattern in spec.get("package_inputs", {}).get(package["name"], []):
             add_pattern_entries(tree_index, pattern, files, artifact=True)
     excluded_crates = normalized_excluded_crates(spec, "rust-package")
+    excluded_files = normalized_excluded_files(spec, "rust-package")
     for pattern in spec.get("explicit_inputs", []):
         add_pattern_entries(
             tree_index,
@@ -1289,6 +1317,8 @@ def rust_fingerprint(
             artifact=True,
             excluded_crates=excluded_crates,
         )
+    for excluded_path in excluded_files:
+        files.pop(excluded_path, None)
 
     document = {
         "package": spec["package"],
@@ -1299,6 +1329,8 @@ def rust_fingerprint(
         "lock_records": reachable_lock_records(tree, spec["lockfile"], closure, index=tree_index),
         "files": [files[key] for key in sorted(files)],
     }
+    if excluded_files:
+        document["exclude_files"] = excluded_files
     return RustFingerprint(
         sha256_bytes(canonical_json(document)),
         document,
@@ -1420,7 +1452,7 @@ def rust_cache_fingerprint(
 
 
 def composite_dependencies(spec: dict[str, Any]) -> list[str]:
-    allowed_fields = {"kind", "dependencies", "inputs", "exclude_non_cli_crates"}
+    allowed_fields = {"kind", "dependencies", "inputs", "exclude_non_cli_crates", "exclude_files"}
     unexpected = sorted(set(spec) - allowed_fields)
     if unexpected:
         raise PlannerError(f"composite has unsupported fields: {unexpected}")
@@ -1468,6 +1500,8 @@ def artifact_fingerprint(
         own_spec: dict[str, Any] = {"kind": "file-set", "inputs": spec.get("inputs")}
         if "exclude_non_cli_crates" in spec:
             own_spec["exclude_non_cli_crates"] = spec["exclude_non_cli_crates"]
+        if "exclude_files" in spec:
+            own_spec["exclude_files"] = spec["exclude_files"]
         own = file_set_fingerprint(
             tree,
             own_spec,

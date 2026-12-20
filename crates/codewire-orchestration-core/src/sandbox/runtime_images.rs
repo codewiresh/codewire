@@ -7,7 +7,7 @@
 
 use std::sync::OnceLock;
 
-use codewire_server_core::runtime_images::workspace_image;
+use codewire_workspace_image as workspace_image;
 
 /// Repository the default workspace image is pulled from. The published
 /// digest (`codewire-workspace-image`) is appended to it.

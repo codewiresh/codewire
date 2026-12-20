@@ -381,7 +381,7 @@ fn render_presets_validation_response(
 
 fn default_preset_create_form() -> PresetFormView {
     PresetFormView {
-        image: codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE.to_owned(),
+        image: codewire_workspace_image::PUBLIC_IMAGE.to_owned(),
         cpu: "2000".to_owned(),
         memory: "8192".to_owned(),
         disk: "120".to_owned(),
@@ -474,7 +474,7 @@ fn apply_preset_project_updates(
 ) -> Result<(), codewire_project::ProjectError> {
     let image = form.image.trim();
     project_spec.image = if image.is_empty() {
-        codewire_server_core::runtime_images::PUBLIC_WORKSPACE_IMAGE.to_owned()
+        codewire_workspace_image::PUBLIC_IMAGE.to_owned()
     } else {
         image.to_owned()
     };

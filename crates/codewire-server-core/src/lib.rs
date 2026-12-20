@@ -63,7 +63,6 @@ pub mod peer_token;
 pub mod pod_identity;
 pub mod rate_limit;
 pub mod revocation;
-pub mod runtime_images;
 pub mod sandbox_api_token;
 pub mod span_free;
 pub mod validation;
