@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_DAEMON_GUEST_PORT, HostedSettings, HostedTokens, HostedWorkspaceInit,
@@ -231,7 +231,7 @@ pub async fn boot_metal_hosted_standby(
     let prepare_ms = t_prepare.elapsed().as_millis();
     let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
     let t_start = Instant::now();
-    let running = match runner.start(prepared).await {
+    let mut running = match runner.start(prepared).await {
         Ok(running) => running,
         Err(error) => {
             log_forwarder.abort();
@@ -239,13 +239,29 @@ pub async fn boot_metal_hosted_standby(
         }
     };
     let start_ms = t_start.elapsed().as_millis();
+
+    // Start the per-VM platform-peer network worker during standby (zero tenant
+    // state: it only forwards static platform peers) so guest-probe's network
+    // readiness succeeds immediately and standby VMs never hit the guest
+    // network readiness timeout while sitting warm, and claim pays 0 ms here.
+    let t_net = Instant::now();
+    if let Err(error) = running
+        .start_network_worker(&cfg.cw_binary, BOOT_TIMEOUT)
+        .await
+    {
+        log_forwarder.abort();
+        let _ = running.stop().await;
+        return Err(error.into());
+    }
+    let network_worker_ms = t_net.elapsed().as_millis();
     eprintln!(
-        "metal-hosted-timing: phase=standby vcpus={} memory_mib={} disk_gib={} prepare_ms={} start_ms={} standby_total_ms={}",
+        "metal-hosted-timing: phase=standby vcpus={} memory_mib={} disk_gib={} prepare_ms={} start_ms={} network_worker_ms={} standby_total_ms={}",
         spec.vcpus,
         spec.memory_mib,
         spec.disk_gib,
         prepare_ms,
         start_ms,
+        network_worker_ms,
         t_boot.elapsed().as_millis(),
     );
 
@@ -256,8 +272,11 @@ pub async fn boot_metal_hosted_standby(
 }
 
 /// Activate an already-started standby VM by handing over tenant settings +
-/// tokens, starting the per-VM broker network worker, and waiting for guest
-/// terminal readiness.
+/// tokens over vsock. Returns immediately after `hosted::hand_over` succeeds
+/// so orchestration can call `store_backend` and admit the guest daemon's very
+/// first `BindWorkspace` + `EgressService::Admit` without waiting on
+/// `authenticated_guest_terminal_stage` (orchestration still gates readiness on
+/// workspace binding and daemon health).
 pub async fn activate_metal_hosted_standby(
     standby: MetalHostedStandbyVm,
     cfg: &MetalHostedGuestConfig,
@@ -287,42 +306,10 @@ pub async fn activate_metal_hosted_standby(
     }
     let hand_over_ms = t_hand_over.elapsed().as_millis();
 
-    let t_net = Instant::now();
-    if let Err(error) = running
-        .start_network_worker(&cfg.cw_binary, BOOT_TIMEOUT)
-        .await
-    {
-        log_forwarder.abort();
-        let _ = running.stop().await;
-        return Err(error.into());
-    }
-    let network_worker_ms = t_net.elapsed().as_millis();
-
-    let t_stage = Instant::now();
-    let stage = match running
-        .authenticated_guest_terminal_stage(Duration::from_secs(90))
-        .await
-    {
-        Ok(stage) => stage,
-        Err(error) => {
-            log_forwarder.abort();
-            let _ = running.stop().await;
-            return Err(error.into());
-        }
-    };
-    let terminal_stage_ms = t_stage.elapsed().as_millis();
-    if stage.is_failure() {
-        log_forwarder.abort();
-        let _ = running.stop().await;
-        return Err(PodRuntimeError::GuestFailed(format!("{stage:?}")));
-    }
-
     eprintln!(
-        "metal-hosted-timing: phase=activate vm_id={} hand_over_ms={} network_worker_ms={} terminal_stage_ms={} activate_total_ms={}",
+        "metal-hosted-timing: phase=activate vm_id={} hand_over_ms={} activate_total_ms={}",
         spec.vm_id,
         hand_over_ms,
-        network_worker_ms,
-        terminal_stage_ms,
         t_activate.elapsed().as_millis(),
     );
 
