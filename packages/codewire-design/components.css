@@ -1116,11 +1116,27 @@ p.cw-dialog-body:not(.cw-alert),
 
 .cw-row-list > li {
   min-width: 0;
+  margin-inline: calc(var(--space-2) * -1);
   padding-block: var(--space-4);
+  padding-inline: var(--space-2);
+  transition:
+    background-color var(--button-transition-ms) ease,
+    border-color var(--button-transition-ms) ease;
 }
 
 .cw-row-list > li + li {
   border-top: var(--border-width) solid var(--border-subtle);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cw-row-list > li:hover {
+    border-radius: var(--radius-lg);
+    background: var(--bg-surface-hover);
+  }
+  .cw-row-list > li:hover,
+  .cw-row-list > li:hover + li {
+    border-top-color: transparent;
+  }
 }
 
 .cw-row-list > li:first-child {
@@ -1654,11 +1670,11 @@ p.cw-dialog-body:not(.cw-alert),
   display: inline-grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   justify-self: start;
-  gap: var(--space-1);
-  padding: var(--space-1);
+  gap: var(--space-0-5);
+  padding: var(--space-0-5);
   border: var(--border-width) solid var(--border);
   border-radius: var(--radius-pill);
-  background: var(--bg-surface);
+  background: var(--bg-secondary);
 }
 
 .cw-mode-option {
@@ -1673,19 +1689,87 @@ p.cw-dialog-body:not(.cw-alert),
   background: transparent;
   color: var(--fg-secondary);
   font: inherit;
-  font-size: var(--text-secondary);
+  font-size: var(--text-small);
   font-weight: var(--weight-medium);
   line-height: var(--leading-none);
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  user-select: none;
+  transition:
+    transform var(--button-transition-ms) var(--ease-out),
+    background-color var(--button-transition-ms) ease,
+    color var(--button-transition-ms) ease,
+    box-shadow var(--button-transition-ms) ease;
 }
 
 .cw-mode-option:hover { color: var(--fg-primary); }
 
+.cw-mode-option:active { transform: scale(var(--button-press-scale)); }
+
 .cw-mode-option[aria-pressed="true"] {
   background: var(--bg-inverse);
   color: var(--fg-inverse);
+}
+
+/* General-purpose pill segmented control (filter bars, Add Secret mode toggles,
+   inline settings choices). Uses a calm elevated active pill on dark surfaces. */
+.cw-segmented {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--space-0-5);
+  padding: var(--space-0-5);
+  border: var(--border-width) solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--bg-secondary);
+  justify-self: start;
+}
+
+.cw-segmented-option {
+  display: inline-flex;
+  min-height: var(--control-height-sm);
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1-5);
+  padding: 0 var(--space-3);
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--fg-secondary);
+  font: inherit;
+  font-size: var(--text-small);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-none);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    transform var(--button-transition-ms) var(--ease-out),
+    background-color var(--button-transition-ms) ease,
+    border-color var(--button-transition-ms) ease,
+    color var(--button-transition-ms) ease,
+    box-shadow var(--button-transition-ms) ease;
+}
+
+.cw-segmented-option:hover:not(:disabled, [aria-disabled="true"]) {
+  color: var(--fg-primary);
+}
+
+.cw-segmented-option:active:not(:disabled, [aria-disabled="true"]) {
+  transform: scale(var(--button-press-scale));
+}
+
+.cw-segmented-option[aria-pressed="true"],
+.cw-segmented-option[aria-selected="true"] {
+  border-color: var(--border);
+  background: var(--bg-composer-pill);
+  color: var(--fg-heading);
+}
+
+.cw-segmented-option:disabled,
+.cw-segmented-option[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.42;
 }
 
 .cw-theme-grid {
@@ -1904,4 +1988,284 @@ p.cw-dialog-body:not(.cw-alert),
 
 @media (scripting: none) {
   .cw-api-key-permissions-actions { display: none; }
+}
+
+/* Settings organization primitives: clean hairline-separated horizontal rows
+   (label + 1-line description on left, compact control on right), rail search,
+   and hairline-separated groups with zero box-in-a-box cards. */
+.cw-settings-rail-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-bottom: var(--space-3);
+}
+
+.cw-settings-rail-search > .cw-icon {
+  position: absolute;
+  inset-inline-start: var(--space-3);
+  pointer-events: none;
+}
+
+.cw-settings-rail-search > .cw-input {
+  width: 100%;
+}
+
+.cw-settings-rail-group + .cw-settings-rail-group {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: var(--border-width) solid var(--border-subtle);
+}
+
+.cw-settings-section {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.cw-settings-section + .cw-settings-section {
+  margin-top: var(--space-6);
+}
+
+.cw-settings-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  min-height: var(--control-height-sm);
+}
+
+.cw-settings-section-title {
+  margin: 0;
+  color: var(--fg-heading);
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+}
+
+.cw-settings-rows {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: var(--border-width) solid var(--border-subtle);
+}
+
+.cw-settings-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-4);
+  padding-block: var(--space-3);
+  border-bottom: var(--border-width) solid var(--border-subtle);
+  transition:
+    background-color var(--button-transition-ms) ease,
+    border-color var(--button-transition-ms) ease;
+}
+
+.cw-settings-row--interactive {
+  margin-inline: calc(var(--space-2) * -1);
+  padding-inline: var(--space-2);
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cw-settings-row--interactive:hover {
+    border-radius: var(--radius-lg);
+    background: var(--bg-surface-hover);
+  }
+  .cw-settings-row--interactive:hover,
+  .cw-settings-row:has(+ .cw-settings-row--interactive:hover) {
+    border-bottom-color: transparent;
+  }
+  .cw-settings-rows:has(> .cw-settings-row--interactive:first-child:hover) {
+    border-top-color: transparent;
+  }
+}
+
+.cw-settings-row-copy {
+  display: grid;
+  gap: var(--space-0-5);
+  min-width: 0;
+}
+
+.cw-settings-row-label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--fg-heading);
+  font-size: var(--text-secondary);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-ui);
+}
+
+.cw-settings-row-desc {
+  margin: 0;
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+  line-height: var(--leading-body);
+}
+
+.cw-settings-row-control {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+/* Filter bar inside Settings panes (search input + segmented filter pills). */
+.cw-settings-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.cw-settings-filter-bar > .cw-settings-rail-search {
+  flex: 1 1 auto;
+  margin-bottom: 0;
+}
+
+/* Simplified Add Secret form primitives: compact Image-1 proportions and calm progressive disclosure. */
+.cw-secret-dialog-compact {
+  width: min(var(--prose-narrow), calc(100vw - var(--space-8)));
+}
+
+.cw-secret-dialog-compact > .cw-dialog-header {
+  padding: var(--space-4) var(--space-5) var(--space-2);
+  border-bottom: 0;
+  background: transparent;
+}
+
+.cw-secret-dialog-compact > .cw-dialog-body {
+  padding: var(--space-2) var(--space-5) var(--space-4);
+}
+
+.cw-secret-dialog-compact > .cw-dialog-actions {
+  padding: 0 var(--space-5) var(--space-4);
+  border-top: 0;
+}
+
+.cw-secret-simple-form {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.cw-secret-simple-form .cw-field {
+  gap: var(--space-1);
+}
+
+.cw-secret-simple-form [data-secret-binding-section] {
+  display: grid;
+  gap: var(--space-3);
+}
+
+@media (scripting: enabled) {
+  .cw-secret-simple-form[data-secret-delivery="plain"] [data-secret-binding-section],
+  .cw-secret-simple-form[data-secret-presentation="basic"] [data-secret-header-fields],
+  .cw-secret-simple-form[data-secret-presentation="basic_user"] [data-secret-header-fields],
+  .cw-secret-simple-form:not([data-secret-presentation="basic"]) [data-secret-basic-fields] {
+    display: none;
+  }
+}
+
+.cw-secret-host-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.cw-secret-label-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.cw-secret-presets {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.cw-secret-preset-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0-5) var(--space-2);
+  border: var(--border-width) solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--bg-secondary);
+  color: var(--fg-secondary);
+  font: inherit;
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-ui);
+  cursor: pointer;
+  transition:
+    transform var(--button-transition-ms) var(--ease-out),
+    background-color var(--button-transition-ms) ease,
+    border-color var(--button-transition-ms) ease,
+    color var(--button-transition-ms) ease;
+}
+
+.cw-secret-preset-pill:hover {
+  border-color: var(--border-hover);
+  background: var(--bg-surface-hover);
+  color: var(--fg-primary);
+}
+
+.cw-secret-preset-pill:active {
+  transform: scale(var(--button-press-scale));
+}
+
+.cw-secret-preset-pill[aria-pressed="true"] {
+  border-color: var(--border-hover);
+  background: var(--bg-composer-pill);
+  color: var(--fg-heading);
+}
+
+.cw-secret-advanced {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: var(--border-width) solid var(--border-subtle);
+}
+
+.cw-secret-advanced > summary {
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+  cursor: pointer;
+  list-style: none;
+}
+
+.cw-secret-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+
+.cw-secret-advanced > summary:hover {
+  color: var(--fg-primary);
+}
+
+@media (max-width: 48rem) {
+  .cw-settings-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+  .cw-settings-row-control {
+    justify-content: flex-start;
+  }
+  .cw-secret-host-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cw-mode-option:active,
+  .cw-segmented-option:active,
+  .cw-secret-preset-pill:active {
+    transform: none;
+  }
 }

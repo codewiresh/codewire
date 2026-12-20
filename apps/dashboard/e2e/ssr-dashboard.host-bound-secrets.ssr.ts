@@ -45,13 +45,18 @@ test("project secrets show Back above title, Add secret modal with uncollapsed p
 
   const plainRow = rows.filter({ hasText: "DATABASE_URL" });
   await expect(plainRow.locator(".cw-secret-delivery")).toHaveText("Plain in environment");
-  await expect(plainRow.getByText("Protect", { exact: true })).toBeVisible();
-  await expect(plainRow.getByText("Rename", { exact: true })).toBeVisible();
+  await plainRow.getByLabel("Actions for DATABASE_URL").click();
+  await expect(plainRow.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
+  await expect(plainRow.getByRole("button", { name: "Rename", exact: true })).toBeVisible();
+  await expect(plainRow.getByRole("button", { name: "Delete", exact: true })).toBeVisible();
+  await plainRow.getByLabel("Actions for DATABASE_URL").click();
 
   const multiRow = rows.filter({ hasText: "FANCY_TOKEN" });
   await expect(multiRow.locator(".cw-secret-delivery")).toHaveText("Bound to api.fancy.com +1");
-  await expect(multiRow.getByText("Hosts", { exact: true })).toBeVisible();
-  await expect(multiRow.getByText("Rename", { exact: true })).toHaveCount(0);
+  await multiRow.getByLabel("Actions for FANCY_TOKEN").click();
+  await expect(multiRow.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
+  await expect(multiRow.getByRole("button", { name: "Rename", exact: true })).toHaveCount(0);
+  await multiRow.getByLabel("Actions for FANCY_TOKEN").click();
 
   const presetRow = rows.filter({ hasText: "STRIPE_KEY" });
   await expect(presetRow.locator(".cw-secret-delivery")).toHaveText("Bound to api.stripe.com · preset stripe");
@@ -92,6 +97,7 @@ test("personal secrets Edit dialog opens cleanly for plain secrets, upgrades to 
   await page.goto(fixture("settings-secrets"));
   const row = page.locator(".cw-personal-secret-row").filter({ has: page.getByRole("heading", { name: "DATABASE_URL", exact: true }) });
   await expect(row).toContainText("Plain in environment");
+  await row.getByLabel("Actions for DATABASE_URL").click();
   await row.getByRole("button", { name: "Edit", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Edit DATABASE_URL", exact: true });
   await expect(dialog).toBeVisible();
@@ -223,6 +229,7 @@ test("personal secrets Add dialog switches smoothly between plain and host-bound
   const fancyRow = page.locator(".cw-personal-secret-row").filter({ has: page.getByRole("heading", { name: "FANCY_TOKEN", exact: true }) });
   await expect(fancyRow).toContainText("Bound to api.fancy.com +1");
   await expect(fancyRow).toContainText("X-Api-Key");
+  await fancyRow.getByLabel("Actions for FANCY_TOKEN").click();
   await fancyRow.getByRole("button", { name: "Edit", exact: true }).click();
   const editDialog = page.getByRole("dialog", { name: "Edit FANCY_TOKEN", exact: true });
   await expect(editDialog).toBeVisible();

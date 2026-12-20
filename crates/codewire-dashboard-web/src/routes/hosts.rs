@@ -134,7 +134,7 @@ mod tests {
             "",
         );
         assert!(html.contains("<title>Hosts · Test organization · Codewire</title>"));
-        assert!(html.contains(r#"<h2 id="hosts-title" class="cw-card-title">Hosts (2)</h2>"#));
+        assert!(html.contains(r#"<h2 id="hosts-title" class="cw-section-title">Hosts (2)</h2>"#));
         assert!(html.contains("<strong>build-box</strong>"));
         assert!(html.contains("Linux x86-64 · Owned by Ada Lovelace"));
         assert!(html.contains("Up to 2 VMs · 8 GiB memory"));

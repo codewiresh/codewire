@@ -76,7 +76,7 @@
     <a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/networks/" aria-label="{{ view.i18n.t("nav.mesh_networks") }}" title="{{ view.i18n.t("nav.mesh_networks") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-mesh"/></svg></a>
     {% if view.selected_organization_automations %}<a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/automations/" aria-label="{{ view.i18n.t("nav.automations") }}" title="{{ view.i18n.t("nav.automations") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-spark"/></svg></a>{% endif %}
     {% if view.selected_organization_artifacts %}<a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/artifacts/" aria-label="Artifacts" title="Artifacts"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-layers"/></svg></a>{% endif %}
-    <a class="cw-dock-btn" href="{{ view.settings_url }}" data-settings-modal-trigger aria-label="{{ view.i18n.t("nav.settings") }}" title="{{ view.i18n.t("nav.settings") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-settings"/></svg></a>
+    <a class="cw-dock-btn" href="/{{ view.selected_organization_slug }}/snapshots/" aria-label="{{ view.i18n.t("nav.snapshots") }}" title="{{ view.i18n.t("nav.snapshots") }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-box"/></svg></a>
   </div>
   {% endif %}
 
@@ -93,11 +93,6 @@
         <p class="cw-user-menu-identity">{{ view.user_name }}</p>
         <button class="cw-menu-item" type="button" data-quick-search-open><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-search"/></svg><span>Search</span><span class="cw-menu-meta">⌘K</span></button>
         <a class="cw-menu-item" href="{{ view.settings_url }}" data-settings-modal-trigger><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-settings"/></svg><span>{{ view.i18n.t("nav.settings") }}</span><span class="cw-menu-meta">⌘,</span></a>
-        {% if !view.selected_organization_slug.is_empty() %}
-        <a class="cw-menu-item" href="/{{ view.selected_organization_slug }}/hosts/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-monitor"/></svg><span>{{ view.i18n.t("nav.hosts") }}</span></a>
-        <a class="cw-menu-item" href="/{{ view.selected_organization_slug }}/snapshots/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-box"/></svg><span>{{ view.i18n.t("nav.snapshots") }}</span></a>
-        {% endif %}
-        {% if view.is_admin %}<a class="cw-menu-item" href="/admin/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-shield"/></svg><span>{{ view.i18n.t("common.admin") }}</span></a>{% endif %}
         <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-moon"/></svg><span>{{ view.i18n.t("common.theme") }}</span><span class="cw-menu-meta" data-theme-value>{{ view.i18n.t("common.theme.system") }}</span></button>
         <form method="post" action="/preferences/_actions/locale"><input type="hidden" name="csrf_token" value="{{ view.csrf_token }}"><input type="hidden" name="locale" value="{{ view.i18n.next_locale_code() }}"><input type="hidden" name="return_to" value="/dashboard/"><button class="cw-menu-item" type="submit" data-locale-switch><span>{{ view.i18n.t("common.language") }}</span><span class="cw-menu-meta">{{ view.i18n.native_name() }}</span></button></form>
         <hr class="cw-menu-separator">
@@ -119,7 +114,7 @@
         {% if view.has_selected_organization %}
         <li><a href="{{ view.selected_organization_url }}" data-search-item data-search-text="sandboxes environments all">All Sandboxes</a></li>
         <li><a href="/{{ view.selected_organization_slug }}/snapshots/" data-search-item data-search-text="snapshots disks restore fork">Snapshots</a></li>
-        <li><a href="/{{ view.selected_organization_slug }}/hosts/" data-search-item data-search-text="hosts nodes byom">Hosts</a></li>
+        <li><a href="/{{ view.selected_organization_slug }}/hosts/" data-settings-modal-trigger data-search-item data-search-text="hosts nodes byom">Hosts</a></li>
         <li><a href="/{{ view.selected_organization_slug }}/messages/" data-search-item data-search-text="messages inbox mesh agent orbit chat">Messages</a></li>
         <li><a href="/{{ view.selected_organization_slug }}/networks/" data-search-item data-search-text="mesh networks agent peers policy">Mesh Networks</a></li>
         {% if view.selected_organization_automations %}<li><a href="/{{ view.selected_organization_slug }}/automations/" data-search-item data-search-text="automations schedules">Automations</a></li>{% endif %}
@@ -133,14 +128,14 @@
         <li><a href="/settings/credentials/" data-settings-modal-trigger data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
         <li><a href="/settings/secrets/" data-search-item data-search-text="personal application secrets">Personal application secrets</a></li>
         {% if view.is_admin %}
-        <li><a href="/admin/" data-search-item data-search-text="admin platform overview stats usage">Admin · Overview</a></li>
-        <li><a href="/admin/accounts/" data-search-item data-search-text="admin accounts users access two-factor">Admin · Accounts</a></li>
-        <li><a href="/admin/organizations/" data-search-item data-search-text="admin organizations quotas features">Admin · Organizations</a></li>
-        <li><a href="/admin/rate-limits/" data-search-item data-search-text="admin rate limits overrides windows">Admin · Rate limits</a></li>
-        <li><a href="/admin/billing/" data-search-item data-search-text="admin billing catalog plans stripe migrations">Admin · Billing catalog</a></li>
-        <li><a href="/admin/pricing/" data-search-item data-search-text="admin pricing rate cards compute">Admin · Pricing</a></li>
-        <li><a href="/admin/audit/" data-search-item data-search-text="admin audit log security events">Admin · Audit log</a></li>
-        <li><a href="/admin/feedback/" data-search-item data-search-text="admin feedback messages cli">Admin · Feedback</a></li>
+        <li><a href="/admin/" data-settings-modal-trigger data-search-item data-search-text="admin platform overview stats usage">Admin · Overview</a></li>
+        <li><a href="/admin/accounts/" data-settings-modal-trigger data-search-item data-search-text="admin accounts users access two-factor">Admin · Accounts</a></li>
+        <li><a href="/admin/organizations/" data-settings-modal-trigger data-search-item data-search-text="admin organizations quotas features">Admin · Organizations</a></li>
+        <li><a href="/admin/rate-limits/" data-settings-modal-trigger data-search-item data-search-text="admin rate limits overrides windows">Admin · Rate limits</a></li>
+        <li><a href="/admin/billing/" data-settings-modal-trigger data-search-item data-search-text="admin billing catalog plans stripe migrations">Admin · Billing catalog</a></li>
+        <li><a href="/admin/pricing/" data-settings-modal-trigger data-search-item data-search-text="admin pricing rate cards compute">Admin · Pricing</a></li>
+        <li><a href="/admin/audit/" data-settings-modal-trigger data-search-item data-search-text="admin audit log security events">Admin · Audit log</a></li>
+        <li><a href="/admin/feedback/" data-settings-modal-trigger data-search-item data-search-text="admin feedback messages cli">Admin · Feedback</a></li>
         {% endif %}
       </ul>
       <p class="cw-command-empty" data-quick-search-empty hidden>No matching destination.</p>

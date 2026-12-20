@@ -32,7 +32,7 @@
                 <h1 class="cw-page-title">{{ view.i18n.t("nav.tailscale") }}</h1>
               </div>
               {% if organization.can_admin && !page.unavailable %}
-              <button class="cw-button" type="button" data-dialog-open="add-tailscale-connection" aria-haspopup="dialog" aria-controls="add-tailscale-connection">Add connection</button>
+              <button class="cw-button" type="button" data-dialog-open="add-tailscale-connection" aria-haspopup="dialog" aria-controls="add-tailscale-connection"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Add connection</span></button>
               {% endif %}
             </div>
             <p class="cw-page-description">Connect Sandboxes in {{ organization.name }} to your Tailscale or Headscale tailnet via short-lived Sandbox OIDC tokens, with no stored secrets.</p>
@@ -56,7 +56,7 @@
               <h3 id="tailscale-empty-title" class="cw-empty-title">No connections yet</h3>
               <p class="cw-empty-copy">Add a Tailscale or Headscale connection so members can attach Sandboxes to your private network on boot.</p>
               {% if organization.can_admin %}
-              <button class="cw-button" type="button" data-dialog-open="add-tailscale-connection" aria-haspopup="dialog" aria-controls="add-tailscale-connection">Add connection</button>
+              <button class="cw-button" type="button" data-dialog-open="add-tailscale-connection" aria-haspopup="dialog" aria-controls="add-tailscale-connection"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Add connection</span></button>
               {% endif %}
             </section>
             {% else %}

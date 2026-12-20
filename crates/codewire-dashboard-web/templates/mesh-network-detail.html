@@ -23,7 +23,7 @@
       <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
       <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
       <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "networks" %}{% include "console-header.html" %}
-        <div class="cw-main-inner"><div class="cw-page cw-page--wide">
+        <div class="cw-main-inner"><div class="cw-page cw-page--centered">
           <a class="cw-back-link" href="/{{ organization.slug }}/networks/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>Back</span></a>
           <header class="cw-page-header cw-page-header--stacked">
             <div class="cw-page-header-row">
@@ -38,7 +38,7 @@
             {% if organization.can_admin %}
             <section class="cw-section" aria-labelledby="mesh-policy-title">
               <div class="cw-section-header"><h2 id="mesh-policy-title" class="cw-section-title">Access policy</h2></div>
-              <form class="cw-stack" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/policy">
+              <form class="cw-form" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/policy">
                 <input type="hidden" name="_csrf" value="{{ csrf_token }}">
                 <div class="cw-field">
                   <label class="cw-label" for="mesh-detail-access">Network peer access ceiling</label>
@@ -48,18 +48,17 @@
                     <option value="commands"{% if detail.access_value == "commands" %} selected{% endif %}>Commands — managed + cw run, cw exec, terminal input</option>
                   </select>
                 </div>
-                <div><button class="cw-button cw-button--accent" type="submit">Update policy</button></div>
+                <div><button class="cw-button" type="submit">Update policy</button></div>
               </form>
             </section>
             {% if let Some(rex) = rex_config %}
             <section class="cw-section" aria-labelledby="mesh-rex-hub-title" data-mesh-rex-hub>
               <div class="cw-section-header">
-                <h2 id="mesh-rex-hub-title" class="cw-section-title">Rex Hub</h2>
+                <div><h2 id="mesh-rex-hub-title" class="cw-section-title">Rex Hub</h2><p class="cw-section-description">Expose every VM and durable session in this Mesh as a single virtual Rex server on your tailnet.</p></div>
                 {% if rex.enabled %}<span class="cw-badge" data-tone="success">Enabled</span>{% else %}<span class="cw-badge">Off</span>{% endif %}
               </div>
-              <form class="cw-stack" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/rex-hub">
+              <form class="cw-form" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/rex-hub">
                 <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-                <p class="cw-muted">Expose every VM and durable session in this Mesh as a single virtual Rex server on your tailnet. Connect from Rex on macOS, Linux, or iOS via Add Host with no local daemon.</p>
                 <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="enabled" value="on"{% if rex.enabled %} checked{% endif %}> Enable virtual Rex server for this Mesh</label>
                 <div class="cw-field">
                   <label class="cw-label" for="mesh-rex-tailscale">Tailscale / Headscale connection</label>
@@ -73,10 +72,12 @@
                 <div class="cw-field">
                   <label class="cw-label" for="mesh-rex-hostname">Tailnet hostname</label>
                   <input class="cw-input" id="mesh-rex-hostname" name="tailnet_hostname" type="text" value="{{ rex.tailnet_hostname }}" placeholder="cw-{{ detail.network_id }}" maxlength="63">
-                  <p class="cw-muted">Appears in Rex Add Host as <code>{{ rex.tailnet_hostname }}</code> on the selected tailnet.</p>
+                  <p class="cw-field-help">Appears in Rex Add Host as <code>{{ rex.tailnet_hostname }}</code> on the selected tailnet.</p>
                 </div>
-                <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="allow_tailnet_members" value="on"{% if rex.allow_tailnet_members %} checked{% endif %}> Allow tailnet members without a matched Codewire account to view organization-shared VMs</label>
-                <p class="cw-muted">Off by default: callers must match a Codewire member of this Mesh (they see their own private VMs plus org-shared VMs). When on, unmatched tailnet peers admitted by Tailscale ACLs can view org-shared VMs only — never private VMs.</p>
+                <div class="cw-field">
+                  <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="allow_tailnet_members" value="on"{% if rex.allow_tailnet_members %} checked{% endif %}> Allow tailnet members without a matched Codewire account to view organization-shared VMs</label>
+                  <p class="cw-field-help">Off by default: callers must match a Codewire member of this Mesh. When on, unmatched tailnet peers admitted by Tailscale ACLs can view org-shared VMs only — never private VMs.</p>
+                </div>
                 <div class="cw-field">
                   <label class="cw-label" for="mesh-rex-visibility">Default visibility for VMs created from Rex (New Session)</label>
                   <select class="cw-select" id="mesh-rex-visibility" name="default_visibility">
@@ -84,13 +85,13 @@
                     <option value="organization"{% if rex.default_visibility == "organization" %} selected{% endif %}>Organization — shared with all members of this Mesh</option>
                   </select>
                 </div>
-                <div><button class="cw-button cw-button--accent" type="submit">Save Rex Hub settings</button></div>
+                <div><button class="cw-button" type="submit">Save Rex Hub settings</button></div>
               </form>
             </section>
             {% endif %}
             {% endif %}
             {% if detail.peers.is_empty() %}
-            <section class="cw-card cw-empty" aria-labelledby="mesh-peers-empty-title">
+            <section class="cw-empty" aria-labelledby="mesh-peers-empty-title">
               <span class="cw-empty-icon" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-monitor"/></svg></span>
               <h2 id="mesh-peers-empty-title" class="cw-empty-title">No attached peers yet</h2>
               <p class="cw-empty-copy">Attach a Sandbox when creating it in the dashboard, or run <code>cw create --network {{ detail.network_id }}</code>.</p>
@@ -115,6 +116,30 @@
                 </li>
                 {% endfor %}
               </ul>
+            </section>
+            {% endif %}
+            {% if organization.can_admin %}
+            <section class="cw-section cw-section--danger" aria-labelledby="mesh-delete-title">
+              <div class="cw-section-header">
+                <div><h2 id="mesh-delete-title" class="cw-section-title">Delete network</h2><p class="cw-section-description">Permanently delete <strong class="cw-mono">{{ detail.network_id }}</strong> once all peers are disconnected. Its name cannot be reused.</p></div>
+                <button class="cw-button cw-danger-button" type="button" data-dialog-open="delete-mesh-network" aria-haspopup="dialog" aria-controls="delete-mesh-network">Delete network</button>
+              </div>
+              <dialog class="cw-dialog" data-dialog id="delete-mesh-network" aria-labelledby="delete-mesh-network-title">
+                <header class="cw-dialog-header">
+                  <h2 id="delete-mesh-network-title">Delete {{ detail.network_id }}?</h2>
+                  <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
+                </header>
+                <div class="cw-dialog-body">
+                  <p>Delete Mesh network <strong class="cw-mono">{{ detail.network_id }}</strong>? All peers must be disconnected first. The network name cannot be reused after deletion.</p>
+                  <form id="delete-mesh-network-form" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/delete">
+                    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                  </form>
+                </div>
+                <footer class="cw-dialog-actions">
+                  <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+                  <button class="cw-button cw-danger-button" type="submit" form="delete-mesh-network-form">Delete network</button>
+                </footer>
+              </dialog>
             </section>
             {% endif %}
           </div>

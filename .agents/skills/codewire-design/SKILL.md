@@ -27,6 +27,13 @@ UI iteration checkpoint, which gates landing. Do not restate these elsewhere.
   padding through a reusable row primitive. Align related content with that
   common inset, never per-element margins, negative offsets, transparent border
   compensation or independent wrappers.
+- Never wrap icons in decorative boxes, tiles, or bordered squares on list rows,
+  settings items, or headers, and never nest boxes inside boxes. Icons sit bare
+  on the surface; only an interactive icon button/tab or an intrinsically
+  tiled brand mark carries its own bounds.
+- Buttons and segmented controls are flat. Never add top-edge inset highlights,
+  bevels, or directional box-shadows that create a double-border effect; if a
+  control has a border, it is a single uniform border on all sides.
 - Keep production templates and editable `packages/codewire-design` fixtures
   on the same tokens, components and route CSS. A fidelity change is incomplete
   when only the fixture or only the production template changes.
@@ -514,8 +521,44 @@ Simplified Chinese is incomplete.
   `:has(details[open])` so open dropdown menus always paint above sibling
   sections.
 - **Chrome restraint and opt-in feature visibility:** keep global utility
-  actions (`Search ⌘K`, `Settings ⌘,`, `Admin`, `Theme`, inline language flags)
-  inside the account footer menu rather than floating utility buttons in the
-  top-right workspace corner. Optional domain chrome (such as Agent Mesh &
-  Messages) hides cleanly behind a single Organization toggle without leaving
+  actions (`Search ⌘K`, `Settings ⌘,`, `Theme`, inline language) inside the
+  account footer menu rather than floating utility buttons in the top-right
+  workspace corner. Keep workspace sections (`Messages`, `Mesh Networks`,
+  `Automations`, `Artifacts`, `Snapshots`) in the 5-icon bottom dock, and keep
+  both `Hosts` (under Organization) and `Admin` inside Settings itself rather
+  than separate account-menu links. Optional domain chrome (such as Agent Mesh
+  & Messages) hides cleanly behind a single Organization toggle without leaving
   broken rails or empty gaps.
+- **1:1 Desktop and Mobile navigation & Settings menu parity:** desktop and
+  mobile navigation drawers, bottom docks, and Settings menus must render the
+  exact same items from the same single source of truth (`sidebar.html`,
+  `settings-navigation.html`) with zero divergent, missing, or workspace-only
+  entries across viewports.
+- **Universal `...` overflow menu on multi-action resource rows:** repeated
+  resource rows (Secrets, Mesh Networks, Artifacts, API Keys, Members,
+  Credentials) use a single trailing `...` (`cw-menu cw-row-menu`) overflow
+  menu (`Edit`, `Rename`, `Delete` — never scattered inline `Protect`,
+  `New value`, `Remove`, or `Inspect peers` row buttons). Updating values,
+  host bindings, or protection lives inside the `Edit` dialog / secondary
+  screen.
+- **Complete CRUD in UI for every creatable resource:** every resource that can
+  be created in the dashboard (including Mesh Networks, Secrets, API Keys,
+  Automations, Network Policies, Tailscale connections, Presets) must also
+  expose Delete in the UI behind an explicit confirmation dialog (or Settings
+  modal secondary screen) wired to the real backend delete RPC/route.
+- **Centered Console list pages, zero box-in-a-box, modal-only Settings:**
+  Console list and utility pages (Inbox, Artifacts, Automations, Mesh Networks,
+  Snapshots, and their detail pages) use `.cw-page--centered`
+  (`max-width: var(--messages-max-width)`, `45rem` / `720px`) directly on
+  `--bg-base` with zero `.cw-card` wrappers around empty states or CLI hints
+  (never wrap commands like `cw artifacts publish` in a box inside a box).
+  Settings routes (`/settings/*`, `/{org}/api-keys/`, `/{org}/hosts/`,
+  `/admin/*`, etc.) always open inside the Settings modal over the Console
+  shell — both on click and on direct URL navigation / reload — with close
+  returning cleanly to the organization Console.
+- **Mandatory Playwright click-to-submit coverage for Settings modal secondary
+  screens:** every Settings modal secondary-screen form (Edit, Rename, Delete,
+  Change role, Create) must have a Playwright test that opens the Settings
+  modal, opens the secondary screen via its menu/button trigger, fills/submits
+  the form by clicking the submit button, and verifies the real request payload
+  and intact `<form>` structure.

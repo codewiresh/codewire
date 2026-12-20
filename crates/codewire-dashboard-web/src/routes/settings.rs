@@ -1459,6 +1459,7 @@ mod tests {
         let navigation = include_str!("../../templates/settings-navigation.html");
         assert!(navigation.contains("/settings/credentials/"));
         assert!(!navigation.contains("/settings/secrets/"));
+        assert!(navigation.contains("/hosts/"));
         assert!(!navigation.contains("/settings/security/"));
         assert!(!navigation.contains("/settings/sessions/"));
     }
@@ -1883,12 +1884,13 @@ mod tests {
             r#"<li><a class="cw-nav-link" href="/acme/presets/">Presets</a></li>"#,
             r#"<li><a class="cw-nav-link" href="/acme/secrets/">Secrets</a></li>"#,
             r#"<li><a class="cw-nav-link" href="/acme/network-policies/">Network policies</a></li>"#,
+            r#"<li><a class="cw-nav-link" href="/acme/hosts/">Hosts</a></li>"#,
             r#"<li><a class="cw-nav-link" href="/acme/tailscale/">Tailscale</a></li>"#,
             r#"<li><a class="cw-nav-link" href="/acme/api-keys/">API keys</a></li>"#,
             r#"<li><a class="cw-nav-link" href="/acme/members/">Members</a></li>"#,
             r#"<li><a class="cw-nav-link" href="/acme/billing/">Billing</a></li>"#,
-            r#"<h3 id="settings-admin-title" class="cw-section-label" data-settings-modal-exclude>Admin</h3>"#,
-            r#"<ul aria-labelledby="settings-admin-title" data-settings-modal-exclude>"#,
+            r#"<h3 id="settings-admin-title" class="cw-section-label">Admin</h3>"#,
+            r#"<ul aria-labelledby="settings-admin-title">"#,
             r#"href="/admin/">Overview</a>"#,
             r#"href="/admin/accounts/">Accounts</a>"#,
             r#"href="/admin/organizations/">Organizations</a>"#,

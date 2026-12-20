@@ -107,6 +107,7 @@ test("edit footer handles value update and rename for the original key and prese
   const row = page.locator(".cw-personal-secret-row").filter({ has: page.getByRole("heading", { name: "DATABASE_URL", exact: true }) });
   await expect(action(row, "Replace value")).toHaveCount(0);
   await expect(action(row, "Rename")).toHaveCount(0);
+  await row.getByLabel("Actions for DATABASE_URL").click();
   const edit = action(row, "Edit");
   await edit.click();
   const owner = dialog(page, "Edit DATABASE_URL");
@@ -145,6 +146,7 @@ test("Delete requires its own confirmation, Cancel is default and no value is se
     await route.fulfill({ status: 204 });
   });
   const row = page.locator(".cw-personal-secret-row").filter({ has: page.getByRole("heading", { name: "APP_TOKEN", exact: true }) });
+  await row.getByLabel("Actions for APP_TOKEN").click();
   const remove = action(row, "Delete");
   await remove.click();
   const owner = dialog(page, "Delete APP_TOKEN?");

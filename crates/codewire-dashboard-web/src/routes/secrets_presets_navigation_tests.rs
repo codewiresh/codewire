@@ -385,7 +385,7 @@ async fn registered_secret_pages_keep_context_only_in_own_links_and_actions() {
                 );
                 assert!(content.contains(r#"data-dialog-open="add-secret""#));
                 assert!(content.contains(r#"id="add-secret""#));
-                assert!(content.contains("Use the credential and secrets proxy with this secret"));
+                assert!(content.contains("Setting a host routes it through the credential proxy."));
                 assert!(!content.contains("Send only to specific hosts"));
             }
             if exact {
@@ -560,7 +560,7 @@ async fn every_secret_mutation_preserves_navigation_without_changing_connect_pay
                 "secret-saved",
                 "Set",
                 vec![
-                    ("key", "SYNTHETIC_KEY".into()),
+                    ("key", "NEW_SYNTHETIC_KEY".into()),
                     ("value", PRIVATE_MARKER.into()),
                 ],
             ),

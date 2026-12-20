@@ -1531,7 +1531,7 @@ mod tests {
         .render()
         .expect("render admin overview");
         assert!(!admin_html.contains("cw-console-admin"));
-        assert!(admin_html.contains(r##"class="cw-menu-item" href="/admin/""##));
+        assert!(!admin_html.contains(r##"class="cw-menu-item" href="/admin/""##));
         assert!(!admin_html.contains(r##"class="cw-mobile-dock-item" href="/admin/""##));
         assert!(admin_html.contains("settings-personal-title"));
         assert!(admin_html.contains("settings-admin-title"));

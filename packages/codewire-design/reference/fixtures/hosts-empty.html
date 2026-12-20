@@ -1,15 +1,24 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hosts, empty fixture</title><link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css"><link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/organizations.css"><link rel="stylesheet" href="../../routes/hosts.css"><script src="../../dashboard.js" defer></script></head><body class="cw-body" data-route="hosts" hx-history="false"><div class="cw-app" data-dashboard-app><main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>acme</span><span>/</span><strong>hosts</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header>
-        <div class="cw-main-inner"><div class="cw-page cw-page--wide">
-          <header class="cw-page-header">
-            <div><h1 class="cw-page-title">Hosts</h1><p class="cw-page-description">Computers your organization's members enrolled to run Codewire VMs. A host is online while its agent is connected.</p></div>
+        <div class="cw-page cw-context-page"><div class="cw-context-layout"><aside class="cw-context-nav"><header class="cw-context-nav-heading"><h2>Settings</h2></header>
+<nav class="cw-context-nav-links" aria-label="Organization">
+  <h3 id="settings-personal-title" class="cw-section-label">Personal</h3>
+  <ul aria-labelledby="settings-personal-title"><li><a class="cw-nav-link" href="settings-account.html">Account</a></li><li><a class="cw-nav-link" href="settings-credentials.html">Credentials</a></li><li><a class="cw-nav-link" href="settings-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="settings-api-keys.html">API keys</a></li><li><a class="cw-nav-link" href="settings-invitations.html">Invitations</a></li></ul>
+  <h3 id="settings-organization-title" class="cw-section-label">Organization · Personal</h3>
+  <ul aria-labelledby="settings-organization-title"><li><a class="cw-nav-link" href="application-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="network-policies.html">Network policies</a></li><li><a class="cw-nav-link" href="hosts.html" aria-current="page">Hosts</a></li><li><a class="cw-nav-link" href="tailscale-connections.html">Tailscale</a></li><li><a class="cw-nav-link" href="organization-members.html">Members</a></li><li><a class="cw-nav-link" href="organization-billing.html">Billing</a></li></ul>
+  <h3 id="settings-admin-title" class="cw-section-label">Admin</h3>
+  <ul aria-labelledby="settings-admin-title"><li><a class="cw-nav-link" href="admin-overview.html">Overview</a></li><li><a class="cw-nav-link" href="admin-accounts.html">Accounts</a></li></ul>
+</nav></aside><div class="cw-context-main">
+          <header class="cw-page-header cw-page-header--stacked">
+            <div class="cw-page-header-row"><h1 class="cw-page-title">Hosts</h1></div>
+            <p class="cw-page-description">Computers your organization's members enrolled to run Codewire VMs. A host is online while its agent is connected.</p>
           </header>
           <div class="cw-stack">
           <p class="cw-alert cw-alert--warning">Hosts are a preview and still being built: some host features don't work yet.</p>
-          <section class="cw-card cw-empty" aria-labelledby="hosts-empty-title">
+          <section class="cw-empty" aria-labelledby="hosts-empty-title">
             <span class="cw-empty-icon" aria-hidden="true"><svg class="cw-icon"><use href="../../assets/icons.svg#icon-monitor"/></svg></span>
             <h2 id="hosts-empty-title" class="cw-empty-title">No hosts yet</h2>
             <p class="cw-empty-copy">On a Linux computer with KVM or a Mac with Apple silicon, run <code>cw host enroll</code>, then <code>cw host run</code>.</p>
           </section>
           </div>
-        </div></div>
+        </div></div></div>
 </main></div></body></html>

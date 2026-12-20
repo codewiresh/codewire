@@ -23,7 +23,7 @@
       <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
       <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
       <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "networks" %}{% include "console-header.html" %}
-        <div class="cw-main-inner"><div class="cw-page cw-page--wide">
+        <div class="cw-main-inner"><div class="cw-page cw-page--centered">
           <header class="cw-page-header cw-page-header--stacked">
             <div class="cw-page-header-row">
               <h1 class="cw-page-title">{{ view.i18n.t("nav.mesh_networks") }}</h1>
@@ -37,7 +37,7 @@
             {% if !notice.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ notice }}</div>{% endif %}
             {% if !error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ error }}</div>{% endif %}
             {% if networks.is_empty() %}
-            <section class="cw-card cw-empty" aria-labelledby="mesh-networks-empty-title">
+            <section class="cw-empty" aria-labelledby="mesh-networks-empty-title">
               <span class="cw-empty-icon" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-mesh"/></svg></span>
               <h2 id="mesh-networks-empty-title" class="cw-empty-title">No Mesh networks yet</h2>
               <p class="cw-empty-copy">Create a Mesh network to connect Sandboxes, Host VMs, and local environments with policy-gated peer access.</p>
@@ -58,7 +58,34 @@
                   </div>
                   <div class="cw-host-status">
                     {% if network.access_tone.is_empty() %}<span class="cw-badge">{{ network.access_label }}</span>{% else %}<span class="cw-badge" data-tone="{{ network.access_tone }}">{{ network.access_label }}</span>{% endif %}
-                    <a class="cw-button cw-button--outline cw-button--small" href="/{{ organization.slug }}/networks/{{ network.network_id }}/">Inspect peers</a>
+                    <details class="cw-menu cw-row-menu">
+                      <summary class="cw-icon-button" aria-label="Actions for {{ network.network_id }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-more"/></svg></summary>
+                      <div class="cw-menu-panel cw-menu-panel--end">
+                        <a class="cw-menu-item" href="/{{ organization.slug }}/networks/{{ network.network_id }}/">Settings</a>
+                        {% if organization.can_admin %}
+                        <hr class="cw-menu-separator">
+                        <button class="cw-menu-item cw-menu-danger" type="button" data-dialog-open="delete-mesh-network-{{ loop.index }}" aria-haspopup="dialog" aria-controls="delete-mesh-network-{{ loop.index }}">Delete</button>
+                        {% endif %}
+                      </div>
+                    </details>
+                    {% if organization.can_admin %}
+                    <dialog class="cw-dialog" data-dialog id="delete-mesh-network-{{ loop.index }}" aria-labelledby="delete-mesh-network-title-{{ loop.index }}">
+                      <header class="cw-dialog-header">
+                        <h2 id="delete-mesh-network-title-{{ loop.index }}">Delete {{ network.network_id }}?</h2>
+                        <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
+                      </header>
+                      <div class="cw-dialog-body">
+                        <p>Delete Mesh network <strong class="cw-mono">{{ network.network_id }}</strong>? All peers must be disconnected first. The network name cannot be reused after deletion.</p>
+                        <form id="delete-mesh-network-form-{{ loop.index }}" method="post" action="/{{ organization.slug }}/networks/{{ network.network_id }}/_actions/delete">
+                          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                        </form>
+                      </div>
+                      <footer class="cw-dialog-actions">
+                        <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+                        <button class="cw-button cw-danger-button" type="submit" form="delete-mesh-network-form-{{ loop.index }}">Delete network</button>
+                      </footer>
+                    </dialog>
+                    {% endif %}
                   </div>
                 </li>
                 {% endfor %}

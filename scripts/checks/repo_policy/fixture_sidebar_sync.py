@@ -729,7 +729,23 @@ FIXTURE_SIDEBAR_SPECS: dict[str, SidebarFixtureSpec] = {
         sandboxes=_sidebar_sessions_sandboxes(),
         user_name="noel",
     ),
+    "automations.html": SidebarFixtureSpec(
+        organizations=_personal_org(),
+        selected_organization_name="Personal",
+        selected_organization_slug="personal",
+        selected_organization_url="sandboxes.html",
+        sandboxes=_sidebar_sessions_sandboxes(),
+        user_name="noel",
+    ),
     "organization-artifacts.html": SidebarFixtureSpec(
+        organizations=_personal_org(),
+        selected_organization_name="Personal",
+        selected_organization_slug="personal",
+        selected_organization_url="sandboxes.html",
+        sandboxes=_sidebar_sessions_sandboxes(),
+        user_name="noel",
+    ),
+    "organization-artifacts-empty.html": SidebarFixtureSpec(
         organizations=_personal_org(),
         selected_organization_name="Personal",
         selected_organization_slug="personal",

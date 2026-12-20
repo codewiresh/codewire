@@ -150,7 +150,7 @@ async fn fixture() -> (AppState, Source, tokio::task::JoinHandle<()>) {
                         assert_eq!(binding.hosts, ["api.fancy.com", "api2.fancy.com"]);
                         assert!(!body.value.is_empty());
                     } else {
-                        assert_eq!(body.key, "DATABASE_URL");
+                        assert!(matches!(body.key.as_str(), "DATABASE_URL" | "NEW_DATABASE_URL"));
                         assert!(!body.value.is_empty());
                     }
                     proto_response(SetUserSecretResponse::default())
@@ -221,7 +221,7 @@ fn set_form(csrf: &str, account: &str, value: &str) -> Result<Form<SetForm>, For
     Ok(Form(SetForm {
         csrf: csrf.into(),
         account_id: account.into(),
-        key: "DATABASE_URL".into(),
+        key: "NEW_DATABASE_URL".into(),
         new_key: None,
         value: value.into(),
         mode: "add".into(),
@@ -392,7 +392,7 @@ async fn uncertain_writes_reload_metadata_and_never_reflect_private_values() {
     assert!(!rendered.contains("synthetic-private-value"));
     assert!(!rendered.contains("synthetic-upstream-private-value"));
     assert_eq!(source.calls("/SetUserSecret"), 1);
-    assert_eq!(source.calls("/ListUserSecrets"), 1);
+    assert_eq!(source.calls("/ListUserSecrets"), 2);
     source.reset();
     let response = set_action(
         State(state.clone()),
@@ -407,6 +407,27 @@ async fn uncertain_writes_reload_metadata_and_never_reflect_private_values() {
     server.abort();
 }
 
+#[tokio::test]
+async fn duplicate_add_returns_inline_key_error_without_overwriting() {
+    let (state, source, server) = fixture().await;
+    let (headers, csrf) = browser_headers();
+    let mut duplicate = set_form(&csrf, "account-1", "synthetic-private-value").unwrap();
+    duplicate.0.key = "DATABASE_URL".into();
+    let response = set_action(
+        State(state.clone()),
+        headers,
+        parsed_query(Default::default()),
+        Ok(duplicate),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let rendered = body(response).await;
+    assert!(rendered.contains("A secret with this name already exists."));
+    assert!(!rendered.contains("synthetic-private-value"));
+    assert_eq!(source.calls("/SetUserSecret"), 0);
+    server.abort();
+}
+
 #[test]
 fn personal_secret_views_escape_metadata_and_keep_forms_actor_bound() {
     let page = PersonalSecretsPageView {
@@ -414,7 +435,7 @@ fn personal_secret_views_escape_metadata_and_keep_forms_actor_bound() {
         available: true,
         csrf_token: "synthetic-csrf".into(),
         secrets: vec![crate::view::SecretRow {
-            key: "DATABASE_URL".into(),
+            key: "NEW_DATABASE_URL".into(),
             updated: "recently".into(),
             binding: None,
             chips: Vec::new(),
@@ -582,7 +603,7 @@ async fn registered_personal_and_legacy_routes_share_private_extractors_and_user
         for (action, fields, rpc) in [
             (
                 "set",
-                "mode=add&key=DATABASE_URL&value=synthetic-private-canary",
+                "mode=add&key=NEW_DATABASE_URL&value=synthetic-private-canary",
                 "/SetUserSecret",
             ),
             (
@@ -849,7 +870,7 @@ async fn native_draft_writes_preserve_closed_feedback_without_an_organization_de
         for (action, fields, rpc, message) in [
             (
                 "set",
-                "mode=add&key=DATABASE_URL&value=synthetic-private-canary",
+                "mode=add&key=NEW_DATABASE_URL&value=synthetic-private-canary",
                 "/SetUserSecret",
                 "secret-saved",
             ),
@@ -953,7 +974,7 @@ async fn native_draft_validation_reopens_only_owning_editor_without_private_mate
     for (action, fields, rpc) in [
         (
             "set",
-            "mode=add&key=DATABASE_URL&value=synthetic-private-canary",
+            "mode=add&key=NEW_DATABASE_URL&value=synthetic-private-canary",
             "/SetUserSecret",
         ),
         (
@@ -1041,7 +1062,7 @@ async fn malformed_draft_does_not_bypass_native_write_authentication_or_form_gua
         for (action, fields, rpc) in [
             (
                 "set",
-                "mode=add&key=DATABASE_URL&value=synthetic-private-canary",
+                "mode=add&key=NEW_DATABASE_URL&value=synthetic-private-canary",
                 "/SetUserSecret",
             ),
             (

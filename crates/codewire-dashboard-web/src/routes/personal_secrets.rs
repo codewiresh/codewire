@@ -277,11 +277,16 @@ pub(super) async fn set_action(
         && page.form.form_error.is_empty()
         && matches!(
             form.mode.as_str(),
-            "edit" | "protect" | "hosts" | "remove_host" | "plain"
+            "add" | "edit" | "protect" | "hosts" | "remove_host" | "plain"
         ) {
         match secrets_presets_connect::user_secret_inventory(&state, cookie.clone()).await {
             Ok(inventory) => {
-                if renaming && inventory.iter().any(|row| row.key == target_key) {
+                if form.mode == "add" && inventory.iter().any(|row| row.key == page.form.key) {
+                    page.form.key_error =
+                        "A secret with this name already exists. Edit it instead or choose another name."
+                            .into();
+                    None
+                } else if renaming && inventory.iter().any(|row| row.key == target_key) {
                     page.form.key_error = "That key already exists. Choose another name.".into();
                     None
                 } else {

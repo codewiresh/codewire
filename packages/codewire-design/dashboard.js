@@ -2408,9 +2408,9 @@ if (app) {
     linear: { hosts: "api.linear.app", header: "Authorization", scheme: "none", prefix: "lin_api_" },
   };
   const deliveryCopy = {
-    plain: "Injects the raw value into the Sandbox environment when Include personal secrets is enabled.",
-    plainEdit: "Injects the raw value into the Sandbox environment when Include personal secrets is enabled. Every process in a Sandbox can read a plain secret directly from the environment.",
-    bound: "Sandboxes receive a placeholder in the environment variable; the proxy injects the real value only on outbound HTTPS requests to the exact HTTPS hosts below.",
+    plain: "Injected as an environment variable inside Sandboxes.",
+    plainEdit: "Injected as an environment variable inside Sandboxes.",
+    bound: "Value stays in the proxy and is injected only on HTTPS requests to this host.",
   };
   const valueHelpFor = (initialDelivery, delivery, renaming) => {
     if (initialDelivery === "bound") {
@@ -2461,24 +2461,34 @@ if (app) {
     }
   };
 
-  const applyPreset = (form) => {
-    const presetSelect = form.querySelector("[data-secret-preset]");
-    if (!(presetSelect instanceof HTMLSelectElement)) return;
+  const applyPreset = (form, explicitKey) => {
+    const presetInput = form.querySelector("[data-secret-preset]");
     const prevKey = form.dataset.secretAppliedPreset || "";
     const prev = presets[prevKey];
-    const nextKey = presetSelect.value;
+    const nextKey = explicitKey !== undefined
+      ? explicitKey
+      : (presetInput instanceof HTMLSelectElement || presetInput instanceof HTMLInputElement ? presetInput.value : "");
+    if (presetInput instanceof HTMLSelectElement || presetInput instanceof HTMLInputElement) {
+      presetInput.value = nextKey;
+    }
     const next = presets[nextKey];
     form.dataset.secretAppliedPreset = nextKey;
+
+    form.querySelectorAll("[data-secret-preset-option]").forEach((btn) => {
+      if (btn instanceof HTMLButtonElement) {
+        btn.setAttribute("aria-pressed", btn.dataset.secretPresetOption === nextKey ? "true" : "false");
+      }
+    });
 
     const hostsField = form.querySelector("[data-secret-hosts]");
     const headerField = form.querySelector("[data-secret-header]");
     const schemeField = form.querySelector("[data-secret-scheme]");
     const prefixField = form.querySelector("[data-secret-prefix]");
-    const presentationSelect = form.querySelector("[data-secret-presentation-select]");
+    const presentationControl = form.querySelector("[data-secret-presentation-select]");
 
     if (next) {
-      if (presentationSelect instanceof HTMLSelectElement) {
-        presentationSelect.value = "header";
+      if (presentationControl instanceof HTMLSelectElement || presentationControl instanceof HTMLInputElement) {
+        presentationControl.value = "header";
       }
       setAutoValue(hostsField, next.hosts, prev?.hosts);
       setAutoValue(headerField, next.header, prev?.header);
@@ -2539,11 +2549,32 @@ if (app) {
   };
 
   const sync = (form) => {
-    const deliverySelect = form.querySelector("[data-secret-delivery-select]");
-    const delivery = deliverySelect instanceof HTMLSelectElement
-      ? (deliverySelect.value === "bound" ? "bound" : "plain")
-      : (form.dataset.secretDelivery || "bound");
+    const hostDriven = form.hasAttribute("data-secret-host-driven");
+    const hostsField = form.querySelector("[data-secret-hosts]");
+    const hostText =
+      hostsField instanceof HTMLInputElement || hostsField instanceof HTMLTextAreaElement
+        ? hostsField.value.trim()
+        : "";
+    const deliveryControl = form.querySelector("[data-secret-delivery-select]");
+    const delivery = hostDriven
+      ? (hostText ? "bound" : "plain")
+      : (deliveryControl instanceof HTMLSelectElement || deliveryControl instanceof HTMLInputElement
+        ? (deliveryControl.value === "bound" ? "bound" : "plain")
+        : (form.dataset.secretDelivery || "plain"));
     form.dataset.secretDelivery = delivery;
+
+    const hostHelp = form.querySelector("[data-secret-host-help]");
+    if (hostHelp instanceof HTMLElement) {
+      hostHelp.textContent = delivery === "bound"
+        ? "Routed through the credential proxy — added only to HTTPS requests to this host."
+        : "Leave blank for a plain env var. Setting a host routes it through the credential proxy.";
+    }
+
+    form.querySelectorAll("[data-secret-delivery-option]").forEach((btn) => {
+      if (btn instanceof HTMLButtonElement) {
+        btn.setAttribute("aria-pressed", btn.dataset.secretDeliveryOption === delivery ? "true" : "false");
+      }
+    });
 
     const initialDelivery = form.dataset.secretInitialDelivery || "";
     const originalKey = (form.dataset.secretOriginalKey || "").trim();
@@ -2557,8 +2588,13 @@ if (app) {
         : (initialDelivery ? deliveryCopy.plainEdit : deliveryCopy.plain);
     }
 
+    const valueLabel = form.querySelector("[data-secret-value-label]");
+    if (valueLabel instanceof HTMLElement) {
+      valueLabel.textContent = delivery === "bound" ? "Token" : "Value";
+    }
+
     const valueHelp = form.querySelector("[data-secret-value-help]");
-    if (valueHelp instanceof HTMLElement) {
+    if (valueHelp instanceof HTMLElement && !valueHelp.hasAttribute("data-secret-concise")) {
       valueHelp.textContent = valueHelpFor(initialDelivery, delivery, renaming);
     }
 
@@ -2572,15 +2608,23 @@ if (app) {
         ? (initialDelivery === "plain"
           ? "Leave blank to keep current value"
           : "Paste new value (or leave blank to keep current)")
-        : "Paste secret value";
+        : (delivery === "bound" ? "Paste token or secret" : "Paste secret value");
     }
 
-    const presentationSelect = form.querySelector("[data-secret-presentation-select]");
-    const presentation = presentationSelect instanceof HTMLSelectElement &&
-      (presentationSelect.value === "basic" || presentationSelect.value === "basic_user")
-      ? presentationSelect.value
-      : "header";
+    const presentationControl = form.querySelector("[data-secret-presentation-select]");
+    const rawPresentation =
+      presentationControl instanceof HTMLSelectElement || presentationControl instanceof HTMLInputElement
+        ? presentationControl.value
+        : (form.dataset.secretPresentation || "header");
+    const presentation =
+      rawPresentation === "basic" || rawPresentation === "basic_user" ? rawPresentation : "header";
     form.dataset.secretPresentation = presentation;
+
+    form.querySelectorAll("[data-secret-presentation-option]").forEach((btn) => {
+      if (btn instanceof HTMLButtonElement) {
+        btn.setAttribute("aria-pressed", btn.dataset.secretPresentationOption === presentation ? "true" : "false");
+      }
+    });
 
     const presentationHelp = form.querySelector("[data-secret-presentation-help]");
     if (presentationHelp instanceof HTMLElement) {
@@ -2616,16 +2660,44 @@ if (app) {
     root.querySelectorAll("form[data-secret-binding-form]").forEach((form) => {
       if (!(form instanceof HTMLFormElement) || initialized.has(form)) return;
       initialized.add(form);
-      const presetSelect = form.querySelector("[data-secret-preset]");
-      if (presetSelect instanceof HTMLSelectElement) {
-        form.dataset.secretAppliedPreset = presetSelect.value;
-        presetSelect.addEventListener("change", () => {
-          applyPreset(form);
-          sync(form);
-        });
+      const presetControl = form.querySelector("[data-secret-preset]");
+      if (presetControl instanceof HTMLSelectElement || presetControl instanceof HTMLInputElement) {
+        form.dataset.secretAppliedPreset = presetControl.value;
+        if (presetControl instanceof HTMLSelectElement) {
+          presetControl.addEventListener("change", () => {
+            applyPreset(form);
+            sync(form);
+          });
+        }
       }
+      form.addEventListener("click", (event) => {
+        const target = event.target instanceof Element ? event.target.closest("button") : null;
+        if (!(target instanceof HTMLButtonElement)) return;
+        if (target.hasAttribute("data-secret-delivery-option")) {
+          const val = target.dataset.secretDeliveryOption === "bound" ? "bound" : "plain";
+          const deliveryControl = form.querySelector("[data-secret-delivery-select]");
+          if (deliveryControl instanceof HTMLInputElement || deliveryControl instanceof HTMLSelectElement) {
+            deliveryControl.value = val;
+          }
+          form.dataset.secretDelivery = val;
+          sync(form);
+        } else if (target.hasAttribute("data-secret-presentation-option")) {
+          const val = target.dataset.secretPresentationOption || "header";
+          const presControl = form.querySelector("[data-secret-presentation-select]");
+          if (presControl instanceof HTMLInputElement || presControl instanceof HTMLSelectElement) {
+            presControl.value = val;
+          }
+          form.dataset.secretPresentation = val;
+          sync(form);
+        } else if (target.hasAttribute("data-secret-preset-option")) {
+          const val = target.dataset.secretPresetOption || "";
+          const next = form.dataset.secretAppliedPreset === val ? "" : val;
+          applyPreset(form, next);
+          sync(form);
+        }
+      });
       form.addEventListener("change", (event) => {
-        if (event.target !== presetSelect) sync(form);
+        if (event.target !== presetControl) sync(form);
       });
       form.addEventListener("input", () => sync(form));
       form.addEventListener("reset", () => {
@@ -5469,25 +5541,30 @@ if (app) {
   const MODAL_SHEETS = [
     "/assets/codewire/routes/settings-v1.css",
     "/assets/codewire/routes/organizations-v1.css",
+    "/assets/codewire/routes/hosts-v1.css",
     "/assets/codewire/routes/billing-admin-v1.css",
   ];
   const FIXTURE_MODAL_SHEETS = [
     "../../routes/settings.css",
     "../../routes/organizations.css",
+    "../../routes/hosts.css",
     "../../routes/billing-admin.css",
     "../../routes/network-policies.css",
     "../../routes/tailscale.css",
   ];
   const FULL_NAV_ACTION_RE = /\/_actions\/(sign-out|delete-account|sign-in-methods\/connect|github\/(authorize|install)|(gmail|slack|notion)\/start|portal|switch-plan|accept)(\/|$|\?)/;
-  const SETTINGS_URL_RE = /^\/(settings(\/.*)?|[^/]+\/(members|billing|api-keys|presets|secrets|network-policies|tailscale)(\/.*)?)$/;
-  const FIXTURE_SETTINGS_URL_RE = /\/reference\/fixtures\/(settings-[a-z0-9-]+\.html|organization-(members|billing|api-keys|presets|secrets|network-policies|tailscale)\.html|application-secrets\.html|network-policies\.html|tailscale-connections\.html)$/;
+  const SETTINGS_URL_RE = /^\/(settings(\/.*)?|admin(\/.*)?|[^/]+\/(members|billing|api-keys|presets|secrets|network-policies|hosts|tailscale)(\/.*)?)$/;
+  const FIXTURE_SETTINGS_URL_RE = /\/reference\/fixtures\/(settings-[a-z0-9-]+\.html|organization-(members|billing|api-keys|presets|secrets|network-policies|tailscale)\.html|application-secrets\.html|network-policies\.html|hosts(-[a-z0-9-]+)?\.html|tailscale-connections\.html|admin-[a-z0-9-]+\.html)$/;
   const DEFAULT_ICON_SPRITE = "/assets/codewire/icons-v2.svg";
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   const resolveIconSprite = () => {
     const existing = document.querySelector('svg.cw-icon use[href*="#icon-"]');
     const base = (existing?.getAttribute("href") || "").split("#")[0];
-    return base || DEFAULT_ICON_SPRITE;
+    if (base) return base;
+    return window.location.pathname.includes("/reference/fixtures/")
+      ? "../../assets/icons.svg"
+      : DEFAULT_ICON_SPRITE;
   };
 
   let modal = null;
@@ -5500,6 +5577,7 @@ if (app) {
   let currentUrl = "";
   let returnUrl = "";
   let pushedHistory = false;
+  let directSettingsEntry = false;
   let secondaryStack = [];
   let rootPaneNodes = null;
   let rootPageTitle = "Settings";
@@ -5515,6 +5593,14 @@ if (app) {
   };
 
   const iconForPath = (pathname) => {
+    if (pathname.startsWith("/admin/accounts") || pathname.includes("admin-accounts")) return "icon-users";
+    if (pathname.startsWith("/admin/organizations") || pathname.includes("admin-organization")) return "icon-building";
+    if (pathname.startsWith("/admin/rate-limits") || pathname.includes("admin-rate-limits")) return "icon-sliders";
+    if (pathname.startsWith("/admin/billing") || pathname.includes("admin-billing")) return "icon-briefcase";
+    if (pathname.startsWith("/admin/pricing") || pathname.includes("admin-pricing")) return "icon-layers";
+    if (pathname.startsWith("/admin/audit") || pathname.includes("admin-audit")) return "icon-history";
+    if (pathname.startsWith("/admin/feedback") || pathname.includes("admin-feedback")) return "icon-chat";
+    if (pathname.startsWith("/admin") || /\/admin-[a-z0-9-]+\.html$/.test(pathname)) return "icon-shield";
     if (pathname === "/settings/" || pathname.startsWith("/settings/delete-account") || /settings-(account|delete-account)/.test(pathname)) return "icon-user";
     if (pathname.startsWith("/settings/credentials") || pathname.includes("settings-credentials")) return "icon-key";
     if (pathname.startsWith("/settings/api-keys") || pathname.includes("/api-keys/") || pathname.includes("api-keys.html")) return "icon-code";
@@ -5523,8 +5609,18 @@ if (app) {
     if (pathname.includes("/billing/") || pathname.includes("organization-billing")) return "icon-briefcase";
     if (pathname.includes("/presets/") || pathname.includes("organization-presets")) return "icon-sliders";
     if (pathname.includes("/secrets/") || pathname.includes("secrets.html") || pathname.includes("application-secrets")) return "icon-lock";
+    if (pathname.includes("/hosts/") || pathname.includes("hosts.html")) return "icon-monitor";
     if (pathname.includes("/network-policies/") || pathname.includes("network-policies.html")) return "icon-network";
+    if (pathname.includes("/hosts/") || /\/hosts(-[a-z0-9-]+)?\.html$/.test(pathname)) return "icon-monitor";
     if (pathname.includes("/tailscale/") || pathname.includes("tailscale-connections")) return "icon-tailscale";
+    if (pathname === "/admin/" || pathname.includes("admin-overview")) return "icon-grid";
+    if (pathname.startsWith("/admin/accounts") || pathname.includes("admin-accounts")) return "icon-user";
+    if (pathname.startsWith("/admin/organizations") || pathname.includes("admin-organizations")) return "icon-building";
+    if (pathname.startsWith("/admin/rate-limits") || pathname.includes("admin-rate-limits")) return "icon-sliders";
+    if (pathname.startsWith("/admin/billing") || pathname.includes("admin-billing")) return "icon-briefcase";
+    if (pathname.startsWith("/admin/pricing") || pathname.includes("admin-pricing")) return "icon-layers";
+    if (pathname.startsWith("/admin/audit") || pathname.includes("admin-audit")) return "icon-history";
+    if (pathname.startsWith("/admin/feedback") || pathname.includes("admin-feedback")) return "icon-chat";
     return "icon-settings";
   };
 
@@ -5652,14 +5748,9 @@ if (app) {
     const sourceNav = doc.querySelector(".cw-context-nav-links");
     if (!sourceNav || !railSlot) return;
     const nav = sourceNav.cloneNode(true);
-    // Remove sections and links explicitly excluded from the modal rail (Admin, workspace-only links).
+    // Remove links explicitly excluded from the modal rail (workspace-only links).
+    // Hosts (under Organization) and Admin remain inside Settings.
     nav.querySelectorAll("[data-settings-modal-exclude]").forEach((el) => el.remove());
-    const adminHeading = nav.querySelector("#settings-admin-title");
-    if (adminHeading) {
-      const adminList = adminHeading.nextElementSibling;
-      adminHeading.remove();
-      if (adminList?.tagName === "UL") adminList.remove();
-    }
     // Keep only Settings routes in the modal rail; never rely on a path-exclusion regex that can strip /settings/.
     nav.querySelectorAll("a.cw-nav-link").forEach((link) => {
       const href = link.getAttribute("href") || "";
@@ -5675,31 +5766,57 @@ if (app) {
         link.replaceChildren(createIcon(iconForPath(pathname)), label);
       }
     });
-    if (window.location.pathname.includes("/reference/fixtures/") && !nav.querySelector("#settings-organization-title")) {
-      const orgTitle = document.createElement("h3");
-      orgTitle.id = "settings-organization-title";
-      orgTitle.className = "cw-section-label";
-      orgTitle.textContent = "Organization · Personal";
-      const orgList = document.createElement("ul");
-      orgList.setAttribute("aria-labelledby", "settings-organization-title");
-      [
-        ["application-secrets.html", "Secrets"],
-        ["network-policies.html", "Network policies"],
-        ["tailscale-connections.html", "Tailscale"],
-        ["organization-members.html", "Members"],
-        ["organization-billing.html", "Billing"],
-      ].forEach(([href, text]) => {
-        const li = document.createElement("li");
-        const a = document.createElement("a");
-        a.className = "cw-nav-link";
-        a.href = href;
-        const span = document.createElement("span");
-        span.textContent = text;
-        a.append(createIcon(iconForPath(href)), span);
-        li.appendChild(a);
-        orgList.appendChild(li);
-      });
-      nav.append(orgTitle, orgList);
+    if (window.location.pathname.includes("/reference/fixtures/")) {
+      if (!nav.querySelector("#settings-organization-title")) {
+        const orgTitle = document.createElement("h3");
+        orgTitle.id = "settings-organization-title";
+        orgTitle.className = "cw-section-label";
+        orgTitle.textContent = "Organization · Personal";
+        const orgList = document.createElement("ul");
+        orgList.setAttribute("aria-labelledby", "settings-organization-title");
+        [
+          ["application-secrets.html", "Secrets"],
+          ["network-policies.html", "Network policies"],
+          ["hosts.html", "Hosts"],
+          ["tailscale-connections.html", "Tailscale"],
+          ["organization-members.html", "Members"],
+          ["organization-billing.html", "Billing"],
+        ].forEach(([href, text]) => {
+          const li = document.createElement("li");
+          const a = document.createElement("a");
+          a.className = "cw-nav-link";
+          a.href = href;
+          const span = document.createElement("span");
+          span.textContent = text;
+          a.append(createIcon(iconForPath(href)), span);
+          li.appendChild(a);
+          orgList.appendChild(li);
+        });
+        nav.append(orgTitle, orgList);
+      }
+      if (!nav.querySelector("#settings-admin-title")) {
+        const adminTitle = document.createElement("h3");
+        adminTitle.id = "settings-admin-title";
+        adminTitle.className = "cw-section-label";
+        adminTitle.textContent = "Admin";
+        const adminList = document.createElement("ul");
+        adminList.setAttribute("aria-labelledby", "settings-admin-title");
+        [
+          ["admin-overview.html", "Overview"],
+          ["admin-accounts.html", "Accounts"],
+        ].forEach(([href, text]) => {
+          const li = document.createElement("li");
+          const a = document.createElement("a");
+          a.className = "cw-nav-link";
+          a.href = href;
+          const span = document.createElement("span");
+          span.textContent = text;
+          a.append(createIcon(iconForPath(href)), span);
+          li.appendChild(a);
+          adminList.appendChild(li);
+        });
+        nav.append(adminTitle, adminList);
+      }
     }
     railSlot.replaceChildren(nav);
   };
@@ -5922,6 +6039,13 @@ if (app) {
 
   const closeModal = ({ fromPopstate = false } = {}) => {
     if (!(modal instanceof HTMLDialogElement) || !modal.open) return;
+    if (directSettingsEntry) {
+      directSettingsEntry = false;
+      pushedHistory = false;
+      modal.close();
+      if (returnUrl) window.location.assign(returnUrl);
+      return;
+    }
     if (!fromPopstate && pushedHistory && window.history.state?.codewireSettingsModal) {
       pushedHistory = false;
       window.history.back();
@@ -5929,6 +6053,51 @@ if (app) {
     }
     pushedHistory = false;
     modal.close();
+  };
+
+  const resolveDirectFallbackUrl = () => {
+    if (window.location.pathname.includes("/reference/fixtures/")) {
+      return new URL("sandboxes.html", window.location.href).href;
+    }
+    const slugEl = document.querySelector("[data-rail-slug]");
+    const slug = slugEl?.getAttribute("data-rail-slug")?.trim();
+    if (slug) return `/${slug}/`;
+    const allSandboxes = document.querySelector('a[aria-label="View all sandboxes"]');
+    if (allSandboxes instanceof HTMLAnchorElement && allSandboxes.href && !allSandboxes.getAttribute("href")?.startsWith("#")) {
+      return allSandboxes.href;
+    }
+    return "/dashboard/";
+  };
+
+  const promoteDirectSettingsPage = () => {
+    if (!isSettingsRoute(window.location.href)) return;
+    const contextPage = app.querySelector(".cw-context-page");
+    const mainNode = contextPage?.querySelector(".cw-context-main, .cw-settings-content");
+    if (!(contextPage instanceof HTMLElement) || !(mainNode instanceof HTMLElement)) return;
+    // Standalone fixture previews stay inspectable as-is for fixture-isolation tests
+    // unless ?modal=1 is passed; all production Settings routes always open in the modal.
+    const isFixture = window.location.pathname.includes("/reference/fixtures/");
+    if (isFixture && !new URLSearchParams(window.location.search).has("modal")) {
+      return;
+    }
+
+    ensureStylesheets();
+    const dlg = ensureModal();
+    directSettingsEntry = true;
+    pushedHistory = false;
+    currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    returnUrl = resolveDirectFallbackUrl();
+
+    buildRailFromDoc(document);
+    const pageTitle = mainNode.querySelector(".cw-page-title")?.textContent?.trim() || "Settings";
+    contextPage.hidden = true;
+    dlg.showModal();
+    renderRootPane(mainNode, pageTitle);
+
+    const autoOpen = paneSlot.querySelector("dialog[data-dialog-auto-open]");
+    if (autoOpen instanceof HTMLDialogElement && autoOpen.id) {
+      renderSecondaryFromDialog(autoOpen.id);
+    }
   };
 
   const defaultSettingsUrl = () => {
@@ -6010,9 +6179,13 @@ if (app) {
       return;
     }
 
-    const trigger = target.closest("a[data-settings-modal-trigger]");
-    if (trigger instanceof HTMLAnchorElement && isSettingsRoute(trigger.href)) {
-      // On standalone Settings pages, keep normal link navigation when clicking inside context nav.
+    const trigger = target.closest("a[href]");
+    if (
+      trigger instanceof HTMLAnchorElement
+      && !trigger.target
+      && !trigger.hasAttribute("download")
+      && isSettingsRoute(trigger.href)
+    ) {
       const quickSearch = trigger.closest("dialog[data-quick-search]");
       if (quickSearch instanceof HTMLDialogElement && quickSearch.open) quickSearch.close();
       const openMenu = trigger.closest("details.cw-menu[open]");
@@ -6045,6 +6218,8 @@ if (app) {
     event.stopImmediatePropagation();
     void loadSettingsUrl(action, { historyMode: "replace", formData: new FormData(form) });
   }, true);
+
+  promoteDirectSettingsPage();
 })();
 
 // Sidebar Mesh Network scope filter: filters Sandboxes in the rail by data-rail-mesh.

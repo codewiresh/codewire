@@ -589,7 +589,7 @@ mod tests {
         .unwrap();
         assert!(html_no_envs.contains("Project keys (1)"));
         assert!(!html_no_envs.contains("Configured Keys"));
-        assert!(html_no_envs.contains("+ New environment"));
+        assert!(html_no_envs.contains("<span>New environment</span>"));
         assert!(!html_no_envs.contains("cw-secret-env-tabs"));
 
         // State 2: project with environments (Project keys tab)

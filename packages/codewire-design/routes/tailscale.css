@@ -5,24 +5,21 @@
 .cw-tailscale-page { display: grid; align-content: start; gap: var(--space-5); min-width: 0; }
 .cw-tailscale-title-group { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
 
-/* Official 3x3 Tailscale mark in a dark tile. */
+/* Bare 3x3 Tailscale mark — no decorative tile box around the icon. */
 .cw-ts-tile {
   display: inline-grid;
   place-items: center;
   flex: none;
   width: var(--tailscale-tile-size);
   height: var(--tailscale-tile-size);
-  border-radius: var(--radius-md);
-  background: var(--tailscale-tile-bg);
-  border: var(--border-width) solid var(--border);
+  color: var(--fg-primary);
 }
 .cw-ts-tile--headscale {
-  border-color: var(--border);
+  color: var(--fg-secondary);
 }
 .cw-ts-tile--sm {
   width: var(--tailscale-tile-size-sm);
   height: var(--tailscale-tile-size-sm);
-  border-radius: var(--radius-sm);
 }
 .cw-ts-tile .cw-icon { width: var(--icon-size); height: var(--icon-size); }
 .cw-ts-tile--sm .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }

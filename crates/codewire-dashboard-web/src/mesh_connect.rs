@@ -6,11 +6,12 @@
 use axum::http::HeaderValue;
 use buffa::EnumValue;
 use codewire_proto::codewire::v1::{
-    AckSelfInboxRequest, GetMeshRexConfigRequest, ListMeshNetworkSummariesRequest,
-    ListMeshPeersRequest, MeshInboxEntry, MeshNetworkAccess, MeshNetworkSummary, MeshPeer,
-    MeshPeerPlacement, MeshPeerServiceClient, MeshPeerSession, MeshReportStatus, MeshRexConfig,
-    MeshRexServiceClient, ReadSelfInboxRequest, SendMeshMessageRequest,
-    UpdateMeshNetworkPolicyRequest, UpdateMeshRexConfigRequest,
+    AckSelfInboxRequest, DeleteMeshNetworkRequest, GetMeshRexConfigRequest,
+    ListMeshNetworkSummariesRequest, ListMeshPeersRequest, MeshInboxEntry, MeshNetworkAccess,
+    MeshNetworkServiceClient, MeshNetworkSummary, MeshPeer, MeshPeerPlacement,
+    MeshPeerServiceClient, MeshPeerSession, MeshReportStatus, MeshRexConfig, MeshRexServiceClient,
+    ReadSelfInboxRequest, SendMeshMessageRequest, UpdateMeshNetworkPolicyRequest,
+    UpdateMeshRexConfigRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -339,6 +340,22 @@ pub(crate) async fn update_policy(
             org_id: org_id.to_owned(),
             network_id: network_id.to_owned(),
             peer_access: peer_access.into(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn delete_network(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    network_id: &str,
+) -> Result<(), ConnectError> {
+    MeshNetworkServiceClient::new(transport(state, cookie), client_config(state))
+        .delete_mesh_network(DeleteMeshNetworkRequest {
+            org_id: org_id.to_owned(),
+            network_id: network_id.to_owned(),
             ..Default::default()
         })
         .await?;

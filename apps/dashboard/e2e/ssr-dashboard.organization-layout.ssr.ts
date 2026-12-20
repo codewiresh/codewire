@@ -630,11 +630,11 @@ test("settings modal secondary screen preserves form.cw-dialog-body, external su
   expect(tsParams.get("provider")).toBe("tailscale");
 });
 
-test("settings modal rail preserves Account and all real-route Settings links while excluding workspace and Admin links", async ({ page }) => {
+test("settings modal rail preserves Account, Organization (including Hosts), and Admin real-route Settings links while excluding workspace links", async ({ page }) => {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
 
-  const realRoutes: { path: string; label: string; scope: "personal" | "organization"; section: string }[] = [
+  const realRoutes: { path: string; label: string; scope: "personal" | "organization" | "admin"; section: string }[] = [
     { path: "/settings/", label: "Account", scope: "personal", section: "account" },
     { path: "/settings/credentials/", label: "Credentials", scope: "personal", section: "credentials" },
     { path: "/settings/api-keys/", label: "API keys", scope: "personal", section: "api-keys" },
@@ -642,10 +642,19 @@ test("settings modal rail preserves Account and all real-route Settings links wh
     { path: "/acme/presets/", label: "Presets", scope: "organization", section: "presets" },
     { path: "/acme/secrets/", label: "Secrets", scope: "organization", section: "secrets" },
     { path: "/acme/network-policies/", label: "Network policies", scope: "organization", section: "network-policies" },
+    { path: "/acme/hosts/", label: "Hosts", scope: "organization", section: "hosts" },
     { path: "/acme/tailscale/", label: "Tailscale", scope: "organization", section: "tailscale" },
     { path: "/acme/api-keys/", label: "API keys", scope: "organization", section: "api-keys" },
     { path: "/acme/members/", label: "Members", scope: "organization", section: "members" },
     { path: "/acme/billing/", label: "Billing", scope: "organization", section: "billing" },
+    { path: "/admin/", label: "Overview", scope: "admin", section: "overview" },
+    { path: "/admin/accounts/", label: "Accounts", scope: "admin", section: "accounts" },
+    { path: "/admin/organizations/", label: "Organizations", scope: "admin", section: "organizations" },
+    { path: "/admin/rate-limits/", label: "Rate limits", scope: "admin", section: "rate-limits" },
+    { path: "/admin/billing/", label: "Billing catalog", scope: "admin", section: "billing" },
+    { path: "/admin/pricing/", label: "Pricing", scope: "admin", section: "pricing" },
+    { path: "/admin/audit/", label: "Audit log", scope: "admin", section: "audit" },
+    { path: "/admin/feedback/", label: "Feedback", scope: "admin", section: "feedback" },
   ];
 
   const renderRealSettingsDoc = (active: typeof realRoutes[number], includeExcludeAttr: boolean) => {
@@ -661,23 +670,18 @@ test("settings modal rail preserves Account and all real-route Settings links wh
         .filter((r) => r.scope === "organization")
         .map((r) => `<li><a class="cw-nav-link" href="${r.path}"${r.path === active.path ? ' aria-current="page"' : ""}>${r.label}</a></li>`),
     ].join("");
+    const adminItems = realRoutes
+      .filter((r) => r.scope === "admin")
+      .map((r) => `<li><a class="cw-nav-link" href="${r.path}"${r.path === active.path ? ' aria-current="page"' : ""}>${r.label}</a></li>`)
+      .join("");
     return `<!doctype html><html lang="en"><body>
       <aside class="cw-context-nav"><nav class="cw-context-nav-links" aria-label="Settings">
         <h3 id="settings-personal-title" class="cw-section-label">Personal</h3>
         <ul aria-labelledby="settings-personal-title">${personalItems}</ul>
         <h3 id="settings-organization-title" class="cw-section-label">Organization · Acme</h3>
         <ul aria-labelledby="settings-organization-title">${orgItems}</ul>
-        <h3 id="settings-admin-title" class="cw-section-label"${excludeAttr}>Admin</h3>
-        <ul aria-labelledby="settings-admin-title"${excludeAttr}>
-          <li><a class="cw-nav-link" href="/admin/">Overview</a></li>
-          <li><a class="cw-nav-link" href="/admin/accounts/">Accounts</a></li>
-          <li><a class="cw-nav-link" href="/admin/organizations/">Organizations</a></li>
-          <li><a class="cw-nav-link" href="/admin/rate-limits/">Rate limits</a></li>
-          <li><a class="cw-nav-link" href="/admin/billing/">Billing catalog</a></li>
-          <li><a class="cw-nav-link" href="/admin/pricing/">Pricing</a></li>
-          <li><a class="cw-nav-link" href="/admin/audit/">Audit log</a></li>
-          <li><a class="cw-nav-link" href="/admin/feedback/">Feedback</a></li>
-        </ul>
+        <h3 id="settings-admin-title" class="cw-section-label">Admin</h3>
+        <ul aria-labelledby="settings-admin-title">${adminItems}</ul>
       </nav></aside>
       <div class="cw-context-main cw-settings-content">
         <header class="cw-page-header cw-page-header--stacked">
@@ -688,7 +692,7 @@ test("settings modal rail preserves Account and all real-route Settings links wh
   };
 
   let includeExcludeAttr = true;
-  await page.route("**/{settings/**,acme/**,settings-account.html}", async (route) => {
+  await page.route("**/{settings/**,acme/**,admin/**,settings-account.html}", async (route) => {
     const pathname = new URL(route.request().url()).pathname;
     const target = pathname.endsWith("settings-account.html")
       ? realRoutes[0]
@@ -720,7 +724,7 @@ test("settings modal rail preserves Account and all real-route Settings links wh
     await expect(modal.locator(".cw-settings-modal-pane h1.cw-page-title")).toHaveText("Account (personal)");
 
     const rail = modal.locator(".cw-settings-modal-body > .cw-context-nav");
-    // Every required Personal and Organization Settings item must remain present, with an icon.
+    // Every required Personal, Organization (including Hosts), and Admin Settings item must remain present, with an icon.
     const expectedHrefs = realRoutes.map((r) => r.path);
     const actualHrefs = await rail.locator("a.cw-nav-link").evaluateAll((links) =>
       links.map((a) => a.getAttribute("href")),
@@ -728,9 +732,9 @@ test("settings modal rail preserves Account and all real-route Settings links wh
     expect(actualHrefs).toEqual(expectedHrefs);
     await expect(rail.locator("a.cw-nav-link svg.cw-icon")).toHaveCount(expectedHrefs.length);
 
-    // Workspace-only links and Admin section must be excluded from the modal rail.
-    await expect(rail.locator('a[href="/acme/"], a[href="/acme/snapshots/"], a[href^="/admin/"]')).toHaveCount(0);
-    await expect(rail.locator("#settings-admin-title")).toHaveCount(0);
+    // Workspace-only links must be excluded from the modal rail; Admin remains inside Settings.
+    await expect(rail.locator('a[href="/acme/"], a[href="/acme/snapshots/"]')).toHaveCount(0);
+    await expect(rail.locator("#settings-admin-title")).toHaveCount(1);
 
     // Navigate through every real Settings route in the modal rail, ending back on Account (/settings/).
     for (const target of [...realRoutes.slice(1), realRoutes[0]]) {
@@ -743,4 +747,73 @@ test("settings modal rail preserves Account and all real-route Settings links wh
     await page.keyboard.press("Escape");
     await expect(modal).toBeHidden();
   }
+});
+
+test("Settings modal opens on direct URL load and keeps 1:1 Desktop and Mobile menu parity", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN!;
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${origin}/reference/fixtures/settings-api-keys.html?modal=1`);
+  const modal = page.locator("dialog[data-settings-modal]");
+  await expect(modal).toBeVisible();
+  const desktopItems = await modal.locator(".cw-context-nav-links a.cw-nav-link").evaluateAll((els) =>
+    els.map((el) => el.textContent?.trim()),
+  );
+  expect(desktopItems).toContain("Hosts");
+  expect(desktopItems).toContain("Overview");
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(modal).toBeVisible();
+  const mobileItems = await modal.locator(".cw-context-nav-links a.cw-nav-link").evaluateAll((els) =>
+    els.map((el) => el.textContent?.trim()),
+  );
+  expect(mobileItems).toEqual(desktopItems);
+
+  // Closing a directly-opened Settings modal returns to the Console.
+  await modal.locator("[data-settings-modal-close]").click();
+  await expect(page).toHaveURL(/sandboxes\.html$/);
+});
+
+test("Settings modal rail preserves /settings/ (Account) and /admin/ (Overview) on live production paths", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN!;
+  const prodSettingsHtml = `<!doctype html><html lang="en"><body>
+    <div class="cw-context-layout">
+      <aside class="cw-context-nav"><nav class="cw-context-nav-links">
+        <h3 id="settings-personal-title" class="cw-section-label">Personal</h3>
+        <ul>
+          <li><a class="cw-nav-link" href="/settings/" aria-current="page">Account</a></li>
+          <li><a class="cw-nav-link" href="/settings/credentials/">Credentials</a></li>
+          <li><a class="cw-nav-link" href="/settings/secrets/">Secrets</a></li>
+          <li><a class="cw-nav-link" href="/settings/api-keys/">API keys</a></li>
+        </ul>
+        <h3 id="settings-organization-title" class="cw-section-label">Organization · Acme</h3>
+        <ul>
+          <li><a class="cw-nav-link" href="/acme/">Sandboxes</a></li>
+          <li><a class="cw-nav-link" href="/acme/snapshots/">Snapshots</a></li>
+          <li><a class="cw-nav-link" href="/acme/hosts/">Hosts</a></li>
+          <li><a class="cw-nav-link" href="/acme/api-keys/">API keys</a></li>
+        </ul>
+        <h3 id="settings-admin-title" class="cw-section-label">Admin</h3>
+        <ul>
+          <li><a class="cw-nav-link" href="/admin/">Overview</a></li>
+          <li><a class="cw-nav-link" href="/admin/accounts/">Accounts</a></li>
+        </ul>
+      </nav></aside>
+      <div class="cw-context-main"><header class="cw-page-header"><h1 class="cw-page-title">Account</h1></header></div>
+    </div>
+  </body></html>`;
+  await page.route("**/{settings/**,settings-account.html}", async (route) => {
+    await route.fulfill({ status: 200, contentType: "text/html", body: prodSettingsHtml });
+  });
+  await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
+  await page.keyboard.press("Control+Shift+,");
+  const modal = page.locator("dialog[data-settings-modal]");
+  await expect(modal).toBeVisible();
+  const hrefs = await modal.locator(".cw-context-nav-links a.cw-nav-link").evaluateAll((els) =>
+    els.map((el) => el.getAttribute("href")),
+  );
+  expect(hrefs).toContain("/settings/");
+  expect(hrefs).toContain("/acme/hosts/");
+  expect(hrefs).toContain("/admin/");
+  expect(hrefs).not.toContain("/acme/");
+  expect(hrefs).not.toContain("/acme/snapshots/");
 });

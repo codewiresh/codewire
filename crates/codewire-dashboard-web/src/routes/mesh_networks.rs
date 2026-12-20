@@ -50,6 +50,12 @@ pub(super) struct UpdatePolicySubmission {
 }
 
 #[derive(Deserialize)]
+pub(super) struct DeleteNetworkSubmission {
+    #[serde(rename = "_csrf", default)]
+    csrf: String,
+}
+
+#[derive(Deserialize)]
 pub(super) struct UpdateRexHubSubmission {
     #[serde(rename = "_csrf", default)]
     csrf: String,
@@ -92,6 +98,7 @@ fn notice_message(code: &str) -> &'static str {
     match code {
         "policy-updated" => "Mesh network access policy updated.",
         "rex-hub-updated" => "Rex Hub settings updated.",
+        "network-deleted" => "Mesh network deleted.",
         _ => "",
     }
 }
@@ -107,6 +114,10 @@ fn error_message(code: &str) -> &'static str {
         "rex-hub-update-failed" => {
             "Could not update Rex Hub settings. Check the hostname and try again."
         }
+        "delete-has-peers" => {
+            "Disconnect or remove all peers from this Mesh network before deleting it."
+        }
+        "delete-failed" => "Could not delete the Mesh network. Try again.",
         "update-failed" => "Could not update the Mesh network policy. Try again.",
         _ => "",
     }
@@ -323,6 +334,48 @@ pub(super) async fn update_policy(
             mutation_redirect(continuation, "", "not-authorized", &headers)
         }
         Err(_) => mutation_redirect(continuation, "", "update-failed", &headers),
+    }
+}
+
+pub(super) async fn delete_network(
+    State(state): State<AppState>,
+    Path((slug, network_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(submission): Form<DeleteNetworkSubmission>,
+) -> Response {
+    let continuation = detail_path(&slug, &network_id);
+    let (_dashboard, organization, cookie) = match action_context(
+        &state,
+        &headers,
+        &slug,
+        &submission.csrf,
+        continuation.clone(),
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    if !organization.can_admin {
+        return mutation_redirect(continuation, "", "not-authorized", &headers);
+    }
+    if !valid_network_id(&network_id) {
+        return mutation_redirect(list_path(&slug), "", "invalid-network", &headers);
+    }
+    match mesh_connect::delete_network(&state, cookie, &organization.id, &network_id).await {
+        Ok(()) => mutation_redirect(list_path(&slug), "network-deleted", "", &headers),
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::Unauthenticated | ErrorCode::PermissionDenied
+            ) =>
+        {
+            mutation_redirect(continuation, "", "not-authorized", &headers)
+        }
+        Err(error) if error.code == ErrorCode::FailedPrecondition => {
+            mutation_redirect(continuation, "", "delete-has-peers", &headers)
+        }
+        Err(_) => mutation_redirect(continuation, "", "delete-failed", &headers),
     }
 }
 

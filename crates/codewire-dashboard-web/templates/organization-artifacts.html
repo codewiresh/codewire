@@ -23,7 +23,7 @@
       <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
       <main class="cw-main">
         {% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "artifacts" %}{% include "console-header.html" %}
-        <div class="cw-main-inner"><div class="cw-page cw-page--wide">
+        <div class="cw-main-inner"><div class="cw-page cw-page--centered">
           <header class="cw-page-header cw-page-header--stacked">
             <div class="cw-page-header-row">
               <h1 class="cw-page-title">Artifacts</h1>
@@ -32,11 +32,10 @@
           </header>
 
           {% if artifacts.is_empty() %}
-          <section class="cw-card cw-empty" aria-labelledby="artifacts-empty-title">
+          <section class="cw-empty" aria-labelledby="artifacts-empty-title">
             <h2 id="artifacts-empty-title" class="cw-empty-title">No artifacts yet</h2>
-            <p class="cw-muted">Publish a file from any Sandbox or CLI session:</p>
-            <pre class="cw-artifact-command"><code>cw artifacts publish ./report.md</code></pre>
-            <p class="cw-muted">The command returns a private link to the published version.</p>
+            <p class="cw-empty-copy">Publish a file from any Sandbox or CLI session to create a private versioned link.</p>
+            <p class="cw-empty-hint">Run <code>cw artifacts publish ./report.md</code></p>
           </section>
           {% else %}
           <section class="cw-table-shell cw-table-shell--menus cw-table-shell--plain" aria-label="Published artifacts">

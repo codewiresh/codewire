@@ -320,17 +320,24 @@ pub(super) async fn set_secret(
             "Use 1–{MAX_WORKLOAD_SECRET_KEY_BYTES} ASCII letters, numbers, or underscores; start with a letter or underscore"
         );
     }
+    let is_add_mode = matches!(mode.as_str(), "" | "add");
     let existing = if form.key_error.is_empty()
-        && (matches!(mode.as_str(), "protect" | "hosts" | "remove_host" | "plain")
+        && (is_add_mode
+            || matches!(mode.as_str(), "protect" | "hosts" | "remove_host" | "plain")
             || (mode == "value" && !submission.value.is_empty()))
     {
         match secrets_presets_connect::secrets(&state, cookie.clone(), &organization.id, scope)
             .await
         {
-            Ok(rows) => rows
-                .into_iter()
-                .find(|row| row.key == form.key)
-                .and_then(|row| row.binding),
+            Ok(rows) => {
+                let found = rows.into_iter().find(|row| row.key == form.key);
+                if is_add_mode && found.is_some() {
+                    form.key_error = "A secret with this name already exists. Edit it instead or choose another name.".into();
+                    None
+                } else {
+                    found.and_then(|row| row.binding)
+                }
+            }
             Err(error) if error.code == ErrorCode::Unauthenticated => {
                 return login_redirect(&continuation, &headers);
             }
@@ -1180,7 +1187,7 @@ mod tests {
         .expect("render secret bucket");
         assert!(!secret_body.contains("<script>secret-key</script>"));
         assert!(secret_body.contains("Plain in environment"));
-        assert!(secret_body.contains("Protect"));
+        assert!(secret_body.contains("Save host binding"));
         assert_eq!(secret_body.matches("maxlength=\"255\"").count(), 2);
         assert!(!secret_body.contains("maxlength=\"256\""));
 
@@ -1208,8 +1215,9 @@ mod tests {
         .render()
         .expect("render bound secret bucket");
         assert!(bound_body.contains("Bound to api.fancy.com +1 · preset stripe"));
-        assert!(bound_body.contains(">Hosts</summary>"));
+        assert!(bound_body.contains(">Edit</button>"));
+        assert!(bound_body.contains("Host binding"));
         assert!(bound_body.contains("Make plain"));
-        assert!(!bound_body.contains(">Rename</summary>"));
+        assert!(!bound_body.contains(">Rename</button>"));
     }
 }
