@@ -105,13 +105,17 @@ pub async fn boot_metal_hosted_vm(
     cfg: &MetalHostedGuestConfig,
     spec: &MetalHostedVmSpec,
 ) -> Result<MetalHostedVm, PodRuntimeError> {
+    if let Some(parent) = spec.engine_root.parent() {
+        ensure_private_dir(parent)?;
+    }
     let engine_root = ensure_private_dir(&spec.engine_root)?;
+    let run_directory = ensure_private_dir(&engine_root.join("run"))?;
     let paths = PodPaths {
         artifact_root: cfg.runtime_root.join("artifacts"),
         artifact_lock: cfg.runtime_root.join("artifacts.lock"),
         state_volume: engine_root.clone(),
         image_disk: cfg.image_disk_dir.clone(),
-        run_directory: engine_root.join("run"),
+        run_directory,
         cw_runtime_lock: cfg.runtime_root.join("cw-runtime.lock.json"),
         hosted: hosted::HostedPaths {
             binding_tls_roots: cfg.binding_tls_roots_dir.clone(),

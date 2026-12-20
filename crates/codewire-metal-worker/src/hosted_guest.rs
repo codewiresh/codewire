@@ -178,6 +178,24 @@ impl VmmBackend for HostedGuestVmmBackend {
             .to_owned();
 
         let engine_root = self.engine_root_for_slot(spec.uid_slot.slot_index);
+        if let Some(parent) = engine_root.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                WorkerError::Vmm(format!(
+                    "create hosted engine parent {}: {err}",
+                    parent.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
+                    WorkerError::Vmm(format!(
+                        "chmod hosted engine parent {}: {err}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
         let vm_spec = MetalHostedVmSpec {
             engine_root: engine_root.clone(),
             vm_id: spec.vm_id.clone(),
