@@ -30,6 +30,7 @@ jobs:
         target:
           - cli_arguments
           - ext4_scrub_tool_output
+          - network_session_frame
           - disco_message
           - netstack_dns_question
           - netstack_ipv4_tcp

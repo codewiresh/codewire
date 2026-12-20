@@ -11,6 +11,7 @@ targets for the parsers that read bytes Codewire does not control.
 | `netstack_ipv4_tcp` | `codewire_netstack::parse_canonical_ipv4_tcp_packet`, `parse_initial_ipv4_tcp_syn`, `build_ipv4_tcp_refusal` | the guest |
 | `netstack_dns_question` | `codewire_netstack::parse_ipv4_dns_question`, `build_ipv4_dns_response` | the guest |
 | `ext4_scrub_tool_output` | `codewire_ext4_scrub`'s `dumpe2fs` and `debugfs` output parsers: `free_ranges`, `used_inodes`, `block_count`, `block_size`, `parse_extent` | a crafted filesystem on a restored Block volume, through e2fsprogs |
+| `network_session_frame` | `codewire_network_session`'s `encoded_network_frame_len`, `NetworkSession::decode_frame`/`decode_packet`, and the hosted hello parsers `decode_prefix`, `body_len`, `decode_body`, `decode_answer` | the guest, before anything about its stream is trusted |
 
 Each target asserts that its parser or preprocessor never panics, plus a
 property of what it accepts, written in the target's header comment. The CLI
