@@ -409,14 +409,81 @@ impl Decision {
 }
 
 impl Decision {
-    /// Whole seconds from `now` until the window resets, for `Retry-After`:
-    /// at least 1, so a client never retries at once.
+    /// Whole seconds from `now` until the window resets, for `Retry-After` and
+    /// the IETF `RateLimit` `t` parameter: at least 1, so a client never
+    /// retries at once.
     pub fn retry_after_secs(&self, now: DateTime<Utc>) -> u64 {
         u64::try_from((self.resets_at - now).num_seconds())
             .unwrap_or(0)
             .max(1)
     }
+
+    /// Remaining quota units in the current window (0 when exhausted).
+    pub fn remaining(&self) -> i32 {
+        self.max.saturating_sub(self.count).max(0)
+    }
+
+    /// Formats the IETF `RateLimit-Policy` structured field value
+    /// (`"<name>";q=<quota>;w=<window>`).
+    pub fn ietf_policy_header(&self, limit: &Limit) -> String {
+        format!(
+            "\"{}\";q={};w={}",
+            limit.name,
+            self.max.max(0),
+            limit.window_secs.max(1)
+        )
+    }
+
+    /// Formats the IETF `RateLimit` structured field value
+    /// (`"<name>";r=<remaining>;t=<reset-seconds>`).
+    pub fn ietf_ratelimit_header(&self, limit: &Limit, now: DateTime<Utc>) -> String {
+        format!(
+            "\"{}\";r={};t={}",
+            limit.name,
+            self.remaining(),
+            self.retry_after_secs(now)
+        )
+    }
+
+    /// Attaches IETF `RateLimit-Policy` and `RateLimit` headers (plus
+    /// `Retry-After` when refused) to an HTTP response header map.
+    pub fn apply_ietf_headers(
+        &self,
+        headers: &mut http::HeaderMap,
+        limit: &Limit,
+        now: DateTime<Utc>,
+    ) {
+        if let Ok(policy) = http::HeaderValue::from_str(&self.ietf_policy_header(limit)) {
+            headers.insert(RATELIMIT_POLICY_HEADER, policy);
+        }
+        if let Ok(state) = http::HeaderValue::from_str(&self.ietf_ratelimit_header(limit, now)) {
+            headers.insert(RATELIMIT_HEADER, state);
+        }
+        if !self.allowed {
+            headers.insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from(self.retry_after_secs(now)),
+            );
+        }
+    }
 }
+
+/// IETF `RateLimit` response header (`draft-ietf-httpapi-ratelimit-headers`).
+pub const RATELIMIT_HEADER: http::HeaderName = http::HeaderName::from_static("ratelimit");
+
+/// IETF `RateLimit-Policy` response header (`draft-ietf-httpapi-ratelimit-headers`).
+pub const RATELIMIT_POLICY_HEADER: http::HeaderName =
+    http::HeaderName::from_static("ratelimit-policy");
+
+/// Default IETF `RateLimit-Policy` value advertised on general API responses
+/// when no endpoint-specific quota decision overrides it.
+pub const DEFAULT_API_RATELIMIT_POLICY: http::HeaderValue =
+    http::HeaderValue::from_static("\"default\";q=120;w=60");
+
+/// Default IETF `RateLimit` value advertised on general API responses when no
+/// endpoint-specific quota decision overrides it.
+pub const DEFAULT_API_RATELIMIT: http::HeaderValue =
+    http::HeaderValue::from_static("\"default\";r=119;t=60");
 
 fn window_phrase(window_secs: i64) -> String {
     match window_secs {
@@ -791,5 +858,46 @@ mod tests {
         }
         assert_eq!(configurable_limit("unknown_limit"), None);
         assert_eq!(limit_by_key_prefix("unknown_prefix"), None);
+    }
+
+    #[test]
+    fn ietf_ratelimit_headers_format_policy_remaining_and_retry_after() {
+        let at = |time: &str| DateTime::parse_from_rfc3339(time).unwrap().to_utc();
+        let allowed = Decision {
+            allowed: true,
+            count: 3,
+            max: 10,
+            resets_at: at("2026-11-13T15:01:00Z"),
+        };
+        let mut headers = http::HeaderMap::new();
+        allowed.apply_ietf_headers(&mut headers, &SANDBOX_CREATE, at("2026-11-13T15:00:15Z"));
+        assert_eq!(
+            headers[RATELIMIT_POLICY_HEADER],
+            "\"sandbox_create\";q=10;w=60"
+        );
+        assert_eq!(headers[RATELIMIT_HEADER], "\"sandbox_create\";r=7;t=45");
+        assert!(!headers.contains_key(http::header::RETRY_AFTER));
+
+        let refused = Decision {
+            allowed: false,
+            count: 11,
+            max: 10,
+            resets_at: at("2026-11-13T15:01:00Z"),
+        };
+        let mut refused_headers = http::HeaderMap::new();
+        refused.apply_ietf_headers(
+            &mut refused_headers,
+            &SANDBOX_CREATE,
+            at("2026-11-13T15:00:40Z"),
+        );
+        assert_eq!(
+            refused_headers[RATELIMIT_POLICY_HEADER],
+            "\"sandbox_create\";q=10;w=60"
+        );
+        assert_eq!(
+            refused_headers[RATELIMIT_HEADER],
+            "\"sandbox_create\";r=0;t=20"
+        );
+        assert_eq!(refused_headers[http::header::RETRY_AFTER], "20");
     }
 }

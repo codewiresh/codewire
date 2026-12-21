@@ -54,7 +54,27 @@ async fn protected_resource_metadata_matches_rfc_9728() {
         );
         assert_eq!(json["scopes_supported"], json!(["codewire.api"]));
         assert_eq!(json["bearer_methods_supported"], json!(["header"]));
+        assert_eq!(json["resource_name"], "Codewire Hosted MCP Server");
+        assert_eq!(
+            json["resource_documentation"],
+            "https://codewire.sh/docs/reference/mcp"
+        );
     }
+
+    let card_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/.well-known/mcp/server-card.json")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(card_resp.status(), StatusCode::OK);
+    let card = body_json(card_resp.into_body()).await;
+    assert_eq!(card["authentication"]["required"], true);
+    assert_eq!(card["transport"]["endpoint"], "https://codewire.sh/mcp");
+    assert_eq!(card["tools"].as_array().unwrap().len(), 19);
 }
 
 #[tokio::test]

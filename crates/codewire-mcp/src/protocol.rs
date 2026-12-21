@@ -184,6 +184,10 @@ pub struct ProtectedResourceMetadata {
     pub authorization_servers: Vec<String>,
     pub scopes_supported: Vec<String>,
     pub bearer_methods_supported: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_documentation: Option<String>,
 }
 
 /// Returns `true` if `version` is one of [`SUPPORTED_PROTOCOL_VERSIONS`].

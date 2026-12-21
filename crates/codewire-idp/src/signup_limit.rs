@@ -22,7 +22,7 @@
 //! `Retry-After`. A database error refuses with 503, never lets a sign-up
 //! through (#3256).
 
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use codewire_server_core::client_address::forwarded_client_ip;
 use codewire_server_core::{AppError, rate_limit};
@@ -103,10 +103,7 @@ impl IntoResponse for Refusal {
                     detail: decision.refusal(counted(limit), limit).into(),
                 }
                 .into_response();
-                response.headers_mut().insert(
-                    header::RETRY_AFTER,
-                    HeaderValue::from(decision.retry_after_secs(chrono::Utc::now())),
-                );
+                decision.apply_ietf_headers(response.headers_mut(), limit, chrono::Utc::now());
                 response
             }
             Refusal::Unavailable => AppError::Coded {

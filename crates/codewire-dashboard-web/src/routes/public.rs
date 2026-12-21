@@ -97,14 +97,20 @@ pub(super) async fn pricing(
     headers: HeaderMap,
     i18n: crate::i18n::I18n,
 ) -> Response {
+    if crate::agentic::prefers_markdown(&headers) {
+        return crate::agentic::markdown_response(
+            StatusCode::OK,
+            crate::agentic::pricing_markdown(&state.public_origin),
+        );
+    }
     let credit = crate::billing_connect::signup_credit_nano_eur(&state).await;
-    render_public_page(PricingTemplate {
+    crate::agentic::ensure_vary_accept(render_public_page(PricingTemplate {
         public_origin: state.public_origin.clone(),
         signup_credit: crate::billing_connect::signup_credit_text(credit),
         rates: crate::public_rates::public_rates(&state).await,
         i18n,
         csrf_token: crate::view::PageCsrfToken::from_headers(&headers),
-    })
+    }))
 }
 
 pub(super) async fn clusters(

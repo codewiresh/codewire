@@ -278,6 +278,18 @@ pub async fn api_not_found(
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             ),
+            (
+                codewire_server_core::http::API_VERSION_HEADER,
+                codewire_server_core::http::CURRENT_API_VERSION,
+            ),
+            (
+                codewire_server_core::rate_limit::RATELIMIT_POLICY_HEADER,
+                codewire_server_core::rate_limit::DEFAULT_API_RATELIMIT_POLICY,
+            ),
+            (
+                codewire_server_core::rate_limit::RATELIMIT_HEADER,
+                codewire_server_core::rate_limit::DEFAULT_API_RATELIMIT,
+            ),
         ],
         body,
     )

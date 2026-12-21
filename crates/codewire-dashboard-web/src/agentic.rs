@@ -1,6 +1,7 @@
 //! Machine-readable web discovery, Markdown content negotiation, XML sitemap,
 //! robots.txt, and agent-friendly 404 responses for `codewire.sh`.
 
+mod mcp_card;
 mod openapi;
 
 use std::path::Path;
@@ -9,20 +10,33 @@ use axum::{
     Router,
     extract::{OriginalUri, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::get,
 };
 use serde_json::json;
 
 use crate::state::AppState;
 
-const STATIC_LASTMOD: &str = "2026-12-17";
+const STATIC_LASTMOD: &str = "2026-12-21";
 const NOT_FOUND_HTML_CSP: &str = "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'";
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/openapi.json", get(openapi_json))
         .route("/.well-known/api-catalog", get(api_catalog))
+        .route("/.well-known/mcp/server-card.json", get(mcp_server_card))
+        .route(
+            "/cli",
+            get(|| async { Redirect::permanent("/docs/reference/cli") }),
+        )
+        .route(
+            "/sdk",
+            get(|| async { Redirect::permanent("/docs/reference/sdks") }),
+        )
+        .route(
+            "/sdks",
+            get(|| async { Redirect::permanent("/docs/reference/sdks") }),
+        )
         .route("/sitemap.xml", get(sitemap_xml))
         .route("/robots.txt", get(robots_txt))
 }
@@ -45,6 +59,54 @@ async fn openapi_json(State(state): State<AppState>) -> Response {
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             ),
+            (
+                codewire_server_core::http::API_VERSION_HEADER,
+                codewire_server_core::http::CURRENT_API_VERSION,
+            ),
+            (
+                codewire_server_core::rate_limit::RATELIMIT_POLICY_HEADER,
+                codewire_server_core::rate_limit::DEFAULT_API_RATELIMIT_POLICY,
+            ),
+            (
+                codewire_server_core::rate_limit::RATELIMIT_HEADER,
+                codewire_server_core::rate_limit::DEFAULT_API_RATELIMIT,
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn mcp_server_card(State(state): State<AppState>) -> Response {
+    let body = serde_json::to_vec_pretty(&mcp_card::document(&state.public_origin))
+        .expect("static MCP server card serializes");
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=300"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                codewire_server_core::http::API_VERSION_HEADER,
+                codewire_server_core::http::CURRENT_API_VERSION,
+            ),
+            (
+                codewire_server_core::rate_limit::RATELIMIT_POLICY_HEADER,
+                codewire_server_core::rate_limit::DEFAULT_API_RATELIMIT_POLICY,
+            ),
+            (
+                codewire_server_core::rate_limit::RATELIMIT_HEADER,
+                codewire_server_core::rate_limit::DEFAULT_API_RATELIMIT,
+            ),
         ],
         body,
     )
@@ -61,6 +123,10 @@ async fn api_catalog(State(state): State<AppState>) -> Response {
                     {
                         "href": format!("{origin}/openapi.json"),
                         "type": "application/json"
+                    },
+                    {
+                        "href": format!("{origin}/.well-known/mcp/server-card.json"),
+                        "type": "application/json"
                     }
                 ],
                 "service-doc": [
@@ -74,6 +140,14 @@ async fn api_catalog(State(state): State<AppState>) -> Response {
                     },
                     {
                         "href": format!("{origin}/docs/reference/mcp"),
+                        "type": "text/html"
+                    },
+                    {
+                        "href": format!("{origin}/docs/reference/cli"),
+                        "type": "text/html"
+                    },
+                    {
+                        "href": format!("{origin}/docs/reference/sdks"),
                         "type": "text/html"
                     }
                 ],
@@ -101,6 +175,18 @@ async fn api_catalog(State(state): State<AppState>) -> Response {
             (
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
+            ),
+            (
+                codewire_server_core::http::API_VERSION_HEADER,
+                codewire_server_core::http::CURRENT_API_VERSION,
+            ),
+            (
+                codewire_server_core::rate_limit::RATELIMIT_POLICY_HEADER,
+                codewire_server_core::rate_limit::DEFAULT_API_RATELIMIT_POLICY,
+            ),
+            (
+                codewire_server_core::rate_limit::RATELIMIT_HEADER,
+                codewire_server_core::rate_limit::DEFAULT_API_RATELIMIT,
             ),
         ],
         body,
@@ -406,15 +492,19 @@ cw ports api --publish 3000 --label web\n\
 - **Agent Mesh:** Private encrypted messaging between sandboxes on your laptop, servers, and cloud.\n\
 - **Supported agents & Amp Orbs:** Claude Code, Codex, Cursor, Kimi, Pi (`pi-durable`), Gemini CLI, and self-hosted Amp Orbs.\n\
 - **Open source:** Licensed under AGPL-3.0 / MIT.\n\n\
+## Self-Serve Free Tier & Cloud Credit\n\n\
+- **Local VMs ($0 forever, no account):** Run isolated microVMs locally on Linux or Apple Silicon macOS with `cw create --local`.\n\
+- **Cloud free credit (no card required up front):** Self-serve sign-up at {origin}/signup includes **$3 free compute credit** and active Pay-as-you-go billing immediately, plus **$20 bonus compute credit** when adding a payment card. Stopped sandboxes cost $0.\n\
+- **Self-serve API keys:** Create scoped `cw_...` API keys via `cw api-keys create`, the dashboard, or `POST /codewire.v1.ApiKeyService/CreateApiKey`.\n\n\
 ## Developer & Agent Resources\n\n\
-- [Documentation]({origin}/docs)\n\
+- [Documentation & API]({origin}/docs)\n\
 - [LLM Documentation Index (llms.txt)]({origin}/llms.txt)\n\
 - [Full Documentation Markdown (llms-full.txt)]({origin}/llms-full.txt)\n\
 - [OpenAPI 3.1 Specification]({origin}/openapi.json)\n\
 - [RFC 9727 API Catalog]({origin}/.well-known/api-catalog)\n\
-- [Hosted MCP Server Guide]({origin}/docs/reference/mcp) (endpoint: `{origin}/mcp`)\n\
-- [CLI Reference]({origin}/docs/reference/cli)\n\
-- [SDK Reference (TypeScript, Python, Go, Rust)]({origin}/docs/reference/sdks)\n\
+- [Hosted MCP Server Guide]({origin}/docs/reference/mcp) (endpoint: `{origin}/mcp`, server card: `{origin}/.well-known/mcp/server-card.json`)\n\
+- [Codewire CLI Reference]({origin}/docs/reference/cli) (also `{origin}/cli`; Homebrew tap `codewiresh/codewire`, Nix `github:codewiresh/codewire`, shell installer `https://get.codewire.sh`, [GitHub Releases](https://github.com/codewiresh/codewire/releases))\n\
+- [Codewire SDKs]({origin}/docs/reference/sdks) (also `{origin}/sdk`; npm `@codewire/sdk`, PyPI `codewire`, Go `codewire.sh/sdk-go`, Rust `codewire`)\n\
 - [XML Sitemap]({origin}/sitemap.xml)\n\
 - [GitHub Organization](https://github.com/codewiresh)\n\
 - [Source Repository](https://github.com/codewiresh/codewire)\n\n\
@@ -472,6 +562,40 @@ The Netherlands\n\n\
     )
 }
 
+pub(crate) fn pricing_markdown(public_origin: &str) -> String {
+    let origin = public_origin.trim_end_matches('/');
+    format!(
+        "# Codewire Pricing\n\n\
+Run isolated Linux microVMs for AI coding agents locally for free or in Codewire Cloud with self-serve per-second billing.\n\n\
+## Free Local VMs ($0 forever)\n\n\
+- No account or credit card required.\n\
+- Run isolated KVM microVMs on Linux or Apple Silicon macOS with `cw create --local`.\n\
+- Includes credential proxy, egress allowlists, live folder mounts, and all supported coding agents.\n\n\
+## Cloud Pay-as-you-go (Self-Serve)\n\n\
+- **$3 free signup credit** with no credit card required up front — new organizations start on active Pay-as-you-go immediately after sign-up at {origin}/signup.\n\
+- **$20 bonus compute credit** when you add a payment card.\n\
+- **Per-second billing while running, $0 while stopped/idle.**\n\
+- **Self-serve API keys:** Create scoped `cw_...` API keys via `cw api-keys create`, the dashboard, or `POST /codewire.v1.ApiKeyService/CreateApiKey`.\n\n\
+## Links\n\n\
+- [Sign up]({origin}/signup)\n\
+- [Usage & billing documentation]({origin}/docs/organizations/usage)\n\
+- [API keys documentation]({origin}/docs/organizations/api-keys)\n\
+- [OpenAPI 3.1 Specification]({origin}/openapi.json)\n"
+    )
+}
+
+/// Returns `true` when `path` targets an API namespace that must always return
+/// structured JSON errors rather than HTML pages.
+fn is_api_path(path: &str) -> bool {
+    path == "/api"
+        || path.starts_with("/api/")
+        || path == "/v1"
+        || path.starts_with("/v1/")
+        || path == "/v2"
+        || path.starts_with("/v2/")
+        || path.starts_with("/codewire.")
+}
+
 /// Fallback 404 handler for unmatched routes. Preserves HTTP 404 while
 /// negotiating `text/markdown`, `application/json`, or `text/html` with
 /// `Vary: Accept`.
@@ -491,7 +615,7 @@ pub(crate) fn not_found_response(public_origin: &str, path: &str, headers: &Head
         .take(200)
         .collect();
 
-    if path.starts_with("/api/") || prefers_json(headers) {
+    if is_api_path(path) || prefers_json(headers) {
         let body = serde_json::to_vec(&json!({
             "code": "not_found",
             "message": format!("No resource was found at {safe_path}."),
@@ -513,6 +637,18 @@ pub(crate) fn not_found_response(public_origin: &str, path: &str, headers: &Head
                 (
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("no-store, private"),
+                ),
+                (
+                    codewire_server_core::http::API_VERSION_HEADER,
+                    codewire_server_core::http::CURRENT_API_VERSION,
+                ),
+                (
+                    codewire_server_core::rate_limit::RATELIMIT_POLICY_HEADER,
+                    codewire_server_core::rate_limit::DEFAULT_API_RATELIMIT_POLICY,
+                ),
+                (
+                    codewire_server_core::rate_limit::RATELIMIT_HEADER,
+                    codewire_server_core::rate_limit::DEFAULT_API_RATELIMIT,
                 ),
             ],
             body,
@@ -832,10 +968,50 @@ mod tests {
                 .unwrap()
                 .starts_with("application/json")
         );
+        assert_eq!(api_404.headers()["codewire-api-version"], "v1");
+        assert!(api_404.headers().contains_key("ratelimit-policy"));
+        assert!(api_404.headers().contains_key("ratelimit"));
         let json_err: serde_json::Value = api_404.json().await.unwrap();
         assert_eq!(json_err["code"], "not_found");
         assert!(json_err["message"].as_str().is_some_and(|m| !m.is_empty()));
         assert!(json_err["hint"].as_str().is_some_and(|h| !h.is_empty()));
+
+        // /v1/* paths must return structured JSON errors even without Accept: application/json.
+        let v1_404 = client
+            .get(format!("{origin}/v1/does-not-exist"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v1_404.status(), StatusCode::NOT_FOUND);
+        assert!(
+            v1_404.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json")
+        );
+        let v1_err: serde_json::Value = v1_404.json().await.unwrap();
+        assert_eq!(v1_err["code"], "not_found");
+
+        // Unauthenticated single-segment unknown paths with Accept: application/json
+        // return 404 JSON instead of redirecting to /login.
+        let no_redirect_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+            .build()
+            .unwrap();
+        let json_single_404 = no_redirect_client
+            .get(format!("{origin}/this-route-does-not-exist"))
+            .header(header::ACCEPT, "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json_single_404.status(), StatusCode::NOT_FOUND);
+        assert!(
+            json_single_404.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json")
+        );
 
         let html_404 = client
             .get(format!("{origin}/nonexistent/this-route-does-not-exist"))
@@ -904,6 +1080,68 @@ mod tests {
         let spec: serde_json::Value = openapi.json().await.unwrap();
         assert_eq!(spec["openapi"], "3.1.0");
         assert!(spec["paths"]["/mcp"]["post"]["operationId"].is_string());
+        assert!(
+            spec["paths"]["/codewire.v1.ApiKeyService/CreateApiKey"]["post"]["operationId"]
+                .is_string()
+        );
+        assert!(
+            spec["paths"]["/.well-known/mcp/server-card.json"]["get"]["operationId"].is_string()
+        );
+        assert!(spec["components"]["parameters"]["ApiVersionHeader"].is_object());
+        assert!(spec["components"]["headers"]["RateLimit"].is_object());
+        assert!(spec["components"]["headers"]["RateLimitPolicy"].is_object());
+        assert!(spec["components"]["headers"]["Deprecation"].is_object());
+        assert!(spec["components"]["headers"]["Sunset"].is_object());
+
+        let mcp_card = client
+            .get(format!("{origin}/.well-known/mcp/server-card.json"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_card.status(), StatusCode::OK);
+        assert_eq!(mcp_card.headers()["codewire-api-version"], "v1");
+        assert!(mcp_card.headers().contains_key("ratelimit-policy"));
+        assert!(mcp_card.headers().contains_key("ratelimit"));
+        let card: serde_json::Value = mcp_card.json().await.unwrap();
+        assert_eq!(card["authentication"]["required"], true);
+        assert_eq!(card["transport"]["endpoint"], "https://codewire.test/mcp");
+        assert_eq!(card["tools"].as_array().unwrap().len(), 19);
+
+        let no_redirect_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+            .build()
+            .unwrap();
+        for (short, target) in [
+            ("/cli", "/docs/reference/cli"),
+            ("/sdk", "/docs/reference/sdks"),
+            ("/sdks", "/docs/reference/sdks"),
+        ] {
+            let redir = no_redirect_client
+                .get(format!("{origin}{short}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(redir.status(), StatusCode::PERMANENT_REDIRECT, "{short}");
+            assert_eq!(redir.headers()[header::LOCATION], target, "{short}");
+        }
+
+        let pricing_md = client
+            .get(format!("{origin}/pricing"))
+            .header(header::ACCEPT, "text/markdown")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pricing_md.status(), StatusCode::OK);
+        assert!(
+            pricing_md.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/markdown")
+        );
+        let pricing_md_body = pricing_md.text().await.unwrap();
+        assert!(pricing_md_body.contains("$3 free signup credit"));
+        assert!(pricing_md_body.contains("no credit card required"));
 
         let catalog = client
             .get(format!("{origin}/.well-known/api-catalog"))

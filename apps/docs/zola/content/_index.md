@@ -1,5 +1,5 @@
 ---
-title: What is Codewire?
+title: Codewire Documentation & API
 description: Personal Linux computers for AI agents and their humans. Isolated VMs with a credential proxy and network controls, locally or in the cloud.
 template: section.html
 sort_by: weight
@@ -56,7 +56,7 @@ For the full step-by-step walkthrough with the sample app, a headless agent, and
 | Placement | Best for | Account & cost |
 | --- | --- | --- |
 | **[Local VM](@/environments/_index.md#local-vm)** | Private, offline-capable VMs on Linux (x86_64 KVM) or Apple Silicon Mac with live-mounted project folders | No account; free |
-| **[Cloud sandbox](@/environments/_index.md#hosted-sandbox)** | Always-on work, parallel scale, live forks, team HTTPS previews, and browser access | Codewire org; [billed per second](@/organizations/usage.md) |
+| **[Cloud sandbox](@/environments/_index.md#hosted-sandbox)** | Always-on work, parallel scale, live forks, team HTTPS previews, and browser access | Self-serve signup with $3 free credit (no card up front; $20 bonus when adding a card), then [billed per second](@/organizations/usage.md) |
 | **[Trusted host](@/environments/_index.md#trusted-host-session) & [Hosts](@/environments/hosts.md)** | Durable sessions on your own machine or enrolling your own Linux/Mac hardware into your org | Local: free · Hosts: org preview |
 
 See [Environments](@/environments/_index.md#where-it-runs) for the full feature comparison.

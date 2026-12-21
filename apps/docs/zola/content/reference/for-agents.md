@@ -1,7 +1,7 @@
 ---
 title: Documentation for agents
 description: Every page as Markdown, an index in llms.txt and the whole documentation in llms-full.txt, for agents and other tools that read text.
-updated: 2026-12-17
+updated: 2026-12-21
 weight: 9
 ---
 
@@ -16,7 +16,7 @@ read it without parsing a web page.
 | `/openapi.json` | Self-describing OpenAPI 3.1 specification for Codewire's public APIs |
 | `/.well-known/api-catalog` | RFC 9727 API catalog linkset |
 | `/sitemap.xml` | XML sitemap with `lastmod` dates for all public and documentation pages |
-| `/mcp` | Hosted Streamable HTTP [MCP server](@/reference/mcp.md) (`/.well-known/oauth-protected-resource/mcp`) |
+| `/mcp` | Hosted Streamable HTTP [MCP server](@/reference/mcp.md) (`/.well-known/oauth-protected-resource/mcp`, `/.well-known/mcp/server-card.json`) |
 
 `/llms.txt` and `/llms-full.txt` at the root of `codewire.sh` serve the same
 two files. Markdown is sent as `text/markdown` and the two text files as
@@ -50,3 +50,15 @@ cw ls --output json        # machine output that never prompts
 
 See [Conventions](@/reference/cli/configuration.md) for JSON output and how secret
 values are read.
+
+## Self-serve onboarding and free tier
+
+- **Local VMs ($0 forever, no account):** Install `cw` and run `cw create --local` on Linux or Apple Silicon macOS with no sign-up or credit card.
+- **Cloud free credit (no card up front):** Self-serve sign-up at `https://codewire.sh/signup` creates an active Pay-as-you-go organization with **$3 free compute credit** immediately (plus **$20 bonus compute credit** when adding a payment card). Stopped sandboxes cost $0.
+- **Self-serve API keys:** Create scoped organization API keys (`cw_...`) via `cw api-keys create`, the dashboard, or `POST /codewire.v1.ApiKeyService/CreateApiKey`.
+
+## API versioning, deprecation, and rate limits
+
+- **Versioning:** Control-plane Connect-RPC services are versioned in the URL path by major package version (`/codewire.v1.<Service>/<Method>`) and HTTP transport routes under `/api/v1/...`. API responses echo `Codewire-API-Version: v1`, and clients may pass the optional `Codewire-API-Version` request header.
+- **Deprecation policy:** Deprecated endpoints return RFC 9745 `Deprecation` and RFC 8594 `Sunset` headers together with a `Link: <...>; rel="deprecation"` header at least 90 days before removal, and are announced at `/updates`.
+- **Rate-limit headers:** API responses include IETF `RateLimit-Policy` (`"<policy>";q=<quota>;w=<window>`) and `RateLimit` (`"<policy>";r=<remaining>;t=<reset>`) headers (`draft-ietf-httpapi-ratelimit-headers`). HTTP `429 Too Many Requests` responses also include `Retry-After` (delta-seconds) and a structured JSON error body (`code`, `message`, `hint`).

@@ -539,14 +539,41 @@ fn cors_layer(origins: Vec<http::HeaderValue>) -> Option<CorsLayer> {
     )
 }
 
+/// API version response header echoed on Codewire API responses.
+pub const API_VERSION_HEADER: http::HeaderName =
+    http::HeaderName::from_static("codewire-api-version");
+
+/// Current major API version echoed in [`API_VERSION_HEADER`].
+pub const CURRENT_API_VERSION: http::HeaderValue = http::HeaderValue::from_static("v1");
+
 async fn set_service_header(
     req: axum::extract::Request,
     next: axum::middleware::Next,
     service: String,
 ) -> axum::response::Response {
+    let path = req.uri().path().to_owned();
+    let is_operational = matches!(path.as_str(), "/healthz" | "/readyz" | "/metrics");
     let mut resp = next.run(req).await;
     if let Ok(v) = http::HeaderValue::from_str(&service) {
         resp.headers_mut().insert("x-codewire-service", v);
+    }
+    if !is_operational {
+        let headers = resp.headers_mut();
+        if !headers.contains_key(&API_VERSION_HEADER) {
+            headers.insert(API_VERSION_HEADER, CURRENT_API_VERSION);
+        }
+        if !headers.contains_key(&crate::rate_limit::RATELIMIT_POLICY_HEADER) {
+            headers.insert(
+                crate::rate_limit::RATELIMIT_POLICY_HEADER,
+                crate::rate_limit::DEFAULT_API_RATELIMIT_POLICY,
+            );
+        }
+        if !headers.contains_key(&crate::rate_limit::RATELIMIT_HEADER) {
+            headers.insert(
+                crate::rate_limit::RATELIMIT_HEADER,
+                crate::rate_limit::DEFAULT_API_RATELIMIT,
+            );
+        }
     }
     resp
 }

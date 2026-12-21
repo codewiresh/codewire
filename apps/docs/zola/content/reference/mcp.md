@@ -1,7 +1,7 @@
 ---
-title: Hosted MCP server
+title: Codewire MCP Server
 description: Connect AI agents to Codewire's hosted Streamable HTTP Model Context Protocol server at /mcp using OAuth 2.1 or API keys.
-updated: 2026-12-20
+updated: 2026-12-21
 weight: 8
 ---
 
@@ -186,6 +186,7 @@ Clients can read live organization and sandbox state through MCP resources and t
 | Endpoint | Purpose |
 | --- | --- |
 | `POST https://codewire.sh/mcp` | Streamable HTTP JSON-RPC 2.0 MCP endpoint (`initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`) |
+| `GET https://codewire.sh/.well-known/mcp/server-card.json` | Public read-only MCP Server Card advertising server identity, transport, OAuth 2.1 requirements, and static tool catalog |
 | `GET https://codewire.sh/.well-known/oauth-protected-resource/mcp` | RFC 9728 OAuth 2.0 Protected Resource Metadata (also served at `/.well-known/oauth-protected-resource`) |
 | `GET https://codewire.sh/.well-known/oauth-authorization-server` | OAuth 2.1 Authorization Server Metadata (Dynamic Client Registration at `/api/oauth/register` and CIMD) |
 | `GET https://codewire.sh/openapi.json` | OpenAPI 3.1 API specification |

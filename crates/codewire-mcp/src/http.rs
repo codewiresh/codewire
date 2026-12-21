@@ -34,6 +34,7 @@ pub fn router(config: Arc<McpConfig>) -> Router {
             "/.well-known/oauth-protected-resource/mcp",
             get(protected_resource_metadata),
         )
+        .route("/.well-known/mcp/server-card.json", get(mcp_server_card))
         .route(
             "/mcp",
             post(handle_post).get(handle_get).delete(handle_delete),
@@ -41,22 +42,99 @@ pub fn router(config: Arc<McpConfig>) -> Router {
         .with_state(config)
 }
 
+/// Public read-only MCP Server Card (`/.well-known/mcp/server-card.json`)
+/// describing server identity, transport, authentication requirements, and
+/// static tool schemas without relaxing Bearer auth on `POST /mcp`.
+pub fn server_card_document(public_origin: &str) -> Value {
+    let origin = public_origin.trim_end_matches('/');
+    json!({
+        "serverInfo": {
+            "name": SERVER_NAME,
+            "version": SERVER_VERSION,
+            "title": "Codewire Hosted MCP Server",
+            "description": "Manage isolated Codewire cloud microVM sandboxes, run commands and durable sessions, read/write files, capture snapshots, expose preview ports, and read logs."
+        },
+        "transport": {
+            "type": "streamable-http",
+            "endpoint": format!("{origin}/mcp"),
+            "supportedProtocolVersions": SUPPORTED_PROTOCOL_VERSIONS,
+            "defaultProtocolVersion": MCP_PROTOCOL_VERSION
+        },
+        "authentication": {
+            "required": true,
+            "type": "oauth2",
+            "bearerMethodsSupported": ["header"],
+            "scopesSupported": ["codewire.api"],
+            "protectedResourceMetadata": format!("{origin}/.well-known/oauth-protected-resource/mcp"),
+            "authorizationServerMetadata": format!("{origin}/.well-known/oauth-authorization-server"),
+            "apiKeyFormat": "cw_..."
+        },
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false }
+        },
+        "tools": tools::tool_definitions(),
+        "resources": [
+            {
+                "uri": "codewire://organizations",
+                "name": "Codewire Organizations",
+                "description": "Organizations accessible to the caller's credential.",
+                "mimeType": "application/json"
+            },
+            {
+                "uri": "codewire://sandboxes",
+                "name": "Codewire Sandboxes",
+                "description": "List of Sandboxes in the caller's default organization.",
+                "mimeType": "application/json"
+            }
+        ],
+        "documentation": format!("{origin}/docs/reference/mcp")
+    })
+}
+
+async fn mcp_server_card(State(cfg): State<Arc<McpConfig>>) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=300"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        Json(server_card_document(&cfg.public_origin)),
+    )
+        .into_response()
+}
+
 async fn protected_resource_metadata(State(cfg): State<Arc<McpConfig>>) -> Response {
     let origin = cfg.public_origin.trim_end_matches('/').to_string();
     let doc = ProtectedResourceMetadata {
         resource: cfg.resource_url(),
-        authorization_servers: vec![origin],
+        authorization_servers: vec![origin.clone()],
         scopes_supported: vec!["codewire.api".into()],
         bearer_methods_supported: vec!["header".into()],
+        resource_name: Some("Codewire Hosted MCP Server".into()),
+        resource_documentation: Some(format!("{origin}/docs/reference/mcp")),
     };
     Json(doc).into_response()
 }
 
-async fn handle_get() -> Response {
+async fn handle_get(State(cfg): State<Arc<McpConfig>>) -> Response {
+    let origin = cfg.public_origin.trim_end_matches('/');
     no_store(
         (
             StatusCode::METHOD_NOT_ALLOWED,
             [(header::ALLOW, "POST, DELETE")],
+            Json(json!({
+                "code": "method_not_allowed",
+                "error": "method_not_allowed",
+                "message": "GET /mcp is not supported; this MCP server uses stateless Streamable HTTP over POST.",
+                "hint": format!("Send JSON-RPC 2.0 requests via POST {origin}/mcp with Authorization: Bearer <token>, or inspect {origin}/.well-known/mcp/server-card.json and {origin}/docs/reference/mcp.")
+            })),
         )
             .into_response(),
     )
@@ -524,6 +602,7 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn unauthorized_challenge(cfg: &McpConfig) -> Response {
+    let origin = cfg.public_origin.trim_end_matches('/');
     let challenge = format!(
         "Bearer resource_metadata=\"{}\", scope=\"codewire.api\"",
         cfg.resource_metadata_url()
@@ -532,7 +611,10 @@ fn unauthorized_challenge(cfg: &McpConfig) -> Response {
         StatusCode::UNAUTHORIZED,
         Json(json!({
             "error": "unauthorized",
-            "error_description": "Authorization: Bearer token required"
+            "error_description": "Authorization: Bearer token required",
+            "code": "unauthenticated",
+            "message": "Authorization: Bearer token required",
+            "hint": format!("Authenticate via OAuth 2.1 ({}) or pass an organization API key (Authorization: Bearer cw_...). See {origin}/docs/reference/mcp.", cfg.resource_metadata_url())
         })),
     )
         .into_response();

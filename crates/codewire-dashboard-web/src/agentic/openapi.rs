@@ -10,7 +10,7 @@ pub(crate) fn document(public_origin: &str) -> Value {
             "title": "Codewire API",
             "version": "1.0.0",
             "summary": "Isolated KVM microVM sandboxes, hosted MCP server, and Connect-RPC control plane for AI coding agents.",
-            "description": "Codewire provides fast, hardware-isolated microVM sandboxes for AI coding agents, running locally or in the cloud. Control-plane RPCs use Connect-RPC over HTTPS POST with JSON payloads (`Content-Type: application/json`) and Bearer authentication (`Authorization: Bearer <token>`). Hosted Model Context Protocol (MCP) clients connect to `POST /mcp` using Streamable HTTP (JSON-RPC 2.0).",
+            "description": "Codewire provides fast, hardware-isolated microVM sandboxes for AI coding agents, running locally or in the cloud. Control-plane RPCs use Connect-RPC over HTTPS POST with JSON payloads (`Content-Type: application/json`) and Bearer authentication (`Authorization: Bearer <token>`). Hosted Model Context Protocol (MCP) clients connect to `POST /mcp` using Streamable HTTP (JSON-RPC 2.0).\n\n## Self-Serve Onboarding & Free Tier\n\n- **Free local VMs (no account):** Install `cw` and run `cw create --local` on Linux or Apple Silicon macOS for free.\n- **Cloud free credit (no card up front):** Self-serve sign-up at `/signup` grants `$3` free compute credit with active Pay-as-you-go billing immediately (no credit card required up front, plus `$20` bonus compute credit when adding a card).\n- **Self-serve API keys:** Create scoped organization API keys (`cw_...`) via `POST /codewire.v1.ApiKeyService/CreateApiKey`, `cw api-keys create`, or the dashboard.\n\n## API Versioning & Deprecation Policy\n\n- **Path & header versioning:** Control-plane RPCs are versioned in the URL path by major package version (`/codewire.v1.<Service>/<Method>`), HTTP transport endpoints use `/api/v1/...`, and clients may send the optional `Codewire-API-Version: v1` header (echoed on API responses). Breaking changes ship under a new major version (`/codewire.v2.*`, `/api/v2/*`).\n- **Deprecation & Sunset signaling:** Deprecated endpoints return RFC 9745 `Deprecation` and RFC 8594 `Sunset` HTTP headers together with a `Link: <...>; rel=\"deprecation\"` notice at least 90 days before removal, and are announced at `/updates`.\n\n## Rate Limits\n\nAPI responses include standard IETF `RateLimit-Policy` and `RateLimit` headers (`draft-ietf-httpapi-ratelimit-headers`, RFC 8941 structured fields). When a quota is exceeded, the API returns HTTP `429 Too Many Requests` with `Retry-After` (delta-seconds), `RateLimit`, `RateLimit-Policy`, and a structured JSON error body.",
             "termsOfService": format!("{origin}/terms"),
             "contact": {
                 "name": "Codewire Support",
@@ -53,6 +53,60 @@ pub(crate) fn document(public_origin: &str) -> Value {
                     "description": "Authenticate using a Codewire API key (`cw_...`) or OAuth 2.1 Bearer access token."
                 }
             },
+            "parameters": {
+                "ApiVersionHeader": {
+                    "name": "Codewire-API-Version",
+                    "in": "header",
+                    "required": false,
+                    "description": "Optional API major version selector. Defaults to `v1` (matching `/codewire.v1.*` and `/api/v1/*`).",
+                    "schema": {
+                        "type": "string",
+                        "enum": ["v1"],
+                        "default": "v1"
+                    }
+                },
+                "McpProtocolVersionHeader": {
+                    "name": "MCP-Protocol-Version",
+                    "in": "header",
+                    "required": false,
+                    "description": "Streamable HTTP Model Context Protocol version header.",
+                    "schema": {
+                        "type": "string",
+                        "enum": ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"],
+                        "default": "2025-11-25"
+                    }
+                }
+            },
+            "headers": {
+                "CodewireApiVersion": {
+                    "description": "Major API version serving this response (e.g. `v1`).",
+                    "schema": { "type": "string", "example": "v1" }
+                },
+                "RateLimitPolicy": {
+                    "description": "IETF `RateLimit-Policy` header (`draft-ietf-httpapi-ratelimit-headers`): active quota and window in RFC 8941 structured-field format.",
+                    "schema": { "type": "string", "example": "\"default\";q=120;w=60" }
+                },
+                "RateLimit": {
+                    "description": "IETF `RateLimit` header (`draft-ietf-httpapi-ratelimit-headers`): remaining quota units (`r`) and seconds until reset (`t`).",
+                    "schema": { "type": "string", "example": "\"default\";r=119;t=60" }
+                },
+                "RetryAfter": {
+                    "description": "RFC 9110 delta-seconds to wait before retrying after HTTP `429 Too Many Requests`.",
+                    "schema": { "type": "integer", "minimum": 1, "example": 30 }
+                },
+                "Deprecation": {
+                    "description": "RFC 9745 `Deprecation` header signaling when an endpoint was or will be deprecated (e.g. `@1798761600` or `true`).",
+                    "schema": { "type": "string", "example": "@1798761600" }
+                },
+                "Sunset": {
+                    "description": "RFC 8594 `Sunset` HTTP-date signaling when a deprecated endpoint will be removed (at least 90 days after deprecation).",
+                    "schema": { "type": "string", "example": "Wed, 01 Apr 2027 00:00:00 GMT" }
+                },
+                "Link": {
+                    "description": "RFC 8288 link header pointing to deprecation notices (`rel=\"deprecation\"`) or successor versions (`rel=\"successor-version\"`).",
+                    "schema": { "type": "string", "example": "<https://codewire.sh/updates>; rel=\"deprecation\"" }
+                }
+            },
             "schemas": schemas()
         }
     })
@@ -73,6 +127,9 @@ fn post_rpc(
             "tags": [tag],
             "summary": summary,
             "description": description,
+            "parameters": [
+                { "$ref": "#/components/parameters/ApiVersionHeader" }
+            ],
             "requestBody": {
                 "required": true,
                 "content": {
@@ -257,16 +314,73 @@ fn paths() -> Value {
         ),
     );
     map.insert(
-        "/mcp".into(),
+        "/codewire.v1.ApiKeyService/CreateApiKey".into(),
         post_rpc(
-            "mcpJsonRpc",
-            "MCP",
-            "Hosted Streamable HTTP MCP JSON-RPC endpoint",
-            "Executes Model Context Protocol (MCP) JSON-RPC 2.0 requests (`initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`) exposing 19 sandbox lifecycle, exec, file, session, snapshot, port, and log tools. Requires `Authorization: Bearer <token>` (OAuth 2.1 or `cw_` API key).",
-            "#/components/schemas/JsonRpcRequest",
-            "#/components/schemas/JsonRpcResponse",
-            "JSON-RPC 2.0 response payload.",
+            "createApiKey",
+            "Organizations",
+            "Create a scoped organization API key",
+            "Self-serve creation of an organization-scoped `cw_...` API key with optional expiry and fine-grained permissions. Returns the secret token once.",
+            "#/components/schemas/CreateApiKeyRequest",
+            "#/components/schemas/CreateApiKeyResponse",
+            "Created API key metadata and one-time secret token.",
         ),
+    );
+    map.insert(
+        "/codewire.v1.ApiKeyService/DeleteApiKey".into(),
+        post_rpc(
+            "deleteApiKey",
+            "Organizations",
+            "Revoke and delete an organization API key",
+            "Immediately revokes an organization API key so subsequent requests using it are rejected.",
+            "#/components/schemas/DeleteApiKeyRequest",
+            "#/components/schemas/EmptyResponse",
+            "API key revoked.",
+        ),
+    );
+    map.insert(
+        "/mcp".into(),
+        json!({
+            "post": {
+                "operationId": "mcpJsonRpc",
+                "tags": ["MCP"],
+                "summary": "Hosted Streamable HTTP MCP JSON-RPC endpoint",
+                "description": "Executes Model Context Protocol (MCP) JSON-RPC 2.0 requests (`initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`) exposing 19 sandbox lifecycle, exec, file, session, snapshot, port, and log tools. Requires `Authorization: Bearer <token>` (OAuth 2.1 or `cw_` API key).",
+                "parameters": [
+                    { "$ref": "#/components/parameters/McpProtocolVersionHeader" }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/JsonRpcRequest" }
+                        }
+                    }
+                },
+                "responses": error_responses("#/components/schemas/JsonRpcResponse", "JSON-RPC 2.0 response payload.")
+            }
+        }),
+    );
+    map.insert(
+        "/.well-known/mcp/server-card.json".into(),
+        json!({
+            "get": {
+                "operationId": "getMcpServerCard",
+                "tags": ["MCP"],
+                "summary": "Public read-only MCP Server Card discovery manifest",
+                "description": "Returns public server identity, Streamable HTTP transport details, OAuth 2.1 requirements, and the static catalog of 19 MCP tools without relaxing authentication on `POST /mcp`.",
+                "security": [],
+                "responses": {
+                    "200": {
+                        "description": "MCP Server Card document.",
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/McpServerCard" }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
     );
     map.insert(
         "/.well-known/oauth-protected-resource/mcp".into(),
@@ -566,6 +680,58 @@ fn schemas() -> Value {
         }),
     );
     map.insert(
+        "CreateApiKeyRequest".into(),
+        json!({
+            "type": "object",
+            "required": ["organizationId", "name"],
+            "properties": {
+                "organizationId": { "type": "string", "description": "Owning organization ID." },
+                "name": { "type": "string", "description": "Human-readable API key label." },
+                "expiresInDays": { "type": "integer", "description": "Optional key lifetime in days; omit for non-expiring keys." }
+            }
+        }),
+    );
+    map.insert(
+        "CreateApiKeyResponse".into(),
+        json!({
+            "type": "object",
+            "required": ["apiKey", "token"],
+            "properties": {
+                "apiKey": { "$ref": "#/components/schemas/ApiKey" },
+                "token": { "type": "string", "description": "One-time secret API key (`cw_...`)." }
+            }
+        }),
+    );
+    map.insert(
+        "DeleteApiKeyRequest".into(),
+        json!({
+            "type": "object",
+            "required": ["organizationId", "apiKeyId"],
+            "properties": {
+                "organizationId": { "type": "string", "description": "Owning organization ID." },
+                "apiKeyId": { "type": "string", "description": "ID of the API key to revoke." }
+            }
+        }),
+    );
+    map.insert(
+        "McpServerCard".into(),
+        json!({
+            "type": "object",
+            "required": ["serverInfo", "transport", "authentication", "tools"],
+            "properties": {
+                "serverInfo": { "type": "object", "description": "MCP server name, version, title, and description." },
+                "transport": { "type": "object", "description": "Streamable HTTP endpoint URL and supported MCP protocol versions." },
+                "authentication": { "type": "object", "description": "OAuth 2.1 and API key authentication requirements." },
+                "tools": {
+                    "type": "array",
+                    "items": { "type": "object" },
+                    "description": "Public static catalog of MCP tools exposed by the server."
+                },
+                "documentation": { "type": "string", "format": "uri", "description": "URL of the MCP server documentation." }
+            }
+        }),
+    );
+    map.insert(
         "JsonRpcRequest".into(),
         json!({
             "type": "object",
@@ -629,6 +795,14 @@ fn error_responses(ok_schema_ref: &str, ok_description: &str) -> Value {
     json!({
         "200": {
             "description": ok_description,
+            "headers": {
+                "Codewire-API-Version": { "$ref": "#/components/headers/CodewireApiVersion" },
+                "RateLimit-Policy": { "$ref": "#/components/headers/RateLimitPolicy" },
+                "RateLimit": { "$ref": "#/components/headers/RateLimit" },
+                "Deprecation": { "$ref": "#/components/headers/Deprecation" },
+                "Sunset": { "$ref": "#/components/headers/Sunset" },
+                "Link": { "$ref": "#/components/headers/Link" }
+            },
             "content": {
                 "application/json": {
                     "schema": { "$ref": ok_schema_ref }
@@ -668,7 +842,12 @@ fn error_responses(ok_schema_ref: &str, ok_description: &str) -> Value {
             }
         },
         "429": {
-            "description": "Rate limit exceeded.",
+            "description": "Rate limit exceeded. Respect `Retry-After` and IETF `RateLimit` / `RateLimit-Policy` headers before retrying.",
+            "headers": {
+                "RateLimit-Policy": { "$ref": "#/components/headers/RateLimitPolicy" },
+                "RateLimit": { "$ref": "#/components/headers/RateLimit" },
+                "Retry-After": { "$ref": "#/components/headers/RetryAfter" }
+            },
             "content": {
                 "application/json": {
                     "schema": { "$ref": "#/components/schemas/ErrorResponse" }

@@ -1,5 +1,5 @@
 ---
-title: CLI cheat sheet
+title: Codewire CLI Reference
 description: Everyday cw commands for environments, sessions, agents, ports, files, secrets, credentials, and Mesh networks.
 weight: 1
 sort_by: weight
@@ -7,6 +7,8 @@ aliases: ["/cli"]
 ---
 
 Every `cw` command works across cloud sandboxes (`--cloud`), local VMs (`--local`), and trusted hosts. Add `--output json` for machine-readable output, or `cw help COMMAND` for every flag.
+
+Install `cw` via `curl -fsSL https://get.codewire.sh | sh`, Homebrew (`brew install codewiresh/codewire/codewire`), Nix (`github:codewiresh/codewire`), PowerShell (`https://codewire.sh/install.ps1`), or [GitHub Releases](https://github.com/codewiresh/codewire/releases) — see [Install and sign in](@/install.md).
 
 ## Setup & lifecycle
 

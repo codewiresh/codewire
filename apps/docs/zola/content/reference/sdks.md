@@ -1,7 +1,7 @@
 ---
-title: SDKs
+title: Codewire SDKs
 description: Install the Go, Python, TypeScript, and Rust SDKs, configure API keys or user tokens, attach personal profiles, and run tested examples.
-updated: 2026-12-20
+updated: 2026-12-21
 weight: 11
 ---
 

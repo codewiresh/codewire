@@ -1,12 +1,12 @@
 ---
 title: Usage and costs
 description: Per-second billing for cloud sandboxes, checking balance with cw cost, what happens when credit runs out, and the Billing page.
-updated: 2026-12-05
+updated: 2026-12-21
 weight: 4
 aliases: ["/reference/subscription-plans"]
 ---
 
-Cloud sandboxes are billed per second while **running** against your organization's prepaid compute credit. Local VMs, trusted hosts, stopped sandboxes, team members, and agents cost nothing.
+Cloud sandboxes are billed per second while **running** against your organization's prepaid compute credit. New cloud organizations start on active Pay-as-you-go with **$3 free signup credit** (no credit card required up front) and receive **$20 bonus compute credit** when adding a card. Local VMs, trusted hosts, stopped sandboxes, team members, and agents cost nothing.
 
 ```sh
 cw cost                    # balance, month-to-date usage, and rates

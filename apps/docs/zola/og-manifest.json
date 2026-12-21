@@ -5,9 +5,9 @@
   "height": 630,
   "cards": {
     "/docs": {
-      "file": "og/index.c9bc95d4b7.jpg",
-      "hash": "c9bc95d4b7",
-      "title": "What is Codewire?",
+      "file": "og/index.c86ea118eb.jpg",
+      "hash": "c86ea118eb",
+      "title": "Codewire Documentation & API",
       "description": "Personal Linux computers for AI agents and their humans. Isolated VMs with a credential proxy and network controls, locally or in the cloud."
     },
     "/docs/access": {
@@ -239,9 +239,9 @@
       "description": "CLI cheat sheet and command reference, codewire.yaml keys, troubleshooting, statuses and errors, security model, and SDKs."
     },
     "/docs/reference/cli": {
-      "file": "og/reference-cli.8603d21bf4.jpg",
-      "hash": "8603d21bf4",
-      "title": "CLI cheat sheet",
+      "file": "og/reference-cli.110dc80e68.jpg",
+      "hash": "110dc80e68",
+      "title": "Codewire CLI Reference",
       "description": "Everyday cw commands for environments, sessions, agents, ports, files, secrets, credentials, and Mesh networks."
     },
     "/docs/reference/cli/access": {
@@ -317,9 +317,9 @@
       "description": "Every page as Markdown, an index in llms.txt and the whole documentation in llms-full.txt, for agents and other tools that read text."
     },
     "/docs/reference/mcp": {
-      "file": "og/reference-mcp.b1298504ea.jpg",
-      "hash": "b1298504ea",
-      "title": "Hosted MCP server",
+      "file": "og/reference-mcp.b6a5ba9764.jpg",
+      "hash": "b6a5ba9764",
+      "title": "Codewire MCP Server",
       "description": "Connect AI agents to Codewire's hosted Streamable HTTP Model Context Protocol server at /mcp using OAuth 2.1 or API keys."
     },
     "/docs/reference/openssf": {
@@ -329,9 +329,9 @@
       "description": "Codewire's OpenSSF Scorecard and Best Practices status, with links to the authoritative results."
     },
     "/docs/reference/sdks": {
-      "file": "og/reference-sdks.be37c37ab5.jpg",
-      "hash": "be37c37ab5",
-      "title": "SDKs",
+      "file": "og/reference-sdks.6657f0fa6f.jpg",
+      "hash": "6657f0fa6f",
+      "title": "Codewire SDKs",
       "description": "Install the Go, Python, TypeScript, and Rust SDKs, configure API keys or user tokens, attach personal profiles, and run tested examples."
     },
     "/docs/reference/security": {

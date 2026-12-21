@@ -1354,7 +1354,7 @@ async fn organization_slash_redirect(
     headers: HeaderMap,
 ) -> Response {
     if !codewire_server_core::organization_slug::valid_organization_slug(&slug)
-        || (crate::agentic::prefers_markdown(&headers)
+        || ((crate::agentic::prefers_markdown(&headers) || crate::agentic::prefers_json(&headers))
             && crate::security::cookie_value(
                 &headers,
                 codewire_server_core::auth::SESSION_COOKIE_NAME,
