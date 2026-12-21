@@ -133,6 +133,9 @@ pub struct CreateEnvironmentBody {
     pub visibility: super::environments::EnvironmentVisibility,
     /// XFCE desktop wallpaper mode (`anime` or `black`).
     pub desktop_wallpaper: super::environments::EnvironmentDesktopWallpaper,
+    /// Optional opt-in build cache scope (`user`, `shared`, or `shared/<slug>`).
+    /// `None` preserves default isolated `sandbox/<id>` write scope (#8387).
+    pub cache_scope: Option<String>,
     /// Phase 2 opt-in `sandbox:spawn` ancestry and bounds (#7192).
     pub spawn: super::spawn::SpawnConfig,
     pub inline_created_audit: Option<inline_warm::PendingCreatedAudit>,
@@ -330,6 +333,9 @@ pub(crate) fn merge_project_spec_defaults(
     }
     if explicit.resources.disk_gib.is_none() {
         explicit.resources.disk_gib = defaults.resources.disk_gib;
+    }
+    if explicit.cache_scope.is_none() {
+        explicit.cache_scope = defaults.cache_scope.clone();
     }
     // Secret sources and provider capability are authority, not convenience
     // defaults. Detection, repository configuration, and presets may fill
@@ -1126,11 +1132,11 @@ async fn insert_environment_attempt(
                  labels, visibility,
                  parent_environment_id, root_environment_id,
                  spawn_depth, spawn_max_depth, spawn_max_children,
-                 region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper)
+                 region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper, cache_scope)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                  CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                  $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                 $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37)
+                 $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37, $38)
              RETURNING id
          ),
          lease_ins AS (
@@ -1333,11 +1339,11 @@ async fn insert_environment_attempt(
                             labels, visibility,
                             parent_environment_id, root_environment_id,
                             spawn_depth, spawn_max_depth, spawn_max_children,
-                            region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper)
+                            region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper, cache_scope)
                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                             CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                            $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37)
+                            $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37, $38)
                         RETURNING id, state, desired_state, recoverable, state_changed_at,
                                   retry_count, environment_operation_generation, shutdown_at,
                                   total_running_seconds, created_at, protected
@@ -1396,6 +1402,7 @@ async fn insert_environment_attempt(
                     .bind(p.runtime.storage_layout.as_str())
                     .bind(&pregenerated_env_id)
                     .bind(p.body.desktop_wallpaper.as_str())
+                    .bind(p.body.cache_scope.as_deref())
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(insert_refused)?;
@@ -1423,11 +1430,11 @@ async fn insert_environment_attempt(
                                 labels, visibility,
                                 parent_environment_id, root_environment_id,
                                 spawn_depth, spawn_max_depth, spawn_max_children,
-                                region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper)
+                                region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper, cache_scope)
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                                 CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                                $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37)
+                                $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37, $38)
                             RETURNING *
                        ),
                        access_ins AS (
@@ -1482,6 +1489,7 @@ async fn insert_environment_attempt(
                     .bind(p.runtime.storage_layout.as_str())
                     .bind(&pregenerated_env_id)
                     .bind(p.body.desktop_wallpaper.as_str())
+                    .bind(p.body.cache_scope.as_deref())
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(insert_refused)?;
@@ -1547,6 +1555,7 @@ async fn insert_environment_attempt(
             .bind(p.runtime.storage_layout.as_str())
             .bind(&pregenerated_env_id)
             .bind(p.body.desktop_wallpaper.as_str())
+            .bind(p.body.cache_scope.as_deref())
             .fetch_one(&mut *transaction)
             .await
             .map_err(insert_refused)?;
@@ -1720,6 +1729,7 @@ fn build_plain_inserted_environment(
         isolation_tier: p.isolation_tier.to_owned(),
         dedicated_cpu,
         desktop_wallpaper: p.body.desktop_wallpaper,
+        cache_scope: p.body.cache_scope.clone(),
         total_running_seconds: row.try_get("total_running_seconds")?,
         created_at: format_time(row.try_get("created_at")?),
         started_at: None,
@@ -2026,6 +2036,15 @@ pub(crate) async fn create_environment_core(
         body.placement_host.is_some(),
         isolation_tier,
     )?;
+    if let Some(ref scope) = body.cache_scope {
+        codewire_project::validate_opt_in_cache_scope(scope).map_err(|error| {
+            super::environments::coded_owned(
+                StatusCode::BAD_REQUEST,
+                "invalid_cache_scope",
+                error.to_string(),
+            )
+        })?;
+    }
     apply_project_spec_defaults(&mut body)?;
     let had_image = !body.project_spec.image.is_empty();
     let mut runtime = if had_image {
@@ -2137,6 +2156,18 @@ pub(crate) async fn create_environment_core(
                         timeouts::validate(&body, &runtime.profile)?;
                     }
                     body.project_spec.validate().map_err(invalid_project_spec)?;
+                    if body.cache_scope.is_none() {
+                        body.cache_scope = body.project_spec.cache_scope.clone();
+                    }
+                    if let Some(ref scope) = body.cache_scope {
+                        codewire_project::validate_opt_in_cache_scope(scope).map_err(|error| {
+                            super::environments::coded_owned(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_cache_scope",
+                                error.to_string(),
+                            )
+                        })?;
+                    }
                     ensure_current_platform_runtime_support(&body)?;
                     validate_environment_repository_mounts(&body.project_spec.repositories)?;
                     validate_workspace_root_repository(

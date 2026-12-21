@@ -54,6 +54,44 @@ pub fn is_protected_scope(scope: &str) -> bool {
     PROTECTED_SCOPES.contains(&scope)
 }
 
+/// Validates an opt-in sandbox `cache_scope` value (`user`, `shared`, or
+/// `shared/<slug>` where `<slug>` is a lowercase alphanumeric/hyphen slug and
+/// total length is at most 64 characters). Strictly forbids protected scopes
+/// (`main`, `release`), explicit `user/<other>`, `sandbox/<id>`, and path
+/// traversal.
+pub fn validate_opt_in_cache_scope(scope: &str) -> Result<(), ScopeError> {
+    if is_protected_scope(scope) {
+        return Err(ScopeError::ProtectedScopeForbidden);
+    }
+    if scope == "user" || scope == "shared" {
+        return Ok(());
+    }
+    let Some(slug) = scope.strip_prefix("shared/") else {
+        return Err(ScopeError::InvalidScope(
+            "must be 'user', 'shared', or 'shared/<slug>'",
+        ));
+    };
+    if slug.is_empty() || scope.len() > 64 {
+        return Err(ScopeError::InvalidScope(
+            "shared scope slug must be 1 to 57 characters",
+        ));
+    }
+    let mut chars = slug.chars();
+    let first = chars.next().unwrap_or_default();
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return Err(ScopeError::InvalidScope(
+            "shared scope slug must start with a lowercase letter or digit",
+        ));
+    }
+    if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err(ScopeError::InvalidScope(
+            "shared scope slug may contain only lowercase letters, digits, and hyphens",
+        ));
+    }
+    validate_scope(scope)?;
+    Ok(())
+}
+
 /// Extracts a pull request number from `refs/pull/<n>/head` or
 /// `refs/pull/<n>/merge`.
 pub fn extract_pr_number(git_ref: &str) -> Option<&str> {

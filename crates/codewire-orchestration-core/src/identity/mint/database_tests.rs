@@ -90,6 +90,7 @@ async fn db_the_subject_reads_the_sandboxs_standing_groups_and_kill_switches() -
                     groups: Vec::new(),
                     expiring_grants: Vec::new(),
                     groups_version: 0,
+                    cache_scope: None,
                 },
             "{fresh:?}"
         );

@@ -192,6 +192,7 @@ fn build_target_project_spec(
         secrets,
         credentials,
         network: None,
+        cache_scope: None,
     };
     target_spec.validate().map_err(|error| {
         coded_owned(
@@ -543,6 +544,7 @@ pub(crate) async fn admit_fork_environment(
         labels: input.labels.clone(),
         visibility: input.visibility,
         desktop_wallpaper: Default::default(),
+        cache_scope: None,
         inline_created_audit: None,
         prewarm_browser: false,
         runtime_profile: None,

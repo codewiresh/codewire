@@ -174,20 +174,18 @@ impl IdentityMinting {
         self
     }
 
-    /// Returns `(cache_origin, org_id)` when `CODEWIRE_CACHE_ORIGIN` is
-    /// configured and the sandbox's organization has build cache enabled.
-    /// Returns `None` on any disabled org, stopped org, or transient lookup
-    /// error so workspace binding never fails on cache configuration.
+    /// Returns `(cache_origin, org_id, write_scope, read_scopes)` when
+    /// `CODEWIRE_CACHE_ORIGIN` is configured and the sandbox's organization
+    /// has build cache enabled. Returns `None` on any disabled org, stopped
+    /// org, or transient lookup error so workspace binding never fails on
+    /// cache configuration.
     pub(crate) async fn build_cache_attachment(
         &self,
         environment_id: &str,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, String, String, Vec<String>)> {
         let origin = self.cache_origin.as_ref()?;
-        let subject = self
-            .store
-            .subject(environment_id, Utc::now())
-            .await
-            .ok()??;
+        let now = Utc::now();
+        let subject = self.store.subject(environment_id, now).await.ok()??;
         if subject.stopped || subject.access_suspended {
             return None;
         }
@@ -195,7 +193,27 @@ impl IdentityMinting {
             .cache_org_policy_version(&subject.org_id)
             .await
             .ok()??;
-        Some((origin.as_str().to_owned(), subject.org_id))
+        let is_main_writer = subject.groups.iter().any(|g| g == "cache-writers")
+            || subject
+                .expiring_grants
+                .iter()
+                .any(|g| g.group_name == "cache-writers" && g.expires_at > now);
+        let (write_scope, read_scopes) = if is_main_writer {
+            ("main".to_owned(), vec!["main".to_owned()])
+        } else {
+            let resolved = match subject.cache_scope.as_deref() {
+                Some("user") => format!("user/{}", subject.created_by.to_ascii_lowercase()),
+                Some(scope) if !scope.is_empty() => scope.to_owned(),
+                _ => format!("sandbox/{}", environment_id.to_ascii_lowercase()),
+            };
+            (resolved.clone(), vec![resolved, "main".to_owned()])
+        };
+        Some((
+            origin.as_str().to_owned(),
+            subject.org_id,
+            write_scope,
+            read_scopes,
+        ))
     }
 
     async fn resolve_registration(
@@ -311,6 +329,7 @@ impl IdentityMinting {
             lifetime_seconds: i64::from(registration.lifetime_seconds),
             claim_created_by: registration.claim_created_by,
             claim_environment_name: registration.claim_environment_name,
+            cache_scope: sandbox.cache_scope.as_deref(),
         });
         let key = CacheKey {
             environment_id: environment_id.to_owned(),
@@ -440,6 +459,7 @@ impl IdentityMinting {
                 .min(LOCAL_MAX_LIFETIME_SECONDS),
             claim_created_by: registration.claim_created_by,
             claim_environment_name: registration.claim_environment_name,
+            cache_scope: None,
         });
         let key = CacheKey {
             environment_id: sandbox_id.clone(),

@@ -148,6 +148,10 @@ pub(crate) fn env_create_request_from_source(
     if args.no_profile {
         project_spec.credentials = None;
     }
+    let cache_scope = trimmed_optional(args.cache_scope.clone());
+    if let Some(ref scope) = cache_scope {
+        codewire_project::validate_opt_in_cache_scope(scope).context("invalid --cache-scope")?;
+    }
     project_spec.validate()?;
     Ok((
         CreateEnvironmentRequest {
@@ -159,6 +163,7 @@ pub(crate) fn env_create_request_from_source(
             idle_hibernate_seconds,
             isolation_tier: args.isolation.clone().unwrap_or_default(),
             dedicated_cpu: args.reserved_cpu || file_reserved_cpu.unwrap_or(false),
+            cache_scope,
             region: trimmed_optional(args.region.clone()),
             network_access: args.network_access.map(|a| a.as_str().to_owned()),
             allow_spawn: args.allow_spawn,

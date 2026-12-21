@@ -116,6 +116,9 @@ where
     ));
     output.push_str(&format!("Memory:        {}MB\n", environment.memory_mb));
     output.push_str(&format!("Disk:          {}GB\n", environment.disk_gb));
+    if let Some(cache_scope) = environment.cache_scope.as_deref().and_then(trimmed_str) {
+        output.push_str(&format!("CacheScope:    {cache_scope}\n"));
+    }
     output.push_str(&format!(
         "CreatedBy:     {}\n",
         trimmed_str(&environment.created_by).unwrap_or("--")

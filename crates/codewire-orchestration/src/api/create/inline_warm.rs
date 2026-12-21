@@ -882,6 +882,7 @@ mod tests {
             created_by: "user-1".to_owned(),
             visibility: crate::api::environments::EnvironmentVisibility::Private,
             desktop_wallpaper: Default::default(),
+            cache_scope: None,
             preset_id: None,
             env_type: "sandbox".to_owned(),
             name: Some("env-abcd".to_owned()),

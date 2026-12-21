@@ -1109,3 +1109,44 @@ fn a_hosted_placement_refuses_a_network_policy_rather_than_dropping_it() {
             .is_ok()
     );
 }
+
+#[test]
+fn cache_scope_accepts_opt_in_values_and_rejects_protected_or_traversal() {
+    for valid in ["user", "shared", "shared/rust-sccache", "shared/team-1"] {
+        let yaml = format!("version: 1\ncache_scope: {valid}\n");
+        let document = parse_project_yaml(&yaml).unwrap();
+        assert_eq!(document.spec.cache_scope.as_deref(), Some(valid));
+        assert!(document.ensure_platform_compatible().is_ok());
+    }
+
+    let long_slug = format!("shared/{}", "a".repeat(58));
+    for invalid in [
+        "main",
+        "release",
+        "user/other",
+        "user/self",
+        "sandbox/env-1",
+        "pr/42",
+        "shared/",
+        "shared/../main",
+        "shared/a/b",
+        "../main",
+        "shared/Upper",
+        "shared/-bad",
+        "shared/bad_slug",
+        "shared/bad.slug",
+        long_slug.as_str(),
+    ] {
+        let yaml = format!("version: 1\ncache_scope: \"{invalid}\"\n");
+        assert!(
+            matches!(
+                parse_project_yaml(&yaml),
+                Err(ProjectError::InvalidField {
+                    field: "cache_scope",
+                    ..
+                })
+            ),
+            "cache_scope {invalid:?} must be refused"
+        );
+    }
+}

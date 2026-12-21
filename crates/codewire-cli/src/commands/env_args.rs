@@ -129,6 +129,12 @@ pub(crate) struct EnvCreateArgs {
     )]
     pub(crate) region: Option<String>,
     #[arg(
+        long = "cache-scope",
+        value_name = "SCOPE",
+        help = "Opt-in shared build cache scope for cloud sandboxes (user, shared, or shared/<slug>); omit for isolated per-sandbox cache"
+    )]
+    pub(crate) cache_scope: Option<String>,
+    #[arg(
         long = "repo",
         help = "Git repository to clone (repeatable, URL[@branch][::/workspace/path]); replaces the file's repositories"
     )]

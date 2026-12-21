@@ -51,6 +51,8 @@ pub(crate) struct MintSubject {
     pub(crate) expiring_grants: Vec<ExpiringGroupGrant>,
     /// 0 while the Sandbox has never had groups; a stored version is never 0.
     pub(crate) groups_version: i64,
+    /// Optional opt-in build cache scope (`user`, `shared`, or `shared/<slug>`).
+    pub(crate) cache_scope: Option<String>,
 }
 
 /// A local VM owner's standing in an organization, read for one local mint (#6755).
@@ -148,6 +150,7 @@ struct SubjectRow {
     name: Option<String>,
     groups: Option<Vec<String>>,
     groups_version: Option<i64>,
+    cache_scope: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -185,7 +188,8 @@ impl MintStore for PgMintStore {
                       e.created_by,
                       e.name,
                       g.groups,
-                      g.version AS groups_version
+                      g.version AS groups_version,
+                      e.cache_scope
                  FROM environments e
                  JOIN organizations o ON o.id = e.org_id
             LEFT JOIN users u ON u.id = e.created_by
@@ -225,6 +229,7 @@ impl MintStore for PgMintStore {
             groups: row.groups.unwrap_or_default(),
             expiring_grants,
             groups_version: row.groups_version.unwrap_or(0),
+            cache_scope: row.cache_scope,
         }))
     }
 

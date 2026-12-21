@@ -87,6 +87,14 @@ pub(crate) struct CacheEnvArgs {
         help = "Emit read-only workstation scopes (main only, omitting user/<id> write scope)"
     )]
     pub(crate) read_only: bool,
+    #[arg(
+        long = "cache-scope",
+        visible_alias = "scope",
+        value_name = "SCOPE",
+        conflicts_with = "read_only",
+        help = "Opt-in shared cache scope (user, shared, or shared/<slug>); defaults to active sandbox scope or user/<id>"
+    )]
+    pub(crate) cache_scope: Option<String>,
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text)]
     pub(crate) output: OutputFormat,
 }
@@ -214,7 +222,13 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("list cache OIDC rules: {e}"))?;
-            let view = build_cache_status_view(&org_id, &config, &rules_resp.rules);
+            let session_scope = detect_session_cache_scope();
+            let view = build_cache_status_view_with_session(
+                &org_id,
+                &config,
+                &rules_resp.rules,
+                session_scope.as_ref(),
+            );
             match status_args.output {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&view)?),
                 OutputFormat::Text => print!("{}", render_cache_status_text(&view)),
@@ -261,12 +275,15 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
                 None => derive_cache_origin_for_server(&platform.server_url)?,
             };
 
-            let plan = build_cache_env_plan(
+            let session_scope = detect_session_cache_scope();
+            let plan = build_cache_env_plan_with_scope(
                 &org_id,
                 &user.id,
                 &cache_url,
                 env_args.protocol,
                 env_args.read_only,
+                env_args.cache_scope.as_deref(),
+                session_scope.as_ref(),
             )?;
             match env_args.output {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&plan)?),
@@ -448,6 +465,37 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct SessionCacheScope {
+    pub(crate) write_scope: Option<String>,
+    pub(crate) read_scopes: Vec<String>,
+}
+
+fn detect_session_cache_scope() -> Option<SessionCacheScope> {
+    let write_scope = std::env::var("CODEWIRE_CACHE_WRITE_SCOPE")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let read_scopes: Vec<String> = std::env::var("CODEWIRE_CACHE_READ_SCOPES")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if write_scope.is_none() && read_scopes.is_empty() {
+        None
+    } else {
+        Some(SessionCacheScope {
+            write_scope,
+            read_scopes,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub(crate) struct CacheStatusView {
     pub(crate) org_id: String,
@@ -460,6 +508,10 @@ pub(crate) struct CacheStatusView {
     pub(crate) policy_version: i64,
     pub(crate) oidc_rule_count: usize,
     pub(crate) active_scopes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) session_write_scope: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) session_read_scopes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -491,10 +543,20 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_cache_status_view(
     org_id: &str,
     config: &CacheOrgConfig,
     rules: &[CacheOidcRule],
+) -> CacheStatusView {
+    build_cache_status_view_with_session(org_id, config, rules, None)
+}
+
+pub(crate) fn build_cache_status_view_with_session(
+    org_id: &str,
+    config: &CacheOrgConfig,
+    rules: &[CacheOidcRule],
+    session_scope: Option<&SessionCacheScope>,
 ) -> CacheStatusView {
     let mut scopes = BTreeSet::new();
     if config.enabled {
@@ -512,6 +574,18 @@ pub(crate) fn build_cache_status_view(
             scopes.insert(ws.to_owned());
         }
     }
+    let mut session_write_scope = None;
+    let mut session_read_scopes = Vec::new();
+    if let Some(session) = session_scope {
+        if let Some(ref ws) = session.write_scope {
+            scopes.insert(ws.clone());
+            session_write_scope = Some(ws.clone());
+        }
+        for rs in &session.read_scopes {
+            scopes.insert(rs.clone());
+            session_read_scopes.push(rs.clone());
+        }
+    }
 
     CacheStatusView {
         org_id: org_id.to_owned(),
@@ -524,6 +598,8 @@ pub(crate) fn build_cache_status_view(
         policy_version: config.policy_version,
         oidc_rule_count: rules.len(),
         active_scopes: scopes.into_iter().collect(),
+        session_write_scope,
+        session_read_scopes,
     }
 }
 
@@ -558,6 +634,18 @@ pub(crate) fn render_cache_status_text(view: &CacheStatusView) -> String {
     );
     let _ = writeln!(out, "  OIDC rules:    {}", view.oidc_rule_count);
     let _ = writeln!(out, "  Active scopes: {scopes}");
+    if view.session_write_scope.is_some() || !view.session_read_scopes.is_empty() {
+        let write_label = view.session_write_scope.as_deref().unwrap_or("read-only");
+        let read_label = if view.session_read_scopes.is_empty() {
+            "none".to_owned()
+        } else {
+            view.session_read_scopes.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "  Session scope: write={write_label} · read={read_label}"
+        );
+    }
     if !view.enabled {
         let _ = writeln!(out, "\nNext:\n  cw cache config --enabled true");
     }
@@ -628,6 +716,7 @@ pub(crate) fn derive_workstation_scopes(
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn build_cache_env_plan(
     org_id: &str,
     user_id: &str,
@@ -635,8 +724,44 @@ pub(crate) fn build_cache_env_plan(
     protocol: CacheEnvProtocol,
     read_only: bool,
 ) -> anyhow::Result<CacheEnvPlan> {
+    build_cache_env_plan_with_scope(org_id, user_id, cache_url, protocol, read_only, None, None)
+}
+
+pub(crate) fn build_cache_env_plan_with_scope(
+    org_id: &str,
+    user_id: &str,
+    cache_url: &str,
+    protocol: CacheEnvProtocol,
+    read_only: bool,
+    requested_scope: Option<&str>,
+    session_scope: Option<&SessionCacheScope>,
+) -> anyhow::Result<CacheEnvPlan> {
     let base = normalize_cache_origin(cache_url)?;
-    let (write_scope, read_scopes) = derive_workstation_scopes(user_id, read_only)?;
+    let (write_scope, read_scopes) = if read_only {
+        (None, vec!["main".to_owned()])
+    } else if let Some(raw_scope) = requested_scope.map(str::trim).filter(|s| !s.is_empty()) {
+        codewire_project::validate_opt_in_cache_scope(raw_scope)
+            .context("invalid --cache-scope")?;
+        if raw_scope == "user" {
+            derive_workstation_scopes(user_id, false)?
+        } else {
+            let scope = raw_scope.to_owned();
+            (Some(scope.clone()), vec![scope, "main".to_owned()])
+        }
+    } else if let Some(session) = session_scope {
+        let ws = session.write_scope.clone();
+        let rs = if session.read_scopes.is_empty() {
+            match ws.clone() {
+                Some(w) => vec![w, "main".to_owned()],
+                None => vec!["main".to_owned()],
+            }
+        } else {
+            session.read_scopes.clone()
+        };
+        (ws, rs)
+    } else {
+        derive_workstation_scopes(user_id, false)?
+    };
 
     let mut env = BTreeMap::new();
     env.insert("CODEWIRE_CACHE_URL".to_owned(), base.clone());
@@ -871,5 +996,109 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn cache_status_and_env_reflect_active_shared_and_session_scopes() {
+        let cfg = CacheOrgConfig {
+            org_id: "org-1".to_owned(),
+            enabled: true,
+            quota_bytes: 10 * 1024 * 1024 * 1024,
+            protected_reserve_pct: 50,
+            default_ttl_days: 14,
+            policy_version: 2,
+            ..Default::default()
+        };
+        let session = SessionCacheScope {
+            write_scope: Some("shared/rust-sccache".to_owned()),
+            read_scopes: vec!["shared/rust-sccache".to_owned(), "main".to_owned()],
+        };
+        let view = build_cache_status_view_with_session("org-1", &cfg, &[], Some(&session));
+        assert_eq!(
+            view.session_write_scope.as_deref(),
+            Some("shared/rust-sccache")
+        );
+        assert_eq!(
+            view.session_read_scopes,
+            vec!["shared/rust-sccache", "main"]
+        );
+        assert!(
+            view.active_scopes
+                .contains(&"shared/rust-sccache".to_owned())
+        );
+        let text = render_cache_status_text(&view);
+        assert!(
+            text.contains(
+                "Session scope: write=shared/rust-sccache · read=shared/rust-sccache, main"
+            )
+        );
+
+        // Explicit --cache-scope shared/rust-sccache emits that scope.
+        let shared = build_cache_env_plan_with_scope(
+            "org-1",
+            "user-42",
+            "https://cache.example.test",
+            CacheEnvProtocol::Sccache,
+            false,
+            Some("shared/rust-sccache"),
+            None,
+        )
+        .expect("shared scope env plan");
+        assert_eq!(shared.write_scope.as_deref(), Some("shared/rust-sccache"));
+        assert_eq!(shared.read_scopes, vec!["shared/rust-sccache", "main"]);
+        assert_eq!(
+            shared
+                .env
+                .get("CODEWIRE_CACHE_WRITE_SCOPE")
+                .map(String::as_str),
+            Some("shared/rust-sccache")
+        );
+        assert_eq!(
+            shared
+                .env
+                .get("CODEWIRE_CACHE_READ_SCOPES")
+                .map(String::as_str),
+            Some("shared/rust-sccache,main")
+        );
+
+        // Unset --cache-scope inside a sandbox honors active session scope.
+        let inherited = build_cache_env_plan_with_scope(
+            "org-1",
+            "user-42",
+            "https://cache.example.test",
+            CacheEnvProtocol::Sccache,
+            false,
+            None,
+            Some(&session),
+        )
+        .expect("inherited session env plan");
+        assert_eq!(
+            inherited.write_scope.as_deref(),
+            Some("shared/rust-sccache")
+        );
+        assert_eq!(inherited.read_scopes, vec!["shared/rust-sccache", "main"]);
+
+        // Protected and cross-user scopes are refused.
+        for bad in [
+            "main",
+            "release",
+            "user/other",
+            "shared/../main",
+            "shared/Upper",
+        ] {
+            assert!(
+                build_cache_env_plan_with_scope(
+                    "org-1",
+                    "user-42",
+                    "https://cache.example.test",
+                    CacheEnvProtocol::All,
+                    false,
+                    Some(bad),
+                    None,
+                )
+                .is_err(),
+                "scope {bad:?} must be refused"
+            );
+        }
     }
 }

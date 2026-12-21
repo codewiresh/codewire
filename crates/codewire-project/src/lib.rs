@@ -50,6 +50,7 @@ pub use idle_suspend::{
     IDLE_SUSPEND_FIELD, IDLE_SUSPEND_ON_SECONDS, format_idle_suspend, parse_idle_suspend,
     validate_idle_suspend_seconds,
 };
+pub use normalize::validate_opt_in_cache_scope;
 pub use oci_image::{
     MAX_OCI_IMAGE_REF_BYTES, OciImageRefError, is_valid_oci_image_ref, registry_host_of,
     validate_oci_image_ref,
@@ -217,6 +218,8 @@ pub struct ProjectSpec {
     pub credentials: Option<CredentialBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<NetworkBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<String>,
 }
 
 /// Accepts and discards any legacy value on deserialize so persisted specs and
@@ -264,6 +267,8 @@ impl<'de> Deserialize<'de> for ProjectSpec {
             credentials: Option<CredentialBinding>,
             #[serde(default)]
             network: Option<NetworkBinding>,
+            #[serde(default)]
+            cache_scope: Option<String>,
         }
         let wire = ProjectSpecWire::deserialize(deserializer)?;
         Ok(Self {
@@ -281,6 +286,7 @@ impl<'de> Deserialize<'de> for ProjectSpec {
             secrets: wire.secrets,
             credentials: wire.credentials,
             network: wire.network,
+            cache_scope: wire.cache_scope,
         })
     }
 }
@@ -302,6 +308,7 @@ impl Default for ProjectSpec {
             secrets: SecretBindings::default(),
             credentials: None,
             network: None,
+            cache_scope: None,
         }
     }
 }
@@ -608,6 +615,8 @@ struct RawProject {
     credentials: Option<CredentialBinding>,
     #[serde(default)]
     network: Option<NetworkBinding>,
+    #[serde(default)]
+    cache_scope: Option<String>,
     #[serde(default)]
     mounts: Vec<RawMountBlock>,
     #[serde(default)]

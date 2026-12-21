@@ -942,7 +942,7 @@ impl WorkspaceBindingState {
                     .build_cache_attachment(&binding.environment_id)
                     .await
                 {
-                    Some((cache_origin, org_id)) => {
+                    Some((cache_origin, org_id, write_scope, read_scopes)) => {
                         let read_only = if binding.has_network_policy_assignment {
                             self.store
                                 .is_locked_network_policy(&binding.environment_id)
@@ -961,6 +961,12 @@ impl WorkspaceBindingState {
                             org_id,
                             read_only,
                             cache_endpoint,
+                            write_scope: if read_only {
+                                String::new()
+                            } else {
+                                write_scope
+                            },
+                            read_scopes,
                             ..Default::default()
                         })
                     }

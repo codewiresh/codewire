@@ -296,6 +296,9 @@ message Environment {
   bool dedicated_cpu = 63;
   // XFCE desktop wallpaper mode for this Sandbox (`anime` or `black`).
   EnvironmentDesktopWallpaper desktop_wallpaper = 64;
+  // Opt-in shared build cache scope (`user`, `shared`, or `shared/<slug>`).
+  // Empty means the default isolated per-sandbox scope (`sandbox/<id>`).
+  string cache_scope = 65;
 }
 
 // The host an environment runs on, as it is now.
@@ -452,6 +455,12 @@ message CreateEnvironmentRequest {
   // XFCE desktop wallpaper mode for this Sandbox. Unspecified defaults to
   // ENVIRONMENT_DESKTOP_WALLPAPER_ANIME.
   EnvironmentDesktopWallpaper desktop_wallpaper = 49;
+  // Optional opt-in shared build cache scope (`user`, `shared`, or
+  // `shared/<slug>`). Absent inherits `project_spec.cache_scope` (including
+  // from a preset) or defaults to isolated `sandbox/<id>`. Protected scopes
+  // (`main`, `release`), explicit `user/<other>`, and path traversal are
+  // strictly refused.
+  optional string cache_scope = 50;
 }
 
 // An environment's placement (#3609, #7668). At most one field is set.

@@ -168,6 +168,13 @@ message BuildCacheAttachment {
   // proxy routes HTTP requests here while keeping the OIDC JWT audience
   // pinned to cache_origin.
   string cache_endpoint = 4;
+  // Resolved active write scope for this sandbox (for example
+  // `sandbox/<id>`, `user/<owner_id>`, `shared`, or `shared/<slug>`).
+  // Empty when `read_only` is true.
+  string write_scope = 5;
+  // Ordered active read scopes for this sandbox (for example
+  // `["shared/rust", "main"]`).
+  repeated string read_scopes = 6;
 }
 
 // WorkspaceDefaults is the configuration the bound daemon writes into the

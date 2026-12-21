@@ -25,10 +25,18 @@ Reads check `read_scopes` in order and return the first hit. Writes go only to
 | Caller | Default `read_scopes` | Default `write_scope` |
 | --- | --- | --- |
 | Cloud Sandbox (`standard` / `gvisor`) | `["sandbox/<env_id>", "main"]` | `sandbox/<env_id>` (or `main` only if in an admin-assigned writer group) |
+| Cloud Sandbox with opt-in `cache_scope` (`user`, `shared`, `shared/<slug>`) | `["<resolved>", "main"]` | `<resolved>` (`user/<owner_user_id>`, `shared`, or `shared/<slug>`) |
 | Local VM (`cw --local`) | `["user/<owner_user_id>", "main"]` | `user/<owner_user_id>` |
 | External CI (`push` on `refs/heads/main`) | `["main"]` | `main` |
 | External CI (`pull_request` `#N`) | `["pr/<N>", "main"]` | `pr/<N>` |
 | External CI (release workflow) | `["release"]` | `release` |
+
+Opt-in cloud sandbox `cache_scope` values (`cw create --cache-scope <scope>`,
+`CreateEnvironmentRequest.cache_scope`, or `ProjectSpec.cache_scope` in presets
+and `codewire.yaml`) are strictly validated to `user`, `shared`, or
+`shared/<slug>` (lowercase alphanumeric/hyphen slug, total length ≤ 64).
+Protected scopes (`main`, `release`), explicit `user/<other>`, `sandbox/<id>`,
+and path traversal are refused at API, database, and OIDC exchange boundaries.
 
 ### Invariants
 

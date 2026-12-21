@@ -1563,6 +1563,7 @@ fn proto_create_request(
         network_policy: body.network_policy.unwrap_or_default(),
         visibility: body.visibility.to_proto().into(),
         desktop_wallpaper: body.desktop_wallpaper.to_proto().into(),
+        cache_scope: body.cache_scope,
         ..Default::default()
     }
 }

@@ -13,7 +13,9 @@ use thiserror::Error;
 
 use crate::jwks::{JwksProvider, JwtAlg};
 use crate::policy::{CachedPolicyStore, OidcRule};
-use crate::scope::{is_protected_scope, resolve_write_scope_template, validate_scope};
+use crate::scope::{
+    is_protected_scope, resolve_write_scope_template, validate_opt_in_cache_scope, validate_scope,
+};
 use crate::token::{CacheTokenClaims, DEFAULT_TOKEN_TTL_SECS, MAX_TOKEN_TTL_SECS, SigningKeyRing};
 
 const CLOCK_SKEW_SECS: i64 = 60;
@@ -409,9 +411,39 @@ fn evaluate_sandbox_claims(org_id: &str, claims: &Value) -> Result<MatchedGrant,
         });
     }
 
-    let write_scope = format!("sandbox/{}", sandbox_id.to_ascii_lowercase());
+    let write_scope = match cw.get("cache_scope") {
+        None | Some(Value::Null) => format!("sandbox/{}", sandbox_id.to_ascii_lowercase()),
+        Some(Value::String(requested)) => {
+            validate_opt_in_cache_scope(requested).map_err(|_| {
+                ExchangeError::Forbidden("invalid cache_scope claim on sandbox token")
+            })?;
+            if requested == "user" {
+                let owner_user_id = cw
+                    .get("owner_user_id")
+                    .or_else(|| cw.get("created_by"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(ExchangeError::Forbidden(
+                        "missing owner_user_id on cloud sandbox token for user cache_scope",
+                    ))?;
+                format!("user/{}", owner_user_id.to_ascii_lowercase())
+            } else {
+                requested.clone()
+            }
+        }
+        Some(_) => {
+            return Err(ExchangeError::Forbidden(
+                "invalid cache_scope claim type on sandbox token",
+            ));
+        }
+    };
     validate_scope(&write_scope)
         .map_err(|_| ExchangeError::Forbidden("invalid derived cloud sandbox scope"))?;
+    if is_protected_scope(&write_scope) {
+        return Err(ExchangeError::Forbidden(
+            "cloud sandbox cache_scope cannot target protected scope",
+        ));
+    }
     Ok(MatchedGrant {
         write_scope: Some(write_scope.clone()),
         read_scopes: vec![write_scope, "main".to_owned()],

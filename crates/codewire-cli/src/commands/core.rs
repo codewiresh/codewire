@@ -959,6 +959,7 @@ pub(crate) fn env_create_request_from_init_args(
         allow_spawn: false,
         spawn_max_depth: None,
         spawn_max_children: None,
+        cache_scope: None,
         no_network: false,
         tailscale: None,
         tailscale_interactive: false,

@@ -145,6 +145,7 @@ impl ProjectDocument {
             disk: spec.resources.disk_gib.map(|value| format!("{value}Gi")),
             credentials: spec.credentials.as_ref(),
             network: spec.network.as_ref(),
+            cache_scope: spec.cache_scope.as_deref(),
             mounts: local
                 .mounts
                 .iter()
@@ -252,6 +253,8 @@ struct YamlProject<'a> {
     credentials: Option<&'a CredentialBinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     network: Option<&'a NetworkBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_scope: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     mounts: Vec<YamlMount<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]

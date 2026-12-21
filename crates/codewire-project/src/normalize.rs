@@ -35,6 +35,12 @@ pub(super) fn normalize_raw_project(raw: RawProject) -> Result<ProjectDocument, 
     let secrets = normalize_secrets(raw.secrets)?;
     let credentials = raw.credentials;
     let network = raw.network;
+    let cache_scope = raw
+        .cache_scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     validate_workspace_input_destinations(&repositories, &mounts)?;
     let environment = normalize_environment("environment", present_values(raw.environment)?)?;
 
@@ -54,6 +60,7 @@ pub(super) fn normalize_raw_project(raw: RawProject) -> Result<ProjectDocument, 
             secrets,
             credentials,
             network,
+            cache_scope,
         },
         local: LocalProjectIntent {
             mounts,
@@ -195,6 +202,46 @@ pub(super) fn validate_project_spec(spec: &ProjectSpec) -> Result<(), ProjectErr
     }
     if let Some(network) = &spec.network {
         network.reference()?;
+    }
+    if let Some(cache_scope) = &spec.cache_scope {
+        validate_opt_in_cache_scope(cache_scope)?;
+    }
+    Ok(())
+}
+
+/// Validates an opt-in sandbox `cache_scope` value (`user`, `shared`, or
+/// `shared/<slug>` with a lowercase alphanumeric/hyphen slug, total length
+/// <= 64). Strictly rejects protected scopes (`main`, `release`), explicit
+/// `user/<other>`, `sandbox/<id>`, and path traversal.
+pub fn validate_opt_in_cache_scope(scope: &str) -> Result<(), ProjectError> {
+    if scope == "user" || scope == "shared" {
+        return Ok(());
+    }
+    let Some(slug) = scope.strip_prefix("shared/") else {
+        return invalid(
+            "cache_scope",
+            "must be 'user', 'shared', or 'shared/<slug>' (protected scopes like 'main' or 'release' and cross-user scopes are forbidden)",
+        );
+    };
+    if slug.is_empty() || scope.len() > 64 {
+        return invalid(
+            "cache_scope",
+            "shared scope slug must be 1 to 57 characters",
+        );
+    }
+    let mut chars = slug.chars();
+    let first = chars.next().unwrap_or_default();
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return invalid(
+            "cache_scope",
+            "shared scope slug must start with a lowercase letter or digit",
+        );
+    }
+    if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return invalid(
+            "cache_scope",
+            "shared scope slug may contain only lowercase letters, digits, and hyphens",
+        );
     }
     Ok(())
 }

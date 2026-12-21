@@ -52,6 +52,7 @@ pub(super) fn proto_create_environment_request(
         spawn_max_children: request.spawn_max_children,
         region: request.region.clone(),
         dedicated_cpu: request.dedicated_cpu,
+        cache_scope: request.cache_scope.clone(),
         tailscale: request
             .tailscale
             .as_ref()
@@ -97,6 +98,7 @@ pub(super) fn create_environment_request_from_proto(
             }
         },
         dedicated_cpu: value.dedicated_cpu,
+        cache_scope: value.cache_scope.filter(|scope| !scope.is_empty()),
         project_spec,
         expected_profile_revision: value.expected_profile_revision,
         confirm_personal_credentials: value.confirm_personal_credentials,

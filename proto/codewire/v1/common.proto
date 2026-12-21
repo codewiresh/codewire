@@ -113,4 +113,7 @@ message ProjectSpec {
   ProjectSecretBindings secrets = 14;
   ProjectCredentialBinding credentials = 18;
   ProjectNetworkBinding network = 19;
+  // Optional opt-in shared build cache scope (`user`, `shared`, or
+  // `shared/<slug>`). Absent keeps the default isolated per-sandbox scope.
+  optional string cache_scope = 20;
 }

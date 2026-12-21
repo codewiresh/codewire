@@ -27,6 +27,8 @@ pub struct Environment {
     pub isolation_tier: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dedicated_cpu: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<String>,
     pub name: Option<String>,
     pub state: String,
     pub desired_state: String,
@@ -582,6 +584,9 @@ pub struct CreateEnvironmentRequest {
     pub isolation_tier: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dedicated_cpu: bool,
+    /// Optional opt-in shared build cache scope (`user`, `shared`, or `shared/<slug>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<String>,
     pub project_spec: codewire_project::ProjectSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_profile_revision: Option<u64>,

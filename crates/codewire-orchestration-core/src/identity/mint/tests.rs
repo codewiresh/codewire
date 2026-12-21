@@ -35,6 +35,7 @@ fn running_subject() -> MintSubject {
         groups: vec!["data-readers".into()],
         expiring_grants: Vec::new(),
         groups_version: 3,
+        cache_scope: None,
     }
 }
 
@@ -593,6 +594,7 @@ fn the_cache_holds_a_bounded_number_of_tokens() {
         lifetime_seconds: 600,
         claim_created_by: false,
         claim_environment_name: false,
+        cache_scope: None,
     });
     let cache = TokenCache::with_capacity(2);
     let key = |audience: &str| CacheKey {
@@ -1021,4 +1023,63 @@ async fn builtin_cache_audience_mints_only_for_enabled_own_org() {
             .err(),
         Some(MintRefusal::InvalidTarget)
     );
+}
+
+#[tokio::test]
+async fn cloud_mint_propagates_opt_in_cache_scope_claim_and_omits_when_unset() {
+    let (signer, store) = (FakeSigner::new(), FakeStore::new());
+    *store.cache_policy_version.lock().unwrap() = Some(1);
+    let minting = minting(signer, store.clone(), MintingSwitch::On).with_cache_origin(Some(
+        IssuerBase::parse("https://cache.codewire.example").unwrap(),
+    ));
+    let own_aud = format!("https://cache.codewire.example/orgs/{ORG}");
+
+    // Default unset: `codewire.sh.cache_scope` is absent and attachment resolves to sandbox/<id>.
+    let default_tok = minting.mint(SANDBOX, &own_aud, at(NOW)).await.ok().unwrap();
+    let default_cw = &claims(&default_tok.token)["codewire.sh"];
+    assert!(default_cw.get("cache_scope").is_none());
+    let (_, _, ws, rs) = minting.build_cache_attachment(SANDBOX).await.unwrap();
+    assert_eq!(ws, format!("sandbox/{}", SANDBOX.to_ascii_lowercase()));
+    assert_eq!(
+        rs,
+        vec![
+            format!("sandbox/{}", SANDBOX.to_ascii_lowercase()),
+            "main".to_owned()
+        ]
+    );
+
+    // Opt-in `shared/rust-sccache`: emitted on OIDC claim and attachment.
+    store.change(|s| {
+        s.cache_scope = Some("shared/rust-sccache".into());
+        s.groups_version += 1;
+    });
+    let shared_tok = minting.mint(SANDBOX, &own_aud, at(NOW)).await.ok().unwrap();
+    assert_eq!(
+        claims(&shared_tok.token)["codewire.sh"]["cache_scope"],
+        json!("shared/rust-sccache")
+    );
+    let (_, _, ws, rs) = minting.build_cache_attachment(SANDBOX).await.unwrap();
+    assert_eq!(ws, "shared/rust-sccache");
+    assert_eq!(
+        rs,
+        vec!["shared/rust-sccache".to_owned(), "main".to_owned()]
+    );
+
+    // Opt-in `user`: emitted as "user" on OIDC claim (with `created_by`), attachment resolves `user/<created_by>`.
+    store.change(|s| {
+        s.cache_scope = Some("user".into());
+        s.groups_version += 1;
+    });
+    let user_tok = minting.mint(SANDBOX, &own_aud, at(NOW)).await.ok().unwrap();
+    assert_eq!(
+        claims(&user_tok.token)["codewire.sh"]["cache_scope"],
+        json!("user")
+    );
+    assert_eq!(
+        claims(&user_tok.token)["codewire.sh"]["created_by"],
+        json!("user_2b8f")
+    );
+    let (_, _, ws, rs) = minting.build_cache_attachment(SANDBOX).await.unwrap();
+    assert_eq!(ws, "user/user_2b8f");
+    assert_eq!(rs, vec!["user/user_2b8f".to_owned(), "main".to_owned()]);
 }

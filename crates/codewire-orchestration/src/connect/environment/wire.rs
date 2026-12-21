@@ -109,6 +109,7 @@ pub(super) fn proto_environment(
         region: environment.region,
         dedicated_cpu: environment.dedicated_cpu,
         desktop_wallpaper: environment.desktop_wallpaper.to_proto().into(),
+        cache_scope: environment.cache_scope.unwrap_or_default(),
         ..Default::default()
     })
 }
@@ -205,6 +206,7 @@ mod tests {
             disk_gb: 20,
             dedicated_cpu: false,
             desktop_wallpaper: Default::default(),
+            cache_scope: None,
             total_running_seconds: 0,
             created_at: changed_at.to_rfc3339(),
             started_at: None,

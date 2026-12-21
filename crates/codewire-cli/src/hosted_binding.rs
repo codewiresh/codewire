@@ -120,6 +120,8 @@ pub(crate) struct BuildCacheBinding {
     pub cache_endpoint: Option<String>,
     pub org_id: String,
     pub read_only: bool,
+    pub write_scope: Option<String>,
+    pub read_scopes: Vec<String>,
 }
 
 /// A binding the daemon accepted, with its access grant when the listener
@@ -148,12 +150,24 @@ fn parse_build_cache(
     let cache_endpoint = Some(cache.cache_endpoint.trim())
         .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
         .map(str::to_owned);
+    let write_scope = Some(cache.write_scope.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let read_scopes: Vec<String> = cache
+        .read_scopes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
     match (origin, !org_id.is_empty()) {
         (Some(cache_origin), true) => Some(BuildCacheBinding {
             cache_origin: cache_origin.to_owned(),
             cache_endpoint,
             org_id: org_id.to_owned(),
             read_only: cache.read_only,
+            write_scope,
+            read_scopes,
         }),
         _ => {
             tracing::warn!(

@@ -82,6 +82,7 @@ type ProjectSpec struct {
 	Secrets          *ProjectSecretBindings    `json:"secrets,omitempty"`
 	Credentials      *ProjectCredentialBinding `json:"credentials,omitempty"`
 	Network          *ProjectNetworkBinding    `json:"network,omitempty"`
+	CacheScope       *string                   `json:"cache_scope,omitempty"`
 }
 
 // EnvironmentSourceSelection is the complete value-free source selection.

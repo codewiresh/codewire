@@ -71,6 +71,7 @@ export interface ProjectSpec {
   secrets?: ProjectSecretBindings;
   credentials?: ProjectCredentialBinding;
   network?: ProjectNetworkBinding;
+  cache_scope?: string;
 }
 
 /** Exact source selection. An empty object means no application-secret source

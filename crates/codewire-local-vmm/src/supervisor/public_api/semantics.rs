@@ -135,6 +135,8 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(63, "dedicated_cpu", ZERO),
     // Per-sandbox XFCE desktop wallpaper preference is hosted-only; local VMs default to anime.
     field(64, "desktop_wallpaper", ZERO),
+    // Opt-in shared build cache scope is hosted-only; local VMs use their user/<owner_user_id> scope (#8387).
+    field(65, "cache_scope", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[

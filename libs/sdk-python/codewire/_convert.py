@@ -43,6 +43,7 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     62: "idle_stop_at",
     63: "dedicated_cpu",
     64: "desktop_wallpaper",
+    65: "cache_scope",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -73,6 +74,7 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     47: "dedicated_cpu",
     48: "import_spec",
     49: "desktop_wallpaper",
+    50: "cache_scope",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {
@@ -138,7 +140,7 @@ _PROJECT_DESCRIPTOR_FIELDS = {
         5: "working_directory", 6: "install_command", 7: "startup_script",
         8: "environment", 9: "agents", 11: "skills",
         12: "application_ports", 13: "resources", 14: "secrets", 18: "credentials",
-        19: "network",
+        19: "network", 20: "cache_scope",
     },
 }
 
@@ -216,6 +218,8 @@ def environment_to_dict(message: Message) -> dict[str, Any]:
         value.pop("hibernate_fallback_reason", None)
     if not value.get("region"):
         value.pop("region", None)
+    if not value.get("cache_scope"):
+        value.pop("cache_scope", None)
     # Absent when zero/empty (Phase 2 sandbox:spawn, #7192).
     for field in (
         "parent_environment_id",

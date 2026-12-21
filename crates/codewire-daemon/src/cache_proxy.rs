@@ -44,6 +44,12 @@ pub struct CacheProxyConfig {
     /// narrows the OIDC exchange to `write_scope: ""`.
     pub read_only: bool,
     pub read_scopes: Option<Vec<String>>,
+    /// Resolved active write scope for session environment inspection
+    /// (`CODEWIRE_CACHE_WRITE_SCOPE`), omitted when `read_only` is true.
+    pub active_write_scope: Option<String>,
+    /// Ordered active read scopes for session environment inspection
+    /// (`CODEWIRE_CACHE_READ_SCOPES`).
+    pub active_read_scopes: Vec<String>,
 }
 
 impl CacheProxyConfig {
@@ -155,6 +161,8 @@ impl<S: IdentityTokenSource> ProxyState<S> {
 /// Running loopback cache proxy bound to `127.0.0.1:<ephemeral>`.
 pub struct CacheLoopbackProxy {
     local_addr: SocketAddr,
+    active_write_scope: Option<String>,
+    active_read_scopes: Vec<String>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -170,6 +178,24 @@ impl CacheLoopbackProxy {
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(io::Error::other)?;
+
+        let active_write_scope = (!config.read_only)
+            .then(|| {
+                config
+                    .active_write_scope
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten();
+        let active_read_scopes: Vec<String> = config
+            .active_read_scopes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
 
         let state = Arc::new(ProxyState {
             config,
@@ -191,7 +217,12 @@ impl CacheLoopbackProxy {
             let _ = axum::serve(listener, app).await;
         });
 
-        Ok(Self { local_addr, task })
+        Ok(Self {
+            local_addr,
+            active_write_scope,
+            active_read_scopes,
+            task,
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -208,7 +239,7 @@ impl CacheLoopbackProxy {
 
     /// Environment variables injected into sandbox sessions when cache is attached.
     pub fn session_env_vars(&self) -> Vec<(String, String)> {
-        vec![
+        let mut vars = vec![
             ("CODEWIRE_CACHE_URL".to_owned(), self.cache_url()),
             ("SCCACHE_WEBDAV_ENDPOINT".to_owned(), self.webdav_endpoint()),
             (
@@ -217,7 +248,17 @@ impl CacheLoopbackProxy {
             ),
             ("RUSTC_WRAPPER".to_owned(), "sccache".to_owned()),
             ("CARGO_INCREMENTAL".to_owned(), "0".to_owned()),
-        ]
+        ];
+        if let Some(ref write_scope) = self.active_write_scope {
+            vars.push(("CODEWIRE_CACHE_WRITE_SCOPE".to_owned(), write_scope.clone()));
+        }
+        if !self.active_read_scopes.is_empty() {
+            vars.push((
+                "CODEWIRE_CACHE_READ_SCOPES".to_owned(),
+                self.active_read_scopes.join(","),
+            ));
+        }
+        vars
     }
 }
 
@@ -389,6 +430,8 @@ mod tests {
                 org_id: "org-1".to_owned(),
                 read_only: true,
                 read_scopes: Some(vec!["main".to_owned()]),
+                active_write_scope: None,
+                active_read_scopes: vec!["main".to_owned()],
             },
             identity,
         )
@@ -489,6 +532,8 @@ mod tests {
                 org_id: "org-1".to_owned(),
                 read_only: false,
                 read_scopes: None,
+                active_write_scope: Some("shared/rust".to_owned()),
+                active_read_scopes: vec!["shared/rust".to_owned(), "main".to_owned()],
             },
             identity,
         )

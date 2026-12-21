@@ -76,6 +76,8 @@ struct CodewireClaims {
     created_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     environment_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_scope: Option<String>,
 }
 
 /// The facts a token is made from: the Sandbox's, read for this mint, and
@@ -100,6 +102,9 @@ pub(crate) struct SubjectFacts<'a> {
     pub(crate) lifetime_seconds: i64,
     pub(crate) claim_created_by: bool,
     pub(crate) claim_environment_name: bool,
+    /// Opt-in build cache scope (`user`, `shared`, or `shared/<slug>`),
+    /// emitted only when explicitly configured on the cloud Sandbox.
+    pub(crate) cache_scope: Option<&'a str>,
 }
 
 impl TokenSubject {
@@ -144,6 +149,7 @@ impl TokenSubject {
                     .environment_name
                     .filter(|_| facts.claim_environment_name)
                     .map(str::to_owned),
+                cache_scope: facts.cache_scope.map(str::to_owned),
             },
             lifetime_seconds: facts.lifetime_seconds.clamp(1, max_lifetime),
         }
@@ -287,6 +293,7 @@ mod tests {
             lifetime_seconds: 600,
             claim_created_by: false,
             claim_environment_name: false,
+            cache_scope: None,
         }
     }
 

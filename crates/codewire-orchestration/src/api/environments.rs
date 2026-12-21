@@ -111,6 +111,8 @@ pub struct Environment {
     pub isolation_tier: String,
     pub dedicated_cpu: bool,
     pub desktop_wallpaper: EnvironmentDesktopWallpaper,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<String>,
     pub total_running_seconds: i32,
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -243,6 +245,7 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
     e.cpu_millicores, e.memory_mb, e.disk_gb, e.isolation_tier,
     (e.dedicated_cpu OR e.isolation_tier = 'confidential' OR COALESCE((SELECT o.dedicated_cpu FROM organizations AS o WHERE o.id = e.org_id), false)) AS dedicated_cpu,
     e.desktop_wallpaper,
+    e.cache_scope,
     e.total_running_seconds,
     e.created_at, e.started_at, e.stopped_at, e.destroyed_at,
     e.protected, e.deletion_requested_at, e.deletion_grace_until,
@@ -368,6 +371,7 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
         isolation_tier: row.try_get("isolation_tier")?,
         dedicated_cpu: row.try_get("dedicated_cpu")?,
         desktop_wallpaper,
+        cache_scope: row.try_get("cache_scope")?,
         total_running_seconds: row.try_get("total_running_seconds")?,
         created_at: format_time(row.try_get("created_at")?),
         started_at: format_time_opt(row.try_get("started_at")?),
@@ -2095,6 +2099,7 @@ mod tests {
             disk_gb: 10,
             dedicated_cpu: false,
             desktop_wallpaper: EnvironmentDesktopWallpaper::Anime,
+            cache_scope: None,
             total_running_seconds: 0,
             created_at: "2026-06-12T00:00:00Z".into(),
             started_at: None,

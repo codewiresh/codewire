@@ -36,6 +36,21 @@ pub(super) fn create_body(
         .flatten();
     let (placement_host, region) =
         resolve_wire_placement(request.placement.as_option(), request.region.as_deref())?;
+    let cache_scope = request
+        .cache_scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(ref scope) = cache_scope {
+        codewire_project::validate_opt_in_cache_scope(scope).map_err(|error| {
+            crate::api::environments::coded_owned(
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid_cache_scope",
+                error.to_string(),
+            )
+        })?;
+    }
     Ok(CreateEnvironmentBody {
         preset_id: request.preset_id,
         name: request.name,
@@ -78,6 +93,7 @@ pub(super) fn create_body(
             crate::api::environments::EnvironmentDesktopWallpaper::from_create_proto(
                 request.desktop_wallpaper,
             )?,
+        cache_scope,
         spawn: crate::api::spawn::resolve_human_spawn_config(
             request.allow_spawn,
             request.spawn_max_depth,

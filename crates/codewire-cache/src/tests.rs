@@ -246,6 +246,10 @@ fn harness_with_limits(max_object_bytes: u64, max_inflight_body_bytes: u64) -> T
         format!("{IDENTITY_BASE}/orgs/{ORG_A}"),
         ed25519_jwk("sb-1", &sandbox_key),
     );
+    jwks.insert(
+        format!("{IDENTITY_BASE}/orgs/{ORG_B}"),
+        ed25519_jwk("sb-1", &sandbox_key),
+    );
 
     let policy_store = Arc::new(FakePolicyStore::new());
     let cached_policy = Arc::new(CachedPolicyStore::new(
@@ -502,6 +506,269 @@ async fn github_oidc_and_sandbox_cloud_and_local_tokens_work() -> anyhow::Result
     assert_eq!(loc_status, StatusCode::OK);
     assert_eq!(loc_tok["write_scope"], json!("user/user-42"));
     assert_eq!(loc_tok["read_scopes"], json!(["user/user-42", "main"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloud_sandbox_opt_in_cache_scope_sharing_and_security_boundaries() -> anyhow::Result<()> {
+    let h = harness();
+    let exp = Utc::now().timestamp() + 300;
+    let aud_a = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
+    let aud_b = format!("{CACHE_ORIGIN}/orgs/{ORG_B}");
+
+    let mint_cloud = |org: &str,
+                      aud: &str,
+                      sandbox_id: &str,
+                      created_by: Option<&str>,
+                      cache_scope: Option<serde_json::Value>| {
+        let mut cw = serde_json::Map::new();
+        cw.insert("org_id".to_owned(), json!(org));
+        cw.insert("sandbox_id".to_owned(), json!(sandbox_id));
+        cw.insert("placement".to_owned(), json!("cloud"));
+        if let Some(uid) = created_by {
+            cw.insert("created_by".to_owned(), json!(uid));
+        }
+        if let Some(scope) = cache_scope {
+            cw.insert("cache_scope".to_owned(), scope);
+        }
+        sign_eddsa_jwt(
+            "sb-1",
+            &h.sandbox_key,
+            &json!({
+                "iss": format!("{IDENTITY_BASE}/orgs/{org}"),
+                "aud": aud,
+                "exp": exp,
+                "groups": [format!("{org}:all")],
+                "codewire.sh": Value::Object(cw),
+            }),
+        )
+    };
+
+    // 1. Default unset cache_scope stays strictly isolated per sandbox.
+    let iso_1 = mint_cloud(ORG_A, &aud_a, "env-iso-1", Some("user-1"), None);
+    let iso_2 = mint_cloud(ORG_A, &aud_a, "env-iso-2", Some("user-1"), None);
+    let (s1, t1) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": iso_1 })).await?;
+    let (s2, t2) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": iso_2 })).await?;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(t1["write_scope"], json!("sandbox/env-iso-1"));
+    assert_eq!(t1["read_scopes"], json!(["sandbox/env-iso-1", "main"]));
+    assert_eq!(t2["write_scope"], json!("sandbox/env-iso-2"));
+    assert_eq!(t2["read_scopes"], json!(["sandbox/env-iso-2", "main"]));
+
+    let b1 = format!("Bearer {}", t1["token"].as_str().unwrap());
+    let b2 = format!("Bearer {}", t2["token"].as_str().unwrap());
+    let put_iso = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/webdav/sccache/iso-artifact.o")
+        .header(header::AUTHORIZATION, &b1)
+        .body(Body::from("isolated-obj"))?;
+    assert_eq!(
+        h.app.clone().oneshot(put_iso).await?.status(),
+        StatusCode::CREATED
+    );
+    let get_iso_sibling = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/webdav/sccache/iso-artifact.o")
+        .header(header::AUTHORIZATION, &b2)
+        .body(Body::empty())?;
+    assert_eq!(
+        h.app.clone().oneshot(get_iso_sibling).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 2. Opt-in `shared/<slug>` allows sibling cloud sandboxes in the same org to share sccache.
+    let sh_1 = mint_cloud(
+        ORG_A,
+        &aud_a,
+        "env-sh-1",
+        Some("user-1"),
+        Some(json!("shared/rust-sccache")),
+    );
+    let sh_2 = mint_cloud(
+        ORG_A,
+        &aud_a,
+        "env-sh-2",
+        Some("user-2"),
+        Some(json!("shared/rust-sccache")),
+    );
+    let (ss1, st1) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": sh_1 })).await?;
+    let (ss2, st2) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": sh_2 })).await?;
+    assert_eq!(ss1, StatusCode::OK);
+    assert_eq!(ss2, StatusCode::OK);
+    assert_eq!(st1["write_scope"], json!("shared/rust-sccache"));
+    assert_eq!(st1["read_scopes"], json!(["shared/rust-sccache", "main"]));
+    assert_eq!(st2["write_scope"], json!("shared/rust-sccache"));
+    assert_eq!(st2["read_scopes"], json!(["shared/rust-sccache", "main"]));
+
+    let sb_sh_1 = format!("Bearer {}", st1["token"].as_str().unwrap());
+    let sb_sh_2 = format!("Bearer {}", st2["token"].as_str().unwrap());
+    let put_shared = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/webdav/sccache/shared-crate.rmeta")
+        .header(header::AUTHORIZATION, &sb_sh_1)
+        .body(Body::from("compiled-rust-artifact"))?;
+    assert_eq!(
+        h.app.clone().oneshot(put_shared).await?.status(),
+        StatusCode::CREATED
+    );
+
+    let get_shared = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/webdav/sccache/shared-crate.rmeta")
+        .header(header::AUTHORIZATION, &sb_sh_2)
+        .body(Body::empty())?;
+    let get_shared_resp = h.app.clone().oneshot(get_shared).await?;
+    assert_eq!(get_shared_resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(get_shared_resp.into_body(), 1024).await?;
+    assert_eq!(&body[..], b"compiled-rust-artifact");
+
+    // Cross-org isolation: ORG_B with the same `shared/rust-sccache` cannot read ORG_A's object.
+    let sh_org_b = mint_cloud(
+        ORG_B,
+        &aud_b,
+        "env-sh-b",
+        Some("user-9"),
+        Some(json!("shared/rust-sccache")),
+    );
+    let (sb_status, sb_tok) = exchange(&h.app, json!({ "org_id": ORG_B, "jwt": sh_org_b })).await?;
+    assert_eq!(sb_status, StatusCode::OK);
+    let sb_b_bearer = format!("Bearer {}", sb_tok["token"].as_str().unwrap());
+    let get_cross_org = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/webdav/sccache/shared-crate.rmeta")
+        .header(header::AUTHORIZATION, &sb_b_bearer)
+        .body(Body::empty())?;
+    assert_eq!(
+        h.app.clone().oneshot(get_cross_org).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 3. Opt-in `shared` (bare) and `user` (resolving to `user/<owner_user_id>`).
+    let bare_shared = mint_cloud(
+        ORG_A,
+        &aud_a,
+        "env-sh-bare",
+        Some("user-1"),
+        Some(json!("shared")),
+    );
+    let (bs_status, bs_tok) =
+        exchange(&h.app, json!({ "org_id": ORG_A, "jwt": bare_shared })).await?;
+    assert_eq!(bs_status, StatusCode::OK);
+    assert_eq!(bs_tok["write_scope"], json!("shared"));
+    assert_eq!(bs_tok["read_scopes"], json!(["shared", "main"]));
+
+    let u1_a = mint_cloud(
+        ORG_A,
+        &aud_a,
+        "env-u1-a",
+        Some("User-42"),
+        Some(json!("user")),
+    );
+    let u1_b = mint_cloud(
+        ORG_A,
+        &aud_a,
+        "env-u1-b",
+        Some("User-42"),
+        Some(json!("user")),
+    );
+    let u2 = mint_cloud(
+        ORG_A,
+        &aud_a,
+        "env-u2",
+        Some("user-99"),
+        Some(json!("user")),
+    );
+    let (us1, ut1) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": u1_a })).await?;
+    let (us2, ut2) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": u1_b })).await?;
+    let (us3, ut3) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": u2 })).await?;
+    assert_eq!(us1, StatusCode::OK);
+    assert_eq!(us2, StatusCode::OK);
+    assert_eq!(us3, StatusCode::OK);
+    assert_eq!(ut1["write_scope"], json!("user/user-42"));
+    assert_eq!(ut1["read_scopes"], json!(["user/user-42", "main"]));
+    assert_eq!(ut2["write_scope"], json!("user/user-42"));
+    assert_eq!(ut3["write_scope"], json!("user/user-99"));
+
+    // Sibling sandboxes of the same user share cache; another user cannot read it.
+    let put_user = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/webdav/sccache/user-crate.o")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", ut1["token"].as_str().unwrap()),
+        )
+        .body(Body::from("user-42-obj"))?;
+    assert_eq!(
+        h.app.clone().oneshot(put_user).await?.status(),
+        StatusCode::CREATED
+    );
+    let get_same_user = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/webdav/sccache/user-crate.o")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", ut2["token"].as_str().unwrap()),
+        )
+        .body(Body::empty())?;
+    assert_eq!(
+        h.app.clone().oneshot(get_same_user).await?.status(),
+        StatusCode::OK
+    );
+    let get_other_user = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/webdav/sccache/user-crate.o")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", ut3["token"].as_str().unwrap()),
+        )
+        .body(Body::empty())?;
+    assert_eq!(
+        h.app.clone().oneshot(get_other_user).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // `user` scope without created_by/owner_user_id must fail closed.
+    let missing_uid = mint_cloud(ORG_A, &aud_a, "env-no-uid", None, Some(json!("user")));
+    let (no_uid_status, _) =
+        exchange(&h.app, json!({ "org_id": ORG_A, "jwt": missing_uid })).await?;
+    assert_eq!(no_uid_status, StatusCode::FORBIDDEN);
+
+    // 4. Security boundaries: protected scopes, cross-user, cross-sandbox, traversal, bad slugs all rejected.
+    let long_slug = format!("shared/{}", "a".repeat(58));
+    let forbidden_scopes = [
+        json!("main"),
+        json!("release"),
+        json!("user/other-user"),
+        json!("user/user-42"),
+        json!("user/"),
+        json!("sandbox/env-iso-1"),
+        json!("pr/42"),
+        json!("shared/"),
+        json!("shared/../main"),
+        json!("shared/a/b"),
+        json!("../main"),
+        json!("/shared"),
+        json!("shared/.."),
+        json!("shared/Upper"),
+        json!("shared/-leading"),
+        json!("shared/bad_underscore"),
+        json!("shared/bad.dot"),
+        json!("shared/has space"),
+        json!(long_slug),
+        json!(123),
+        json!(["shared"]),
+    ];
+    for bad in forbidden_scopes {
+        let jwt = mint_cloud(ORG_A, &aud_a, "env-bad", Some("user-1"), Some(bad.clone()));
+        let (status, _) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": jwt })).await?;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "cache_scope {bad:?} must be refused with 403"
+        );
+    }
+
     Ok(())
 }
 

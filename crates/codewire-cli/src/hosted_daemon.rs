@@ -812,6 +812,8 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
                     org_id: cache.org_id.clone(),
                     read_only: cache.read_only,
                     read_scopes: None,
+                    active_write_scope: cache.write_scope.clone(),
+                    active_read_scopes: cache.read_scopes.clone(),
                 };
                 match codewire_daemon::cache_proxy::CacheLoopbackProxy::spawn(
                     proxy_config,

@@ -720,6 +720,7 @@ fn test_environment(state: &str, setup_complete: bool) -> Environment {
         isolation_tier: "standard".into(),
         dedicated_cpu: false,
         desktop_wallpaper: Default::default(),
+        cache_scope: None,
         error_reason: None,
         error_code: None,
         stop_reason: None,
@@ -951,4 +952,68 @@ async fn create_environment_failure_records_otel_span_and_prometheus_counter() {
         Some("user_token_not_allowed")
     );
     assert_eq!(rpc_span.attr("codewire.synthetic"), Some("false"));
+}
+
+#[test]
+fn create_body_validates_opt_in_cache_scope_and_rejects_protected_or_cross_user() {
+    for valid in ["user", "shared", "shared/rust-sccache"] {
+        let body = create_body(proto::CreateEnvironmentRequest {
+            project_spec: Some(proto::ProjectSpec {
+                schema_version: 1,
+                working_directory: "/workspace".into(),
+                ..Default::default()
+            })
+            .into(),
+            cache_scope: Some(valid.to_owned()),
+            ..Default::default()
+        })
+        .expect("valid cache_scope");
+        assert_eq!(body.cache_scope.as_deref(), Some(valid));
+    }
+
+    for forbidden in [
+        "main",
+        "release",
+        "user/other-user",
+        "sandbox/env-1",
+        "shared/../main",
+        "shared/Upper",
+        "shared/",
+    ] {
+        let err = create_body(proto::CreateEnvironmentRequest {
+            project_spec: Some(proto::ProjectSpec {
+                schema_version: 1,
+                working_directory: "/workspace".into(),
+                ..Default::default()
+            })
+            .into(),
+            cache_scope: Some(forbidden.to_owned()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        let response = axum::response::IntoResponse::into_response(err);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "forbidden cache_scope {forbidden:?} must be refused"
+        );
+    }
+}
+
+#[test]
+fn preset_cache_scope_merges_when_unset_and_request_overrides() {
+    let mut explicit = codewire_project::ProjectSpec::default();
+    let preset_spec = codewire_project::ProjectSpec {
+        cache_scope: Some("shared/rust".to_owned()),
+        ..Default::default()
+    };
+    crate::api::create::merge_project_spec_defaults(&mut explicit, &preset_spec).unwrap();
+    assert_eq!(explicit.cache_scope.as_deref(), Some("shared/rust"));
+
+    let mut overridden = codewire_project::ProjectSpec {
+        cache_scope: Some("user".to_owned()),
+        ..Default::default()
+    };
+    crate::api::create::merge_project_spec_defaults(&mut overridden, &preset_spec).unwrap();
+    assert_eq!(overridden.cache_scope.as_deref(), Some("user"));
 }
