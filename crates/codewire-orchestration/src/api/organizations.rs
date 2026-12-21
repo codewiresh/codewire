@@ -324,8 +324,8 @@ pub(crate) async fn update_member_role_core(
             .await?
             .ok_or_else(|| AppError::NotFound("member not found".into()))?;
 
-        if caller_role == "admin" && body.role == "owner" {
-            return Err(forbidden("admins cannot promote to owner"));
+        if !caller_is_owner(&caller_role) && body.role == "owner" {
+            return Err(forbidden("only owners can promote to owner"));
         }
 
         set_member_role(&state.pool, &org_id, &user_id, &body.role, &caller_role).await?;
@@ -368,8 +368,8 @@ pub(crate) async fn remove_member_core(
         if target_role == "owner" && !leaving {
             return Err(AppError::BadRequest("cannot remove the owner".into()));
         }
-        if caller_role == "admin" && target_role == "admin" && !leaving {
-            return Err(forbidden("admins cannot remove other admins"));
+        if !caller_is_owner(&caller_role) && target_role == "admin" && !leaving {
+            return Err(forbidden("only owners can remove admins"));
         }
 
         if target_role == "owner" {
@@ -491,8 +491,8 @@ async fn set_member_role(
         .bind(user_id)
         .fetch_optional(&mut *tx)
         .await?;
-        if caller_role == "admin" && matches!(current.as_deref(), Some("owner" | "admin")) {
-            return Err(forbidden("admins cannot change owner or admin roles"));
+        if !caller_is_owner(caller_role) && matches!(current.as_deref(), Some("owner" | "admin")) {
+            return Err(forbidden("only owners can change owner or admin roles"));
         }
         if current.as_deref() == Some("owner") {
             refuse_only_owner(
@@ -1046,8 +1046,8 @@ pub(crate) async fn create_invitation(
             "role must be 'owner', 'admin', or 'member'".into(),
         ));
     }
-    if caller_role == "admin" && role == "owner" {
-        return Err(forbidden("admins cannot invite as owner"));
+    if !caller_is_owner(caller_role) && role == "owner" {
+        return Err(forbidden("only owners can invite as owner"));
     }
 
     let mut assignments = body.assignments;
@@ -1470,6 +1470,10 @@ mod membership_database_tests;
 #[cfg(test)]
 mod signup_credit_database_tests;
 
+fn caller_is_owner(caller_role: &str) -> bool {
+    caller_role == "owner"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1562,5 +1566,12 @@ mod tests {
         let diagnostic = format!("{created:?}");
         assert!(!diagnostic.contains("invitation-capability-marker"));
         assert!(diagnostic.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn owner_only_management_refuses_admin_and_super_admin_members() {
+        assert!(caller_is_owner("owner"));
+        assert!(!caller_is_owner("admin"));
+        assert!(!caller_is_owner("member"));
     }
 }

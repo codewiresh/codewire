@@ -460,10 +460,17 @@ pub async fn upload_chunk_core(
     if owner_user_id != caller.user_id() {
         return Err(AppError::NotFound("artifact upload not found".into()));
     }
-    if let PublishCaller::Sandbox(sandbox) = caller
-        && sandbox.org_id != org_id
-    {
-        return Err(AppError::NotFound("artifact upload not found".into()));
+    match caller {
+        PublishCaller::Sandbox(sandbox) => {
+            if sandbox.org_id != org_id {
+                return Err(AppError::NotFound("artifact upload not found".into()));
+            }
+        }
+        PublishCaller::User(user) => {
+            user_org_role(pool, user, &org_id)
+                .await?
+                .ok_or_else(|| AppError::NotFound("artifact upload not found".into()))?;
+        }
     }
     require_org_artifacts_enabled(pool, &org_id).await?;
 
@@ -556,10 +563,17 @@ pub async fn complete_upload_core(
     if owner_user_id != caller.user_id() {
         return Err(AppError::NotFound("artifact upload not found".into()));
     }
-    if let PublishCaller::Sandbox(sandbox) = caller
-        && sandbox.org_id != org_id
-    {
-        return Err(AppError::NotFound("artifact upload not found".into()));
+    match caller {
+        PublishCaller::Sandbox(sandbox) => {
+            if sandbox.org_id != org_id {
+                return Err(AppError::NotFound("artifact upload not found".into()));
+            }
+        }
+        PublishCaller::User(user) => {
+            user_org_role(pool, user, &org_id)
+                .await?
+                .ok_or_else(|| AppError::NotFound("artifact upload not found".into()))?;
+        }
     }
     require_org_artifacts_enabled(pool, &org_id).await?;
 
@@ -716,10 +730,17 @@ pub async fn abort_upload_core(
     if owner_user_id != caller.user_id() {
         return Err(AppError::NotFound("artifact upload not found".into()));
     }
-    if let PublishCaller::Sandbox(sandbox) = caller
-        && sandbox.org_id != org_id
-    {
-        return Err(AppError::NotFound("artifact upload not found".into()));
+    match caller {
+        PublishCaller::Sandbox(sandbox) => {
+            if sandbox.org_id != org_id {
+                return Err(AppError::NotFound("artifact upload not found".into()));
+            }
+        }
+        PublishCaller::User(user) => {
+            user_org_role(pool, user, &org_id)
+                .await?
+                .ok_or_else(|| AppError::NotFound("artifact upload not found".into()))?;
+        }
     }
     if state != "uploading" {
         return Ok(());

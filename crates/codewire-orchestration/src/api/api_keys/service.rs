@@ -290,7 +290,11 @@ pub(crate) async fn update(
     key_id: &str,
     params: UpdateApiKeyParams,
 ) -> AppResult<ApiKeyRecord> {
-    require_org_role(pool, user, org_id).await?;
+    let role = require_org_role(pool, user, org_id).await?;
+    let assignments = user_assignments(pool, org_id, &user.user_id)
+        .await
+        .unwrap_or_default();
+    let is_admin = can_admin(&role, &assignments);
 
     if !disabled_is_present(params.disabled) {
         return Err(AppError::BadRequest("disabled field is required".into()));
@@ -302,38 +306,42 @@ pub(crate) async fn update(
 
     run_organization_database_mutation(pool, org_id, async {
         let mut tx = pool.begin().await.map_err(AppError::from)?;
-        if !disabled {
+        let owner: Option<(String, bool)> = sqlx::query_as(
+            r#"
+            SELECT user_account.id, user_account.enabled
+            FROM users AS user_account
+            WHERE user_account.id = (
+                SELECT user_id FROM api_keys WHERE id = $1 AND org_id = $2
+            )
+            FOR SHARE
+            "#,
+        )
+        .bind(key_id)
+        .bind(org_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(AppError::from)?;
+        let Some((owner_id, enabled)) = owner else {
+            tx.rollback().await.map_err(AppError::from)?;
+            return Err(AppError::NotFound("api key not found".into()));
+        };
+        if !caller_may_update_api_key(is_admin, &user.user_id, &owner_id) {
+            tx.rollback().await.map_err(AppError::from)?;
+            return Err(forbidden(
+                "only owner or admin can manage other members' api keys",
+            ));
+        }
+        if !disabled && !enabled {
             // Reactivation changes an existing bearer from disabled to active.
             // Lock its owner before the key row, matching account-disablement's
             // user -> API-key order. The migration trigger retains the same
             // check for rolling predecessor/raw writers.
-            let owner: Option<(String, bool)> = sqlx::query_as(
-                r#"
-                SELECT user_account.id, user_account.enabled
-                FROM users AS user_account
-                WHERE user_account.id = (
-                    SELECT user_id FROM api_keys WHERE id = $1 AND org_id = $2
-                )
-                FOR SHARE
-                "#,
-            )
-            .bind(key_id)
-            .bind(org_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
-            let Some((_owner_id, enabled)) = owner else {
-                tx.rollback().await.map_err(AppError::from)?;
-                return Err(AppError::NotFound("api key not found".into()));
-            };
-            if !enabled {
-                tx.rollback().await.map_err(AppError::from)?;
-                return Err(AppError::Coded {
-                    status: StatusCode::FORBIDDEN,
-                    code: "account_disabled",
-                    detail: "Account access is disabled".into(),
-                });
-            }
+            tx.rollback().await.map_err(AppError::from)?;
+            return Err(AppError::Coded {
+                status: StatusCode::FORBIDDEN,
+                code: "account_disabled",
+                detail: "Account access is disabled".into(),
+            });
         }
         let row = sqlx::query(
             r#"UPDATE api_keys SET disabled_at = $1
@@ -434,6 +442,10 @@ pub(crate) async fn delete(
     .await
 }
 
+fn caller_may_update_api_key(is_admin: bool, caller_user_id: &str, key_owner_id: &str) -> bool {
+    is_admin || caller_user_id == key_owner_id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +507,12 @@ mod tests {
         let debug = format!("{created:?}");
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains(MARKER));
+    }
+
+    #[test]
+    fn non_admin_member_can_only_update_own_api_keys() {
+        assert!(caller_may_update_api_key(false, "user-a", "user-a"));
+        assert!(!caller_may_update_api_key(false, "user-a", "user-b"));
+        assert!(caller_may_update_api_key(true, "user-a", "user-b"));
     }
 }
