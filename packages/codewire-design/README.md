@@ -94,9 +94,7 @@ the private-preview redirect: only its title and one fixed context line differ.
 
 ## Homepage opening
 
-The opening headline reads “Personal computers for AI agents and their
-humans.” Its line breaks after “for” and after “and” hold at phone and
-desktop widths. The subhead follows one
+The opening headline reads “Give every agent its own computer.” The subhead follows one
 subhead em below. The install prompt verifies the CLI, then lets the reader
 choose a local or hosted sandbox. The homepage labels hosted signup “Request
 cloud access”. The acceptance journey is `docs/journeys/agent-quickstart.md`.

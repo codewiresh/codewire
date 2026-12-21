@@ -2370,6 +2370,7 @@ body[data-route="home"] .cw-handoff-marks li {
 body[data-route="home"] .cw-handoff-marks svg { width: var(--space-l); height: var(--space-l); display: block; opacity: .82; transition: opacity .15s; }
 body[data-route="home"] .cw-handoff-marks svg:hover { opacity: 1; color: var(--ink); }
 body[data-route="home"] .hero-agents-note { margin: 0; font: 400 var(--bento-fs-12)/var(--bento-lh-13) var(--f-sans); color: var(--grey); }
+body[data-route="home"] .hero-agents-note a { color: inherit; text-decoration: underline; text-underline-offset: var(--space-hair); transition: color .16s var(--ease-out); }
 
 /* Hero right stage */
 body[data-route="home"] .hero-stage {
@@ -4110,6 +4111,9 @@ body[data-route="home"] .ca-open-strip-price {
     transform: none;
   }
   body[data-route="home"] .ca-open-strip-price:hover {
+    color: var(--ca-void-ink);
+  }
+  body[data-route="home"] .ca-open-hero .hero-agents-note a:hover {
     color: var(--ca-void-ink);
   }
 }
