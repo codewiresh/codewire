@@ -1047,3 +1047,48 @@ async fn db_destroying_hibernated_or_failed_create_never_bills() -> Result<()> {
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_resolve_identity_uses_environment_dedicated_cpu_not_organization() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db).await?;
+        sqlx::query("UPDATE organizations SET dedicated_cpu = true WHERE id = $1")
+            .bind(ORGANIZATION)
+            .execute(&db.pool)
+            .await?;
+
+        let shared = resolve_identity(&db.pool, &member(Phase::Running, "")).await?;
+        match shared {
+            IdentityResolution::Resolved(id) => {
+                ensure!(
+                    id.runtime_tier == "standard",
+                    "legacy org dedicated_cpu must not bill a standard VM as reserved, got {}",
+                    id.runtime_tier
+                );
+            }
+            other => anyhow::bail!("expected Resolved, got {other:?}"),
+        }
+
+        sqlx::query("UPDATE environments SET dedicated_cpu = true WHERE id = $1")
+            .bind(ENV)
+            .execute(&db.pool)
+            .await?;
+
+        let reserved = resolve_identity(&db.pool, &member(Phase::Running, "")).await?;
+        match reserved {
+            IdentityResolution::Resolved(id) => {
+                ensure!(
+                    id.runtime_tier == "reserved",
+                    "per-environment dedicated_cpu must bill as reserved, got {}",
+                    id.runtime_tier
+                );
+            }
+            other => anyhow::bail!("expected Resolved, got {other:?}"),
+        }
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

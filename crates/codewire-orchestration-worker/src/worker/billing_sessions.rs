@@ -274,8 +274,7 @@ async fn resolve_identity(
     }
 
     let row = sqlx::query(
-        "SELECT e.org_id, e.isolation_tier, e.state, e.desired_state,
-                (e.dedicated_cpu OR COALESCE((SELECT o.dedicated_cpu FROM organizations AS o WHERE o.id = e.org_id), false)) AS dedicated_cpu
+        "SELECT e.org_id, e.isolation_tier, e.state, e.desired_state, e.dedicated_cpu
            FROM environments AS e
           WHERE e.id = $1",
     )

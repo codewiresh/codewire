@@ -243,7 +243,7 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
     e.spawn_depth, e.spawn_max_depth, e.spawn_max_children,
     e.region, e.cell_id,
     e.cpu_millicores, e.memory_mb, e.disk_gb, e.isolation_tier,
-    (e.dedicated_cpu OR e.isolation_tier = 'confidential' OR COALESCE((SELECT o.dedicated_cpu FROM organizations AS o WHERE o.id = e.org_id), false)) AS dedicated_cpu,
+    (e.dedicated_cpu OR e.isolation_tier = 'confidential') AS dedicated_cpu,
     e.desktop_wallpaper,
     e.cache_scope,
     e.total_running_seconds,

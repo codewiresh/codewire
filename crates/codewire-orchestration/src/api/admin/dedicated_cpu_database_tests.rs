@@ -83,11 +83,12 @@ async fn db_dedicated_cpu_set_audits_only_a_change() -> Result<()> {
     db.finish(result).await
 }
 
-/// The query every Sandbox is rendered from reads the setting as it is now, so
-/// a change reaches the next rendering of an environment that already exists.
+/// Per-environment `environments.dedicated_cpu` is the sole source of whether
+/// a standard VM is Reserved CPU; legacy `organizations.dedicated_cpu = true`
+/// must never override it for worker projection or API reads (#8420).
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn db_the_worker_reads_dedicated_cpu_from_the_organization() -> Result<()> {
+async fn db_worker_reads_dedicated_cpu_only_from_environment_not_organization() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         db.user(ADMIN).await?;
@@ -104,8 +105,18 @@ async fn db_the_worker_reads_dedicated_cpu_from_the_organization() -> Result<()>
         sqlx::query(
             "INSERT INTO environments \
              (id, org_id, created_by, preset_id, type, state, desired_state, project_spec) \
-             VALUES ('dedicated-environment', $1, $2, 'dedicated-preset', 'sandbox', 'running', \
+             VALUES ('shared-environment', $1, $2, 'dedicated-preset', 'sandbox', 'running', \
              'started', '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
+        )
+        .bind(ORGANIZATION)
+        .bind(ADMIN)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environments \
+             (id, org_id, created_by, preset_id, type, state, desired_state, dedicated_cpu, project_spec) \
+             VALUES ('reserved-environment', $1, $2, 'dedicated-preset', 'sandbox', 'running', \
+             'started', true, '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
         )
         .bind(ORGANIZATION)
         .bind(ADMIN)
@@ -113,11 +124,27 @@ async fn db_the_worker_reads_dedicated_cpu_from_the_organization() -> Result<()>
         .await?;
         let load = crate::worker::env_data::load_environment;
 
-        ensure!(!load(pool, "dedicated-environment").await?.dedicated_cpu);
         set_organization_dedicated_cpu_core(pool, ADMIN, ORGANIZATION, true)
             .await
             .map_err(app_error)?;
-        ensure!(load(pool, "dedicated-environment").await?.dedicated_cpu);
+
+        ensure!(!load(pool, "shared-environment").await?.dedicated_cpu);
+        ensure!(
+            !crate::api::create::load_api_environment(pool, "shared-environment")
+                .await
+                .map_err(app_error)?
+                .expect("shared environment exists")
+                .dedicated_cpu
+        );
+
+        ensure!(load(pool, "reserved-environment").await?.dedicated_cpu);
+        ensure!(
+            crate::api::create::load_api_environment(pool, "reserved-environment")
+                .await
+                .map_err(app_error)?
+                .expect("reserved environment exists")
+                .dedicated_cpu
+        );
         Ok(())
     }
     .await;

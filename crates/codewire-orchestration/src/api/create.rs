@@ -1414,9 +1414,7 @@ async fn insert_environment_attempt(
                     idle_stop_seconds,
                     idle_suspend_seconds,
                     idle_hibernate_seconds,
-                    p.body.dedicated_cpu
-                        || org_state.dedicated_cpu()
-                        || p.isolation_tier == "confidential",
+                    p.body.dedicated_cpu || p.isolation_tier == "confidential",
                 )?
             } else {
                 let sql = format!(
@@ -5252,12 +5250,18 @@ credentials: {profile: user/work}
         .await
         .unwrap();
         assert_eq!(in_memory, from_db);
+        // Legacy organizations.dedicated_cpu = true must not force a standard
+        // request (dedicated_cpu = false) into Reserved CPU (#8420).
+        assert!(!env.dedicated_cpu);
+        assert!(!in_memory.dedicated_cpu);
+        assert!(!from_db.dedicated_cpu);
         // Zero-join plain INSERT must return the exact same API Environment as
         // the full 11-table LEFT JOIN `load_api_environment`.
         let loaded_api = load_api_environment(&fixture.pool, &env.id)
             .await
             .unwrap()
             .expect("inserted environment must exist");
+        assert!(!loaded_api.dedicated_cpu);
         assert_eq!(
             serde_json::to_value(&env).unwrap(),
             serde_json::to_value(&loaded_api).unwrap()
@@ -5265,6 +5269,69 @@ credentials: {profile: user/work}
         assert_eq!(env.network_policy, loaded_api.network_policy);
         assert_eq!(env.tailscale, loaded_api.tailscale);
         assert_eq!(env.labels, loaded_api.labels);
+
+        // Requesting dedicated_cpu = true in the same org creates a Reserved VM
+        // consistently across the inserted response, inline row, worker
+        // projection, and API read.
+        let reserved_body = CreateEnvironmentBody {
+            dedicated_cpu: true,
+            ..body
+        };
+        let reserved_quota = admission_quota(&fixture.pool, &fixture.org_id)
+            .await
+            .unwrap();
+        let (reserved_env, reserved_prefetch) = insert_environment_with_inline_row(
+            &fixture.pool,
+            InsertEnvironmentParams {
+                credit_enforcement: CreditEnforcement::Off,
+                org_id: &fixture.org_id,
+                user: &fixture.user,
+                preset_id: None,
+                preset_name: None,
+                env_type: "sandbox",
+                name: None,
+                cpu_millicores: 1000,
+                memory_mb: 1024,
+                disk_gb: 20,
+                isolation_tier: "standard",
+                ttl_seconds: Some(1800),
+                body: &reserved_body,
+                runtime: RecordedRuntime {
+                    systemd_workspace: false,
+                    profile: "standard".to_owned(),
+                    storage_layout: Default::default(),
+                },
+                quota: reserved_quota,
+                standard_runtime: None,
+                region: crate::api::regions::DEFAULT_REGION,
+                cell_id: crate::api::regions::DEFAULT_CELL_ID,
+                import_spec: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let reserved_in_memory = match reserved_prefetch.map(|b| *b) {
+            Some(inline_warm::InlineWarmPrefetch::Standard { row: Some(row), .. }) => *row,
+            _ => panic!("plain create must build inline EnvironmentRow"),
+        };
+        let reserved_from_db = crate::worker::env_data::load_environment_for_candidate_generation(
+            &fixture.pool,
+            &reserved_env.id,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reserved_in_memory, reserved_from_db);
+        assert!(reserved_env.dedicated_cpu);
+        assert!(reserved_in_memory.dedicated_cpu);
+        assert!(reserved_from_db.dedicated_cpu);
+        let reserved_loaded_api = load_api_environment(&fixture.pool, &reserved_env.id)
+            .await
+            .unwrap()
+            .expect("inserted reserved environment must exist");
+        assert!(reserved_loaded_api.dedicated_cpu);
 
         // Collapsed pre-insert org admission query matches member check,
         // rate-limit tier classification, and quota resolution.

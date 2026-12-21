@@ -320,8 +320,7 @@ impl KubernetesRenderConfig {
             ..self.shape(&intent.image, &runtime_spec, intent.shape)
         };
         // gVisor is billed at its budget shared rate ($0.005/vCPU-hr) and must
-        // never reserve 1:1 physical host CPU even on organizations with legacy
-        // org-level `dedicated_cpu = true` (#7982).
+        // never reserve 1:1 physical host CPU.
         let opts = if intent.dedicated_cpu && runtime_spec.profile != RUNTIME_PROFILE_GVISOR {
             TemplateOpts {
                 cpu_sharing: CpuSharingRatio::NONE,
