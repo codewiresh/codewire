@@ -637,6 +637,7 @@ pub async fn pull_metal_oci_image(
         vcpus: u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(2),
         memory_mib: spec.memory_mib.max(1024),
         target_directory: spec.target_directory.clone(),
+        network_worker_executable: Some(cfg.cw_binary.clone()),
     };
     let t_pull = Instant::now();
     let admitted = runner

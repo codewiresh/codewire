@@ -110,6 +110,9 @@ pub struct OciPullRequest {
     pub vcpus: u8,
     pub memory_mib: u32,
     pub target_directory: PathBuf,
+    /// Optional explicit `cw` binary path for spawning the host network worker
+    /// and egress broker; defaults to `std::env::current_exe()`.
+    pub network_worker_executable: Option<PathBuf>,
 }
 
 /// RAII temporary workspace under `state_root/oci-pulls/<uuid>`, removed on drop.
@@ -266,7 +269,10 @@ async fn run_pull_session(
     }
     set_socket_private(&work.vsock_socket)?;
 
-    let executable = fs::canonicalize(std::env::current_exe()?)?;
+    let executable = match &request.network_worker_executable {
+        Some(path) => fs::canonicalize(path)?,
+        None => fs::canonicalize(std::env::current_exe()?)?,
+    };
     // Phase 1 host worker allows ONLY `cw-egress`: not binding, DERP, or gateway.
     let policy = CompiledPolicy::locked_with_platform_peers(&[request.egress_stream_addr])?;
     let network_hybrid = HybridVsockTarget::new(

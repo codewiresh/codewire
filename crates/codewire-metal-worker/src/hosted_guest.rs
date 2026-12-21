@@ -433,8 +433,8 @@ impl OciImageCacheState {
         if record.build_id.trim().is_empty() {
             return None;
         }
-        let parsed_rec = RegistryReference::parse(&record.image_reference).ok()?;
-        let parsed_req = RegistryReference::parse(normalized_ref).ok()?;
+        let parsed_rec = RegistryReference::parse_normalized(&record.image_reference).ok()?;
+        let parsed_req = RegistryReference::parse_normalized(normalized_ref).ok()?;
         if parsed_rec != parsed_req {
             return None;
         }
@@ -545,12 +545,13 @@ fn seal_oci_cache_dir_for_publish(
             "sealed record.json has empty build_id".into(),
         ));
     }
-    let parsed_rec = RegistryReference::parse(&record.image_reference).map_err(|err| {
-        WorkerError::Vmm(format!(
-            "invalid image_reference in sealed record.json: {err}"
-        ))
-    })?;
-    let parsed_expected = RegistryReference::parse(expected_ref).map_err(|err| {
+    let parsed_rec =
+        RegistryReference::parse_normalized(&record.image_reference).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "invalid image_reference in sealed record.json: {err}"
+            ))
+        })?;
+    let parsed_expected = RegistryReference::parse_normalized(expected_ref).map_err(|err| {
         WorkerError::InvalidRequest(format!("invalid expected OCI ref {expected_ref:?}: {err}"))
     })?;
     if parsed_rec != parsed_expected {
@@ -1119,7 +1120,7 @@ impl HostedGuestVmmBackend {
         claim_uid: &str,
         egress_token: &str,
     ) -> Result<CachedOciImage, WorkerError> {
-        let parsed = RegistryReference::parse(raw_ref).map_err(|err| {
+        let parsed = RegistryReference::parse_normalized(raw_ref).map_err(|err| {
             WorkerError::InvalidRequest(format!("invalid OCI image reference {raw_ref:?}: {err}"))
         })?;
         let normalized_ref = if parsed.digest().is_some() {
@@ -2657,9 +2658,8 @@ mod tests {
         fs::create_dir_all(&ok_dir).unwrap();
         fs::write(ok_dir.join("image.raw"), b"disk").unwrap();
         fs::write(ok_dir.join("record.json"), &valid_record_bytes).unwrap();
-        let record =
-            seal_oci_cache_dir_for_publish(&ok_dir, "docker.io/library/ubuntu:24.04", None)
-                .expect("valid staging dir seals cleanly");
+        let record = seal_oci_cache_dir_for_publish(&ok_dir, "ubuntu:24.04", None)
+            .expect("short Docker Hub library ref seals cleanly against canonical record");
         assert_eq!(record.build_id, "0123456789abcdef0123456789abcdef");
         assert_eq!(
             fs::symlink_metadata(&ok_dir).unwrap().permissions().mode() & 0o777,

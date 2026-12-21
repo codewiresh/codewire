@@ -137,6 +137,7 @@ pub(super) fn build_pull_request(
         vcpus: settings.vcpus,
         memory_mib: settings.memory_mib,
         target_directory,
+        network_worker_executable: None,
     })
 }
 
