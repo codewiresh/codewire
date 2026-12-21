@@ -402,11 +402,14 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, WorkerError> {
         if size == 0 {
             break;
         }
-        if input.len() < size + 2 || &input[size..size + 2] != b"\r\n" {
+        let end = size
+            .checked_add(2)
+            .ok_or_else(|| WorkerError::Uffd("chunk size overflow".into()))?;
+        if input.len() < end || &input[size..end] != b"\r\n" {
             return Err(WorkerError::Uffd("truncated chunked body segment".into()));
         }
         out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        input = &input[end..];
     }
     Ok(out)
 }
@@ -517,5 +520,13 @@ mod tests {
         let encoded = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         let decoded = decode_chunked_body(encoded).expect("decode chunked");
         assert_eq!(decoded, b"hello world");
+    }
+
+    #[test]
+    fn chunked_transfer_body_refuses_overflowing_chunk_size() {
+        let overflow = format!("{:x}\r\nabc", usize::MAX);
+        assert!(decode_chunked_body(overflow.as_bytes()).is_err());
+        let near_overflow = format!("{:x}\r\nabc", usize::MAX - 1);
+        assert!(decode_chunked_body(near_overflow.as_bytes()).is_err());
     }
 }

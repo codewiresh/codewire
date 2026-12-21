@@ -349,25 +349,51 @@ impl InodeBlocks {
             // size rounded up to 64 KiB (`ext4_verity_metadata_pos`), and
             // the kernel reads them to verify every page, so they stay.
             let kept = if self.verity {
-                size.next_multiple_of(VERITY_METADATA_ALIGNMENT) / self.block_size
-            } else {
-                u64::MAX
-            };
-            for extent in &self.extents {
-                let next = extent.logical + extent.length;
-                // An unwritten extent reads as zeros wherever it lies.
-                if extent.unwritten {
-                    self.ranges
-                        .push((extent.physical, extent.physical + extent.length - 1));
-                    continue;
+                match size.checked_next_multiple_of(VERITY_METADATA_ALIGNMENT) {
+                    Some(aligned) => Some(aligned / self.block_size),
+                    None => {
+                        self.malformed = true;
+                        None
+                    }
                 }
-                let first = extent.logical.max(end);
-                let after = next.min(kept);
-                if first < after {
-                    self.ranges.push((
-                        extent.physical + (first - extent.logical),
-                        extent.physical + (after - extent.logical) - 1,
-                    ));
+            } else {
+                Some(u64::MAX)
+            };
+            if let Some(kept) = kept {
+                for extent in &self.extents {
+                    let Some(next) = extent.logical.checked_add(extent.length) else {
+                        self.malformed = true;
+                        break;
+                    };
+                    let Some(physical_last) = extent
+                        .length
+                        .checked_sub(1)
+                        .and_then(|span| extent.physical.checked_add(span))
+                    else {
+                        self.malformed = true;
+                        break;
+                    };
+                    // An unwritten extent reads as zeros wherever it lies.
+                    if extent.unwritten {
+                        self.ranges.push((extent.physical, physical_last));
+                        continue;
+                    }
+                    let first = extent.logical.max(end);
+                    let after = next.min(kept);
+                    if first < after {
+                        let Some(range_first) = extent.physical.checked_add(first - extent.logical)
+                        else {
+                            self.malformed = true;
+                            break;
+                        };
+                        let Some(range_last) =
+                            extent.physical.checked_add(after - extent.logical - 1)
+                        else {
+                            self.malformed = true;
+                            break;
+                        };
+                        self.ranges.push((range_first, range_last));
+                    }
                 }
             }
         }
@@ -412,10 +438,11 @@ pub fn parse_extent(entry: &str) -> Option<Option<FileExtent>> {
     if logical_last - logical_first != physical_last - physical_first {
         return None;
     }
+    let length = (logical_last - logical_first).checked_add(1)?;
     Some(Some(FileExtent {
         logical: logical_first,
         physical: physical_first,
-        length: logical_last - logical_first + 1,
+        length,
         unwritten,
     }))
 }

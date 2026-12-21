@@ -246,3 +246,45 @@ Group 0: (Blocks 0-1)\n  Free inodes: 1-9223372036854775808\n";
         Err(Error::Unreadable("dumpe2fs"))
     ));
 }
+
+#[test]
+fn debugfs_refuses_overflowing_verity_size_and_extents() {
+    // EXT4_VERITY_FL (0x100000) with i_size near u64::MAX would panic on
+    // `next_multiple_of(65536)` without checked arithmetic.
+    let mut verity_overflow = InodeBlocks::new(4096);
+    for line in [
+        "Inode: 12   Type: regular    Mode:  0644   Flags: 0x100000",
+        "User:     0   Group:     0   Project:     0   Size: 18446744073709551615",
+        "BLOCKS:",
+        "(0):100",
+        "TOTAL: 1",
+    ] {
+        verity_overflow.line(line);
+    }
+    assert!(matches!(
+        verity_overflow.finish(&[12]),
+        Err(Error::Unreadable("debugfs"))
+    ));
+
+    // Full-u64 span `(0-u64::MAX):0-u64::MAX` must not overflow `+ 1`.
+    assert_eq!(
+        parse_extent("(0-18446744073709551615):0-18446744073709551615"),
+        None
+    );
+
+    // Logical extent ending past u64::MAX must be refused, not wrap/panic.
+    let mut logical_overflow = InodeBlocks::new(4096);
+    for line in [
+        "Inode: 13   Type: regular    Mode:  0644   Flags: 0x80000",
+        "User:     0   Group:     0   Project:     0   Size: 4096",
+        "BLOCKS:",
+        "(18446744073709551615):100",
+        "TOTAL: 1",
+    ] {
+        logical_overflow.line(line);
+    }
+    assert!(matches!(
+        logical_overflow.finish(&[13]),
+        Err(Error::Unreadable("debugfs"))
+    ));
+}
