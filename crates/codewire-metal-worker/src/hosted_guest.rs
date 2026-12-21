@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use codewire_local_vmm::pod_runtime::metal_guest::{
     MetalHostedGuestConfig, MetalHostedStandbySpec, MetalHostedVmSpec,
     activate_metal_hosted_standby, boot_metal_hosted_standby, boot_metal_hosted_vm,
+    seed_empty_state_disk_from_template,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -467,6 +468,7 @@ impl HostedGuestVmmBackend {
         engine_root: &Path,
         uid: u32,
         gid: u32,
+        disk_gib: u32,
     ) -> Result<(), WorkerError> {
         if let Some(parent) = engine_root.parent() {
             fs::create_dir_all(parent).map_err(|err| {
@@ -504,6 +506,50 @@ impl HostedGuestVmmBackend {
                 gid
             ))
         })?;
+
+        // Best-effort pre-seed of `state.raw` from the per-size sparse ext4
+        // template (reflink/sparse clone in ~1-20 ms instead of ~350 ms
+        // mkfs.ext4 per VM). On any failure, fall back to in-supervisor mkfs.
+        let template_root = self.state_root.join("templates");
+        let t_seed = Instant::now();
+        match seed_empty_state_disk_from_template(&template_root, engine_root, disk_gib) {
+            Ok(Some((state_disk, clone_mode))) => {
+                let mut cur = state_disk.as_path();
+                let mut to_chown = Vec::new();
+                while cur != engine_root {
+                    to_chown.push(cur.to_path_buf());
+                    let Some(parent) = cur.parent() else {
+                        break;
+                    };
+                    cur = parent;
+                }
+                for path in to_chown.iter().rev() {
+                    if let Err(err) = chown(path, Some(uid), Some(gid)) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "chown cloned state disk path failed; removing seeded disk"
+                        );
+                        let _ = fs::remove_file(&state_disk);
+                        break;
+                    }
+                }
+                tracing::info!(
+                    disk_gib,
+                    clone_mode,
+                    seed_ms = t_seed.elapsed().as_millis(),
+                    "seeded VM state.raw from pre-formatted sparse template"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    disk_gib,
+                    error = %err,
+                    "state disk template seed failed; falling back to per-VM mkfs.ext4"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -553,7 +599,7 @@ impl HostedGuestVmmBackend {
         let uid = pool.uid_base.saturating_add(slot_offset);
         let gid = uid;
         let engine_root = self.state_root.join("r").join(format!("w{seq}"));
-        self.prepare_engine_root(&engine_root, uid, gid)?;
+        self.prepare_engine_root(&engine_root, uid, gid, shape.disk_gib)?;
 
         let mut child = self.spawn_unprivileged_supervisor(uid, gid)?;
         let mut stdin = child
@@ -841,7 +887,12 @@ impl VmmBackend for HostedGuestVmmBackend {
         }
 
         let engine_root = self.engine_root_for_slot(spec.uid_slot.slot_index);
-        self.prepare_engine_root(&engine_root, spec.uid_slot.uid, spec.uid_slot.gid)?;
+        self.prepare_engine_root(
+            &engine_root,
+            spec.uid_slot.uid,
+            spec.uid_slot.gid,
+            spec.resources.disk_gib,
+        )?;
 
         let vm_spec = MetalHostedVmSpec {
             engine_root: engine_root.clone(),

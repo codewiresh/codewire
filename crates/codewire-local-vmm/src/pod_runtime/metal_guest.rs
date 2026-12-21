@@ -7,8 +7,10 @@
 //! duplicating guest-boot or confinement logic.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::net::SocketAddrV4;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use codewire_vmm_guest_probe::hosted_control::{
@@ -399,6 +401,47 @@ fn read_optional_roots(dir: &std::path::Path) -> Result<BTreeMap<String, String>
     Ok(out)
 }
 
+static TEMPLATE_FORMAT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Ensure a pre-formatted sparse empty ext4 (`-O verity`) state disk template
+/// exists for `disk_gib` under `template_root` and clone it (CoW reflink where
+/// supported, else sparse `SEEK_DATA`/`copy_file_range`) into
+/// `<engine_root>/vms/<POD_VM_ID>/disks/state.raw`.
+///
+/// Skipping per-VM `mkfs.ext4` cuts `prepare_hosted` from ~350 ms to ~1–20 ms.
+/// If `<engine_root>` already contains `state.raw` (e.g. stop -> start resume),
+/// returns `Ok(None)` without touching the existing disk.
+pub fn seed_empty_state_disk_from_template(
+    template_root: &Path,
+    engine_root: &Path,
+    disk_gib: u32,
+) -> Result<Option<(PathBuf, &'static str)>, PodRuntimeError> {
+    let disk_gib = disk_gib.max(2);
+    let disk_bytes = u64::from(disk_gib) * 1024 * 1024 * 1024;
+    let vm_dir = engine_root.join("vms").join(POD_VM_ID.to_string());
+    let disks_dir = vm_dir.join("disks");
+    let dst = disks_dir.join("state.raw");
+    if dst.exists() {
+        return Ok(None);
+    }
+
+    ensure_private_dir(template_root)?;
+    let template_engine = ensure_private_dir(&template_root.join(format!("state-{disk_gib}g")))?;
+    let template_path = {
+        let _guard = TEMPLATE_FORMAT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::ensure_empty_state_disk(&template_engine, POD_VM_ID, disk_bytes)?
+    };
+
+    ensure_private_dir(&engine_root.join("vms"))?;
+    ensure_private_dir(&vm_dir)?;
+    ensure_private_dir(&disks_dir)?;
+    let source = File::open(&template_path)?;
+    let (_target, mode) = crate::fs_clone::clone_or_copy(&source, &dst, |_| Ok(()))?;
+    Ok(Some((dst, mode.as_str())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,5 +508,45 @@ mod tests {
         let err = build_hosted_settings(&sample_config(env), &sample_spec())
             .expect_err("unknown env var must fail validation");
         assert!(err.to_string().contains("metal hosted daemon settings"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seed_empty_state_disk_from_template_clones_and_preserves_existing() {
+        if crate::host::e2fsprogs("mkfs.ext4").is_none() {
+            return;
+        }
+        use std::os::unix::fs::MetadataExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let templates = tmp.path().join("templates");
+        let engine_a = ensure_private_dir(&tmp.path().join("a")).expect("engine a");
+        let engine_b = ensure_private_dir(&tmp.path().join("b")).expect("engine b");
+
+        let (disk_a, mode_a) = seed_empty_state_disk_from_template(&templates, &engine_a, 2)
+            .expect("seed a")
+            .expect("created a");
+        assert!(matches!(mode_a, "reflink" | "copy"));
+        assert_eq!(
+            std::fs::metadata(&disk_a).expect("meta a").len(),
+            2 * 1024 * 1024 * 1024
+        );
+
+        // Second call on same engine root must preserve existing disk.
+        assert!(
+            seed_empty_state_disk_from_template(&templates, &engine_a, 2)
+                .expect("reseed a")
+                .is_none()
+        );
+
+        // Seeding a second VM reuses the template and produces a distinct inode.
+        let (disk_b, mode_b) = seed_empty_state_disk_from_template(&templates, &engine_b, 2)
+            .expect("seed b")
+            .expect("created b");
+        assert!(matches!(mode_b, "reflink" | "copy"));
+        assert_ne!(
+            std::fs::metadata(&disk_a).expect("meta a").ino(),
+            std::fs::metadata(&disk_b).expect("meta b").ino()
+        );
     }
 }
