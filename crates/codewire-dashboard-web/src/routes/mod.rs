@@ -36,6 +36,7 @@ mod mesh_networks;
 mod my_invitations;
 pub(crate) mod network_policies;
 pub(crate) mod onboarding;
+pub(crate) mod org_otel;
 mod organization_context;
 mod organization_governance;
 mod organizations;
@@ -922,6 +923,28 @@ fn organization_resource_routes() -> Router<AppState> {
         .route(
             "/{slug}/tailscale/_actions/delete",
             post(tailscale::delete).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route("/{slug}/opentelemetry", get(slash_redirect))
+        .route("/{slug}/opentelemetry/", get(org_otel::page))
+        .route(
+            "/{slug}/opentelemetry/_actions/save",
+            post(org_otel::save).layer(DefaultBodyLimit::max(16384)),
+        )
+        .route(
+            "/{slug}/opentelemetry/_actions/set-header",
+            post(org_otel::set_header).layer(DefaultBodyLimit::max(16384)),
+        )
+        .route(
+            "/{slug}/opentelemetry/_actions/remove-header",
+            post(org_otel::remove_header).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/{slug}/opentelemetry/_actions/test",
+            post(org_otel::test_connection).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/{slug}/opentelemetry/_actions/delete",
+            post(org_otel::delete).layer(DefaultBodyLimit::max(2048)),
         )
         .route("/{slug}/hosts", get(slash_redirect))
         .route("/{slug}/hosts/", get(hosts::page))

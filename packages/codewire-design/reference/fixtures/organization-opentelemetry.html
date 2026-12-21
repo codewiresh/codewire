@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>OpenTelemetry · Example organization · Codewire</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/organizations.css"><link rel="stylesheet" href="../../routes/settings.css">
+  <script src="../../dashboard.js" defer></script>
+</head>
+<body class="cw-body" data-dashboard-app>
+  <main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>example-org</span><span>/</span><strong>opentelemetry</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header><div class="cw-page cw-context-page"><div class="cw-context-layout"><aside class="cw-context-nav"><header class="cw-context-nav-heading"><h2>Settings</h2></header>
+<nav class="cw-context-nav-links" aria-label="Organization navigation">
+  <h3 id="settings-personal-title" class="cw-section-label">Personal</h3>
+  <ul aria-labelledby="settings-personal-title"><li><a class="cw-nav-link" href="settings-account.html">Account</a></li><li><a class="cw-nav-link" href="settings-credentials.html">Credentials</a></li><li><a class="cw-nav-link" href="settings-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="settings-api-keys.html">API keys</a></li><li><a class="cw-nav-link" href="settings-invitations.html">Invitations</a></li></ul>
+  <h3 id="settings-organization-title" class="cw-section-label">Organization · Example organization</h3>
+  <ul aria-labelledby="settings-organization-title"><li><a class="cw-nav-link" href="sandboxes.html">Sandboxes</a></li><li><a class="cw-nav-link" href="/example-org/snapshots/">Snapshots</a></li><li><a class="cw-nav-link" href="/example-org/presets/">Presets</a></li><li><a class="cw-nav-link" href="application-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="network-policies.html">Network policies</a></li><li><a class="cw-nav-link" href="tailscale-connections.html">Tailscale</a></li><li><a class="cw-nav-link" href="organization-opentelemetry.html" aria-current="page">OpenTelemetry</a></li><li><a class="cw-nav-link" href="/example-org/api-keys/">API keys</a></li><li><a class="cw-nav-link" href="organization-members.html">Members</a></li><li><a class="cw-nav-link" href="organization-billing.html">Billing</a></li></ul>
+</nav></aside><div class="cw-context-main cw-settings-content">
+    <header class="cw-page-header cw-page-header--stacked">
+      <div class="cw-page-header-row">
+        <h1 class="cw-page-title">OpenTelemetry</h1>
+        <form method="post" action="/example-org/opentelemetry/_actions/test">
+          <button class="cw-button cw-button--outline" type="submit">Test connection</button>
+        </form>
+      </div>
+      <p class="cw-page-description">Stream Metrics, Traces, and Audit &amp; Lifecycle Logs from Example organization to your own HTTPS OpenTelemetry (OTLP/HTTP) receiver.</p>
+    </header>
+
+    <section class="cw-section" aria-labelledby="otel-status-title">
+      <div class="cw-section-header">
+        <div><h2 id="otel-status-title" class="cw-section-title">Delivery status</h2></div>
+        <span class="cw-badge" data-tone="success">Healthy</span>
+      </div>
+      <ul class="cw-settings-rows">
+        <li class="cw-settings-row">
+          <div class="cw-settings-row-copy"><span class="cw-settings-row-label">Last delivery</span></div>
+          <div class="cw-settings-row-control"><code>2026-12-21T09:05:00Z</code></div>
+        </li>
+        <li class="cw-settings-row">
+          <div class="cw-settings-row-copy"><span class="cw-settings-row-label">Last success</span></div>
+          <div class="cw-settings-row-control"><code>2026-12-21T09:05:00Z</code></div>
+        </li>
+      </ul>
+    </section>
+
+    <section class="cw-section" aria-labelledby="otel-endpoint-title">
+      <div class="cw-section-header">
+        <div>
+          <h2 id="otel-endpoint-title" class="cw-section-title">OTLP/HTTP endpoint</h2>
+          <p class="cw-section-description">Configure your HTTPS base URL and choose which telemetry signals to export.</p>
+        </div>
+      </div>
+      <form class="cw-form" method="post" action="/example-org/opentelemetry/_actions/save">
+        <div class="cw-field">
+          <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="enabled" value="1" checked><span>Enable OpenTelemetry export</span></label>
+        </div>
+        <div class="cw-field">
+          <label class="cw-label" for="otel-endpoint-url">HTTPS endpoint URL</label>
+          <input class="cw-input" id="otel-endpoint-url" name="endpoint_url" type="url" required placeholder="https://otlp.vendor.com" value="https://otlp.datadoghq.com" autocomplete="off">
+          <p class="cw-field-help">Base HTTPS URL without /v1/metrics, /v1/traces, or /v1/logs. Private, loopback, link-local, and cluster addresses are blocked.</p>
+        </div>
+        <div class="cw-field">
+          <span class="cw-label">Exported signals</span>
+          <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="metrics_enabled" value="1" checked><span>Metrics (/v1/metrics)</span></label>
+          <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="traces_enabled" value="1" checked><span>Traces (/v1/traces)</span></label>
+          <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="logs_enabled" value="1" checked><span>Audit &amp; lifecycle logs (/v1/logs)</span></label>
+        </div>
+        <div class="cw-form-actions">
+          <button class="cw-button" type="submit">Save configuration</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="cw-section" aria-labelledby="otel-headers-title">
+      <div class="cw-section-header">
+        <div>
+          <h2 id="otel-headers-title" class="cw-section-title">Custom headers</h2>
+          <p class="cw-section-description">Header values are encrypted at rest and write-only after save. Only header names and configured state are ever shown.</p>
+        </div>
+      </div>
+      <ul class="cw-settings-rows">
+        <li class="cw-settings-row">
+          <div class="cw-settings-row-copy">
+            <span class="cw-settings-row-label"><code>DD-API-KEY</code></span>
+            <span class="cw-settings-row-desc">Updated 2026-12-21T09:00:00Z</span>
+          </div>
+          <div class="cw-settings-row-control">
+            <span class="cw-badge" data-tone="success">Configured</span>
+            <button class="cw-button cw-button--outline cw-button--small" type="button">Remove</button>
+          </div>
+        </li>
+      </ul>
+    </section>
+  </div></div></div></main>
+</body>
+</html>

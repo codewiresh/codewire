@@ -1446,6 +1446,8 @@ pub(crate) struct DashboardView {
     pub(crate) selected_organization_name: String,
     pub(crate) selected_organization_slug: String,
     pub(crate) selected_organization_url: String,
+    /// Caller holds owner or admin role in the selected organization (#7761).
+    pub(crate) selected_organization_can_admin: bool,
     /// Active organization opted in to Automations (#6750).
     pub(crate) selected_organization_automations: bool,
     /// Active organization opted in to Assistant channels (#6875).
@@ -1526,6 +1528,7 @@ impl DashboardView {
         self.selected_organization_name = organization.name.clone();
         self.selected_organization_slug = organization.slug.clone();
         self.selected_organization_url = organization.environments_url.clone();
+        self.selected_organization_can_admin = organization.can_admin;
         self.selected_organization_automations = organization.automations;
         self.selected_organization_assistant_channels = organization.assistant_channels;
         self.selected_organization_tailscale = organization.tailscale;
