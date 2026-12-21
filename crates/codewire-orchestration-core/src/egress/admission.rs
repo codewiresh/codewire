@@ -160,9 +160,18 @@ pub fn guest_on_node_for_stream(
     }
     let allowed_type = label(guest, LABEL_TYPE) == Some("workspace")
         || (allow_oci_cache_build && label(guest, LABEL_TYPE) == Some(OCI_CACHE_BUILD_TYPE));
+    // A `metal-v2` VM stays in `VmPhase::Creating` (`phase == "Pending"`) while
+    // its isolated Phase 1 OCI pull VM unpacks the requested image before Phase
+    // 2 boots. Admit that `Pending` state strictly for image-pull streams whose
+    // attested `metal-v2` facts pass `admit_image_pull`.
+    let live_for_stream = is_live_egress_pod(guest)
+        || (allow_oci_cache_build
+            && is_metal_v2
+            && guest.phase.as_deref() == Some("Pending")
+            && admit_image_pull(guest).is_ok());
     if guest.service_account.as_deref() != Some(SANDBOX_SERVICE_ACCOUNT)
         || !allowed_type
-        || !is_live_egress_pod(guest)
+        || !live_for_stream
     {
         return Err(GuestRefusal::NotARunningWorkspace);
     }

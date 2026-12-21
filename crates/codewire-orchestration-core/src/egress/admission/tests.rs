@@ -546,3 +546,66 @@ fn admit_image_pull_accepts_only_attested_metal_v2_oci_pull_vms() {
         Err(GuestRefusal::NotImagePullPod)
     );
 }
+
+#[test]
+fn pending_metal_v2_oci_pull_vm_admitted_only_for_image_pull_streams() {
+    let mut vm = image_pull_guest();
+    vm.namespace = Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned());
+    vm.phase = Some("Pending".to_owned());
+    vm.controllers.clear();
+    vm.annotations.clear();
+    vm.containers.clear();
+    vm.labels.clear();
+    vm.has_spec = true;
+    vm.labels.insert(
+        crate::sandbox::RUNTIME_PROFILE_LABEL.to_owned(),
+        crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+    );
+    vm.labels
+        .insert(LABEL_TYPE.to_owned(), "workspace".to_owned());
+    vm.labels
+        .insert(EGRESS_MODE_LABEL.to_owned(), EGRESS_MODE_BROKER.to_owned());
+    vm.labels
+        .insert(LABEL_ENV_ID.to_owned(), "env-metal-oci".to_owned());
+    vm.labels
+        .insert(LABEL_ORG_ID.to_owned(), "org-metal".to_owned());
+    vm.spec_json = serde_json::json!({
+        "runtimeClassName": crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+        "imageSource": POD_RUNTIME_IMAGE_SOURCE_OCI_PULL,
+    });
+
+    let identity = Reviewed {
+        namespace: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+        pod_name: vm.name.as_deref().unwrap(),
+        pod_uid: vm.uid.as_deref().unwrap(),
+    };
+    let node = vm.node_name.as_deref().unwrap();
+
+    // Image-pull stream succeeds while the metal-v2 VM is Creating/Pending.
+    assert_eq!(
+        admit_guest_for_stream(identity, &vm, node, peer(), "dev-sandboxes", true),
+        Ok(())
+    );
+
+    // Regular workload stream is STILL refused while Pending.
+    assert_eq!(
+        admit_guest_for_stream(identity, &vm, node, peer(), "dev-sandboxes", false),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+
+    // Baked image-disk metal-v2 VM while Pending is STILL refused even with image_pull=true.
+    let mut baked = vm.clone();
+    baked.spec_json["imageSource"] = serde_json::json!("image-disk");
+    assert_eq!(
+        admit_guest_for_stream(identity, &baked, node, peer(), "dev-sandboxes", true),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+
+    // Terminating metal-v2 VM is STILL refused.
+    let mut terminating = vm.clone();
+    terminating.terminating = true;
+    assert_eq!(
+        admit_guest_for_stream(identity, &terminating, node, peer(), "dev-sandboxes", true),
+        Err(GuestRefusal::PodTerminating)
+    );
+}
