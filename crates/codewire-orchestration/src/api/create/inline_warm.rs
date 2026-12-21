@@ -25,6 +25,7 @@ use crate::api::environments::{
 use crate::api::network_policies::EnforcementView;
 use crate::quota::OrgQuotaState;
 use crate::runtime::{Placement, RenderingIntent};
+use crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
 use crate::worker::activity_authority::{
     ActivityAuthority, inline_create_active_run_id, is_authority_lost,
 };
@@ -37,8 +38,8 @@ use crate::worker::create::direct_warm::{
 };
 use crate::worker::create::{
     CreateHandover, DirectCreateApiSnapshot, environment_rendering_intent,
-    load_environment_template_config_for_runtime, pool_route,
-    resolve_environment_template_config_in_memory,
+    handle_environment_create_before_setup, load_environment_template_config_for_runtime,
+    pool_route, resolve_environment_template_config_in_memory,
 };
 use crate::worker::env_data::{
     EnvironmentRow, PlainInlineEnvironmentInput, load_environment_for_candidate_generation,
@@ -52,6 +53,10 @@ const INLINE_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// them a wider inline budget avoids aborting nearly-finished creates under
 /// 100-way burst load and dumping redundant work onto Temporal.
 const DIRECT_INLINE_WARM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for the inline `metal-v2` create fast path before handing off
+/// durably to Temporal. Covers warm-standby hits (~0.4 s) and golden-snapshot
+/// restores (~1.5 s) while letting cold boots hand off cleanly to Temporal.
+const METAL_INLINE_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Result of attempting the inline warm-create fast path after
 /// `insert_environment`.
@@ -349,9 +354,45 @@ fn is_inline_warm_eligible_environment(env: &Environment) -> bool {
     env.env_type == "sandbox" && env.host.is_none()
 }
 
+/// Pure eligibility gate for the inline `metal-v2` create fast path (#8109).
+fn is_inline_metal_v2_eligible(
+    env: &Environment,
+    runtime_profile: &str,
+    has_metal_driver: bool,
+    org_allowed: bool,
+) -> bool {
+    runtime_profile == RUNTIME_PROFILE_METAL_V2
+        && is_inline_warm_eligible_environment(env)
+        && env.isolation_tier != "confidential"
+        && has_metal_driver
+        && org_allowed
+}
+
+/// Whether `env` may use the inline `metal-v2` create fast path (#8109): a
+/// platform-run, non-confidential `metal-v2` sandbox whose organization is
+/// opted into `metal-v2` on a worker with a live `MetalDriver`.
+fn is_inline_metal_v2_candidate(
+    wctx: &WorkerContext,
+    env: &Environment,
+    runtime_profile: &str,
+) -> bool {
+    let (has_metal_driver, org_allowed) = wctx
+        .runtime
+        .as_deref()
+        .map(|runtime| {
+            (
+                runtime.has_metal_driver(),
+                runtime.metal_v2_allowed_for_org(&env.org_id),
+            )
+        })
+        .unwrap_or((false, false));
+    is_inline_metal_v2_eligible(env, runtime_profile, has_metal_driver, org_allowed)
+}
+
 pub(crate) async fn try_inline_warm_create(
     state: &ApiState,
     env: &Environment,
+    runtime_profile: &str,
     prefetch: Option<Box<InlineWarmPrefetch>>,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
     pending_audit: Option<PendingCreatedAudit>,
@@ -359,6 +400,9 @@ pub(crate) async fn try_inline_warm_create(
     let Some(wctx) = state.inline_worker.as_ref() else {
         return InlineWarmOutcome::NotCandidate;
     };
+    if is_inline_metal_v2_candidate(wctx, env, runtime_profile) {
+        return try_inline_metal_create_boxed(wctx, env).await;
+    }
     if !is_inline_warm_eligible_environment(env)
         || !wctx.sandbox_cfg.has_warm_pools_configured()
         || wctx.runtime.is_none()
@@ -366,6 +410,63 @@ pub(crate) async fn try_inline_warm_create(
         return InlineWarmOutcome::NotCandidate;
     }
     try_inline_warm_create_boxed(wctx, env, prefetch, org_mutation_lease, pending_audit).await
+}
+
+#[inline(never)]
+fn try_inline_metal_create_boxed<'a>(
+    wctx: &'a WorkerContext,
+    env: &'a Environment,
+) -> Pin<Box<dyn Future<Output = InlineWarmOutcome> + Send + 'a>> {
+    Box::pin(try_inline_metal_create_inner(wctx, env))
+}
+
+#[inline(never)]
+fn start_metal_inline_create<'a>(
+    wctx: &'a WorkerContext,
+    payload: &'a JobPayload,
+    authority: &'a ActivityAuthority,
+) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<CreateHandover>>> + Send + 'a>> {
+    Box::pin(handle_environment_create_before_setup(
+        wctx, payload, authority,
+    ))
+}
+
+async fn try_inline_metal_create_inner(
+    wctx: &WorkerContext,
+    env: &Environment,
+) -> InlineWarmOutcome {
+    let run_id = inline_create_active_run_id(&env.id);
+    // Use timestamp 1 so slight clock skew between the API pod and Temporal
+    // never causes `claim_taking_over`'s `scheduled_at_unix_nanos < $4` check
+    // to reject a `NeedsSetup` / `FallbackToTemporal` handoff with AuthorityLost.
+    let Ok(authority) = ActivityAuthority::claim_inline_creating(
+        &wctx.pool,
+        &env.id,
+        &run_id,
+        1,
+        RUNTIME_PROFILE_METAL_V2,
+    )
+    .await
+    else {
+        return InlineWarmOutcome::FallbackToTemporal;
+    };
+
+    let create_payload = JobPayload {
+        tenant_id: env.org_id.clone(),
+        resource_id: env.id.clone(),
+        environment_id: env.id.clone(),
+        resource_type: "sandbox".to_owned(),
+        action: "environment.create".to_owned(),
+        ..Default::default()
+    };
+
+    let result = tokio::time::timeout(
+        METAL_INLINE_CREATE_TIMEOUT,
+        start_metal_inline_create(wctx, &create_payload, &authority),
+    )
+    .await;
+
+    finalize_inline_create_outcome(wctx, env, &authority, result, create_payload).await
 }
 
 #[inline(never)]
@@ -752,7 +853,7 @@ mod tests {
         std::mem::size_of::<R>()
     }
 
-    fn size_of_return5<A, B, C, D, E, R>(_: fn(A, B, C, D, E) -> R) -> usize {
+    fn size_of_return6<A, B, C, D, E, F, R>(_: fn(A, B, C, D, E, F) -> R) -> usize {
         std::mem::size_of::<R>()
     }
 
@@ -763,7 +864,7 @@ mod tests {
     #[test]
     fn inline_warm_and_create_futures_stay_bounded_on_the_stack() {
         let create_core_bytes = size_of_return4(crate::api::create::create_environment_core);
-        let inline_bytes = size_of_return5(try_inline_warm_create);
+        let inline_bytes = size_of_return6(try_inline_warm_create);
         assert!(
             create_core_bytes < 16 * 1024,
             "create_environment_core future grew to {create_core_bytes} bytes"
@@ -958,5 +1059,51 @@ mod tests {
         // Regression guard for #3609: a host-placed environment must never
         // enter the Kubernetes inline warm-create fast path.
         assert!(!is_inline_warm_eligible_environment(&env));
+    }
+
+    #[test]
+    fn inline_metal_v2_eligibility_gates_profile_host_isolation_driver_and_org() {
+        let env = sample_plain_environment();
+        assert!(is_inline_metal_v2_eligible(
+            &env,
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            true
+        ));
+        assert!(!is_inline_metal_v2_eligible(&env, "standard", true, true));
+        assert!(!is_inline_metal_v2_eligible(&env, "", true, true));
+        assert!(!is_inline_metal_v2_eligible(
+            &env,
+            RUNTIME_PROFILE_METAL_V2,
+            false,
+            true
+        ));
+        assert!(!is_inline_metal_v2_eligible(
+            &env,
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            false
+        ));
+
+        let mut confidential = sample_plain_environment();
+        confidential.isolation_tier = "confidential".to_owned();
+        assert!(!is_inline_metal_v2_eligible(
+            &confidential,
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            true
+        ));
+
+        let mut hosted = sample_plain_environment();
+        hosted.host = Some(crate::api::environments::EnvironmentHost {
+            id: "host-1".to_owned(),
+            name: "build-box".to_owned(),
+        });
+        assert!(!is_inline_metal_v2_eligible(
+            &hosted,
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            true
+        ));
     }
 }

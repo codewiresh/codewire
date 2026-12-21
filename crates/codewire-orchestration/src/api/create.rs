@@ -2207,6 +2207,14 @@ pub(crate) async fn create_environment_core(
                         .as_ref()
                         .and_then(|p| p.sandbox_template_config.clone());
                     let is_local_cell = resolved_region.cell_id == state.local_cell_id.as_str();
+                    let inline_runtime_profile = if is_local_cell
+                        && validated_import_spec.is_none()
+                        && body.source_snapshot_id.is_none()
+                    {
+                        runtime.profile.clone()
+                    } else {
+                        String::new()
+                    };
                     let direct_warm = if is_local_cell
                         && validated_import_spec.is_none()
                         && runtime.profile != crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
@@ -2258,6 +2266,7 @@ pub(crate) async fn create_environment_core(
                         let inline = inline_warm::try_inline_warm_create(
                             state,
                             &env,
+                            &inline_runtime_profile,
                             prefetch,
                             Some(org_mutation_lease.as_ref()),
                             body.inline_created_audit.take(),
