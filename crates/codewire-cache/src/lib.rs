@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod disk_lru;
+pub mod gha;
 pub mod index;
 pub mod jwks;
 pub mod metrics;

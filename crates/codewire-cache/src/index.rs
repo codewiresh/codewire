@@ -99,6 +99,73 @@ pub struct PendingBlobDeletion {
     pub attempts: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhaUploadStatus {
+    Open,
+    Uploaded,
+    Finalized,
+    Aborted,
+}
+
+impl GhaUploadStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Uploaded => "uploaded",
+            Self::Finalized => "finalized",
+            Self::Aborted => "aborted",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, IndexError> {
+        match raw {
+            "open" => Ok(Self::Open),
+            "uploaded" => Ok(Self::Uploaded),
+            "finalized" => Ok(Self::Finalized),
+            "aborted" => Ok(Self::Aborted),
+            _ => Err(IndexError::InvalidValue(
+                "unknown gha_upload_sessions status",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateGhaUploadSessionInput {
+    pub session_id: String,
+    pub org_id: String,
+    pub scope: String,
+    pub cache_key: String,
+    pub version: String,
+    pub blob_key: String,
+    pub s3_upload_id: String,
+    pub now: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GhaUploadSession {
+    pub entry_id: i64,
+    pub session_id: String,
+    pub org_id: String,
+    pub scope: String,
+    pub cache_key: String,
+    pub version: String,
+    pub blob_key: String,
+    pub s3_upload_id: String,
+    pub status: GhaUploadStatus,
+    pub total_size_bytes: u64,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GhaUploadBlock {
+    pub block_id: String,
+    pub part_number: u32,
+    pub etag: String,
+    pub size_bytes: u64,
+}
+
 #[derive(Debug, Error)]
 pub enum IndexError {
     #[error("cache index database error: {0}")]
@@ -115,6 +182,15 @@ pub trait CacheIndexStore: Send + Sync {
         scope: &str,
         protocol: &str,
         cache_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<CacheObjectRecord>, IndexError>;
+
+    async fn find_object_by_prefix(
+        &self,
+        org_id: &str,
+        scope: &str,
+        protocol: &str,
+        key_prefix: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<CacheObjectRecord>, IndexError>;
 
@@ -156,6 +232,52 @@ pub trait CacheIndexStore: Send + Sync {
         error: &str,
         next_attempt_at: DateTime<Utc>,
     ) -> Result<(), IndexError>;
+
+    async fn create_gha_upload_session(
+        &self,
+        input: CreateGhaUploadSessionInput,
+    ) -> Result<GhaUploadSession, IndexError>;
+
+    async fn get_gha_upload_session(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<GhaUploadSession>, IndexError>;
+
+    async fn allocate_gha_block_part(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        preferred_part_number: Option<u32>,
+    ) -> Result<u32, IndexError>;
+
+    async fn record_gha_block(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        part_number: u32,
+        etag: &str,
+        size_bytes: u64,
+    ) -> Result<(), IndexError>;
+
+    async fn list_gha_blocks(&self, session_id: &str) -> Result<Vec<GhaUploadBlock>, IndexError>;
+
+    async fn mark_gha_session_uploaded(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        total_size_bytes: u64,
+    ) -> Result<bool, IndexError>;
+
+    async fn finalize_gha_session(
+        &self,
+        org_id: &str,
+        scope: &str,
+        cache_key: &str,
+        version: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<GhaUploadSession>, IndexError>;
 
     async fn health_check(&self) -> Result<(), IndexError> {
         Ok(())
@@ -216,6 +338,69 @@ struct UsageRow {
     total_bytes: i64,
 }
 
+#[derive(sqlx::FromRow)]
+struct GhaUploadSessionRow {
+    entry_id: i64,
+    session_id: String,
+    org_id: String,
+    scope: String,
+    cache_key: String,
+    version: String,
+    blob_key: String,
+    s3_upload_id: String,
+    status: String,
+    total_size_bytes: i64,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(sqlx::FromRow)]
+struct GhaUploadBlockRow {
+    block_id: String,
+    part_number: i32,
+    etag: String,
+    size_bytes: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct PartNumberRow {
+    part_number: i32,
+}
+
+impl TryFrom<GhaUploadSessionRow> for GhaUploadSession {
+    type Error = IndexError;
+
+    fn try_from(row: GhaUploadSessionRow) -> Result<Self, Self::Error> {
+        let status = GhaUploadStatus::parse(&row.status)?;
+        let total_size_bytes = u64::try_from(row.total_size_bytes)
+            .map_err(|_| IndexError::InvalidValue("negative total_size_bytes in gha session"))?;
+        Ok(Self {
+            entry_id: row.entry_id,
+            session_id: row.session_id,
+            org_id: row.org_id,
+            scope: row.scope,
+            cache_key: row.cache_key,
+            version: row.version,
+            blob_key: row.blob_key,
+            s3_upload_id: row.s3_upload_id,
+            status,
+            total_size_bytes,
+            expires_at: row.expires_at,
+        })
+    }
+}
+
+fn escape_like_prefix(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 1);
+    for ch in prefix.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
 impl TryFrom<CacheObjectRow> for CacheObjectRecord {
     type Error = IndexError;
 
@@ -265,6 +450,37 @@ impl CacheIndexStore for PgCacheIndexStore {
         .bind(scope)
         .bind(protocol)
         .bind(cache_key)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        row.map(CacheObjectRecord::try_from).transpose()
+    }
+
+    async fn find_object_by_prefix(
+        &self,
+        org_id: &str,
+        scope: &str,
+        protocol: &str,
+        key_prefix: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<CacheObjectRecord>, IndexError> {
+        let pattern = escape_like_prefix(key_prefix);
+        let row: Option<CacheObjectRow> = sqlx::query_as(
+            "SELECT org_id, scope, protocol, cache_key, blob_key, size_bytes, \
+                    artifact_tag, artifact_duration_ms, last_accessed_at, expires_at \
+               FROM cache_objects \
+              WHERE org_id = $1 AND scope = $2 AND protocol = $3 \
+                AND cache_key LIKE $4 ESCAPE '\\' \
+                AND (expires_at IS NULL OR expires_at > $5) \
+              ORDER BY created_at DESC, cache_key DESC \
+              LIMIT 1",
+        )
+        .bind(org_id)
+        .bind(scope)
+        .bind(protocol)
+        .bind(pattern)
         .bind(now)
         .fetch_optional(&self.pool)
         .await
@@ -520,6 +736,267 @@ impl CacheIndexStore for PgCacheIndexStore {
         Ok(())
     }
 
+    async fn create_gha_upload_session(
+        &self,
+        input: CreateGhaUploadSessionInput,
+    ) -> Result<GhaUploadSession, IndexError> {
+        let row: GhaUploadSessionRow = sqlx::query_as(
+            "INSERT INTO gha_upload_sessions \
+                 (session_id, org_id, scope, cache_key, version, blob_key, \
+                  s3_upload_id, status, total_size_bytes, created_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', 0, $8, $9) \
+             RETURNING entry_id, session_id, org_id, scope, cache_key, version, \
+                       blob_key, s3_upload_id, status, total_size_bytes, expires_at",
+        )
+        .bind(&input.session_id)
+        .bind(&input.org_id)
+        .bind(&input.scope)
+        .bind(&input.cache_key)
+        .bind(&input.version)
+        .bind(&input.blob_key)
+        .bind(&input.s3_upload_id)
+        .bind(input.now)
+        .bind(input.expires_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        GhaUploadSession::try_from(row)
+    }
+
+    async fn get_gha_upload_session(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<GhaUploadSession>, IndexError> {
+        let row: Option<GhaUploadSessionRow> = sqlx::query_as(
+            "SELECT entry_id, session_id, org_id, scope, cache_key, version, \
+                    blob_key, s3_upload_id, status, total_size_bytes, expires_at \
+               FROM gha_upload_sessions \
+              WHERE session_id = $1 AND org_id = $2 AND expires_at > $3",
+        )
+        .bind(session_id)
+        .bind(org_id)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        row.map(GhaUploadSession::try_from).transpose()
+    }
+
+    async fn allocate_gha_block_part(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        preferred_part_number: Option<u32>,
+    ) -> Result<u32, IndexError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        // Lock parent session row so concurrent block uploads get unique part numbers.
+        sqlx::query("SELECT 1 FROM gha_upload_sessions WHERE session_id = $1 FOR UPDATE")
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        if let Some(existing) = sqlx::query_as::<_, PartNumberRow>(
+            "SELECT part_number FROM gha_upload_blocks \
+              WHERE session_id = $1 AND block_id = $2",
+        )
+        .bind(session_id)
+        .bind(block_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| IndexError::Backend(e.to_string()))?
+        {
+            tx.commit()
+                .await
+                .map_err(|e| IndexError::Backend(e.to_string()))?;
+            return u32::try_from(existing.part_number)
+                .map_err(|_| IndexError::InvalidValue("invalid part_number"));
+        }
+
+        let mut chosen_part = None;
+        if let Some(pref) = preferred_part_number
+            && (1..=10_000).contains(&pref)
+            && let Ok(pref_i32) = i32::try_from(pref)
+        {
+            let taken: Option<PartNumberRow> = sqlx::query_as(
+                "SELECT part_number FROM gha_upload_blocks \
+                  WHERE session_id = $1 AND part_number = $2",
+            )
+            .bind(session_id)
+            .bind(pref_i32)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| IndexError::Backend(e.to_string()))?;
+            if taken.is_none() {
+                chosen_part = Some(pref_i32);
+            }
+        }
+
+        let assigned = match chosen_part {
+            Some(p) => p,
+            None => {
+                let next_row: PartNumberRow = sqlx::query_as(
+                    "SELECT COALESCE(MAX(part_number), 0) + 1 AS part_number \
+                       FROM gha_upload_blocks \
+                      WHERE session_id = $1",
+                )
+                .bind(session_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| IndexError::Backend(e.to_string()))?;
+                next_row.part_number
+            }
+        };
+
+        if !(1..=10_000).contains(&assigned) {
+            return Err(IndexError::InvalidValue(
+                "multipart upload exceeds S3 10000 part limit",
+            ));
+        }
+
+        sqlx::query(
+            "INSERT INTO gha_upload_blocks (session_id, block_id, part_number, etag, size_bytes) \
+             VALUES ($1, $2, $3, '', 0) \
+             ON CONFLICT (session_id, block_id) DO NOTHING",
+        )
+        .bind(session_id)
+        .bind(block_id)
+        .bind(assigned)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        u32::try_from(assigned).map_err(|_| IndexError::InvalidValue("invalid part_number"))
+    }
+
+    async fn record_gha_block(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        part_number: u32,
+        etag: &str,
+        size_bytes: u64,
+    ) -> Result<(), IndexError> {
+        let part_i32 = i32::try_from(part_number)
+            .map_err(|_| IndexError::InvalidValue("part_number out of range"))?;
+        let size_i64 = i64::try_from(size_bytes)
+            .map_err(|_| IndexError::InvalidValue("size_bytes exceeds i64::MAX"))?;
+        sqlx::query(
+            "INSERT INTO gha_upload_blocks (session_id, block_id, part_number, etag, size_bytes) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (session_id, block_id) DO UPDATE SET \
+                 etag = EXCLUDED.etag, \
+                 size_bytes = EXCLUDED.size_bytes, \
+                 uploaded_at = now()",
+        )
+        .bind(session_id)
+        .bind(block_id)
+        .bind(part_i32)
+        .bind(etag)
+        .bind(size_i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| IndexError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn list_gha_blocks(&self, session_id: &str) -> Result<Vec<GhaUploadBlock>, IndexError> {
+        let rows: Vec<GhaUploadBlockRow> = sqlx::query_as(
+            "SELECT block_id, part_number, etag, size_bytes \
+               FROM gha_upload_blocks \
+              WHERE session_id = $1 AND etag <> '' \
+              ORDER BY part_number ASC",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        rows.into_iter()
+            .map(|r| {
+                let part_number = u32::try_from(r.part_number)
+                    .map_err(|_| IndexError::InvalidValue("invalid part_number"))?;
+                let size_bytes = u64::try_from(r.size_bytes)
+                    .map_err(|_| IndexError::InvalidValue("negative block size_bytes"))?;
+                Ok(GhaUploadBlock {
+                    block_id: r.block_id,
+                    part_number,
+                    etag: r.etag,
+                    size_bytes,
+                })
+            })
+            .collect()
+    }
+
+    async fn mark_gha_session_uploaded(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        total_size_bytes: u64,
+    ) -> Result<bool, IndexError> {
+        let size_i64 = i64::try_from(total_size_bytes)
+            .map_err(|_| IndexError::InvalidValue("size_bytes exceeds i64::MAX"))?;
+        let res = sqlx::query(
+            "UPDATE gha_upload_sessions \
+                SET status = 'uploaded', total_size_bytes = $3 \
+              WHERE session_id = $1 AND org_id = $2 AND status = 'open'",
+        )
+        .bind(session_id)
+        .bind(org_id)
+        .bind(size_i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| IndexError::Backend(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn finalize_gha_session(
+        &self,
+        org_id: &str,
+        scope: &str,
+        cache_key: &str,
+        version: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<GhaUploadSession>, IndexError> {
+        let row: Option<GhaUploadSessionRow> = sqlx::query_as(
+            "UPDATE gha_upload_sessions \
+                SET status = 'finalized' \
+              WHERE entry_id = ( \
+                    SELECT entry_id FROM gha_upload_sessions \
+                     WHERE org_id = $1 AND scope = $2 AND cache_key = $3 \
+                       AND version = $4 AND status = 'uploaded' AND expires_at > $5 \
+                     ORDER BY entry_id DESC \
+                     LIMIT 1 \
+                     FOR UPDATE SKIP LOCKED \
+              ) \
+             RETURNING entry_id, session_id, org_id, scope, cache_key, version, \
+                       blob_key, s3_upload_id, status, total_size_bytes, expires_at",
+        )
+        .bind(org_id)
+        .bind(scope)
+        .bind(cache_key)
+        .bind(version)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        row.map(GhaUploadSession::try_from).transpose()
+    }
+
     async fn health_check(&self) -> Result<(), IndexError> {
         tokio::time::timeout(
             Duration::from_secs(2),
@@ -601,6 +1078,9 @@ struct MemoryIndexInner {
     objects: HashMap<ObjectKey, CacheObjectRecord>,
     deletions: Vec<MemoryDeletionRow>,
     next_deletion_id: i64,
+    gha_sessions: HashMap<String, GhaUploadSession>,
+    gha_blocks: HashMap<String, HashMap<String, GhaUploadBlock>>,
+    next_gha_entry_id: i64,
 }
 
 /// Deterministic in-memory [`CacheIndexStore`] for unit and integration tests.
@@ -690,6 +1170,37 @@ impl CacheIndexStore for MemoryCacheIndexStore {
             .get(&key)
             .filter(|rec| rec.expires_at.is_none_or(|exp| exp > now))
             .cloned())
+    }
+
+    async fn find_object_by_prefix(
+        &self,
+        org_id: &str,
+        scope: &str,
+        protocol: &str,
+        key_prefix: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<CacheObjectRecord>, IndexError> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let best = guard
+            .objects
+            .values()
+            .filter(|rec| {
+                rec.org_id == org_id
+                    && rec.scope == scope
+                    && rec.protocol == protocol
+                    && rec.cache_key.starts_with(key_prefix)
+                    && rec.expires_at.is_none_or(|exp| exp > now)
+            })
+            .max_by(|a, b| {
+                a.last_accessed_at
+                    .cmp(&b.last_accessed_at)
+                    .then_with(|| a.cache_key.cmp(&b.cache_key))
+            })
+            .cloned();
+        Ok(best)
     }
 
     async fn touch_object(
@@ -878,6 +1389,189 @@ impl CacheIndexStore for MemoryCacheIndexStore {
         Ok(())
     }
 
+    async fn create_gha_upload_session(
+        &self,
+        input: CreateGhaUploadSessionInput,
+    ) -> Result<GhaUploadSession, IndexError> {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.next_gha_entry_id += 1;
+        let session = GhaUploadSession {
+            entry_id: guard.next_gha_entry_id,
+            session_id: input.session_id.clone(),
+            org_id: input.org_id,
+            scope: input.scope,
+            cache_key: input.cache_key,
+            version: input.version,
+            blob_key: input.blob_key,
+            s3_upload_id: input.s3_upload_id,
+            status: GhaUploadStatus::Open,
+            total_size_bytes: 0,
+            expires_at: input.expires_at,
+        };
+        guard.gha_sessions.insert(input.session_id, session.clone());
+        Ok(session)
+    }
+
+    async fn get_gha_upload_session(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<GhaUploadSession>, IndexError> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard
+            .gha_sessions
+            .get(session_id)
+            .filter(|s| s.org_id == org_id && s.expires_at > now)
+            .cloned())
+    }
+
+    async fn allocate_gha_block_part(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        preferred_part_number: Option<u32>,
+    ) -> Result<u32, IndexError> {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let blocks = guard.gha_blocks.entry(session_id.to_owned()).or_default();
+        if let Some(existing) = blocks.get(block_id) {
+            return Ok(existing.part_number);
+        }
+        let assigned = match preferred_part_number {
+            Some(pref)
+                if (1..=10_000).contains(&pref)
+                    && !blocks.values().any(|b| b.part_number == pref) =>
+            {
+                pref
+            }
+            _ => blocks
+                .values()
+                .map(|b| b.part_number)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        };
+        if assigned > 10_000 {
+            return Err(IndexError::InvalidValue(
+                "multipart upload exceeds S3 10000 part limit",
+            ));
+        }
+        blocks.insert(
+            block_id.to_owned(),
+            GhaUploadBlock {
+                block_id: block_id.to_owned(),
+                part_number: assigned,
+                etag: String::new(),
+                size_bytes: 0,
+            },
+        );
+        Ok(assigned)
+    }
+
+    async fn record_gha_block(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        part_number: u32,
+        etag: &str,
+        size_bytes: u64,
+    ) -> Result<(), IndexError> {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let blocks = guard.gha_blocks.entry(session_id.to_owned()).or_default();
+        blocks.insert(
+            block_id.to_owned(),
+            GhaUploadBlock {
+                block_id: block_id.to_owned(),
+                part_number,
+                etag: etag.to_owned(),
+                size_bytes,
+            },
+        );
+        Ok(())
+    }
+
+    async fn list_gha_blocks(&self, session_id: &str) -> Result<Vec<GhaUploadBlock>, IndexError> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out: Vec<GhaUploadBlock> = guard
+            .gha_blocks
+            .get(session_id)
+            .map(|m| m.values().filter(|b| !b.etag.is_empty()).cloned().collect())
+            .unwrap_or_default();
+        out.sort_by_key(|b| b.part_number);
+        Ok(out)
+    }
+
+    async fn mark_gha_session_uploaded(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        total_size_bytes: u64,
+    ) -> Result<bool, IndexError> {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = guard.gha_sessions.get_mut(session_id)
+            && session.org_id == org_id
+            && session.status == GhaUploadStatus::Open
+        {
+            session.status = GhaUploadStatus::Uploaded;
+            session.total_size_bytes = total_size_bytes;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn finalize_gha_session(
+        &self,
+        org_id: &str,
+        scope: &str,
+        cache_key: &str,
+        version: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<GhaUploadSession>, IndexError> {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target_id = guard
+            .gha_sessions
+            .values()
+            .filter(|s| {
+                s.org_id == org_id
+                    && s.scope == scope
+                    && s.cache_key == cache_key
+                    && s.version == version
+                    && s.status == GhaUploadStatus::Uploaded
+                    && s.expires_at > now
+            })
+            .max_by_key(|s| s.entry_id)
+            .map(|s| s.session_id.clone());
+        let Some(sid) = target_id else {
+            return Ok(None);
+        };
+        if let Some(session) = guard.gha_sessions.get_mut(&sid) {
+            session.status = GhaUploadStatus::Finalized;
+            return Ok(Some(session.clone()));
+        }
+        Ok(None)
+    }
+
     async fn health_check(&self) -> Result<(), IndexError> {
         if self.unhealthy.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(IndexError::Backend(
@@ -1046,6 +1740,66 @@ mod tests {
             store.complete_blob_deletion(overwritten.id).await?;
             store.complete_blob_deletion(expired.id).await?;
             assert!(store.claim_pending_deletions(now, 32).await?.is_empty());
+
+            // Exercise GHA v2 upload session + block allocation + prefix lookup.
+            let gha_blob = format!("orgs/{org}/blobs/01testblob0000000000000004");
+            let session = store
+                .create_gha_upload_session(CreateGhaUploadSessionInput {
+                    session_id: "01ghasession00000000000001".to_owned(),
+                    org_id: org.clone(),
+                    scope: "main".to_owned(),
+                    cache_key: "Linux-cargo-123".to_owned(),
+                    version: "v1sha".to_owned(),
+                    blob_key: gha_blob.clone(),
+                    s3_upload_id: "s3-up-1".to_owned(),
+                    now,
+                    expires_at: future,
+                })
+                .await?;
+            let p1 = store
+                .allocate_gha_block_part(&session.session_id, "YmxvY2sx", Some(2))
+                .await?;
+            assert_eq!(p1, 2);
+            // Retry of same block_id reuses part 2.
+            assert_eq!(
+                store
+                    .allocate_gha_block_part(&session.session_id, "YmxvY2sx", Some(2))
+                    .await?,
+                2
+            );
+            store
+                .record_gha_block(&session.session_id, "YmxvY2sx", p1, "\"etag1\"", 10)
+                .await?;
+            assert_eq!(store.list_gha_blocks(&session.session_id).await?.len(), 1);
+            assert!(
+                store
+                    .mark_gha_session_uploaded(&session.session_id, &org, 10)
+                    .await?
+            );
+            let fin = store
+                .finalize_gha_session(&org, "main", "Linux-cargo-123", "v1sha", now)
+                .await?
+                .expect("finalized gha session");
+            assert_eq!(fin.entry_id, session.entry_id);
+            store
+                .put_object(PutObjectInput {
+                    org_id: org.clone(),
+                    scope: "main".to_owned(),
+                    protocol: "gha".to_owned(),
+                    cache_key: "v1sha/Linux-cargo-123".to_owned(),
+                    blob_key: gha_blob,
+                    size_bytes: 10,
+                    artifact_tag: Some("v1sha".to_owned()),
+                    artifact_duration_ms: None,
+                    now,
+                    expires_at: Some(future),
+                })
+                .await?;
+            let prefixed = store
+                .find_object_by_prefix(&org, "main", "gha", "v1sha/Linux-cargo-", now)
+                .await?
+                .expect("prefix match");
+            assert_eq!(prefixed.cache_key, "v1sha/Linux-cargo-123");
 
             pool.close().await;
             Ok(())

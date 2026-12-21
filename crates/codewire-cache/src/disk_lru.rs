@@ -16,7 +16,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt as _;
 
 use crate::scope::sha256_hex;
-use crate::storage::{ObjectBody, ObjectMeta, ObjectStore, StorageError};
+use crate::storage::{CompletedPart, ObjectBody, ObjectMeta, ObjectStore, StorageError};
 
 /// Default maximum local NVMe cache budget when `CACHE_LOCAL_DIR` is enabled (200 GiB).
 pub const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024 * 1024;
@@ -347,6 +347,37 @@ impl ObjectStore for DiskLruObjectStore {
         let _ = tokio::fs::remove_file(self.object_path(&disk_id)).await;
         Ok(())
     }
+
+    async fn create_multipart_upload(&self, key: &str) -> Result<String, StorageError> {
+        self.backing.create_multipart_upload(key).await
+    }
+
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        body: Bytes,
+    ) -> Result<String, StorageError> {
+        self.backing
+            .upload_part(key, upload_id, part_number, body)
+            .await
+    }
+
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[CompletedPart],
+    ) -> Result<(), StorageError> {
+        self.backing
+            .complete_multipart_upload(key, upload_id, parts)
+            .await
+    }
+
+    async fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> Result<(), StorageError> {
+        self.backing.abort_multipart_upload(key, upload_id).await
+    }
 }
 
 #[cfg(test)]
@@ -388,6 +419,37 @@ mod tests {
         }
         async fn delete(&self, key: &str) -> Result<(), StorageError> {
             self.inner.delete(key).await
+        }
+        async fn create_multipart_upload(&self, key: &str) -> Result<String, StorageError> {
+            self.inner.create_multipart_upload(key).await
+        }
+        async fn upload_part(
+            &self,
+            key: &str,
+            upload_id: &str,
+            part_number: u32,
+            body: Bytes,
+        ) -> Result<String, StorageError> {
+            self.inner
+                .upload_part(key, upload_id, part_number, body)
+                .await
+        }
+        async fn complete_multipart_upload(
+            &self,
+            key: &str,
+            upload_id: &str,
+            parts: &[CompletedPart],
+        ) -> Result<(), StorageError> {
+            self.inner
+                .complete_multipart_upload(key, upload_id, parts)
+                .await
+        }
+        async fn abort_multipart_upload(
+            &self,
+            key: &str,
+            upload_id: &str,
+        ) -> Result<(), StorageError> {
+            self.inner.abort_multipart_upload(key, upload_id).await
         }
     }
 

@@ -71,7 +71,12 @@ impl FakePolicyStore {
                 ]),
                 read_scopes: vec!["main".to_owned()],
                 write_scope_template: Some("main".to_owned()),
-                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned(), "turbo".to_owned()],
+                allowed_protocols: vec![
+                    "webdav".to_owned(),
+                    "cas".to_owned(),
+                    "turbo".to_owned(),
+                    "gha".to_owned(),
+                ],
                 max_ttl_secs: 1800,
             },
             OidcRule {
@@ -86,7 +91,12 @@ impl FakePolicyStore {
                 ]),
                 read_scopes: vec!["main".to_owned()],
                 write_scope_template: Some("pr/${pr}".to_owned()),
-                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned(), "turbo".to_owned()],
+                allowed_protocols: vec![
+                    "webdav".to_owned(),
+                    "cas".to_owned(),
+                    "turbo".to_owned(),
+                    "gha".to_owned(),
+                ],
                 max_ttl_secs: 1800,
             },
             OidcRule {
@@ -103,7 +113,12 @@ impl FakePolicyStore {
                 ]),
                 read_scopes: vec!["main".to_owned()],
                 write_scope_template: Some("main".to_owned()),
-                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned(), "turbo".to_owned()],
+                allowed_protocols: vec![
+                    "webdav".to_owned(),
+                    "cas".to_owned(),
+                    "turbo".to_owned(),
+                    "gha".to_owned(),
+                ],
                 max_ttl_secs: 1800,
             },
             OidcRule {
@@ -120,7 +135,12 @@ impl FakePolicyStore {
                 ]),
                 read_scopes: vec!["main".to_owned()],
                 write_scope_template: Some("main".to_owned()),
-                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned(), "turbo".to_owned()],
+                allowed_protocols: vec![
+                    "webdav".to_owned(),
+                    "cas".to_owned(),
+                    "turbo".to_owned(),
+                    "gha".to_owned(),
+                ],
                 max_ttl_secs: 1800,
             },
         ];
@@ -1485,5 +1505,652 @@ async fn turbo_v8_enforces_team_id_slug_org_isolation_and_strict_validation() ->
         .oneshot(Request::builder().uri("/readyz").body(Body::empty())?)
         .await?;
     assert_eq!(ready_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn gha_v2_multipart_blockblob_roundtrip_prefix_restore_and_scope_isolation()
+-> anyhow::Result<()> {
+    let h = harness();
+    let exp = Utc::now().timestamp() + 300;
+    let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
+
+    let main_jwt = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": aud,
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (_, main_tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": main_jwt })).await?;
+    let main_bearer = format!("Bearer {}", main_tok["token"].as_str().expect("main token"));
+
+    // 1. CreateCacheEntry returns a server-signed upload URL.
+    let create_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry")
+                .header(header::AUTHORIZATION, &main_bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&json!({
+                    "key": "Linux-cargo-abc123",
+                    "version": "9f86d081884c7d65"
+                }))?))?,
+        )
+        .await?;
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let create_json: Value =
+        serde_json::from_slice(&create_resp.into_body().collect().await?.to_bytes())?;
+    assert_eq!(create_json["ok"], json!(true));
+    let signed_upload_url = create_json["signed_upload_url"]
+        .as_str()
+        .expect("signed_upload_url");
+    let upload_path = signed_upload_url
+        .strip_prefix(CACHE_ORIGIN)
+        .expect("upload url prefixed with cache_origin");
+
+    // 2. Upload two Azure BlockBlob chunks (including a retry of chunk 1).
+    let b1 = URL_SAFE_NO_PAD.encode("block-0001");
+    let b2 = URL_SAFE_NO_PAD.encode("block-0002");
+
+    let chunk1_first = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("{upload_path}&comp=block&blockid={b1}"))
+                .body(Body::from("stale-first-"))?,
+        )
+        .await?;
+    assert_eq!(chunk1_first.status(), StatusCode::CREATED);
+
+    let chunk1_retry = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("{upload_path}&comp=block&blockid={b1}"))
+                .body(Body::from("hello-gha-"))?,
+        )
+        .await?;
+    assert_eq!(chunk1_retry.status(), StatusCode::CREATED);
+
+    let chunk2 = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("{upload_path}&comp=block&blockid={b2}"))
+                .body(Body::from("multipart-world"))?,
+        )
+        .await?;
+    assert_eq!(chunk2.status(), StatusCode::CREATED);
+
+    // 3. Commit block list via comp=blocklist.
+    let blocklist_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+         <BlockList><Latest>{b1}</Latest><Latest>{b2}</Latest></BlockList>"
+    );
+    let commit_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("{upload_path}&comp=blocklist"))
+                .header(header::CONTENT_TYPE, "application/xml")
+                .body(Body::from(blocklist_xml))?,
+        )
+        .await?;
+    assert_eq!(commit_resp.status(), StatusCode::CREATED);
+
+    // 4. FinalizeCacheEntryUpload (Twirp int64 string encoding for size_bytes).
+    let fin_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload")
+                .header(header::AUTHORIZATION, &main_bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "key": "Linux-cargo-abc123",
+                        "version": "9f86d081884c7d65",
+                        "size_bytes": "25"
+                    }))?,
+                ))?,
+        )
+        .await?;
+    assert_eq!(fin_resp.status(), StatusCode::OK);
+    let fin_json: Value =
+        serde_json::from_slice(&fin_resp.into_body().collect().await?.to_bytes())?;
+    assert_eq!(fin_json["ok"], json!(true));
+    assert!(fin_json["entry_id"].as_str().is_some());
+
+    // 5. PR token misses exact key but hits main via restore_keys prefix!
+    let pr_jwt = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": aud,
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/pull/42/merge",
+            "event_name": "pull_request"
+        }),
+    );
+    let (_, pr_tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": pr_jwt })).await?;
+    let pr_bearer = format!("Bearer {}", pr_tok["token"].as_str().expect("pr token"));
+
+    let dl_lookup = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL")
+                .header(header::AUTHORIZATION, &pr_bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "key": "Linux-cargo-new-pr-key",
+                        "restore_keys": ["Linux-cargo-", "Linux-"],
+                        "version": "9f86d081884c7d65"
+                    }))?,
+                ))?,
+        )
+        .await?;
+    assert_eq!(dl_lookup.status(), StatusCode::OK);
+    let dl_json: Value =
+        serde_json::from_slice(&dl_lookup.into_body().collect().await?.to_bytes())?;
+    assert_eq!(dl_json["ok"], json!(true));
+    assert_eq!(dl_json["matched_key"], json!("Linux-cargo-abc123"));
+    let dl_path = dl_json["signed_download_url"]
+        .as_str()
+        .expect("signed_download_url")
+        .strip_prefix(CACHE_ORIGIN)
+        .expect("download url prefixed with cache_origin");
+
+    let dl_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(dl_path)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let bytes = dl_resp.into_body().collect().await?.to_bytes();
+    assert_eq!(&bytes[..], b"hello-gha-multipart-world");
+
+    // 6. Single-shot PUT (small blob without comp) on PR scope works independently of main.
+    let pr_create = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry")
+                .header(header::AUTHORIZATION, &pr_bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&json!({
+                    "key": "Linux-cargo-abc123",
+                    "version": "9f86d081884c7d65"
+                }))?))?,
+        )
+        .await?;
+    let pr_create_json: Value =
+        serde_json::from_slice(&pr_create.into_body().collect().await?.to_bytes())?;
+    let pr_upload_path = pr_create_json["signed_upload_url"]
+        .as_str()
+        .expect("pr upload url")
+        .strip_prefix(CACHE_ORIGIN)
+        .expect("origin prefix");
+    let single_put = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(pr_upload_path)
+                .body(Body::from("pr-small-blob"))?,
+        )
+        .await?;
+    assert_eq!(single_put.status(), StatusCode::CREATED);
+
+    let pr_fin = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload")
+                .header(header::AUTHORIZATION, &pr_bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "key": "Linux-cargo-abc123",
+                        "version": "9f86d081884c7d65",
+                        "size_bytes": 13
+                    }))?,
+                ))?,
+        )
+        .await?;
+    assert_eq!(pr_fin.status(), StatusCode::OK);
+
+    // Main still downloads its own untouched multipart blob.
+    let main_lookup = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL")
+                .header(header::AUTHORIZATION, &main_bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "key": "Linux-cargo-abc123",
+                        "version": "9f86d081884c7d65"
+                    }))?,
+                ))?,
+        )
+        .await?;
+    let main_dl_json: Value =
+        serde_json::from_slice(&main_lookup.into_body().collect().await?.to_bytes())?;
+    let main_dl_path = main_dl_json["signed_download_url"]
+        .as_str()
+        .expect("main dl url")
+        .strip_prefix(CACHE_ORIGIN)
+        .expect("origin prefix");
+    let main_bytes = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(main_dl_path)
+                .body(Body::empty())?,
+        )
+        .await?
+        .into_body()
+        .collect()
+        .await?
+        .to_bytes();
+    assert_eq!(&main_bytes[..], b"hello-gha-multipart-world");
+    Ok(())
+}
+
+#[tokio::test]
+async fn gha_v2_enforces_ro_scope_org_isolation_signed_url_purpose_and_validation()
+-> anyhow::Result<()> {
+    let h = harness();
+    let exp = Utc::now().timestamp() + 300;
+
+    let jwt_a = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": format!("{CACHE_ORIGIN}/orgs/{ORG_A}"),
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (_, tok_a) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": jwt_a })).await?;
+    let bearer_a = format!("Bearer {}", tok_a["token"].as_str().expect("tok_a"));
+
+    let (_, ro_tok) = exchange(
+        &h.app,
+        json!({ "org_id": ORG_A, "jwt": jwt_a, "write_scope": "" }),
+    )
+    .await?;
+    let ro_bearer = format!("Bearer {}", ro_tok["token"].as_str().expect("ro_tok"));
+
+    let jwt_b = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": format!("{CACHE_ORIGIN}/orgs/{ORG_B}"),
+            "exp": exp,
+            "repository": "other/repo",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (_, tok_b) = exchange(&h.app, json!({ "org_id": ORG_B, "jwt": jwt_b })).await?;
+    let bearer_b = format!("Bearer {}", tok_b["token"].as_str().expect("tok_b"));
+
+    // 1. RO token cannot create cache entries.
+    let ro_create = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry")
+                .header(header::AUTHORIZATION, &ro_bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(
+                    &json!({ "key": "k1", "version": "v1" }),
+                )?))?,
+        )
+        .await?;
+    assert_eq!(ro_create.status(), StatusCode::FORBIDDEN);
+
+    // 2. Invalid key (comma) and invalid version (slash) are refused with 400.
+    for payload in [
+        json!({ "key": "bad,comma", "version": "v1" }),
+        json!({ "key": "good-key", "version": "bad/slash" }),
+    ] {
+        let resp = h
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(
+                        "/v1/gha/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry",
+                    )
+                    .header(header::AUTHORIZATION, &bearer_a)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&payload)?))?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 3. Create entry for ORG_A, verify signed upload token cannot be replayed on
+    //    another session_id or on /v1/gha/blobs/download.
+    let create_a = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry")
+                .header(header::AUTHORIZATION, &bearer_a)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(
+                    &json!({ "key": "org-a-key", "version": "v1" }),
+                )?))?,
+        )
+        .await?;
+    let create_a_json: Value =
+        serde_json::from_slice(&create_a.into_body().collect().await?.to_bytes())?;
+    let upload_url = create_a_json["signed_upload_url"]
+        .as_str()
+        .expect("upload url");
+    let sig = upload_url.split("sig=").nth(1).expect("sig query");
+
+    let wrong_session = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/v1/gha/blobs/upload/other-session?sig={sig}"))
+                .body(Body::from("x"))?,
+        )
+        .await?;
+    assert_eq!(wrong_session.status(), StatusCode::FORBIDDEN);
+
+    let wrong_purpose = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/gha/blobs/download?sig={sig}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(wrong_purpose.status(), StatusCode::FORBIDDEN);
+
+    // Complete upload and finalize for ORG_A.
+    let upload_path = upload_url.strip_prefix(CACHE_ORIGIN).expect("origin");
+    assert_eq!(
+        h.app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(upload_path)
+                    .body(Body::from("org-a-data"))?,
+            )
+            .await?
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        h.app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload")
+                    .header(header::AUTHORIZATION, &bearer_a)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "key": "org-a-key",
+                            "version": "v1",
+                            "size_bytes": 10
+                        }))?,
+                    ))?,
+            )
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    // 4. ORG_B cannot discover ORG_A's entry.
+    let lookup_b = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL")
+                .header(header::AUTHORIZATION, &bearer_b)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "key": "org-a-key",
+                        "restore_keys": ["org-a-"],
+                        "version": "v1"
+                    }))?,
+                ))?,
+        )
+        .await?;
+    assert_eq!(lookup_b.status(), StatusCode::OK);
+    let lookup_b_json: Value =
+        serde_json::from_slice(&lookup_b.into_body().collect().await?.to_bytes())?;
+    assert_eq!(lookup_b_json["ok"], json!(false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn gha_v2_out_of_order_concurrent_blocks_assemble_in_blocklist_order_and_reject_duplicates()
+-> anyhow::Result<()> {
+    let h = harness();
+    let exp = Utc::now().timestamp() + 300;
+    let jwt = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": format!("{CACHE_ORIGIN}/orgs/{ORG_A}"),
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (_, tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": jwt })).await?;
+    let bearer = format!("Bearer {}", tok["token"].as_str().expect("token"));
+
+    let create_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&json!({
+                    "key": "Linux-concurrent-key",
+                    "version": "v2abc"
+                }))?))?,
+        )
+        .await?;
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let create_json: Value =
+        serde_json::from_slice(&create_resp.into_body().collect().await?.to_bytes())?;
+    let upload_path = create_json["signed_upload_url"]
+        .as_str()
+        .expect("signed_upload_url")
+        .strip_prefix(CACHE_ORIGIN)
+        .expect("origin prefix");
+
+    // Simulate @actions/cache concurrent upload where block 2 arrives BEFORE block 1.
+    let block_1 = URL_SAFE_NO_PAD.encode("a1b2c3-00000");
+    let block_2 = URL_SAFE_NO_PAD.encode("a1b2c3-00001");
+
+    let put_b2 = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("{upload_path}&comp=block&blockid={block_2}"))
+                .body(Body::from("|part-two"))?,
+        )
+        .await?;
+    assert_eq!(put_b2.status(), StatusCode::CREATED);
+
+    let put_b1 = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("{upload_path}&comp=block&blockid={block_1}"))
+                .body(Body::from("part-one"))?,
+        )
+        .await?;
+    assert_eq!(put_b1.status(), StatusCode::CREATED);
+
+    // Duplicate blockid in <BlockList> is rejected with 400 Bad Request.
+    let dup_xml =
+        format!("<BlockList><Latest>{block_1}</Latest><Latest>{block_1}</Latest></BlockList>");
+    let dup_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("{upload_path}&comp=blocklist"))
+                .body(Body::from(dup_xml))?,
+        )
+        .await?;
+    assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Committing [block_1, block_2] succeeds with strictly ascending S3 part numbers
+    // and assembles exact logical byte order "part-one|part-two".
+    let commit_xml =
+        format!("<BlockList><Latest>{block_1}</Latest><Latest>{block_2}</Latest></BlockList>");
+    let commit_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("{upload_path}&comp=blocklist"))
+                .body(Body::from(commit_xml))?,
+        )
+        .await?;
+    assert_eq!(commit_resp.status(), StatusCode::CREATED);
+
+    let fin_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&json!({
+                    "key": "Linux-concurrent-key",
+                    "version": "v2abc",
+                    "size_bytes": 17
+                }))?))?,
+        )
+        .await?;
+    assert_eq!(fin_resp.status(), StatusCode::OK);
+
+    let dl_lookup = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/gha/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&json!({
+                    "key": "Linux-concurrent-key",
+                    "version": "v2abc"
+                }))?))?,
+        )
+        .await?;
+    let dl_json: Value =
+        serde_json::from_slice(&dl_lookup.into_body().collect().await?.to_bytes())?;
+    let dl_path = dl_json["signed_download_url"]
+        .as_str()
+        .expect("signed_download_url")
+        .strip_prefix(CACHE_ORIGIN)
+        .expect("origin prefix");
+
+    let payload = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(dl_path)
+                .body(Body::empty())?,
+        )
+        .await?
+        .into_body()
+        .collect()
+        .await?
+        .to_bytes();
+    assert_eq!(&payload[..], b"part-one|part-two");
     Ok(())
 }

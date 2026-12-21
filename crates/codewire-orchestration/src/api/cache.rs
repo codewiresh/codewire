@@ -18,7 +18,7 @@ const DEFAULT_PROTECTED_RESERVE_PCT: i32 = 50;
 const DEFAULT_TTL_DAYS: i32 = 14;
 const DEFAULT_MAX_TTL_SECS: i32 = 1800;
 const PROTECTED_SCOPES: &[&str] = &["main", "release"];
-const ALLOWED_PROTOCOLS: &[&str] = &["webdav", "cas", "turbo"];
+const ALLOWED_PROTOCOLS: &[&str] = &["webdav", "cas", "turbo", "gha"];
 const REPO_PIN_CLAIMS: &[&str] = &[
     "repository",
     "repository_id",
@@ -528,6 +528,7 @@ mod tests {
             .insert("event_name".to_owned(), "pull_request".to_owned());
         pr.write_scope_template = Some("pr/${pr}".to_owned());
         pr.allowed_protocols.push("turbo".to_owned());
+        pr.allowed_protocols.push("gha".to_owned());
         assert!(validate_oidc_rule(&pr).is_ok());
     }
 

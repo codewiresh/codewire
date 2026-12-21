@@ -33,6 +33,23 @@ pub struct CacheTokenClaims {
     pub exp: i64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GhaUrlPurpose {
+    Upload,
+    Download,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GhaUrlClaims {
+    pub purpose: GhaUrlPurpose,
+    pub org_id: String,
+    pub session_id: Option<String>,
+    pub blob_key: Option<String>,
+    pub iat: i64,
+    pub exp: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TokenHeader {
     alg: String,
@@ -114,13 +131,21 @@ impl SigningKeyRing {
     }
 
     pub fn mint(&self, claims: &CacheTokenClaims) -> anyhow::Result<String> {
+        self.mint_typed("cw-cache+jwt", claims)
+    }
+
+    pub fn mint_gha_url(&self, claims: &GhaUrlClaims) -> anyhow::Result<String> {
+        self.mint_typed("cw-cache-gha-url+jwt", claims)
+    }
+
+    fn mint_typed<T: Serialize>(&self, typ: &str, claims: &T) -> anyhow::Result<String> {
         let secret = self
             .keys
             .get(&self.active_kid)
             .context("active signing key missing")?;
         let header = TokenHeader {
             alg: "HS256".to_owned(),
-            typ: "cw-cache+jwt".to_owned(),
+            typ: typ.to_owned(),
             kid: self.active_kid.clone(),
         };
         let h_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
@@ -133,6 +158,30 @@ impl SigningKeyRing {
     }
 
     pub fn verify(&self, token: &str, now: DateTime<Utc>) -> Result<CacheTokenClaims, TokenError> {
+        let claims: CacheTokenClaims = self.verify_typed("cw-cache+jwt", token)?;
+        if claims.exp <= now.timestamp() {
+            return Err(TokenError::Expired);
+        }
+        Ok(claims)
+    }
+
+    pub fn verify_gha_url(
+        &self,
+        token: &str,
+        now: DateTime<Utc>,
+    ) -> Result<GhaUrlClaims, TokenError> {
+        let claims: GhaUrlClaims = self.verify_typed("cw-cache-gha-url+jwt", token)?;
+        if claims.exp <= now.timestamp() {
+            return Err(TokenError::Expired);
+        }
+        Ok(claims)
+    }
+
+    fn verify_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        expected_typ: &str,
+        token: &str,
+    ) -> Result<T, TokenError> {
         let mut parts = token.split('.');
         let (Some(h_b64), Some(p_b64), Some(s_b64), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -144,7 +193,7 @@ impl SigningKeyRing {
             .map_err(|_| TokenError::Malformed)?;
         let header: TokenHeader =
             serde_json::from_slice(&header_bytes).map_err(|_| TokenError::Malformed)?;
-        if header.alg != "HS256" || header.typ != "cw-cache+jwt" {
+        if header.alg != "HS256" || header.typ != expected_typ {
             return Err(TokenError::UnsupportedHeader);
         }
         let secret = self.keys.get(&header.kid).ok_or(TokenError::UnknownKid)?;
@@ -165,13 +214,7 @@ impl SigningKeyRing {
         let payload_bytes = URL_SAFE_NO_PAD
             .decode(p_b64)
             .map_err(|_| TokenError::Malformed)?;
-        let claims: CacheTokenClaims =
-            serde_json::from_slice(&payload_bytes).map_err(|_| TokenError::Malformed)?;
-        let now_ts = now.timestamp();
-        if claims.exp <= now_ts {
-            return Err(TokenError::Expired);
-        }
-        Ok(claims)
+        serde_json::from_slice(&payload_bytes).map_err(|_| TokenError::Malformed)
     }
 }
 

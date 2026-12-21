@@ -8,7 +8,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chrono::{Duration, Utc};
@@ -66,6 +66,26 @@ pub fn build_router(state: Arc<CacheAppState>) -> Router {
         .route(
             "/v1/turbo/v8/artifacts/{hash}",
             any(crate::turbo::handle_turbo_artifact),
+        )
+        .route(
+            "/v1/gha/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry",
+            post(crate::gha::handle_create_cache_entry),
+        )
+        .route(
+            "/v1/gha/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload",
+            post(crate::gha::handle_finalize_cache_entry),
+        )
+        .route(
+            "/v1/gha/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL",
+            post(crate::gha::handle_get_cache_entry_download_url),
+        )
+        .route(
+            "/v1/gha/blobs/upload/{session_id}",
+            put(crate::gha::handle_gha_blob_upload),
+        )
+        .route(
+            "/v1/gha/blobs/download",
+            any(crate::gha::handle_gha_blob_download),
         )
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
@@ -277,7 +297,7 @@ pub(crate) async fn read_bounded_body(
     })
 }
 
-fn streamed_object_response(obj: ObjectBody) -> Response {
+pub(crate) fn streamed_object_response(obj: ObjectBody) -> Response {
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream");

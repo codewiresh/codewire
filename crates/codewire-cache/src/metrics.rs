@@ -34,6 +34,11 @@ pub struct CacheMetrics {
     pub turbo_put: AtomicU64,
     pub turbo_error: AtomicU64,
 
+    pub gha_hit: AtomicU64,
+    pub gha_miss: AtomicU64,
+    pub gha_put: AtomicU64,
+    pub gha_error: AtomicU64,
+
     pub blob_deletions_completed: AtomicU64,
     pub blob_deletions_failed: AtomicU64,
 
@@ -170,6 +175,26 @@ impl CacheMetrics {
             out,
             "codewire_cache_operations_total{{protocol=\"turbo\",outcome=\"error\"}} {}",
             load(&self.turbo_error)
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_operations_total{{protocol=\"gha\",outcome=\"hit\"}} {}",
+            load(&self.gha_hit)
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_operations_total{{protocol=\"gha\",outcome=\"miss\"}} {}",
+            load(&self.gha_miss)
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_operations_total{{protocol=\"gha\",outcome=\"put\"}} {}",
+            load(&self.gha_put)
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_operations_total{{protocol=\"gha\",outcome=\"error\"}} {}",
+            load(&self.gha_error)
         );
 
         let _ = writeln!(
