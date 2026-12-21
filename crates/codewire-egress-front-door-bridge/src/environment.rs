@@ -60,19 +60,27 @@ pub enum Ended {
     SessionsClosed,
 }
 
+type ActiveStreams = Arc<
+    std::sync::Mutex<std::collections::HashMap<u64, (String, tokio::sync::oneshot::Sender<()>)>>,
+>;
+
 /// One environment's front door. See the module documentation. Its leaves
 /// come from its own CA on a local VM, and from the credential service's
 /// signer on hosted ([`codewire_egress_front_door::SignedLeaves`], #4001).
 pub struct EnvironmentFrontDoor<L = EnvironmentCa> {
     /// The identity the egress broker stamps on each stream it hands over.
     handoff_identity: String,
-    intercepts: InterceptSet,
+    intercepts: Arc<std::sync::RwLock<InterceptSet>>,
     bridge: CredentialBridge,
     door: Arc<FrontDoor<CredentialRouteBackend, L>>,
     /// Places for streams waiting for the front door to be able to serve
     /// ([`ready`]), as many as its connections: a waiting stream holds no
     /// connection permit yet, so this bounds them instead.
     waiting: Arc<tokio::sync::Semaphore>,
+    /// Active served streams keyed by `stream_id`, carrying the host they were
+    /// admitted for and a oneshot cancel sender so a live intercept update can
+    /// close open connections to removed hosts immediately (#5798).
+    active_streams: ActiveStreams,
 }
 
 impl EnvironmentFrontDoor {
@@ -111,6 +119,171 @@ impl EnvironmentFrontDoor {
             ca,
             refusals,
         )
+    }
+
+    /// [`Self::start_reporting`], generating a CA whose X.509 `NameConstraints`
+    /// permit `permitted_hosts` and `permitted_suffixes` while initially signing
+    /// leaves only for `intercepts` so live profile switches can add or remove
+    /// provider hosts within the CA's permitted set (#5798).
+    pub fn start_reporting_for_live_switch<I, H, S, N>(
+        environment_id: Uuid,
+        environment_generation: u64,
+        permitted_hosts: I,
+        permitted_suffixes: S,
+        intercepts: InterceptSet,
+        refusals: Option<Arc<dyn RefusalSink>>,
+    ) -> Result<Self, StartError>
+    where
+        I: IntoIterator<Item = H>,
+        H: AsRef<str>,
+        S: IntoIterator<Item = N>,
+        N: AsRef<str>,
+    {
+        check_intercepts(&intercepts)?;
+        let mut names: Vec<&str> = intercepts
+            .bindings()
+            .iter()
+            .map(|binding| binding.hostname())
+            .collect();
+        names.dedup();
+        let suffixes = intercepts.suffixes().iter().map(|suffix| suffix.suffix());
+        let ca = EnvironmentCa::generate_with_permitted_and_active(
+            permitted_hosts,
+            permitted_suffixes,
+            names,
+            suffixes,
+        )?;
+        Self::build(
+            environment_id,
+            environment_generation,
+            intercepts,
+            ca,
+            refusals,
+        )
+    }
+
+    /// Replace the active intercepted hosts in place (#5798): updates the CA's
+    /// active leaf set (refusing any host outside the CA's `NameConstraints`),
+    /// swaps the route table, and closes open front-door connections to hosts
+    /// no longer in `next`.
+    pub fn replace_intercepts(&self, next: InterceptSet) -> Result<(), CaError> {
+        if next
+            .bindings()
+            .iter()
+            .any(|binding| binding.port() != INTERCEPT_PORT)
+            || next
+                .suffixes()
+                .iter()
+                .any(|suffix| suffix.port() != INTERCEPT_PORT)
+        {
+            return Err(CaError::InvalidBoundHosts);
+        }
+        let mut names: Vec<&str> = next
+            .bindings()
+            .iter()
+            .map(|binding| binding.hostname())
+            .collect();
+        names.dedup();
+        let suffixes: Vec<&str> = next
+            .suffixes()
+            .iter()
+            .map(|suffix| suffix.suffix())
+            .collect();
+        self.door.ca().replace_active(names, suffixes)?;
+        self.door
+            .backend()
+            .replace_routes(RouteTable::for_intercepts(&next).unwrap_or_else(RouteTable::unrouted));
+        {
+            let mut guard = self
+                .intercepts
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = next.clone();
+        }
+        let mut streams = self
+            .active_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed: Vec<u64> = streams
+            .iter()
+            .filter(|(_, (host, _))| !next.binds(host, INTERCEPT_PORT))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in removed {
+            if let Some((_, cancel)) = streams.remove(&id) {
+                let _ = cancel.send(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Serve like [`Self::serve`], also accepting live interception updates on
+    /// `intercept_updates` (#5798).
+    pub async fn serve_with_intercepts<S: SessionStream>(
+        self,
+        handoff: OwnedFd,
+        credentials: Option<S>,
+        mut later: tokio::sync::mpsc::Receiver<S>,
+        mut intercept_updates: tokio::sync::mpsc::Receiver<(
+            InterceptSet,
+            tokio::sync::oneshot::Sender<Result<(), CaError>>,
+        )>,
+    ) -> Ended {
+        let mut handoff = match HandoffSocket::new(handoff) {
+            Ok(handoff) => handoff,
+            Err(error) => return Ended::Handoff(error),
+        };
+        let mut streams = JoinSet::new();
+        let mut sessions = Sessions::default();
+        if let Some(credentials) = credentials {
+            sessions.attach(&self.bridge, credentials);
+        }
+        let ended = loop {
+            tokio::select! {
+                next = later.recv() => match next {
+                    Some(credentials) => sessions.attach(&self.bridge, credentials),
+                    None => break Ended::SessionsClosed,
+                },
+                Some((next_intercepts, reply)) = intercept_updates.recv() => {
+                    let _ = reply.send(self.replace_intercepts(next_intercepts));
+                }
+                Some(ended) = sessions.next_ended() => {
+                    let outcome = match ended {
+                        Ok(Ok(())) => "ended",
+                        Ok(Err(_)) => "failed",
+                        Err(error) if error.is_cancelled() => "replaced",
+                        Err(_) => "panicked",
+                    };
+                    tracing::info!(outcome, "credential session");
+                }
+                received = handoff.receive() => match received {
+                    Ok(Received::Stream(header, stream)) => {
+                        let acknowledged = tokio::time::timeout(
+                            ACKNOWLEDGEMENT_TIMEOUT,
+                            handoff.acknowledge(header.stream_id),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "hand-off acknowledgement timed out",
+                            ))
+                        });
+                        if let Err(error) = acknowledged {
+                            break Ended::Handoff(error);
+                        }
+                        self.admit(&mut streams, header, stream);
+                    }
+                    Ok(Received::Closed) => break Ended::HandoffClosed,
+                    Err(error) => break Ended::Handoff(error),
+                },
+                Some(_) = streams.join_next() => {}
+            }
+        };
+        self.door.close();
+        sessions.live.shutdown().await;
+        streams.shutdown().await;
+        ended
     }
 
     /// The CA certificate the guest trusts, in DER: all the supervisor gets.
@@ -184,12 +357,13 @@ impl<L: LeafSource> EnvironmentFrontDoor<L> {
         let door = FrontDoor::new(leaves, backend, FrontDoorConfig::default());
         Ok(Self {
             handoff_identity: environment_id.to_string(),
-            intercepts,
+            intercepts: Arc::new(std::sync::RwLock::new(intercepts)),
             bridge,
             door: Arc::new(door),
             waiting: Arc::new(tokio::sync::Semaphore::new(
                 codewire_egress_front_door::DEFAULT_MAX_CONNECTIONS,
             )),
+            active_streams: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
     }
 
@@ -299,20 +473,27 @@ impl<L: LeafSource> EnvironmentFrontDoor<L> {
             tracing::warn!(stream_id, outcome = "other_environment");
             return;
         }
-        if !self.intercepts.binds(&header.hostname, header.port) {
-            tracing::warn!(stream_id, outcome = "unbound_host");
-            return;
-        }
-        // The other bound names at the dialled address, of which the client
-        // may have asked for any (#3999); only this front door's own count.
-        let mut names = vec![header.hostname.clone()];
-        names.extend(
-            header
-                .aliases
-                .iter()
-                .filter(|alias| self.intercepts.binds(alias, header.port))
-                .cloned(),
-        );
+        let names = {
+            let intercepts = self
+                .intercepts
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !intercepts.binds(&header.hostname, header.port) {
+                tracing::warn!(stream_id, outcome = "unbound_host");
+                return;
+            }
+            // The other bound names at the dialled address, of which the client
+            // may have asked for any (#3999); only this front door's own count.
+            let mut names = vec![header.hostname.clone()];
+            names.extend(
+                header
+                    .aliases
+                    .iter()
+                    .filter(|alias| intercepts.binds(alias, header.port))
+                    .cloned(),
+            );
+            names
+        };
         let stream = match unix_stream(stream) {
             Ok(stream) => stream,
             Err(error) => {
@@ -325,31 +506,49 @@ impl<L: LeafSource> EnvironmentFrontDoor<L> {
         // A stream with no place to wait is accepted at once, and fails closed
         // as it would have before the front door could serve.
         let waiting = Arc::clone(&self.waiting).try_acquire_owned().ok();
+        let active_streams = Arc::clone(&self.active_streams);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        active_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(stream_id, (header.hostname.clone(), cancel_tx));
         streams.spawn(async move {
             let host = header.hostname;
             let destination = std::net::IpAddr::V4(header.destination_ip);
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            if let Some(place) = waiting {
-                ready(&door, &bridge).await;
-                drop(place);
-            }
-            match door.accept_to(stream, &names, Some(destination)).await {
-                Ok(Accepted::Served(_)) => {}
-                // No hand-back: the guest dialled a bound address, so another
-                // server name is refused, not passed. Dropping closes it.
-                Ok(Accepted::HandBack { reason, .. }) => {
-                    let outcome = match reason {
-                        HandBackReason::OtherServerName => "other_server_name",
-                        HandBackReason::NoServerName => "no_server_name",
-                        HandBackReason::NotClientHello => "not_client_hello",
-                    };
-                    tracing::info!(stream_id, host, outcome);
+            let served = async {
+                if let Some(place) = waiting {
+                    ready(&door, &bridge).await;
+                    drop(place);
                 }
-                Err(FrontDoorError::AtCapacity) => {
-                    tracing::warn!(stream_id, host, outcome = "at_capacity");
+                match door.accept_to(stream, &names, Some(destination)).await {
+                    Ok(Accepted::Served(_)) => {}
+                    // No hand-back: the guest dialled a bound address, so another
+                    // server name is refused, not passed. Dropping closes it.
+                    Ok(Accepted::HandBack { reason, .. }) => {
+                        let outcome = match reason {
+                            HandBackReason::OtherServerName => "other_server_name",
+                            HandBackReason::NoServerName => "no_server_name",
+                            HandBackReason::NotClientHello => "not_client_hello",
+                        };
+                        tracing::info!(stream_id, host, outcome);
+                    }
+                    Err(FrontDoorError::AtCapacity) => {
+                        tracing::warn!(stream_id, host, outcome = "at_capacity");
+                    }
+                    Err(error) => tracing::debug!(stream_id, host, %error),
                 }
-                Err(error) => tracing::debug!(stream_id, host, %error),
+            };
+            tokio::select! {
+                _ = cancel_rx => {
+                    tracing::info!(stream_id, host, outcome = "intercept_removed");
+                }
+                () = served => {}
             }
+            active_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&stream_id);
         });
     }
 }

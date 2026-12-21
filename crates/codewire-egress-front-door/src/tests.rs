@@ -874,6 +874,38 @@ fn a_long_subname_s_leaf_names_it_only_as_its_alternative_name() {
     assert_eq!(leaf.subject().iter_common_name().count(), 1);
 }
 
+#[test]
+fn replace_active_switches_signed_hosts_within_permitted_subtrees_and_evicts_removed_leaves() {
+    let ca = EnvironmentCa::generate_with_permitted_and_active(
+        [BOUND, SECOND],
+        Vec::<&str>::new(),
+        [BOUND],
+        Vec::<&str>::new(),
+    )
+    .unwrap();
+    assert!(ca.signs(BOUND));
+    assert!(!ca.signs(SECOND));
+    assert!(ca.leaf(BOUND).is_ok());
+    assert_eq!(ca.leaf(SECOND).unwrap_err(), CaError::UnboundHost);
+    assert_eq!(ca.cached_leaves(), 1);
+
+    // Switching active host to SECOND evicts BOUND's leaf and refuses BOUND.
+    ca.replace_active([SECOND], Vec::<&str>::new()).unwrap();
+    assert!(!ca.signs(BOUND));
+    assert!(ca.signs(SECOND));
+    assert_eq!(ca.cached_leaves(), 0);
+    assert_eq!(ca.leaf(BOUND).unwrap_err(), CaError::UnboundHost);
+    assert!(ca.leaf(SECOND).is_ok());
+    assert_eq!(ca.cached_leaves(), 1);
+
+    // A host outside the CA's NameConstraints is refused without disturbing active hosts.
+    assert_eq!(
+        ca.replace_active([OTHER], Vec::<&str>::new()).unwrap_err(),
+        CaError::UnboundHost
+    );
+    assert!(ca.signs(SECOND));
+}
+
 #[tokio::test]
 async fn a_named_accept_refuses_a_host_the_source_does_not_sign_for() {
     let (door, backend) = door();

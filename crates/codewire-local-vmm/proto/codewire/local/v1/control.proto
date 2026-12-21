@@ -634,6 +634,9 @@ service EnvironmentRunnerService {
   // at once (#2537). Replies after the broker acknowledges it, when every
   // flow the policy refuses has ended.
   rpc ReplaceNetworkPolicy(ReplaceNetworkPolicyRequest) returns (ReplaceNetworkPolicyResponse);
+  // Replaces the running generation's active front-door and egress-broker
+  // interception hosts in place for a live credential profile switch (#5798).
+  rpc ReplaceInterception(ReplaceInterceptionRequest) returns (ReplaceInterceptionResponse);
   // Stops the exact owned VMM and releases its device handles. The runner
   // never removes environment storage; only the supervisor may tombstone it.
   rpc PrepareRetireRunner(PrepareRetireRunnerRequest) returns (PrepareRetireRunnerResponse);
@@ -1779,6 +1782,13 @@ message ReplaceNetworkPolicyResponse {
   // The digest the broker acknowledged.
   bytes enforced_digest = 1;
 }
+message ReplaceInterceptionRequest {
+  string environment_id = 1;
+  uint64 generation = 2;
+  // Canonical encoded `ManagedCredentialClients` for the new profile (#5798).
+  string managed_credential_clients = 3;
+}
+message ReplaceInterceptionResponse {}
 message PrepareRetireRunnerRequest {}
 message PrepareRetireRunnerResponse {}
 message ShutdownRunnerRequest {

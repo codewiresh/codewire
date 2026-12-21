@@ -183,14 +183,24 @@ struct SourceTransition {
     target: SourceSelection,
     was_running: bool,
     allow_restart: bool,
+    /// When true, applies a local credential profile switch in place on the
+    /// running boot (front door, egress broker, and credential broker) without
+    /// stopping or restarting the VM (#5798).
+    #[serde(default)]
+    live_profile_switch: bool,
 }
 
 impl SourceTransition {
     fn validate(&self) -> Result<(), SupervisorError> {
+        let generation_ok = if self.live_profile_switch {
+            self.expected_generation == self.target_generation && self.was_running
+        } else {
+            self.expected_generation.checked_add(1) == Some(self.target_generation)
+        };
         if !valid_environment_name(&self.name)
             || self.expected_generation == 0
-            || self.expected_generation.checked_add(1) != Some(self.target_generation)
-            || (self.was_running && !self.allow_restart)
+            || !generation_ok
+            || (self.was_running && !self.allow_restart && !self.live_profile_switch)
         {
             return Err(SupervisorError::InvalidRequest);
         }
@@ -200,6 +210,15 @@ impl SourceTransition {
         // Expected metadata may describe an unavailable selection being
         // explicitly cleared; it must not prevent that repair operation.
         platform::requires_platform_authority(&target)?;
+        if self.live_profile_switch
+            && (expected.secrets != target.secrets
+                || self.expected.platform_source_authority != self.target.platform_source_authority
+                || self.expected.profile.is_none()
+                || self.target.profile.is_none()
+                || self.expected.profile == self.target.profile)
+        {
+            return Err(SupervisorError::InvalidRequest);
+        }
         expected.secrets = Default::default();
         expected.credentials = None;
         target.secrets = Default::default();
@@ -214,17 +233,34 @@ impl SourceTransition {
         request: &v1::UpdateEnvironmentSourcesRequest,
         environment: &EnvironmentRecord,
     ) -> Result<Self, SupervisorError> {
+        let expected = SourceSelection::from_environment(environment)?;
+        let target = SourceSelection::from_request(request)?;
+        let was_running = environment.state == StoredEnvironmentState::Running;
+        let live_profile_switch = was_running
+            && !request.allow_restart
+            && environment.runner.is_some()
+            && expected.local_binding(environment.id)?.is_some()
+            && target.local_binding(environment.id)?.is_some()
+            && expected.profile != target.profile
+            && expected.platform_source_authority == target.platform_source_authority
+            && expected.validate()?.secrets == target.validate()?.secrets;
+        let target_generation = if live_profile_switch {
+            request.expected_generation
+        } else {
+            request
+                .expected_generation
+                .checked_add(1)
+                .ok_or(SupervisorError::InvalidRequest)?
+        };
         let result = Self {
             name: request.name.clone(),
             expected_generation: request.expected_generation,
-            target_generation: request
-                .expected_generation
-                .checked_add(1)
-                .ok_or(SupervisorError::InvalidRequest)?,
-            expected: SourceSelection::from_environment(environment)?,
-            target: SourceSelection::from_request(request)?,
-            was_running: environment.state == StoredEnvironmentState::Running,
+            target_generation,
+            expected,
+            target,
+            was_running,
             allow_restart: request.allow_restart,
+            live_profile_switch,
         };
         result.validate()?;
         if !matches!(
@@ -632,19 +668,25 @@ impl Supervisor {
             transition.require_current(&self.environment(&transition.name)?, &operation)?;
             match effect {
                 LifecycleEffect::StopVm => {
-                    self.reconcile_active_environment_before_protected_effect(&transition.name)
-                        .await?;
-                    self.ensure_vm_stopped(&transition.name).await?;
+                    if !transition.live_profile_switch {
+                        self.reconcile_active_environment_before_protected_effect(&transition.name)
+                            .await?;
+                        self.ensure_vm_stopped(&transition.name).await?;
+                    }
                     operation = self.core().checkpoint_operation(&operation)?;
                 }
                 LifecycleEffect::RecordStopped => {
-                    operation = self.commit_operation(&operation, |next| {
-                        next.environments
-                            .get_mut(&transition.name)
-                            .ok_or(SupervisorError::InvalidState)?
-                            .state = StoredEnvironmentState::Stopped;
-                        Ok(())
-                    })?;
+                    if transition.live_profile_switch {
+                        operation = self.core().checkpoint_operation(&operation)?;
+                    } else {
+                        operation = self.commit_operation(&operation, |next| {
+                            next.environments
+                                .get_mut(&transition.name)
+                                .ok_or(SupervisorError::InvalidState)?
+                                .state = StoredEnvironmentState::Stopped;
+                            Ok(())
+                        })?;
+                    }
                 }
                 LifecycleEffect::ApplySourceAccessBinding => {
                     let expected = transition.expected.local_binding(environment_id)?;
@@ -680,39 +722,48 @@ impl Supervisor {
                             .ok_or(SupervisorError::InvalidState)?;
                         transition.target.write_to(environment)?;
                         environment.generation = transition.target_generation;
-                        environment.state = StoredEnvironmentState::Stopped;
+                        if !transition.live_profile_switch {
+                            environment.state = StoredEnvironmentState::Stopped;
+                        }
                         Ok(())
                     })?;
                 }
                 LifecycleEffect::RequireEnvironmentAccess => {
-                    if transition.was_running {
+                    if transition.live_profile_switch {
+                        self.apply_live_profile_switch(&transition.name).await?;
+                    } else if transition.was_running {
                         self.require_environment_access(&transition.name).await?;
                     }
                     operation = self.core().checkpoint_operation(&operation)?;
                 }
                 LifecycleEffect::RecordStarting => {
-                    operation = self.commit_operation(&operation, |next| {
-                        if transition.was_running {
-                            let environment = next
-                                .environments
-                                .get_mut(&transition.name)
-                                .ok_or(SupervisorError::InvalidState)?;
-                            if !matches!(
-                                environment.state,
-                                StoredEnvironmentState::Stopped | StoredEnvironmentState::Starting
-                            ) {
-                                return Err(SupervisorError::InvalidState);
+                    if transition.live_profile_switch {
+                        operation = self.core().checkpoint_operation(&operation)?;
+                    } else {
+                        operation = self.commit_operation(&operation, |next| {
+                            if transition.was_running {
+                                let environment = next
+                                    .environments
+                                    .get_mut(&transition.name)
+                                    .ok_or(SupervisorError::InvalidState)?;
+                                if !matches!(
+                                    environment.state,
+                                    StoredEnvironmentState::Stopped
+                                        | StoredEnvironmentState::Starting
+                                ) {
+                                    return Err(SupervisorError::InvalidState);
+                                }
+                                environment.state = StoredEnvironmentState::Starting;
+                                if let Some(runner) = environment.runner.as_mut() {
+                                    runner.error_code = None;
+                                }
                             }
-                            environment.state = StoredEnvironmentState::Starting;
-                            if let Some(runner) = environment.runner.as_mut() {
-                                runner.error_code = None;
-                            }
-                        }
-                        Ok(())
-                    })?;
+                            Ok(())
+                        })?;
+                    }
                 }
                 LifecycleEffect::EnsureRunner => {
-                    if transition.was_running {
+                    if transition.was_running && !transition.live_profile_switch {
                         validate_environment_workload_secret_delivery(
                             &self.environment(&transition.name)?,
                             false,
@@ -728,7 +779,7 @@ impl Supervisor {
                     operation = self.core().checkpoint_operation(&operation)?;
                 }
                 LifecycleEffect::StartVm => {
-                    if transition.was_running {
+                    if transition.was_running && !transition.live_profile_switch {
                         self.ensure_vm_started(
                             &transition.name,
                             transition.target_generation,
@@ -768,6 +819,26 @@ impl Supervisor {
             }
         }
         Ok(operation)
+    }
+
+    /// Update the running VM's front door, egress broker, and local credential
+    /// broker in place for a live local profile switch (#5798).
+    async fn apply_live_profile_switch(&self, name: &str) -> Result<(), SupervisorError> {
+        let environment = self.environment(name)?;
+        let clients = self
+            .managed_credential_clients_for_boot(&environment, environment.generation)
+            .await?;
+        let artifact_generation = artifact_generation_for_boot(&environment, false)?.to_owned();
+        let mut runner = self
+            .runner_client_for_artifact(name, &artifact_generation)
+            .await?;
+        runner
+            .replace_interception(environment.id, environment.generation, clients)
+            .await
+            .map_err(|_| SupervisorError::InvalidRunnerResponse)?;
+        let broker_request = self.core().credential_broker_ensure_request(name)?;
+        ensure_credential_broker(broker_request).await?;
+        Ok(())
     }
 }
 

@@ -600,6 +600,11 @@ pub(crate) async fn serve_control_io<Rd, Wr, R, C, K>(
                 // Every flow whose outcome the new bindings change ends.
                 Ok(ControlFrame::ReplaceIntercepts(intercepts)) => {
                     broker.replace_intercepts(intercepts).await;
+                    let ack = crate::broker_control::encode_intercepts_ack();
+                    let mut writer = writer.lock().await;
+                    if writer.write_all(&ack).await.is_err() || writer.flush().await.is_err() {
+                        break;
+                    }
                 }
                 // A new revision applies at once, and every flow it refuses
                 // ends before the runner hears it is enforced (#2537). Any

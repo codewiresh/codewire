@@ -41,6 +41,7 @@ pub use refusals::{
 const POLICY_FRAME_MAGIC: [u8; 4] = *b"CWPR";
 const POLICY_ACK_MAGIC: [u8; 4] = *b"CWPA";
 const INTERCEPT_FRAME_MAGIC: [u8; 4] = *b"CWIR";
+const INTERCEPT_ACK_MAGIC: [u8; 4] = *b"CWIA";
 const FRAME_VERSION: u8 = 1;
 /// Version 2 adds the suffixes after the exact bindings (#3999).
 const INTERCEPT_FRAME_VERSION: u8 = 2;
@@ -242,11 +243,23 @@ pub fn encode_policy_ack(digest: PolicyDigest) -> Vec<u8> {
     frame
 }
 
+/// An acknowledgement that the egress broker replaced its interception set
+/// and ended every flow whose outcome changed (#5798).
+pub fn encode_intercepts_ack() -> [u8; 5] {
+    [
+        INTERCEPT_ACK_MAGIC[0],
+        INTERCEPT_ACK_MAGIC[1],
+        INTERCEPT_ACK_MAGIC[2],
+        INTERCEPT_ACK_MAGIC[3],
+        FRAME_VERSION,
+    ]
+}
+
 /// An acknowledgement alone, for a channel that carries nothing else.
 pub async fn read_policy_ack<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<PolicyDigest> {
     match read_broker_frame(reader).await? {
         BrokerFrame::PolicyAck(digest) => Ok(digest),
-        BrokerFrame::Refusals(_) | BrokerFrame::RefusalFlushAck => {
+        BrokerFrame::Refusals(_) | BrokerFrame::RefusalFlushAck | BrokerFrame::InterceptsAck => {
             Err(invalid("broker sent a frame other than an acknowledgement"))
         }
     }
@@ -258,6 +271,7 @@ pub enum BrokerFrame {
     PolicyAck(PolicyDigest),
     Refusals(codewire_egress_broker::refusals::RefusalBatch),
     RefusalFlushAck,
+    InterceptsAck,
 }
 
 pub async fn read_broker_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<BrokerFrame> {
@@ -272,6 +286,12 @@ pub async fn read_broker_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Resu
         return refusals::read_refusal_flush_ack_after_magic(reader)
             .await
             .map(|()| BrokerFrame::RefusalFlushAck);
+    }
+    if magic == INTERCEPT_ACK_MAGIC {
+        if reader.read_u8().await? != FRAME_VERSION {
+            return Err(invalid("intercept ack has an unknown version"));
+        }
+        return Ok(BrokerFrame::InterceptsAck);
     }
     let mut frame = [0_u8; 1 + DIGEST_LEN];
     reader.read_exact(&mut frame).await?;
@@ -291,9 +311,16 @@ pub struct PolicyReplacementRequest {
     pub reply: oneshot::Sender<PolicyDigest>,
 }
 
+/// One interception set replacement for the runner's control task to deliver (#5798).
+pub struct InterceptReplacementRequest {
+    pub intercepts: InterceptSet,
+    pub reply: oneshot::Sender<()>,
+}
+
 /// One acknowledged control request from the runner to its egress broker.
 pub enum RunnerControlRequest {
     ReplacePolicy(PolicyReplacementRequest),
+    ReplaceIntercepts(InterceptReplacementRequest),
     /// Flush every pending refusal report from the broker; answered once the
     /// runner has read and filed them all.
     FlushRefusals(oneshot::Sender<()>),
@@ -302,6 +329,7 @@ pub enum RunnerControlRequest {
 #[derive(Default)]
 struct PendingAcks {
     policy: Option<oneshot::Sender<PolicyDigest>>,
+    intercepts: Option<oneshot::Sender<()>>,
     flush: Option<oneshot::Sender<()>>,
 }
 
@@ -358,6 +386,17 @@ async fn read_from_broker<R: AsyncRead + Unpin>(
                 // The writer may have timed out before this arrived.
                 let _ = waiter.send(());
             }
+            BrokerFrame::InterceptsAck => {
+                let waiter = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .intercepts
+                    .take()
+                    .ok_or_else(|| {
+                        invalid("broker acknowledged an intercept replacement nobody asked for")
+                    })?;
+                let _ = waiter.send(());
+            }
         }
     }
 }
@@ -401,6 +440,27 @@ async fn write_to_broker<W: AsyncWrite + Unpin>(
                         }
                         // The caller may have stopped waiting before the broker answered.
                         let _ = request.reply.send(enforced);
+                    }
+                    RunnerControlRequest::ReplaceIntercepts(request) => {
+                        let (ack_tx, ack_rx) = oneshot::channel();
+                        pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .intercepts = Some(ack_tx);
+                        control
+                            .write_all(&encode_intercept_frame(&request.intercepts)?)
+                            .await?;
+                        control.flush().await?;
+                        tokio::time::timeout(ack_timeout, ack_rx)
+                            .await
+                            .map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "intercept replacement acknowledgement timed out",
+                                )
+                            })?
+                            .map_err(|_| invalid("broker control channel closed"))?;
+                        let _ = request.reply.send(());
                     }
                     RunnerControlRequest::FlushRefusals(reply) => {
                         let (ack_tx, ack_rx) = oneshot::channel();

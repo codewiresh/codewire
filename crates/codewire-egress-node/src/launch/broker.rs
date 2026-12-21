@@ -312,6 +312,12 @@ async fn read_from_broker<R: AsyncRead + Unpin>(
                 tracing::warn!("an egress broker acknowledged a refusal flush nobody asked for");
                 return;
             }
+            Ok(BrokerFrame::InterceptsAck) => {
+                tracing::warn!(
+                    "an egress broker acknowledged an intercept replacement nobody asked for"
+                );
+                return;
+            }
             Err(_) => return,
         }
     }

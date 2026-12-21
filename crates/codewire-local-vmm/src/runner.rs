@@ -122,7 +122,7 @@ mod oci_pull;
 pub use oci_pull::{OciPullError, OciPullRequest};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod image_builder;
-mod intercept;
+pub(crate) mod intercept;
 mod mesh_processes;
 use mesh_processes::{spawn_mesh_enrollment_process, spawn_mesh_transport_process};
 

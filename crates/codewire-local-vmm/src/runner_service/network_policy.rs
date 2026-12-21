@@ -47,6 +47,24 @@ impl RunnerClient {
             .map_err(|_| Status::internal("runner returned a malformed policy digest"))?;
         Ok(codewire_egress_policy::PolicyDigest::from_bytes(digest))
     }
+
+    /// Replace the running generation's active front-door and egress-broker
+    /// interception hosts for `clients` (#5798).
+    pub async fn replace_interception(
+        &mut self,
+        environment_id: Uuid,
+        generation: u64,
+        clients: codewire_access::ManagedCredentialClients,
+    ) -> Result<(), Status> {
+        self.inner
+            .replace_interception(v1::ReplaceInterceptionRequest {
+                environment_id: environment_id.to_string(),
+                generation,
+                managed_credential_clients: clients.encode().to_owned(),
+            })
+            .await?;
+        Ok(())
+    }
 }
 
 impl RunnerRpc {
@@ -86,5 +104,36 @@ impl RunnerRpc {
         Ok(v1::ReplaceNetworkPolicyResponse {
             enforced_digest: enforced.as_bytes().to_vec(),
         })
+    }
+
+    pub(super) async fn replace_live_interception(
+        &self,
+        request: v1::ReplaceInterceptionRequest,
+    ) -> Result<v1::ReplaceInterceptionResponse, Status> {
+        let environment_id = parse_environment_id(&request.environment_id)?;
+        let clients =
+            codewire_access::ManagedCredentialClients::decode(&request.managed_credential_clients)
+                .map_err(|_| Status::invalid_argument("invalid managed credential clients"))?;
+        let mut state = self.state.lock().await;
+        state.retirement.require_active()?;
+        state.require_adopted(environment_id)?;
+        state
+            .observe_exit()
+            .await
+            .map_err(|_| Status::internal("observe VMM state failed"))?;
+        if state.generation != request.generation || state.state != v1::EnvironmentState::Running {
+            return Err(Status::failed_precondition(
+                "interception is replaced only on the running generation",
+            ));
+        }
+        let running = state.running.as_mut().ok_or_else(|| {
+            Status::failed_precondition("interception is replaced only on the running generation")
+        })?;
+        let intercepts = crate::runner::intercept::boot_intercepts(true, clients);
+        running
+            .replace_interception(intercepts)
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        Ok(v1::ReplaceInterceptionResponse {})
     }
 }

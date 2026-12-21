@@ -1500,6 +1500,15 @@ impl EnvironmentRunnerService for RunnerRpc {
             .map(Response::new)
     }
 
+    async fn replace_interception(
+        &self,
+        request: Request<v1::ReplaceInterceptionRequest>,
+    ) -> Result<Response<v1::ReplaceInterceptionResponse>, Status> {
+        self.replace_live_interception(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
     async fn get_egress_refusals(
         &self,
         request: Request<v1::GetEgressRefusalsRequest>,

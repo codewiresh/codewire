@@ -321,6 +321,10 @@ impl<B: Backend, L: LeafSource> FrontDoor<B, L> {
         &self.leaves
     }
 
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
     /// Serve one connection the broker attributed to `bound_host`. Resolves
     /// when the connection ends, or at once with the stream when it is not
     /// TLS for `bound_host`.

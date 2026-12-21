@@ -449,6 +449,12 @@ impl EnvironmentRunnerService for AccessTestRunner {
     ) -> Result<Response<v1::ReplaceNetworkPolicyResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    async fn replace_interception(
+        &self,
+        _: Request<v1::ReplaceInterceptionRequest>,
+    ) -> Result<Response<v1::ReplaceInterceptionResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn prepare_retire_runner(
         &self,
         _: Request<v1::PrepareRetireRunnerRequest>,

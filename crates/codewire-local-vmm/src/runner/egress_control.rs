@@ -84,6 +84,43 @@ impl RunningVm {
         Ok(enforced)
     }
 
+    /// Replace this generation's active interception bindings in place (#5798):
+    /// updates the running front door first (closing open connections to removed
+    /// hosts and preparing leaves/routes for added hosts), then updates the
+    /// egress broker so removed hosts stop being handed off and added hosts are
+    /// intercepted from the next connection.
+    pub async fn replace_interception(
+        &mut self,
+        intercepts: codewire_egress_policy::intercept::InterceptSet,
+    ) -> Result<(), RunnerError> {
+        let front_door = self
+            .front_door
+            .as_ref()
+            .ok_or(RunnerError::EgressPolicyControl)?;
+        front_door.replace_intercepts(intercepts.clone()).await?;
+        let control = self
+            .network_worker
+            .as_ref()
+            .and_then(|worker| worker.broker.as_ref())
+            .and_then(|broker| broker.policy_control.clone())
+            .ok_or(RunnerError::EgressPolicyControl)?;
+        let (reply, acknowledged) = tokio::sync::oneshot::channel();
+        control
+            .send(RunnerControlRequest::ReplaceIntercepts(
+                crate::broker_control::InterceptReplacementRequest {
+                    intercepts: intercepts.clone(),
+                    reply,
+                },
+            ))
+            .await
+            .map_err(|_| RunnerError::EgressPolicyControl)?;
+        acknowledged
+            .await
+            .map_err(|_| RunnerError::EgressPolicyControl)?;
+        self.request.intercepts = intercepts;
+        Ok(())
+    }
+
     /// This run's refusal log, while its egress broker runs.
     pub(crate) fn egress_refusals(&self) -> Option<&Arc<RunnerRefusalLog>> {
         self.network_worker

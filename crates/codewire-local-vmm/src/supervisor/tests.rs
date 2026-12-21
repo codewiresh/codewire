@@ -1050,6 +1050,13 @@ impl crate::control::v1::environment_runner_service_server::EnvironmentRunnerSer
         self.unexpected_use()
     }
 
+    async fn replace_interception(
+        &self,
+        _request: Request<v1::ReplaceInterceptionRequest>,
+    ) -> Result<Response<v1::ReplaceInterceptionResponse>, Status> {
+        self.unexpected_use()
+    }
+
     async fn prepare_retire_runner(
         &self,
         _request: Request<v1::PrepareRetireRunnerRequest>,

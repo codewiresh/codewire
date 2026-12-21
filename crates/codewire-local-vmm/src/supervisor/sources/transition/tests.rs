@@ -1097,3 +1097,96 @@ async fn failed_source_effect_records_and_logs_its_own_cause_without_secret_valu
         }
     }
 }
+
+#[test]
+fn live_profile_switch_preserves_generation_without_allow_restart_and_rejects_secret_drift() {
+    const PROFILE_B: &str = "22222222-2222-4222-8222-222222222222";
+    let mut env = project_environment();
+    env.state = StoredEnvironmentState::Running;
+    env.runner = Some(RunnerRecord {
+        cw_runtime_catalog_generation: None,
+        process: ProcessIdentity {
+            pid: 4242,
+            boot_id: "boot".to_owned(),
+            start_time_ticks: 100,
+            executable: PathBuf::from("/proc/self/exe"),
+            executable_file: crate::host::path::FileIdentity {
+                device: 1,
+                inode: 2,
+                size: 3,
+                uid: 4,
+                mode: 0o100500,
+                links: 1,
+                pin: Default::default(),
+            },
+            executable_sha256: "f".repeat(64),
+        },
+        socket: SocketIdentity {
+            device: 1,
+            inode: 2,
+            uid: 4,
+            mode: 0o140600,
+            pin: Default::default(),
+        },
+        artifact_generation: "artifact-1".into(),
+        error_code: None,
+    });
+    let mut project: ProjectSpec =
+        serde_json::from_slice(env.project_spec_json.as_deref().unwrap()).unwrap();
+    project.credentials = Some(codewire_project::CredentialBinding {
+        profile: format!("local:id:{PROFILE_ID}"),
+    });
+    let json = project.canonical_json().unwrap();
+    env.project_spec_sha256 = Some(format!("{:x}", Sha256::digest(&json)));
+    env.project_spec_json = Some(json);
+    env.access_profile = Some("user/profile-a".parse().unwrap());
+    env.access_binding = Some(EnvironmentAccessBinding {
+        environment_id: access_environment_id(env.id).unwrap(),
+        profile_id: AccessProfileId::parse(PROFILE_ID).unwrap(),
+        profile_revision: 1,
+    });
+
+    // Switch local Profile A -> local Profile B with allow_restart = false.
+    let mut req = target_request(&env);
+    edit_target(&mut req, |p| {
+        p.secrets = project.secrets.clone();
+        p.credentials = Some(codewire_project::CredentialBinding {
+            profile: format!("local:id:{PROFILE_B}"),
+        });
+    });
+    req.access_profile_id = PROFILE_B.into();
+    req.access_profile_revision = 1;
+    req.access_profile_reference = "user/profile-b".into();
+    req.allow_restart = false;
+
+    let live = SourceTransition::new(&req, &env).unwrap();
+    assert!(live.live_profile_switch);
+    assert_eq!(live.target_generation, live.expected_generation);
+
+    // Changing secrets at the same time with allow_restart = false is refused.
+    let mut with_secret_change = req.clone();
+    edit_target(&mut with_secret_change, |p| {
+        p.secrets.user = Some(StoragePlacement::Local);
+    });
+    assert!(SourceTransition::new(&with_secret_change, &env).is_err());
+
+    // Clearing the profile with allow_restart = false is refused.
+    let mut clear_profile = req.clone();
+    edit_target(&mut clear_profile, |p| {
+        p.credentials = None;
+    });
+    clear_profile.access_profile_id.clear();
+    clear_profile.access_profile_revision = 0;
+    clear_profile.access_profile_reference.clear();
+    assert!(SourceTransition::new(&clear_profile, &env).is_err());
+
+    // Explicit allow_restart = true preserves the managed restart path.
+    let mut restart_req = req;
+    restart_req.allow_restart = true;
+    let restarting = SourceTransition::new(&restart_req, &env).unwrap();
+    assert!(!restarting.live_profile_switch);
+    assert_eq!(
+        restarting.target_generation,
+        restarting.expected_generation + 1
+    );
+}

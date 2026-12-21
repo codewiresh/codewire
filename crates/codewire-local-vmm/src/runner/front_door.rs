@@ -174,11 +174,17 @@ impl FrontDoorProcess {
 /// socket its credential broker pairs through, bound with it, so the socket
 /// exists before the generation's access names it. The egress broker's
 /// hand-off end follows once that broker is up.
+type InterceptUpdate = (
+    InterceptSet,
+    tokio::sync::oneshot::Sender<Result<(), RunnerError>>,
+);
+
 pub(crate) struct RunningFrontDoor {
     stopped: StopRecord,
     watch: FrontDoorWatch,
     socket: std::path::PathBuf,
     handoff: Option<tokio::sync::oneshot::Sender<HandedOff>>,
+    intercepts: tokio::sync::mpsc::Sender<InterceptUpdate>,
     _pairing: FrontDoorPairing,
     secrets: BootSecrets,
 }
@@ -214,7 +220,7 @@ impl RunningFrontDoor {
     ) -> Result<Self, RunnerError> {
         let control = process.control.take().ok_or(FrontDoorFailure::Sockets)?;
         let stopped = StopRecord::default();
-        let (handoff, pairing) = FrontDoorPairing::listen(
+        let (handoff, intercepts, pairing) = FrontDoorPairing::listen(
             socket,
             control,
             zeroize::Zeroizing::new(secrets.pairing().to_vec()),
@@ -226,6 +232,7 @@ impl RunningFrontDoor {
             stopped,
             socket: socket.to_owned(),
             handoff: Some(handoff),
+            intercepts,
             _pairing: pairing,
             secrets,
         })
@@ -249,6 +256,21 @@ impl RunningFrontDoor {
     /// The socket the credential broker pairs through.
     pub(crate) fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// Replace the front door's active interception bindings in place (#5798).
+    pub(crate) async fn replace_intercepts(
+        &self,
+        intercepts: InterceptSet,
+    ) -> Result<(), RunnerError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.intercepts
+            .send((intercepts, reply_tx))
+            .await
+            .map_err(|_| RunnerError::FrontDoor(FrontDoorFailure::Sockets))?;
+        reply_rx
+            .await
+            .map_err(|_| RunnerError::FrontDoor(FrontDoorFailure::Sockets))?
     }
 
     /// Give the pairing the egress broker's hand-off end, once, and where
@@ -587,11 +609,19 @@ impl FrontDoorPairing {
         capability: zeroize::Zeroizing<Vec<u8>>,
         log: Option<std::sync::Arc<DiagnosticLog>>,
         stopped: StopRecord,
-    ) -> Result<(tokio::sync::oneshot::Sender<HandedOff>, Self), RunnerError> {
+    ) -> Result<
+        (
+            tokio::sync::oneshot::Sender<HandedOff>,
+            tokio::sync::mpsc::Sender<InterceptUpdate>,
+            Self,
+        ),
+        RunnerError,
+    > {
         let (mut listener, identity) =
             crate::uds::bind_owner_only_listener(socket).map_err(|_| FrontDoorFailure::Sockets)?;
         let socket = socket.to_owned();
         let (handoff_sender, handoff_receiver) = tokio::sync::oneshot::channel::<HandedOff>();
+        let (intercept_tx, mut intercept_rx) = tokio::sync::mpsc::channel::<InterceptUpdate>(4);
         let task = tokio::spawn(async move {
             // A runner that drops the sender has failed the boot.
             let handed_off = tokio::select! {
@@ -618,6 +648,20 @@ impl FrontDoorPairing {
                 // one.
                 let stream = tokio::select! {
                     (stream, _) = axum::serve::Listener::accept(&mut listener) => stream,
+                    Some((next_intercepts, reply)) = intercept_rx.recv(), if pairings > 0 => {
+                        let outcome = match encode_intercept_frame(&next_intercepts) {
+                            Ok(frame) => {
+                                if control.send(&frame, &[]).await.is_err() {
+                                    Err(RunnerError::FrontDoor(FrontDoorFailure::Sockets))
+                                } else {
+                                    wait_intercepts_ack(&mut control, &mut reports).await
+                                }
+                            }
+                            Err(_) => Err(RunnerError::FrontDoor(FrontDoorFailure::Sockets)),
+                        };
+                        let _ = reply.send(outcome);
+                        continue;
+                    }
                     // Between pairings the front door says only that a
                     // pairing it was slow to check serves after all, that it
                     // has failed, or what it refused.
@@ -723,7 +767,28 @@ impl FrontDoorPairing {
             // and the next boot replaces it.
             let _ = crate::uds::remove_bound_socket(&socket, &identity);
         });
-        Ok((handoff_sender, Self { task }))
+        Ok((handoff_sender, intercept_tx, Self { task }))
+    }
+}
+
+async fn wait_intercepts_ack(
+    control: &mut ControlChannel,
+    reports: &mut Option<FrontDoorReports>,
+) -> Result<(), RunnerError> {
+    let deadline = tokio::time::Instant::now() + FRONT_DOOR_READY_TIMEOUT;
+    loop {
+        let (message, _) =
+            tokio::time::timeout_at(deadline, control.receive(MAX_SERVING_MESSAGE, 0))
+                .await
+                .map_err(|_| RunnerError::FrontDoor(FrontDoorFailure::StartTimeout))?
+                .map_err(|_| RunnerError::FrontDoor(FrontDoorFailure::Sockets))?;
+        if reports::taken(reports, &message) {
+            continue;
+        }
+        if message == crate::front_door::FRONT_DOOR_INTERCEPTS_ACK_MESSAGE {
+            return Ok(());
+        }
+        return Err(RunnerError::FrontDoor(FrontDoorFailure::Sockets));
     }
 }
 

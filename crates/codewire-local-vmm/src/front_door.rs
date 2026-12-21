@@ -75,6 +75,10 @@ pub const FRONT_DOOR_READY_MESSAGE: &[u8] = b"CWFD1 ready\n";
 pub const FRONT_DOOR_SOCKETS_MESSAGE: &[u8] = b"CWFD1 sockets\n";
 /// A later credential broker's session, for its renewal.
 pub const FRONT_DOOR_CREDENTIALS_MESSAGE: &[u8] = b"CWFD1 credentials\n";
+/// Acknowledgement for a live interception set replacement (#5798).
+pub const FRONT_DOOR_INTERCEPTS_ACK_MESSAGE: &[u8] = b"CWFD1 intercepts\n";
+/// Refusal for a live interception set replacement outside the CA's permitted subtrees (#5798).
+pub const FRONT_DOOR_INTERCEPTS_ERR_MESSAGE: &[u8] = b"CWFD1 intercepts_err\n";
 /// The front door's word that it checked a pairing's sockets and serves
 /// them: this prefix, the pairing's number in decimal, and a line feed.
 pub const FRONT_DOOR_SERVING_PREFIX: &[u8] = b"CWFD1 serving ";
@@ -238,9 +242,12 @@ async fn start_and_serve(
     let intercepts = receive_bindings(control).await?;
     confine().map_err(|_| FrontDoorProcessError::Confinement)?;
     let reported = refusals::FrontDoorRefusals::new();
-    let door = EnvironmentFrontDoor::start_reporting(
+    let (permitted_hosts, permitted_suffixes) = permitted_ca_hosts(&intercepts);
+    let door = EnvironmentFrontDoor::start_reporting_for_live_switch(
         environment_id,
         generation,
+        permitted_hosts,
+        permitted_suffixes,
         intercepts,
         Some(reported.clone()),
     )
@@ -257,7 +264,8 @@ async fn start_and_serve(
         .await
         .map_err(|_| FrontDoorProcessError::Control)?;
     let (successors, later) = tokio::sync::mpsc::channel(1);
-    let serve = door.serve(handoff, Some(credentials), later);
+    let (intercept_updates_tx, intercept_updates_rx) = tokio::sync::mpsc::channel(1);
+    let serve = door.serve_with_intercepts(handoff, Some(credentials), later, intercept_updates_rx);
     tokio::pin!(serve);
     let (words, mut reports) = tokio::sync::mpsc::channel(1);
     // It ends once the control channel can't take a word.
@@ -277,13 +285,26 @@ async fn start_and_serve(
         loop {
             tokio::select! {
                 received = control.receive(MAX_CONTROL_MESSAGE, 1) => {
-                    match receive_credentials(control, received, &mut pairing).await {
-                        Some(Some(credentials)) => {
+                    match receive_control_update(control, received, &mut pairing).await {
+                        Some(ControlUpdate::Credentials(credentials)) => {
                             if successors.send(credentials).await.is_err() {
                                 break;
                             }
                         }
-                        Some(None) => {}
+                        Some(ControlUpdate::ReplaceIntercepts(next)) => {
+                            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                            if intercept_updates_tx.send((next, reply_tx)).await.is_err() {
+                                break;
+                            }
+                            let ack = match reply_rx.await {
+                                Ok(Ok(())) => FRONT_DOOR_INTERCEPTS_ACK_MESSAGE,
+                                _ => FRONT_DOOR_INTERCEPTS_ERR_MESSAGE,
+                            };
+                            if control.send(ack, &[]).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(ControlUpdate::Dropped) => {}
                         None => break,
                     }
                 }
@@ -301,6 +322,73 @@ async fn start_and_serve(
     };
     reporter.abort();
     Err(FrontDoorProcessError::Ended(ended))
+}
+
+/// Hosts and suffixes permitted in the boot CA's X.509 `NameConstraints`:
+/// starts with the boot's initial bindings (preserving any host-bound secrets)
+/// and adds every built-in provider host and routed suffix up to
+/// `MAX_BOUND_HOSTS` so live profile switches can add provider hosts without
+/// restarting the VM (#5798).
+fn permitted_ca_hosts(intercepts: &InterceptSet) -> (Vec<String>, Vec<String>) {
+    let mut hosts: Vec<String> = Vec::new();
+    let mut push_host = |host: &str| {
+        if hosts.len() < codewire_egress_front_door::MAX_BOUND_HOSTS
+            && !hosts.iter().any(|existing| existing == host)
+        {
+            hosts.push(host.to_owned());
+        }
+    };
+    for binding in intercepts.bindings() {
+        push_host(binding.hostname());
+    }
+    for host in codewire_egress_front_door_bridge::RouteTable::bindable_hosts() {
+        push_host(&host);
+    }
+    for suffix in codewire_access::ROUTED_SUFFIXES {
+        push_host(suffix);
+    }
+    let mut suffixes: Vec<String> = Vec::new();
+    let mut push_suffix = |suffix: &str| {
+        if hosts.iter().any(|host| host == suffix)
+            && !suffixes.iter().any(|existing| existing == suffix)
+        {
+            suffixes.push(suffix.to_owned());
+        }
+    };
+    for suffix in intercepts.suffixes() {
+        push_suffix(suffix.suffix());
+    }
+    for suffix in codewire_access::ROUTED_SUFFIXES {
+        push_suffix(suffix);
+    }
+    (hosts, suffixes)
+}
+
+enum ControlUpdate {
+    Credentials(tokio::net::UnixStream),
+    ReplaceIntercepts(InterceptSet),
+    Dropped,
+}
+
+async fn receive_control_update(
+    control: &mut ControlChannel,
+    received: std::io::Result<(Vec<u8>, Vec<OwnedFd>)>,
+    pairing: &mut u64,
+) -> Option<ControlUpdate> {
+    let (message, descriptors) = received.ok()?;
+    if descriptors.is_empty() {
+        if let Ok(ControlFrame::ReplaceIntercepts(intercepts)) =
+            read_control_frame(&mut message.as_slice()).await
+        {
+            return Some(ControlUpdate::ReplaceIntercepts(intercepts));
+        }
+        return None;
+    }
+    match receive_credentials(control, Ok((message, descriptors)), pairing).await {
+        Some(Some(credentials)) => Some(ControlUpdate::Credentials(credentials)),
+        Some(None) => Some(ControlUpdate::Dropped),
+        None => None,
+    }
 }
 
 /// A later credential broker's admitted session from the frame `received`:

@@ -2300,6 +2300,12 @@ mod tests {
         ) -> Result<Response<v1::ReplaceNetworkPolicyResponse>, Status> {
             self.forbidden()
         }
+        async fn replace_interception(
+            &self,
+            _: Request<v1::ReplaceInterceptionRequest>,
+        ) -> Result<Response<v1::ReplaceInterceptionResponse>, Status> {
+            self.forbidden()
+        }
         async fn prepare_retire_runner(
             &self,
             _: Request<v1::PrepareRetireRunnerRequest>,

@@ -375,6 +375,13 @@ impl EnvironmentRunnerService for VirtualRunnerRpc {
         Err(Status::unimplemented("virtual proxy runner"))
     }
 
+    async fn replace_interception(
+        &self,
+        _request: Request<runner_v1::ReplaceInterceptionRequest>,
+    ) -> Result<Response<runner_v1::ReplaceInterceptionResponse>, Status> {
+        Err(Status::unimplemented("virtual proxy runner"))
+    }
+
     async fn prepare_retire_runner(
         &self,
         _request: Request<runner_v1::PrepareRetireRunnerRequest>,

@@ -499,7 +499,7 @@ impl RouteTable {
 /// Hands front door requests to the credential bridge by a [`RouteTable`],
 /// each naming the bound host it was intercepted for.
 pub struct CredentialRouteBackend {
-    routes: RouteTable,
+    routes: std::sync::RwLock<RouteTable>,
     bridge: CredentialBridge,
     refusals: Option<Arc<dyn RefusalSink>>,
     unrouted: unrouted::UnroutedLog,
@@ -508,11 +508,20 @@ pub struct CredentialRouteBackend {
 impl CredentialRouteBackend {
     pub fn new(routes: RouteTable, bridge: CredentialBridge) -> Self {
         Self {
-            routes,
+            routes: std::sync::RwLock::new(routes),
             bridge,
             refusals: None,
             unrouted: unrouted::UnroutedLog::default(),
         }
+    }
+
+    /// Replace the active route table in place (#5798).
+    pub fn replace_routes(&self, routes: RouteTable) {
+        let mut guard = self
+            .routes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = routes;
     }
 
     /// Report every refusal this back end answers to `sink` (#5058).
@@ -525,13 +534,20 @@ impl CredentialRouteBackend {
     /// `response`, reported to the sink when it is a refusal on `host`.
     fn noted(&self, host: &str, response: Response<Body>) -> Response<Body> {
         if let Some(code) = refusals::refusal_of(&response) {
-            refusals::note(self.refusals.as_ref(), &self.routes, host, code);
+            let routes = self
+                .routes
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            refusals::note(self.refusals.as_ref(), &routes, host, code);
         }
         response
     }
 
-    pub fn routes(&self) -> &RouteTable {
-        &self.routes
+    pub fn routes(&self) -> RouteTable {
+        self.routes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// [`Backend::respond`] for any request body. The body is not read here:
@@ -568,24 +584,27 @@ impl CredentialRouteBackend {
     /// id, or the refusal to answer with instead. Requests and WebSocket upgrades take the same
     /// route.
     fn routed<B>(&self, host: &str, request: Request<B>) -> Result<Request<B>, Refusal> {
-        let uri = self
+        let routes = self
             .routes
-            .rewrite(host, request.uri())
-            .inspect_err(|refusal| {
-                if *refusal == Refusal::RouteLost {
-                    self.unrouted.refused(host, std::time::Instant::now());
-                } else {
-                    tracing::debug!(
-                        host,
-                        outcome = "no_credential_route",
-                        status = refusal.status()
-                    );
-                }
-            })?;
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let uri = routes.rewrite(host, request.uri()).inspect_err(|refusal| {
+            if *refusal == Refusal::RouteLost {
+                self.unrouted.refused(host, std::time::Instant::now());
+            } else {
+                tracing::debug!(
+                    host,
+                    outcome = "no_credential_route",
+                    status = refusal.status()
+                );
+            }
+        })?;
+        let bound_secret = routes.serves_bound_secret(host);
+        drop(routes);
         let (mut parts, body) = request.into_parts();
         parts.uri = uri;
         parts.headers = forwarded_headers(std::mem::take(&mut parts.headers));
-        if self.routes.serves_bound_secret(host) {
+        if bound_secret {
             parts.extensions.insert(BoundSecretRoute);
         }
         Ok(Request::from_parts(parts, body))

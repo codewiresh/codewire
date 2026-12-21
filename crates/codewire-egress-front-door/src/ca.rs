@@ -55,14 +55,21 @@ pub enum CaError {
     NotYetValid,
 }
 
+struct ActiveHosts {
+    hosts: Vec<String>,
+    suffixes: Vec<String>,
+}
+
 /// An environment's own CA. Its certificate may sign only for the bound
 /// hosts: a critical name constraint permits exactly those DNS subtrees and
-/// excludes every IP address. It mints leaves for each bound host, and for
-/// any exact name strictly under a bound suffix, which is one of the bound
-/// hosts. Its key is generated here, never leaves memory and is never printed.
+/// excludes every IP address. It mints leaves for each currently active host,
+/// and for any exact name strictly under an active suffix, which is one of the
+/// permitted hosts. Its key is generated here, never leaves memory and is never
+/// printed.
 pub struct EnvironmentCa {
     hosts: Vec<String>,
     suffixes: Vec<String>,
+    active: Mutex<ActiveHosts>,
     certificate: Certificate,
     key: SecretKey,
     not_after: OffsetDateTime,
@@ -116,16 +123,39 @@ impl EnvironmentCa {
         N: AsRef<str>,
     {
         let hosts = canonical_hosts(bound_hosts)?;
-        let mut bound_suffixes: Vec<String> = Vec::new();
-        for suffix in suffixes {
-            let suffix = suffix.as_ref();
-            if !hosts.iter().any(|host| host == suffix) {
-                return Err(CaError::InvalidSuffix);
-            }
-            if !bound_suffixes.iter().any(|bound| bound == suffix) {
-                bound_suffixes.push(suffix.to_owned());
-            }
-        }
+        let bound_suffixes = canonical_suffixes(&hosts, suffixes)?;
+        Self::generate_with_permitted_and_active(
+            hosts.clone(),
+            bound_suffixes.clone(),
+            hosts,
+            bound_suffixes,
+        )
+    }
+
+    /// Generate a CA whose X.509 `NameConstraints` permit `permitted_hosts`
+    /// (and `permitted_suffixes`), while initially signing leaves only for
+    /// `active_hosts` (and `active_suffixes`). Every active host must be in
+    /// `permitted_hosts` and every active suffix in `permitted_suffixes` and
+    /// `active_hosts` (#5798).
+    pub fn generate_with_permitted_and_active<I, H, S, N, AI, AH, AS, AN>(
+        permitted_hosts: I,
+        permitted_suffixes: S,
+        active_hosts: AI,
+        active_suffixes: AS,
+    ) -> Result<Self, CaError>
+    where
+        I: IntoIterator<Item = H>,
+        H: AsRef<str>,
+        S: IntoIterator<Item = N>,
+        N: AsRef<str>,
+        AI: IntoIterator<Item = AH>,
+        AH: AsRef<str>,
+        AS: IntoIterator<Item = AN>,
+        AN: AsRef<str>,
+    {
+        let hosts = canonical_hosts(permitted_hosts)?;
+        let bound_suffixes = canonical_suffixes(&hosts, permitted_suffixes)?;
+        let active = validate_active(&hosts, &bound_suffixes, active_hosts, active_suffixes)?;
         let now = OffsetDateTime::now_utc();
         let not_after = now + CA_VALIDITY;
         let key = SecretKey(
@@ -156,11 +186,34 @@ impl EnvironmentCa {
         Ok(Self {
             hosts,
             suffixes: bound_suffixes,
+            active: Mutex::new(active),
             certificate,
             key,
             not_after,
             leaves: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Replace the set of hosts and suffixes this CA currently signs leaves
+    /// for (#5798). Every host must be within the CA's immutable permitted
+    /// subtrees, and cached leaves for removed hosts are evicted immediately.
+    pub fn replace_active<I, H, S, N>(
+        &self,
+        active_hosts: I,
+        active_suffixes: S,
+    ) -> Result<(), CaError>
+    where
+        I: IntoIterator<Item = H>,
+        H: AsRef<str>,
+        S: IntoIterator<Item = N>,
+        N: AsRef<str>,
+    {
+        let next = validate_active(&self.hosts, &self.suffixes, active_hosts, active_suffixes)?;
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        *active = next;
+        let mut leaves = self.leaves.lock().unwrap_or_else(PoisonError::into_inner);
+        leaves.retain(|name, _| active_matches(&active, name).is_some());
+        Ok(())
     }
 
     /// The hosts this CA signs for.
@@ -178,26 +231,12 @@ impl EnvironmentCa {
         self.signed_name(host).is_some()
     }
 
-    /// The canonical name this CA signs `host` as: a bound host, or `host`
-    /// itself when it is already canonical and strictly under a bound suffix.
+    /// The canonical name this CA signs `host` as: an active bound host, or
+    /// `host` itself when it is already canonical and strictly under an active
+    /// bound suffix.
     fn signed_name(&self, host: &str) -> Option<String> {
-        if let Some(bound) = self
-            .hosts
-            .iter()
-            .find(|bound| bound.eq_ignore_ascii_case(host))
-        {
-            return Some(bound.clone());
-        }
-        let canonical = matches!(
-            CheckDestination::parse(host),
-            Ok(CheckDestination::Name(name)) if name == host
-        );
-        let under = |suffix: &String| {
-            host.strip_suffix(suffix.as_str())
-                .and_then(|label| label.strip_suffix('.'))
-                .is_some_and(|label| !label.is_empty())
-        };
-        (canonical && self.suffixes.iter().any(under)).then(|| host.to_owned())
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        active_matches(&active, host)
     }
 
     /// The CA certificate, DER, for the environment's trust store.
@@ -323,4 +362,81 @@ where
         return Err(CaError::InvalidBoundHosts);
     }
     Ok(canonical)
+}
+
+fn canonical_suffixes<S, N>(hosts: &[String], suffixes: S) -> Result<Vec<String>, CaError>
+where
+    S: IntoIterator<Item = N>,
+    N: AsRef<str>,
+{
+    let mut bound_suffixes: Vec<String> = Vec::new();
+    for suffix in suffixes {
+        let suffix = suffix.as_ref();
+        if !hosts.iter().any(|host| host == suffix) {
+            return Err(CaError::InvalidSuffix);
+        }
+        if !bound_suffixes.iter().any(|bound| bound == suffix) {
+            bound_suffixes.push(suffix.to_owned());
+        }
+    }
+    Ok(bound_suffixes)
+}
+
+fn validate_active<AI, AH, AS, AN>(
+    permitted_hosts: &[String],
+    permitted_suffixes: &[String],
+    active_hosts: AI,
+    active_suffixes: AS,
+) -> Result<ActiveHosts, CaError>
+where
+    AI: IntoIterator<Item = AH>,
+    AH: AsRef<str>,
+    AS: IntoIterator<Item = AN>,
+    AN: AsRef<str>,
+{
+    let mut hosts: Vec<String> = Vec::new();
+    for host in active_hosts {
+        let host = host.as_ref();
+        if !permitted_hosts.iter().any(|permitted| permitted == host) {
+            return Err(CaError::UnboundHost);
+        }
+        if !hosts.iter().any(|existing| existing == host) {
+            hosts.push(host.to_owned());
+        }
+    }
+    let mut suffixes: Vec<String> = Vec::new();
+    for suffix in active_suffixes {
+        let suffix = suffix.as_ref();
+        if !permitted_suffixes
+            .iter()
+            .any(|permitted| permitted == suffix)
+            || !hosts.iter().any(|host| host == suffix)
+        {
+            return Err(CaError::InvalidSuffix);
+        }
+        if !suffixes.iter().any(|existing| existing == suffix) {
+            suffixes.push(suffix.to_owned());
+        }
+    }
+    Ok(ActiveHosts { hosts, suffixes })
+}
+
+fn active_matches(active: &ActiveHosts, host: &str) -> Option<String> {
+    if let Some(bound) = active
+        .hosts
+        .iter()
+        .find(|bound| bound.eq_ignore_ascii_case(host))
+    {
+        return Some(bound.clone());
+    }
+    let canonical = matches!(
+        CheckDestination::parse(host),
+        Ok(CheckDestination::Name(name)) if name == host
+    );
+    let under = |suffix: &String| {
+        host.strip_suffix(suffix.as_str())
+            .and_then(|label| label.strip_suffix('.'))
+            .is_some_and(|label| !label.is_empty())
+    };
+    (canonical && active.suffixes.iter().any(under)).then(|| host.to_owned())
 }

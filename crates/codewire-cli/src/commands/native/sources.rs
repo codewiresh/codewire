@@ -1109,6 +1109,8 @@ pub(super) fn update_request(
     );
     let project_spec_sha256 = format!("{:x}", Sha256::digest(&project_spec_json));
     let changed = sources_changed(environment, &current, target, profile, platform);
+    let live_switch =
+        changed && is_live_local_profile_switch(environment, &current, target, profile, platform);
     Ok(v1::UpdateEnvironmentSourcesRequest {
         name: environment.name.clone(),
         request_id: Uuid::new_v4().to_string(),
@@ -1122,10 +1124,42 @@ pub(super) fn update_request(
         access_profile_id: profile.map(|p| p.id.clone()).unwrap_or_default(),
         access_profile_revision: profile.map(|p| p.revision).unwrap_or_default(),
         access_profile_reference: profile.map(|p| p.reference.clone()).unwrap_or_default(),
-        allow_restart: changed && environment.state == v1::EnvironmentState::Running as i32,
+        allow_restart: changed
+            && environment.state == v1::EnvironmentState::Running as i32
+            && !live_switch,
         expected_platform_source_authority: environment.platform_source_authority.clone(),
         platform_source_authority: platform.cloned(),
     })
+}
+
+/// Whether `cw --local update` can apply a local profile change live on the
+/// running VM without restarting (#5798).
+fn is_live_local_profile_switch(
+    environment: &v1::Environment,
+    current: &ProjectSpec,
+    target: &ProjectSpec,
+    profile: Option<&ResolvedProfile>,
+    platform: Option<&v1::PlatformSourceAuthority>,
+) -> bool {
+    let running = environment.state == v1::EnvironmentState::Running as i32;
+    let intercepted = environment
+        .interception
+        .as_ref()
+        .is_some_and(|i| i.state == v1::InterceptionState::Intercepted as i32);
+    let both_local_profiles = current
+        .credentials
+        .as_ref()
+        .is_some_and(|c| c.profile.starts_with("local:"))
+        && target
+            .credentials
+            .as_ref()
+            .is_some_and(|c| c.profile.starts_with("local:"))
+        && profile_from_environment(environment).as_ref() != profile;
+    running
+        && intercepted
+        && both_local_profiles
+        && current.secrets == target.secrets
+        && environment.platform_source_authority.as_ref() == platform
 }
 
 /// The preview's rows for `spec`, with the selected project's name and optional
@@ -1278,6 +1312,13 @@ pub(super) fn reviewed_update(
         profile,
         platform,
     );
+    let update_effect = if request.allow_restart {
+        UpdateEffect::Restart
+    } else if environment.state == v1::EnvironmentState::Running as i32 {
+        UpdateEffect::Live
+    } else {
+        UpdateEffect::NextStart
+    };
     eprint!(
         "{}",
         source_preview::update_preview(
@@ -1285,19 +1326,11 @@ pub(super) fn reviewed_update(
             VmLocation::Local,
             &now,
             &then,
-            effect(request.allow_restart),
+            update_effect,
         )
     );
     source_preview::confirm(args.yes, args.output)?;
     Ok(Some(request))
-}
-
-fn effect(restarts: bool) -> UpdateEffect {
-    if restarts {
-        UpdateEffect::Restart
-    } else {
-        UpdateEffect::NextStart
-    }
 }
 
 /// After a source update: the environment in JSON, or the one result line.
@@ -1309,7 +1342,14 @@ pub(super) fn print_update_result(
     match output {
         OutputFormat::Json => super::print_native_environment(updated, output),
         OutputFormat::Text => {
-            source_preview::print_result(&updated.name, VmLocation::Local, effect(restarts));
+            let effect = if restarts {
+                UpdateEffect::Restart
+            } else if updated.state == v1::EnvironmentState::Running as i32 {
+                UpdateEffect::Live
+            } else {
+                UpdateEffect::NextStart
+            };
+            source_preview::print_result(&updated.name, VmLocation::Local, effect);
             Ok(())
         }
     }
