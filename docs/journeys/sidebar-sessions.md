@@ -23,6 +23,7 @@ Updated 2026-12-08. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb
 | `sidebar-sessions-osc-7577-daemon` | not yet observed | observed 2026-12-07 (`94aa53e8b8`) | not yet observed |
 | `sidebar-sessions-osc-7577-cli` | not yet observed | observed 2026-12-06 (`434fbf03fb`) | not yet observed |
 | `sidebar-sessions-rex-rail` | not yet observed | observed 2026-12-17 (host Rex walk; see below) | not yet observed |
+| `sidebar-sessions-herdr-bridge` | not yet observed | not yet observed | not yet observed |
 
 ## `sidebar-sessions-desktop`: Desktop sidebar sessions, pill chrome, tabs and alignment
 
@@ -180,3 +181,22 @@ Updated 2026-12-08. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb
   - **Outside Rex refusal:** `REX_BLOCK="" REX_SESSION="" cw ui --rail` exited `1` with `x \`cw ui --rail\` runs inside a Rex split pane. Outside Rex, use \`cw ui --view sidebar\`; inside Rex, run \`cw setup rex\` to add Codewire: Toggle Sidebar.`.
   - **Live Rex split pane (`rex split --split=left --ratio=25 -- cw --local ui --rail` in scratch session `cw-rail-walk-8026`):** `rex block call program_status` reported `id: "codewire/rail"`, `state: "idle"`, `app: "cw"`, `title: "Codewire"`; `rex capture` rendered the `CODEWIRE ✓ 0 [n:+VM]` rail cleanly; sending `q` exited cleanly and closed the rail split pane; scratch session `cw-rail-walk-8026` deleted via `rex kill`.
   - **Unit tests:** `commands::sessions::rex_rail::tests` (5/5) and `commands::rex::tests` (6/6) verified sibling-block matching by OSC 7501 `codewire/session` title, credential-free `--view screen` attach argv, and rail navigation/attention jump. Not yet observed: live multi-VM sibling pane focus/open on Dev, Kind, and Production.
+
+## `sidebar-sessions-herdr-bridge`: Herdr protocol bridge (`HERDR_ENV=1` + pane enrichment)
+
+- **Entry points:** `cw attach <env> --session <id>` or `cw run --in <env>` invoked inside a Herdr pane (`HERDR_ENV=1`, `HERDR_PANE_ID` set) (#8026 Herdr Phase 1).
+- **States to exercise:**
+  - `HERDR_ENV=1` automatically enables OSC 7501 status bubbling without probing and keeps `cli.view = "auto"` in `screen` mode (no nested sidebar);
+  - `herdr pane report-metadata` publishes `$cw_env`, `$cw_placement` (`local`/`cloud`/`host`), and `$cw_session` tokens for the active pane, updates them on in-place session/VM switches, and clears them on clean detach;
+  - `herdr pane report-agent` mirrors live inner `program_status` (`idle`/`working`/`blocked`) and registers a credential-free `cw [--local|--cloud] attach <env> --session <id> --view screen` resume command;
+  - missing or failing `herdr` binary never blocks or fails the attachment (OSC 7501 stays active).
+- **Driving it:**
+  1. Inside a Herdr pane (`HERDR_ENV=1`, `HERDR_PANE_ID` set), run `cw attach <env> --session <id>` on a session that emits OSC 7501 `working` and `blocked` transitions.
+  2. Inspect pane metadata and agent state via `herdr pane list` / sidebar tokens and verify `$cw_env`, `$cw_placement`, `$cw_session`, live state, and credential-free resume argv.
+  3. Detach cleanly (`Ctrl-] d`) and verify `$cw_*` tokens are cleared.
+- **Proof:**
+  - Herdr reflects live inner agent `working`/`blocked`/`idle` states and `$cw_env`/`$cw_placement`/`$cw_session` tokens;
+  - resume argv carries only canonical identifiers and placement flags, never credentials;
+  - outside Herdr or when `herdr` is unavailable, attachment proceeds normally with zero errors.
+- **Gotchas:** never spawn `herdr` synchronously on the PTY read/write path; preserve `--seq` ordering across rapid status updates.
+- **Observed:** not yet observed on Dev, Kind, or Production.

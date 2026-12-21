@@ -29,14 +29,20 @@ fn program_status(state: ProgramStatusState, kind: &str, message: &str) -> Progr
 fn env_detection_recognizes_rex_ghostty_zellij_and_herdr() {
     assert!(env_supports_osc7501(&vars(&[("REX_BLOCK", "block:1")])));
     assert!(env_supports_osc7501(&vars(&[("REX_SESSION", "sess:1")])));
+    assert!(env_supports_osc7501(&vars(&[("HERDR_ENV", "1")])));
+    assert!(env_supports_osc7501(&vars(&[("HERDR_PANE_ID", "w1:p1")])));
+    assert!(env_supports_osc7501(&vars(&[("HERDR_SESSION", "s1")])));
     assert!(env_supports_osc7501(&vars(&[("TERM_PROGRAM", "rex")])));
     assert!(env_supports_osc7501(&vars(&[("TERM_PROGRAM", "Ghostty")])));
     assert!(env_supports_osc7501(&vars(&[("TERM_PROGRAM", "zellij")])));
     assert!(env_supports_osc7501(&vars(&[("TERM_PROGRAM", "Herdr")])));
     assert!(!env_supports_osc7501(&vars(&[("TERM_PROGRAM", "xterm")])));
+    assert!(!env_supports_osc7501(&vars(&[("HERDR_ENV", "0")])));
     assert!(!env_supports_osc7501(&vars(&[
         ("REX_BLOCK", ""),
         ("REX_SESSION", ""),
+        ("HERDR_ENV", ""),
+        ("HERDR_PANE_ID", ""),
     ])));
 }
 
@@ -362,6 +368,11 @@ fn resolve_active_view_respects_flag_width_and_nested_hosts() {
         resolve_active_view(None, ViewMode::Auto, 160, &herdr),
         ActiveView::Screen
     );
+    let herdr_env = vars(&[("HERDR_ENV", "1"), ("TERM_PROGRAM", "Ghostty")]);
+    assert_eq!(
+        resolve_active_view(None, ViewMode::Auto, 160, &herdr_env),
+        ActiveView::Screen
+    );
     let zellij = vars(&[("ZELLIJ", "0")]);
     assert_eq!(
         resolve_active_view(None, ViewMode::Auto, 160, &zellij),
@@ -390,4 +401,178 @@ fn cli_osc_config_parses_view_and_clamps_sidebar_width() {
     let narrow: UserConfigFile = toml::from_str("[cli]\nsidebar_width = 10\n").unwrap();
     assert_eq!(narrow.cli.clamped_sidebar_width(), MIN_SIDEBAR_WIDTH);
     assert_eq!(CliOscConfig::default().sidebar_width, DEFAULT_SIDEBAR_WIDTH);
+}
+
+#[test]
+fn herdr_pane_enrichment_reports_metadata_agent_state_switch_and_cleanup() {
+    let mut bridge = OscSessionBridge::for_test("api-dev", "lead", true, true, false, None)
+        .with_herdr_test_pane("w1:p2");
+    bridge.set_session_context(SessionPlacement::Local, "sess-001", "claude");
+    bridge.report(BridgeState::Attached, "local VM");
+
+    let initial = bridge.take_herdr_commands();
+    assert_eq!(initial.len(), 2);
+    assert_eq!(
+        initial[0],
+        vec![
+            "pane",
+            "report-metadata",
+            "--source",
+            "codewire",
+            "--token",
+            "cw_env=api-dev",
+            "--token",
+            "cw_placement=local",
+            "--token",
+            "cw_session=lead",
+            "--seq",
+            "1",
+            "w1:p2",
+        ]
+    );
+    assert_eq!(
+        initial[1],
+        vec![
+            "pane",
+            "report-agent",
+            "--source",
+            "codewire",
+            "--agent",
+            "claude",
+            "--state",
+            "idle",
+            "--message",
+            "local VM",
+            "--agent-session-id",
+            "sess-001",
+            "--seq",
+            "2",
+            "w1:p2",
+            "--",
+            "cw",
+            "--local",
+            "attach",
+            "api-dev",
+            "--session",
+            "lead",
+            "--view",
+            "screen",
+        ]
+    );
+
+    // Live OSC 7501 blocked update only emits report-agent (metadata unchanged).
+    bridge.update_program_status(Some(program_status(
+        ProgramStatusState::Blocked,
+        "permission",
+        "Run cargo test?",
+    )));
+    let blocked = bridge.take_herdr_commands();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(
+        blocked[0],
+        vec![
+            "pane",
+            "report-agent",
+            "--source",
+            "codewire",
+            "--agent",
+            "claude",
+            "--state",
+            "blocked",
+            "--message",
+            "Run cargo test?",
+            "--agent-session-id",
+            "sess-001",
+            "--seq",
+            "3",
+            "w1:p2",
+            "--",
+            "cw",
+            "--local",
+            "attach",
+            "api-dev",
+            "--session",
+            "lead",
+            "--view",
+            "screen",
+        ]
+    );
+
+    // Switching to a cloud session updates both metadata tokens and resume argv.
+    bridge.retitle("staging", "codex");
+    bridge.set_session_context(SessionPlacement::Cloud, "sess-002", "codex");
+    bridge.report(BridgeState::Attached, "cloud");
+    let switched = bridge.take_herdr_commands();
+    assert_eq!(switched.len(), 2);
+    assert!(switched[0].contains(&"cw_env=staging".to_owned()));
+    assert!(switched[0].contains(&"cw_placement=cloud".to_owned()));
+    assert!(switched[0].contains(&"cw_session=codex".to_owned()));
+    assert!(switched[1].ends_with(&[
+        "--".to_owned(),
+        "cw".to_owned(),
+        "--cloud".to_owned(),
+        "attach".to_owned(),
+        "staging".to_owned(),
+        "--session".to_owned(),
+        "codex".to_owned(),
+        "--view".to_owned(),
+        "screen".to_owned(),
+    ]));
+
+    // Reconnecting reports working without dropping resume argv.
+    bridge.report(BridgeState::Reconnecting, "");
+    let reconnecting = bridge.take_herdr_commands();
+    assert_eq!(reconnecting.len(), 1);
+    assert!(reconnecting[0].contains(&"working".to_owned()));
+    assert!(reconnecting[0].contains(&"reconnecting".to_owned()));
+    assert!(reconnecting[0].contains(&"--".to_owned()));
+
+    // Clean exit reports idle without resume argv.
+    bridge.report(BridgeState::Done, "exited");
+    let done = bridge.take_herdr_commands();
+    assert_eq!(done.len(), 1);
+    assert!(done[0].contains(&"idle".to_owned()));
+    assert!(!done[0].contains(&"--".to_owned()));
+
+    // Clearing metadata withdraws all three cw_* tokens.
+    bridge
+        .herdr
+        .as_mut()
+        .expect("herdr reporter")
+        .clear_metadata();
+    let cleared = bridge.take_herdr_commands();
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(
+        cleared[0],
+        vec![
+            "pane",
+            "report-metadata",
+            "--source",
+            "codewire",
+            "--clear-token",
+            "cw_env",
+            "--clear-token",
+            "cw_placement",
+            "--clear-token",
+            "cw_session",
+            "--seq",
+            "8",
+            "w1:p2",
+        ]
+    );
+}
+
+#[test]
+fn herdr_resume_argv_omits_unsafe_identifiers() {
+    let mut bridge = OscSessionBridge::for_test("-bad-env", "lead", true, true, false, None)
+        .with_herdr_test_pane("w1:p3");
+    bridge.set_session_context(SessionPlacement::Host, "sess-003", "sh");
+    bridge.report(BridgeState::Attached, "host");
+    let cmds = bridge.take_herdr_commands();
+    assert_eq!(cmds.len(), 2);
+    assert!(
+        !cmds[1].contains(&"--".to_owned()),
+        "unsafe env name must not be emitted in resume argv: {:?}",
+        cmds[1]
+    );
 }

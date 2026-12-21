@@ -10,15 +10,19 @@ pub(super) struct SessionPlace {
     pub(super) environment: String,
     pub(super) location: String,
     pub(super) placement: &'static str,
+    pub(super) placement_kind: crate::commands::osc_bridge::SessionPlacement,
 }
 
 impl SessionPlace {
     pub(super) fn of(target: &EnvironmentSessionTarget) -> Self {
+        use crate::commands::osc_bridge::SessionPlacement;
         #[cfg(unix)]
-        let (location, placement): (&str, &str) = match target {
-            EnvironmentSessionTarget::Host { .. } => ("host", ""),
+        let (location, placement, placement_kind): (&str, &str, SessionPlacement) = match target {
+            EnvironmentSessionTarget::Host { .. } => ("host", "", SessionPlacement::Host),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            EnvironmentSessionTarget::NativeLocal { .. } => ("local VM", "--local "),
+            EnvironmentSessionTarget::NativeLocal { .. } => {
+                ("local VM", "--local ", SessionPlacement::Local)
+            }
             EnvironmentSessionTarget::Platform { host, .. } => {
                 return Self::platform(&target.current_target().name, host.as_deref());
             }
@@ -31,6 +35,7 @@ impl SessionPlace {
                 ),
                 location: location.to_owned(),
                 placement,
+                placement_kind,
             }
         }
         #[cfg(not(unix))]
@@ -44,6 +49,7 @@ impl SessionPlace {
     /// A platform environment: on a host it is the host's VM, and its name
     /// is found again with no placement flag, as `cw` looks in both.
     pub(super) fn platform(environment: &str, host: Option<&str>) -> Self {
+        use crate::commands::osc_bridge::SessionPlacement;
         Self {
             environment: crate::commands::progress::terminal_text(environment),
             location: match host {
@@ -51,6 +57,11 @@ impl SessionPlace {
                 None => "cloud".to_owned(),
             },
             placement: if host.is_some() { "" } else { "--cloud " },
+            placement_kind: if host.is_some() {
+                SessionPlacement::Host
+            } else {
+                SessionPlacement::Cloud
+            },
         }
     }
 
@@ -164,6 +175,17 @@ pub(super) fn session_reference(session: &EnvironmentSessionView) -> String {
     } else {
         &session.name
     })
+}
+
+/// Program basename from the session's command (`["/usr/bin/claude", ...] -> "claude"`),
+/// used as a fallback agent label when no OSC 7501 `app` is reported yet.
+pub(super) fn session_command_hint(session: &EnvironmentSessionView) -> &str {
+    session
+        .command
+        .first()
+        .and_then(|first| first.rsplit('/').next())
+        .map(str::trim)
+        .unwrap_or("")
 }
 
 /// The refusal of a `--name` an existing session holds. It starts with its

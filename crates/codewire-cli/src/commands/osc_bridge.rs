@@ -17,6 +17,35 @@ use base64::Engine as _;
 
 use super::sessions::{ProgramStatusState, ProgramStatusView};
 
+mod herdr;
+
+/// Placement kind for the attached environment, surfaced in Herdr pane
+/// metadata (`$cw_placement`) and restart-resume `cw attach` arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionPlacement {
+    Local,
+    Cloud,
+    Host,
+}
+
+impl SessionPlacement {
+    pub(crate) const fn as_token(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Cloud => "cloud",
+            Self::Host => "host",
+        }
+    }
+
+    pub(crate) const fn cli_flag(self) -> Option<&'static str> {
+        match self {
+            Self::Local => Some("--local"),
+            Self::Cloud => Some("--cloud"),
+            Self::Host => None,
+        }
+    }
+}
+
 /// Primary OSC 7501 record ID for the active attached session.
 /// Read by the Rex Lua plugin (`rex/codewire.lua`).
 pub(crate) const SESSION_RECORD_ID: &str = "codewire/session";
@@ -151,15 +180,15 @@ pub(crate) fn resolve_active_view(
 /// or pane multiplexer (Herdr or Zellij), so `view = "auto"` stays in `screen`
 /// mode instead of nesting sidebars.
 fn inside_nested_sidebar_host(var: &dyn Fn(&str) -> Option<OsString>) -> bool {
-    if var("ZELLIJ").is_some_and(|v| !v.is_empty())
+    if herdr::inside_herdr(var)
+        || var("ZELLIJ").is_some_and(|v| !v.is_empty())
         || var("ZELLIJ_SESSION_NAME").is_some_and(|v| !v.is_empty())
-        || var("HERDR_SESSION").is_some_and(|v| !v.is_empty())
     {
         return true;
     }
     var("TERM_PROGRAM")
         .and_then(|v| v.into_string().ok())
-        .is_some_and(|program| matches!(program.to_ascii_lowercase().as_str(), "herdr" | "zellij"))
+        .is_some_and(|program| program.trim().eq_ignore_ascii_case("zellij"))
 }
 
 /// Full-screen status footer visibility (`[cli] status_bar` in `~/.config/codewire/config.toml`).
@@ -268,6 +297,9 @@ impl EmitSink {
 pub(crate) struct OscSessionBridge {
     environment: String,
     session: String,
+    session_id: String,
+    command_hint: String,
+    placement: Option<SessionPlacement>,
     title: String,
     location: String,
     is_tty: bool,
@@ -281,6 +313,7 @@ pub(crate) struct OscSessionBridge {
     active_program_status: Option<ProgramStatusView>,
     other_blocked_count: usize,
     was_blocked: bool,
+    herdr: Option<herdr::HerdrPaneReporter>,
     sink: EmitSink,
 }
 
@@ -304,9 +337,13 @@ impl OscSessionBridge {
                     .map(zeroize::Zeroizing::new)
             })
             .flatten();
+        let herdr = herdr::HerdrPaneReporter::from_env(is_tty, &var);
         Self {
             environment: environment.to_owned(),
             session: session.to_owned(),
+            session_id: String::new(),
+            command_hint: String::new(),
+            placement: None,
             title: format!("{environment}/{session}"),
             location: String::new(),
             is_tty,
@@ -320,6 +357,7 @@ impl OscSessionBridge {
             active_program_status: None,
             other_blocked_count: 0,
             was_blocked: false,
+            herdr,
             sink: EmitSink::Stdout,
         }
     }
@@ -336,6 +374,9 @@ impl OscSessionBridge {
         Self {
             environment: environment.to_owned(),
             session: session.to_owned(),
+            session_id: String::new(),
+            command_hint: String::new(),
+            placement: None,
             title: format!("{environment}/{session}"),
             location: String::new(),
             is_tty,
@@ -351,8 +392,23 @@ impl OscSessionBridge {
             active_program_status: None,
             other_blocked_count: 0,
             was_blocked: false,
+            herdr: None,
             sink: EmitSink::Buffer(Vec::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_herdr_test_pane(mut self, pane_id: &str) -> Self {
+        self.herdr = Some(herdr::HerdrPaneReporter::for_test(pane_id));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_herdr_commands(&mut self) -> Vec<Vec<String>> {
+        self.herdr
+            .as_mut()
+            .map(herdr::HerdrPaneReporter::take_commands)
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -381,6 +437,19 @@ impl OscSessionBridge {
         self.was_blocked = false;
     }
 
+    /// Updates optional placement, canonical session ID, and command hint
+    /// metadata used for Herdr pane enrichment (`$cw_placement`, resume argv).
+    pub(crate) fn set_session_context(
+        &mut self,
+        placement: SessionPlacement,
+        session_id: &str,
+        command_hint: &str,
+    ) {
+        self.placement = Some(placement);
+        self.session_id = session_id.to_owned();
+        self.command_hint = command_hint.to_owned();
+    }
+
     /// Reports an attachment lifecycle transition (`Attached`, `Reconnecting`,
     /// `Done`, `Failed`).
     pub(crate) fn report(&mut self, state: BridgeState, message: &str) {
@@ -392,6 +461,7 @@ impl OscSessionBridge {
                 self.sync_inbox_record();
                 self.emit_window_title();
                 self.emit_osc7577_register();
+                self.report_herdr(BridgeState::Attached, message);
             }
             BridgeState::Reconnecting => {
                 self.attached = false;
@@ -406,6 +476,7 @@ impl OscSessionBridge {
                     self.session_reported = true;
                     self.clear_inbox_record();
                 }
+                self.report_herdr(BridgeState::Reconnecting, message);
             }
             BridgeState::Done => {
                 self.attached = false;
@@ -415,6 +486,7 @@ impl OscSessionBridge {
                     self.session_reported = true;
                     self.clear_inbox_record();
                 }
+                self.report_herdr(BridgeState::Done, message);
             }
             BridgeState::Failed => {
                 self.attached = false;
@@ -424,6 +496,7 @@ impl OscSessionBridge {
                     self.session_reported = true;
                     self.clear_inbox_record();
                 }
+                self.report_herdr(BridgeState::Failed, message);
             }
         }
     }
@@ -447,6 +520,8 @@ impl OscSessionBridge {
         self.emit_active_status();
         self.sync_inbox_record();
         self.emit_window_title();
+        let location = self.location.clone();
+        self.report_herdr(BridgeState::Attached, &location);
         if transitioned_to_blocked && !self.osc7501_enabled && self.bell_on_blocked && self.is_tty {
             self.sink.emit("\x07");
         }
@@ -562,6 +637,25 @@ impl OscSessionBridge {
         }
     }
 
+    fn report_herdr(&mut self, state: BridgeState, message: &str) {
+        let Some(herdr) = self.herdr.as_mut() else {
+            return;
+        };
+        if state == BridgeState::Attached {
+            herdr.report_metadata(&self.environment, self.placement, &self.session);
+        }
+        herdr.report_agent(
+            state,
+            &self.environment,
+            self.placement,
+            &self.session,
+            &self.session_id,
+            &self.command_hint,
+            self.active_program_status.as_ref(),
+            message,
+        );
+    }
+
     fn clear_osc7577(&mut self) {
         if self.osc7577_reported {
             if let Some(token) = self.osc7577_token.as_ref() {
@@ -581,6 +675,9 @@ impl Drop for OscSessionBridge {
         }
         self.clear_inbox_record();
         self.clear_osc7577();
+        if let Some(herdr) = self.herdr.as_mut() {
+            herdr.clear_metadata();
+        }
     }
 }
 
@@ -591,10 +688,12 @@ fn is_dumb_term(var: &dyn Fn(&str) -> Option<OsString>) -> bool {
 }
 
 /// Recognizes host terminals/multiplexers known to support OSC 7501 via
-/// environment variables (`REX_BLOCK`, `REX_SESSION`, or `TERM_PROGRAM` in
+/// environment variables (`REX_BLOCK`, `REX_SESSION`, `HERDR_ENV`,
+/// `HERDR_PANE_ID`, `HERDR_SESSION`, or `TERM_PROGRAM` in
 /// `{rex, ghostty, zellij, herdr}`).
 fn env_supports_osc7501(var: &dyn Fn(&str) -> Option<OsString>) -> bool {
-    if var("REX_BLOCK").is_some_and(|v| !v.is_empty())
+    if herdr::inside_herdr(var)
+        || var("REX_BLOCK").is_some_and(|v| !v.is_empty())
         || var("REX_SESSION").is_some_and(|v| !v.is_empty())
     {
         return true;

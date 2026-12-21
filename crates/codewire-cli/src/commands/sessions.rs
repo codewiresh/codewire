@@ -25,7 +25,10 @@ mod vt;
 pub(crate) use attach_mode::platform_session_is_terminal;
 use attach_mode::{AttachKind, session_is_terminal};
 pub(crate) use console::handle_console_command;
-use place::{SessionPlace, cleanup_unknown_refusal, duplicate_session_name, session_reference};
+use place::{
+    SessionPlace, cleanup_unknown_refusal, duplicate_session_name, session_command_hint,
+    session_reference,
+};
 use platform_attach::{carry_platform_attachment, follow_platform_attachment};
 pub(crate) use program_status::{ProgramStatusState, ProgramStatusView};
 pub(crate) use rex_rail::handle_rex_rail_command;
@@ -1976,6 +1979,11 @@ async fn plain_shell(
     };
     let place = SessionPlace::of(&target);
     let mut bridge = OscSessionBridge::new(&place.environment, &session_reference(&session));
+    bridge.set_session_context(
+        place.placement_kind,
+        &session.session_id,
+        session_command_hint(&session),
+    );
     // A terminal's lost history is a repaint, not lost data.
     let ended = attach_session_until_detached(
         globals,
@@ -2225,9 +2233,12 @@ async fn attach_environment_session(
     requested_view: Option<crate::commands::osc_bridge::ViewMode>,
     lost_output: &mut u64,
 ) -> anyhow::Result<Option<EnvironmentSessionView>> {
-    let mut bridge = OscSessionBridge::new(
-        &SessionPlace::of(&target).environment,
-        &session_reference(&session),
+    let place = SessionPlace::of(&target);
+    let mut bridge = OscSessionBridge::new(&place.environment, &session_reference(&session));
+    bridge.set_session_context(
+        place.placement_kind,
+        &session.session_id,
+        session_command_hint(&session),
     );
     let ended = attach_session_until_detached(
         globals,
@@ -2414,6 +2425,11 @@ async fn attach_session_loop(
         // session the pane shows and where it runs.
         let place = SessionPlace::of(&target);
         bridge.retitle(&place.environment, &session_reference(&session));
+        bridge.set_session_context(
+            place.placement_kind,
+            &session.session_id,
+            session_command_hint(&session),
+        );
         bridge.update_program_status(session.program_status.clone());
         bridge.report(BridgeState::Attached, &place.location);
         let exit = match &target {
