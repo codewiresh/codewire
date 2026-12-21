@@ -229,6 +229,7 @@ fn workspace_oci_config_with_options(
             { "destination": CONTAINER_INSTALL_STATE_PATH, "type": "none", "source": INSTALL_STATE_PATH, "options": ["bind", "ro", "nosuid", "nodev", "noexec"] },
             { "destination": super::setup_capture::CONTAINER_SETUP_LOG_PATH, "type": "none", "source": super::setup_capture::GUEST_SETUP_LOG_PATH, "options": ["bind", "rw", "nosuid", "nodev", "noexec"] },
             { "destination": CONTAINER_MACHINE_ID_DESTINATION, "type": "none", "source": CONTAINER_MACHINE_ID_PATH, "options": ["bind", "ro", "nosuid", "nodev", "noexec"] },
+            { "destination": CONTAINER_HOSTNAME_DESTINATION, "type": "none", "source": CONTAINER_HOSTNAME_PATH, "options": ["bind", "ro", "nosuid", "nodev", "noexec"] },
             { "destination": CONTAINER_HOSTS_DESTINATION, "type": "none", "source": CONTAINER_HOSTS_PATH, "options": ["bind", "ro", "nosuid", "nodev", "noexec"] },
             { "destination": CONTAINER_RESOLV_CONF_DESTINATION, "type": "none", "source": CONTAINER_RESOLV_CONF_PATH, "options": ["bind", "ro", "nosuid", "nodev", "noexec"] },
             { "destination": "/tmp", "type": "none", "source": super::workspace_tmp::WORKSPACE_TMP_PATH, "options": ["rbind", "rw", "nosuid", "nodev"] },
@@ -548,6 +549,7 @@ mod tests {
                         | CONTAINER_INSTALL_STATE_PATH
                         | CONTAINER_CONTROL_DESTINATION
                         | CONTAINER_MACHINE_ID_DESTINATION
+                        | CONTAINER_HOSTNAME_DESTINATION
                         | CONTAINER_HOSTS_DESTINATION
                         | CONTAINER_RESOLV_CONF_DESTINATION
                 ) || (!hosted && destination == "/codewire/run")

@@ -12,18 +12,18 @@ person walks are in [credentials.md](credentials.md). The format is in
 
 ## Where it stands
 
-Updated 2026-12-19. Every step not listed as observed is **not yet
+Updated 2026-12-21. Every step not listed as observed is **not yet
 observed**.
 
 | ID | Linux local VM | Run by |
 | --- | --- | --- |
 | `smoke-profile-after-create` | observed, v0.4.97, 2026-12-19 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
-| `smoke-credential-ssh` | not yet observed | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
-| `smoke-credential-github` | not yet observed | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
-| `smoke-credential-claude` | observed, `main` at 6557aa7e8 + #5512/#5549, 2026-11-20 (by hand, #5374) | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
-| `smoke-credential-codex` | not yet observed | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
+| `smoke-credential-ssh` | observed, `main` + #5220 Part B2 fixes, 2026-12-21 (by hand) | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
+| `smoke-credential-github` | observed, `main` + #5220 Part B2 fixes, 2026-12-21 (by hand) | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
+| `smoke-credential-claude` | observed, `main` + #5220 Part B2 fixes, 2026-12-21 (by hand) | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
+| `smoke-credential-codex` | observed, `main` + #5220 Part B2 fixes, 2026-12-21 (by hand) | `scripts/ci/verify/smoke-native-local-environment.sh --managed-credential-broker` |
 | `smoke-attach-restart` | observed, v0.4.97, 2026-12-19 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
-| `smoke-upgrade` | authority left running: observed, v0.4.31 over v0.4.21, 2026-11-23; the other two cases not yet observed | `scripts/ci/verify/smoke-local-credentials.sh --previous-cw` (authority left running only) |
+| `smoke-upgrade` | observed, 2026-12-21 (by hand): authority left running (`v0.4.104` over `v0.4.21` and `v0.4.103`), previous VM still running (`v0.4.104` over `v0.4.21`), stopped VM moved start (`v0.4.104` over `v0.4.103`) | `scripts/ci/verify/smoke-local-credentials.sh --previous-cw` (authority left running); remaining two cases by hand |
 | `smoke-proxy-down` | observed, v0.4.97, 2026-12-19 (by hand) | `scripts/ci/verify/smoke-local-credentials.sh` |
 | `smoke-provider-unresolved` | observed, v0.4.97, 2026-12-19 (by hand, intercepted HTTPS) | `scripts/ci/verify/smoke-local-credentials.sh` |
 | `smoke-credentials-sleep` | partial, v0.4.80, 2026-12-16 (`pre-sleep`, `suspend-resume` with unchanged PID + `401`, and 4.295 GiB hibernate memory image canary scan with `real_canary_hits=0, placeholder_hits=2` passed; post-hibernate `cw exec` hit `LAUNCH_PROJECTION_DENIED` on v0.4.80, `#6367`) | `scripts/ci/verify/smoke-local-credentials-sleep.sh` |
@@ -134,7 +134,17 @@ and Codex sign-ins are synthetic, served by synthetic providers on loopback.
   without a restart. The same step passed again, inside the managed smoke,
   on `main` at 6557aa7e8 with #5512 and #5549 (Linux, KVM, 2026-11-20
   17:43Z): its first call refreshed the sign-in through the authority's
-  staging. `ssh`, `github` and `codex` not yet observed.
+  staging.
+  - All four sub-steps (`claude`, `ssh`, `github`, `codex`) observed passing
+    end-to-end inside `scripts/ci/verify/smoke-native-local-environment.sh
+    --managed-credential-broker` on Linux KVM on 2026-12-21 (23m36s total,
+    exit 0, including the 4-process memory canary scan with 0/5 hits across
+    ~1.24 GiB, 16-GiB VM checkpoint canary scan, offline restart/direct-share
+    reopen, durable log/disk canary scan, and full teardown). For singleton
+    `github`, revoking resolves to `UngrantedGitHub::NotConnected` (#6960)
+    -> `403 Codewire-Refusal: denied`, and a VM booted while GitHub is
+    revoked does not reserve GitHub's client projection until the next boot
+    after re-enrolment. Not yet run in CI (#5220).
 
 ## 3. `smoke-attach-restart`: attach across a restart
 
@@ -174,9 +184,12 @@ same (#5238).
   - **a previous release's VM, stopped.**
 - **Driving it:**
   - **Authority left running:** with the previous release,
-    `cw credentials --local list`, which starts its authority and leaves it
-    running. Then, with the candidate, step 1's sequence through
-    `cw update --local N --profile local:N --yes` and `cw start --local N`.
+    `cw credentials --local generate ssh --name smoke-u-prev-key`, which
+    initializes the store and leaves its authority running (since #7150,
+    `cw credentials --local list` on an uninitialized store returns without
+    starting the authority). Then, with the candidate, step 1's sequence
+    through `cw update --local N --profile local:N --yes` and
+    `cw start --local N`.
   - **A previous release's VM still running:** with the previous release,
     create a VM and leave it running. With the candidate, select a profile
     for it with `cw update --local N --profile local:N --yes`.
@@ -220,6 +233,26 @@ same (#5238).
     its own, and a stopped VM's move onto the installed runtime fails under
     the smoke's per-call mount namespace with `start_direct_share_changed`, a
     walk artifact (#5238).
+- **Observed, all three cases, 2026-12-21** on a Linux host with KVM,
+  released binaries only (`v0.4.104` over `v0.4.21` and `v0.4.103`), each
+  verified by release SHA-256 in isolated HOMEs:
+  - **Authority left running:** `smoke-local-credentials.sh --cw <v0.4.104>
+    --previous-cw <v0.4.21>` printed `ok smoke-upgrade` (3m27s, replacing
+    `v0.4.21`'s incompatible authority); `--cw <v0.4.104> --previous-cw
+    <v0.4.103>` printed `ok smoke-upgrade` (3m14s, keeping the
+    protocol-compatible authority running with one authority active).
+  - **Previous release's VM still running:** with `v0.4.21` running
+    `smoke-u-run`, `v0.4.104 update --local smoke-u-run --profile
+    local:smoke-u-run --yes` refused cleanly (`Your local VMs smoke-u-run
+    still run on the cw you updated from; this cw starts and changes local
+    VMs once they stop (cw --local stop NAME)` + `cw upgrade --vms`) and left
+    `smoke-u-run` running untouched.
+  - **Previous release's VM, stopped (moved start):** with `v0.4.103`
+    creating `smoke-u-stop` (`--path-mode empty`) with an SSH profile and
+    stopping it, `v0.4.104 start --local smoke-u-stop` installed `v0.4.104`'s
+    pinned runtime (`f0dc798c0d4e`), started the VM, and verified the guest
+    SSH agent held the key fingerprint and signed (`ssh-keygen -Y sign`,
+    3m22s).
 - **Observed by hand,** on a Linux local VM host with released binaries,
   2026-11-17 (#5238):
   - the authority case with v0.4.15, then v0.4.21: failed as described;

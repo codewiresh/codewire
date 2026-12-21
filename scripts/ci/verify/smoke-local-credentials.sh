@@ -528,9 +528,10 @@ print(next(entry["id"] for entry in json.load(sys.stdin) if entry.get("name") ==
 # start that needs credentials must replace it and come up with the key, never
 # fail deep in the guest start as egress_broker_exited.
 step_upgrade_authority_left() {
-  local step=smoke-upgrade name=smoke-u key=smoke-u-key fingerprint state
-  printf '$ previous cw credentials --local list\n' >>"$LOG"
-  smoke_cw "$PREVIOUS_CW" credentials --local list >>"$LOG" 2>&1 ||
+  local step=smoke-upgrade name=smoke-u key=smoke-u-key prev_key=smoke-u-prev-key fingerprint state
+  local prev_pids cw_pids
+  printf '$ previous cw credentials --local generate ssh --name %s\n' "$prev_key" >>"$LOG"
+  smoke_cw "$PREVIOUS_CW" credentials --local generate ssh --name "$prev_key" >>"$LOG" 2>&1 ||
     step_fail "$step" 'the previous release did not start its credential service'
   [[ -n "$(role_pids_of "$PREVIOUS_CW" __local-credential-authority)" ]] ||
     step_fail "$step" "the previous release's credential service is not running"
@@ -544,8 +545,16 @@ step_upgrade_authority_left() {
   state="$(vm_state "$name")"
   [[ "$state" == running ]] || step_fail "$step" "after the update the VM is ${state:-missing}, not running"
   agent_holds "$step" "$name" "$fingerprint"
-  [[ -z "$(role_pids_of "$PREVIOUS_CW" __local-credential-authority)" ]] ||
-    step_fail "$step" "the previous release's credential service still runs"
+  # When the candidate and previous release share both authority and runner
+  # protocol versions, cw keeps the compatible authority running; when they
+  # differ (#5238), cw replaces it. In either case exactly one authority must
+  # remain running.
+  prev_pids="$(role_pids_of "$PREVIOUS_CW" __local-credential-authority)"
+  cw_pids="$(role_pids_of "$CW" __local-credential-authority)"
+  [[ -n "$prev_pids" || -n "$cw_pids" ]] ||
+    step_fail "$step" 'no credential service is running after the update'
+  [[ -z "$prev_pids" || -z "$cw_pids" ]] ||
+    step_fail "$step" 'both the previous and candidate credential services are running after the update'
   printf 'ok %s\n' "$step"
 }
 

@@ -185,6 +185,7 @@ socket.on('error',()=>{const code=phase==='post-handshake'?75:timedOut?74:phase=
     #[derive(Clone, Copy)]
     enum ExpectedAudit {
         CodexAdmitted,
+        CodexLoginAdmitted,
         CodexDenied,
         OpenAi,
         AnthropicMessages,
@@ -224,27 +225,42 @@ socket.on('error',()=>{const code=phase==='post-handshake'?75:timedOut?74:phase=
 
     // Only public generated routing inputs enter these requests. No endpoint
     // override is supplied by the fixture, and no upstream key enters argv.
-    const SELECTED_HTTP_SCRIPT: &str = r#"const http=require('http');
+    const SELECTED_HTTP_SCRIPT: &str = r#"const http=require('http');const https=require('https');
 const mode=process.argv[1];let url;let headers;let input;
 if(mode==='openai'){
+if('OPENAI_BASE_URL' in process.env){
 if(process.env.OPENAI_BASE_URL!=='http://127.0.0.1:38081/_codewire/openai/v1'||process.env.OPENAI_API_KEY!=='codewire-managed')process.exit(81);
 url=new URL(process.env.OPENAI_BASE_URL+'/responses');
+}else{
+if(!process.env.OPENAI_API_KEY||!process.env.OPENAI_API_KEY.includes('cwp1_'))process.exit(81);
+url=new URL('https://api.openai.com/v1/responses');
+}
 headers={'content-type':'application/json','authorization':'Bearer '+process.env.OPENAI_API_KEY};
 input={model:'codewire-synthetic',input:'Return the synthetic marker.',stream:true};
 }else if(mode==='count-tokens'){
+if('ANTHROPIC_BASE_URL' in process.env){
 if(process.env.ANTHROPIC_BASE_URL!=='http://127.0.0.1:38081/_codewire/anthropic'||process.env.ANTHROPIC_AUTH_TOKEN!=='codewire-managed'||'ANTHROPIC_API_KEY' in process.env||'CLAUDE_CODE_OAUTH_TOKEN' in process.env)process.exit(82);
 url=new URL(process.env.ANTHROPIC_BASE_URL+'/v1/messages/count_tokens');
+}else{
+if(!process.env.ANTHROPIC_AUTH_TOKEN||!process.env.ANTHROPIC_AUTH_TOKEN.includes('cwp1_')||'ANTHROPIC_API_KEY' in process.env||'CLAUDE_CODE_OAUTH_TOKEN' in process.env)process.exit(82);
+url=new URL('https://api.anthropic.com/v1/messages/count_tokens');
+}
 headers={'content-type':'application/json','anthropic-version':'2023-06-01','authorization':'Bearer '+process.env.ANTHROPIC_AUTH_TOKEN};
 input={model:'claude-sonnet-4-6',messages:[{role:'user',content:'Return the synthetic marker.'}]};
 }else process.exit(83);
 const body=JSON.stringify(input);headers['content-length']=Buffer.byteLength(body);
-const request=http.request(url,{method:'POST',headers},response=>{const chunks=[];let size=0;response.on('data',chunk=>{size+=chunk.length;if(size>262144){request.destroy();process.exit(84);}chunks.push(chunk);});response.on('error',()=>process.exit(85));response.on('end',()=>process.stdout.write(JSON.stringify({status:response.statusCode,request_id:response.headers[mode==='openai'?'x-request-id':'request-id']??null,content_type:response.headers['content-type']??null,opaque_header_present:response.headers['x-error-json']!==undefined,opaque_header_redacted:response.headers['x-error-json']===undefined?null:(String(response.headers['x-error-json']).includes('[REDACTED]')&&!String(response.headers['x-error-json']).includes('cwlocal')),body:Buffer.concat(chunks).toString('utf8')})));});
+const transport=url.protocol==='https:'?https:http;
+const request=transport.request(url,{method:'POST',headers},response=>{const chunks=[];let size=0;response.on('data',chunk=>{size+=chunk.length;if(size>262144){request.destroy();process.exit(84);}chunks.push(chunk);});response.on('error',()=>process.exit(85));response.on('end',()=>process.stdout.write(JSON.stringify({status:response.statusCode,request_id:response.headers[mode==='openai'?'x-request-id':'request-id']??null,content_type:response.headers['content-type']??null,opaque_header_present:response.headers['x-error-json']!==undefined,opaque_header_redacted:response.headers['x-error-json']===undefined?null:(String(response.headers['x-error-json']).includes('[REDACTED]')&&!String(response.headers['x-error-json']).includes('cwlocal')),body:Buffer.concat(chunks).toString('utf8')})));});
 request.setTimeout(10000,()=>request.destroy());request.on('error',()=>process.exit(86));request.end(body);"#;
 
     const CLAUDE_RESOLVER_SCRIPT: &str = "PATH=/opt/codewire/agents/npm/bin:/home/codewire/.npm-global/bin:/usr/bin:/bin; export PATH; command -v claude";
     const CLAUDE_ENV_EXEC_SCRIPT: &str = concat!(
+        "if [ -n \"${ANTHROPIC_BASE_URL+x}\" ]; then ",
         "test \"${ANTHROPIC_BASE_URL-}\" = 'http://127.0.0.1:38081/_codewire/anthropic' && ",
-        "test \"${ANTHROPIC_AUTH_TOKEN-}\" = codewire-managed && ",
+        "test \"${ANTHROPIC_AUTH_TOKEN-}\" = codewire-managed; ",
+        "else ",
+        "case \"${ANTHROPIC_AUTH_TOKEN-}\" in *cwp1_*) ;; *) exit 82 ;; esac; ",
+        "fi && ",
         "test -z \"${ANTHROPIC_API_KEY+x}\" && ",
         "test -z \"${CLAUDE_CODE_OAUTH_TOKEN+x}\" && ",
         "exec \"$@\"",
@@ -584,6 +600,7 @@ request.setTimeout(10000,()=>request.destroy());request.on('error',()=>process.e
             environment.generation,
         )
         .await?;
+        expected_audit.insert(0, ExpectedAudit::CodexLoginAdmitted);
 
         stage("managed-codex-after-restart");
         require_managed_codex(daemon, &environment.working_directory).await?;
@@ -788,6 +805,13 @@ request.setTimeout(10000,()=>request.destroy());request.on('error',()=>process.e
                     &selected.codex,
                     BrokerLeaseAuditDecision::Admitted,
                 ),
+                ExpectedAudit::CodexLoginAdmitted => (
+                    "codex",
+                    "codex-login",
+                    "codex-login",
+                    &selected.codex,
+                    BrokerLeaseAuditDecision::Admitted,
+                ),
                 ExpectedAudit::CodexDenied => (
                     "codex",
                     "responses",
@@ -860,13 +884,21 @@ request.setTimeout(10000,()=>request.destroy());request.on('error',()=>process.e
             )?;
             match decision {
                 BrokerLeaseAuditDecision::Admitted => {
+                    // Committing an OAuth token refresh increments the
+                    // credential's revocation_generation from 1 to 2.
+                    let expected_revocation_generation = match expected {
+                        ExpectedAudit::CodexAdmitted | ExpectedAudit::CodexLoginAdmitted => {
+                            matches!(event.credential_revocation_generation, Some(1 | 2))
+                        }
+                        _ => event.credential_revocation_generation == Some(1),
+                    };
                     require(event.credential_id.as_ref() == Some(credential_id))?;
                     require(
                         event.profile_id.as_ref().map(|id| id.as_str())
                             == Some(environment.access_profile_id.as_str())
                             && environment.access_profile_revision == MANAGED_PROFILE_REVISION
                             && event.profile_revision == Some(MANAGED_PROFILE_REVISION)
-                            && event.credential_revocation_generation == Some(1),
+                            && expected_revocation_generation,
                     )?;
                 }
                 BrokerLeaseAuditDecision::Denied | BrokerLeaseAuditDecision::Unavailable => {
@@ -1518,11 +1550,12 @@ function generalEgress(){
                 && version.stderr.is_empty()
                 && version.stdout == claude_version().as_bytes(),
         )?;
-        let mut environment = smoke_environment();
-        environment.extend([
+        let environment = vec![
+            "TERM=xterm-256color".into(),
+            "LC_ALL=C".into(),
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1".into(),
             "CLAUDE_CODE_MAX_RETRIES=0".into(),
-        ]);
+        ];
         stage("managed-claude-exec");
         let output = run_transient(
             client,
@@ -1918,10 +1951,11 @@ function generalEgress(){
         })
     }
 
-    /// The broker's exact argv, then its provider lookup rule, the one part
-    /// the spawner chooses per spawn (#5286): `--start-whatever-resolves`,
-    /// or one `--may-not-resolve=HOST` for each provider host that did not
-    /// resolve, none when every one did.
+    /// The broker's exact argv, followed by the bounded trailing flags
+    /// `credential_authority::spawn` appends after `--network-policy-allows-host`:
+    /// optional `--serves-bound-secrets`, optional `--managed-credential-clients`,
+    /// the provider lookup rule (`--start-whatever-resolves` or
+    /// `--may-not-resolve=HOST`, #5286), and optional `--boot-secrets-fd 4`.
     fn exact_broker_argv(process: &Path, expected: &[OsString]) -> bool {
         let Some(actual) = process_argv(process) else {
             return false;
@@ -1929,7 +1963,23 @@ function generalEgress(){
         if actual.len() < expected.len() || !argv_starts_with(&actual, expected) {
             return false;
         }
-        match &actual[expected.len()..] {
+        let mut rest = &actual[expected.len()..];
+        if rest.first().map(Vec::as_slice) == Some(b"--serves-bound-secrets") {
+            rest = &rest[1..];
+        }
+        if rest.len() >= 2
+            && rest[0].as_slice() == b"--managed-credential-clients"
+            && !rest[1].is_empty()
+        {
+            rest = &rest[2..];
+        }
+        if rest.len() >= 2
+            && rest[rest.len() - 2].as_slice() == b"--boot-secrets-fd"
+            && rest[rest.len() - 1].as_slice() == b"4"
+        {
+            rest = &rest[..rest.len() - 2];
+        }
+        match rest {
             [only] if only.as_slice() == b"--start-whatever-resolves" => true,
             rest => rest.iter().all(|argument| {
                 argument
@@ -1980,12 +2030,19 @@ function generalEgress(){
         ]
     }
 
+    fn open_policy_allowed_hosts() -> BTreeSet<String> {
+        codewire_egress_front_door_bridge::RouteTable::bindable_hosts()
+            .into_iter()
+            .chain(["*.chatgpt.com".to_owned()])
+            .collect()
+    }
+
     fn expected_broker_argv(args: &Args, environment: &local_v1::Environment) -> Vec<OsString> {
         // The checked-in managed smoke pins exactly OpenAI API key, Codex
         // OAuth, Anthropic API key, and GitHub OAuth. Match the spawner's complete
         // argv, including its ordered provider set; never discover a broader
         // selection from an arbitrary candidate process.
-        vec![
+        let mut argv: Vec<OsString> = vec![
             args.cw_bin.as_os_str().to_owned(),
             "__local-credential-broker".into(),
             "--authority-fd".into(),
@@ -2016,21 +2073,13 @@ function generalEgress(){
             // The spawner's answer when the environment's network policy
             // allows GitHub's hosts by rule, as the smoke's does (#4926).
             "--network-policy-allows-github".into(),
-            // Every bound host, which the smoke's policy allows by rule, in
-            // the order the supervisor's set yields them (#5555).
-            "--network-policy-allows-host".into(),
-            "api.anthropic.com".into(),
-            "--network-policy-allows-host".into(),
-            "api.github.com".into(),
-            "--network-policy-allows-host".into(),
-            "api.openai.com".into(),
-            "--network-policy-allows-host".into(),
-            "chatgpt.com".into(),
-            "--network-policy-allows-host".into(),
-            "github.com".into(),
-            "--network-policy-allows-host".into(),
-            "platform.claude.com".into(),
-        ]
+        ];
+        // Every bound host allowed under `open`, in sorted BTreeSet order (#5555).
+        for host in open_policy_allowed_hosts() {
+            argv.push("--network-policy-allows-host".into());
+            argv.push(host.into());
+        }
+        argv
     }
 
     fn kill_exact_broker(
@@ -2268,17 +2317,21 @@ function generalEgress(){
             stage("config-unsupported-working-directory");
             return Err(failed());
         }
-        let expected = CodexProviderProjection::for_loopback_port(CREDENTIAL_BRIDGE_LOOPBACK_PORT)?
-            .into_config_toml();
+        let loopback = CodexProviderProjection::for_loopback_port(CREDENTIAL_BRIDGE_LOOPBACK_PORT)?;
+        let expected_loopback = loopback.clone().into_config_toml();
+        let expected_intercepted = loopback.without_managed_provider().into_config_toml();
         // Codex adds this single project entry after a managed turn. Keep the
         // machine-owned projection byte-exact and reject every other addition.
         // With controls excluded, JSON quotes only quotes and backslashes;
         // those escapes are also valid in a TOML basic-string table key.
         let project = serde_json::to_string(working_directory)?;
         let trusted_project = format!("\n[projects.{project}]\ntrust_level = \"trusted\"\n");
-        if output.stdout != expected.as_bytes()
-            && output.stdout.strip_prefix(expected.as_bytes()) != Some(trusted_project.as_bytes())
-        {
+        let matches = |expected: &str| {
+            output.stdout == expected.as_bytes()
+                || output.stdout.strip_prefix(expected.as_bytes())
+                    == Some(trusted_project.as_bytes())
+        };
+        if !matches(&expected_loopback) && !matches(&expected_intercepted) {
             stage("config-projection-mismatch");
             return Err(failed());
         }
@@ -2320,7 +2373,7 @@ function generalEgress(){
             "HTTP_PROXY=http://127.0.0.1:1".into(),
             "HTTPS_PROXY=http://127.0.0.1:1".into(),
             "ALL_PROXY=http://127.0.0.1:1".into(),
-            "NO_PROXY=127.0.0.1,localhost".into(),
+            "NO_PROXY=127.0.0.1,localhost,api.anthropic.com,api.openai.com,api.github.com,github.com".into(),
         ]
     }
 
@@ -3805,7 +3858,7 @@ const mode=process.argv[2];const change=process.argv[3];if(change==='blank-api')
 let calls=0;let exitCode=0;let captured=null;let output='';let timeoutMs=0;const handlers=new Map();
 const response={statusCode:200,headers:{'content-type':mode==='openai'?'text/event-stream':'application/json','x-request-id':'[REDACTED]','request-id':'[REDACTED]'},on:(name,callback)=>{handlers.set(name,callback);return response;}};
 const request={setTimeout:(ms)=>{timeoutMs=ms;return request;},on:()=>request,destroy:()=>{},end:(body)=>{captured.body=JSON.parse(body);}};
-try{vm.runInNewContext(process.argv[1],{Buffer,URL,require:(name)=>{if(name!=='http')throw new Error('unexpected module');return {request:(url,options,callback)=>{calls++;captured={url:url.href,...options};callback(response);return request;}};},process:{argv:['node',mode],env,exit:(code)=>{throw {fixture_exit:code};},stdout:{write:(value)=>{output+=value;}}}},{timeout:1000});
+try{vm.runInNewContext(process.argv[1],{Buffer,URL,require:(name)=>{if(name!=='http'&&name!=='https')throw new Error('unexpected module');return {request:(url,options,callback)=>{calls++;captured={url:url.href,...options};callback(response);return request;}};},process:{argv:['node',mode],env,exit:(code)=>{throw {fixture_exit:code};},stdout:{write:(value)=>{output+=value;}}}},{timeout:1000});
 handlers.get('data')(Buffer.from('fixture-response'));handlers.get('end')();
 }catch(error){if(!Number.isInteger(error.fixture_exit))throw error;exitCode=error.fixture_exit;}
 process.stdout.write(JSON.stringify({calls,exit_code:exitCode,captured,output,timeout_ms:timeoutMs}));"#;
@@ -4575,25 +4628,17 @@ process.stdout.write(JSON.stringify({before,http:httpCount,tls:tlsCount,stdout,e
                 "--http-provider",
                 "github-oauth",
                 "--network-policy-allows-github",
-                "--network-policy-allows-host",
-                "api.anthropic.com",
-                "--network-policy-allows-host",
-                "api.github.com",
-                "--network-policy-allows-host",
-                "api.openai.com",
-                "--network-policy-allows-host",
-                "chatgpt.com",
-                "--network-policy-allows-host",
-                "github.com",
-                "--network-policy-allows-host",
-                "platform.claude.com",
             ]
             .into_iter()
             .map(OsString::from)
             .collect::<Vec<_>>();
+            let mut actual = actual;
+            for host in open_policy_allowed_hosts() {
+                actual.push("--network-policy-allows-host".into());
+                actual.push(host.into());
+            }
             // Runner sockets live in the state root's short per-user socket
             // directory (#2735): `<dir>/runners/<environment id>.sock`.
-            let mut actual = actual;
             for argument in &mut actual {
                 if argument == "/state/runners/00000000-0000-4000-8000-000000000001.sock" {
                     *argument = codewire_local_vmm::socket_dir::predicted(Path::new("/state"))
@@ -4626,6 +4671,13 @@ process.stdout.write(JSON.stringify({before,http:httpCount,tls:tlsCount,stdout,e
                 &[
                     "--may-not-resolve=api.openai.com",
                     "--may-not-resolve=github.com",
+                ][..],
+                &["--boot-secrets-fd", "4"][..],
+                &[
+                    "--managed-credential-clients",
+                    "codex,openai,anthropic,ssh,github",
+                    "--boot-secrets-fd",
+                    "4",
                 ][..],
             ] {
                 let mut candidate = actual.clone();
@@ -4697,7 +4749,7 @@ process.stdout.write(JSON.stringify({before,http:httpCount,tls:tlsCount,stdout,e
             rejects(&reordered);
             rejects(&actual[..20]); // Missing selected GitHub provider.
             rejects(&actual[..22]); // Missing the network policy's GitHub answer.
-            rejects(&actual[..33]); // Missing an allowed host's answer.
+            rejects(&actual[..actual.len() - 2]); // Missing an allowed host's answer.
             let mut additional = actual.clone();
             additional.extend(["--http-provider", "anthropic-api-key"].map(OsString::from));
             rejects(&additional);
@@ -4706,7 +4758,7 @@ process.stdout.write(JSON.stringify({before,http:httpCount,tls:tlsCount,stdout,e
                 &["--may-not-resolve="][..],
                 &["--start-whatever-resolves", "--start-whatever-resolves"][..],
                 &["--start-whatever-resolves", "--may-not-resolve=chatgpt.com"][..],
-                &["--boot-secrets-fd", "4"][..],
+                &["--boot-secrets-fd", "5"][..],
             ] {
                 let mut candidate = actual.clone();
                 candidate.extend(tail.iter().map(OsString::from));

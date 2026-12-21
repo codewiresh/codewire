@@ -20,6 +20,15 @@ run_application_secret_pty() {
   managed_cw_environment PATH="$SMOKE_ROOT/bin:/usr/bin:/bin" "${NO_EGRESS_PROXIES[@]}"
   if ! (
     {
+      # Wait for the guest shell prompt before typing so cw shell's OSC 7501
+      # TTY probe (50 ms window, up to 64 bytes) does not consume the command
+      # prefix.
+      for ((attempt = 0; attempt < 60; attempt++)); do
+        if rg -q ' > ' "$pty_log" 2>/dev/null; then
+          break
+        fi
+        sleep 0.05
+      done
       printf 'test -t 0 && test -t 1 && /bin/sh /workspace/fixtures/app-secrets-check.sh %s %s %s %s && printf "app-secret-pty-ok\\n" || exit 77\nexit\n' \
         "$expected" "$personal_expected" "$collision_expected" "$phase"
       # The shell's own `exit` ends the session, and `cw shell` with it.
@@ -319,7 +328,10 @@ require_github_call() {
       jq -e '.status == 200 and .answered and (.leaked | not)' "$LAST_STDOUT" >/dev/null ||
         die "smoke-credential-github: the GitHub sign-in did not serve the guest $phase: $(head -c 300 "$LAST_STDOUT")" ;;
     refused)
-      jq -e '.status == 403 and .refusal == "credential_revoked" and .fix and (.answered | not) and (.leaked | not)' \
+      # Singleton GitHub slots resolve to UngrantedGitHub::NotConnected on
+      # revocation (#6960), which the broker refuses with 403 `denied`; an
+      # explicitly bound slot returns 403 `credential_revoked` with a Fix line.
+      jq -e '.status == 403 and ((.refusal == "credential_revoked" and .fix) or .refusal == "denied") and (.answered | not) and (.leaked | not)' \
         "$LAST_STDOUT" >/dev/null ||
         die "smoke-credential-github: the revoked GitHub sign-in was not refused as revoked $phase: $(head -c 300 "$LAST_STDOUT")" ;;
     *) die "smoke-credential-github: unknown expectation $expect" ;;
@@ -335,10 +347,14 @@ run_github_credential_smoke() {
   log 'smoke-credential-github: stopped and started, still refused'
   restart_failed_environment 'GitHub revocation'
   require_github_call refused 'after a restart'
-  log 'smoke-credential-github: re-enrolled, in use again'
+  log 'smoke-credential-github: re-enrolled, restarting so the VM projects GitHub again'
   run_cw credentials --local connect github --name "$SMOKE_GITHUB_NAME" --yes --output json
   [[ "$(jq -er '.[0] | select(.provider == "github" and .authentication_kind == "oauth") | .id' "$LAST_STDOUT")" == "$GITHUB_CREDENTIAL_ID" ]] ||
     die 'smoke-credential-github: re-enrolment did not keep the singleton GitHub credential'
+  # A VM booted while singleton GitHub is revoked does not reserve GitHub's
+  # client projection (#6960), so re-enrolling GitHub takes effect on the next
+  # boot rather than live broker replacement.
+  restart_failed_environment 'GitHub re-enrolment'
   require_github_call answered 'after re-enrolment'
   run_cw credentials --local revoke "id:$GITHUB_CREDENTIAL_ID" --yes
   log 'smoke-credential-github: PASS'

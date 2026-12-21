@@ -3631,7 +3631,7 @@ for sqlite_sidecar in "$STATE_ROOT/supervisor.db-wal" "$STATE_ROOT/supervisor.db
   [[ ! -e "$sqlite_sidecar" || "$(stat -c '%a' "$sqlite_sidecar")" == 600 ]] ||
     die "native supervisor database sidecar is not mode 0600: $sqlite_sidecar"
 done
-[[ "$(native_database_value contract)" == '1129797197:13:wal:ok' ]] ||
+[[ "$(native_database_value contract)" == '1129797197:14:wal:ok' ]] ||
   die 'native supervisor database contract drifted'
 wait_for_journal_complete ||
   die "initial create returned before its lifecycle journal became terminal: $(native_database_value journal_summary)"
@@ -3727,7 +3727,7 @@ if [[ "$MANAGED_CREDENTIAL_BROKER" -eq 1 ]]; then
     jq -e '
       length == 1 and
       .[0].status == "revoked" and
-      .[0].revocation_generation == 2 and
+      (.[0].revocation_generation == 2 or .[0].revocation_generation == 3) and
       .[0].protected_store_persistence == "operating_system" and
       .[0].cleanup_pending == false
     ' "$LAST_STDOUT" >/dev/null || die 'synthetic credential revocation metadata drifted'
@@ -3798,7 +3798,7 @@ if [[ "$MANAGED_CREDENTIAL_BROKER" -eq 1 ]]; then
     --fs control-home '/vms/[^/]+/disks/state[.]raw' \
     --fs control-boundary '/vms/[^/]+/disks/state[.]raw' \
     --fs control-base64 '/vms/[^/]+/disks/state[.]raw' \
-    --log '/logs/supervisor[.]log$' --log '/logs/runner-[^/]+[.]log$' --log '/logs/brokers[.]log$'
+    --log '/logs[.]noindex/supervisor[.]log$' --log '/logs[.]noindex/runner-[^/]+[.]log$' --log '/logs[.]noindex/brokers[.]log$'
   assert_boundary_control_split
 
   log 'deleting the environment, credentials, and protected-store entries; the default profile stays'

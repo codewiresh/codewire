@@ -164,6 +164,7 @@ const LOCAL_IDENTITY_RUN_PATH: &str = "/run/codewire/identity-run";
 const CONTAINER_IDENTITY_PATH: &str = "/run/codewire/container/identity.json";
 const CONTAINER_MACHINE_ID_PATH: &str = "/run/codewire/container/machine-id";
 const CONTAINER_HOSTNAME: &str = "codewire";
+const CONTAINER_HOSTNAME_PATH: &str = "/run/codewire/container/hostname";
 const CONTAINER_HOSTS_PATH: &str = "/run/codewire/container/hosts";
 const CONTAINER_RESOLV_CONF_PATH: &str = "/run/codewire/container/resolv.conf";
 const CONTAINER_POWEROFF_SOCKET: &str = "/run/codewire/container/poweroff.sock";
@@ -184,6 +185,7 @@ const CREDENTIAL_INGRESS_SOCKET: &str = "/run/codewire/container/credential.sock
 const CONTAINER_CONTROL_DESTINATION: &str = "/run/codewire-host";
 const CONTAINER_IDENTITY_DESTINATION: &str = "/run/codewire-host/identity.json";
 const CONTAINER_MACHINE_ID_DESTINATION: &str = "/etc/machine-id";
+const CONTAINER_HOSTNAME_DESTINATION: &str = "/etc/hostname";
 const CONTAINER_HOSTS_DESTINATION: &str = "/etc/hosts";
 const CONTAINER_RESOLV_CONF_DESTINATION: &str = "/etc/resolv.conf";
 const CONTAINER_POWEROFF_DESTINATION: &str = "/run/codewire-host/poweroff.sock";
@@ -4179,6 +4181,12 @@ fn prepare_container_control(
         0o444,
     )
     .context("publish environment-specific machine identity")?;
+    write_durable(
+        Path::new(CONTAINER_HOSTNAME_PATH),
+        format!("{CONTAINER_HOSTNAME}\n").as_bytes(),
+        0o444,
+    )
+    .context("publish isolated workspace hostname")?;
     publish_container_hosts(Path::new(CONTAINER_HOSTS_PATH))?;
     write_durable(
         Path::new(CONTAINER_RESOLV_CONF_PATH),
