@@ -45,18 +45,17 @@ def run_one(index: int) -> float:
                 "image": IMAGE,
                 "working_directory": "/workspace",
             },
-            timeout_seconds=TTL_SECONDS,
+            ttl_seconds=TTL_SECONDS,
             labels={"bench": "burst-tti", "slot": str(index)},
         )
-        env_id = env["id"]
         try:
-            client.environments.wait_until_ready(env_id, timeout_seconds=180)
-            res = client.environments.exec(env_id, ["echo", "ok"])
-            if res.exit_code != 0:
-                raise RuntimeError(f"probe failed: exit {res.exit_code}")
+            env.wait_ready(timeout=180)
+            res = env.exec(command=["echo", "ok"])
+            if res["exit_code"] != 0:
+                raise RuntimeError(f"probe failed: exit {res['exit_code']}")
             return time.perf_counter() - start
         finally:
-            client.environments.delete(env_id)
+            env.remove()
 
 
 def percentile(values: list[float], p: float) -> float:
@@ -111,7 +110,10 @@ time cw --cloud checkpoint restore ckpt-1 --env bench-snap-1 --yes
 cw exec --in bench-snap-1 -- ls -lh /workspace/warm.bin
 
 # 5. Clean up every scratch resource by exact name
-cw rm --cloud --yes bench-base bench-snap-1 bench-fork-1 bench-fork-2 bench-fork-3 bench-fork-4
+for env in bench-base bench-snap-1 bench-fork-1 bench-fork-2 bench-fork-3 bench-fork-4; do
+  cw rm --cloud --yes "$env"
+done
+cw --cloud snapshot rm bench-warm
 ```
 
 ## Methodology notes

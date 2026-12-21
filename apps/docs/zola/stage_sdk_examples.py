@@ -26,6 +26,7 @@ CANONICAL_SDK_EXAMPLES: tuple[tuple[str, str], ...] = (
     ("libs/sdk-examples/pi-durable/typescript/durable.ts", "typescript"),
     ("libs/sdk-examples/anchor-browser/python/anchor_browser.py", "python"),
     ("libs/sdk-examples/anchor-browser/typescript/anchor_browser.ts", "typescript"),
+    ("integrations/langchain-codewire/examples/deep_agent_quickstart.py", "python"),
 )
 
 # Documentation route slug (under content/ and output/) that embeds each example;
@@ -34,6 +35,7 @@ SDK_EXAMPLE_PAGES: dict[str, str] = {
     "libs/sdk-examples/pi-durable/typescript/durable.ts": "integrations/pi-durable",
     "libs/sdk-examples/anchor-browser/python/anchor_browser.py": "integrations/anchor-browser",
     "libs/sdk-examples/anchor-browser/typescript/anchor_browser.ts": "integrations/anchor-browser",
+    "integrations/langchain-codewire/examples/deep_agent_quickstart.py": "integrations/langchain-deep-agents",
 }
 
 ALLOWED_EXAMPLE_PATHS: frozenset[str] = frozenset(path for path, _ in CANONICAL_SDK_EXAMPLES)

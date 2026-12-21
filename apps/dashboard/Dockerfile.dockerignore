@@ -18,6 +18,9 @@
 !libs/sdk-examples/**
 libs/sdk-examples/**/node_modules
 libs/sdk-examples/**/node_modules/**
+!integrations/langchain-codewire
+!integrations/langchain-codewire/examples
+!integrations/langchain-codewire/examples/**
 !packages/codewire-design
 !packages/codewire-design/**
 packages/codewire-design/node_modules

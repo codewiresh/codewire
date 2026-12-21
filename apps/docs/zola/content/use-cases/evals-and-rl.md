@@ -1,7 +1,7 @@
 ---
 title: Evals & RL
 description: Run high-concurrency coding evaluations and reinforcement-learning rollouts on hardware-isolated Codewire microVMs with snapshots, live forks, checkpoints, and locked egress.
-updated: 2026-12-16
+updated: 2026-12-21
 weight: 5
 ---
 
@@ -57,7 +57,7 @@ cw --cloud checkpoint restore episode-start --env eval-worker --yes
 
 - **Dedicated guest kernel:** untrusted model code can run `docker build`, `pytest`, `strace`, or `sudo` inside its VM without ever touching the host kernel or sibling trials. See [MicroVMs vs containers](@/comparisons/microvms-vs-containers.md).
 - **Zero leaked credentials:** create eval sandboxes with `--no-profile` (or omit `profile` in the SDK) and pass `--policy locked` so the guest has neither provider keys nor outbound internet.
-- **Deterministic cleanup:** set `--ttl` (`timeout_seconds` in the SDK) on every trial sandbox as a backstop in addition to deleting sandboxes in `finally`, so crashed workers never leave orphaned VMs billing.
+- **Deterministic cleanup:** set `--ttl` (`ttl_seconds` on `environments.create` or `timeout` on `Sandbox.create` in the Python SDK) on every trial sandbox as a backstop in addition to deleting sandboxes in `finally`, so crashed workers never leave orphaned VMs billing.
 
 ## Related
 

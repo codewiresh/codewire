@@ -74,6 +74,7 @@ COPY apps/dashboard/Dockerfile /workspace/apps/dashboard/Dockerfile
 COPY packages/codewire-design/styles.css /workspace/packages/codewire-design/styles.css
 COPY libs/sdk-examples /workspace/libs/sdk-examples
 COPY crates/codewire/examples /workspace/crates/codewire/examples
+COPY integrations/langchain-codewire/examples /workspace/integrations/langchain-codewire/examples
 WORKDIR /workspace/apps/docs/zola
 RUN ./build.sh /out/docs \
   && ./tests/verify.sh /out/docs \

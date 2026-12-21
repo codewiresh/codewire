@@ -25,7 +25,7 @@ spec.loader.exec_module(verify_site)
 
 class SdkExampleEmbedTests(unittest.TestCase):
     def test_canonical_examples_exist_and_stage(self) -> None:
-        self.assertEqual(len(stage_sdk_examples.CANONICAL_SDK_EXAMPLES), 11)
+        self.assertEqual(len(stage_sdk_examples.CANONICAL_SDK_EXAMPLES), 12)
         for relative_path, _ in stage_sdk_examples.CANONICAL_SDK_EXAMPLES:
             text = stage_sdk_examples.read_example_source(SITE_ROOT, relative_path)
             self.assertTrue(text.strip(), f"empty example: {relative_path}")

@@ -1,7 +1,7 @@
 ---
 title: LangChain Deep Agents
 description: Use langchain-codewire to run LangChain Deep Agents and LangGraph workflows inside hardware-isolated Codewire microVMs with snapshots and egress policies.
-updated: 2026-12-16
+updated: 2026-12-21
 weight: 1
 ---
 
@@ -32,37 +32,7 @@ export ANTHROPIC_API_KEY="..."   # or another model provider supported by LangCh
 
 The checked-in quickstart example (`integrations/langchain-codewire/examples/deep_agent_quickstart.py`) provisions a Codewire microVM, attaches `CodewireSandbox` to `create_deep_agent`, runs a task in `/workspace`, and deletes the sandbox automatically when the `with` block exits:
 
-```python
-import os
-from deepagents import create_deep_agent
-from langchain_core.messages import HumanMessage
-from langchain_codewire import CodewireSandbox
-
-model = os.environ.get("DEEPAGENTS_MODEL", "anthropic:claude-sonnet-4-5")
-image = os.environ.get("CODEWIRE_SANDBOX_IMAGE", "python:3.12-slim")
-network_policy = os.environ.get("CODEWIRE_NETWORK_POLICY")
-
-with CodewireSandbox.create(
-    image=image,
-    network_policy=network_policy,
-    labels={"integration": "langchain-codewire", "example": "quickstart"},
-) as backend:
-    print(f"Created Codewire sandbox: {backend.id}")
-    agent = create_deep_agent(model=model, backend=backend)
-    result = agent.invoke(
-        {
-            "messages": [
-                HumanMessage(
-                    content=(
-                        "Create /workspace/hello.py that prints the Python version "
-                        "and 'hello from codewire', run it, and report the output."
-                    )
-                )
-            ]
-        }
-    )
-    print(result["messages"][-1].content)
-```
+{{ sdk_example(file="integrations/langchain-codewire/examples/deep_agent_quickstart.py", syntax="python") }}
 
 Run it from the repository:
 
