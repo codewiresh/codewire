@@ -299,13 +299,17 @@ SELECT 'previous', COALESCE((SELECT CASE created_by WHEN :'owner_user_id' THEN '
   WHEN :'walk_user_id' THEN 'walk_user' ELSE 'other' END
   FROM organizations WHERE slug = :'org_slug'), 'none');
 INSERT INTO organizations (id, name, slug, created_by, rate_card, billing_exempt,
-  auto_top_up_enabled, created_at, updated_at)
+  billing_plan, billing_status, auto_top_up_enabled, created_at, updated_at)
 VALUES (encode(public.gen_random_bytes(16), 'hex'), :'org_name', :'org_slug',
-  :'owner_user_id', 'regular', false, false, NOW(), NOW())
+  :'owner_user_id', 'regular', false, 'payg', 'active', false, NOW(), NOW())
 ON CONFLICT (slug) DO UPDATE SET name = EXCLUDED.name, created_by = EXCLUDED.created_by,
-  rate_card = 'regular', billing_exempt = false, auto_top_up_enabled = false, updated_at = NOW()
+  rate_card = 'regular', billing_exempt = false, billing_plan = 'payg',
+  billing_status = 'active', auto_top_up_enabled = false, updated_at = NOW()
 WHERE organizations.created_by IN (EXCLUDED.created_by, :'walk_user_id')
 RETURNING id AS walk_org_id \gset
+INSERT INTO org_subscriptions (org_id, plan, status, created_at, updated_at)
+VALUES (:'walk_org_id', 'payg', 'active', NOW(), NOW())
+ON CONFLICT (org_id) DO UPDATE SET plan = 'payg', status = 'active', updated_at = NOW();
 WITH walk_links AS (
   DELETE FROM accounts WHERE user_id = :'walk_user_id' RETURNING provider_id
 ), owner_links AS (
@@ -395,7 +399,10 @@ SELECT 'state',
   (SELECT count(*) FROM org_members WHERE org_id = :'walk_org_id'),
   (SELECT count(*) FROM organizations WHERE id = :'walk_org_id' AND created_by = :'owner_user_id'
     AND rate_card = 'regular' AND NOT billing_exempt AND NOT auto_top_up_enabled
+    AND billing_plan = 'payg' AND billing_status = 'active'
     AND deletion_state = 'active' AND suspended_at IS NULL),
+  (SELECT count(*) FROM org_subscriptions WHERE org_id = :'walk_org_id'
+    AND plan = 'payg' AND status = 'active'),
   (SELECT count(*) FROM api_keys WHERE user_id IN (:'walk_user_id', :'owner_user_id')),
   (SELECT count(*) FROM org_invitations WHERE org_id = :'walk_org_id' AND status = 'pending'),
   (SELECT count(*) FROM rate_limit_overrides WHERE user_id = :'walk_user_id'
@@ -421,8 +428,8 @@ state="$(awk -F'|' '$1 == "state" { $1 = ""; print substr($0, 2) }' "$DB_RESULT"
 [[ "$removed" =~ ^[0-9]+(\ [0-9]+){8}$ ]] || die 'the database returned no removal counts'
 # walk: flags, password, sign-ins, memberships, member role, other assignments;
 # owner: flags, sign-ins, sessions and CLI sign-ins, memberships, owner role;
-# organization: members, its row, API keys, invitations, org_create, quota, credit.
-readonly EXPECTED_STATE='1 1 1 1 1 0 1 0 0 1 1 2 1 0 0 1 1 1'
+# organization: members, its row, active payg subscription, API keys, invitations, org_create, quota, credit.
+readonly EXPECTED_STATE='1 1 1 1 1 0 1 0 0 1 1 2 1 1 0 0 1 1 1'
 [[ "$state" == "$EXPECTED_STATE" ]] ||
   die "the database did not reach the expected account state (got: ${state:-none}; want: $EXPECTED_STATE)"
 read -r links memberships members assignments invitations keys owner_links owner_sessions \

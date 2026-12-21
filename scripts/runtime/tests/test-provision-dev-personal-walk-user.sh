@@ -57,12 +57,12 @@ if [[ "$sql" == *'INSERT INTO users'* ]]; then
     *) printf 'previous|owner\n' ;;
   esac
   printf 'removed|1|2|1|1|1|0|1|2|3\n'
-  good='1|1|1|1|1|0|1|0|0|1|1|2|1|0|0|1|1|1'
+  good='1|1|1|1|1|0|1|0|0|1|1|2|1|1|0|0|1|1|1'
   case "$MOCK_MODE" in
     bad_state) printf 'state|%s\n' "${good/|2|/|3|}" ;;
     over_credit) printf 'state|%s0\n' "${good%1}" ;;
-    owner_sign_in) printf 'state|1|1|1|1|1|0|1|1|0|1|1|2|1|0|0|1|1|1\n' ;;
-    walk_admin) printf 'state|1|1|1|1|0|0|1|0|0|1|1|2|1|0|0|1|1|1\n' ;;
+    owner_sign_in) printf 'state|1|1|1|1|1|0|1|1|0|1|1|2|1|1|0|0|1|1|1\n' ;;
+    walk_admin) printf 'state|1|1|1|1|0|0|1|0|0|1|1|2|1|1|0|0|1|1|1\n' ;;
     *) printf 'state|%s\n' "$good" ;;
   esac
 elif [[ "$sql" == *"'session ' ||"* ]]; then
@@ -287,7 +287,9 @@ done
 ! grep -qF ":'walk_user_id', 'owner'" "$CASE/state/psql.sql" || fail 'create: the walk account is made an owner'
 # Ownership: the owner makes the organization, and only an organization the
 # owner or the walk account made may be taken over; any other stops psql.
-for statement in ":'owner_user_id', 'regular', false, false, NOW(), NOW())" \
+for statement in ":'owner_user_id', 'regular', false, 'payg', 'active', false, NOW(), NOW())" \
+  "INSERT INTO org_subscriptions (org_id, plan, status, created_at, updated_at)" \
+  "VALUES (:'walk_org_id', 'payg', 'active', NOW(), NOW())" \
   'ON CONFLICT (slug) DO UPDATE SET name = EXCLUDED.name, created_by = EXCLUDED.created_by,' \
   "WHERE organizations.created_by IN (EXCLUDED.created_by, :'walk_user_id')" \
   'RETURNING id AS walk_org_id \gset'; do
