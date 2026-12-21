@@ -33,6 +33,58 @@ impl OperationNotes {
 }
 
 impl Supervisor {
+    /// Resolve `reference` and its shared read-only image disk (when the
+    /// pinned guest supports shared image disks). When the digest metadata is
+    /// cached and its shared image disk is already admitted, skips re-hashing
+    /// the compressed OCI layer blobs that will not be read.
+    pub(super) async fn resolve_workspace_image_and_disk(
+        &self,
+        name: &str,
+        reference: &RegistryReference,
+        content: &ContentStore,
+        pinned: Option<ResolvedImage>,
+        artifact_generation: &str,
+    ) -> Result<
+        (
+            ResolvedImage,
+            Option<crate::workspace_generation::WorkspaceImageDisk>,
+            Option<crate::image_disk::ImageDiskLock>,
+        ),
+        SupervisorError,
+    > {
+        if pinned.is_none() {
+            let size = self.core().recorded_size(reference)?;
+            let architecture = crate::oci::OciArchitecture::native().ok();
+            let cached_meta = size.zip(architecture).and_then(|(size, architecture)| {
+                crate::oci::cached_digest_image_metadata(reference, size, architecture, content)
+            });
+            if let Some(image) = cached_meta
+                && let Some((disk, lock)) =
+                    image_disks::open_cached(self, artifact_generation, &image).await?
+            {
+                let mut core = self.core();
+                core.cache_download(name, image_blobs(&image))?;
+                core.note_cached_image(name)?;
+                core.record_retained_image_disk(reference, &disk.image_disk_id)?;
+                diagnostic_log::record(self.log.as_deref(), "workspace_image_cached", &[]);
+                return Ok((image, Some(disk), Some(lock)));
+            }
+        }
+        let image = self
+            .resolve_workspace_image(name, reference, content, pinned)
+            .await?;
+        let (image_disk, lock) =
+            match image_disks::resolve_or_build(self, artifact_generation, &image).await? {
+                Some((disk, lock)) => {
+                    self.core()
+                        .record_retained_image_disk(reference, &disk.image_disk_id)?;
+                    (Some(disk), Some(lock))
+                }
+                None => (None, None),
+            };
+        Ok((image, image_disk, lock))
+    }
+
     pub(super) async fn resolve_workspace_image(
         &self,
         name: &str,

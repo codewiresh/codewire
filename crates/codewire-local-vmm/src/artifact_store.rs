@@ -43,11 +43,14 @@ impl RuntimeArtifactStore {
         })
     }
 
-    pub(crate) async fn admit_source(
+    /// Admit the installed runtime from `artifact_lock_path` and return both
+    /// its generation and the already-admitted artifacts so callers do not
+    /// re-hash and re-probe the same generation immediately afterwards.
+    pub(crate) async fn admit_source_opened(
         &self,
         artifact_lock_path: &Path,
         artifact_root: &Path,
-    ) -> Result<String, RuntimeArtifactStoreError> {
+    ) -> Result<(String, AdmittedArtifacts), RuntimeArtifactStoreError> {
         self.cleanup_stale_ingest()?;
         let lock = ArtifactLock::read(artifact_lock_path)?;
         let generation = lock.generation()?;
@@ -56,8 +59,8 @@ impl RuntimeArtifactStore {
                 if stored != lock {
                     return Err(RuntimeArtifactStoreError::GenerationCollision(generation));
                 }
-                let _ = self.open_generation(&generation).await?;
-                return Ok(generation);
+                let admitted = self.open_generation(&generation).await?;
+                return Ok((generation, admitted));
             }
             Err(error) if error.is_not_found() => {}
             Err(error) => return Err(error),
@@ -76,8 +79,8 @@ impl RuntimeArtifactStore {
         if stored != lock {
             return Err(RuntimeArtifactStoreError::GenerationCollision(generation));
         }
-        let _ = self.open_generation(&generation).await?;
-        Ok(generation)
+        let admitted = self.open_generation(&generation).await?;
+        Ok((generation, admitted))
     }
 
     pub(crate) async fn open_generation(
@@ -99,6 +102,19 @@ impl RuntimeArtifactStore {
         let lock = cached_lock(&self.read_generation(generation)?);
         let initramfs = crate::artifact::admit_data_file(&self.blobs, &lock.initramfs)?;
         Ok(crate::artifact::declared_guest_abi(&initramfs)?)
+    }
+
+    /// Admit only `generation`'s initramfs blob without probing executables.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn admit_generation_initramfs(
+        &self,
+        generation: &str,
+    ) -> Result<AdmittedArtifact, RuntimeArtifactStoreError> {
+        let lock = cached_lock(&self.read_generation(generation)?);
+        Ok(crate::artifact::admit_data_file(
+            &self.blobs,
+            &lock.initramfs,
+        )?)
     }
 
     /// Whether `generation`'s guest init supports shared read-only image disks

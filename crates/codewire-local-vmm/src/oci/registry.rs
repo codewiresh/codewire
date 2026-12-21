@@ -104,10 +104,11 @@ impl ResolvedImage {
         Ok(())
     }
 
-    /// The image a stored source document describes, with everything it
-    /// names verified in `store`: a pinned synthetic image, or a digest
-    /// already cached (#4968).
-    pub(crate) fn from_cached_source(
+    /// The image a stored source document describes, with its index, manifest,
+    /// config, and diff_id list verified in `store`, without hashing every
+    /// compressed layer blob. Callers that will read layer blobs must call
+    /// [`Self::verify_cached`] before using them.
+    pub(crate) fn from_cached_source_metadata(
         source_reference: String,
         architecture: OciArchitecture,
         source: ResolvedDescriptor,
@@ -149,6 +150,22 @@ impl ResolvedImage {
             config,
             layers,
         };
+        image.verify_cached_metadata(store)?;
+        Ok(image)
+    }
+
+    /// The image a stored source document describes, with everything it
+    /// names verified in `store`: a pinned synthetic image, or a digest
+    /// already cached (#4968).
+    #[cfg(all(target_os = "linux", feature = "synthetic-oci-input-smoke"))]
+    pub(crate) fn from_cached_source(
+        source_reference: String,
+        architecture: OciArchitecture,
+        source: ResolvedDescriptor,
+        store: &ContentStore,
+    ) -> Result<Self, RegistryResolverError> {
+        let image =
+            Self::from_cached_source_metadata(source_reference, architecture, source, store)?;
         image.verify_cached(store)?;
         Ok(image)
     }

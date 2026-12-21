@@ -443,17 +443,7 @@ impl AdmittedArtifacts {
     }
 
     pub(crate) fn require_current_guest_seed_abi(&self) -> Result<(), ArtifactError> {
-        if self.initramfs.guest_seed_abi_verified {
-            self.initramfs.revalidate()?;
-            return Ok(());
-        }
-        let init = read_canonical_initramfs_entry(&self.initramfs, b"init")?;
-        if !init_matches_current_guest_seed_abi(&init) {
-            return Err(ArtifactError::GuestSeedProtocolUnsupported(
-                self.initramfs.path().to_owned(),
-            ));
-        }
-        Ok(())
+        require_initramfs_guest_seed_abi(&self.initramfs)
     }
 
     /// What the guest init declares in its one ABI marker, such as
@@ -625,6 +615,8 @@ pub enum ArtifactError {
     #[cfg(target_os = "linux")]
     #[error("virtiofsd lock must pin release {expected}")]
     WrongVirtiofsdRelease { expected: &'static str },
+    #[error("artifact admission worker panicked")]
+    AdmissionWorker,
     #[cfg(target_os = "linux")]
     #[error("runtime executable version probe failed")]
     VersionProbe,
@@ -888,20 +880,21 @@ impl ArtifactLock {
                         }
                     });
 
-                    let cloud_hypervisor =
-                        ch_task.join().map_err(|_| ArtifactError::VersionProbe)??;
+                    let cloud_hypervisor = ch_task
+                        .join()
+                        .map_err(|_| ArtifactError::AdmissionWorker)??;
                     let virtiofsd = virtiofsd_task
                         .join()
-                        .map_err(|_| ArtifactError::VersionProbe)??;
+                        .map_err(|_| ArtifactError::AdmissionWorker)??;
                     let kernel = kernel_task
                         .join()
-                        .map_err(|_| ArtifactError::VersionProbe)??;
+                        .map_err(|_| ArtifactError::AdmissionWorker)??;
                     let initramfs = initramfs_task
                         .join()
-                        .map_err(|_| ArtifactError::VersionProbe)??;
+                        .map_err(|_| ArtifactError::AdmissionWorker)??;
                     let igvm = igvm_task
                         .join()
-                        .map_err(|_| ArtifactError::VersionProbe)??;
+                        .map_err(|_| ArtifactError::AdmissionWorker)??;
                     Ok::<_, ArtifactError>((cloud_hypervisor, virtiofsd, kernel, initramfs, igvm))
                 })?;
 
@@ -924,15 +917,36 @@ impl ArtifactLock {
         }
         #[cfg(target_os = "macos")]
         {
-            let vz_runner = admit_macho(&root, &self.vz_runner)?;
-            let (e2fsprogs, git) = self.admit_tools(&root)?;
+            // Hash and structurally validate macOS runtime artifacts in
+            // parallel across cores so admission avoids serializing reads on
+            // one thread.
+            let (vz_runner, (e2fsprogs, git), kernel, initramfs) = std::thread::scope(|scope| {
+                let vz_task = scope.spawn(|| admit_macho(&root, &self.vz_runner));
+                let tools_task = scope.spawn(|| self.admit_tools(&root));
+                let kernel_task = scope.spawn(|| {
+                    let artifact = admit_one(&root, &self.kernel, false)?;
+                    with_opened(&root, &artifact, |file| {
+                        validate_kernel(file, artifact.path(), architecture)
+                    })?;
+                    Ok::<_, ArtifactError>(artifact)
+                });
+                let initramfs_task =
+                    scope.spawn(|| admit_initramfs(&root, &self.initramfs, architecture));
 
-            let kernel = admit_one(&root, &self.kernel, false)?;
-            with_opened(&root, &kernel, |file| {
-                validate_kernel(file, kernel.path(), architecture)
+                let vz_runner = vz_task
+                    .join()
+                    .map_err(|_| ArtifactError::AdmissionWorker)??;
+                let tools = tools_task
+                    .join()
+                    .map_err(|_| ArtifactError::AdmissionWorker)??;
+                let kernel = kernel_task
+                    .join()
+                    .map_err(|_| ArtifactError::AdmissionWorker)??;
+                let initramfs = initramfs_task
+                    .join()
+                    .map_err(|_| ArtifactError::AdmissionWorker)??;
+                Ok::<_, ArtifactError>((vz_runner, tools, kernel, initramfs))
             })?;
-
-            let initramfs = admit_initramfs(&root, &self.initramfs, architecture)?;
 
             Ok(AdmittedArtifacts {
                 vz_runner,
@@ -1059,6 +1073,22 @@ pub(crate) fn validate_parameter_path(path: &Path) -> Result<(), ArtifactError> 
 /// What an initramfs's guest init declares in its one ABI marker, such as
 /// `seed=13;cw_catalog=1;net=2`. An init without exactly one marker, or with
 /// one that is not printable ASCII, is unsupported.
+pub(crate) fn require_initramfs_guest_seed_abi(
+    initramfs: &AdmittedArtifact,
+) -> Result<(), ArtifactError> {
+    if initramfs.guest_seed_abi_verified {
+        initramfs.revalidate()?;
+        return Ok(());
+    }
+    let init = read_canonical_initramfs_entry(initramfs, b"init")?;
+    if !init_matches_current_guest_seed_abi(&init) {
+        return Err(ArtifactError::GuestSeedProtocolUnsupported(
+            initramfs.path().to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn declared_guest_abi(initramfs: &AdmittedArtifact) -> Result<String, ArtifactError> {
     let init = read_canonical_initramfs_entry(initramfs, b"init")?;
     let unsupported = || ArtifactError::GuestSeedProtocolUnsupported(initramfs.path().to_owned());

@@ -5,6 +5,26 @@
 
 use super::*;
 
+pub(super) fn require_vm_only_guest_for_plan_admitted(
+    artifacts: &crate::artifact::AdmittedArtifacts,
+    workspace_plan: &WorkspacePlan,
+) -> Result<(), SupervisorError> {
+    let keeps_paths = workspace_plan.inputs.iter().any(
+        |input| matches!(input, WorkspaceInput::Direct { vm_only, .. } if !vm_only.is_empty()),
+    );
+    let root_share = workspace_plan.inputs.iter().any(|input| {
+        matches!(input, WorkspaceInput::Direct { destination, .. }
+            if destination == codewire_vmm_guest_probe::WORKSPACE_ROOT)
+    });
+    if keeps_paths {
+        artifacts.require_vm_only_guest()?;
+    }
+    if root_share {
+        artifacts.require_workspace_root_share_guest()?;
+    }
+    Ok(())
+}
+
 impl Supervisor {
     pub(super) async fn require_environment_guest_seed_abi(
         &self,
@@ -31,7 +51,19 @@ impl Supervisor {
         Ok(())
     }
 
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub(super) async fn admit_start_boot_inputs(&self, name: &str) -> Result<(), SupervisorError> {
+        let generation = self.start_boot_artifact_generation(name)?;
+        let engine = PrivateRoot::open(&self.config.engine_root())?;
+        let artifacts = RuntimeArtifactStore::create(&engine)
+            .map_err(artifact_store_error)?
+            .open_generation(&generation)
+            .await
+            .map_err(artifact_store_error)?;
+        self.admit_start_boot_inputs_with(name, &artifacts).await
+    }
+
+    fn start_boot_artifact_generation(&self, name: &str) -> Result<String, SupervisorError> {
         let environment = self.environment(name)?;
         let staging = environment.staging_workspace_generation.is_some();
         let generation = if !staging
@@ -48,21 +80,20 @@ impl Supervisor {
                 .ok_or(SupervisorError::InvalidState)?
         } else {
             artifact_generation_for_boot(&environment, staging)?
-        }
-        .to_owned();
-        self.require_guest_seed_abi_for_generation(&generation)
-            .await?;
-        let workspace_plan = self.environment(name)?.workspace_plan.clone();
-        self.require_vm_only_guest_for_plan(&generation, &workspace_plan)
-            .await?;
-        if self.environment(name)?.cw_runtime.is_some() {
-            let engine = PrivateRoot::open(&self.config.engine_root())?;
-            RuntimeArtifactStore::create(&engine)
-                .map_err(artifact_store_error)?
-                .open_generation(&generation)
-                .await
-                .map_err(artifact_store_error)?
-                .require_live_cw_runtime_publisher()?;
+        };
+        Ok(generation.to_owned())
+    }
+
+    async fn admit_start_boot_inputs_with(
+        &self,
+        name: &str,
+        artifacts: &crate::artifact::AdmittedArtifacts,
+    ) -> Result<(), SupervisorError> {
+        artifacts.require_current_guest_seed_abi()?;
+        let environment = self.environment(name)?;
+        require_vm_only_guest_for_plan_admitted(artifacts, &environment.workspace_plan)?;
+        if environment.cw_runtime.is_some() {
+            artifacts.require_live_cw_runtime_publisher()?;
         }
         self.admit_environment_cw_runtime(name).await?;
         Ok(())
@@ -103,19 +134,22 @@ impl Supervisor {
         let Some(current) = environment.active_artifact_generation.clone() else {
             return Ok(None);
         };
-        match self.require_guest_seed_abi_for_generation(&current).await {
+        let engine = PrivateRoot::open(&self.config.engine_root())?;
+        let initramfs = RuntimeArtifactStore::create(&engine)
+            .map_err(artifact_store_error)?
+            .admit_generation_initramfs(&current)
+            .map_err(artifact_store_error)?;
+        match crate::artifact::require_initramfs_guest_seed_abi(&initramfs) {
             Ok(()) => Ok(None),
-            Err(SupervisorError::Artifact(
-                crate::artifact::ArtifactError::GuestSeedProtocolUnsupported(_),
-            )) => {
+            Err(crate::artifact::ArtifactError::GuestSeedProtocolUnsupported(_)) => {
                 // An init older than the marker declares nothing; it still
                 // moves, and is named for what it is.
-                let declared = self.guest_abi_for_generation(&current).await;
+                let declared = crate::artifact::declared_guest_abi(&initramfs);
                 Ok(Some(
                     declared.unwrap_or_else(|_| "an unmarked guest".to_owned()),
                 ))
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -138,17 +172,29 @@ impl Supervisor {
     /// effects. Its `StageWorkspaceGeneration` then stages the installed
     /// assets, which the runner admits again as it boots.
     pub(super) async fn admit_start_or_move(&self, name: &str) -> Result<(), SupervisorError> {
-        // A staged move boots its staged assets, which are admitted as such.
-        if !staged_runtime_move(&self.environment(name)?)
-            && self.start_moves_from(name).await?.is_some()
-        {
-            let installed = self.admit_current_artifact_generation().await?;
-            self.require_guest_seed_abi_for_generation(&installed)
-                .await?;
-            self.admit_environment_cw_runtime(name).await?;
-            return Ok(());
+        let environment = self.environment(name)?;
+        let can_move = !staged_runtime_move(&environment)
+            && environment.state != StoredEnvironmentState::Running
+            && environment.staging_workspace_generation.is_none()
+            && environment.staging_artifact_generation.is_none();
+        let generation = self.start_boot_artifact_generation(name)?;
+        let engine = PrivateRoot::open(&self.config.engine_root())?;
+        let artifacts = RuntimeArtifactStore::create(&engine)
+            .map_err(artifact_store_error)?
+            .open_generation(&generation)
+            .await
+            .map_err(artifact_store_error)?;
+        match artifacts.require_current_guest_seed_abi() {
+            Ok(()) => self.admit_start_boot_inputs_with(name, &artifacts).await,
+            Err(crate::artifact::ArtifactError::GuestSeedProtocolUnsupported(_)) if can_move => {
+                let (_, installed_artifacts) =
+                    self.admit_current_artifact_generation_opened().await?;
+                installed_artifacts.require_current_guest_seed_abi()?;
+                self.admit_environment_cw_runtime(name).await?;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
         }
-        self.admit_start_boot_inputs(name).await
     }
 
     /// A fork's snapshot assets: a VM checkpoint's must speak the installed
@@ -195,9 +241,9 @@ impl Supervisor {
         {
             return Ok(None);
         }
-        let artifact_generation = self.admit_current_artifact_generation().await?;
-        self.require_guest_seed_abi_for_generation(&artifact_generation)
-            .await?;
+        let (artifact_generation, installed_artifacts) =
+            self.admit_current_artifact_generation_opened().await?;
+        installed_artifacts.require_current_guest_seed_abi()?;
         let environment = self.environment(name)?;
         // The guest cw is part of the runtime: a bound environment's catalog
         // moves with its boot assets, since the earlier guest cw cannot speak

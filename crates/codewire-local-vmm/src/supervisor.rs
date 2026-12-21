@@ -2091,13 +2091,20 @@ impl SupervisorCore {
 }
 
 impl Supervisor {
-    async fn admit_current_artifact_generation(&self) -> Result<String, SupervisorError> {
+    pub(super) async fn admit_current_artifact_generation_opened(
+        &self,
+    ) -> Result<(String, crate::artifact::AdmittedArtifacts), SupervisorError> {
         let engine = PrivateRoot::open(&self.config.engine_root())?;
         RuntimeArtifactStore::create(&engine)
             .map_err(artifact_store_error)?
-            .admit_source(&self.config.artifact_lock, &self.config.artifact_root)
+            .admit_source_opened(&self.config.artifact_lock, &self.config.artifact_root)
             .await
             .map_err(artifact_store_error)
+    }
+
+    async fn admit_current_artifact_generation(&self) -> Result<String, SupervisorError> {
+        let (generation, _) = self.admit_current_artifact_generation_opened().await?;
+        Ok(generation)
     }
 }
 
@@ -2132,28 +2139,20 @@ impl Supervisor {
         Ok(())
     }
 
-    async fn preflight(&self) -> Result<String, SupervisorError> {
+    async fn preflight(
+        &self,
+    ) -> Result<(String, crate::artifact::AdmittedArtifacts), SupervisorError> {
         #[cfg(target_os = "macos")]
         self.core().require_vz_helper()?;
-        let artifact_generation = self.admit_current_artifact_generation().await?;
-        let engine = PrivateRoot::open(&self.config.engine_root())?;
-        RuntimeArtifactStore::create(&engine)
-            .map_err(artifact_store_error)?
-            .open_generation(&artifact_generation)
-            .await
-            .map_err(artifact_store_error)?
-            .require_current_guest_seed_abi()?;
+        let (artifact_generation, artifacts) =
+            self.admit_current_artifact_generation_opened().await?;
+        artifacts.require_current_guest_seed_abi()?;
         if fs::symlink_metadata(self.config.cw_runtime_lock()).is_ok() {
-            RuntimeArtifactStore::create(&engine)
-                .map_err(artifact_store_error)?
-                .open_generation(&artifact_generation)
-                .await
-                .map_err(artifact_store_error)?
-                .require_live_cw_runtime_publisher()?;
+            artifacts.require_live_cw_runtime_publisher()?;
         }
         #[cfg(target_os = "linux")]
         crate::linux::preflight::preflight().map_err(RunnerError::from)?;
-        Ok(artifact_generation)
+        Ok((artifact_generation, artifacts))
     }
 
     async fn prepare_create_workspace_plan(
@@ -2334,19 +2333,15 @@ impl Supervisor {
         let engine = PrivateRoot::open(&self.config.engine_root())?;
         let content = ContentStore::create(&engine)?;
         let pinned = self.core().matching_synthetic_workspace_image(&reference)?;
-        let image = self
-            .resolve_workspace_image(name, &reference, &content, pinned)
+        let (image, image_disk, lock) = self
+            .resolve_workspace_image_and_disk(
+                name,
+                &reference,
+                &content,
+                pinned,
+                &artifact_generation,
+            )
             .await?;
-        let resolved_disk =
-            image_disks::resolve_or_build(self, &artifact_generation, &image).await?;
-        let (image_disk, lock) = match resolved_disk {
-            Some((disk, lock)) => {
-                self.core()
-                    .record_retained_image_disk(&reference, &disk.image_disk_id)?;
-                (Some(disk), Some(lock))
-            }
-            None => (None, None),
-        };
         let resolution = self.core().spawn_skill_snapshot_resolution(
             name,
             &project,
@@ -2405,42 +2400,38 @@ impl Supervisor {
 
         let project: codewire_project::ProjectSpec =
             serde_json::from_slice(project_spec_json).map_err(|_| SupervisorError::InvalidState)?;
-        let (artifact_generation, image, root_disk_bytes, image_disk, lock) = if parameters
-            .refresh_skills
-        {
-            (
-                active.artifact_generation.clone(),
-                active.image.clone(),
-                active.root_disk_bytes,
-                active.image_disk.clone(),
-                None,
-            )
-        } else {
-            let reference = RegistryReference::parse(&project.image)?;
-            let artifact_generation = self.admit_current_artifact_generation().await?;
-            let engine = PrivateRoot::open(&self.config.engine_root())?;
-            let content = ContentStore::create(&engine)?;
-            let pinned = self.core().matching_synthetic_workspace_image(&reference)?;
-            let image = self
-                .resolve_workspace_image(name, &reference, &content, pinned)
-                .await?;
-            let (image_disk, lock) =
-                match image_disks::resolve_or_build(self, &artifact_generation, &image).await? {
-                    Some((disk, lock)) => {
-                        self.core()
-                            .record_retained_image_disk(&reference, &disk.image_disk_id)?;
-                        (Some(disk), Some(lock))
-                    }
-                    None => (None, None),
-                };
-            (
-                artifact_generation,
-                image,
-                DEFAULT_OCI_ROOT_DISK_BYTES,
-                image_disk,
-                lock,
-            )
-        };
+        let (artifact_generation, image, root_disk_bytes, image_disk, lock) =
+            if parameters.refresh_skills {
+                (
+                    active.artifact_generation.clone(),
+                    active.image.clone(),
+                    active.root_disk_bytes,
+                    active.image_disk.clone(),
+                    None,
+                )
+            } else {
+                let reference = RegistryReference::parse(&project.image)?;
+                let artifact_generation = self.admit_current_artifact_generation().await?;
+                let engine = PrivateRoot::open(&self.config.engine_root())?;
+                let content = ContentStore::create(&engine)?;
+                let pinned = self.core().matching_synthetic_workspace_image(&reference)?;
+                let (image, image_disk, lock) = self
+                    .resolve_workspace_image_and_disk(
+                        name,
+                        &reference,
+                        &content,
+                        pinned,
+                        &artifact_generation,
+                    )
+                    .await?;
+                (
+                    artifact_generation,
+                    image,
+                    DEFAULT_OCI_ROOT_DISK_BYTES,
+                    image_disk,
+                    lock,
+                )
+            };
         let plan_generation = match active.skill_snapshot.as_ref() {
             Some(snapshot) => snapshot
                 .plan_generation()
@@ -2831,12 +2822,28 @@ impl Supervisor {
                     let admitted = if self.environment(&request.name).is_ok() {
                         None
                     } else {
-                        let artifact_generation = match restore.as_ref() {
-                            Some(restore) => restore.artifact_generation.clone(),
-                            None => self.preflight().await?,
+                        let (artifact_generation, preflight_artifacts) = match restore.as_ref() {
+                            Some(restore) => (restore.artifact_generation.clone(), None),
+                            None => {
+                                let (generation, artifacts) = self.preflight().await?;
+                                (generation, Some(artifacts))
+                            }
                         };
-                        self.require_vm_only_guest_for_plan(&artifact_generation, workspace_plan)
-                            .await?;
+                        match preflight_artifacts.as_ref() {
+                            Some(artifacts) => {
+                                runtime_move::require_vm_only_guest_for_plan_admitted(
+                                    artifacts,
+                                    workspace_plan,
+                                )?
+                            }
+                            None => {
+                                self.require_vm_only_guest_for_plan(
+                                    &artifact_generation,
+                                    workspace_plan,
+                                )
+                                .await?;
+                            }
+                        }
                         // A VM checkpoint fork boots its recorded catalog,
                         // never the installed runtime (#3046).
                         let cw_runtime = match restore
@@ -4445,13 +4452,7 @@ impl Supervisor {
             .open_generation(generation)
             .await
             .map_err(artifact_store_error)?;
-        if keeps_paths {
-            artifacts.require_vm_only_guest()?;
-        }
-        if root_share {
-            artifacts.require_workspace_root_share_guest()?;
-        }
-        Ok(())
+        runtime_move::require_vm_only_guest_for_plan_admitted(&artifacts, workspace_plan)
     }
 
     /// Admit the installed cw runtime source and return its catalog generation.

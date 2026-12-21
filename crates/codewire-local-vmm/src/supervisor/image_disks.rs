@@ -27,6 +27,65 @@ use crate::workspace_generation::WorkspaceImageDisk;
 
 const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 
+/// Open an already-admitted shared read-only image disk for `image` without
+/// building one, returning both the workspace metadata and the held per-image
+/// lock. Returns `Ok(None)` when the pinned guest init predates shared image
+/// disk support or when the disk is not yet built.
+pub(super) async fn open_cached(
+    supervisor: &Supervisor,
+    artifact_generation: &str,
+    image: &ResolvedImage,
+) -> Result<Option<(WorkspaceImageDisk, ImageDiskLock)>, SupervisorError> {
+    let engine_root = supervisor.config.engine_root();
+    let generation = artifact_generation.to_owned();
+    let supported = tokio::task::spawn_blocking(move || -> Result<bool, SupervisorError> {
+        let engine = PrivateRoot::open(&engine_root)?;
+        let store = RuntimeArtifactStore::create(&engine).map_err(artifact_store_error)?;
+        store
+            .guest_supports_image_disk(&generation)
+            .map_err(artifact_store_error)
+    })
+    .await
+    .map_err(|_| SupervisorError::WorkspaceGenerationProvisionTask)??;
+    if !supported {
+        return Ok(None);
+    }
+
+    let architecture = match image.architecture {
+        OciArchitecture::Amd64 => "amd64",
+        OciArchitecture::Arm64 => "arm64",
+    };
+    let disk_id = image_disk_id(architecture, image.manifest.digest.hex())?;
+
+    let engine_root = supervisor.config.engine_root();
+    let disk_id_for_lock = disk_id.clone();
+    let existing = tokio::task::spawn_blocking(
+        move || -> Result<Option<(AdmittedImageDisk, ImageDiskLock)>, SupervisorError> {
+            let engine = PrivateRoot::open(&engine_root)?;
+            let store = ImageDiskStore::create(&engine)?;
+            let lock = store.lock(&disk_id_for_lock, Instant::now() + LOCK_WAIT_TIMEOUT)?;
+            match store.open(&lock) {
+                Ok(admitted) => Ok(Some((admitted, lock))),
+                Err(ImageDiskError::NotFound(_)) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        },
+    )
+    .await
+    .map_err(|_| SupervisorError::WorkspaceGenerationProvisionTask)??;
+
+    Ok(existing.map(|(admitted, lock)| {
+        diagnostic_log::record(supervisor.log.as_deref(), "image_disk_cached", &[]);
+        (
+            WorkspaceImageDisk {
+                image_disk_id: admitted.record.image_disk_id,
+                build_id: admitted.record.build_id,
+            },
+            lock,
+        )
+    }))
+}
+
 /// Resolve an existing shared image disk or build one with an isolated builder
 /// child, returning both the workspace metadata and the held per-image lock so
 /// collection cannot run before the VM record commits.
