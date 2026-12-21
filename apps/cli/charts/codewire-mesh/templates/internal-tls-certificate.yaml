@@ -1,0 +1,30 @@
+{{- if .Values.internalTls.certificate.enabled }}
+# Server identity of Mesh's cluster-internal TLS listener, used by
+# orchestration's CreateEnvironment network admission (codewire#5639).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "codewire-mesh.fullname" . }}-internal
+  labels:
+    {{- include "codewire-mesh.labels" . | nindent 4 }}
+spec:
+  secretName: {{ .Values.internalTls.secretName }}
+  issuerRef:
+    name: {{ .Values.internalTls.certificate.issuerName }}
+    kind: {{ .Values.internalTls.certificate.issuerKind }}
+    group: {{ .Values.internalTls.certificate.issuerGroup }}
+  dnsNames:
+    - {{ include "codewire-mesh.fullname" . }}-http.{{ .Release.Namespace }}.svc.cluster.local
+  duration: 24h
+  renewBefore: 8h
+  isCA: false
+  revisionHistoryLimit: 1
+  usages:
+    - digital signature
+    - server auth
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+    rotationPolicy: Always
+{{- end }}

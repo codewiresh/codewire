@@ -2,13 +2,19 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use codewire_tls::ConnectOriginTransport;
+use codewire_tls::{ConnectOriginTransport, ServerTlsFiles};
 
 use url::Host;
 
 pub const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8080";
+pub const DEFAULT_INTERNAL_TLS_ADDR: &str = "0.0.0.0:8443";
 pub const MESH_URL_ENV: &str = "CODEWIRE_MESH_URL";
 pub const LISTEN_ADDR_ENV: &str = "CODEWIRE_MESH_LISTEN_ADDR";
+/// Cluster-internal HTTPS listener for in-cluster callers such as
+/// orchestration's CreateEnvironment network admission (#5639).
+pub const INTERNAL_TLS_ADDR_ENV: &str = "CODEWIRE_MESH_INTERNAL_TLS_ADDR";
+pub const INTERNAL_TLS_CERT_FILE_ENV: &str = "CODEWIRE_MESH_INTERNAL_TLS_CERT_FILE";
+pub const INTERNAL_TLS_KEY_FILE_ENV: &str = "CODEWIRE_MESH_INTERNAL_TLS_KEY_FILE";
 pub const DERP_URL_ENV: &str = "CODEWIRE_MESH_DERP_URL";
 /// Optional JSON array of multi-region DERP relays and per-region STUN servers.
 pub const DERP_REGIONS_JSON_ENV: &str = "CODEWIRE_MESH_DERP_REGIONS_JSON";
@@ -165,9 +171,40 @@ pub struct DerpRegionConfig {
     pub stun_servers: Vec<StunServerConfig>,
 }
 
+/// Cluster-internal TLS listener identity and bind address (#5639).
+///
+/// The certificate and key files are reloaded from disk on every new TLS
+/// handshake by `codewire_tls::TlsListener`; there is no plaintext fallback.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InternalTlsConfig {
+    pub bind_addr: SocketAddr,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+}
+
+impl InternalTlsConfig {
+    pub fn server_tls_files(&self) -> Result<ServerTlsFiles, codewire_tls::TlsError> {
+        ServerTlsFiles::new(self.cert_file.clone(), self.key_file.clone())
+    }
+}
+
+impl fmt::Debug for InternalTlsConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InternalTlsConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("cert_file", &self.cert_file)
+            .field("key_file", &"[redacted]")
+            .finish()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub bind_addr: SocketAddr,
+    /// Optional cluster-internal TLS listener serving the Mesh Connect API
+    /// over verified HTTPS (#5639).
+    pub internal_tls: Option<InternalTlsConfig>,
     pub base_url: String,
     pub derp_url: Option<String>,
     pub derp_regions: Vec<DerpRegionConfig>,
@@ -192,6 +229,7 @@ impl fmt::Debug for Config {
         formatter
             .debug_struct("Config")
             .field("bind_addr", &self.bind_addr)
+            .field("internal_tls", &self.internal_tls)
             .field("base_url", &self.base_url)
             .field("derp_url", &self.derp_url)
             .field("derp_regions", &self.derp_regions)
@@ -245,6 +283,11 @@ impl Config {
         let derp_verify_addr = trim(getenv(DERP_VERIFY_ADDR_ENV))
             .map(|raw| parse_listen_addr("DERP verify", &raw))
             .transpose()?;
+        let internal_tls = internal_tls_config(
+            getenv(INTERNAL_TLS_ADDR_ENV),
+            getenv(INTERNAL_TLS_CERT_FILE_ENV),
+            getenv(INTERNAL_TLS_KEY_FILE_ENV),
+        )?;
         let database_url = trim(getenv(DATABASE_URL_ENV));
         let mesh_authorization = mesh_authorization_config(
             getenv(MESH_AUTHORIZATION_URL_ENV),
@@ -284,6 +327,7 @@ impl Config {
 
         Ok(Self {
             bind_addr,
+            internal_tls,
             base_url,
             derp_url,
             derp_regions,
@@ -337,6 +381,12 @@ pub enum ConfigError {
     InvalidNatsKvReplicas(String),
     #[error("{NATS_USER_ENV} and {NATS_PASSWORD_ENV} must be set together")]
     IncompleteNatsLogin,
+    #[error("{INTERNAL_TLS_CERT_FILE_ENV} and {INTERNAL_TLS_KEY_FILE_ENV} must be set together")]
+    IncompleteInternalTls,
+    #[error(
+        "{INTERNAL_TLS_CERT_FILE_ENV} and {INTERNAL_TLS_KEY_FILE_ENV} must be distinct absolute files"
+    )]
+    InvalidInternalTls,
 }
 
 #[derive(Default)]
@@ -452,6 +502,35 @@ fn mesh_authorization_config(
             }))
         }
         _ => Err(ConfigError::IncompleteMeshAuthorization),
+    }
+}
+
+fn internal_tls_config(
+    addr: Option<String>,
+    cert_file: Option<String>,
+    key_file: Option<String>,
+) -> Result<Option<InternalTlsConfig>, ConfigError> {
+    let addr = trim(addr);
+    let cert_file = trim(cert_file).map(PathBuf::from);
+    let key_file = trim(key_file).map(PathBuf::from);
+    match (addr, cert_file, key_file) {
+        (None, None, None) => Ok(None),
+        (Some(_), None, None) | (_, Some(_), None) | (_, None, Some(_)) => {
+            Err(ConfigError::IncompleteInternalTls)
+        }
+        (addr, Some(cert_file), Some(key_file)) => {
+            ServerTlsFiles::new(cert_file.clone(), key_file.clone())
+                .map_err(|_| ConfigError::InvalidInternalTls)?;
+            let bind_addr = match addr {
+                Some(raw) => parse_listen_addr("internal TLS", &raw)?,
+                None => parse_listen_addr("internal TLS", DEFAULT_INTERNAL_TLS_ADDR)?,
+            };
+            Ok(Some(InternalTlsConfig {
+                bind_addr,
+                cert_file,
+                key_file,
+            }))
+        }
     }
 }
 
@@ -1102,5 +1181,94 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn internal_tls_config_requires_distinct_absolute_files_and_defaults_port() {
+        let cfg = Config::from_sources(
+            Vec::<String>::new(),
+            env(&[(MESH_URL_ENV, "https://mesh.codewire.sh")]),
+        )
+        .unwrap();
+        assert!(cfg.internal_tls.is_none());
+
+        let cfg = Config::from_sources(
+            Vec::<String>::new(),
+            env(&[
+                (MESH_URL_ENV, "https://mesh.codewire.sh"),
+                (INTERNAL_TLS_CERT_FILE_ENV, "/run/tls/tls.crt"),
+                (INTERNAL_TLS_KEY_FILE_ENV, "/run/tls/tls.key"),
+            ]),
+        )
+        .unwrap();
+        let tls = cfg.internal_tls.expect("internal TLS configured");
+        assert_eq!(tls.bind_addr, DEFAULT_INTERNAL_TLS_ADDR.parse().unwrap());
+        assert_eq!(tls.cert_file, PathBuf::from("/run/tls/tls.crt"));
+        assert_eq!(tls.key_file, PathBuf::from("/run/tls/tls.key"));
+        assert!(!format!("{tls:?}").contains("/run/tls/tls.key"));
+
+        let custom = Config::from_sources(
+            Vec::<String>::new(),
+            env(&[
+                (MESH_URL_ENV, "https://mesh.codewire.sh"),
+                (INTERNAL_TLS_ADDR_ENV, "127.0.0.1:18443"),
+                (INTERNAL_TLS_CERT_FILE_ENV, "/run/tls/tls.crt"),
+                (INTERNAL_TLS_KEY_FILE_ENV, "/run/tls/tls.key"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            custom.internal_tls.unwrap().bind_addr,
+            "127.0.0.1:18443".parse().unwrap()
+        );
+
+        for incomplete in [
+            vec![(INTERNAL_TLS_CERT_FILE_ENV, "/run/tls/tls.crt")],
+            vec![(INTERNAL_TLS_KEY_FILE_ENV, "/run/tls/tls.key")],
+            vec![(INTERNAL_TLS_ADDR_ENV, "0.0.0.0:8443")],
+            vec![
+                (INTERNAL_TLS_ADDR_ENV, "0.0.0.0:8443"),
+                (INTERNAL_TLS_CERT_FILE_ENV, "/run/tls/tls.crt"),
+            ],
+        ] {
+            let mut vars = vec![(MESH_URL_ENV, "https://mesh.codewire.sh")];
+            vars.extend(incomplete);
+            assert_eq!(
+                Config::from_sources(Vec::<String>::new(), env(&vars)).unwrap_err(),
+                ConfigError::IncompleteInternalTls
+            );
+        }
+
+        for (cert, key) in [
+            ("relative/tls.crt", "/run/tls/tls.key"),
+            ("/run/tls/tls.crt", "relative/tls.key"),
+            ("/run/tls/tls.crt", "/run/tls/tls.crt"),
+        ] {
+            assert_eq!(
+                Config::from_sources(
+                    Vec::<String>::new(),
+                    env(&[
+                        (MESH_URL_ENV, "https://mesh.codewire.sh"),
+                        (INTERNAL_TLS_CERT_FILE_ENV, cert),
+                        (INTERNAL_TLS_KEY_FILE_ENV, key),
+                    ]),
+                )
+                .unwrap_err(),
+                ConfigError::InvalidInternalTls
+            );
+        }
+
+        assert!(matches!(
+            Config::from_sources(
+                Vec::<String>::new(),
+                env(&[
+                    (MESH_URL_ENV, "https://mesh.codewire.sh"),
+                    (INTERNAL_TLS_ADDR_ENV, "not-an-addr"),
+                    (INTERNAL_TLS_CERT_FILE_ENV, "/run/tls/tls.crt"),
+                    (INTERNAL_TLS_KEY_FILE_ENV, "/run/tls/tls.key"),
+                ]),
+            ),
+            Err(ConfigError::InvalidListenAddr { .. })
+        ));
     }
 }

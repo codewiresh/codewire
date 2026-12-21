@@ -707,6 +707,20 @@ mesh:
       # ingress. 0 turns it off.
       derpVerifyPort: 8097
 
+    # Cluster-internal TLS listener for in-cluster callers such as orchestration's
+    # CreateEnvironment network admission (codewire#5639). Disabled by default;
+    # when enabled, Mesh serves its Connect API over verified TLS on this port
+    # using the mounted cert-manager Secret.
+    internalTls:
+      enabled: false
+      port: 8443
+      secretName: "codewire-mesh-internal-tls"
+      certificate:
+        enabled: false
+        issuerName: "codewire-orchestration-internal"
+        issuerKind: "Issuer"
+        issuerGroup: "cert-manager.io"
+
     database:
       enabled: false
       secretName: "codewire-mesh-db-app"

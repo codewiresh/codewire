@@ -42,6 +42,7 @@ async fn spawn_standalone_mesh() -> (String, tokio::task::JoinHandle<()>) {
         derp_regions: Vec::new(),
         stun_servers: Vec::new(),
         derp_verify_addr: None,
+        internal_tls: None,
         database_url: None,
         mesh_authorization: None,
         local_authorization: Some(LocalMeshAuthorizationConfig {

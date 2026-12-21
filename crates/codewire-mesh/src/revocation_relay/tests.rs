@@ -404,6 +404,7 @@ async fn live_dial_session_ends_on_relayed_revocation_and_survives_other_user_or
         database_url: None,
         mesh_authorization: Some(auth_cfg.clone()),
         derp_verify_addr: None,
+        internal_tls: None,
         local_authorization: None,
         nats: None,
     };

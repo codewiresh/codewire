@@ -79,6 +79,7 @@ fn mesh_router(organization: &str, key: &str, address: std::net::SocketAddr) -> 
         database_url: None,
         mesh_authorization: None,
         derp_verify_addr: None,
+        internal_tls: None,
         local_authorization: Some(LocalMeshAuthorizationConfig {
             organization_id: organization.into(),
             api_key_hash: hash_api_key(key),

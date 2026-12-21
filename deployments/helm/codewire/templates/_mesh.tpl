@@ -123,6 +123,12 @@ spec:
       protocol: TCP
       name: derp-verify
     {{- end }}
+    {{- if .Values.internalTls.enabled }}
+    - port: {{ .Values.internalTls.port }}
+      targetPort: internal-tls
+      protocol: TCP
+      name: internal-tls
+    {{- end }}
   selector:
     {{- include "codewire-mesh.selectorLabels" . | nindent 4 }}
 {{- end }}
@@ -179,6 +185,15 @@ metadata:
 {{- if and (gt (int .Values.replicaCount) 1) (not .Values.nats.url) }}
 {{- fail "replicaCount above 1 requires nats.url: without NATS each Mesh replica keeps its own in-memory registry, so a second one would split the network (codewire#3542)" }}
 {{- end }}
+{{- if and .Values.internalTls.certificate.enabled (not .Values.internalTls.enabled) }}
+{{- fail "internalTls.certificate.enabled requires internalTls.enabled" }}
+{{- end }}
+{{- if and .Values.internalTls.enabled (not .Values.internalTls.secretName) }}
+{{- fail "internalTls.enabled requires internalTls.secretName" }}
+{{- end }}
+{{- if and .Values.internalTls.certificate.enabled (not .Values.internalTls.certificate.issuerName) }}
+{{- fail "internalTls.certificate.enabled requires internalTls.certificate.issuerName" }}
+{{- end }}
 spec:
   replicas: {{ .Values.replicaCount }}
   {{- if .Values.nats.url }}
@@ -230,6 +245,14 @@ spec:
             {{- if .Values.mesh.derpVerifyPort }}
             - name: CODEWIRE_MESH_DERP_VERIFY_ADDR
               value: {{ printf "0.0.0.0:%v" .Values.mesh.derpVerifyPort | quote }}
+            {{- end }}
+            {{- if .Values.internalTls.enabled }}
+            - name: CODEWIRE_MESH_INTERNAL_TLS_ADDR
+              value: {{ printf "0.0.0.0:%v" .Values.internalTls.port | quote }}
+            - name: CODEWIRE_MESH_INTERNAL_TLS_CERT_FILE
+              value: /run/codewire-mesh-internal-tls/tls.crt
+            - name: CODEWIRE_MESH_INTERNAL_TLS_KEY_FILE
+              value: /run/codewire-mesh-internal-tls/tls.key
             {{- end }}
             {{- if .Values.mesh.derpRegionsJson }}
             - name: CODEWIRE_MESH_DERP_REGIONS_JSON
@@ -290,6 +313,11 @@ spec:
               containerPort: {{ .Values.mesh.derpVerifyPort }}
               protocol: TCP
             {{- end }}
+            {{- if .Values.internalTls.enabled }}
+            - name: internal-tls
+              containerPort: {{ .Values.internalTls.port }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -322,17 +350,31 @@ spec:
                 - ALL
             seccompProfile:
               type: RuntimeDefault
-          {{- if .Values.meshAuthorization.tlsRootsConfigMap }}
+          {{- if or .Values.meshAuthorization.tlsRootsConfigMap .Values.internalTls.enabled }}
           volumeMounts:
+            {{- if .Values.meshAuthorization.tlsRootsConfigMap }}
             - name: mesh-authorization-roots
               mountPath: /run/codewire-mesh-authorization-roots
               readOnly: true
+            {{- end }}
+            {{- if .Values.internalTls.enabled }}
+            - name: internal-tls
+              mountPath: /run/codewire-mesh-internal-tls
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if .Values.meshAuthorization.tlsRootsConfigMap }}
+      {{- if or .Values.meshAuthorization.tlsRootsConfigMap .Values.internalTls.enabled }}
       volumes:
+        {{- if .Values.meshAuthorization.tlsRootsConfigMap }}
         - name: mesh-authorization-roots
           configMap:
             name: {{ .Values.meshAuthorization.tlsRootsConfigMap }}
+        {{- end }}
+        {{- if .Values.internalTls.enabled }}
+        - name: internal-tls
+          secret:
+            secretName: {{ .Values.internalTls.secretName }}
+        {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
@@ -359,6 +401,39 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}
+
+{{- define "codewire.mesh.internal-tls-certificate" -}}
+{{- if .Values.internalTls.certificate.enabled }}
+# Server identity of Mesh's cluster-internal TLS listener, used by
+# orchestration's CreateEnvironment network admission (codewire#5639).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "codewire-mesh.fullname" . }}-internal
+  labels:
+    {{- include "codewire-mesh.labels" . | nindent 4 }}
+spec:
+  secretName: {{ .Values.internalTls.secretName }}
+  issuerRef:
+    name: {{ .Values.internalTls.certificate.issuerName }}
+    kind: {{ .Values.internalTls.certificate.issuerKind }}
+    group: {{ .Values.internalTls.certificate.issuerGroup }}
+  dnsNames:
+    - {{ include "codewire-mesh.fullname" . }}-http.{{ .Release.Namespace }}.svc.cluster.local
+  duration: 24h
+  renewBefore: 8h
+  isCA: false
+  revisionHistoryLimit: 1
+  usages:
+    - digital signature
+    - server auth
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+    rotationPolicy: Always
+{{- end }}
 {{- end }}
 
 {{- define "codewire.mesh.pdb" -}}

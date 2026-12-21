@@ -178,6 +178,7 @@ async fn harness() -> Harness {
             &pki.roots,
         )),
         derp_verify_addr: None,
+        internal_tls: None,
         local_authorization: None,
         nats: None,
     };

@@ -1251,6 +1251,7 @@ mod tests {
             database_url: None,
             mesh_authorization: None,
             derp_verify_addr: None,
+            internal_tls: None,
             local_authorization: Some(LocalMeshAuthorizationConfig {
                 organization_id: "org-test".to_owned(),
                 api_key_hash: codewire_server_core::auth::hash_api_key("cw_test"),

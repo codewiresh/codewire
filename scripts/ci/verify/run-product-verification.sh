@@ -2397,6 +2397,30 @@ run_deploy() {
     --set meshAuthorization.hmacSecretRef.name=synthetic-hmac-secret)"
   grep -Fq 'name: CODEWIRE_MESH_AUTHORIZATION_TLS_ROOTS_FILE' <<<"$mesh_tls_render"
   grep -Fq 'name: synthetic-internal-roots' <<<"$mesh_tls_render"
+  if helm template codewire-mesh-internal-tls-cert-only apps/cli/charts/codewire-mesh \
+      --set mesh.baseURL=https://mesh.test \
+      --set internalTls.certificate.enabled=true >/dev/null 2>&1; then
+    echo "::error::Mesh internalTls.certificate.enabled rendered without internalTls.enabled"
+    return 1
+  fi
+  if helm template codewire-mesh-internal-tls-no-secret apps/cli/charts/codewire-mesh \
+      --set mesh.baseURL=https://mesh.test \
+      --set internalTls.enabled=true \
+      --set internalTls.secretName= >/dev/null 2>&1; then
+    echo "::error::Mesh internalTls.enabled rendered without internalTls.secretName"
+    return 1
+  fi
+  local mesh_internal_tls_render
+  mesh_internal_tls_render="$(helm template codewire-mesh apps/cli/charts/codewire-mesh \
+    --namespace dev \
+    --set mesh.baseURL=https://mesh.test \
+    --set internalTls.enabled=true \
+    --set internalTls.certificate.enabled=true)"
+  grep -Fq 'name: CODEWIRE_MESH_INTERNAL_TLS_ADDR' <<<"$mesh_internal_tls_render"
+  grep -Fq 'name: CODEWIRE_MESH_INTERNAL_TLS_CERT_FILE' <<<"$mesh_internal_tls_render"
+  grep -Fq 'name: CODEWIRE_MESH_INTERNAL_TLS_KEY_FILE' <<<"$mesh_internal_tls_render"
+  grep -Fq 'name: internal-tls' <<<"$mesh_internal_tls_render"
+  grep -Fq 'codewire-mesh-http.dev.svc.cluster.local' <<<"$mesh_internal_tls_render"
   python3 scripts/checks/repo_checks.py production-source-ownership --self-test
 }
 

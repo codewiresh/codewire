@@ -17,5 +17,11 @@ spec:
       protocol: TCP
       name: derp-verify
     {{- end }}
+    {{- if .Values.internalTls.enabled }}
+    - port: {{ .Values.internalTls.port }}
+      targetPort: internal-tls
+      protocol: TCP
+      name: internal-tls
+    {{- end }}
   selector:
     {{- include "codewire-mesh.selectorLabels" . | nindent 4 }}

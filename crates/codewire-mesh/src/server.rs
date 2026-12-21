@@ -11,7 +11,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use axum::Router;
 use codewire_server_core::http::{AppBuilder, never_shared_cached};
+use codewire_tls::TlsListener;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 use crate::Config;
 use crate::mesh_authorization::MeshAuthorizationAdapter;
@@ -72,6 +74,45 @@ where
     let http_listener = TcpListener::bind(config.bind_addr)
         .await
         .with_context(|| format!("listen codewire-mesh {}", config.bind_addr))?;
+    let internal_tls_listener = match &config.internal_tls {
+        Some(tls) => {
+            let files = tls
+                .server_tls_files()
+                .context("configure codewire-mesh internal TLS identity")?;
+            files
+                .validate()
+                .await
+                .context("validate codewire-mesh internal TLS identity")?;
+            let tcp = TcpListener::bind(tls.bind_addr)
+                .await
+                .with_context(|| format!("listen codewire-mesh internal TLS {}", tls.bind_addr))?;
+            Some(TlsListener::new(tcp, files).context("initialize codewire-mesh internal TLS")?)
+        }
+        None => None,
+    };
+    let store = store_from_config(&config)
+        .await
+        .context("initialize codewire-mesh store")?;
+    serve_with_listeners(
+        config,
+        store,
+        http_listener,
+        internal_tls_listener,
+        shutdown,
+    )
+    .await
+}
+
+pub(crate) async fn serve_with_listeners<F>(
+    config: Config,
+    store: SharedStore,
+    http_listener: TcpListener,
+    internal_tls_listener: Option<TlsListener>,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let http_addr = http_listener
         .local_addr()
         .context("read codewire-mesh listener addr")?;
@@ -81,10 +122,15 @@ where
         base_url = %config.base_url,
         "codewire mesh service listening"
     );
+    if let Some(ref tls_listener) = internal_tls_listener {
+        let tls_addr = axum::serve::Listener::local_addr(tls_listener)
+            .context("read codewire-mesh internal TLS listener addr")?;
+        tracing::info!(
+            listen_addr = %tls_addr,
+            "codewire mesh internal TLS listening"
+        );
+    }
 
-    let store = store_from_config(&config)
-        .await
-        .context("initialize codewire-mesh store")?;
     let mut state = AppState::new(config, store);
     // Mesh reaches NATS in the background: a NATS outage at startup leaves it
     // serving its own sessions, never crash-looping (#3542).
@@ -126,18 +172,42 @@ where
     // A replica sharing its registry turns unready, waits, then ends its
     // sessions without deleting their records: each reconnects to another
     // replica, and its partners see it updated, never removed (#3542).
-    let shutdown = async move {
+    let (shutdown_tx, mut http_shutdown_rx) = watch::channel(false);
+    let mut tls_shutdown_rx = shutdown_tx.subscribe();
+    let shutdown_task = tokio::spawn(async move {
         shutdown.await;
         if coordinate.is_shared() {
             draining.store(true, Ordering::Release);
             tokio::time::sleep(DRAIN_WAIT).await;
             coordinate.drain().await;
         }
+        // Receiver drop during early listener exit is expected.
+        let _ = shutdown_tx.send(true);
+    });
+    let http_router = router.clone();
+    let http_future = async move {
+        axum::serve(http_listener, http_router)
+            .with_graceful_shutdown(async move {
+                // Sender drop means shutdown already completed.
+                let _ = http_shutdown_rx.wait_for(|done| *done).await;
+            })
+            .await
+            .context("serve codewire-mesh HTTP")
     };
-    let result = axum::serve(http_listener, router)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .context("serve codewire-mesh HTTP");
+    let tls_future = async move {
+        let Some(tls_listener) = internal_tls_listener else {
+            return Ok(());
+        };
+        axum::serve(tls_listener, router)
+            .with_graceful_shutdown(async move {
+                // Sender drop means shutdown already completed.
+                let _ = tls_shutdown_rx.wait_for(|done| *done).await;
+            })
+            .await
+            .context("serve codewire-mesh internal TLS")
+    };
+    let result = tokio::try_join!(http_future, tls_future).map(|((), ())| ());
+    shutdown_task.abort();
     for task in sharing.into_iter().chain(store_recheck) {
         task.abort();
     }
@@ -208,116 +278,4 @@ pub(crate) fn router_from_state(state: AppState) -> Router {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode, header};
-    use axum::response::Response;
-    use codewire_server_core::auth::hash_api_key;
-    use tower::ServiceExt;
-
-    use super::{AppState, router_from_state};
-    use crate::Config;
-    use crate::config::LocalMeshAuthorizationConfig;
-    use crate::store::MemoryStore;
-
-    const ORG: &str = "org-mesh-no-store";
-    const API_KEY: &str = "cw_mesh-no-store";
-
-    fn config() -> Config {
-        Config {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            base_url: "https://mesh.codewire.sh".to_string(),
-            derp_url: None,
-            derp_regions: Vec::new(),
-            stun_servers: Vec::new(),
-            database_url: None,
-            mesh_authorization: None,
-            derp_verify_addr: None,
-            local_authorization: Some(LocalMeshAuthorizationConfig {
-                organization_id: ORG.to_string(),
-                api_key_hash: hash_api_key(API_KEY),
-            }),
-            nats: None,
-        }
-    }
-
-    async fn get(path: &str, api_key: Option<&str>) -> Response {
-        let mut request = Request::get(path);
-        if let Some(api_key) = api_key {
-            request = request.header(header::AUTHORIZATION, format!("Bearer {api_key}"));
-        }
-        router_from_state(AppState::new(config(), Arc::new(MemoryStore::new())))
-            .oneshot(request.body(Body::empty()).unwrap())
-            .await
-            .unwrap()
-    }
-
-    /// `ListMeshNetworks` as a Connect GET (an idempotent method) for `org`.
-    fn list_networks_get(org: &str) -> String {
-        format!(
-            "/codewire.v1.MeshNetworkService/ListMeshNetworks?connect=v1&encoding=json&message=%7B%22orgId%22%3A%22{org}%22%7D"
-        )
-    }
-
-    fn assert_never_shared_cached(response: &Response) {
-        let headers = response.headers();
-        assert_eq!(
-            headers.get(header::CACHE_CONTROL).unwrap(),
-            "no-store, private"
-        );
-        assert!(headers.get(header::ETAG).is_none());
-        assert!(headers.get(header::LAST_MODIFIED).is_none());
-    }
-
-    #[tokio::test]
-    async fn connect_get_answers_are_never_shared_cached() {
-        for (path, api_key, status) in [
-            (list_networks_get(ORG), Some(API_KEY), StatusCode::OK),
-            (list_networks_get(ORG), None, StatusCode::UNAUTHORIZED),
-            (
-                list_networks_get("foreign-org"),
-                Some(API_KEY),
-                StatusCode::FORBIDDEN,
-            ),
-        ] {
-            let response = get(&path, api_key).await;
-            assert_eq!(response.status(), status, "{path} {api_key:?}");
-            assert_never_shared_cached(&response);
-        }
-    }
-
-    #[tokio::test]
-    async fn readiness_and_unknown_paths_are_never_shared_cached() {
-        let ready = get("/readyz", None).await;
-        assert_eq!(ready.status(), StatusCode::OK);
-        assert_never_shared_cached(&ready);
-
-        let missing = get("/no-such-route", None).await;
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-        assert_never_shared_cached(&missing);
-    }
-
-    #[test]
-    fn hosted_mesh_without_nats_enables_store_recheck() {
-        let local_state = AppState::new(config(), Arc::new(MemoryStore::new()));
-        assert!(!super::should_run_store_recheck(&local_state));
-
-        let pki = codewire_tls::test_support::SyntheticPki::new("localhost");
-        let hosted_config = Config {
-            mesh_authorization: Some(crate::config::MeshAuthorizationConfig::for_test(
-                "https://localhost:8088",
-                "synthetic-secret",
-                &pki.roots,
-            )),
-            local_authorization: None,
-            ..config()
-        };
-        let hosted_state = AppState::new(hosted_config, Arc::new(MemoryStore::new()));
-        assert!(
-            super::should_run_store_recheck(&hosted_state),
-            "single-replica / non-NATS hosted Mesh must run store_recheck for Dial member removal"
-        );
-    }
-}
+mod tests;
