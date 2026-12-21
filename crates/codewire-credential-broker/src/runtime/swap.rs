@@ -344,6 +344,10 @@ where
             .await
             .map_err(map_lease_error)?;
         validate_http_lease_coordinates(&lease, slot, &operation, &route)?;
+        if lease.placeholder_failed() {
+            drop(lease);
+            return Err(BrokerRequestError::AuthorityUnavailable);
+        }
         self.placeholders.remember(slot, lease.placeholder());
         if !lease
             .placeholder()

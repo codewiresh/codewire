@@ -40,8 +40,8 @@ pub(crate) const FRAMING_HEADERS: &[&str] = &[
     "upgrade",
 ];
 
-/// Request headers, besides framing, that carry guest credentials or would
-/// make a response unredactable.
+/// Request headers, besides framing, that carry guest credentials, would
+/// make a response unredactable, or override the HTTP method upstream.
 const STRIPPED_REQUEST_HEADERS: &[&str] = &[
     "authorization",
     "x-api-key",
@@ -49,6 +49,9 @@ const STRIPPED_REQUEST_HEADERS: &[&str] = &[
     "cookie",
     "proxy-authorization",
     "accept-encoding",
+    "x-http-method-override",
+    "x-method-override",
+    "x-http-method",
 ];
 
 /// Response headers, besides framing, that carry provider cookies.
@@ -232,6 +235,53 @@ fn safe_path(path: &str) -> bool {
         && !path.contains(['\\', '?', '#'])
         && !path.chars().any(char::is_control)
         && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+}
+
+/// Percent-decodes each non-empty `/`-separated segment of `rest` for
+/// policy-gated adapters. Refuses malformed escapes, encoded slashes or
+/// backslashes, control characters, empty segments, and dot segments so
+/// encoded path tricks cannot bypass endpoint allowlists or denylists.
+pub(crate) fn decode_policy_path_segments(rest: &str) -> Option<Vec<String>> {
+    if rest.is_empty() || rest.contains(['\\', '?', '#']) || rest.contains("//") {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for raw in rest.split('/') {
+        if raw.is_empty() {
+            return None;
+        }
+        let decoded = decode_percent_segment(raw)?;
+        if decoded.is_empty()
+            || matches!(decoded.as_str(), "." | "..")
+            || decoded.contains(['/', '\\'])
+            || decoded.chars().any(char::is_control)
+        {
+            return None;
+        }
+        segments.push(decoded);
+    }
+    Some(segments)
+}
+
+fn decode_percent_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = char::from(bytes[i + 1]).to_digit(16)?;
+            let lo = char::from(bytes[i + 2]).to_digit(16)?;
+            out.push(u8::try_from(hi * 16 + lo).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]

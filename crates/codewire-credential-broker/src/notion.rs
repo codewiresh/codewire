@@ -156,13 +156,13 @@ pub fn is_notion_api_path_allowed(method: &Method, path: &str) -> bool {
     ) {
         return false;
     }
-    if path.contains("..") || path.contains('\\') || path.contains("//") {
-        return false;
-    }
     let Some(rest) = path.strip_prefix("/v1/") else {
         return false;
     };
-    !(rest.is_empty() || rest == "oauth" || rest.starts_with("oauth/"))
+    let Some(segments) = crate::transparent::decode_policy_path_segments(rest) else {
+        return false;
+    };
+    !segments[0].eq_ignore_ascii_case("oauth")
 }
 
 fn validate_lease(lease: &impl BrokerCredentialLease) -> Result<(), CredentialBrokerError> {
@@ -274,5 +274,17 @@ mod tests {
             &Method::GET,
             "/v1/../v1/oauth/token"
         ));
+        for bypass in [
+            "/v1/%6fauth/revoke",
+            "/v1/OAuth/revoke",
+            "/v1/OAUTH/token",
+            "/v1/pages/%2e%2e/oauth/revoke",
+            "/v1/oauth%2frevoke",
+        ] {
+            assert!(
+                !is_notion_api_path_allowed(&Method::POST, bypass),
+                "Notion must refuse {bypass}"
+            );
+        }
     }
 }

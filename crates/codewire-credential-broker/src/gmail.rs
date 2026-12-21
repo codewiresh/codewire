@@ -256,11 +256,22 @@ pub fn is_policy_allowed(
     calendar_enabled: bool,
     drive_enabled: bool,
 ) -> bool {
-    if path.contains("..") || path.contains('\\') || path.contains("//") {
+    let Some(without_leading_slash) = path.strip_prefix('/') else {
         return false;
-    }
+    };
+    let Some(decoded_segments) =
+        crate::transparent::decode_policy_path_segments(without_leading_slash)
+    else {
+        return false;
+    };
+    let lower_segments: Vec<String> = decoded_segments
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let lower_refs: Vec<&str> = lower_segments.iter().map(String::as_str).collect();
+
     if host == GMAIL_CALENDAR_HOST {
-        if path.starts_with("/calendar/v3/") {
+        if matches!(lower_refs.as_slice(), ["calendar", "v3", ..]) {
             if !calendar_enabled {
                 return false;
             }
@@ -269,7 +280,10 @@ pub fn is_policy_allowed(
                 Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH
             );
         }
-        if path.starts_with("/drive/v3/") || path.starts_with("/upload/drive/v3/") {
+        if matches!(
+            lower_refs.as_slice(),
+            ["drive", "v3", ..] | ["upload", "drive", "v3", ..]
+        ) {
             if !drive_enabled {
                 return false;
             }
@@ -282,7 +296,7 @@ pub fn is_policy_allowed(
     }
     if host == GOOGLE_DOCS_API_HOST {
         return drive_enabled
-            && path.starts_with("/v1/documents")
+            && matches!(lower_refs.as_slice(), ["v1", "documents", ..])
             && matches!(
                 *method,
                 Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH
@@ -290,7 +304,7 @@ pub fn is_policy_allowed(
     }
     if host == GOOGLE_SHEETS_API_HOST {
         return drive_enabled
-            && path.starts_with("/v4/spreadsheets")
+            && matches!(lower_refs.as_slice(), ["v4", "spreadsheets", ..])
             && matches!(
                 *method,
                 Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH
@@ -299,22 +313,20 @@ pub fn is_policy_allowed(
     if host != GMAIL_API_HOST {
         return false;
     }
-    let Some(rest) = path.strip_prefix("/gmail/v1/users/") else {
+    // Need `/gmail/v1/users/{user}/{resource}...` with at least one resource segment.
+    let ["gmail", "v1", "users", _user, tail @ ..] = lower_refs.as_slice() else {
         return false;
     };
-    let segments: Vec<&str> = rest.split('/').collect();
-    // Need at least `{user}` and one resource segment, all non-empty.
-    if segments.len() < 2 || segments.iter().any(|s| s.is_empty()) {
+    if tail.is_empty() {
         return false;
     }
-    let tail = &segments[1..];
     // Never allow DELETE or destructive/import message endpoints.
     if *method == Method::DELETE {
         return false;
     }
     if matches!(
         tail,
-        ["messages", "batchDelete" | "import" | "insert"]
+        ["messages", "batchdelete" | "import" | "insert"]
             | ["messages", _, "trash"]
             | ["threads", _, "trash"]
     ) {
@@ -567,5 +579,79 @@ mod tests {
             true,
             true
         ));
+    }
+
+    #[test]
+    fn gmail_refuses_percent_encoded_and_case_bypass_attempts() {
+        for blocked in [
+            "/gmail/v1/users/me/drafts/%73end",
+            "/gmail/v1/users/me/drafts/SEND",
+            "/gmail/v1/users/me/drafts/id%2fsend",
+            "/gmail/v1/users/me/drafts/%2e%2e/messages/send",
+            "/gmail/v1/users/me/messages/%62atchDelete",
+            "/gmail/v1/users/me/messages/BATCHDELETE",
+            "/gmail/v1/users/me/messages/%69mport",
+            "/gmail/v1/users/me/messages/%69nsert",
+            "/gmail/v1/users/me/messages/123/%74rash",
+            "/gmail/v1/users/me/threads/123/TRASH",
+        ] {
+            assert!(
+                !is_policy_allowed(
+                    GMAIL_API_HOST,
+                    &Method::POST,
+                    blocked,
+                    GmailAccessMode::ReadDraft,
+                    false,
+                    false
+                ),
+                "ReadDraft must refuse {blocked}"
+            );
+        }
+        // Legitimate percent-encoded Calendar email IDs and Sheets A1 ranges remain allowed.
+        assert!(is_policy_allowed(
+            GMAIL_CALENDAR_HOST,
+            &Method::GET,
+            "/calendar/v3/calendars/user%40example.com/events",
+            GmailAccessMode::ReadDraft,
+            true,
+            false
+        ));
+        assert!(is_policy_allowed(
+            GOOGLE_SHEETS_API_HOST,
+            &Method::GET,
+            "/v4/spreadsheets/sheet-123/values/Sheet%201!A1:B2",
+            GmailAccessMode::ReadDraft,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn google_workspace_strips_http_method_override_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-http-method-override",
+            http::HeaderValue::from_static("DELETE"),
+        );
+        headers.insert(
+            "x-method-override",
+            http::HeaderValue::from_static("DELETE"),
+        );
+        headers.insert("x-http-method", http::HeaderValue::from_static("DELETE"));
+        headers.insert("x-custom", http::HeaderValue::from_static("keep"));
+        let req = TransparentRequest::admit(
+            &Method::POST,
+            "/gmail/v1/users/me/drafts/d1",
+            None,
+            headers,
+            Vec::new(),
+            1024,
+        )
+        .unwrap();
+        let outbound = req.outbound_headers(&[]);
+        assert!(!outbound.contains_key("x-http-method-override"));
+        assert!(!outbound.contains_key("x-method-override"));
+        assert!(!outbound.contains_key("x-http-method"));
+        assert_eq!(outbound.get("x-custom").unwrap(), "keep");
     }
 }

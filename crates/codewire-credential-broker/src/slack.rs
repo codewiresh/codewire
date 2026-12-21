@@ -187,17 +187,20 @@ pub fn is_slack_api_path_allowed(method: &Method, path: &str) -> bool {
     if !matches!(*method, Method::GET | Method::HEAD | Method::POST) {
         return false;
     }
-    if path.contains("..") || path.contains('\\') || path.contains("//") {
-        return false;
-    }
     let Some(api_method) = path.strip_prefix("/api/") else {
         return false;
     };
-    if api_method.is_empty() || api_method.contains('/') {
+    if api_method.is_empty()
+        || matches!(api_method, "." | "..")
+        || !api_method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
         return false;
     }
+    let lower = api_method.to_ascii_lowercase();
     !matches!(
-        api_method,
+        lower.as_str(),
         "auth.revoke" | "oauth.v2.access" | "oauth.access" | "apps.uninstall"
     )
 }
@@ -306,5 +309,17 @@ mod tests {
             &Method::GET,
             "/oauth/v2/authorize"
         ));
+        for bypass in [
+            "/api/%61uth.revoke",
+            "/api/AUTH.REVOKE",
+            "/api/%61pps.uninstall",
+            "/api/oauth.v2.%61ccess",
+            "/api/..",
+        ] {
+            assert!(
+                !is_slack_api_path_allowed(&Method::POST, bypass),
+                "Slack must refuse {bypass}"
+            );
+        }
     }
 }
