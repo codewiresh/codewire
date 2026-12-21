@@ -769,4 +769,19 @@ mod end_to_end {
         broker_task.abort();
         runner_task.abort();
     }
+
+    #[tokio::test]
+    async fn policy_frame_round_trip_accepts_platform_peers() {
+        let peer: std::net::SocketAddrV4 = "10.0.0.10:8092".parse().unwrap();
+        let policy = CompiledPolicy::open().with_platform_peer(peer).unwrap();
+        let frame = encode_policy_frame(&policy).unwrap();
+        let decoded = read_control_frame(&mut frame.as_slice()).await.unwrap();
+        match decoded {
+            ControlFrame::ReplacePolicy(loaded) => {
+                assert_eq!(loaded.digest(), policy.digest());
+                assert_eq!(loaded.platform_peers(), &[peer]);
+            }
+            _ => panic!("expected ReplacePolicy frame"),
+        }
+    }
 }

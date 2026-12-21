@@ -221,8 +221,12 @@ pub async fn read_control_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Res
     reader.read_exact(&mut document).await?;
     let document: PolicyDocument =
         serde_json::from_slice(&document).map_err(|_| invalid("policy frame is not a policy"))?;
-    let policy =
-        CompiledPolicy::compile(document).map_err(|_| invalid("policy frame does not compile"))?;
+    // Replacement frames come over the supervisor's trusted control socket and
+    // may carry node-pinned `platform_peers` (for example, the in-cluster build
+    // cache peer added when a warm Pod transitions from Unbound to Bound),
+    // matching `compile_bootstrap_policy` at broker launch.
+    let policy = CompiledPolicy::compile_bootstrap(document)
+        .map_err(|_| invalid("policy frame does not compile"))?;
     if policy.digest() != digest {
         return Err(invalid("policy frame does not match its digest"));
     }
