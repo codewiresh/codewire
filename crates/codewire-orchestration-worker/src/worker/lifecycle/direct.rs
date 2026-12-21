@@ -1023,14 +1023,16 @@ pub(crate) async fn recreate_direct_pod_and_bind(
     )
     .await?;
 
-    // Ensure access stack exists before creating/binding the Pod (#6836).
+    // Ensure access stack exists before creating/binding the Pod (#6836),
+    // skipping per-environment cw-daemon-net-<env> when cw-direct-warm-claimed
+    // already governs this direct Pod.
     await_or_cancel(
         activity_ctx,
         run_template_mutation(
             authority,
             &prepared.intent,
             states,
-            runtime.ensure_access(&placement, &prepared.intent),
+            runtime.ensure_direct_access(&placement, &prepared.intent),
         ),
     )
     .await

@@ -249,7 +249,7 @@ async fn recover_direct_setup_phase(
             ops.authority,
             &prepared.intent,
             SETUP_MUTATION_STATES,
-            runtime.ensure_access(&placement, &prepared.intent),
+            runtime.ensure_direct_access(&placement, &prepared.intent),
         ),
     )
     .await?;

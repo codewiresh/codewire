@@ -1315,6 +1315,20 @@ pub trait RuntimeAccess: Send + Sync {
         intent: &RenderingIntent,
     ) -> anyhow::Result<()>;
 
+    /// Ensures the access stack for a direct Pod (`cw-dpool-*`) carrying
+    /// `codewire.sh/direct-warm-pool`: skips creating per-environment
+    /// `cw-daemon-net-<env>` when the static cluster-owned
+    /// `cw-direct-warm-claimed` NetworkPolicy is verified current and selects
+    /// the Pod's runtime profile, failing closed to `cw-daemon-net-<env>`
+    /// otherwise.
+    async fn ensure_direct_access(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        self.ensure_access(placement, intent).await
+    }
+
     /// Fast path for a freshly created claim where no pre-existing Sandbox is
     /// bound yet: renders directly as a create and uses the warm-pool cache's
     /// direct-UDP port table when fresh (#6790).

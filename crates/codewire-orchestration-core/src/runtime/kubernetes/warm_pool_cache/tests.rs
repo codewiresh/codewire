@@ -797,3 +797,375 @@ async fn ensure_pre_bind_access_for_create_defers_direct_udp_in_broker_standard_
         vec![("POST".to_owned(), expected_svc)]
     );
 }
+
+#[tokio::test]
+async fn direct_warm_claimed_policy_current_fails_closed_for_confidential_and_gvisor() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::sandbox::template::{
+        RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
+        RUNTIME_PROFILE_STANDARD,
+    };
+
+    for (profile, expected) in [
+        (RUNTIME_PROFILE_STANDARD, true),
+        (RUNTIME_PROFILE_COMMODITY, true),
+        (RUNTIME_PROFILE_GVISOR, false),
+        (RUNTIME_PROFILE_CONFIDENTIAL, false),
+    ] {
+        let opts = TemplateOpts {
+            runtime_profile: profile.into(),
+            network_policy_management: "Managed".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            direct_warm_claimed_covers_profile(&opts),
+            expected,
+            "unexpected direct_warm_claimed_covers_profile for {profile}"
+        );
+    }
+
+    for profile in [RUNTIME_PROFILE_GVISOR, RUNTIME_PROFILE_CONFIDENTIAL] {
+        let cache = Arc::new(WarmPoolCache::default());
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let opts = TemplateOpts {
+            runtime_profile: profile.into(),
+            network_policy_management: "Managed".into(),
+            ..Default::default()
+        };
+        let exact = NetworkPolicyFacts {
+            spec: render_direct_warm_claimed_network_policy(&opts)["spec"].clone(),
+        };
+        let current = direct_warm_claimed_policy_current_with(&cache, NS, &opts, || {
+            let fetches = Arc::clone(&fetches);
+            async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(exact))
+            }
+        })
+        .await;
+        assert!(
+            !current,
+            "{profile} must fail closed and never skip per-environment cw-daemon-net-<env>"
+        );
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            0,
+            "{profile} must fail closed before issuing any K8s GET for cw-direct-warm-claimed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ensure_direct_access_skips_per_env_network_policy_when_claimed_policy_is_current() {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request, Response, StatusCode};
+
+    use crate::egress::own_mode::HostedEgress;
+    use crate::runtime::kubernetes::KubernetesDriver;
+    use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
+    use crate::runtime::{
+        Isolation, Placement, RenderingIdentity, RenderingIntent, RuntimeAccess, WorkspaceShape,
+    };
+    use crate::sandbox::template::{
+        GatewayPeer, HostedEgressTemplate, KbsPeer, RUNTIME_PROFILE_CONFIDENTIAL,
+        RUNTIME_PROFILE_GVISOR, RUNTIME_PROFILE_STANDARD, StandardRuntime,
+        workspace_daemon_network_policy_name, workspace_daemon_service_name,
+    };
+
+    crate::egress::gateway_check::assume_verified();
+    let workspace_image = "registry.example.invalid/codewire/workspace@sha256:5555555555555555555555555555555555555555555555555555555555555555";
+    let env_id = "c2c44f5c-3669-40c5-a52f-2cf4c806a305";
+    let make_intent = |profile: &str| RenderingIntent {
+        image: workspace_image.into(),
+        template_base: String::new(),
+        isolation: if profile == RUNTIME_PROFILE_CONFIDENTIAL {
+            Isolation::Confidential
+        } else {
+            Isolation::Standard
+        },
+        dedicated_cpu: false,
+        systemd_workspace: false,
+        runtime_profile: profile.into(),
+        standard_storage_layout: Default::default(),
+        systemd_opted_in: false,
+        prewarm_browser: false,
+        shape: WorkspaceShape {
+            cpu_millicores: 1000,
+            memory_mib: 1024,
+            disk_gib: 120,
+        },
+        identity: RenderingIdentity {
+            environment_id: env_id.into(),
+            organization_id: "org-test".into(),
+            operation_generation: 1,
+            projection_selection_sha256: None,
+            earlier_projection_selection_sha256: Vec::new(),
+            managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
+            source_snapshot_id: None,
+            source_capture_kind: None,
+            vm_restore_generation: None,
+            confidential_storage_manifest_uri: String::new(),
+        },
+    };
+
+    let pem = "-----BEGIN CERTIFICATE-----\nroots\n-----END CERTIFICATE-----\n";
+    let standard_runtime = StandardRuntime::parse(
+        "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        &format!(
+            "registry.example.invalid/codewire/disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+             3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a 4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b {workspace_image}"
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    let render_cfg = KubernetesRenderConfig {
+        runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+        standard_runtime: Some(standard_runtime),
+        server_namespace: "prod".into(),
+        workspace_binding_url: "https://binding.prod.svc.cluster.local:8443".into(),
+        network_policy_management: "Managed".into(),
+        confidential_workspace_storage_class: "confidential".into(),
+        confidential_cw_runtime_catalog_sha256: Some("7".repeat(64)),
+        confidential_binding_roots_pem: pem.into(),
+        kata_coco_kbs_url: "https://10.44.0.45:8080".into(),
+        kata_coco_kbs_ca_pem: pem.into(),
+        kata_coco_kbs_peer: Some(
+            KbsPeer::parse("codewire-trustee:app.kubernetes.io/name=codewire-trustee-kbs")
+                .expect("valid kbs peer"),
+        ),
+        hosted_egress: HostedEgress::on(HostedEgressTemplate {
+            stream_addr: "10.0.0.1:8089".into(),
+            binding_addr: "10.0.0.4:8087".into(),
+            fence_revision: "4".into(),
+            gateway: GatewayPeer {
+                namespace: "envoy-gateway-system".into(),
+                gateway_name: "egress".into(),
+                gateway_namespace: "prod".into(),
+                port: 443,
+            },
+            derp_tls_port: 443,
+            gateway_addr: "10.0.0.2:443".into(),
+            derp_addr: "derp.example.invalid=10.0.0.3:443".into(),
+            cluster_dns_ip: "10.96.0.10".into(),
+            udp_relay_peers: Vec::new(),
+            oci_mirror_addr: None,
+        }),
+        ..Default::default()
+    };
+    let standard_intent = make_intent(RUNTIME_PROFILE_STANDARD);
+    let expected_opts = render_cfg.environment(&standard_intent).unwrap();
+    let exact_claimed = render_direct_warm_claimed_network_policy(&expected_opts);
+    let drifted_claimed = serde_json::json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": { "name": crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY },
+        "spec": {
+            "podSelector": {
+                "matchExpressions": [
+                    { "key": crate::sandbox::DIRECT_WARM_POOL_LABEL, "operator": "Exists" },
+                    { "key": crate::sandbox::LABEL_ENV_ID, "operator": "Exists" }
+                ]
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "egress": [{}]
+        }
+    });
+
+    let make_driver = |claimed_policy: Option<serde_json::Value>| {
+        let mutations = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let mutations_srv = Arc::clone(&mutations);
+        let service = Router::new().fallback(move |request: Request<Body>| {
+            let mutations = Arc::clone(&mutations_srv);
+            let claimed_policy = claimed_policy.clone();
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().to_owned();
+                if method == Method::GET
+                    && path.ends_with(&format!(
+                        "/networkpolicies/{}",
+                        crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY
+                    ))
+                {
+                    return match claimed_policy {
+                        Some(doc) => Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(doc.to_string()))
+                            .unwrap(),
+                        None => Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "apiVersion": "v1",
+                                    "kind": "Status",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    };
+                }
+                if method == Method::GET {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "Status",
+                                "status": "Failure",
+                                "reason": "NotFound",
+                                "code": 404
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
+                }
+                let body_bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&body_bytes).unwrap_or_default();
+                let name = doc
+                    .pointer("/metadata/name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path.rsplit('/').next().unwrap_or("").to_owned());
+                mutations.lock().unwrap().push((method.to_string(), name));
+                let resp_body = if method == Method::DELETE {
+                    serde_json::json!({"apiVersion": "v1", "kind": "Status", "status": "Success"})
+                } else if path.contains("/services") {
+                    serde_json::json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "ok"}})
+                } else {
+                    serde_json::json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "ok"}})
+                };
+                Response::builder()
+                    .status(if method == Method::POST {
+                        StatusCode::CREATED
+                    } else {
+                        StatusCode::OK
+                    })
+                    .header("content-type", "application/json")
+                    .body(Body::from(resp_body.to_string()))
+                    .unwrap()
+            }
+        });
+        let driver = KubernetesDriver::new(kube::Client::new(service, NS), render_cfg.clone());
+        (driver, mutations)
+    };
+
+    let placement = Placement::new(NS);
+    let daemon_svc = workspace_daemon_service_name(env_id);
+    let daemon_np = workspace_daemon_network_policy_name(env_id);
+
+    // 1. Standard direct Pod with exact cw-direct-warm-claimed -> skips cw-daemon-net-<env>.
+    let (driver_exact, mutations_exact) = make_driver(Some(exact_claimed.clone()));
+    driver_exact
+        .ensure_direct_access(&placement, &standard_intent)
+        .await
+        .unwrap();
+    let exact_posts: std::collections::BTreeSet<_> = mutations_exact
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| m == "POST")
+        .cloned()
+        .collect();
+    assert_eq!(
+        exact_posts,
+        std::collections::BTreeSet::from([("POST".to_owned(), daemon_svc.clone())]),
+        "verified cw-direct-warm-claimed must skip per-environment cw-daemon-net-<env>"
+    );
+
+    // 2. Absent cw-direct-warm-claimed -> fails closed and creates cw-daemon-net-<env>.
+    let (driver_absent, mutations_absent) = make_driver(None);
+    driver_absent
+        .ensure_direct_access(&placement, &standard_intent)
+        .await
+        .unwrap();
+    let absent_posts: std::collections::BTreeSet<_> = mutations_absent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| m == "POST")
+        .cloned()
+        .collect();
+    assert_eq!(
+        absent_posts,
+        std::collections::BTreeSet::from([
+            ("POST".to_owned(), daemon_svc.clone()),
+            ("POST".to_owned(), daemon_np.clone()),
+        ])
+    );
+
+    // 3. Drifted cw-direct-warm-claimed -> fails closed and creates cw-daemon-net-<env>.
+    let (driver_drifted, mutations_drifted) = make_driver(Some(drifted_claimed));
+    driver_drifted
+        .ensure_direct_access(&placement, &standard_intent)
+        .await
+        .unwrap();
+    let drifted_posts: std::collections::BTreeSet<_> = mutations_drifted
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| m == "POST")
+        .cloned()
+        .collect();
+    assert_eq!(
+        drifted_posts,
+        std::collections::BTreeSet::from([
+            ("POST".to_owned(), daemon_svc.clone()),
+            ("POST".to_owned(), daemon_np.clone()),
+        ])
+    );
+
+    // 4. gVisor and confidential direct Pods fail closed even with exact cw-direct-warm-claimed.
+    for profile in [RUNTIME_PROFILE_GVISOR, RUNTIME_PROFILE_CONFIDENTIAL] {
+        let (driver_profile, mutations_profile) = make_driver(Some(exact_claimed.clone()));
+        driver_profile
+            .ensure_direct_access(&placement, &make_intent(profile))
+            .await
+            .unwrap();
+        let posts: std::collections::BTreeSet<_> = mutations_profile
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "POST")
+            .cloned()
+            .collect();
+        assert_eq!(
+            posts,
+            std::collections::BTreeSet::from([
+                ("POST".to_owned(), daemon_svc.clone()),
+                ("POST".to_owned(), daemon_np.clone()),
+            ]),
+            "{profile} direct Pod must fail closed and create cw-daemon-net-<env>"
+        );
+    }
+
+    // 5. Ordinary ensure_access (non-direct SandboxClaim path) still creates cw-daemon-net-<env>.
+    let (driver_non_direct, mutations_non_direct) = make_driver(Some(exact_claimed));
+    driver_non_direct
+        .ensure_access(&placement, &standard_intent)
+        .await
+        .unwrap();
+    let non_direct_posts: std::collections::BTreeSet<_> = mutations_non_direct
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| m == "POST")
+        .cloned()
+        .collect();
+    assert_eq!(
+        non_direct_posts,
+        std::collections::BTreeSet::from([
+            ("POST".to_owned(), daemon_svc),
+            ("POST".to_owned(), daemon_np),
+        ])
+    );
+}

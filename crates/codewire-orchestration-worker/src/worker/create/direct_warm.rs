@@ -1321,9 +1321,10 @@ fn spawn_deferred_create_services(
 /// Ensures the pre-bind access stack for a direct warm-Pod slot: freshly leased
 /// broker-mode `standard` slots defer `cw-tailnet-udp-<env>` post-`running`
 /// (zero synchronous K8s writes before TX2), while non-broker creates ensure
-/// `cw-tailnet-udp-<env>` pre-bind and resumed slots use full `ensure_access`
+/// `cw-tailnet-udp-<env>` pre-bind and resumed slots use `ensure_direct_access`
 /// so an already-created `cw-tailnet-udp-<env>` Service keeps its allocated
-/// UDP port (#6925).
+/// UDP port (#6925) while skipping redundant per-environment
+/// `cw-daemon-net-<env>` when `cw-direct-warm-claimed` is current.
 async fn ensure_direct_slot_access(
     runtime: &dyn crate::runtime::RuntimeAccess,
     placement: &Placement,
@@ -1331,7 +1332,7 @@ async fn ensure_direct_slot_access(
     resumed: bool,
 ) -> anyhow::Result<PreBindAccess> {
     if resumed {
-        runtime.ensure_access(placement, intent).await?;
+        runtime.ensure_direct_access(placement, intent).await?;
         Ok(PreBindAccess::Complete)
     } else {
         runtime
@@ -1560,7 +1561,7 @@ mod tests {
 
         assert_eq!(
             *runtime.ensure_access_calls.lock().unwrap(),
-            vec!["ensure_pre_bind_access_for_create", "ensure_access"]
+            vec!["ensure_pre_bind_access_for_create", "ensure_direct_access"]
         );
     }
 

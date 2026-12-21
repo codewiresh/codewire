@@ -1338,6 +1338,18 @@ impl RuntimeAccess for RoutingRuntimeDriver {
         }
     }
 
+    async fn ensure_direct_access(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        if Self::is_metal_intent(placement, intent) {
+            self.metal.ensure_direct_access(placement, intent).await
+        } else {
+            self.primary.ensure_direct_access(placement, intent).await
+        }
+    }
+
     async fn ensure_access_for_create(
         &self,
         placement: &Placement,

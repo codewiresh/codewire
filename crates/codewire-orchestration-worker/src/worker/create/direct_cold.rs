@@ -473,7 +473,7 @@ async fn resume_direct_cold_slot(
         .ok_or_else(|| {
             anyhow::anyhow!("direct cold Pod {slot_name} missing pool-revision annotation")
         })?;
-    await_external_mutation(runtime.ensure_access(placement, intent)).await?;
+    await_external_mutation(runtime.ensure_direct_access(placement, intent)).await?;
     Ok(ActiveDirectColdSlot {
         pool_name,
         revision,
@@ -844,7 +844,7 @@ async fn provision_direct_cold_pod_on_standby_pvc(
     leased: &LeasedSnapshotStandbyPvc,
 ) -> anyhow::Result<String> {
     await_external_mutation(async {
-        let access_fut = runtime.ensure_access(placement, intent);
+        let access_fut = runtime.ensure_direct_access(placement, intent);
         let pod_fut = async {
             let created_pod = pods_api
                 .create(&PostParams::default(), &objects.pod)
@@ -917,7 +917,7 @@ async fn provision_direct_cold_slot_objects(
             require_kvm,
         );
         let access_fut = async {
-            runtime.ensure_access(placement, intent).await?;
+            runtime.ensure_direct_access(placement, intent).await?;
             Ok::<_, anyhow::Error>(())
         };
         let (pvc_res, access_res) = tokio::join!(pvc_fut, access_fut);

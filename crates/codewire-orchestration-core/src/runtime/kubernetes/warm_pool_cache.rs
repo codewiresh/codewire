@@ -547,10 +547,26 @@ pub(crate) async fn direct_udp(
     attestation::direct_udp_endpoints(client, &placement.namespace, environment_id).await
 }
 
+/// Whether the static cluster-owned `cw-direct-warm-claimed` NetworkPolicy
+/// selects a direct Pod rendered for `rendering`.
+///
+/// `confidential` Pods do not carry `codewire.sh/direct-warm-pool` (they carry
+/// `codewire.sh/isolation-tier=confidential` and require per-environment KBS
+/// egress and daemon-only `:7777` ingress), and `gvisor` Pods are explicitly
+/// excluded via `codewire.sh/runtime-profile NotIn [gvisor]`. Both must always
+/// fail closed to per-environment `cw-daemon-net-<env>`.
+pub(crate) fn direct_warm_claimed_covers_profile(rendering: &TemplateOpts) -> bool {
+    let profile = rendering.runtime_profile_spec().profile;
+    profile != crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL
+        && profile != crate::sandbox::template::RUNTIME_PROFILE_GVISOR
+}
+
 /// Whether the static cluster-owned `cw-direct-warm-claimed` NetworkPolicy is
 /// present in `namespace` and matches `rendering`'s exact policy rules,
-/// allowing direct warm creates to skip per-environment `cw-daemon-net-<env>`
-/// creation (#7140). Fails closed (`false`) on absence, drift, or read error.
+/// allowing direct Pod creates and lifecycle transitions to skip
+/// per-environment `cw-daemon-net-<env>` creation. Fails closed (`false`) on
+/// unsupported runtime profiles (`confidential`, `gvisor`), absence, drift, or
+/// read error.
 pub(crate) async fn direct_warm_claimed_policy_current_with<F, Fut>(
     cache: &Arc<WarmPoolCache>,
     namespace: &str,
@@ -561,6 +577,9 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<NetworkPolicyFacts>>>,
 {
+    if !direct_warm_claimed_covers_profile(rendering) {
+        return false;
+    }
     if !(rendering.network_policy_management.is_empty()
         || rendering.network_policy_management == "Managed")
     {

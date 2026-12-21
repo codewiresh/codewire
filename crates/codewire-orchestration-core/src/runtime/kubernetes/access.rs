@@ -62,6 +62,29 @@ impl RuntimeAccess for KubernetesDriver {
         Ok(())
     }
 
+    async fn ensure_direct_access(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        let rendering = self.render_existing(placement, intent).await?;
+        let skip_network_policy = warm_pool_cache::direct_warm_claimed_policy_current(
+            &self.warm_pool_cache,
+            &self.client,
+            &placement.namespace,
+            &rendering,
+        )
+        .await;
+        self.sandbox_client(placement)
+            .ensure_access_stack_with_policy(&rendering, !skip_network_policy)
+            .await?;
+        self.warm_pool_cache.clear_deferred_direct_udp_endpoint(
+            &placement.namespace,
+            &intent.identity.environment_id,
+        );
+        Ok(())
+    }
+
     async fn ensure_access_for_create(
         &self,
         placement: &Placement,

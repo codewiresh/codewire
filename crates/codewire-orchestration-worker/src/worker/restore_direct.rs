@@ -128,7 +128,7 @@ pub(super) async fn stage_and_wait_restored_direct_slot(
             require_kvm,
         );
         let access_fut = async {
-            runtime.ensure_access(placement, intent).await?;
+            runtime.ensure_direct_access(placement, intent).await?;
             Ok::<_, anyhow::Error>(())
         };
         tokio::try_join!(pvc_fut, access_fut)

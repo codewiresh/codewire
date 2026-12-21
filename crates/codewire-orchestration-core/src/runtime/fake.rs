@@ -1103,6 +1103,22 @@ impl RuntimeAccess for FakeRuntimeDriver {
         anyhow::bail!("not scripted")
     }
 
+    async fn ensure_direct_access(
+        &self,
+        placement: &Placement,
+        _intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        self.placements.lock().unwrap().push(placement.clone());
+        self.ensure_access_calls
+            .lock()
+            .unwrap()
+            .push("ensure_direct_access");
+        if *self.ensure_access_ok.lock().unwrap() {
+            return Ok(());
+        }
+        anyhow::bail!("not scripted")
+    }
+
     async fn ensure_access_for_create(
         &self,
         placement: &Placement,

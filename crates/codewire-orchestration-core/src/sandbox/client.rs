@@ -3399,6 +3399,23 @@ impl SandboxClient {
     /// daemon hosts SSH and the tailnet.
     #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %opts.environment_id))]
     pub async fn ensure_access_stack(&self, opts: &TemplateOpts) -> anyhow::Result<()> {
+        self.ensure_access_stack_with_policy(opts, true).await
+    }
+
+    /// Ensures the environment's access Services (`cw-daemon-<env>` and
+    /// `cw-tailnet-udp-<env>`), and creates per-environment
+    /// `cw-daemon-net-<env>` only when `create_network_policy` is true.
+    ///
+    /// Direct Pod paths pass `create_network_policy = false` once the static
+    /// cluster-owned `cw-direct-warm-claimed` NetworkPolicy is verified
+    /// current and covers the Pod's runtime profile, avoiding per-sandbox
+    /// NetworkPolicy churn under burst workloads.
+    #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %opts.environment_id))]
+    pub async fn ensure_access_stack_with_policy(
+        &self,
+        opts: &TemplateOpts,
+        create_network_policy: bool,
+    ) -> anyhow::Result<()> {
         if opts.environment_id.trim().is_empty() {
             anyhow::bail!("ensure access stack: environment_id is required");
         }
@@ -3426,8 +3443,9 @@ impl SandboxClient {
             }
         };
         let network_policy = async {
-            if opts.network_policy_management.is_empty()
-                || opts.network_policy_management == "Managed"
+            if create_network_policy
+                && (opts.network_policy_management.is_empty()
+                    || opts.network_policy_management == "Managed")
             {
                 self.ensure_dynamic_create_first(
                     self.network_policies(),
