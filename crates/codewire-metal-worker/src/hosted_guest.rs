@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write as _;
 use std::net::SocketAddrV4;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown, symlink};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -374,6 +374,7 @@ struct StandbySupervisor {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     engine_root: PathBuf,
+    uid: u32,
 }
 
 struct WarmPoolState {
@@ -459,85 +460,25 @@ fn seal_oci_cache_dir_for_publish(
     expected_ref: &str,
     target_owner: Option<(u32, u32)>,
 ) -> Result<CustomImageDiskRecord, WorkerError> {
-    let dir_meta = fs::symlink_metadata(tmp_dir).map_err(|err| {
-        WorkerError::Vmm(format!(
-            "stat OCI pull staging dir {}: {err}",
-            tmp_dir.display()
-        ))
-    })?;
-    if !dir_meta.file_type().is_dir() {
-        return Err(WorkerError::Vmm(format!(
-            "OCI pull staging path {} is not a real directory",
-            tmp_dir.display()
-        )));
-    }
+    use std::os::fd::AsRawFd as _;
 
-    let mut seen = BTreeSet::new();
-    for entry in fs::read_dir(tmp_dir).map_err(|err| {
-        WorkerError::Vmm(format!(
-            "read OCI pull staging dir {}: {err}",
-            tmp_dir.display()
-        ))
-    })? {
-        let entry = entry.map_err(|err| {
-            WorkerError::Vmm(format!(
-                "iterate OCI pull staging dir {}: {err}",
-                tmp_dir.display()
-            ))
-        })?;
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            return Err(WorkerError::Vmm(
-                "unexpected non-UTF8 entry in OCI pull staging dir".into(),
-            ));
-        };
-        if name_str != "image.raw" && name_str != "record.json" {
-            return Err(WorkerError::Vmm(format!(
-                "unexpected entry {name_str:?} in OCI pull staging dir"
-            )));
-        }
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|err| WorkerError::Vmm(format!("stat {}: {err}", path.display())))?;
-        if !meta.file_type().is_file() {
-            return Err(WorkerError::Vmm(format!(
-                "refusing non-regular OCI cache entry {}",
-                path.display()
-            )));
-        }
-        if meta.nlink() != 1 {
-            return Err(WorkerError::Vmm(format!(
-                "refusing hardlinked OCI cache entry {} (nlink={})",
-                path.display(),
-                meta.nlink()
-            )));
-        }
-        if let Some((uid, gid)) = target_owner {
-            chown(&path, Some(uid), Some(gid)).map_err(|err| {
-                WorkerError::Vmm(format!("chown {} to {uid}:{gid}: {err}", path.display()))
-            })?;
-        }
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o400))
-            .map_err(|err| WorkerError::Vmm(format!("chmod {} 0400: {err}", path.display())))?;
-        seen.insert(name_str.to_owned());
-    }
+    let (dir_fd, seen) = crate::fs_guard::seal_dir_tree_fd(
+        tmp_dir,
+        target_owner,
+        0o500,
+        0o400,
+        false,
+        Some(&["image.raw", "record.json"]),
+    )?;
     if !seen.contains("image.raw") || !seen.contains("record.json") {
         return Err(WorkerError::Vmm(
             "OCI pull staging dir missing required image.raw or record.json".into(),
         ));
     }
 
-    if let Some((uid, gid)) = target_owner {
-        chown(tmp_dir, Some(uid), Some(gid)).map_err(|err| {
-            WorkerError::Vmm(format!("chown {} to {uid}:{gid}: {err}", tmp_dir.display()))
-        })?;
-    }
-    fs::set_permissions(tmp_dir, fs::Permissions::from_mode(0o500))
-        .map_err(|err| WorkerError::Vmm(format!("chmod {} 0500: {err}", tmp_dir.display())))?;
-
-    // Validate record.json strictly AFTER sealing ownership/permissions.
-    let raw = fs::read(tmp_dir.join("record.json"))
-        .map_err(|err| WorkerError::Vmm(format!("read sealed record.json: {err}")))?;
+    // Validate record.json strictly AFTER sealing ownership/permissions,
+    // reading directly from the pinned sealed directory fd.
+    let raw = crate::fs_guard::read_file_at_no_follow(dir_fd.as_raw_fd(), "record.json")?;
     let record: CustomImageDiskRecord = serde_json::from_slice(&raw)
         .map_err(|err| WorkerError::Vmm(format!("decode sealed record.json: {err}")))?;
     if record.build_id.trim().is_empty() {
@@ -563,6 +504,31 @@ fn seal_oci_cache_dir_for_publish(
     Ok(record)
 }
 
+/// Verify and seal a freshly captured golden snapshot staging directory before
+/// publishing it into `golden_root`: rejects symlinks, hardlinks (`nlink != 1`),
+/// and unexpected top-level entries, then reclaims ownership to `target_owner`
+/// (`Some((0, 0))` in production) and seals permissions (`0500` dirs / `0400` files)
+/// via pinned file descriptors.
+fn seal_golden_snapshot_dir_for_publish(
+    tmp_out: &Path,
+    target_owner: Option<(u32, u32)>,
+) -> Result<(), WorkerError> {
+    let (_dir_fd, seen) = crate::fs_guard::seal_dir_tree_fd(
+        tmp_out,
+        target_owner,
+        0o500,
+        0o400,
+        true,
+        Some(&[GOLDEN_MANIFEST_FILE, "vmm", "disks"]),
+    )?;
+    if !seen.contains(GOLDEN_MANIFEST_FILE) || !seen.contains("vmm") || !seen.contains("disks") {
+        return Err(WorkerError::Vmm(
+            "golden snapshot staging dir missing required manifest.json, vmm, or disks".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn stage_cached_oci_image_into_engine_root(
     cache_dir: &Path,
     engine_root: &Path,
@@ -578,8 +544,8 @@ fn stage_cached_oci_image_into_engine_root(
             ))
         })?;
     for path in &created_paths {
-        chown(path, Some(uid), Some(gid))
-            .map_err(|err| WorkerError::Vmm(format!("chown {}: {err}", path.display())))?;
+        crate::fs_guard::chown_no_follow_if_root(path, uid, gid)
+            .map_err(|err| WorkerError::Vmm(format!("fchown {}: {err}", path.display())))?;
     }
     Ok(custom_dir)
 }
@@ -588,6 +554,7 @@ type GoldenCaptureJob = (WarmPoolShape, String, Option<CachedOciImage>);
 
 struct GoldenSnapshotState {
     golden_root: PathBuf,
+    staging_root: PathBuf,
     uid_base: u32,
     next_seq: AtomicU64,
     queue: Mutex<VecDeque<GoldenCaptureJob>>,
@@ -597,9 +564,10 @@ struct GoldenSnapshotState {
 }
 
 impl GoldenSnapshotState {
-    fn new(golden_root: PathBuf, uid_base: u32) -> Self {
+    fn new(golden_root: PathBuf, staging_root: PathBuf, uid_base: u32) -> Self {
         Self {
             golden_root,
+            staging_root,
             uid_base,
             next_seq: AtomicU64::new(0),
             queue: Mutex::new(VecDeque::new()),
@@ -651,7 +619,29 @@ impl GoldenSnapshotState {
 
 struct ActiveHostedVm {
     child: Child,
-    vsock_link: PathBuf,
+    engine_root: PathBuf,
+    vsock_socket: PathBuf,
+    owner_uid: u32,
+}
+
+fn validate_supervisor_ready(
+    engine_root: &Path,
+    owner_uid: u32,
+    pid: u32,
+    api_socket: &Path,
+    vsock_socket: &Path,
+) -> Result<(PathBuf, PathBuf), WorkerError> {
+    let checked_api =
+        crate::fs_guard::verify_path_within_root_no_symlinks(engine_root, api_socket)?;
+    let checked_vsock =
+        crate::fs_guard::verify_path_within_root_no_symlinks(engine_root, vsock_socket)?;
+    let expected_uid = if crate::fs_guard::is_effective_root() {
+        owner_uid
+    } else {
+        crate::fs_guard::current_euid()
+    };
+    crate::fs_guard::verify_pid_uid(pid, expected_uid)?;
+    Ok((checked_api, checked_vsock))
 }
 
 /// [`VmmBackend`] booting full Codewire hosted guests (`cw-daemon` + `sshd` +
@@ -783,6 +773,7 @@ impl HostedGuestVmmBackend {
             .then(|| {
                 GoldenSnapshotState::new(
                     state_root.join("golden"),
+                    state_root.join("golden-staging"),
                     base_uid.saturating_add(GOLDEN_UID_OFFSET),
                 )
             });
@@ -955,12 +946,27 @@ impl HostedGuestVmmBackend {
                 golden.golden_root.display()
             ))
         })?;
-        // 0711: root-owned, traversable by the capture UID for its own temp dir.
-        fs::set_permissions(&golden.golden_root, fs::Permissions::from_mode(0o711)).map_err(
+        // 0700: published golden snapshots are readable only by root; helper
+        // captures stage under a separate 0711 `golden-staging` directory.
+        fs::set_permissions(&golden.golden_root, fs::Permissions::from_mode(0o700)).map_err(
             |err| {
                 WorkerError::Vmm(format!(
                     "chmod golden root {}: {err}",
                     golden.golden_root.display()
+                ))
+            },
+        )?;
+        fs::create_dir_all(&golden.staging_root).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "create golden staging root {}: {err}",
+                golden.staging_root.display()
+            ))
+        })?;
+        fs::set_permissions(&golden.staging_root, fs::Permissions::from_mode(0o711)).map_err(
+            |err| {
+                WorkerError::Vmm(format!(
+                    "chmod golden staging root {}: {err}",
+                    golden.staging_root.display()
                 ))
             },
         )?;
@@ -983,7 +989,7 @@ impl HostedGuestVmmBackend {
             None => None,
         };
         let tmp_out = golden
-            .golden_root
+            .staging_root
             .join(format!(".tmp-{}-{seq}", &key[..12.min(key.len())]));
         let _ = fs::remove_dir_all(&tmp_out);
         fs::create_dir_all(&tmp_out).map_err(|err| {
@@ -998,7 +1004,7 @@ impl HostedGuestVmmBackend {
                 tmp_out.display()
             ))
         })?;
-        chown(&tmp_out, Some(uid), Some(gid)).map_err(|err| {
+        crate::fs_guard::chown_no_follow_if_root(&tmp_out, uid, gid).map_err(|err| {
             WorkerError::Vmm(format!(
                 "chown golden staging dir {}: {err}",
                 tmp_out.display()
@@ -1028,9 +1034,21 @@ impl HostedGuestVmmBackend {
                 return Err(err);
             }
         };
+        let helper_cgroup = child.id().and_then(|pid| {
+            crate::fs_guard::helper_cgroup_root().and_then(|root| {
+                crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
+                    &root,
+                    &format!("helper-golden-{seq}"),
+                    pid,
+                )
+            })
+        });
         if let Some(mut stdin) = child.stdin.take() {
             if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
                 stop_supervisor_child(child).await;
+                if let Some(cg) = helper_cgroup {
+                    cg.kill_and_drain(Duration::from_secs(2));
+                }
                 let _ = fs::remove_dir_all(&engine_root);
                 let _ = fs::remove_dir_all(&tmp_out);
                 return Err(WorkerError::Vmm(format!(
@@ -1048,6 +1066,9 @@ impl HostedGuestVmmBackend {
         let reply: HostedSupervisorReply = match reader.read_line(&mut line).await {
             Ok(0) => {
                 let status = child.wait().await.ok();
+                if let Some(cg) = helper_cgroup {
+                    cg.kill_and_drain(Duration::from_secs(2));
+                }
                 let _ = fs::remove_dir_all(&engine_root);
                 let _ = fs::remove_dir_all(&tmp_out);
                 return Err(WorkerError::Vmm(format!(
@@ -1058,6 +1079,9 @@ impl HostedGuestVmmBackend {
                 Ok(reply) => reply,
                 Err(err) => {
                     stop_supervisor_child(child).await;
+                    if let Some(cg) = helper_cgroup {
+                        cg.kill_and_drain(Duration::from_secs(2));
+                    }
                     let _ = fs::remove_dir_all(&engine_root);
                     let _ = fs::remove_dir_all(&tmp_out);
                     return Err(WorkerError::Vmm(format!(
@@ -1067,6 +1091,9 @@ impl HostedGuestVmmBackend {
             },
             Err(err) => {
                 stop_supervisor_child(child).await;
+                if let Some(cg) = helper_cgroup {
+                    cg.kill_and_drain(Duration::from_secs(2));
+                }
                 let _ = fs::remove_dir_all(&engine_root);
                 let _ = fs::remove_dir_all(&tmp_out);
                 return Err(WorkerError::Vmm(format!(
@@ -1075,15 +1102,25 @@ impl HostedGuestVmmBackend {
             }
         };
         let _ = child.wait().await;
+        if let Some(cg) = helper_cgroup {
+            cg.kill_and_drain(Duration::from_secs(2));
+        }
         let _ = fs::remove_dir_all(&engine_root);
 
         match reply {
             HostedSupervisorReply::Captured { key: captured_key } if captured_key == key => {
+                if let Err(err) = seal_golden_snapshot_dir_for_publish(&tmp_out, Some((0, 0))) {
+                    let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o700));
+                    let _ = fs::remove_dir_all(&tmp_out);
+                    return Err(err);
+                }
                 let final_dir = golden.snapshot_dir(key);
                 if final_dir.exists() {
+                    let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o700));
                     let _ = fs::remove_dir_all(&tmp_out);
                 } else {
                     fs::rename(&tmp_out, &final_dir).map_err(|err| {
+                        let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o700));
                         let _ = fs::remove_dir_all(&tmp_out);
                         WorkerError::Vmm(format!(
                             "publish golden snapshot {}: {err}",
@@ -1258,10 +1295,10 @@ impl HostedGuestVmmBackend {
             let _ = fs::remove_dir_all(&tmp_dir);
             WorkerError::Vmm(format!("chmod {}: {err}", tmp_dir.display()))
         })?;
-        chown(&tmp_dir, Some(uid), Some(gid)).map_err(|err| {
+        crate::fs_guard::chown_no_follow_if_root(&tmp_dir, uid, gid).map_err(|err| {
             let _ = fs::remove_dir_all(&engine_root);
             let _ = fs::remove_dir_all(&tmp_dir);
-            WorkerError::Vmm(format!("chown {}: {err}", tmp_dir.display()))
+            WorkerError::Vmm(format!("fchown {}: {err}", tmp_dir.display()))
         })?;
 
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::PullOciImage {
@@ -1291,9 +1328,21 @@ impl HostedGuestVmmBackend {
                 return Err(err);
             }
         };
+        let helper_cgroup = child.id().and_then(|pid| {
+            crate::fs_guard::helper_cgroup_root().and_then(|root| {
+                crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
+                    &root,
+                    &format!("helper-oci-{seq}"),
+                    pid,
+                )
+            })
+        });
         if let Some(mut stdin) = child.stdin.take() {
             if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
                 stop_supervisor_child(child).await;
+                if let Some(cg) = helper_cgroup {
+                    cg.kill_and_drain(Duration::from_secs(2));
+                }
                 let _ = fs::remove_dir_all(&engine_root);
                 let _ = fs::remove_dir_all(&tmp_dir);
                 return Err(WorkerError::Vmm(format!(
@@ -1311,6 +1360,9 @@ impl HostedGuestVmmBackend {
         let reply: HostedSupervisorReply = match reader.read_line(&mut line).await {
             Ok(0) => {
                 let status = child.wait().await.ok();
+                if let Some(cg) = helper_cgroup {
+                    cg.kill_and_drain(Duration::from_secs(2));
+                }
                 let _ = fs::remove_dir_all(&engine_root);
                 let _ = fs::remove_dir_all(&tmp_dir);
                 return Err(WorkerError::Vmm(format!(
@@ -1321,6 +1373,9 @@ impl HostedGuestVmmBackend {
                 Ok(reply) => reply,
                 Err(err) => {
                     stop_supervisor_child(child).await;
+                    if let Some(cg) = helper_cgroup {
+                        cg.kill_and_drain(Duration::from_secs(2));
+                    }
                     let _ = fs::remove_dir_all(&engine_root);
                     let _ = fs::remove_dir_all(&tmp_dir);
                     return Err(WorkerError::Vmm(format!(
@@ -1330,6 +1385,9 @@ impl HostedGuestVmmBackend {
             },
             Err(err) => {
                 stop_supervisor_child(child).await;
+                if let Some(cg) = helper_cgroup {
+                    cg.kill_and_drain(Duration::from_secs(2));
+                }
                 let _ = fs::remove_dir_all(&engine_root);
                 let _ = fs::remove_dir_all(&tmp_dir);
                 return Err(WorkerError::Vmm(format!(
@@ -1338,6 +1396,9 @@ impl HostedGuestVmmBackend {
             }
         };
         let _ = child.wait().await;
+        if let Some(cg) = helper_cgroup {
+            cg.kill_and_drain(Duration::from_secs(2));
+        }
         let _ = fs::remove_dir_all(&engine_root);
 
         match reply {
@@ -1471,10 +1532,12 @@ impl HostedGuestVmmBackend {
                 }
             };
         for path in &created_paths {
-            if let Err(err) = chown(path, Some(spec.uid_slot.uid), Some(spec.uid_slot.gid)) {
+            if let Err(err) =
+                crate::fs_guard::chown_no_follow_if_root(path, spec.uid_slot.uid, spec.uid_slot.gid)
+            {
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(WorkerError::Vmm(format!(
-                    "chown staged golden path {}: {err}",
+                    "fchown staged golden path {}: {err}",
                     path.display()
                 ))));
             }
@@ -1595,26 +1658,38 @@ impl HostedGuestVmmBackend {
             }
         };
 
-        let vsock_link = spec.vm_state_dir.join("vsock.sock");
-        let _ = fs::remove_file(&vsock_link);
-        if let Err(err) = symlink(&vsock_socket, &vsock_link) {
-            stop_supervisor_child(child).await;
-            let _ = fs::remove_dir_all(&engine_root);
-            return Some(Err(WorkerError::Vmm(format!(
-                "symlink vsock socket {}: {err}",
-                vsock_link.display()
-            ))));
-        }
+        let (api_socket, vsock_socket) = match validate_supervisor_ready(
+            &engine_root,
+            spec.uid_slot.uid,
+            pid,
+            &api_socket,
+            &vsock_socket,
+        ) {
+            Ok(paths) => paths,
+            Err(err) => {
+                stop_supervisor_child(child).await;
+                let _ = fs::remove_dir_all(&engine_root);
+                return Some(Err(err));
+            }
+        };
 
         let handle = VmmHandle { pid, api_socket };
         self.engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(spec.vm_id.clone(), engine_root);
+            .insert(spec.vm_id.clone(), engine_root.clone());
         self.vms
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(spec.vm_id.clone(), ActiveHostedVm { child, vsock_link });
+            .insert(
+                spec.vm_id.clone(),
+                ActiveHostedVm {
+                    child,
+                    engine_root,
+                    vsock_socket,
+                    owner_uid: spec.uid_slot.uid,
+                },
+            );
         tracing::info!(
             vm_id = %spec.vm_id,
             ?shape,
@@ -1697,9 +1772,9 @@ impl HostedGuestVmmBackend {
                 engine_root.display()
             ))
         })?;
-        chown(engine_root, Some(uid), Some(gid)).map_err(|err| {
+        crate::fs_guard::chown_no_follow_if_root(engine_root, uid, gid).map_err(|err| {
             WorkerError::Vmm(format!(
-                "chown hosted engine root {} to {}:{}: {err}",
+                "fchown hosted engine root {} to {}:{}: {err}",
                 engine_root.display(),
                 uid,
                 gid
@@ -1734,11 +1809,11 @@ impl HostedGuestVmmBackend {
                     cur = parent;
                 }
                 for path in to_chown.iter().rev() {
-                    if let Err(err) = chown(path, Some(uid), Some(gid)) {
+                    if let Err(err) = crate::fs_guard::chown_no_follow_if_root(path, uid, gid) {
                         tracing::warn!(
                             path = %path.display(),
                             error = %err,
-                            "chown cloned state disk path failed; removing seeded disk"
+                            "fchown cloned state disk path failed; removing seeded disk"
                         );
                         let _ = fs::remove_file(&state_disk);
                         break;
@@ -1764,6 +1839,10 @@ impl HostedGuestVmmBackend {
     }
 
     fn spawn_unprivileged_supervisor(&self, uid: u32, gid: u32) -> Result<Child, WorkerError> {
+        let identity =
+            codewire_confinement::metal_vmm::MetalVmmIdentity::new(uid, gid).map_err(|err| {
+                WorkerError::Vmm(format!("invalid supervisor UID/GID {uid}:{gid}: {err}"))
+            })?;
         let exe = std::env::current_exe()
             .map_err(|err| WorkerError::Vmm(format!("resolve current_exe: {err}")))?;
         let mut cmd = Command::new(&exe);
@@ -1772,24 +1851,12 @@ impl HostedGuestVmmBackend {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        // SAFETY: async-signal-safe syscalls only (setgroups, setresgid,
-        // setresuid, prctl) dropping the child supervisor permanently to the
-        // VM's unprivileged UID/GID with zero capabilities and NoNewPrivs=1.
+        // SAFETY: `drop_to_unprivileged_identity` invokes only async-signal-safe
+        // syscalls (capability bounding-set drop, setgroups, setresgid,
+        // setresuid, umask, PR_SET_NO_NEW_PRIVS) with no heap allocation.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::setgroups(0, std::ptr::null()) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::setresgid(gid, gid, gid) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::setresuid(uid, uid, uid) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
+                codewire_confinement::metal_vmm::drop_to_unprivileged_identity(identity)
             });
         }
         cmd.spawn()
@@ -1878,6 +1945,7 @@ impl HostedGuestVmmBackend {
                     stdin,
                     stdout: reader,
                     engine_root,
+                    uid,
                 })
             }
             HostedSupervisorReply::Error { message } => {
@@ -1936,7 +2004,7 @@ impl HostedGuestVmmBackend {
         claim_uid: &str,
         daemon_token: &str,
         egress_token: &str,
-    ) -> Result<(Child, PathBuf, u32, PathBuf, PathBuf), WorkerError> {
+    ) -> Result<(Child, PathBuf, u32, u32, PathBuf, PathBuf), WorkerError> {
         let vm_spec = MetalHostedVmSpec {
             engine_root: standby.engine_root.clone(),
             vm_id: spec.vm_id.clone(),
@@ -2001,6 +2069,7 @@ impl HostedGuestVmmBackend {
             } => Ok((
                 standby.child,
                 standby.engine_root,
+                standby.uid,
                 pid,
                 api_socket,
                 vsock_socket,
@@ -2091,18 +2160,21 @@ async fn stop_supervisor_child(mut child: Child) {
 impl VmmBackend for HostedGuestVmmBackend {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
         let creds_dir = spec.vm_state_dir.join("credentials");
-        let daemon_token = fs::read_to_string(creds_dir.join("daemon.token"))
-            .map_err(|err| WorkerError::Credentials(format!("read daemon.token: {err}")))?
-            .trim()
-            .to_owned();
-        let egress_token = fs::read_to_string(creds_dir.join("egress.token"))
-            .map_err(|err| WorkerError::Credentials(format!("read egress.token: {err}")))?
-            .trim()
-            .to_owned();
-        let claim_uid = fs::read_to_string(spec.vm_state_dir.join("claim.uid"))
-            .map_err(|err| WorkerError::Vmm(format!("read claim.uid: {err}")))?
-            .trim()
-            .to_owned();
+        let daemon_token =
+            crate::fs_guard::read_regular_to_string_no_follow(&creds_dir.join("daemon.token"))
+                .map_err(|err| WorkerError::Credentials(format!("read daemon.token: {err}")))?
+                .trim()
+                .to_owned();
+        let egress_token =
+            crate::fs_guard::read_regular_to_string_no_follow(&creds_dir.join("egress.token"))
+                .map_err(|err| WorkerError::Credentials(format!("read egress.token: {err}")))?
+                .trim()
+                .to_owned();
+        let claim_uid =
+            crate::fs_guard::read_regular_to_string_no_follow(&spec.vm_state_dir.join("claim.uid"))
+                .map_err(|err| WorkerError::Vmm(format!("read claim.uid: {err}")))?
+                .trim()
+                .to_owned();
 
         let (cold_boot_engine_root, allow_fresh_fast_paths) =
             self.resolve_cold_boot_target(&spec.vm_id, spec.uid_slot.slot_index);
@@ -2132,26 +2204,38 @@ impl VmmBackend for HostedGuestVmmBackend {
                     .activate_standby(standby, spec, &claim_uid, &daemon_token, &egress_token)
                     .await
                 {
-                    Ok((child, engine_root, pid, api_socket, vsock_socket)) => {
-                        let vsock_link = spec.vm_state_dir.join("vsock.sock");
-                        let _ = fs::remove_file(&vsock_link);
-                        if let Err(err) = symlink(&vsock_socket, &vsock_link) {
-                            stop_supervisor_child(child).await;
-                            let _ = fs::remove_dir_all(&engine_root);
-                            return Err(WorkerError::Vmm(format!(
-                                "symlink vsock socket {}: {err}",
-                                vsock_link.display()
-                            )));
-                        }
+                    Ok((child, engine_root, owner_uid, pid, api_socket, vsock_socket)) => {
+                        let (api_socket, vsock_socket) = match validate_supervisor_ready(
+                            &engine_root,
+                            owner_uid,
+                            pid,
+                            &api_socket,
+                            &vsock_socket,
+                        ) {
+                            Ok(paths) => paths,
+                            Err(err) => {
+                                stop_supervisor_child(child).await;
+                                let _ = fs::remove_dir_all(&engine_root);
+                                return Err(err);
+                            }
+                        };
                         let handle = VmmHandle { pid, api_socket };
                         self.engine_roots
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .insert(spec.vm_id.clone(), engine_root);
+                            .insert(spec.vm_id.clone(), engine_root.clone());
                         self.vms
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .insert(spec.vm_id.clone(), ActiveHostedVm { child, vsock_link });
+                            .insert(
+                                spec.vm_id.clone(),
+                                ActiveHostedVm {
+                                    child,
+                                    engine_root,
+                                    vsock_socket,
+                                    owner_uid,
+                                },
+                            );
                         tracing::info!(vm_id = %spec.vm_id, ?shape, "claimed warm-pool standby VM");
                         return Ok(handle);
                     }
@@ -2302,23 +2386,35 @@ impl VmmBackend for HostedGuestVmmBackend {
             }
         };
 
-        let vsock_link = spec.vm_state_dir.join("vsock.sock");
-        let _ = fs::remove_file(&vsock_link);
-        if let Err(err) = symlink(&vsock_socket, &vsock_link) {
-            stop_supervisor_child(child).await;
-            return Err(WorkerError::Vmm(format!(
-                "symlink vsock socket {}: {err}",
-                vsock_link.display()
-            )));
-        }
+        let (api_socket, vsock_socket) = match validate_supervisor_ready(
+            &engine_root,
+            spec.uid_slot.uid,
+            pid,
+            &api_socket,
+            &vsock_socket,
+        ) {
+            Ok(paths) => paths,
+            Err(err) => {
+                stop_supervisor_child(child).await;
+                return Err(err);
+            }
+        };
 
         let handle = VmmHandle { pid, api_socket };
         self.engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(spec.vm_id.clone(), engine_root);
+            .insert(spec.vm_id.clone(), engine_root.clone());
         let mut guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.insert(spec.vm_id.clone(), ActiveHostedVm { child, vsock_link });
+        guard.insert(
+            spec.vm_id.clone(),
+            ActiveHostedVm {
+                child,
+                engine_root,
+                vsock_socket,
+                owner_uid: spec.uid_slot.uid,
+            },
+        );
         Ok(handle)
     }
 
@@ -2387,7 +2483,6 @@ impl VmmBackend for HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
         if let Some(active) = active {
-            let _ = fs::remove_file(&active.vsock_link);
             // Preserve `<state_root>/r/<slot>` so a subsequent `start_vm`
             // resumes with the VM's persisted workspace state disk intact.
             stop_supervisor_child(active.child).await;
@@ -2407,7 +2502,6 @@ impl VmmBackend for HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
         if let Some(active) = active {
-            let _ = fs::remove_file(&active.vsock_link);
             stop_supervisor_child(active.child).await;
         }
         if let Some(engine_root) = tracked_root {
@@ -2419,10 +2513,23 @@ impl VmmBackend for HostedGuestVmmBackend {
     fn verify_pagemap(&self) -> Result<bool, WorkerError> {
         Ok(fs::metadata("/proc/self/pagemap").is_ok())
     }
+
+    fn vsock_socket(&self, vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {
+        let guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get(vm_id).map(|active| {
+            (
+                active.engine_root.clone(),
+                active.vsock_socket.clone(),
+                active.owner_uid,
+            )
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
+
     use super::*;
 
     #[test]
@@ -2470,7 +2577,11 @@ mod tests {
     #[test]
     fn golden_snapshot_state_deduplicates_in_flight_and_skips_ready() {
         let dir = tempfile::tempdir().unwrap();
-        let state = GoldenSnapshotState::new(dir.path().join("golden"), 220_000);
+        let state = GoldenSnapshotState::new(
+            dir.path().join("golden"),
+            dir.path().join("golden-staging"),
+            220_000,
+        );
         let shape = WarmPoolShape {
             vcpus: 1,
             memory_mib: 1024,
@@ -2539,7 +2650,11 @@ mod tests {
             vms: Mutex::new(HashMapEntry::new()),
             engine_roots: Mutex::new(HashMap::new()),
             warm_pool: None,
-            golden_snapshots: Some(GoldenSnapshotState::new(state_root.join("golden"), 220_000)),
+            golden_snapshots: Some(GoldenSnapshotState::new(
+                state_root.join("golden"),
+                state_root.join("golden-staging"),
+                220_000,
+            )),
             oci_image_cache: OciImageCacheState::new(
                 state_root.join("oci-images"),
                 state_root.join("oci-images-staging"),
@@ -2683,5 +2798,60 @@ mod tests {
         );
         // Restore write bit so tempdir cleanup succeeds as non-root.
         let _ = fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    #[test]
+    fn seal_golden_snapshot_dir_rejects_symlinks_hardlinks_extra_entries_and_seals_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"outside").unwrap();
+
+        // 1. Rejects symlink inside vmm/.
+        let sym_dir = dir.path().join("golden-sym");
+        fs::create_dir_all(sym_dir.join("vmm")).unwrap();
+        fs::create_dir_all(sym_dir.join("disks")).unwrap();
+        fs::write(sym_dir.join(GOLDEN_MANIFEST_FILE), b"{}").unwrap();
+        symlink(&outside, sym_dir.join("vmm/memory-ranges")).unwrap();
+        assert!(seal_golden_snapshot_dir_for_publish(&sym_dir, None).is_err());
+
+        // 2. Rejects hardlink (`nlink > 1`).
+        let hl_dir = dir.path().join("golden-hl");
+        fs::create_dir_all(hl_dir.join("vmm")).unwrap();
+        fs::create_dir_all(hl_dir.join("disks")).unwrap();
+        fs::write(hl_dir.join(GOLDEN_MANIFEST_FILE), b"{}").unwrap();
+        fs::hard_link(&outside, hl_dir.join("disks/state.raw")).unwrap();
+        assert!(seal_golden_snapshot_dir_for_publish(&hl_dir, None).is_err());
+
+        // 3. Rejects unexpected top-level entry.
+        let extra_dir = dir.path().join("golden-extra");
+        fs::create_dir_all(extra_dir.join("vmm")).unwrap();
+        fs::create_dir_all(extra_dir.join("disks")).unwrap();
+        fs::write(extra_dir.join(GOLDEN_MANIFEST_FILE), b"{}").unwrap();
+        fs::write(extra_dir.join("poison"), b"x").unwrap();
+        assert!(seal_golden_snapshot_dir_for_publish(&extra_dir, None).is_err());
+
+        // 4. Valid bundle seals dirs to 0500 and files to 0400.
+        let ok_dir = dir.path().join("golden-ok");
+        fs::create_dir_all(ok_dir.join("vmm")).unwrap();
+        fs::create_dir_all(ok_dir.join("disks")).unwrap();
+        fs::write(ok_dir.join(GOLDEN_MANIFEST_FILE), b"{}").unwrap();
+        fs::write(ok_dir.join("vmm/config.json"), b"{}").unwrap();
+        fs::write(ok_dir.join("disks/state.raw"), b"disk").unwrap();
+        seal_golden_snapshot_dir_for_publish(&ok_dir, None).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&ok_dir).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+        assert_eq!(
+            fs::symlink_metadata(ok_dir.join("vmm/config.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        let _ = fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(ok_dir.join("vmm"), fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(ok_dir.join("disks"), fs::Permissions::from_mode(0o700));
     }
 }

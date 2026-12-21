@@ -6,6 +6,8 @@ pub mod cgroup;
 pub mod ch_api;
 pub mod credentials;
 pub mod error;
+#[cfg(target_os = "linux")]
+pub(crate) mod fs_guard;
 #[cfg(feature = "hosted-guest")]
 pub mod hosted_guest;
 pub mod manager;

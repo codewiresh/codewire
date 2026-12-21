@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -179,22 +178,7 @@ impl LinuxCgroupV2Manager {
                 WorkerError::Cgroup(format!("create {}: {err}", ns_root.display()))
             })?;
             if !ns_root.join("cgroup.controllers").exists() {
-                let status = Command::new("mount")
-                    .args(["-t", "cgroup2", "none"])
-                    .arg(&ns_root)
-                    .status()
-                    .map_err(|err| {
-                        WorkerError::Cgroup(format!(
-                            "mount cgroup2 at {}: {err}",
-                            ns_root.display()
-                        ))
-                    })?;
-                if !status.success() {
-                    return Err(WorkerError::Cgroup(format!(
-                        "`mount -t cgroup2 none {}` exited with {status}",
-                        ns_root.display()
-                    )));
-                }
+                mount_cgroup2(&ns_root)?;
             }
             // Linux cgroup v2 forbids enabling subtree_control while processes
             // sit directly in the root cgroup; evacuate them into `supervisor`.
@@ -303,6 +287,47 @@ impl CgroupManager for LinuxCgroupV2Manager {
     }
 }
 
+fn mount_cgroup2(target: &Path) -> Result<(), WorkerError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let target_cstr = CString::new(target.as_os_str().as_bytes()).map_err(|err| {
+            WorkerError::Cgroup(format!(
+                "invalid cgroup mount target {}: {err}",
+                target.display()
+            ))
+        })?;
+        // SAFETY: `source`, `target_cstr`, and `fstype` are valid NUL-terminated
+        // strings; `data` is null and flags are 0.
+        let rc = unsafe {
+            libc::mount(
+                c"none".as_ptr(),
+                target_cstr.as_ptr(),
+                c"cgroup2".as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(WorkerError::Cgroup(format!(
+                "mount cgroup2 at {}: {err}",
+                target.display()
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = target;
+        Err(WorkerError::Cgroup(
+            "cgroup2 mount is only supported on Linux".into(),
+        ))
+    }
+}
+
 fn write_cgroup_file(dir: &Path, name: &str, content: &str) -> Result<(), WorkerError> {
     let path = dir.join(name);
     fs::write(&path, content)
@@ -370,7 +395,7 @@ fn is_container_cgroup_ns_entry(proc_self_cgroup: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_container_cgroup_ns_entry;
+    use super::{is_container_cgroup_ns_entry, mount_cgroup2};
 
     #[test]
     fn container_cgroup_ns_matches_root_and_evacuated_supervisor() {
@@ -380,5 +405,19 @@ mod tests {
             "0::/kubepods.slice/kubepods-burstable.slice/pod123\n"
         ));
         assert!(!is_container_cgroup_ns_entry(""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_cgroup2_uses_direct_syscall_without_path_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let nonexistent = dir.path().join("does-not-exist");
+        let err = mount_cgroup2(&nonexistent).unwrap_err().to_string();
+        // Direct syscall fails with ENOENT or EPERM from the kernel rather than
+        // spawning an external `mount` binary via PATH.
+        assert!(
+            err.contains("mount cgroup2"),
+            "unexpected mount_cgroup2 error: {err}"
+        );
     }
 }

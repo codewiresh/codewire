@@ -617,3 +617,78 @@ async fn cloud_client_roundtrips_directory_and_refuses_without_recursive() {
     assert_eq!(std::fs::read(dst.join("nested/b.txt")).unwrap(), b"beta");
     assert!(dst.join("nested/empty").is_dir());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn download_directory_recursive_refuses_preexisting_interior_file_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside-canary.txt");
+    std::fs::write(&outside, b"keep-me").unwrap();
+    let dst = dir.path().join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    std::os::unix::fs::symlink(&outside, dst.join("escape.txt")).unwrap();
+
+    let remote = MemoryRemoteFs::default();
+    remote.add_dir("/workspace/tree");
+    remote.add_file("/workspace/tree/escape.txt", b"overwritten");
+
+    let err = copy_download(&remote, "my-env", "/workspace/tree", &dst, true)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("symlink"),
+        "expected symlink refusal, got: {err:#}"
+    );
+    assert_eq!(
+        std::fs::read(&outside).unwrap(),
+        b"keep-me",
+        "symlink target outside destination must remain untouched"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn download_directory_recursive_refuses_preexisting_interior_dir_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside_dir = dir.path().join("outside-dir");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let dst = dir.path().join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, dst.join("sub")).unwrap();
+
+    let remote = MemoryRemoteFs::default();
+    remote.add_dir("/workspace/tree");
+    remote.add_dir("/workspace/tree/sub");
+    remote.add_file("/workspace/tree/sub/pwn.txt", b"overwritten");
+
+    let err = copy_download(&remote, "my-env", "/workspace/tree", &dst, true)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("symlink"),
+        "expected symlink refusal, got: {err:#}"
+    );
+    assert!(
+        !outside_dir.join("pwn.txt").exists(),
+        "must not write through symlinked directory"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn single_file_download_still_follows_top_level_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("real.txt");
+    std::fs::write(&target, b"before").unwrap();
+    let link = dir.path().join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let remote = MemoryRemoteFs::default();
+    remote.add_file("/workspace/file.txt", b"after");
+
+    let summary = copy_download(&remote, "my-env", "/workspace/file.txt", &link, false)
+        .await
+        .unwrap();
+    assert_eq!(summary, CopySummary::File { bytes: 5 });
+    assert_eq!(std::fs::read(&target).unwrap(), b"after");
+}

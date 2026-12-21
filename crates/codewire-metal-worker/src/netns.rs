@@ -8,7 +8,6 @@
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 
 use crate::error::WorkerError;
@@ -49,8 +48,9 @@ pub fn guest_ip_for_slot(slot_index: u32) -> Result<String, WorkerError> {
     Ok(format!("100.64.{octet3}.{octet4}"))
 }
 
-/// Real Linux network namespace manager using `util-linux` `unshare`/`umount`
-/// inside `netns_dir` (zero custom kernel modules; avoids touching host CNI
+/// Real Linux network namespace manager using direct `unshare(CLONE_NEWNET)`,
+/// `mount(MS_BIND)`, and `umount2(MNT_DETACH)` syscalls inside `netns_dir`
+/// (zero external binaries, zero `PATH` lookup, and avoids touching host CNI
 /// `/run/netns` which Talos SELinux confines away from `pod_t`).
 #[derive(Debug)]
 pub struct LinuxNetnsManager {
@@ -89,20 +89,9 @@ impl NetnsManager for LinuxNetnsManager {
                     path.display()
                 ))
             })?;
-        let status = Command::new("unshare")
-            .arg(format!("--net={}", path.display()))
-            .arg("true")
-            .status()
-            .map_err(|err| {
-                let _ = fs::remove_file(&path);
-                WorkerError::Netns(format!("spawn `unshare --net={}`: {err}", path.display()))
-            })?;
-        if !status.success() {
+        if let Err(err) = create_persisted_netns(&path) {
             let _ = fs::remove_file(&path);
-            return Err(WorkerError::Netns(format!(
-                "`unshare --net={}` exited with {status}",
-                path.display()
-            )));
+            return Err(err);
         }
         Ok(NetnsHandle {
             name,
@@ -119,7 +108,7 @@ impl NetnsManager for LinuxNetnsManager {
         }
         // Best-effort unmount of the bind-mounted netns file; ignore errors if
         // already unmounted during idempotent teardown.
-        let _ = Command::new("umount").arg(&handle.path).status();
+        let _ = unmount_netns(&handle.path);
         match fs::remove_file(&handle.path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -169,5 +158,117 @@ impl NetnsManager for InMemoryNetnsManager {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&handle.name);
         Ok(())
+    }
+}
+
+/// Create a new Linux network namespace on a dedicated helper thread (so the
+/// caller's thread never leaves the host netns) and bind-mount
+/// `/proc/thread-self/ns/net` onto `path`.
+fn create_persisted_netns(path: &Path) -> Result<(), WorkerError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let target_cstr = CString::new(path.as_os_str().as_bytes()).map_err(|err| {
+            WorkerError::Netns(format!("invalid netns path {}: {err}", path.display()))
+        })?;
+        let display = path.display().to_string();
+        let handle = std::thread::Builder::new()
+            .name("cw-netns-create".into())
+            .spawn(move || -> Result<(), WorkerError> {
+                // SAFETY: `unshare` takes an integer flag bitmask only and
+                // affects only this short-lived helper thread.
+                if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(WorkerError::Netns(format!(
+                        "unshare(CLONE_NEWNET) for {display}: {err}"
+                    )));
+                }
+                // SAFETY: source and target are valid NUL-terminated C strings;
+                // fstype and data are null for `MS_BIND`.
+                let rc = unsafe {
+                    libc::mount(
+                        c"/proc/thread-self/ns/net".as_ptr(),
+                        target_cstr.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(WorkerError::Netns(format!(
+                        "bind-mount netns at {display}: {err}"
+                    )));
+                }
+                Ok(())
+            })
+            .map_err(|err| WorkerError::Netns(format!("spawn netns helper thread: {err}")))?;
+        handle
+            .join()
+            .map_err(|_| WorkerError::Netns("netns helper thread panicked".into()))?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Err(WorkerError::Netns(
+            "Linux network namespaces are only supported on Linux".into(),
+        ))
+    }
+}
+
+fn unmount_netns(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let target_cstr = CString::new(path.as_os_str().as_bytes())
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        // SAFETY: `target_cstr` is a valid NUL-terminated path; `MNT_DETACH` is
+        // an integer flag.
+        if unsafe { libc::umount2(target_cstr.as_ptr(), libc::MNT_DETACH) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn netns_syscalls_do_not_depend_on_path_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cw-vm-test");
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+
+        // Direct syscall fails with EPERM when unprivileged (or succeeds when
+        // root/CAP_SYS_ADMIN), never with a missing-binary PATH error.
+        match create_persisted_netns(&path) {
+            Ok(()) => {
+                let _ = unmount_netns(&path);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("unshare(CLONE_NEWNET)") || msg.contains("bind-mount netns"),
+                    "expected direct syscall error, got: {msg}"
+                );
+            }
+        }
     }
 }

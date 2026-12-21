@@ -17,7 +17,7 @@ use tokio::net::UnixStream;
 use crate::admission::PROMETHEUS_CONTENT_TYPE;
 use crate::credentials::constant_time_token_eq;
 use crate::error::WorkerError;
-use crate::manager::MetalVmManager;
+use crate::manager::{MetalVmManager, VmVsockTarget};
 use crate::migration::{
     AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse, OverlayRoutesResponse,
     PrepareMigrationRequest, PrepareMigrationResponse, QuiesceAndFenceRequest,
@@ -40,68 +40,8 @@ pub struct ServerState {
     pub auth_token: Arc<String>,
 }
 
-/// Build the `cw-metal-worker` HTTP router with mandatory mTLS client
-/// certificate verification on every endpoint except `GET /v1/healthz`
-/// (which kubelet probes without a client certificate).
-pub fn build_mtls_router(state: ServerState) -> Router {
-    let protected = Router::new()
-        .route("/metrics", get(metrics))
-        .route("/v1/capacity", get(capacity))
-        .route("/v1/vms", get(list_vms).post(create_vm))
-        .route("/v1/vms/{vm_id}", get(get_vm).delete(destroy_vm))
-        .route("/v1/vms/{vm_id}/stop", post(stop_vm))
-        .route("/v1/vms/{vm_id}/start", post(start_vm))
-        .route("/v1/vms/{vm_id}/suspend", post(suspend_vm))
-        .route("/v1/vms/{vm_id}/resume", post(resume_vm))
-        .route("/v1/vms/{vm_id}/snapshot", post(snapshot_vm))
-        .route("/v1/vms/{vm_id}/uffd/stats", get(get_vm_uffd_stats))
-        .route("/v1/vms/{vm_id}/uffd/fault", post(post_vm_uffd_fault))
-        .route("/v1/vms/{vm_id}/migrate/prepare", post(prepare_migration))
-        .route("/v1/vms/{vm_id}/migrate/transfer", post(transfer_migration))
-        .route(
-            "/v1/vms/{vm_id}/migrate/quiesce-and-fence",
-            post(quiesce_and_fence_migration),
-        )
-        .route("/v1/vms/{vm_id}/migrate/commit", post(commit_migration))
-        .route("/v1/vms/{vm_id}/migrate/abort", post(abort_migration))
-        .route(
-            "/v1/overlay/routes",
-            get(list_overlay_routes).post(sync_overlay_route),
-        )
-        .route("/v1/overlay/routes/remove", post(remove_overlay_route))
-        .route("/v1/snapshots/{snapshot_id}", delete(delete_snapshot))
-        .route(
-            "/v1/snapshots/{snapshot_id}/manifest",
-            get(get_snapshot_manifest),
-        )
-        .route(
-            "/v1/snapshots/{snapshot_id}/chunks/{chunk_index}",
-            get(get_snapshot_chunk),
-        )
-        .route("/v1/attest", post(attest_vm))
-        .layer(middleware::from_fn(require_verified_mtls_client))
-        .with_state(state);
-
+fn build_protected_routes() -> Router<ServerState> {
     Router::new()
-        .route("/v1/healthz", get(healthz))
-        .merge(protected)
-}
-
-async fn require_verified_mtls_client(req: Request, next: Next) -> Response {
-    let has_verified_client = req
-        .extensions()
-        .get::<ConnectInfo<TlsPeer>>()
-        .is_some_and(|ConnectInfo(peer)| peer.client.is_some());
-    if !has_verified_client {
-        return WorkerError::Unauthorized.into_response();
-    }
-    next.run(req).await
-}
-
-/// Build the `cw-metal-worker` HTTP router.
-pub fn build_router(state: ServerState) -> Router {
-    Router::new()
-        .route("/v1/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .route("/v1/capacity", get(capacity))
         .route("/v1/vms", get(list_vms).post(create_vm))
@@ -141,7 +81,37 @@ pub fn build_router(state: ServerState) -> Router {
             post(upload_snapshot_r2),
         )
         .route("/v1/attest", post(attest_vm))
-        .with_state(state)
+}
+
+/// Build the `cw-metal-worker` HTTP router with mandatory mTLS client
+/// certificate verification on every endpoint except `GET /v1/healthz`
+/// (which kubelet probes without a client certificate).
+pub fn build_mtls_router(state: ServerState) -> Router {
+    let protected = build_protected_routes()
+        .layer(middleware::from_fn(require_verified_mtls_client))
+        .with_state(state);
+
+    Router::new()
+        .route("/v1/healthz", get(healthz))
+        .merge(protected)
+}
+
+async fn require_verified_mtls_client(req: Request, next: Next) -> Response {
+    let has_verified_client = req
+        .extensions()
+        .get::<ConnectInfo<TlsPeer>>()
+        .is_some_and(|ConnectInfo(peer)| peer.client.is_some());
+    if !has_verified_client {
+        return WorkerError::Unauthorized.into_response();
+    }
+    next.run(req).await
+}
+
+/// Build the `cw-metal-worker` HTTP router.
+pub fn build_router(state: ServerState) -> Router {
+    Router::new()
+        .route("/v1/healthz", get(healthz))
+        .merge(build_protected_routes().with_state(state))
 }
 
 fn require_auth(headers: &HeaderMap, expected: &str) -> Result<(), WorkerError> {
@@ -448,17 +418,22 @@ async fn get_snapshot_chunk(
 const VSOCK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_VSOCK_HANDSHAKE_LINE_BYTES: usize = 128;
 
-async fn open_hybrid_vsock(
-    socket_path: &std::path::Path,
-    port: u32,
-) -> Result<UnixStream, WorkerError> {
+async fn open_hybrid_vsock(target: &VmVsockTarget, port: u32) -> Result<UnixStream, WorkerError> {
+    #[cfg(target_os = "linux")]
+    crate::fs_guard::verify_path_within_root_no_symlinks(&target.root_dir, &target.socket_path)?;
+
     let connect_fut = async {
-        let mut stream = UnixStream::connect(socket_path).await.map_err(|err| {
-            WorkerError::Vmm(format!(
-                "connect VM vsock socket {}: {err}",
-                socket_path.display()
-            ))
-        })?;
+        let mut stream = UnixStream::connect(&target.socket_path)
+            .await
+            .map_err(|err| {
+                WorkerError::Vmm(format!(
+                    "connect VM vsock socket {}: {err}",
+                    target.socket_path.display()
+                ))
+            })?;
+        #[cfg(target_os = "linux")]
+        crate::fs_guard::verify_unix_stream_peer_uid(&stream, target.expected_uid)?;
+
         let req = format!("CONNECT {port}\n");
         stream
             .write_all(req.as_bytes())
@@ -527,8 +502,8 @@ async fn connect_vm_tunnel(
             )));
         }
     };
-    let vsock_path = state.manager.vm_vsock_socket(&vm_id)?;
-    let mut vsock_stream = open_hybrid_vsock(&vsock_path, vsock_port).await?;
+    let vsock_target = state.manager.vm_vsock_target(&vm_id)?;
+    let mut vsock_stream = open_hybrid_vsock(&vsock_target, vsock_port).await?;
 
     let on_upgrade = hyper::upgrade::on(req);
     tokio::spawn(async move {
@@ -580,3 +555,7 @@ async fn upload_snapshot_r2(
         .await?;
     Ok(Json(receipt))
 }
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;

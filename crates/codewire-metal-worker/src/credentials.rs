@@ -5,9 +5,9 @@
 //! SHA-256 in memory and verified in constant time (`subtle::ConstantTimeEq`)
 //! so raw secrets are never retained in manager state or logs.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
@@ -27,13 +27,14 @@ pub struct ScopedVmCredentials {
 impl ScopedVmCredentials {
     /// Materialize per-VM `daemon.token` and `egress.token` under
     /// `<vm_state_dir>/credentials` with strict `0700`/`0600` permissions,
-    /// chowned to `(owner_uid, owner_gid)` when running as root.
+    /// kept root-owned (`0:0`) so the unprivileged VMM UID cannot read,
+    /// unlink, or symlink-replace credential files on disk.
     pub fn materialize(
         vm_state_dir: &Path,
         daemon_token: &str,
         egress_token: &str,
-        owner_uid: u32,
-        owner_gid: u32,
+        _owner_uid: u32,
+        _owner_gid: u32,
     ) -> Result<Self, WorkerError> {
         if daemon_token.is_empty() || egress_token.is_empty() {
             return Err(WorkerError::InvalidRequest(
@@ -43,6 +44,7 @@ impl ScopedVmCredentials {
         let dir = vm_state_dir.join("credentials");
         fs::create_dir_all(&dir)
             .map_err(|err| WorkerError::Credentials(format!("create {}: {err}", dir.display())))?;
+        chown_if_root(&dir, 0, 0)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
             .map_err(|err| WorkerError::Credentials(format!("chmod {}: {err}", dir.display())))?;
 
@@ -50,10 +52,6 @@ impl ScopedVmCredentials {
         let egress_path = dir.join("egress.token");
         write_secret_file(&daemon_path, daemon_token.as_bytes())?;
         write_secret_file(&egress_path, egress_token.as_bytes())?;
-
-        chown_if_root(&dir, owner_uid, owner_gid)?;
-        chown_if_root(&daemon_path, owner_uid, owner_gid)?;
-        chown_if_root(&egress_path, owner_uid, owner_gid)?;
 
         Ok(Self {
             dir,
@@ -76,17 +74,27 @@ impl ScopedVmCredentials {
         bool::from(self.egress_token_sha256.ct_eq(&candidate_hash))
     }
 
-    /// Overwrite and remove the VM's credential files on teardown.
+    /// Overwrite and remove the VM's credential files on teardown without
+    /// following symlinks.
     pub fn wipe(self) {
         for name in ["daemon.token", "egress.token"] {
-            let path = self.dir.join(name);
-            if let Ok(meta) = fs::metadata(&path) {
-                let zeros = vec![0_u8; usize::try_from(meta.len()).unwrap_or(64).min(4096)];
-                // Best-effort overwrite before unlink during teardown.
-                let _ = fs::write(&path, zeros);
+            #[cfg(target_os = "linux")]
+            {
+                // Best-effort O_NOFOLLOW fd-based overwrite and unlink; refuses
+                // symlinks and hardlinks so teardown can never clobber outside files.
+                let _ = crate::fs_guard::wipe_regular_no_follow(&self.dir, name);
             }
-            // Best-effort unlink; directory cleanup follows.
-            let _ = fs::remove_file(&path);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let path = self.dir.join(name);
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && meta.file_type().is_file()
+                {
+                    let zeros = vec![0_u8; usize::try_from(meta.len()).unwrap_or(64).min(4096)];
+                    let _ = fs::write(&path, zeros);
+                }
+                let _ = fs::remove_file(&path);
+            }
         }
         // Best-effort remove empty credentials directory.
         let _ = fs::remove_dir(&self.dir);
@@ -107,17 +115,15 @@ fn sha256_bytes(input: &[u8]) -> [u8; 32] {
 }
 
 /// Change ownership of `path` to `(uid, gid)` when the worker process runs as
-/// root (`euid == 0`) so the dropped unprivileged VMM owns its own state and
-/// credential files. No-op when running unprivileged in tests.
+/// root (`euid == 0`) using an `O_NOFOLLOW` pinned descriptor (`fchown`) rather
+/// than path-based `chown(2)`. Refuses symlinks and hardlinks even when running
+/// unprivileged in tests.
 pub(crate) fn chown_if_root(path: &Path, uid: u32, gid: u32) -> Result<(), WorkerError> {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: `geteuid` takes no arguments and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
-            std::os::unix::fs::chown(path, Some(uid), Some(gid)).map_err(|err| {
-                WorkerError::Credentials(format!("chown {} to {uid}:{gid}: {err}", path.display()))
-            })?;
-        }
+        crate::fs_guard::chown_no_follow_if_root(path, uid, gid).map_err(|err| {
+            WorkerError::Credentials(format!("fchown {} to {uid}:{gid}: {err}", path.display()))
+        })?;
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -127,6 +133,10 @@ pub(crate) fn chown_if_root(path: &Path, uid: u32, gid: u32) -> Result<(), Worke
 }
 
 fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), WorkerError> {
+    #[cfg(target_os = "linux")]
+    let mut file = crate::fs_guard::open_create_regular_no_follow(path, 0o600, true)
+        .map_err(|err| WorkerError::Credentials(format!("open {}: {err}", path.display())))?;
+    #[cfg(not(target_os = "linux"))]
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)

@@ -25,10 +25,10 @@ use rustix::fs::{Mode, OFlags, open};
 
 use crate::linux::{
     LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_MAKE_DIR, LANDLOCK_ACCESS_FS_MAKE_REG,
-    LANDLOCK_ACCESS_FS_MAKE_SOCK, LANDLOCK_ACCESS_FS_MAKE_SYM, LANDLOCK_ACCESS_FS_READ_DIR,
-    LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_REFER, LANDLOCK_ACCESS_FS_REMOVE_DIR,
-    LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_FS_WRITE_FILE,
-    PreparedFilesystemDomain, PreparedSyscallFilter, add_opened_rule, add_path_beneath_rule,
+    LANDLOCK_ACCESS_FS_MAKE_SOCK, LANDLOCK_ACCESS_FS_READ_DIR, LANDLOCK_ACCESS_FS_READ_FILE,
+    LANDLOCK_ACCESS_FS_REFER, LANDLOCK_ACCESS_FS_REMOVE_DIR, LANDLOCK_ACCESS_FS_REMOVE_FILE,
+    LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_FS_WRITE_FILE, PreparedFilesystemDomain,
+    PreparedSyscallFilter, add_opened_rule, add_path_beneath_rule,
     build_pod_runtime_syscall_filter, create_filesystem_ruleset, lock_exec_process_privileges,
 };
 
@@ -113,7 +113,6 @@ pub fn prepare_metal_vmm_filesystem_domain(
             | LANDLOCK_ACCESS_FS_MAKE_DIR
             | LANDLOCK_ACCESS_FS_MAKE_REG
             | LANDLOCK_ACCESS_FS_MAKE_SOCK
-            | LANDLOCK_ACCESS_FS_MAKE_SYM
             | LANDLOCK_ACCESS_FS_REFER
             | LANDLOCK_ACCESS_FS_TRUNCATE,
     )?;
@@ -426,10 +425,13 @@ mod tests {
             let entry = verify_pagemap_present_bit().expect("pagemap must work under confinement");
             assert_ne!(entry & PAGEMAP_PRESENT_BIT, 0);
 
-            // 2. Own VM state dir is read-write.
+            // 2. Own VM state dir is read-write, but symlink creation is denied.
             let state_file = vm_dir.join("ch.sock");
             fs::write(&state_file, b"ok").expect("write inside own vm_state_dir");
             assert_eq!(fs::read(&state_file).expect("read own state"), b"ok");
+            let sym_err = std::os::unix::fs::symlink(&sibling_secret, vm_dir.join("escape.sock"))
+                .unwrap_err();
+            assert_eq!(sym_err.raw_os_error(), Some(libc::EACCES));
 
             // 3. Admitted read-only artifact is readable, not writable.
             assert_eq!(

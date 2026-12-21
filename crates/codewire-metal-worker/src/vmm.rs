@@ -380,6 +380,12 @@ pub trait VmmBackend: Send + Sync {
     fn uses_stream_transport(&self) -> bool {
         true
     }
+    /// Optional confined `(root_dir, socket_path, owner_uid)` override for
+    /// backends whose hybrid-vsock socket lives inside a backend-managed root
+    /// rather than `<vm_state_dir>/vsock.sock`.
+    fn vsock_socket(&self, _vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {
+        None
+    }
 }
 
 /// Real Linux Cloud Hypervisor `v55.0` backend using `codewire-confinement`.
@@ -461,19 +467,15 @@ impl VmmBackend for CloudHypervisorBackend {
             let mut seccomp = prepare_metal_vmm_syscall_filter();
 
             let stderr_path = spec.vm_state_dir.join("ch.stderr.log");
-            let stderr_file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&stderr_path)
-                .map_err(WorkerError::Io)?;
-            crate::credentials::chown_if_root(&stderr_path, 0, 0)?;
-            std::fs::set_permissions(
-                &stderr_path,
-                std::os::unix::fs::PermissionsExt::from_mode(0o600),
+            let stderr_file =
+                crate::fs_guard::open_create_regular_no_follow(&stderr_path, 0o600, true)
+                    .map_err(WorkerError::Io)?;
+            crate::fs_guard::fchown_if_root(
+                stderr_file.as_raw_fd(),
+                spec.uid_slot.uid,
+                spec.uid_slot.gid,
             )
             .map_err(WorkerError::Io)?;
-            crate::credentials::chown_if_root(&stderr_path, spec.uid_slot.uid, spec.uid_slot.gid)?;
 
             let mut command = build_vmm_command(&cmd_spec, stderr_file);
 

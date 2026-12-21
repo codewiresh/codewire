@@ -197,8 +197,10 @@ async fn download_directory_tree<R: RemoteFs>(
             if is_symlink_entry(&entry) {
                 eprintln!("cw cp: skipping non-regular entry {env_label}:{child_remote}");
             } else if entry.is_dir {
+                ensure_not_local_symlink(&child_local).await?;
                 queue.push_back((child_remote, child_local));
             } else if is_regular_entry(&entry) {
+                ensure_not_local_symlink(&child_local).await?;
                 let written = remote.download_file(&child_remote, &child_local).await?;
                 files += 1;
                 bytes += written;
@@ -230,6 +232,20 @@ fn validate_remote_entry_name(name: &str) -> anyhow::Result<()> {
         bail!("invalid remote directory entry name {name:?}");
     }
     Ok(())
+}
+
+async fn ensure_not_local_symlink(path: &Path) -> anyhow::Result<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "download: refusing to traverse or overwrite local symlink {}",
+                path.display()
+            );
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("inspect local path {}", path.display())),
+    }
 }
 
 fn is_symlink_entry(entry: &FileEntry) -> bool {

@@ -43,6 +43,14 @@ use crate::uffd_snapshot::{
 use crate::uid_pool::{UidPool, UidSlot};
 use crate::vmm::{DiskIoLimits, VmmBackend, VmmHandle, VmmLaunchSpec};
 
+/// Confined host-side hybrid-vsock connection target for a running VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmVsockTarget {
+    pub root_dir: PathBuf,
+    pub socket_path: PathBuf,
+    pub expected_uid: u32,
+}
+
 const NUM_SHARDS: usize = 64;
 
 /// Static configuration for a `cw-metal-worker` node.
@@ -785,6 +793,26 @@ impl MetalVmManager {
             }
         };
 
+        #[cfg(target_os = "linux")]
+        if crate::fs_guard::is_effective_root() && self.vmm.requires_existing_artifact_paths() {
+            let expected_uid = self
+                .vmm
+                .vsock_socket(&req.vm_id)
+                .map_or(uid_slot.uid, |(_, _, uid)| uid);
+            if let Err(err) = crate::fs_guard::verify_pid_uid(vmm_handle.pid, expected_uid) {
+                self.tap_ebpf.detach_vm(&req.vm_id);
+                if let Some(session) = &uffd_session {
+                    session.cancel_and_abort();
+                }
+                let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
+                let _ = self.netns.destroy(&netns);
+                let _ = self.cgroups.destroy(&cgroup);
+                credentials.wipe();
+                let _ = fs::remove_dir_all(&vm_state_dir);
+                return Err((err, resources));
+            }
+        }
+
         if let Err(err) = self.cgroups.attach_pid(&cgroup, vmm_handle.pid) {
             self.tap_ebpf.detach_vm(&req.vm_id);
             if let Some(session) = &uffd_session {
@@ -969,6 +997,19 @@ impl MetalVmManager {
                 return Err(WorkerError::NotFound(vm_id.to_owned()));
             }
         };
+        #[cfg(target_os = "linux")]
+        if crate::fs_guard::is_effective_root() && self.vmm.requires_existing_artifact_paths() {
+            let expected_uid = self
+                .vmm
+                .vsock_socket(vm_id)
+                .map_or(vm.uid_slot.uid, |(_, _, uid)| uid);
+            if let Err(err) = crate::fs_guard::verify_pid_uid(handle.pid, expected_uid) {
+                if let Some(session) = &uffd_session {
+                    session.cancel_and_abort();
+                }
+                return Err(err);
+            }
+        }
         if let Err(err) = self.cgroups.attach_pid(&vm.cgroup, handle.pid) {
             if let Some(session) = &uffd_session {
                 session.cancel_and_abort();
@@ -1138,7 +1179,9 @@ impl MetalVmManager {
                 // R2 uploads can serve chunks via `pread` without holding guest
                 // RAM in worker heap.
                 let mem_path = staging_dir.join(MEMORY_RANGES_FILENAME);
-                let indexed_manifest = if mem_path.is_file() {
+                let indexed_manifest = if fs::symlink_metadata(&mem_path)
+                    .is_ok_and(|meta| meta.file_type().is_file())
+                {
                     let manifest = index_sparse_memory_file(
                         &mem_path,
                         &organization_id,
@@ -1156,7 +1199,11 @@ impl MetalVmManager {
                 // is destroyed.
                 let source_disk = vm_state_dir.join("disk.raw");
                 let staged_disk = staging_dir.join("disk.raw");
-                if source_disk.exists() && !staged_disk.exists() {
+                if fs::symlink_metadata(&source_disk).is_ok() && !staged_disk.exists() {
+                    #[cfg(target_os = "linux")]
+                    crate::fs_guard::copy_regular_no_follow(&source_disk, &staged_disk, 0o600)
+                        .map_err(WorkerError::Io)?;
+                    #[cfg(not(target_os = "linux"))]
                     fs::copy(&source_disk, &staged_disk).map_err(WorkerError::Io)?;
                 }
 
@@ -1333,9 +1380,9 @@ impl MetalVmManager {
         })
     }
 
-    /// Resolve the host-side Cloud Hypervisor hybrid vsock Unix socket path
-    /// for a running, unfenced VM (`<vm_state_dir>/vsock.sock`).
-    pub fn vm_vsock_socket(&self, vm_id: &str) -> Result<PathBuf, WorkerError> {
+    /// Resolve the confined host-side Cloud Hypervisor hybrid vsock Unix socket
+    /// target (root dir, socket path, expected peer UID) for a running, unfenced VM.
+    pub fn vm_vsock_target(&self, vm_id: &str) -> Result<VmVsockTarget, WorkerError> {
         let shard = self
             .shard_for(vm_id)
             .lock()
@@ -1364,7 +1411,36 @@ impl MetalVmManager {
                 action: "connect",
             });
         }
-        Ok(vm.vm_state_dir.join("vsock.sock"))
+        let (root_dir, socket_path, owner_uid) =
+            self.vmm.vsock_socket(vm_id).unwrap_or_else(|| {
+                (
+                    vm.vm_state_dir.clone(),
+                    vm.vm_state_dir.join("vsock.sock"),
+                    vm.uid_slot.uid,
+                )
+            });
+        #[cfg(target_os = "linux")]
+        let expected_uid = if crate::fs_guard::is_effective_root()
+            && self.vmm.requires_existing_artifact_paths()
+        {
+            owner_uid
+        } else {
+            crate::fs_guard::current_euid()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let expected_uid = owner_uid;
+
+        Ok(VmVsockTarget {
+            root_dir,
+            socket_path,
+            expected_uid,
+        })
+    }
+
+    /// Resolve the host-side Cloud Hypervisor hybrid vsock Unix socket path
+    /// for a running, unfenced VM.
+    pub fn vm_vsock_socket(&self, vm_id: &str) -> Result<PathBuf, WorkerError> {
+        Ok(self.vm_vsock_target(vm_id)?.socket_path)
     }
 
     pub fn capacity(&self) -> NodeCapacity {
@@ -1389,8 +1465,13 @@ fn measure_snapshot_memory(
     memory_mib: u32,
 ) -> Result<(u64, u64), WorkerError> {
     let mem_path = snapshot_dir.join("memory-ranges");
-    if mem_path.exists() {
-        let meta = fs::metadata(&mem_path).map_err(WorkerError::Io)?;
+    if let Ok(meta) = fs::symlink_metadata(&mem_path) {
+        if !meta.file_type().is_file() {
+            return Err(WorkerError::Vmm(format!(
+                "refusing non-regular snapshot memory file {}",
+                mem_path.display()
+            )));
+        }
         return Ok((meta.len(), meta.blocks().saturating_mul(512)));
     }
     let mut nominal = 0_u64;
@@ -1399,7 +1480,13 @@ fn measure_snapshot_memory(
         let entry = entry.map_err(WorkerError::Io)?;
         let name = entry.file_name();
         if name.to_string_lossy().starts_with("memory-range") {
-            let meta = entry.metadata().map_err(WorkerError::Io)?;
+            let meta = fs::symlink_metadata(entry.path()).map_err(WorkerError::Io)?;
+            if !meta.file_type().is_file() {
+                return Err(WorkerError::Vmm(format!(
+                    "refusing non-regular snapshot memory file {}",
+                    entry.path().display()
+                )));
+            }
             nominal = nominal.saturating_add(meta.len());
             allocated = allocated.saturating_add(meta.blocks().saturating_mul(512));
         }
@@ -1412,23 +1499,26 @@ fn measure_snapshot_memory(
 }
 
 fn seal_snapshot_dir_readonly(dir: &Path) -> Result<(), WorkerError> {
-    for entry in fs::read_dir(dir).map_err(WorkerError::Io)? {
-        let entry = entry.map_err(WorkerError::Io)?;
-        let path = entry.path();
-        if entry.file_type().map_err(WorkerError::Io)?.is_file() {
-            // Reclaim ownership to root before `chmod` so non-privileged
-            // `cw-metal-worker` (which has `CAP_CHOWN` but deliberately lacks
-            // `CAP_FOWNER`) can seal files written by a UID-dropped VMM, and
-            // so `prepare_cow_restore_dir` can hardlink them under
-            // `fs.protected_hardlinks=1`.
-            chown_if_root(&path, 0, 0)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
-                .map_err(WorkerError::Io)?;
-        }
+    #[cfg(target_os = "linux")]
+    {
+        crate::fs_guard::seal_dir_tree_fd(dir, Some((0, 0)), 0o755, 0o444, false, None)?;
+        Ok(())
     }
-    chown_if_root(dir, 0, 0)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).map_err(WorkerError::Io)?;
-    Ok(())
+    #[cfg(not(target_os = "linux"))]
+    {
+        for entry in fs::read_dir(dir).map_err(WorkerError::Io)? {
+            let entry = entry.map_err(WorkerError::Io)?;
+            let path = entry.path();
+            if entry.file_type().map_err(WorkerError::Io)?.is_file() {
+                chown_if_root(&path, 0, 0)?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
+                    .map_err(WorkerError::Io)?;
+            }
+        }
+        chown_if_root(dir, 0, 0)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).map_err(WorkerError::Io)?;
+        Ok(())
+    }
 }
 
 /// Prepare an isolated per-VM restore directory under `vm_state_dir/restore`
@@ -1600,6 +1690,10 @@ mod tests {
 
         fn verify_pagemap(&self) -> Result<bool, WorkerError> {
             Ok(true)
+        }
+
+        fn requires_existing_artifact_paths(&self) -> bool {
+            false
         }
     }
 
