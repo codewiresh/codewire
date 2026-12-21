@@ -182,6 +182,7 @@ pub struct AdmittedArtifact {
     size: u64,
     sha256: String,
     executable: bool,
+    guest_seed_abi_verified: bool,
 }
 
 impl fmt::Debug for AdmittedArtifact {
@@ -281,6 +282,7 @@ impl AdmittedArtifact {
             size: 1,
             sha256: "a".repeat(64),
             executable: false,
+            guest_seed_abi_verified: false,
         }
     }
 
@@ -405,20 +407,12 @@ impl AdmittedArtifacts {
     }
 
     pub(crate) fn require_current_guest_seed_abi(&self) -> Result<(), ArtifactError> {
+        if self.initramfs.guest_seed_abi_verified {
+            self.initramfs.revalidate()?;
+            return Ok(());
+        }
         let init = read_canonical_initramfs_entry(&self.initramfs, b"init")?;
-        let marker = codewire_vmm_guest_probe::GUEST_RUNTIME_ABI_MARKER;
-        let prefix = b"\0CWGUESTABI\0";
-        if init
-            .windows(marker.len())
-            .filter(|bytes| *bytes == marker)
-            .count()
-            != 1
-            || init
-                .windows(prefix.len())
-                .filter(|bytes| *bytes == prefix)
-                .count()
-                != 1
-        {
+        if !init_matches_current_guest_seed_abi(&init) {
             return Err(ArtifactError::GuestSeedProtocolUnsupported(
                 self.initramfs.path().to_owned(),
             ));
@@ -845,10 +839,11 @@ impl ArtifactLock {
                         Ok::<_, ArtifactError>(artifact)
                     });
                     let initramfs_task = scope.spawn(|| {
-                        let artifact = admit_one(&root, &self.initramfs, false)?;
-                        with_opened(&root, &artifact, |file| {
+                        let mut artifact = admit_one(&root, &self.initramfs, false)?;
+                        let guest_seed_abi_verified = with_opened(&root, &artifact, |file| {
                             validate_initramfs(file, artifact.path(), architecture)
                         })?;
+                        artifact.guest_seed_abi_verified = guest_seed_abi_verified;
                         Ok::<_, ArtifactError>(artifact)
                     });
                     let igvm_task = scope.spawn(|| {
@@ -907,10 +902,11 @@ impl ArtifactLock {
                 validate_kernel(file, kernel.path(), architecture)
             })?;
 
-            let initramfs = admit_one(&root, &self.initramfs, false)?;
-            with_opened(&root, &initramfs, |file| {
+            let mut initramfs = admit_one(&root, &self.initramfs, false)?;
+            let guest_seed_abi_verified = with_opened(&root, &initramfs, |file| {
                 validate_initramfs(file, initramfs.path(), architecture)
             })?;
+            initramfs.guest_seed_abi_verified = guest_seed_abi_verified;
 
             Ok(AdmittedArtifacts {
                 vz_runner,
@@ -1127,6 +1123,7 @@ fn admit_one(
         size: spec.size,
         sha256: spec.sha256.clone(),
         executable,
+        guest_seed_abi_verified: false,
     })
 }
 
@@ -1276,11 +1273,25 @@ fn validate_kernel(
     Ok(())
 }
 
+fn init_matches_current_guest_seed_abi(init: &[u8]) -> bool {
+    let marker = codewire_vmm_guest_probe::GUEST_RUNTIME_ABI_MARKER;
+    let prefix = b"\0CWGUESTABI\0";
+    init.windows(marker.len())
+        .filter(|bytes| *bytes == marker)
+        .count()
+        == 1
+        && init
+            .windows(prefix.len())
+            .filter(|bytes| *bytes == prefix)
+            .count()
+            == 1
+}
+
 fn validate_initramfs(
     file: &mut File,
     path: &Path,
     architecture: ArtifactArchitecture,
-) -> Result<(), ArtifactError> {
+) -> Result<bool, ArtifactError> {
     if file
         .metadata()
         .map_err(|source| ArtifactError::Inspect {
@@ -1339,7 +1350,7 @@ fn validate_initramfs(
     if !product_canonical {
         return Err(ArtifactError::InvalidInitramfs(path.to_owned()));
     }
-    Ok(())
+    Ok(init_matches_current_guest_seed_abi(init))
 }
 
 fn read_canonical_initramfs_entry(

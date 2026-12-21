@@ -908,3 +908,64 @@ fn revalidate_fast_path_accepts_unchanged_and_rejects_inplace_modification() {
         Err(ArtifactError::IdentityChanged(_))
     ));
 }
+
+#[test]
+fn cached_guest_seed_abi_accepts_unchanged_and_rejects_inplace_modification() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root_path = dir.path().join("artifacts");
+    std::fs::create_dir(&root_path).unwrap();
+    std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = PrivateRoot::open(&root_path).unwrap();
+
+    let architecture = ArtifactArchitecture::host().unwrap();
+    let mut executable = vec![0_u8; 64];
+    executable[..4].copy_from_slice(b"\x7fELF");
+    executable[4] = 2;
+    executable[5] = 1;
+    executable[16..18].copy_from_slice(&2_u16.to_le_bytes());
+    executable[18..20].copy_from_slice(&architecture.elf_machine().to_le_bytes());
+    let mut init = executable.clone();
+    init.extend_from_slice(codewire_vmm_guest_probe::GUEST_RUNTIME_ABI_MARKER);
+    let archive = canonical_guest_root_newc(&init, &executable, &executable).unwrap();
+
+    let mut initramfs = AdmittedArtifact::admit_test_file(&root, "initramfs", &archive);
+    let verified = with_opened(&root, &initramfs, |file| {
+        validate_initramfs(
+            file,
+            initramfs.path(),
+            ArtifactArchitecture::host().unwrap(),
+        )
+    })
+    .unwrap();
+    assert!(verified);
+    initramfs.guest_seed_abi_verified = verified;
+
+    let artifacts = AdmittedArtifacts::for_test(
+        AdmittedArtifact::for_test("/unused/vmm"),
+        AdmittedArtifact::for_test("/unused/kernel"),
+        initramfs,
+    );
+
+    // Unchanged initramfs succeeds via the cached ABI + revalidate fast path.
+    artifacts.require_current_guest_seed_abi().unwrap();
+
+    // Same-inode, same-size in-place modification updates ctime, forcing
+    // revalidate() to SHA-256 check and reject the tampered initramfs.
+    let path = root_path.join("initramfs");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut tampered = archive.clone();
+    tampered[0] ^= 0xff;
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all(&tampered).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    assert!(matches!(
+        artifacts.require_current_guest_seed_abi(),
+        Err(ArtifactError::IdentityChanged(_))
+    ));
+}

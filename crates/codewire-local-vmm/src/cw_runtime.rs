@@ -176,14 +176,32 @@ impl CwRuntimeCatalogManifest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdmittedCwRuntimeDisk {
     pub generation: String,
     pub path: PathBuf,
     pub identity: FileIdentity,
     pub manifest: CwRuntimeCatalogManifest,
+    /// `(ctime, mtime)` observed when [`CwRuntimeStore::open_catalog_held_until`]
+    /// verified `runtime.raw`'s SHA-256. Not serialized; when present in memory
+    /// during the same process (e.g. `prepare_boot` -> `start_inner`),
+    /// [`CwRuntimeStore::revalidate_attachment`] uses it to avoid re-hashing
+    /// the ~60 MiB ext4 image unless metadata changed.
+    #[serde(skip)]
+    pub(crate) admitted_timestamps: Option<((i64, i64), (i64, i64))>,
 }
+
+impl PartialEq for AdmittedCwRuntimeDisk {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.path == other.path
+            && self.identity == other.identity
+            && self.manifest == other.manifest
+    }
+}
+
+impl Eq for AdmittedCwRuntimeDisk {}
 
 impl AdmittedCwRuntimeDisk {
     /// Validate saved metadata without using its path as filesystem authority.
@@ -592,11 +610,47 @@ impl CwRuntimeStore {
     /// replacement, and migrating `engine/` to `engine.noindex/` keeps stopped
     /// VMs startable because the returned attachment carries this store's
     /// authoritative path (#5830).
+    ///
+    /// When `attachment` was admitted in-memory with SHA-256 verified
+    /// `(ctime, mtime)`, and the catalog directory, manifest, `FileIdentity`,
+    /// and `(ctime, mtime)` all still match, avoids re-hashing the ~60 MiB
+    /// `runtime.raw` image. Any missing timestamps or metadata change falls
+    /// back to a full SHA-256 check via [`Self::open_catalog`].
     pub fn revalidate_attachment(
         &self,
         attachment: &AdmittedCwRuntimeDisk,
     ) -> Result<AdmittedCwRuntimeDisk, CwRuntimeError> {
         attachment.validate_metadata()?;
+        if let Some((expected_ctime, expected_mtime)) = attachment.admitted_timestamps {
+            let deadline = Instant::now() + PREPARATION_TIMEOUT;
+            let (directory, manifest) =
+                self.read_catalog_manifest(&attachment.generation, deadline)?;
+            if manifest != attachment.manifest {
+                return Err(CwRuntimeError::DiskChanged);
+            }
+            let opened = directory.open_regular(
+                &manifest.disk.path,
+                false,
+                Some(manifest.disk.size),
+                false,
+                Some(0o400),
+            )?;
+            if opened.identity() != &attachment.identity {
+                return Err(CwRuntimeError::DiskChanged);
+            }
+            let meta = opened.file().metadata()?;
+            if (meta.ctime(), meta.ctime_nsec()) == expected_ctime
+                && (meta.mtime(), meta.mtime_nsec()) == expected_mtime
+            {
+                return Ok(AdmittedCwRuntimeDisk {
+                    generation: attachment.generation.clone(),
+                    path: directory.path().join(&manifest.disk.path),
+                    identity: attachment.identity.clone(),
+                    manifest,
+                    admitted_timestamps: Some((expected_ctime, expected_mtime)),
+                });
+            }
+        }
         let admitted = self.open_catalog(&attachment.generation)?;
         if admitted.generation != attachment.generation
             || admitted.identity != attachment.identity
@@ -671,6 +725,7 @@ impl CwRuntimeStore {
                 path: directory.path().join(&manifest.disk.path),
                 identity,
                 manifest,
+                admitted_timestamps: Some((hashed.ctime, hashed.mtime)),
             },
             file,
             ctime: hashed.ctime,
@@ -2230,6 +2285,58 @@ mod tests {
         fs::rename(&replaced, &disk.path).unwrap();
         assert!(matches!(
             held_after.revalidate(&store),
+            Err(CwRuntimeError::DiskChanged)
+        ));
+    }
+
+    #[test]
+    fn revalidate_attachment_fast_path_accepts_unchanged_and_rejects_inplace_tampering() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+
+        let task = tempfile::tempdir().unwrap();
+        fs::set_permissions(task.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = PrivateRoot::create(&task.path().join("engine")).unwrap();
+        let store = CwRuntimeStore::create(&engine).unwrap();
+        let (source_path, _) = fixture_asset(&task.path().join("source"), 1);
+        let provenance = store.admit_source(&source_path).unwrap().provenance;
+        let disk = store
+            .prepare_catalog(&provenance, &BTreeMap::new())
+            .unwrap();
+        assert!(disk.admitted_timestamps.is_some());
+
+        // Fast path succeeds on an unchanged disk and preserves authoritative path.
+        let revalidated = store.revalidate_attachment(&disk).unwrap();
+        assert_eq!(revalidated, disk);
+        assert_eq!(revalidated.admitted_timestamps, disk.admitted_timestamps);
+
+        // Deserialized attachment (admitted_timestamps = None) matches via PartialEq
+        // and still succeeds via the full SHA-256 fallback.
+        let serialized = serde_json::to_vec(&disk).unwrap();
+        let deserialized: AdmittedCwRuntimeDisk = serde_json::from_slice(&serialized).unwrap();
+        assert!(deserialized.admitted_timestamps.is_none());
+        assert_eq!(deserialized, disk);
+        let fallback = store.revalidate_attachment(&deserialized).unwrap();
+        assert_eq!(fallback, disk);
+
+        // Same-inode, same-size in-place byte modification advances ctime,
+        // forcing the SHA-256 fallback and rejecting the tampered disk.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::set_permissions(&disk.path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&disk.path)
+            .unwrap();
+        let mut first_byte = [0_u8; 1];
+        file.read_exact(&mut first_byte).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&[first_byte[0] ^ 0xff]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        fs::set_permissions(&disk.path, fs::Permissions::from_mode(0o400)).unwrap();
+
+        assert!(matches!(
+            store.revalidate_attachment(&disk),
             Err(CwRuntimeError::DiskChanged)
         ));
     }
