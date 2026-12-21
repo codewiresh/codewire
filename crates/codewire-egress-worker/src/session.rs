@@ -17,8 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use codewire_netstack::{
     DnsAnswer, DnsQuestion, Netstack, NetstackConfig, NetstackLimits, TcpListener,
-    build_ipv4_dns_response, build_ipv4_tcp_refusal, parse_canonical_ipv4_tcp_packet,
-    parse_ipv4_dns_question,
+    build_ipv4_dns_response, build_ipv4_tcp_refusal, build_ipv4_udp_icmp_admin_prohibited,
+    parse_canonical_ipv4_tcp_packet, parse_ipv4_dns_question,
 };
 use codewire_network_session::{
     EgressTrust, NETWORK_FRAME_HEADER_LEN, NETWORK_GUEST_ACK_LEN, NetworkFrame, NetworkGuestAck,
@@ -837,8 +837,14 @@ async fn dispatch_packets<B: EgressBroker>(
             if !udp_bridge
                 .as_ref()
                 .is_some_and(|bridge| bridge.try_forward_from_guest(&packet))
+                && udp_refusals.refuse(&packet, guest, &broker, &drops)
+                && (SessionAddresses { guest, worker }) == SessionAddresses::HOSTED_BROKER
+                && let Some(refusal) = build_ipv4_udp_icmp_admin_prohibited(&packet, worker)
             {
-                udp_refusals.refuse(&packet, guest, &broker, &drops);
+                outbound
+                    .send(refusal)
+                    .await
+                    .map_err(|_| NetworkSessionError::Engine)?;
             }
             continue;
         };

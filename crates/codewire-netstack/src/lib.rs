@@ -48,8 +48,8 @@ pub use dns::{
     DnsRecordType,
 };
 pub use ingress::{
-    build_ipv4_tcp_refusal, parse_canonical_ipv4_tcp_packet, parse_initial_ipv4_tcp_syn,
-    CanonicalIpv4TcpPacket, InitialTcpSyn, InitialTcpSynError,
+    build_ipv4_tcp_refusal, build_ipv4_udp_icmp_admin_prohibited, parse_canonical_ipv4_tcp_packet,
+    parse_initial_ipv4_tcp_syn, CanonicalIpv4TcpPacket, InitialTcpSyn, InitialTcpSynError,
 };
 pub use stream::{TcpListener, TcpStream};
 pub use udp::{parse_canonical_ipv4_udp_datagram, Ipv4UdpDatagram, Ipv4UdpDatagramError};

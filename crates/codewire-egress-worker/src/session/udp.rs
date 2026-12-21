@@ -40,13 +40,16 @@ pub(super) struct UdpRefusals {
 impl UdpRefusals {
     /// Drops `packet`, which is neither admitted DNS nor TCP, and reports it
     /// when it is a guest datagram from `guest` (or counts a spoofed source).
+    ///
+    /// Returns `true` when `packet` was a canonical IPv4 UDP datagram from
+    /// `guest` (even if its refusal report was deduplicated/bounded).
     pub(super) fn refuse<B: EgressBroker>(
         &mut self,
         packet: &[u8],
         guest: Ipv4Addr,
         broker: &Arc<B>,
         drops: &WorkerDropTotals,
-    ) {
+    ) -> bool {
         while let Some(reported) = self.reports.try_join_next_with_id() {
             let id = match reported {
                 Ok((id, ())) => id,
@@ -55,11 +58,11 @@ impl UdpRefusals {
             self.destinations.remove(&id);
         }
         let Ok(datagram) = parse_canonical_ipv4_udp_datagram(packet) else {
-            return;
+            return false;
         };
         if datagram.source.ip() != IpAddr::V4(guest) {
             drops.record_spoofed_source(RefusalTransport::Udp);
-            return;
+            return false;
         }
         let destination = datagram.destination;
         if self.destinations.len() >= MAX_UDP_REFUSALS_IN_FLIGHT
@@ -68,7 +71,7 @@ impl UdpRefusals {
                 .values()
                 .any(|known| *known == destination)
         {
-            return;
+            return true;
         }
         let broker = Arc::clone(broker);
         let report = self.reports.spawn(async move {
@@ -77,5 +80,6 @@ impl UdpRefusals {
             let _ = broker.refuse_udp(destination).await;
         });
         self.destinations.insert(report.id(), destination);
+        true
     }
 }

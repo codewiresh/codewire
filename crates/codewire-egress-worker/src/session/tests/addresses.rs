@@ -80,25 +80,43 @@ fn the_two_pairs_are_neighbouring_slash_30s_never_the_same() {
 }
 
 /// On the broker pair, the session answers its guest at the worker's
-/// address, and neither a packet from today's guest address nor a lookup at
-/// today's resolver gets an answer or reaches the broker.
+/// address, spoofed queries from today's guest address get no reply and never
+/// reach the broker, and a lookup from the broker guest to today's resolver
+/// receives an immediate ICMP Admin Prohibited refusal without reaching the
+/// broker (#8109).
 #[tokio::test]
 async fn a_broker_mode_session_answers_only_its_own_pair() {
-    let broker = SessionAddresses::HOSTED_BROKER;
-    let answered = query(broker.guest, broker.worker);
-    let reply = first_reply(
-        broker,
-        &[
-            query(GUEST_IP, broker.worker),
-            query(GUEST_IP, WORKER_IP),
-            query(broker.guest, WORKER_IP),
-        ],
-        &answered,
-    )
-    .await;
-    assert_eq!(&reply[12..16], &broker.worker.octets());
-    assert_eq!(&reply[16..20], &broker.guest.octets());
+    let broker_addrs = SessionAddresses::HOSTED_BROKER;
+    let broker = answering();
+    let (mut guest, mut session) = ready_session_at(Arc::clone(&broker), broker_addrs).await;
+    let wrong_resolver = query(broker_addrs.guest, WORKER_IP);
+    for packet in [
+        query(GUEST_IP, broker_addrs.worker),
+        query(GUEST_IP, WORKER_IP),
+        wrong_resolver.clone(),
+    ] {
+        write_guest_packet(&mut guest, &mut session, &packet)
+            .await
+            .unwrap();
+    }
+    let icmp_reply = read_guest_packet(&mut guest, &mut session).await.unwrap();
+    assert_eq!(icmp_reply[9], 1, "expected IPv4 ICMP protocol");
+    assert_eq!(&icmp_reply[12..16], &broker_addrs.worker.octets());
+    assert_eq!(&icmp_reply[16..20], &broker_addrs.guest.octets());
+    assert_eq!(icmp_reply[20], 3, "expected ICMP Destination Unreachable");
+    assert_eq!(icmp_reply[21], 13, "expected ICMP Admin Prohibited");
+    assert_eq!(&icmp_reply[28..56], &wrong_resolver[..28]);
+
+    let answered = query(broker_addrs.guest, broker_addrs.worker);
+    let reply = exchange(&mut guest, &mut session, &answered).await;
+    assert_eq!(&reply[12..16], &broker_addrs.worker.octets());
+    assert_eq!(&reply[16..20], &broker_addrs.guest.octets());
     assert!(reply.ends_with(&TEST_DNS_ANSWER.octets()));
+    assert_eq!(
+        broker.questions.lock().unwrap().len(),
+        1,
+        "only the answered query reached the broker"
+    );
 }
 
 /// Every other session, `cw-egress`'s hosted one's among them
@@ -243,6 +261,19 @@ async fn hosted_broker_reports_raw_guest_udp_and_counts_spoofed_sources() {
             .await
             .unwrap();
     }
+    // On HOSTED_BROKER, refused guest UDP receives an immediate ICMP
+    // Destination Unreachable / Communication Administratively Prohibited
+    // (Type 3, Code 13) from the worker so the guest DNS self-check fails
+    // closed in <1ms instead of waiting out the 500ms probe timeout (#8109).
+    // Spoofed packets receive no reply.
+    let icmp_reply = read_guest_packet(&mut guest, &mut session).await.unwrap();
+    assert_eq!(icmp_reply[9], 1, "expected IPv4 ICMP protocol");
+    assert_eq!(&icmp_reply[12..16], &addresses.worker.octets());
+    assert_eq!(&icmp_reply[16..20], &addresses.guest.octets());
+    assert_eq!(icmp_reply[20], 3, "expected ICMP Destination Unreachable");
+    assert_eq!(icmp_reply[21], 13, "expected ICMP Admin Prohibited");
+    assert_eq!(&icmp_reply[28..56], &guest_udp[..28]);
+
     let sync_reply = exchange(
         &mut guest,
         &mut session,

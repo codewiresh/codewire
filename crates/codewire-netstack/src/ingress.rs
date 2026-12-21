@@ -9,7 +9,9 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket, TcpSeqNumber};
+use smoltcp::wire::{
+    Icmpv4Packet, IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket, TcpSeqNumber,
+};
 
 /// Source and original destination carried by one initial TCP SYN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +132,50 @@ pub fn build_ipv4_tcp_refusal(syn: &[u8]) -> Result<Vec<u8>, InitialTcpSynError>
         ipv4.fill_checksum();
     }
     Ok(packet)
+}
+
+/// Build an IPv4 ICMP Destination Unreachable / Communication Administratively
+/// Prohibited (Type 3, Code 13) reply from `router_ip` to the sender of a
+/// canonical, unfragmented IPv4 UDP datagram, quoting the original 20-byte IPv4
+/// header and 8-byte UDP header (RFC 792 / RFC 1812).
+///
+/// Used on hosted broker-mode `eth0` so the guest's start-time DNS lockdown
+/// self-check receives `EHOSTUNREACH` immediately instead of waiting out the
+/// full 500ms `PROBE_TIMEOUT` (#8109).
+pub fn build_ipv4_udp_icmp_admin_prohibited(packet: &[u8], router_ip: Ipv4Addr) -> Option<Vec<u8>> {
+    let datagram = crate::parse_canonical_ipv4_udp_datagram(packet).ok()?;
+    let IpAddr::V4(client) = datagram.source.ip() else {
+        return None;
+    };
+    const IPV4_HEADER_LEN: usize = 20;
+    const ICMP_HEADER_LEN: usize = 8;
+    const QUOTED_LEN: usize = 28;
+    if packet.len() < QUOTED_LEN {
+        return None;
+    }
+    let total_len = IPV4_HEADER_LEN + ICMP_HEADER_LEN + QUOTED_LEN;
+    let mut out = vec![0u8; total_len];
+    {
+        let icmp = &mut out[IPV4_HEADER_LEN..];
+        icmp[0] = 3; // Destination Unreachable
+        icmp[1] = 13; // Communication Administratively Prohibited
+        icmp[ICMP_HEADER_LEN..].copy_from_slice(&packet[..QUOTED_LEN]);
+        let mut icmp_pkt = Icmpv4Packet::new_unchecked(icmp);
+        icmp_pkt.fill_checksum();
+    }
+    {
+        let mut ipv4 = Ipv4Packet::new_unchecked(out.as_mut_slice());
+        ipv4.set_version(4);
+        ipv4.set_header_len(IPV4_HEADER_LEN as u8);
+        ipv4.set_total_len(total_len as u16);
+        ipv4.set_dont_frag(true);
+        ipv4.set_hop_limit(64);
+        ipv4.set_next_header(IpProtocol::Icmp);
+        ipv4.set_src_addr(Ipv4Address::from_octets(router_ip.octets()));
+        ipv4.set_dst_addr(Ipv4Address::from_octets(client.octets()));
+        ipv4.fill_checksum();
+    }
+    Some(out)
 }
 
 /// Parse one canonical, unfragmented IPv4 TCP packet without allocating.
