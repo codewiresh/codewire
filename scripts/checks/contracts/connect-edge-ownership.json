@@ -43,6 +43,7 @@
     "codewire.v1.MeshNodeService": "mesh",
     "codewire.v1.MeshPeerService": "orchestration",
     "codewire.v1.MeshRexService": "orchestration",
+    "codewire.v1.OrgOtelService": "orchestration",
     "codewire.v1.OrganizationService": "orchestration",
     "codewire.v1.PortService": "orchestration",
     "codewire.v1.PresetService": "orchestration",
@@ -70,9 +71,7 @@
     "deployments/k8s/overlays/local-kind-static/ingress.yaml": "codewire-mesh",
     "tests/e2e/kind/ingress.yaml": "codewire-mesh"
   },
-  "pending": {
-    "codewire.v1.OrgOtelService": "orchestration (Slice 1 proto contract; RPC handlers land in Slice 2 for #7761)"
-  },
+  "pending": {},
   "unrouted": {
     "codewire.internal.v1.CellControlService": {
       "binary": "orchestration",

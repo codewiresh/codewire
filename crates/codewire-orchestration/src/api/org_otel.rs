@@ -5,6 +5,13 @@
 //! envelope encryption used by the Slice 2 Connect-RPC handlers and Slice 3
 //! per-org exporter pipeline.
 
+pub mod exporter;
+pub mod otlp_wire;
+pub mod service;
+pub mod transport;
+
+pub use service::OrgOtelTestRateLimiter;
+
 use std::net::IpAddr;
 
 use codewire_egress_policy::{canonicalize_hostname, classify_address, classify_protected_name};
@@ -249,7 +256,7 @@ pub fn validate_and_canonicalize_endpoint_url(
     Ok(canonical)
 }
 
-fn is_blocked_hostname(canonical: &str, reserved_hosts: &[String]) -> bool {
+pub(crate) fn is_blocked_hostname(canonical: &str, reserved_hosts: &[String]) -> bool {
     if classify_protected_name(canonical).is_some() {
         return true;
     }

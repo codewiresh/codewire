@@ -252,6 +252,30 @@ impl SecretStore {
             .await
     }
 
+    /// Ensures an organization-scoped DEK exists inside `tx` and returns its
+    /// `(dek_id, plaintext_dek)` for domain-separated envelope encryption.
+    pub async fn ensure_org_dek_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        org_id: &str,
+    ) -> anyhow::Result<(
+        String,
+        zeroize::Zeroizing<[u8; codewire_protected_store::secret_envelope::DEK_BYTES]>,
+    )> {
+        self.store.ensure_org_dek_in_tx(tx, org_id).await
+    }
+
+    /// Unwraps an existing organization-scoped DEK by `dek_id`.
+    pub async fn unwrap_org_dek(
+        &self,
+        org_id: &str,
+        dek_id: &str,
+    ) -> anyhow::Result<
+        zeroize::Zeroizing<[u8; codewire_protected_store::secret_envelope::DEK_BYTES]>,
+    > {
+        self.store.unwrap_org_dek(org_id, dek_id).await
+    }
+
     /// Mirrors `CreateFolderAtPath` (idempotent — "already exists" is OK).
     pub async fn create_folder_at_path(
         &self,

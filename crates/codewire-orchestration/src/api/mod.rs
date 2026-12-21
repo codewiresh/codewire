@@ -186,6 +186,8 @@ pub struct ApiState {
     pub mesh_network_admission: Option<create::mesh_admission::MeshNetworkAdmissionClient>,
     /// Optional private S3/R2 object store for Codewire Artifacts (#8074).
     pub artifact_store: Option<Arc<dyn artifacts::storage::ArtifactStore>>,
+    /// Per-org sliding-window rate limiter for `OrgOtelService.TestOrgOtelConnection` (#7761).
+    pub org_otel_test_rate_limiter: Arc<org_otel::OrgOtelTestRateLimiter>,
 }
 
 /// The deliberately permanent browser-facing routes.

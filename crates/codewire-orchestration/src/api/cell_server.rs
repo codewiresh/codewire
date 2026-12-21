@@ -404,6 +404,7 @@ fn build_execution_public_app(
         agent_mesh_enabled: false,
         mesh_network_admission: None,
         artifact_store: None,
+        org_otel_test_rate_limiter: Arc::new(super::org_otel::OrgOtelTestRateLimiter::default()),
     };
     Ok(crate::api::preview::mount_outside(
         health_app,

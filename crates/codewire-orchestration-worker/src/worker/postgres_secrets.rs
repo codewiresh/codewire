@@ -331,6 +331,56 @@ impl PostgresSecretStore {
         Ok(dek_id)
     }
 
+    /// Ensures an organization-scoped DEK exists inside `tx` and returns its
+    /// `(dek_id, plaintext_dek)` for domain-separated envelope encryption.
+    pub async fn ensure_org_dek_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        org_id: &str,
+    ) -> anyhow::Result<(String, Zeroizing<[u8; DEK_BYTES]>)> {
+        let path = format!("/org-otel-headers/{org_id}");
+        let context = DekContext::from_secret_path(&path).map_err(envelope_error)?;
+        Self::lock_scope(tx, &context).await?;
+        if let Some(row) = Self::fetch_dek_locked(tx, &context).await? {
+            let dek = self.unwrap_dek(&context, &row).await?;
+            return Ok((row.dek_id, dek));
+        }
+        let generated = self
+            .provider
+            .generate(&context)
+            .await
+            .map_err(envelope_error)?;
+        let dek_id = Self::insert_generated_dek(tx, &context, &generated).await?;
+        self.cache
+            .lock()
+            .await
+            .insert(dek_id.clone(), generated.plaintext.clone());
+        Ok((dek_id, generated.plaintext))
+    }
+
+    /// Unwraps an existing organization-scoped DEK by `dek_id`.
+    pub async fn unwrap_org_dek(
+        &self,
+        org_id: &str,
+        dek_id: &str,
+    ) -> anyhow::Result<Zeroizing<[u8; DEK_BYTES]>> {
+        let path = format!("/org-otel-headers/{org_id}");
+        let context = DekContext::from_secret_path(&path).map_err(envelope_error)?;
+        let row: DekRow = sqlx::query_as(
+            "SELECT dek_id, scope, scope_id, provider, key_name, key_version, \
+                    wrapped_dek, format \
+             FROM tenant_secret_deks WHERE dek_id = $1 AND scope = $2 AND scope_id = $3",
+        )
+        .bind(dek_id)
+        .bind(context.scope.as_str())
+        .bind(&context.scope_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| store_error("dek-query-failed"))?
+        .ok_or_else(|| store_error("dek-not-found"))?;
+        self.unwrap_dek(&context, &row).await
+    }
+
     pub async fn get_secrets_raw_at_path(
         &self,
         secret_path: &str,

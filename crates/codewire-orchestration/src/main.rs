@@ -1073,6 +1073,9 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         agent_mesh_enabled: codewire_server_core::sandbox_api_token::agent_mesh_enabled_from_env(),
         mesh_network_admission,
         artifact_store: artifact_store.clone(),
+        org_otel_test_rate_limiter: Arc::new(
+            codewire_orchestration::api::org_otel::OrgOtelTestRateLimiter::default(),
+        ),
     };
 
     api_state
@@ -1360,6 +1363,10 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         )
         .with_unary_connect_routes_auth(
             codewire_orchestration::connect::assistant_channels::router(api_state.clone()),
+            connect_auth.clone(),
+        )
+        .with_unary_connect_routes_auth(
+            codewire_orchestration::connect::org_otel::router(api_state.clone()),
             connect_auth.clone(),
         )
         .with_unary_connect_routes_auth(

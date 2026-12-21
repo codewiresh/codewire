@@ -179,6 +179,20 @@ impl ReservedHosts {
         Ok(reserved)
     }
 
+    /// Returns the deployment's own reserved host patterns (exact hosts and
+    /// `*.suffix` entries) for outbound URL SSRF checks.
+    pub fn deployment_host_patterns(&self) -> Vec<String> {
+        let mut patterns =
+            Vec::with_capacity(self.deployment.len() + self.deployment_suffixes.len());
+        patterns.extend(self.deployment.iter().cloned());
+        patterns.extend(
+            self.deployment_suffixes
+                .iter()
+                .map(|suffix| format!("*.{suffix}")),
+        );
+        patterns
+    }
+
     fn check(&self, host: &str) -> Result<(), BindingError> {
         if is_provider_host(host) {
             return Err(BindingError::ProviderHost(host.to_owned()));
