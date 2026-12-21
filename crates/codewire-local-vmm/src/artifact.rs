@@ -838,14 +838,8 @@ impl ArtifactLock {
                         })?;
                         Ok::<_, ArtifactError>(artifact)
                     });
-                    let initramfs_task = scope.spawn(|| {
-                        let mut artifact = admit_one(&root, &self.initramfs, false)?;
-                        let guest_seed_abi_verified = with_opened(&root, &artifact, |file| {
-                            validate_initramfs(file, artifact.path(), architecture)
-                        })?;
-                        artifact.guest_seed_abi_verified = guest_seed_abi_verified;
-                        Ok::<_, ArtifactError>(artifact)
-                    });
+                    let initramfs_task =
+                        scope.spawn(|| admit_initramfs(&root, &self.initramfs, architecture));
                     let igvm_task = scope.spawn(|| {
                         if let Some(spec) = &self.igvm {
                             let artifact = admit_one(&root, spec, false)?;
@@ -902,11 +896,7 @@ impl ArtifactLock {
                 validate_kernel(file, kernel.path(), architecture)
             })?;
 
-            let mut initramfs = admit_one(&root, &self.initramfs, false)?;
-            let guest_seed_abi_verified = with_opened(&root, &initramfs, |file| {
-                validate_initramfs(file, initramfs.path(), architecture)
-            })?;
-            initramfs.guest_seed_abi_verified = guest_seed_abi_verified;
+            let initramfs = admit_initramfs(&root, &self.initramfs, architecture)?;
 
             Ok(AdmittedArtifacts {
                 vz_runner,
@@ -1287,6 +1277,56 @@ fn init_matches_current_guest_seed_abi(init: &[u8]) -> bool {
             == 1
 }
 
+fn admit_initramfs(
+    root: &PrivateRoot,
+    spec: &ArtifactSpec,
+    architecture: ArtifactArchitecture,
+) -> Result<AdmittedArtifact, ArtifactError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if spec.size > INITRAMFS_LIMIT {
+        return Err(ArtifactError::InvalidInitramfs(
+            root.path().join(&spec.path),
+        ));
+    }
+    let opened = root
+        .open_regular(&spec.path, false, Some(spec.size), false, Some(0o400))
+        .map_err(ArtifactError::ConfinedPath)?;
+    let path = root.path().join(&spec.path);
+    let mut bytes = Vec::with_capacity(usize::try_from(spec.size).unwrap_or(0));
+    opened
+        .file()
+        .take(spec.size.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| ArtifactError::Inspect {
+            path: path.clone(),
+            source,
+        })?;
+    if bytes.len() as u64 != spec.size || format!("{:x}", Sha256::digest(&bytes)) != spec.sha256 {
+        return Err(ArtifactError::DigestMismatch(path));
+    }
+    let guest_seed_abi_verified = validate_initramfs_bytes(&bytes, &path, architecture)?;
+    let metadata = opened.file().metadata().map_err(|source| {
+        ArtifactError::ConfinedPath(PathError::Io {
+            path: path.clone(),
+            source,
+        })
+    })?;
+    Ok(AdmittedArtifact {
+        root: root.path().to_owned(),
+        relative_path: spec.path.clone(),
+        path,
+        identity: opened.identity().clone(),
+        ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        mtime: (metadata.mtime(), metadata.mtime_nsec()),
+        size: spec.size,
+        sha256: spec.sha256.clone(),
+        executable: false,
+        guest_seed_abi_verified,
+    })
+}
+
+#[cfg(test)]
 fn validate_initramfs(
     file: &mut File,
     path: &Path,
@@ -1315,7 +1355,15 @@ fn validate_initramfs(
             path: path.to_owned(),
             source,
         })?;
-    let Some(init) = find_newc_entry(&bytes, b"init") else {
+    validate_initramfs_bytes(&bytes, path, architecture)
+}
+
+fn validate_initramfs_bytes(
+    bytes: &[u8],
+    path: &Path,
+    architecture: ArtifactArchitecture,
+) -> Result<bool, ArtifactError> {
+    let Some(init) = find_newc_entry(bytes, b"init") else {
         return Err(ArtifactError::InvalidInitramfs(path.to_owned()));
     };
     if !valid_elf_header(init, architecture) {
@@ -1324,10 +1372,10 @@ fn validate_initramfs(
     if bytes.len() as u64 > INITRAMFS_LIMIT {
         return Err(ArtifactError::InvalidInitramfs(path.to_owned()));
     }
-    let cw = if let Some(provenance) = find_newc_entry(&bytes, CW_RUNTIME_PROVENANCE_ENTRY) {
+    let cw = if let Some(provenance) = find_newc_entry(bytes, CW_RUNTIME_PROVENANCE_ENTRY) {
         let identity = CwRuntimeProvenance::decode(provenance)
             .map_err(|_| ArtifactError::InvalidInitramfs(path.to_owned()))?;
-        let payload = find_newc_entry(&bytes, identity.archive_entry().as_bytes())
+        let payload = find_newc_entry(bytes, identity.archive_entry().as_bytes())
             .ok_or_else(|| ArtifactError::InvalidInitramfs(path.to_owned()))?;
         if architecture != ArtifactArchitecture::X86_64
             || identity.validate_payload(payload).is_err()
@@ -1338,8 +1386,8 @@ fn validate_initramfs(
     } else {
         None
     };
-    let product_canonical = find_newc_entry(&bytes, b"bin/busybox").is_some_and(|busybox| {
-        find_newc_entry(&bytes, b"sbin/runc").is_some_and(|runc| {
+    let product_canonical = find_newc_entry(bytes, b"bin/busybox").is_some_and(|busybox| {
+        find_newc_entry(bytes, b"sbin/runc").is_some_and(|runc| {
             valid_static_elf_header(busybox, architecture)
                 && valid_static_elf_header(runc, architecture)
                 && canonical_guest_root_newc_with_cw(init, busybox, runc, cw)

@@ -150,6 +150,52 @@ pub async fn boot_metal_hosted_standby(
     Ok(standby)
 }
 
+/// Initialize `CloudHypervisorRunner` (artifact admission) and admit the
+/// `cw-runtime` catalog disk (`runtime.raw` SHA-256) in parallel across cores,
+/// overlapping the ~208ms `cw-runtime` hash with `ArtifactLock::admit` (#8109).
+async fn init_metal_hosted_runner(
+    engine_root: &Path,
+    paths: &PodPaths,
+) -> Result<(CloudHypervisorRunner, String), PodRuntimeError> {
+    let (cw_runtime_root, catalog) =
+        baked_catalog::resolve_cw_runtime(engine_root, &paths.cw_runtime_lock)?;
+    let runner_fut = async {
+        CloudHypervisorRunner::new(RunnerConfig {
+            state_root: engine_root.to_path_buf(),
+            artifact_root: paths.artifact_root.clone(),
+            artifact_lock: paths.artifact_lock.clone(),
+        })
+        .await
+        .map_err(PodRuntimeError::from)
+    };
+    let cw_root_for_task = cw_runtime_root.clone();
+    let catalog_for_task = catalog.clone();
+    let cw_runtime_fut = async move {
+        tokio::task::spawn_blocking(
+            move || -> Result<crate::cw_runtime::AdmittedCwRuntimeDisk, PodRuntimeError> {
+                let root = crate::host::path::PrivateRoot::open(&cw_root_for_task)
+                    .map_err(crate::RunnerError::from)?;
+                let store = crate::cw_runtime::CwRuntimeStore::open_existing(&root)
+                    .map_err(crate::RunnerError::from)?;
+                store
+                    .open_catalog(&catalog_for_task)
+                    .map_err(|e| PodRuntimeError::from(crate::RunnerError::from(e)))
+            },
+        )
+        .await
+        .map_err(|err| {
+            PodRuntimeError::from(std::io::Error::other(format!(
+                "cw-runtime admission task failed: {err}"
+            )))
+        })?
+    };
+    let (runner, admitted_cw_runtime) = tokio::try_join!(runner_fut, cw_runtime_fut)?;
+    let runner = runner
+        .with_cw_runtime_root(cw_runtime_root)?
+        .with_admitted_cw_runtime_disk(admitted_cw_runtime);
+    Ok((runner, catalog))
+}
+
 async fn boot_standby_with_runner(
     cfg: &MetalHostedGuestConfig,
     spec: &MetalHostedStandbySpec,
@@ -172,15 +218,7 @@ async fn boot_standby_with_runner(
     };
 
     let t_runner_init = Instant::now();
-    let runner = CloudHypervisorRunner::new(RunnerConfig {
-        state_root: engine_root.clone(),
-        artifact_root: paths.artifact_root.clone(),
-        artifact_lock: paths.artifact_lock.clone(),
-    })
-    .await?;
-    let (cw_runtime_root, catalog) =
-        baked_catalog::resolve_cw_runtime(&engine_root, &paths.cw_runtime_lock)?;
-    let runner = runner.with_cw_runtime_root(cw_runtime_root)?;
+    let (runner, catalog) = init_metal_hosted_runner(&engine_root, &paths).await?;
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
@@ -781,15 +819,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
     };
 
     let t_runner_init = Instant::now();
-    let runner = CloudHypervisorRunner::new(RunnerConfig {
-        state_root: engine_root.clone(),
-        artifact_root: paths.artifact_root.clone(),
-        artifact_lock: paths.artifact_lock.clone(),
-    })
-    .await?;
-    let (cw_runtime_root, catalog) =
-        baked_catalog::resolve_cw_runtime(&engine_root, &paths.cw_runtime_lock)?;
-    let runner = runner.with_cw_runtime_root(cw_runtime_root)?;
+    let (runner, catalog) = init_metal_hosted_runner(&engine_root, &paths).await?;
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;

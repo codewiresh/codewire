@@ -21,6 +21,19 @@ impl CloudHypervisorRunner {
         Ok(self)
     }
 
+    /// Supply a `cw-runtime` disk already admitted in-process (e.g. hashed in
+    /// parallel with `ArtifactLock::admit` during runner startup). When
+    /// `prepare_boot` requests the same generation, `open_cw_runtime_disk`
+    /// revalidates it through the authoritative store (`FileIdentity` +
+    /// `(ctime, mtime)`, falling back to full SHA-256 on any change).
+    pub fn with_admitted_cw_runtime_disk(
+        mut self,
+        disk: crate::cw_runtime::AdmittedCwRuntimeDisk,
+    ) -> Self {
+        self.pre_admitted_cw_runtime = Some(disk);
+        self
+    }
+
     pub(super) fn cw_runtime_root(&self) -> &PrivateRoot {
         self.cw_runtime_root.as_ref().unwrap_or(&self.state_root)
     }
@@ -39,9 +52,16 @@ impl CloudHypervisorRunner {
         &self,
         generation: Option<&str>,
     ) -> Result<Option<crate::cw_runtime::AdmittedCwRuntimeDisk>, RunnerError> {
-        Ok(generation
-            .map(|generation| self.open_cw_runtime_store()?.open_catalog(generation))
-            .transpose()?)
+        let Some(generation) = generation else {
+            return Ok(None);
+        };
+        let store = self.open_cw_runtime_store()?;
+        if let Some(pre_admitted) = &self.pre_admitted_cw_runtime
+            && pre_admitted.generation == generation
+        {
+            return Ok(Some(store.revalidate_attachment(pre_admitted)?));
+        }
+        Ok(Some(store.open_catalog(generation)?))
     }
 }
 

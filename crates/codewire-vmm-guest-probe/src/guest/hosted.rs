@@ -180,20 +180,22 @@ impl HostedState {
     }
 
     /// Waits until the host has sent the settings and the first tokens.
-    pub(super) fn wait_for_first(&self, deadline: Instant) -> Result<HostedSettings> {
+    ///
+    /// Blocks on the condvar without a monotonic deadline so pre-handover
+    /// warm-pool standbys never churn after 60s of idle time and golden
+    /// snapshots restored minutes or hours after capture never fail when
+    /// `kvmclock` steps forward across restore (#8109). Host-side boot
+    /// supervision (`BOOT_TIMEOUT`) remains authoritative for stuck boots.
+    pub(super) fn wait_for_first(&self) -> HostedSettings {
         let mut received = self.lock();
         loop {
             if let (Some(settings), Some(_)) = (&received.settings, &received.tokens) {
-                return Ok(settings.clone());
+                return settings.clone();
             }
-            let left = deadline
-                .checked_duration_since(Instant::now())
-                .context("the host sent no hosted settings in time")?;
             received = self
                 .changed
-                .wait_timeout(received, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+                .wait(received)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -882,13 +884,12 @@ pub(super) fn network_interface(seed: &crate::seed::Seed) -> &'static str {
 const CONTAINER_ENVIRONMENT_PATH: &str = "/run/codewire-hosted/environment.json";
 /// How long the hosted daemon may take to come up once the container runs.
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
-const SETTINGS_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl HostedState {
     /// Before the workspace container starts: the host's settings and first
     /// tokens, laid out for the workspace user.
     pub(super) fn prepare(&self, plan: &WorkspacePlan) -> Result<()> {
-        self.wait_for_first(Instant::now() + SETTINGS_TIMEOUT)?;
+        self.wait_for_first();
         super::hosted_ingress::hold_daemon_listener(
             &kernel_command_line()?,
             plan.identity.uid,
@@ -1967,6 +1968,51 @@ mod tests {
         assert_eq!(
             env_values(&root_default_workload, codewire_daemon::HOME_ROOT_ENV),
             vec!["/home/codewire"]
+        );
+    }
+
+    #[test]
+    fn wait_for_first_blocks_until_settings_and_tokens_arrive() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(HostedState::new(
+            test_layout(dir.path()),
+            true,
+            None,
+            None,
+            None,
+        ));
+        let waiter_state = Arc::clone(&state);
+        let waiter = std::thread::spawn(move || waiter_state.wait_for_first());
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!waiter.is_finished());
+
+        {
+            let mut received = state.lock();
+            received.settings = Some(HostedSettings {
+                environment: BTreeMap::from([("KEY".to_owned(), "VAL".to_owned())]),
+                binding_tls_roots: BTreeMap::new(),
+                coordinator_extra_roots: BTreeMap::new(),
+            });
+            state.changed.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!waiter.is_finished());
+
+        {
+            let mut received = state.lock();
+            received.tokens = Some(HostedTokens {
+                binding: "binding-tok".to_owned(),
+                credential: Some("cred-tok".to_owned()),
+                egress: Some("egress-tok".to_owned()),
+            });
+            state.changed.notify_all();
+        }
+
+        let settings = waiter.join().unwrap();
+        assert_eq!(
+            settings.environment.get("KEY").map(String::as_str),
+            Some("VAL")
         );
     }
 }

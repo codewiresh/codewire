@@ -285,6 +285,7 @@ struct PreparedDirectShare {
 pub struct CloudHypervisorRunner {
     state_root: PrivateRoot,
     cw_runtime_root: Option<PrivateRoot>,
+    pre_admitted_cw_runtime: Option<crate::cw_runtime::AdmittedCwRuntimeDisk>,
     artifacts: AdmittedArtifacts,
     /// The configuration schema the admitted VZ helper accepts, kept once
     /// its probe answers (#4654). One cache serves the runner's life because
@@ -329,6 +330,7 @@ impl CloudHypervisorRunner {
         Ok(Self {
             state_root,
             cw_runtime_root: None,
+            pre_admitted_cw_runtime: None,
             artifacts,
             #[cfg(target_os = "macos")]
             vz_protocol: crate::vz::ProtocolCache::default(),
@@ -4863,6 +4865,7 @@ mod tests {
         let runner = CloudHypervisorRunner {
             state_root: PrivateRoot::open(&state_path).unwrap(),
             cw_runtime_root: None,
+            pre_admitted_cw_runtime: None,
             artifacts: AdmittedArtifacts::for_test(artifact.clone(), artifact.clone(), artifact),
             #[cfg(target_os = "macos")]
             vz_protocol: crate::vz::ProtocolCache::default(),
