@@ -37,6 +37,76 @@ impl Supervisor {
             .await
     }
 
+    pub(super) async fn admit_create_boot_inputs(
+        &self,
+        restore: Option<&snapshots::RestoreRecord>,
+        workspace_plan: &WorkspacePlan,
+    ) -> Result<(String, Option<CwRuntimeBinding>), SupervisorError> {
+        let (artifact_generation, preflight_artifacts, cw_runtime_generation) = match restore {
+            Some(restore) => {
+                let generation = restore.artifact_generation.clone();
+                let cw_runtime = match restore.checkpoint_cw_runtime.clone() {
+                    Some(Some(catalog_generation)) => {
+                        let config = self.config.clone();
+                        Some(
+                            tokio::task::spawn_blocking(move || {
+                                snapshots::open_recorded_cw_runtime_catalog(
+                                    &config,
+                                    &catalog_generation,
+                                )
+                            })
+                            .await
+                            .map_err(|_| SupervisorError::CwRuntimeProvisionTask)??,
+                        )
+                    }
+                    Some(None) => None,
+                    None => self.admit_installed_cw_runtime().await?,
+                };
+                (generation, None, cw_runtime)
+            }
+            None => {
+                let ((generation, artifacts), cw_runtime) =
+                    tokio::try_join!(self.preflight(), self.admit_installed_cw_runtime())?;
+                (generation, Some(artifacts), cw_runtime)
+            }
+        };
+        match preflight_artifacts.as_ref() {
+            Some(artifacts) => {
+                require_vm_only_guest_for_plan_admitted(artifacts, workspace_plan)?;
+            }
+            None => {
+                self.require_vm_only_guest_for_plan(&artifact_generation, workspace_plan)
+                    .await?;
+            }
+        }
+        let cw_runtime = cw_runtime_generation.map(|generation| CwRuntimeBinding {
+            schema_version: 1,
+            active_catalog_generation: generation,
+            staging_catalog_generation: None,
+            rollback_catalog_generation: None,
+        });
+        Ok((artifact_generation, cw_runtime))
+    }
+
+    pub(super) async fn require_guest_seed_abi_initramfs(
+        &self,
+        generation: &str,
+    ) -> Result<(), SupervisorError> {
+        let engine_root = self.config.engine_root();
+        let generation = generation.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let engine = PrivateRoot::open(&engine_root)?;
+            let initramfs = RuntimeArtifactStore::create(&engine)
+                .map_err(artifact_store_error)?
+                .admit_generation_initramfs(&generation)
+                .map_err(artifact_store_error)?;
+            crate::artifact::require_initramfs_guest_seed_abi(&initramfs)?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| SupervisorError::WorkspaceGenerationProvisionTask)?
+    }
+
     pub(super) async fn require_guest_seed_abi_for_generation(
         &self,
         generation: &str,

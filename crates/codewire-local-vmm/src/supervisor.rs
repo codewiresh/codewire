@@ -2139,7 +2139,7 @@ impl Supervisor {
         Ok(())
     }
 
-    async fn preflight(
+    pub(super) async fn preflight(
         &self,
     ) -> Result<(String, crate::artifact::AdmittedArtifacts), SupervisorError> {
         #[cfg(target_os = "macos")]
@@ -2822,56 +2822,9 @@ impl Supervisor {
                     let admitted = if self.environment(&request.name).is_ok() {
                         None
                     } else {
-                        let (artifact_generation, preflight_artifacts) = match restore.as_ref() {
-                            Some(restore) => (restore.artifact_generation.clone(), None),
-                            None => {
-                                let (generation, artifacts) = self.preflight().await?;
-                                (generation, Some(artifacts))
-                            }
-                        };
-                        match preflight_artifacts.as_ref() {
-                            Some(artifacts) => {
-                                runtime_move::require_vm_only_guest_for_plan_admitted(
-                                    artifacts,
-                                    workspace_plan,
-                                )?
-                            }
-                            None => {
-                                self.require_vm_only_guest_for_plan(
-                                    &artifact_generation,
-                                    workspace_plan,
-                                )
-                                .await?;
-                            }
-                        }
-                        // A VM checkpoint fork boots its recorded catalog,
-                        // never the installed runtime (#3046).
-                        let cw_runtime = match restore
-                            .as_ref()
-                            .and_then(|restore| restore.checkpoint_cw_runtime.clone())
-                        {
-                            Some(Some(generation)) => {
-                                let config = self.config.clone();
-                                Some(
-                                    tokio::task::spawn_blocking(move || {
-                                        snapshots::open_recorded_cw_runtime_catalog(
-                                            &config,
-                                            &generation,
-                                        )
-                                    })
-                                    .await
-                                    .map_err(|_| SupervisorError::CwRuntimeProvisionTask)??,
-                                )
-                            }
-                            Some(None) => None,
-                            None => self.admit_installed_cw_runtime().await?,
-                        }
-                        .map(|generation| CwRuntimeBinding {
-                            schema_version: 1,
-                            active_catalog_generation: generation,
-                            staging_catalog_generation: None,
-                            rollback_catalog_generation: None,
-                        });
+                        let (artifact_generation, cw_runtime) = self
+                            .admit_create_boot_inputs(restore.as_ref(), workspace_plan)
+                            .await?;
                         Some(EnvironmentRecord {
                             cw_runtime,
                             id: environment_id,
@@ -4431,7 +4384,7 @@ impl Supervisor {
 
     /// A plan that keeps paths on the VM's disk boots only a guest that binds
     /// them; checked before a create or start rather than failing at boot.
-    async fn require_vm_only_guest_for_plan(
+    pub(super) async fn require_vm_only_guest_for_plan(
         &self,
         generation: &str,
         workspace_plan: &WorkspacePlan,
@@ -4522,9 +4475,10 @@ impl Supervisor {
         let staging = environment.staging_workspace_generation.is_some();
         let expected_artifact_generation =
             artifact_generation_for_boot(&environment, staging)?.to_owned();
-        self.require_environment_guest_seed_abi(name, staging)
-            .await?;
-        let cw_runtime = self.admit_environment_cw_runtime(name).await?;
+        let ((), cw_runtime) = tokio::try_join!(
+            self.require_guest_seed_abi_initramfs(&expected_artifact_generation),
+            self.admit_environment_cw_runtime(name),
+        )?;
         let expected_cw_runtime_generation = cw_runtime.clone().unwrap_or_default();
         validate_environment_workload_secret_delivery(&environment, staging)?;
         let mut client = self
@@ -5588,6 +5542,13 @@ impl Supervisor {
             let _ = self
                 .runner_client_for_artifact(name, &artifact_generation)
                 .await?;
+        }
+        if self.environment(name)?.runner.is_some()
+            && self.environment(name)?.state == StoredEnvironmentState::Running
+        {
+            // Deletion immediately removes the environment's disks, so skip
+            // graceful guest poweroff and shut down the VMM directly.
+            self.ensure_vm_stopped_with(name, true).await?;
         }
         self.retire_existing_runner(name).await
     }
