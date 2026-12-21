@@ -715,7 +715,7 @@ resolve_archive_scope() {
   done
 
   if [[ "$selection" == *'|database|'* ]]; then
-    for package in codewire-billing codewire-credential-service codewire-mesh \
+    for package in codewire-billing codewire-cache codewire-credential-service codewire-mesh \
         codewire-orchestration codewire-orchestration-core codewire-orchestration-worker codewire-platform-credentials \
         codewire-server-core; do
       add_archive_pkg "$package"
@@ -791,7 +791,7 @@ emit_slim_default_archives() {
     slice_specs+=("$out/archive_features_workspace.tar.zst=codewire-cli-bin,codewire-daemon")
   fi
   local -a db_pkgs=(
-    codewire-billing codewire-credential-service codewire-mesh
+    codewire-billing codewire-cache codewire-credential-service codewire-mesh
     codewire-orchestration codewire-orchestration-core codewire-orchestration-worker codewire-platform-credentials
     codewire-server-core
   )

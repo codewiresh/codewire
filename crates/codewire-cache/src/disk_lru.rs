@@ -338,6 +338,15 @@ impl ObjectStore for DiskLruObjectStore {
         self.stats.puts.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
+
+    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+        self.backing.delete(key).await?;
+        let disk_id = sha256_hex(key.as_bytes());
+        self.forget_local(&disk_id);
+        // Best-effort local NVMe cleanup; the durable blob is already removed.
+        let _ = tokio::fs::remove_file(self.object_path(&disk_id)).await;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -376,6 +385,9 @@ mod tests {
         async fn put(&self, key: &str, body: Bytes) -> Result<(), StorageError> {
             self.puts.fetch_add(1, Ordering::SeqCst);
             self.inner.put(key, body).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), StorageError> {
+            self.inner.delete(key).await
         }
     }
 

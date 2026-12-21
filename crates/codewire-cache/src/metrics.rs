@@ -29,6 +29,14 @@ pub struct CacheMetrics {
     pub cas_digest_mismatch: AtomicU64,
     pub cas_error: AtomicU64,
 
+    pub turbo_hit: AtomicU64,
+    pub turbo_miss: AtomicU64,
+    pub turbo_put: AtomicU64,
+    pub turbo_error: AtomicU64,
+
+    pub blob_deletions_completed: AtomicU64,
+    pub blob_deletions_failed: AtomicU64,
+
     pub bytes_uploaded: AtomicU64,
     pub bytes_downloaded: AtomicU64,
 
@@ -142,6 +150,42 @@ impl CacheMetrics {
             out,
             "codewire_cache_operations_total{{protocol=\"cas\",outcome=\"error\"}} {}",
             load(&self.cas_error)
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_operations_total{{protocol=\"turbo\",outcome=\"hit\"}} {}",
+            load(&self.turbo_hit)
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_operations_total{{protocol=\"turbo\",outcome=\"miss\"}} {}",
+            load(&self.turbo_miss)
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_operations_total{{protocol=\"turbo\",outcome=\"put\"}} {}",
+            load(&self.turbo_put)
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_operations_total{{protocol=\"turbo\",outcome=\"error\"}} {}",
+            load(&self.turbo_error)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP codewire_cache_blob_deletions_total Total async cache blob GC deletions by outcome."
+        );
+        let _ = writeln!(out, "# TYPE codewire_cache_blob_deletions_total counter");
+        let _ = writeln!(
+            out,
+            "codewire_cache_blob_deletions_total{{outcome=\"completed\"}} {}",
+            load(&self.blob_deletions_completed)
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_blob_deletions_total{{outcome=\"failed\"}} {}",
+            load(&self.blob_deletions_failed)
         );
 
         let _ = writeln!(

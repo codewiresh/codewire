@@ -2061,6 +2061,11 @@ if [ "$event_selected" = false ]; then
         # database state transitions.
         select_token database
         ;;
+      crates/codewire-cache/src/index.rs|crates/codewire-cache/migrations/*)
+        # Codewire Cache's dedicated PostgreSQL index owns its embedded SQLx
+        # migration ledger and transactional blob-GC state.
+        select_token database
+        ;;
       crates/codewire-server-core/src/migrate/tests/*)
         # Ignored PostgreSQL migration tests run in the database lane; this
         # private test directory contains no deployable service/runtime input.

@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod disk_lru;
+pub mod index;
 pub mod jwks;
 pub mod metrics;
 pub mod oidc;
@@ -12,6 +13,8 @@ pub mod routes;
 pub mod scope;
 pub mod storage;
 pub mod token;
+pub mod turbo;
+pub mod ulid;
 
 #[cfg(test)]
 mod tests;

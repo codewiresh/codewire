@@ -356,7 +356,7 @@ fn evaluate_sandbox_claims(org_id: &str, claims: &Value) -> Result<MatchedGrant,
         .and_then(Value::as_str)
         .unwrap_or("cloud");
 
-    let protocols = vec!["webdav".to_owned(), "cas".to_owned()];
+    let protocols = vec!["webdav".to_owned(), "cas".to_owned(), "turbo".to_owned()];
 
     if placement == "local" {
         let owner_user_id = cw

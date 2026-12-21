@@ -26,6 +26,7 @@ pub struct CacheConfig {
     pub identity_issuer_base: Option<String>,
     pub allowlisted_issuers: HashSet<String>,
     pub database_url: String,
+    pub index_database_url: Option<String>,
     pub max_object_bytes: u64,
     pub max_inflight_body_bytes: u64,
     pub policy_cache_ttl_secs: u64,
@@ -105,6 +106,10 @@ impl CacheConfig {
             .map(|s| s.trim_end_matches('/').to_owned())
             .collect();
         let database_url = required_env("DATABASE_URL")?;
+        let index_database_url = std::env::var("CACHE_INDEX_DATABASE_URL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
         let max_object_bytes = std::env::var("CACHE_MAX_OBJECT_BYTES")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -165,6 +170,7 @@ impl CacheConfig {
             identity_issuer_base,
             allowlisted_issuers,
             database_url,
+            index_database_url,
             max_object_bytes,
             max_inflight_body_bytes,
             policy_cache_ttl_secs,

@@ -828,6 +828,10 @@ database_build_mesh() {
   TEST_DATABASE_URL="$DATABASE_URL_RUST" \
     cargo test -p codewire-mesh --lib --no-run
 }
+database_build_cache() {
+  TEST_DATABASE_URL="$DATABASE_URL_RUST" \
+    cargo test -p codewire-cache --lib --no-run
+}
 # The migration runner the database job runs (archives only: the lanes build
 # their own with reset_schema's cargo build). It builds in the archives'
 # profile after server-core's suites, in their folder, so it reuses their
@@ -849,7 +853,7 @@ database_build_migration_runner() {
 # with ssh-agent 19; platform-credentials 56, billing 59; the migration
 # runner 88. Each batch is one more target folder on the build disk.
 readonly DATABASE_BUILD_BATCHES=(
-  'server_core mesh'
+  'server_core mesh cache'
   orchestration
   'credential_service_enrollment credential_service credential_broker credential_broker_ssh'
   'platform_credentials billing'
@@ -1122,6 +1126,11 @@ database_lane_orchestration_journals() {
   counted_suite "Mesh migration ledger" mesh-migration-ledger \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test -p codewire-mesh --lib 'store::migration_tests::' \
+      -- --ignored --nocapture
+
+  counted_suite "Cache index migration ledger" cache-index-migration-ledger \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test -p codewire-cache --lib 'index::tests::' \
       -- --ignored --nocapture
 
   # One thread: the race test times a wake-up on the shared channel.

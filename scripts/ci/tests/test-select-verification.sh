@@ -1858,6 +1858,9 @@ run_paths_case mesh_policy_runtime pull_request refs/pull/1174/head false \
 run_paths_case mesh_store_database pull_request refs/pull/1175/head false \
   'database policy transport transport_pkg_codewire_mesh' \
   crates/codewire-mesh/src/store.rs
+run_paths_case cache_index_database pull_request refs/pull/1176/head false \
+  'database policy rust rust_pkg_codewire_cache' \
+  crates/codewire-cache/src/index.rs
 run_paths_case package_contract_tooling pull_request refs/pull/118/head false \
   'contracts contracts_proto policy security security_js web' \
   package.json

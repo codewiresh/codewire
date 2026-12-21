@@ -14,12 +14,16 @@ use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
 use crate::config::{DEFAULT_MAX_INFLIGHT_BODY_BYTES, DEFAULT_MAX_OBJECT_BYTES};
+use crate::index::{
+    CacheIndexStore, DEFAULT_DELETION_BATCH_SIZE, MemoryCacheIndexStore, PutObjectInput,
+    run_blob_deletion_batch,
+};
 use crate::jwks::{JwkKey, JwksError, JwksProvider};
 use crate::metrics::CacheMetrics;
 use crate::policy::{CachedPolicyStore, OidcRule, OrgCacheState, PolicyError, PolicyStore};
 use crate::routes::{CacheAppState, build_router, inflight_body_budget};
 use crate::scope::sha256_hex;
-use crate::storage::MemoryObjectStore;
+use crate::storage::{MemoryObjectStore, ObjectStore};
 use crate::token::SigningKeyRing;
 
 const CACHE_ORIGIN: &str = "https://cache.codewire-dev.sh";
@@ -67,7 +71,7 @@ impl FakePolicyStore {
                 ]),
                 read_scopes: vec!["main".to_owned()],
                 write_scope_template: Some("main".to_owned()),
-                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned()],
+                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned(), "turbo".to_owned()],
                 max_ttl_secs: 1800,
             },
             OidcRule {
@@ -82,7 +86,24 @@ impl FakePolicyStore {
                 ]),
                 read_scopes: vec!["main".to_owned()],
                 write_scope_template: Some("pr/${pr}".to_owned()),
-                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned()],
+                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned(), "turbo".to_owned()],
+                max_ttl_secs: 1800,
+            },
+            OidcRule {
+                id: "rule-forgejo-org-b-main".to_owned(),
+                org_id: ORG_B.to_owned(),
+                priority: 10,
+                name: "forgejo-org-b-main".to_owned(),
+                issuer: FORGEJO_ISSUER.to_owned(),
+                match_claims: BTreeMap::from([
+                    ("repository".to_owned(), "other/repo".to_owned()),
+                    ("ref".to_owned(), "refs/heads/main".to_owned()),
+                    ("ref_type".to_owned(), "branch".to_owned()),
+                    ("event_name".to_owned(), "push".to_owned()),
+                ]),
+                read_scopes: vec!["main".to_owned()],
+                write_scope_template: Some("main".to_owned()),
+                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned(), "turbo".to_owned()],
                 max_ttl_secs: 1800,
             },
             OidcRule {
@@ -99,7 +120,7 @@ impl FakePolicyStore {
                 ]),
                 read_scopes: vec!["main".to_owned()],
                 write_scope_template: Some("main".to_owned()),
-                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned()],
+                allowed_protocols: vec!["webdav".to_owned(), "cas".to_owned(), "turbo".to_owned()],
                 max_ttl_secs: 1800,
             },
         ];
@@ -186,8 +207,10 @@ struct TestHarness {
     app: axum::Router,
     policy_store: Arc<FakePolicyStore>,
     cached_policy: Arc<CachedPolicyStore>,
+    index: Arc<MemoryCacheIndexStore>,
     jwks_provider: Arc<FakeJwksProvider>,
     storage: Arc<MemoryObjectStore>,
+    metrics: Arc<CacheMetrics>,
     budget: Arc<tokio::sync::Semaphore>,
     ci_key: SigningKey,
     sandbox_key: SigningKey,
@@ -210,6 +233,8 @@ fn harness_with_limits(max_object_bytes: u64, max_inflight_body_bytes: u64) -> T
         Duration::from_secs(5),
     ));
     let storage = Arc::new(MemoryObjectStore::new());
+    let index = Arc::new(MemoryCacheIndexStore::new());
+    let metrics = Arc::new(CacheMetrics::new());
     let signer = SigningKeyRing::single("k1".to_owned(), b"super-secret-cache-signing-key-32")
         .expect("init test keyring");
 
@@ -224,18 +249,21 @@ fn harness_with_limits(max_object_bytes: u64, max_inflight_body_bytes: u64) -> T
         max_object_bytes,
         inflight_body_budget: budget.clone(),
         policy: cached_policy.clone(),
+        index: Some(index.clone()),
         jwks: jwks_provider.clone(),
         signer,
         storage: storage.clone(),
-        metrics: Arc::new(CacheMetrics::new()),
+        metrics: metrics.clone(),
     });
 
     TestHarness {
         app: build_router(state),
         policy_store,
         cached_policy,
+        index,
         jwks_provider,
         storage,
+        metrics,
         budget,
         ci_key,
         sandbox_key,
@@ -906,5 +934,556 @@ async fn metrics_endpoint_tracks_oidc_webdav_cas_and_bytes() -> anyhow::Result<(
     assert!(text.contains(r#"codewire_cache_operations_total{protocol="webdav",outcome="hit"} 1"#));
     assert!(text.contains(r#"codewire_cache_bytes_total{direction="upload"} 5"#));
     assert!(text.contains(r#"codewire_cache_bytes_total{direction="download"} 5"#));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cache_index_immutable_blobs_overwrite_gc_expiry_and_org_accounting() -> anyhow::Result<()>
+{
+    let h = harness();
+    let exp = Utc::now().timestamp() + 300;
+    let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
+    let jwt = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": aud,
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (_, tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": jwt })).await?;
+    let bearer = format!("Bearer {}", tok["token"].as_str().expect("token"));
+
+    // First PUT writes to an immutable orgs/<org_id>/blobs/<ulid> key.
+    let put1 = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/webdav/build/item1")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::from("version-one"))?;
+    assert_eq!(
+        h.app.clone().oneshot(put1).await?.status(),
+        StatusCode::CREATED
+    );
+    let keys_after_put1 = h.storage.keys();
+    assert_eq!(keys_after_put1.len(), 1);
+    assert!(keys_after_put1[0].starts_with(&format!("orgs/{ORG_A}/blobs/")));
+    assert_eq!(h.index.org_usage_bytes(ORG_A, Utc::now()).await?, 11);
+    assert!(h.index.pending_deletions().is_empty());
+
+    // Overwriting the same key writes a NEW immutable blob and enqueues the old
+    // blob in cache_blob_deletions.
+    let put2 = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/webdav/build/item1")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::from("version-two-longer"))?;
+    assert_eq!(
+        h.app.clone().oneshot(put2).await?.status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(h.storage.keys().len(), 2);
+    assert_eq!(h.index.org_usage_bytes(ORG_A, Utc::now()).await?, 18);
+    let pending = h.index.pending_deletions();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].blob_key, keys_after_put1[0]);
+    assert_eq!(pending[0].reason, "overwritten");
+
+    // Async batch GC deletes the overwritten blob from object storage and clears
+    // the queue while preserving the current live object.
+    let summary = run_blob_deletion_batch(
+        h.index.as_ref(),
+        h.storage.as_ref(),
+        h.metrics.as_ref(),
+        Utc::now(),
+        DEFAULT_DELETION_BATCH_SIZE,
+    )
+    .await?;
+    assert_eq!(summary.deleted, 1);
+    assert_eq!(summary.failed, 0);
+    assert!(h.index.pending_deletions().is_empty());
+    assert_eq!(h.storage.keys().len(), 1);
+
+    let get = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/webdav/build/item1")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())?;
+    let body = h
+        .app
+        .clone()
+        .oneshot(get)
+        .await?
+        .into_body()
+        .collect()
+        .await?
+        .to_bytes();
+    assert_eq!(&body[..], b"version-two-longer");
+
+    // Seed an already-expired object and verify TTL sweep evicts it and deletes its blob.
+    let expired_blob = format!("orgs/{ORG_A}/blobs/01expired00000000000000000");
+    h.storage
+        .put(&expired_blob, bytes::Bytes::from_static(b"stale"))
+        .await?;
+    let past = Utc::now() - chrono::Duration::seconds(60);
+    h.index
+        .put_object(PutObjectInput {
+            org_id: ORG_A.to_owned(),
+            scope: "main".to_owned(),
+            protocol: "webdav".to_owned(),
+            cache_key: "build/expired".to_owned(),
+            blob_key: expired_blob.clone(),
+            size_bytes: 5,
+            artifact_tag: None,
+            artifact_duration_ms: None,
+            now: past,
+            expires_at: Some(past),
+        })
+        .await?;
+    let sweep = run_blob_deletion_batch(
+        h.index.as_ref(),
+        h.storage.as_ref(),
+        h.metrics.as_ref(),
+        Utc::now(),
+        DEFAULT_DELETION_BATCH_SIZE,
+    )
+    .await?;
+    assert_eq!(sweep.expired_evicted, 1);
+    assert_eq!(sweep.deleted, 1);
+    assert!(!h.storage.keys().contains(&expired_blob));
+    Ok(())
+}
+
+#[tokio::test]
+async fn turbo_v8_status_events_and_artifacts_preserve_headers_and_scopes() -> anyhow::Result<()> {
+    let h = harness();
+    let exp = Utc::now().timestamp() + 300;
+    let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
+
+    // Main RW token
+    let main_jwt = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": aud,
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (_, main_tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": main_jwt })).await?;
+    let main_bearer = format!("Bearer {}", main_tok["token"].as_str().expect("main token"));
+
+    // RO token via narrowing write_scope to ""
+    let (_, ro_tok) = exchange(
+        &h.app,
+        json!({ "org_id": ORG_A, "jwt": main_jwt, "write_scope": "" }),
+    )
+    .await?;
+    let ro_bearer = format!("Bearer {}", ro_tok["token"].as_str().expect("ro token"));
+
+    // 1. GET /v1/turbo/v8/artifacts/status reports readOnly accurately.
+    let rw_status_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/turbo/v8/artifacts/status?teamId={ORG_A}"))
+                .header(header::AUTHORIZATION, &main_bearer)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(rw_status_resp.status(), StatusCode::OK);
+    let rw_json: Value =
+        serde_json::from_slice(&rw_status_resp.into_body().collect().await?.to_bytes())?;
+    assert_eq!(rw_json, json!({ "status": "enabled", "readOnly": false }));
+
+    let ro_status_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/turbo/v8/artifacts/status?slug={ORG_A}"))
+                .header(header::AUTHORIZATION, &ro_bearer)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(ro_status_resp.status(), StatusCode::OK);
+    let ro_json: Value =
+        serde_json::from_slice(&ro_status_resp.into_body().collect().await?.to_bytes())?;
+    assert_eq!(ro_json, json!({ "status": "enabled", "readOnly": true }));
+
+    // 2. POST /v1/turbo/v8/artifacts/events returns 204 No Content.
+    let events_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/turbo/v8/artifacts/events?teamId={ORG_A}"))
+                .header(header::AUTHORIZATION, &main_bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"[{"sessionId":"s1","source":"LOCAL","event":"HIT","hash":"a1b2c3d4"}]"#,
+                ))?,
+        )
+        .await?;
+    assert_eq!(events_resp.status(), StatusCode::NO_CONTENT);
+
+    // 3. RO token cannot PUT artifact.
+    let ro_put = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/v1/turbo/v8/artifacts/a1b2c3d4e5f60708?teamId={ORG_A}"
+                ))
+                .header(header::AUTHORIZATION, &ro_bearer)
+                .body(Body::from("tarball-bytes"))?,
+        )
+        .await?;
+    assert_eq!(ro_put.status(), StatusCode::FORBIDDEN);
+
+    // 4. RW PUT stores artifact with x-artifact-tag and x-artifact-duration.
+    let put_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/v1/turbo/v8/artifacts/a1b2c3d4e5f60708?teamId={ORG_A}"
+                ))
+                .header(header::AUTHORIZATION, &main_bearer)
+                .header("x-artifact-tag", "sig-v1-deadbeef")
+                .header("x-artifact-duration", "4250")
+                .body(Body::from("turbo-tar-gz-payload"))?,
+        )
+        .await?;
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let put_json: Value =
+        serde_json::from_slice(&put_resp.into_body().collect().await?.to_bytes())?;
+    assert_eq!(put_json, json!({ "urls": [] }));
+
+    // 5. HEAD and GET preserve x-artifact-tag and x-artifact-duration.
+    let head_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(format!(
+                    "/v1/turbo/v8/artifacts/a1b2c3d4e5f60708?slug={ORG_A}"
+                ))
+                .header(header::AUTHORIZATION, &ro_bearer)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert_eq!(
+        head_resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("20")
+    );
+    assert_eq!(
+        head_resp
+            .headers()
+            .get("x-artifact-tag")
+            .and_then(|v| v.to_str().ok()),
+        Some("sig-v1-deadbeef")
+    );
+    assert_eq!(
+        head_resp
+            .headers()
+            .get("x-artifact-duration")
+            .and_then(|v| v.to_str().ok()),
+        Some("4250")
+    );
+
+    let get_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/v1/turbo/v8/artifacts/a1b2c3d4e5f60708?teamId={ORG_A}"
+                ))
+                .header(header::AUTHORIZATION, &ro_bearer)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(
+        get_resp
+            .headers()
+            .get("x-artifact-tag")
+            .and_then(|v| v.to_str().ok()),
+        Some("sig-v1-deadbeef")
+    );
+    assert_eq!(
+        get_resp
+            .headers()
+            .get("x-artifact-duration")
+            .and_then(|v| v.to_str().ok()),
+        Some("4250")
+    );
+    let payload = get_resp.into_body().collect().await?.to_bytes();
+    assert_eq!(&payload[..], b"turbo-tar-gz-payload");
+
+    // 6. PR scope reads main hit and overrides without mutating main.
+    let pr_jwt = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": aud,
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/pull/99/head",
+            "event_name": "pull_request"
+        }),
+    );
+    let (_, pr_tok) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": pr_jwt })).await?;
+    let pr_bearer = format!("Bearer {}", pr_tok["token"].as_str().expect("pr token"));
+
+    let pr_put = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/v1/turbo/v8/artifacts/a1b2c3d4e5f60708")
+                .header(header::AUTHORIZATION, &pr_bearer)
+                .header("x-artifact-tag", "pr-99-tag")
+                .header("x-artifact-duration", "999")
+                .body(Body::from("pr-99-payload"))?,
+        )
+        .await?;
+    assert_eq!(pr_put.status(), StatusCode::OK);
+
+    let pr_get = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/turbo/v8/artifacts/a1b2c3d4e5f60708")
+                .header(header::AUTHORIZATION, &pr_bearer)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(
+        pr_get
+            .headers()
+            .get("x-artifact-tag")
+            .and_then(|v| v.to_str().ok()),
+        Some("pr-99-tag")
+    );
+    assert_eq!(
+        &pr_get.into_body().collect().await?.to_bytes()[..],
+        b"pr-99-payload"
+    );
+
+    // Main still returns its original artifact and tag.
+    let main_get = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/turbo/v8/artifacts/a1b2c3d4e5f60708")
+                .header(header::AUTHORIZATION, &main_bearer)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(
+        main_get
+            .headers()
+            .get("x-artifact-tag")
+            .and_then(|v| v.to_str().ok()),
+        Some("sig-v1-deadbeef")
+    );
+    assert_eq!(
+        &main_get.into_body().collect().await?.to_bytes()[..],
+        b"turbo-tar-gz-payload"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn turbo_v8_enforces_team_id_slug_org_isolation_and_strict_validation() -> anyhow::Result<()>
+{
+    let h = harness();
+    let exp = Utc::now().timestamp() + 300;
+    let jwt_a = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": format!("{CACHE_ORIGIN}/orgs/{ORG_A}"),
+            "exp": exp,
+            "repository": "codewire/codewire",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (_, tok_a) = exchange(&h.app, json!({ "org_id": ORG_A, "jwt": jwt_a })).await?;
+    let bearer_a = format!("Bearer {}", tok_a["token"].as_str().expect("tok_a"));
+
+    let jwt_b = sign_eddsa_jwt(
+        "ci-1",
+        &h.ci_key,
+        &json!({
+            "iss": FORGEJO_ISSUER,
+            "aud": format!("{CACHE_ORIGIN}/orgs/{ORG_B}"),
+            "exp": exp,
+            "repository": "other/repo",
+            "ref": "refs/heads/main",
+            "ref_type": "branch",
+            "event_name": "push"
+        }),
+    );
+    let (_, tok_b) = exchange(&h.app, json!({ "org_id": ORG_B, "jwt": jwt_b })).await?;
+    let bearer_b = format!("Bearer {}", tok_b["token"].as_str().expect("tok_b"));
+
+    // Mismatched teamId or slug is refused with 403.
+    for uri in [
+        format!("/v1/turbo/v8/artifacts/status?teamId={ORG_B}"),
+        format!("/v1/turbo/v8/artifacts/status?slug={ORG_B}"),
+        format!("/v1/turbo/v8/artifacts/events?teamId={ORG_B}"),
+        format!("/v1/turbo/v8/artifacts/deadbeef01?teamId={ORG_B}"),
+    ] {
+        let method = if uri.contains("/events") {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        let resp = h
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header(header::AUTHORIZATION, &bearer_a)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "uri={uri}");
+    }
+
+    // Empty teamId/slug is refused with 400.
+    let empty_team = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/turbo/v8/artifacts/status?teamId=")
+                .header(header::AUTHORIZATION, &bearer_a)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(empty_team.status(), StatusCode::BAD_REQUEST);
+
+    // Invalid hash (dots / oversized) is refused with 400.
+    for bad_hash in ["bad.hash", &"a".repeat(129)] {
+        let resp = h
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/v1/turbo/v8/artifacts/{bad_hash}"))
+                    .header(header::AUTHORIZATION, &bearer_a)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "hash={bad_hash}");
+    }
+
+    // Invalid x-artifact-duration / x-artifact-tag are refused with 400.
+    let bad_dur = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/v1/turbo/v8/artifacts/deadbeef01")
+                .header(header::AUTHORIZATION, &bearer_a)
+                .header("x-artifact-duration", "-5")
+                .body(Body::from("x"))?,
+        )
+        .await?;
+    assert_eq!(bad_dur.status(), StatusCode::BAD_REQUEST);
+
+    let bad_tag = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/v1/turbo/v8/artifacts/deadbeef01")
+                .header(header::AUTHORIZATION, &bearer_a)
+                .header("x-artifact-tag", "")
+                .body(Body::from("x"))?,
+        )
+        .await?;
+    assert_eq!(bad_tag.status(), StatusCode::BAD_REQUEST);
+
+    // Cross-org isolation: ORG_A stores hash; ORG_B cannot see it.
+    let put_a = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/v1/turbo/v8/artifacts/sharedhash01?teamId={ORG_A}"
+                ))
+                .header(header::AUTHORIZATION, &bearer_a)
+                .body(Body::from("org-a-secret-artifact"))?,
+        )
+        .await?;
+    assert_eq!(put_a.status(), StatusCode::OK);
+
+    let get_b = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/v1/turbo/v8/artifacts/sharedhash01?teamId={ORG_B}"
+                ))
+                .header(header::AUTHORIZATION, &bearer_b)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(get_b.status(), StatusCode::NOT_FOUND);
+
+    // Unhealthy index store fails /readyz with 503.
+    h.index.set_unhealthy(true);
+    let ready_resp = h
+        .app
+        .clone()
+        .oneshot(Request::builder().uri("/readyz").body(Body::empty())?)
+        .await?;
+    assert_eq!(ready_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
 }

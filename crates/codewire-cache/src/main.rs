@@ -4,8 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use chrono::Utc;
 use codewire_cache::config::CacheConfig;
 use codewire_cache::disk_lru::DiskLruObjectStore;
+use codewire_cache::index::{
+    CacheIndexStore, DEFAULT_DELETION_BATCH_SIZE, PgCacheIndexStore, run_blob_deletion_batch,
+};
 use codewire_cache::jwks::HttpJwksProvider;
 use codewire_cache::metrics::CacheMetrics;
 use codewire_cache::policy::{CachedPolicyStore, PgPolicyStore};
@@ -33,6 +37,29 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(PgPolicyStore::new(pool)),
         Duration::from_secs(cfg.policy_cache_ttl_secs),
     ));
+    let index: Option<Arc<dyn CacheIndexStore>> = match cfg.index_database_url.as_deref() {
+        Some(index_url) => {
+            let index_pool = codewire_server_core::db::checked_pool_options()
+                .max_connections(16)
+                .min_connections(0)
+                .connect(index_url)
+                .await
+                .context("connect dedicated codewire-cache-db pool")?;
+            let store = PgCacheIndexStore::new(index_pool);
+            store
+                .run_migrations()
+                .await
+                .context("run codewire-cache-db migrations")?;
+            tracing::info!("connected dedicated codewire-cache-db index");
+            Some(Arc::new(store))
+        }
+        None => {
+            tracing::info!(
+                "CACHE_INDEX_DATABASE_URL not set; running in stateless Slice 1 object mode"
+            );
+            None
+        }
+    };
     let jwks = Arc::new(HttpJwksProvider::new(cfg.allowlisted_issuers.clone()));
     let s3_storage: Arc<dyn ObjectStore> =
         Arc::new(S3ObjectStore::new(cfg.s3.clone()).context("init S3 object store")?);
@@ -66,10 +93,48 @@ async fn main() -> anyhow::Result<()> {
         max_object_bytes: cfg.max_object_bytes,
         inflight_body_budget: inflight_body_budget(cfg.max_inflight_body_bytes),
         policy,
+        index: index.clone(),
         jwks,
         signer: cfg.signing_keys,
-        storage,
-        metrics,
+        storage: storage.clone(),
+        metrics: metrics.clone(),
+    });
+
+    let gc_handle = index.map(|gc_index| {
+        let gc_storage = storage.clone();
+        let gc_metrics = metrics.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                match run_blob_deletion_batch(
+                    gc_index.as_ref(),
+                    gc_storage.as_ref(),
+                    gc_metrics.as_ref(),
+                    Utc::now(),
+                    DEFAULT_DELETION_BATCH_SIZE,
+                )
+                .await
+                {
+                    Ok(summary)
+                        if summary.expired_evicted > 0
+                            || summary.deleted > 0
+                            || summary.failed > 0 =>
+                    {
+                        tracing::info!(
+                            expired_evicted = summary.expired_evicted,
+                            deleted = summary.deleted,
+                            failed = summary.failed,
+                            "cache blob GC batch completed"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cache blob GC batch failed");
+                    }
+                }
+            }
+        })
     });
 
     let app = build_router(state);
@@ -81,6 +146,9 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("serve codewire-cache")?;
+    if let Some(handle) = gc_handle {
+        handle.abort();
+    }
     tracing::info!("codewire-cache shutdown complete");
     Ok(())
 }

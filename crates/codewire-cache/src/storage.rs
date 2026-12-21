@@ -40,6 +40,7 @@ pub trait ObjectStore: Send + Sync {
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, StorageError>;
     async fn get(&self, key: &str) -> Result<Option<ObjectBody>, StorageError>;
     async fn put(&self, key: &str, body: Bytes) -> Result<(), StorageError>;
+    async fn delete(&self, key: &str) -> Result<(), StorageError>;
 }
 
 /// In-memory object store for deterministic unit and integration tests.
@@ -91,6 +92,15 @@ impl ObjectStore for MemoryObjectStore {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.insert(key.to_owned(), body);
+        Ok(())
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+        let mut guard = self
+            .objects
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(key);
         Ok(())
     }
 }
@@ -254,6 +264,25 @@ impl ObjectStore for S3ObjectStore {
             )));
         }
         Ok(())
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+        let url = self.object_url(key);
+        let headers = self.sign_request("DELETE", &url, b"")?;
+        let resp = self
+            .client
+            .delete(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND || resp.status().is_success() {
+            return Ok(());
+        }
+        Err(StorageError::Backend(format!(
+            "s3 DELETE failed: {}",
+            resp.status()
+        )))
     }
 }
 

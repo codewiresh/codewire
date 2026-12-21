@@ -11,12 +11,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::set_header::SetResponseHeaderLayer;
 
+use crate::index::{CacheIndexStore, DEFAULT_OBJECT_TTL_SECS, DeletionReason, PutObjectInput};
 use crate::jwks::JwksProvider;
 use crate::metrics::CacheMetrics;
 use crate::oidc::{ExchangeDeps, ExchangeError, ExchangeRequest, exchange_oidc_token};
@@ -24,6 +25,7 @@ use crate::policy::CachedPolicyStore;
 use crate::scope::{deterministic_object_key, normalize_webdav_path, validate_sha256_hex};
 use crate::storage::{ObjectBody, ObjectStore};
 use crate::token::{CacheTokenClaims, SigningKeyRing};
+use crate::ulid::immutable_blob_key;
 
 pub struct CacheAppState {
     pub cache_origin: String,
@@ -31,6 +33,7 @@ pub struct CacheAppState {
     pub max_object_bytes: u64,
     pub inflight_body_budget: Arc<Semaphore>,
     pub policy: Arc<CachedPolicyStore>,
+    pub index: Option<Arc<dyn CacheIndexStore>>,
     pub jwks: Arc<dyn JwksProvider>,
     pub signer: SigningKeyRing,
     pub storage: Arc<dyn ObjectStore>,
@@ -52,6 +55,18 @@ pub fn build_router(state: Arc<CacheAppState>) -> Router {
         .route("/v1/webdav/", any(handle_webdav_root))
         .route("/v1/webdav/{*path}", any(handle_webdav))
         .route("/v1/cas/{sha256}", any(handle_cas))
+        .route(
+            "/v1/turbo/v8/artifacts/status",
+            get(crate::turbo::handle_turbo_status),
+        )
+        .route(
+            "/v1/turbo/v8/artifacts/events",
+            post(crate::turbo::handle_turbo_events),
+        )
+        .route(
+            "/v1/turbo/v8/artifacts/{hash}",
+            any(crate::turbo::handle_turbo_artifact),
+        )
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
@@ -70,13 +85,17 @@ async fn healthz() -> StatusCode {
 }
 
 async fn readyz(State(state): State<Arc<CacheAppState>>) -> StatusCode {
-    match state.policy.health_check().await {
-        Ok(()) => StatusCode::OK,
-        Err(e) => {
-            tracing::warn!(error = %e, "codewire-cache readiness check failed");
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+    if let Err(e) = state.policy.health_check().await {
+        tracing::warn!(error = %e, "codewire-cache policy readiness check failed");
+        return StatusCode::SERVICE_UNAVAILABLE;
     }
+    if let Some(ref index) = state.index
+        && let Err(e) = index.health_check().await
+    {
+        tracing::warn!(error = %e, "codewire-cache index readiness check failed");
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    StatusCode::OK
 }
 
 async fn handle_metrics(State(state): State<Arc<CacheAppState>>) -> Response {
@@ -143,7 +162,7 @@ async fn handle_oidc_exchange(
     }
 }
 
-async fn authenticate_bearer(
+pub(crate) async fn authenticate_bearer(
     state: &CacheAppState,
     headers: &HeaderMap,
     required_protocol: &str,
@@ -179,9 +198,9 @@ async fn authenticate_bearer(
     Ok(claims)
 }
 
-struct BoundedBody {
-    bytes: Bytes,
-    sha256_hex: Option<String>,
+pub(crate) struct BoundedBody {
+    pub(crate) bytes: Bytes,
+    pub(crate) sha256_hex: Option<String>,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -206,7 +225,7 @@ fn acquire_byte_permits(
     Ok(())
 }
 
-async fn read_bounded_body(
+pub(crate) async fn read_bounded_body(
     headers: &HeaderMap,
     body: Body,
     max_bytes: u64,
@@ -365,10 +384,33 @@ async fn handle_webdav(
 
     match method {
         Method::HEAD => {
+            let now = Utc::now();
             for scope in &claims.read_scopes {
-                let key = deterministic_object_key(&claims.org_id, scope, "webdav", &norm_path);
-                match state.storage.head(&key).await {
+                let blob_key = match resolve_blob_key(
+                    state.index.as_deref(),
+                    &claims.org_id,
+                    scope,
+                    "webdav",
+                    &norm_path,
+                    now,
+                )
+                .await
+                {
+                    Ok(Some(key)) => key,
+                    Ok(None) => continue,
+                    Err(status) => {
+                        CacheMetrics::inc(&state.metrics.webdav_error);
+                        return status.into_response();
+                    }
+                };
+                match state.storage.head(&blob_key).await {
                     Ok(Some(meta)) => {
+                        if let Some(ref index) = state.index {
+                            // Best-effort LRU touch; failure must not fail a cache hit.
+                            let _ = index
+                                .touch_object(&claims.org_id, scope, "webdav", &norm_path, now)
+                                .await;
+                        }
                         CacheMetrics::inc(&state.metrics.webdav_hit);
                         return (
                             StatusCode::OK,
@@ -388,10 +430,33 @@ async fn handle_webdav(
             StatusCode::NOT_FOUND.into_response()
         }
         Method::GET => {
+            let now = Utc::now();
             for scope in &claims.read_scopes {
-                let key = deterministic_object_key(&claims.org_id, scope, "webdav", &norm_path);
-                match state.storage.get(&key).await {
+                let blob_key = match resolve_blob_key(
+                    state.index.as_deref(),
+                    &claims.org_id,
+                    scope,
+                    "webdav",
+                    &norm_path,
+                    now,
+                )
+                .await
+                {
+                    Ok(Some(key)) => key,
+                    Ok(None) => continue,
+                    Err(status) => {
+                        CacheMetrics::inc(&state.metrics.webdav_error);
+                        return status.into_response();
+                    }
+                };
+                match state.storage.get(&blob_key).await {
                     Ok(Some(obj)) => {
+                        if let Some(ref index) = state.index {
+                            // Best-effort LRU touch; failure must not fail a cache hit.
+                            let _ = index
+                                .touch_object(&claims.org_id, scope, "webdav", &norm_path, now)
+                                .await;
+                        }
                         CacheMetrics::inc(&state.metrics.webdav_hit);
                         if let Some(len) = obj.content_length {
                             CacheMetrics::add(&state.metrics.bytes_downloaded, len);
@@ -426,17 +491,106 @@ async fn handle_webdav(
                 Err(status) => return status.into_response(),
             };
             let payload_len = bounded.bytes.len() as u64;
-            let key = deterministic_object_key(&claims.org_id, write_scope, "webdav", &norm_path);
-            if let Err(e) = state.storage.put(&key, bounded.bytes).await {
+            if let Err(status) = store_and_index_object(
+                &state,
+                &claims.org_id,
+                write_scope,
+                "webdav",
+                &norm_path,
+                bounded.bytes,
+            )
+            .await
+            {
                 CacheMetrics::inc(&state.metrics.webdav_error);
-                tracing::warn!(error = %e, "webdav put storage error");
-                return StatusCode::BAD_GATEWAY.into_response();
+                return status.into_response();
             }
             CacheMetrics::inc(&state.metrics.webdav_put);
             CacheMetrics::add(&state.metrics.bytes_uploaded, payload_len);
             StatusCode::CREATED.into_response()
         }
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+async fn resolve_blob_key(
+    index: Option<&dyn CacheIndexStore>,
+    org_id: &str,
+    scope: &str,
+    protocol: &str,
+    cache_key: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<Option<String>, StatusCode> {
+    match index {
+        Some(idx) => idx
+            .get_object(org_id, scope, protocol, cache_key, now)
+            .await
+            .map(|opt| opt.map(|rec| rec.blob_key))
+            .map_err(|e| {
+                tracing::warn!(error = %e, protocol, "cache index lookup error");
+                StatusCode::SERVICE_UNAVAILABLE
+            }),
+        None => Ok(Some(deterministic_object_key(
+            org_id, scope, protocol, cache_key,
+        ))),
+    }
+}
+
+async fn store_and_index_object(
+    state: &CacheAppState,
+    org_id: &str,
+    scope: &str,
+    protocol: &str,
+    cache_key: &str,
+    bytes: Bytes,
+) -> Result<(), StatusCode> {
+    let payload_len = bytes.len() as u64;
+    match state.index.as_deref() {
+        Some(index) => {
+            let blob_key = immutable_blob_key(org_id);
+            if let Err(e) = state.storage.put(&blob_key, bytes).await {
+                tracing::warn!(error = %e, protocol, "storage put error");
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            let now = Utc::now();
+            let expires_at = Some(now + Duration::seconds(DEFAULT_OBJECT_TTL_SECS));
+            if let Err(e) = index
+                .put_object(PutObjectInput {
+                    org_id: org_id.to_owned(),
+                    scope: scope.to_owned(),
+                    protocol: protocol.to_owned(),
+                    cache_key: cache_key.to_owned(),
+                    blob_key: blob_key.clone(),
+                    size_bytes: payload_len,
+                    artifact_tag: None,
+                    artifact_duration_ms: None,
+                    now,
+                    expires_at,
+                })
+                .await
+            {
+                tracing::warn!(error = %e, protocol, "index commit failed; cleaning up uploaded blob");
+                if state.storage.delete(&blob_key).await.is_err() {
+                    let _ = index
+                        .enqueue_blob_deletion(
+                            org_id,
+                            &blob_key,
+                            payload_len,
+                            DeletionReason::Orphan,
+                            now,
+                        )
+                        .await;
+                }
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            Ok(())
+        }
+        None => {
+            let key = deterministic_object_key(org_id, scope, protocol, cache_key);
+            state.storage.put(&key, bytes).await.map_err(|e| {
+                tracing::warn!(error = %e, protocol, "storage put error");
+                StatusCode::BAD_GATEWAY
+            })
+        }
     }
 }
 
@@ -458,10 +612,33 @@ async fn handle_cas(
 
     match method {
         Method::HEAD => {
+            let now = Utc::now();
             for scope in &claims.read_scopes {
-                let key = deterministic_object_key(&claims.org_id, scope, "cas", digest);
-                match state.storage.head(&key).await {
+                let blob_key = match resolve_blob_key(
+                    state.index.as_deref(),
+                    &claims.org_id,
+                    scope,
+                    "cas",
+                    digest,
+                    now,
+                )
+                .await
+                {
+                    Ok(Some(key)) => key,
+                    Ok(None) => continue,
+                    Err(status) => {
+                        CacheMetrics::inc(&state.metrics.cas_error);
+                        return status.into_response();
+                    }
+                };
+                match state.storage.head(&blob_key).await {
                     Ok(Some(meta)) => {
+                        if let Some(ref index) = state.index {
+                            // Best-effort LRU touch; failure must not fail a cache hit.
+                            let _ = index
+                                .touch_object(&claims.org_id, scope, "cas", digest, now)
+                                .await;
+                        }
                         CacheMetrics::inc(&state.metrics.cas_hit);
                         return (
                             StatusCode::OK,
@@ -481,10 +658,33 @@ async fn handle_cas(
             StatusCode::NOT_FOUND.into_response()
         }
         Method::GET => {
+            let now = Utc::now();
             for scope in &claims.read_scopes {
-                let key = deterministic_object_key(&claims.org_id, scope, "cas", digest);
-                match state.storage.get(&key).await {
+                let blob_key = match resolve_blob_key(
+                    state.index.as_deref(),
+                    &claims.org_id,
+                    scope,
+                    "cas",
+                    digest,
+                    now,
+                )
+                .await
+                {
+                    Ok(Some(key)) => key,
+                    Ok(None) => continue,
+                    Err(status) => {
+                        CacheMetrics::inc(&state.metrics.cas_error);
+                        return status.into_response();
+                    }
+                };
+                match state.storage.get(&blob_key).await {
                     Ok(Some(obj)) => {
+                        if let Some(ref index) = state.index {
+                            // Best-effort LRU touch; failure must not fail a cache hit.
+                            let _ = index
+                                .touch_object(&claims.org_id, scope, "cas", digest, now)
+                                .await;
+                        }
                         CacheMetrics::inc(&state.metrics.cas_hit);
                         if let Some(len) = obj.content_length {
                             CacheMetrics::add(&state.metrics.bytes_downloaded, len);
@@ -527,25 +727,51 @@ async fn handle_cas(
                     .into_response();
             }
 
-            let key = deterministic_object_key(&claims.org_id, write_scope, "cas", digest);
+            let now = Utc::now();
             // Idempotent CAS: never overwrite an existing verified digest.
-            match state.storage.head(&key).await {
-                Ok(Some(_)) => {
-                    CacheMetrics::inc(&state.metrics.cas_put_idempotent);
-                    return StatusCode::OK.into_response();
-                }
-                Ok(None) => {}
-                Err(e) => {
+            let existing_blob = match resolve_blob_key(
+                state.index.as_deref(),
+                &claims.org_id,
+                write_scope,
+                "cas",
+                digest,
+                now,
+            )
+            .await
+            {
+                Ok(existing) => existing,
+                Err(status) => {
                     CacheMetrics::inc(&state.metrics.cas_error);
-                    tracing::warn!(error = %e, "cas head before put error");
-                    return StatusCode::BAD_GATEWAY.into_response();
+                    return status.into_response();
+                }
+            };
+            if let Some(existing_key) = existing_blob {
+                match state.storage.head(&existing_key).await {
+                    Ok(Some(_)) => {
+                        CacheMetrics::inc(&state.metrics.cas_put_idempotent);
+                        return StatusCode::OK.into_response();
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        CacheMetrics::inc(&state.metrics.cas_error);
+                        tracing::warn!(error = %e, "cas head before put error");
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
                 }
             }
             let payload_len = bounded.bytes.len() as u64;
-            if let Err(e) = state.storage.put(&key, bounded.bytes).await {
+            if let Err(status) = store_and_index_object(
+                &state,
+                &claims.org_id,
+                write_scope,
+                "cas",
+                digest,
+                bounded.bytes,
+            )
+            .await
+            {
                 CacheMetrics::inc(&state.metrics.cas_error);
-                tracing::warn!(error = %e, "cas put storage error");
-                return StatusCode::BAD_GATEWAY.into_response();
+                return status.into_response();
             }
             CacheMetrics::inc(&state.metrics.cas_put_created);
             CacheMetrics::add(&state.metrics.bytes_uploaded, payload_len);
