@@ -4,17 +4,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use chrono::Utc;
 use codewire_cache::config::CacheConfig;
 use codewire_cache::disk_lru::DiskLruObjectStore;
-use codewire_cache::index::{
-    CacheIndexStore, DEFAULT_DELETION_BATCH_SIZE, PgCacheIndexStore, run_blob_deletion_batch,
-};
+use codewire_cache::index::{CacheIndexStore, PgCacheIndexStore};
 use codewire_cache::jwks::HttpJwksProvider;
 use codewire_cache::metrics::CacheMetrics;
 use codewire_cache::policy::{CachedPolicyStore, PgPolicyStore};
 use codewire_cache::routes::{CacheAppState, build_router, inflight_body_budget};
 use codewire_cache::storage::{ObjectStore, S3ObjectStore};
+use codewire_cache::sweeper::{SweeperConfig, spawn_leader_elected_sweeper};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -92,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
         identity_issuer_base: cfg.identity_issuer_base.clone(),
         max_object_bytes: cfg.max_object_bytes,
         inflight_body_budget: inflight_body_budget(cfg.max_inflight_body_bytes),
-        policy,
+        policy: policy.clone(),
         index: index.clone(),
         jwks,
         signer: cfg.signing_keys,
@@ -100,42 +98,21 @@ async fn main() -> anyhow::Result<()> {
         metrics: metrics.clone(),
     });
 
-    let gc_handle = index.map(|gc_index| {
-        let gc_storage = storage.clone();
-        let gc_metrics = metrics.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                interval.tick().await;
-                match run_blob_deletion_batch(
-                    gc_index.as_ref(),
-                    gc_storage.as_ref(),
-                    gc_metrics.as_ref(),
-                    Utc::now(),
-                    DEFAULT_DELETION_BATCH_SIZE,
-                )
-                .await
-                {
-                    Ok(summary)
-                        if summary.expired_evicted > 0
-                            || summary.deleted > 0
-                            || summary.failed > 0 =>
-                    {
-                        tracing::info!(
-                            expired_evicted = summary.expired_evicted,
-                            deleted = summary.deleted,
-                            failed = summary.failed,
-                            "cache blob GC batch completed"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(error = %e, "cache blob GC batch failed");
-                    }
-                }
-            }
-        })
-    });
+    let sweeper_handle = match (cfg.index_database_url.clone(), index) {
+        (Some(index_url), Some(gc_index)) => Some(spawn_leader_elected_sweeper(
+            index_url,
+            policy,
+            gc_index,
+            storage,
+            metrics,
+            SweeperConfig {
+                interval: Duration::from_secs(cfg.sweep_interval_secs),
+                batch_size: cfg.sweeper_batch_size,
+                deletion_concurrency: cfg.deletion_concurrency,
+            },
+        )),
+        _ => None,
+    };
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(cfg.listen_addr)
@@ -146,8 +123,8 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("serve codewire-cache")?;
-    if let Some(handle) = gc_handle {
-        handle.abort();
+    if let Some(handle) = sweeper_handle {
+        handle.shutdown().await;
     }
     tracing::info!("codewire-cache shutdown complete");
     Ok(())

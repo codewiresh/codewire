@@ -13,6 +13,7 @@ pub mod policy;
 pub mod routes;
 pub mod scope;
 pub mod storage;
+pub mod sweeper;
 pub mod token;
 pub mod turbo;
 pub mod ulid;

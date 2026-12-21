@@ -8,6 +8,9 @@ use anyhow::{Context, bail};
 use url::{Host, Url};
 
 use crate::disk_lru::DEFAULT_LOCAL_CACHE_MAX_BYTES;
+use crate::sweeper::{
+    DEFAULT_DELETION_CONCURRENCY, DEFAULT_SWEEP_INTERVAL_SECS, DEFAULT_SWEEPER_BATCH_SIZE,
+};
 use crate::token::SigningKeyRing;
 
 /// Default maximum cached object size (64 MiB).
@@ -32,6 +35,9 @@ pub struct CacheConfig {
     pub policy_cache_ttl_secs: u64,
     pub local_cache_dir: Option<PathBuf>,
     pub local_cache_max_bytes: u64,
+    pub sweep_interval_secs: u64,
+    pub sweeper_batch_size: i64,
+    pub deletion_concurrency: usize,
     pub s3: S3Config,
     pub signing_keys: SigningKeyRing,
 }
@@ -135,6 +141,21 @@ impl CacheConfig {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_LOCAL_CACHE_MAX_BYTES);
+        let sweep_interval_secs = std::env::var("CACHE_SWEEP_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_SWEEP_INTERVAL_SECS);
+        let sweeper_batch_size = std::env::var("CACHE_SWEEPER_BATCH_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(DEFAULT_SWEEPER_BATCH_SIZE)
+            .clamp(1, 1000);
+        let deletion_concurrency = std::env::var("CACHE_DELETION_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_DELETION_CONCURRENCY)
+            .clamp(1, 64);
 
         let s3 = S3Config {
             endpoint: required_env("CACHE_S3_ENDPOINT")?
@@ -176,6 +197,9 @@ impl CacheConfig {
             policy_cache_ttl_secs,
             local_cache_dir,
             local_cache_max_bytes,
+            sweep_interval_secs,
+            sweeper_batch_size,
+            deletion_concurrency,
             s3,
             signing_keys,
         })

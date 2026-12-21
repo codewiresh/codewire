@@ -8,8 +8,6 @@
 //! overwritten or evicted blob key in `cache_blob_deletions` for async batch
 //! deletion.
 
-use std::collections::HashMap;
-use std::sync::RwLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -34,6 +32,46 @@ pub const DEFAULT_OBJECT_TTL_SECS: i64 = 14 * 24 * 60 * 60;
 
 /// Default batch size for async blob deletion sweeps.
 pub const DEFAULT_DELETION_BATCH_SIZE: i64 = 128;
+
+/// Visibility lease duration applied when claiming a pending blob deletion row
+/// with `FOR UPDATE SKIP LOCKED` so concurrent or overlapping sweepers cannot
+/// double-process the same tombstone.
+pub const DELETION_CLAIM_LEASE_SECS: i64 = 300;
+
+/// Scope class targeted during LRU quota eviction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictionScopeClass {
+    /// Non-protected scopes (`pr/*`, `sandbox/*`, `user/*`, etc.).
+    NonProtected,
+    /// Protected scopes (`main`, `release`).
+    Protected,
+}
+
+/// Active (non-expired) cache storage usage per organization, split by
+/// protected vs. non-protected scopes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgUsageBreakdown {
+    pub org_id: String,
+    pub protected_bytes: u64,
+    pub non_protected_bytes: u64,
+}
+
+impl OrgUsageBreakdown {
+    pub fn total_bytes(&self) -> u64 {
+        self.protected_bytes
+            .saturating_add(self.non_protected_bytes)
+    }
+}
+
+/// Outcome of one bounded LRU eviction batch for an organization and scope class.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LruEvictionResult {
+    pub evicted_count: u64,
+    pub evicted_bytes: u64,
+    /// True when the candidate query returned `row_limit` rows and still fell
+    /// short of `target_bytes`, indicating more candidates may remain.
+    pub hit_row_limit: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheObjectRecord {
@@ -218,11 +256,27 @@ pub trait CacheIndexStore: Send + Sync {
 
     async fn org_usage_bytes(&self, org_id: &str, now: DateTime<Utc>) -> Result<u64, IndexError>;
 
+    async fn org_usage_breakdown(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<OrgUsageBreakdown>, IndexError>;
+
+    async fn evict_lru_bytes(
+        &self,
+        org_id: &str,
+        scope_class: EvictionScopeClass,
+        target_bytes: u64,
+        now: DateTime<Utc>,
+        row_limit: i64,
+    ) -> Result<LruEvictionResult, IndexError>;
+
     async fn claim_pending_deletions(
         &self,
         now: DateTime<Utc>,
         limit: i64,
     ) -> Result<Vec<PendingBlobDeletion>, IndexError>;
+
+    async fn pending_deletion_count(&self) -> Result<u64, IndexError>;
 
     async fn complete_blob_deletion(&self, id: i64) -> Result<(), IndexError>;
 
@@ -336,6 +390,27 @@ struct PendingDeletionRow {
 #[derive(sqlx::FromRow)]
 struct UsageRow {
     total_bytes: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct OrgUsageBreakdownRow {
+    org_id: String,
+    protected_bytes: i64,
+    non_protected_bytes: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct LruCandidateRow {
+    scope: String,
+    protocol: String,
+    cache_key: String,
+    blob_key: String,
+    size_bytes: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct CountRow {
+    count: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -669,21 +744,181 @@ impl CacheIndexStore for PgCacheIndexStore {
             .map_err(|_| IndexError::InvalidValue("negative total_bytes in cache_objects"))
     }
 
+    async fn org_usage_breakdown(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<OrgUsageBreakdown>, IndexError> {
+        let rows: Vec<OrgUsageBreakdownRow> = sqlx::query_as(
+            "SELECT org_id, \
+                    COALESCE(SUM(CASE WHEN scope IN ('main', 'release') THEN size_bytes ELSE 0 END), 0)::BIGINT AS protected_bytes, \
+                    COALESCE(SUM(CASE WHEN scope NOT IN ('main', 'release') THEN size_bytes ELSE 0 END), 0)::BIGINT AS non_protected_bytes \
+               FROM cache_objects \
+              WHERE expires_at IS NULL OR expires_at > $1 \
+              GROUP BY org_id \
+              ORDER BY org_id ASC",
+        )
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        rows.into_iter()
+            .map(|r| {
+                let protected_bytes = u64::try_from(r.protected_bytes).map_err(|_| {
+                    IndexError::InvalidValue("negative protected_bytes in cache_objects")
+                })?;
+                let non_protected_bytes = u64::try_from(r.non_protected_bytes).map_err(|_| {
+                    IndexError::InvalidValue("negative non_protected_bytes in cache_objects")
+                })?;
+                Ok(OrgUsageBreakdown {
+                    org_id: r.org_id,
+                    protected_bytes,
+                    non_protected_bytes,
+                })
+            })
+            .collect()
+    }
+
+    async fn evict_lru_bytes(
+        &self,
+        org_id: &str,
+        scope_class: EvictionScopeClass,
+        target_bytes: u64,
+        now: DateTime<Utc>,
+        row_limit: i64,
+    ) -> Result<LruEvictionResult, IndexError> {
+        let bounded_limit = row_limit.max(0);
+        if target_bytes == 0 || bounded_limit == 0 {
+            return Ok(LruEvictionResult::default());
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        let query = match scope_class {
+            EvictionScopeClass::NonProtected => {
+                "SELECT scope, protocol, cache_key, blob_key, size_bytes \
+                   FROM cache_objects \
+                  WHERE org_id = $1 \
+                    AND scope NOT IN ('main', 'release') \
+                    AND (expires_at IS NULL OR expires_at > $2) \
+                  ORDER BY last_accessed_at ASC, created_at ASC, cache_key ASC \
+                  LIMIT $3 \
+                  FOR UPDATE SKIP LOCKED"
+            }
+            EvictionScopeClass::Protected => {
+                "SELECT scope, protocol, cache_key, blob_key, size_bytes \
+                   FROM cache_objects \
+                  WHERE org_id = $1 \
+                    AND scope IN ('main', 'release') \
+                    AND (expires_at IS NULL OR expires_at > $2) \
+                  ORDER BY last_accessed_at ASC, created_at ASC, cache_key ASC \
+                  LIMIT $3 \
+                  FOR UPDATE SKIP LOCKED"
+            }
+        };
+
+        let candidates: Vec<LruCandidateRow> = sqlx::query_as(query)
+            .bind(org_id)
+            .bind(now)
+            .bind(bounded_limit)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        let fetched_count = i64::try_from(candidates.len()).unwrap_or(i64::MAX);
+        let mut scopes = Vec::new();
+        let mut protocols = Vec::new();
+        let mut cache_keys = Vec::new();
+        let mut blob_keys = Vec::new();
+        let mut blob_sizes = Vec::new();
+        let mut evicted_bytes = 0u64;
+
+        for row in candidates {
+            let size_u64 = u64::try_from(row.size_bytes)
+                .map_err(|_| IndexError::InvalidValue("negative size_bytes in cache_objects"))?;
+            scopes.push(row.scope);
+            protocols.push(row.protocol);
+            cache_keys.push(row.cache_key);
+            blob_keys.push(row.blob_key);
+            blob_sizes.push(row.size_bytes);
+            evicted_bytes = evicted_bytes.saturating_add(size_u64);
+            if evicted_bytes >= target_bytes {
+                break;
+            }
+        }
+
+        let evicted_count = u64::try_from(cache_keys.len()).unwrap_or(u64::MAX);
+        if evicted_count > 0 {
+            sqlx::query(
+                "DELETE FROM cache_objects AS co \
+                  USING UNNEST($2::text[], $3::text[], $4::text[]) AS t(scope, protocol, cache_key) \
+                  WHERE co.org_id = $1 \
+                    AND co.scope = t.scope \
+                    AND co.protocol = t.protocol \
+                    AND co.cache_key = t.cache_key",
+            )
+            .bind(org_id)
+            .bind(&scopes)
+            .bind(&protocols)
+            .bind(&cache_keys)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+            sqlx::query(
+                "INSERT INTO cache_blob_deletions \
+                     (org_id, blob_key, size_bytes, reason, enqueued_at, next_attempt_at) \
+                 SELECT $1, t.blob_key, t.size_bytes, $2, $3, $3 \
+                   FROM UNNEST($4::text[], $5::bigint[]) AS t(blob_key, size_bytes) \
+                 ON CONFLICT (blob_key) DO NOTHING",
+            )
+            .bind(org_id)
+            .bind(DeletionReason::Evicted.as_str())
+            .bind(now)
+            .bind(&blob_keys)
+            .bind(&blob_sizes)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| IndexError::Backend(e.to_string()))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| IndexError::Backend(e.to_string()))?;
+
+        Ok(LruEvictionResult {
+            evicted_count,
+            evicted_bytes,
+            hit_row_limit: fetched_count >= bounded_limit && evicted_bytes < target_bytes,
+        })
+    }
+
     async fn claim_pending_deletions(
         &self,
         now: DateTime<Utc>,
         limit: i64,
     ) -> Result<Vec<PendingBlobDeletion>, IndexError> {
         let bounded_limit = limit.max(0);
+        let lease_until = now + chrono::Duration::seconds(DELETION_CLAIM_LEASE_SECS);
         let rows: Vec<PendingDeletionRow> = sqlx::query_as(
-            "SELECT id, org_id, blob_key, size_bytes, reason, attempts \
-               FROM cache_blob_deletions \
-              WHERE next_attempt_at <= $1 \
-              ORDER BY next_attempt_at ASC, id ASC \
-              LIMIT $2",
+            "UPDATE cache_blob_deletions \
+                SET next_attempt_at = $3 \
+              WHERE id IN ( \
+                    SELECT id FROM cache_blob_deletions \
+                     WHERE next_attempt_at <= $1 \
+                     ORDER BY next_attempt_at ASC, id ASC \
+                     LIMIT $2 \
+                     FOR UPDATE SKIP LOCKED \
+              ) \
+             RETURNING id, org_id, blob_key, size_bytes, reason, attempts",
         )
         .bind(now)
         .bind(bounded_limit)
+        .bind(lease_until)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| IndexError::Backend(e.to_string()))?;
@@ -703,6 +938,16 @@ impl CacheIndexStore for PgCacheIndexStore {
                 })
             })
             .collect()
+    }
+
+    async fn pending_deletion_count(&self) -> Result<u64, IndexError> {
+        let row: CountRow =
+            sqlx::query_as("SELECT COUNT(*)::BIGINT AS count FROM cache_blob_deletions")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| IndexError::Backend(e.to_string()))?;
+        u64::try_from(row.count)
+            .map_err(|_| IndexError::InvalidValue("negative count in cache_blob_deletions"))
     }
 
     async fn complete_blob_deletion(&self, id: i64) -> Result<(), IndexError> {
@@ -1053,761 +1298,8 @@ pub async fn run_blob_deletion_batch(
     Ok(summary)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ObjectKey {
-    org_id: String,
-    scope: String,
-    protocol: String,
-    cache_key: String,
-}
-
-#[derive(Debug, Clone)]
-struct MemoryDeletionRow {
-    id: i64,
-    org_id: String,
-    blob_key: String,
-    size_bytes: u64,
-    reason: String,
-    attempts: i32,
-    next_attempt_at: DateTime<Utc>,
-    last_error: Option<String>,
-}
-
-#[derive(Default)]
-struct MemoryIndexInner {
-    objects: HashMap<ObjectKey, CacheObjectRecord>,
-    deletions: Vec<MemoryDeletionRow>,
-    next_deletion_id: i64,
-    gha_sessions: HashMap<String, GhaUploadSession>,
-    gha_blocks: HashMap<String, HashMap<String, GhaUploadBlock>>,
-    next_gha_entry_id: i64,
-}
-
-/// Deterministic in-memory [`CacheIndexStore`] for unit and integration tests.
-#[derive(Default)]
-pub struct MemoryCacheIndexStore {
-    inner: RwLock<MemoryIndexInner>,
-    unhealthy: std::sync::atomic::AtomicBool,
-}
-
-impl MemoryCacheIndexStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn set_unhealthy(&self, unhealthy: bool) {
-        self.unhealthy
-            .store(unhealthy, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    pub fn pending_deletions(&self) -> Vec<PendingBlobDeletion> {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .deletions
-            .iter()
-            .map(|d| PendingBlobDeletion {
-                id: d.id,
-                org_id: d.org_id.clone(),
-                blob_key: d.blob_key.clone(),
-                size_bytes: d.size_bytes,
-                reason: d.reason.clone(),
-                attempts: d.attempts,
-            })
-            .collect()
-    }
-}
-
-fn enqueue_memory_deletion(
-    inner: &mut MemoryIndexInner,
-    org_id: &str,
-    blob_key: &str,
-    size_bytes: u64,
-    reason: DeletionReason,
-    now: DateTime<Utc>,
-) {
-    if inner.deletions.iter().any(|d| d.blob_key == blob_key) {
-        return;
-    }
-    inner.next_deletion_id += 1;
-    let id = inner.next_deletion_id;
-    inner.deletions.push(MemoryDeletionRow {
-        id,
-        org_id: org_id.to_owned(),
-        blob_key: blob_key.to_owned(),
-        size_bytes,
-        reason: reason.as_str().to_owned(),
-        attempts: 0,
-        next_attempt_at: now,
-        last_error: None,
-    });
-}
-
-#[async_trait]
-impl CacheIndexStore for MemoryCacheIndexStore {
-    async fn get_object(
-        &self,
-        org_id: &str,
-        scope: &str,
-        protocol: &str,
-        cache_key: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Option<CacheObjectRecord>, IndexError> {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = ObjectKey {
-            org_id: org_id.to_owned(),
-            scope: scope.to_owned(),
-            protocol: protocol.to_owned(),
-            cache_key: cache_key.to_owned(),
-        };
-        Ok(guard
-            .objects
-            .get(&key)
-            .filter(|rec| rec.expires_at.is_none_or(|exp| exp > now))
-            .cloned())
-    }
-
-    async fn find_object_by_prefix(
-        &self,
-        org_id: &str,
-        scope: &str,
-        protocol: &str,
-        key_prefix: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Option<CacheObjectRecord>, IndexError> {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let best = guard
-            .objects
-            .values()
-            .filter(|rec| {
-                rec.org_id == org_id
-                    && rec.scope == scope
-                    && rec.protocol == protocol
-                    && rec.cache_key.starts_with(key_prefix)
-                    && rec.expires_at.is_none_or(|exp| exp > now)
-            })
-            .max_by(|a, b| {
-                a.last_accessed_at
-                    .cmp(&b.last_accessed_at)
-                    .then_with(|| a.cache_key.cmp(&b.cache_key))
-            })
-            .cloned();
-        Ok(best)
-    }
-
-    async fn touch_object(
-        &self,
-        org_id: &str,
-        scope: &str,
-        protocol: &str,
-        cache_key: &str,
-        now: DateTime<Utc>,
-    ) -> Result<(), IndexError> {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = ObjectKey {
-            org_id: org_id.to_owned(),
-            scope: scope.to_owned(),
-            protocol: protocol.to_owned(),
-            cache_key: cache_key.to_owned(),
-        };
-        if let Some(rec) = guard.objects.get_mut(&key) {
-            rec.last_accessed_at = now;
-        }
-        Ok(())
-    }
-
-    async fn put_object(&self, input: PutObjectInput) -> Result<PutObjectOutcome, IndexError> {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = ObjectKey {
-            org_id: input.org_id.clone(),
-            scope: input.scope.clone(),
-            protocol: input.protocol.clone(),
-            cache_key: input.cache_key.clone(),
-        };
-        let mut overwritten_blob_key = None;
-        if let Some(prev) = guard.objects.get(&key).cloned()
-            && prev.blob_key != input.blob_key
-        {
-            enqueue_memory_deletion(
-                &mut guard,
-                &prev.org_id,
-                &prev.blob_key,
-                prev.size_bytes,
-                DeletionReason::Overwritten,
-                input.now,
-            );
-            overwritten_blob_key = Some(prev.blob_key);
-        }
-        guard.objects.insert(
-            key,
-            CacheObjectRecord {
-                org_id: input.org_id,
-                scope: input.scope,
-                protocol: input.protocol,
-                cache_key: input.cache_key,
-                blob_key: input.blob_key,
-                size_bytes: input.size_bytes,
-                artifact_tag: input.artifact_tag,
-                artifact_duration_ms: input.artifact_duration_ms,
-                last_accessed_at: input.now,
-                expires_at: input.expires_at,
-            },
-        );
-        Ok(PutObjectOutcome {
-            overwritten_blob_key,
-        })
-    }
-
-    async fn enqueue_blob_deletion(
-        &self,
-        org_id: &str,
-        blob_key: &str,
-        size_bytes: u64,
-        reason: DeletionReason,
-        now: DateTime<Utc>,
-    ) -> Result<(), IndexError> {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        enqueue_memory_deletion(&mut guard, org_id, blob_key, size_bytes, reason, now);
-        Ok(())
-    }
-
-    async fn evict_expired(&self, now: DateTime<Utc>, limit: i64) -> Result<u64, IndexError> {
-        let max_items = usize::try_from(limit.max(0)).unwrap_or(0);
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut expired_keys: Vec<ObjectKey> = guard
-            .objects
-            .iter()
-            .filter(|(_, rec)| rec.expires_at.is_some_and(|exp| exp <= now))
-            .map(|(k, _)| k.clone())
-            .collect();
-        expired_keys.truncate(max_items);
-
-        let mut evicted = 0u64;
-        for key in expired_keys {
-            if let Some(rec) = guard.objects.remove(&key) {
-                enqueue_memory_deletion(
-                    &mut guard,
-                    &rec.org_id,
-                    &rec.blob_key,
-                    rec.size_bytes,
-                    DeletionReason::Expired,
-                    now,
-                );
-                evicted = evicted.saturating_add(1);
-            }
-        }
-        Ok(evicted)
-    }
-
-    async fn org_usage_bytes(&self, org_id: &str, now: DateTime<Utc>) -> Result<u64, IndexError> {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let total = guard
-            .objects
-            .values()
-            .filter(|rec| rec.org_id == org_id && rec.expires_at.is_none_or(|exp| exp > now))
-            .fold(0u64, |acc, rec| acc.saturating_add(rec.size_bytes));
-        Ok(total)
-    }
-
-    async fn claim_pending_deletions(
-        &self,
-        now: DateTime<Utc>,
-        limit: i64,
-    ) -> Result<Vec<PendingBlobDeletion>, IndexError> {
-        let max_items = usize::try_from(limit.max(0)).unwrap_or(0);
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut ready: Vec<&MemoryDeletionRow> = guard
-            .deletions
-            .iter()
-            .filter(|d| d.next_attempt_at <= now)
-            .collect();
-        ready.sort_by_key(|d| (d.next_attempt_at, d.id));
-        ready.truncate(max_items);
-        Ok(ready
-            .into_iter()
-            .map(|d| PendingBlobDeletion {
-                id: d.id,
-                org_id: d.org_id.clone(),
-                blob_key: d.blob_key.clone(),
-                size_bytes: d.size_bytes,
-                reason: d.reason.clone(),
-                attempts: d.attempts,
-            })
-            .collect())
-    }
-
-    async fn complete_blob_deletion(&self, id: i64) -> Result<(), IndexError> {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.deletions.retain(|d| d.id != id);
-        Ok(())
-    }
-
-    async fn fail_blob_deletion(
-        &self,
-        id: i64,
-        error: &str,
-        next_attempt_at: DateTime<Utc>,
-    ) -> Result<(), IndexError> {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(row) = guard.deletions.iter_mut().find(|d| d.id == id) {
-            row.attempts = row.attempts.saturating_add(1);
-            row.last_error = Some(error.to_owned());
-            row.next_attempt_at = next_attempt_at;
-        }
-        Ok(())
-    }
-
-    async fn create_gha_upload_session(
-        &self,
-        input: CreateGhaUploadSessionInput,
-    ) -> Result<GhaUploadSession, IndexError> {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.next_gha_entry_id += 1;
-        let session = GhaUploadSession {
-            entry_id: guard.next_gha_entry_id,
-            session_id: input.session_id.clone(),
-            org_id: input.org_id,
-            scope: input.scope,
-            cache_key: input.cache_key,
-            version: input.version,
-            blob_key: input.blob_key,
-            s3_upload_id: input.s3_upload_id,
-            status: GhaUploadStatus::Open,
-            total_size_bytes: 0,
-            expires_at: input.expires_at,
-        };
-        guard.gha_sessions.insert(input.session_id, session.clone());
-        Ok(session)
-    }
-
-    async fn get_gha_upload_session(
-        &self,
-        session_id: &str,
-        org_id: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Option<GhaUploadSession>, IndexError> {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard
-            .gha_sessions
-            .get(session_id)
-            .filter(|s| s.org_id == org_id && s.expires_at > now)
-            .cloned())
-    }
-
-    async fn allocate_gha_block_part(
-        &self,
-        session_id: &str,
-        block_id: &str,
-        preferred_part_number: Option<u32>,
-    ) -> Result<u32, IndexError> {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let blocks = guard.gha_blocks.entry(session_id.to_owned()).or_default();
-        if let Some(existing) = blocks.get(block_id) {
-            return Ok(existing.part_number);
-        }
-        let assigned = match preferred_part_number {
-            Some(pref)
-                if (1..=10_000).contains(&pref)
-                    && !blocks.values().any(|b| b.part_number == pref) =>
-            {
-                pref
-            }
-            _ => blocks
-                .values()
-                .map(|b| b.part_number)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1),
-        };
-        if assigned > 10_000 {
-            return Err(IndexError::InvalidValue(
-                "multipart upload exceeds S3 10000 part limit",
-            ));
-        }
-        blocks.insert(
-            block_id.to_owned(),
-            GhaUploadBlock {
-                block_id: block_id.to_owned(),
-                part_number: assigned,
-                etag: String::new(),
-                size_bytes: 0,
-            },
-        );
-        Ok(assigned)
-    }
-
-    async fn record_gha_block(
-        &self,
-        session_id: &str,
-        block_id: &str,
-        part_number: u32,
-        etag: &str,
-        size_bytes: u64,
-    ) -> Result<(), IndexError> {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let blocks = guard.gha_blocks.entry(session_id.to_owned()).or_default();
-        blocks.insert(
-            block_id.to_owned(),
-            GhaUploadBlock {
-                block_id: block_id.to_owned(),
-                part_number,
-                etag: etag.to_owned(),
-                size_bytes,
-            },
-        );
-        Ok(())
-    }
-
-    async fn list_gha_blocks(&self, session_id: &str) -> Result<Vec<GhaUploadBlock>, IndexError> {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut out: Vec<GhaUploadBlock> = guard
-            .gha_blocks
-            .get(session_id)
-            .map(|m| m.values().filter(|b| !b.etag.is_empty()).cloned().collect())
-            .unwrap_or_default();
-        out.sort_by_key(|b| b.part_number);
-        Ok(out)
-    }
-
-    async fn mark_gha_session_uploaded(
-        &self,
-        session_id: &str,
-        org_id: &str,
-        total_size_bytes: u64,
-    ) -> Result<bool, IndexError> {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(session) = guard.gha_sessions.get_mut(session_id)
-            && session.org_id == org_id
-            && session.status == GhaUploadStatus::Open
-        {
-            session.status = GhaUploadStatus::Uploaded;
-            session.total_size_bytes = total_size_bytes;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    async fn finalize_gha_session(
-        &self,
-        org_id: &str,
-        scope: &str,
-        cache_key: &str,
-        version: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Option<GhaUploadSession>, IndexError> {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let target_id = guard
-            .gha_sessions
-            .values()
-            .filter(|s| {
-                s.org_id == org_id
-                    && s.scope == scope
-                    && s.cache_key == cache_key
-                    && s.version == version
-                    && s.status == GhaUploadStatus::Uploaded
-                    && s.expires_at > now
-            })
-            .max_by_key(|s| s.entry_id)
-            .map(|s| s.session_id.clone());
-        let Some(sid) = target_id else {
-            return Ok(None);
-        };
-        if let Some(session) = guard.gha_sessions.get_mut(&sid) {
-            session.status = GhaUploadStatus::Finalized;
-            return Ok(Some(session.clone()));
-        }
-        Ok(None)
-    }
-
-    async fn health_check(&self) -> Result<(), IndexError> {
-        if self.unhealthy.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(IndexError::Backend(
-                "simulated cache index outage".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-}
+mod memory;
+pub use memory::MemoryCacheIndexStore;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct ThrowawayDatabase {
-        admin_url: String,
-        db_name: String,
-        db_url: String,
-    }
-
-    impl ThrowawayDatabase {
-        async fn create(base_url: &str) -> anyhow::Result<Self> {
-            let db_name = format!("cw_cache_idx_{}", uuid::Uuid::new_v4().simple());
-            let mut parsed = url::Url::parse(base_url)?;
-            parsed.set_path(&format!("/{db_name}"));
-            let db_url = parsed.to_string();
-
-            let admin_pool = codewire_server_core::db::checked_pool_options()
-                .max_connections(2)
-                .connect(base_url)
-                .await?;
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                r#"CREATE DATABASE "{db_name}""#
-            )))
-            .execute(&admin_pool)
-            .await?;
-            admin_pool.close().await;
-
-            Ok(Self {
-                admin_url: base_url.to_owned(),
-                db_name,
-                db_url,
-            })
-        }
-
-        async fn drop(self) -> anyhow::Result<()> {
-            let admin_pool = codewire_server_core::db::checked_pool_options()
-                .max_connections(2)
-                .connect(&self.admin_url)
-                .await?;
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                r#"DROP DATABASE IF EXISTS "{}" WITH (FORCE)"#,
-                self.db_name
-            )))
-            .execute(&admin_pool)
-            .await?;
-            admin_pool.close().await;
-            Ok(())
-        }
-    }
-
-    /// Runs against a throwaway PostgreSQL database when `TEST_DATABASE_URL` is set.
-    #[tokio::test]
-    #[ignore = "requires TEST_DATABASE_URL pointing at a PostgreSQL server"]
-    async fn pg_cache_index_migrations_overwrite_expiry_and_gc_roundtrip() -> anyhow::Result<()> {
-        let base_url = std::env::var("TEST_DATABASE_URL")?;
-        let test_db = ThrowawayDatabase::create(&base_url).await?;
-
-        let result: anyhow::Result<()> = async {
-            let pool = codewire_server_core::db::checked_pool_options()
-                .max_connections(4)
-                .connect(&test_db.db_url)
-                .await?;
-            let store = PgCacheIndexStore::new(pool.clone());
-            store.run_migrations().await?;
-            // Second run must be a clean no-op.
-            store.run_migrations().await?;
-
-            let now = Utc::now();
-            let future = now + chrono::Duration::hours(1);
-            let past = now - chrono::Duration::seconds(30);
-            let org = format!("test-org-{}", uuid::Uuid::new_v4());
-            let blob1 = format!("orgs/{org}/blobs/01testblob0000000000000001");
-            let blob2 = format!("orgs/{org}/blobs/01testblob0000000000000002");
-            let blob_exp = format!("orgs/{org}/blobs/01testblob0000000000000003");
-
-            let first = store
-                .put_object(PutObjectInput {
-                    org_id: org.clone(),
-                    scope: "main".to_owned(),
-                    protocol: "turbo".to_owned(),
-                    cache_key: "hash-abc".to_owned(),
-                    blob_key: blob1.clone(),
-                    size_bytes: 120,
-                    artifact_tag: Some("tag-1".to_owned()),
-                    artifact_duration_ms: Some(42),
-                    now,
-                    expires_at: Some(future),
-                })
-                .await?;
-            assert_eq!(first.overwritten_blob_key, None);
-            assert_eq!(store.org_usage_bytes(&org, now).await?, 120);
-
-            let rec = store
-                .get_object(&org, "main", "turbo", "hash-abc", now)
-                .await?
-                .expect("indexed object");
-            assert_eq!(rec.blob_key, blob1);
-            assert_eq!(rec.artifact_tag.as_deref(), Some("tag-1"));
-            assert_eq!(rec.artifact_duration_ms, Some(42));
-
-            // Overwrite enqueues blob1 in cache_blob_deletions.
-            let second = store
-                .put_object(PutObjectInput {
-                    org_id: org.clone(),
-                    scope: "main".to_owned(),
-                    protocol: "turbo".to_owned(),
-                    cache_key: "hash-abc".to_owned(),
-                    blob_key: blob2.clone(),
-                    size_bytes: 200,
-                    artifact_tag: Some("tag-2".to_owned()),
-                    artifact_duration_ms: Some(99),
-                    now,
-                    expires_at: Some(future),
-                })
-                .await?;
-            assert_eq!(second.overwritten_blob_key.as_deref(), Some(blob1.as_str()));
-            assert_eq!(store.org_usage_bytes(&org, now).await?, 200);
-
-            // Expired entry is excluded from reads/accounting and evicted into cache_blob_deletions.
-            store
-                .put_object(PutObjectInput {
-                    org_id: org.clone(),
-                    scope: "main".to_owned(),
-                    protocol: "turbo".to_owned(),
-                    cache_key: "hash-expired".to_owned(),
-                    blob_key: blob_exp.clone(),
-                    size_bytes: 50,
-                    artifact_tag: None,
-                    artifact_duration_ms: None,
-                    now: past,
-                    expires_at: Some(past),
-                })
-                .await?;
-            assert!(
-                store
-                    .get_object(&org, "main", "turbo", "hash-expired", now)
-                    .await?
-                    .is_none()
-            );
-            assert_eq!(store.org_usage_bytes(&org, now).await?, 200);
-            assert_eq!(store.evict_expired(now, 32).await?, 1);
-
-            let pending = store.claim_pending_deletions(now, 32).await?;
-            let overwritten = pending
-                .iter()
-                .find(|p| p.blob_key == blob1)
-                .expect("overwritten blob queued");
-            assert_eq!(overwritten.reason, "overwritten");
-            let expired = pending
-                .iter()
-                .find(|p| p.blob_key == blob_exp)
-                .expect("expired blob queued");
-            assert_eq!(expired.reason, "expired");
-
-            store.complete_blob_deletion(overwritten.id).await?;
-            store.complete_blob_deletion(expired.id).await?;
-            assert!(store.claim_pending_deletions(now, 32).await?.is_empty());
-
-            // Exercise GHA v2 upload session + block allocation + prefix lookup.
-            let gha_blob = format!("orgs/{org}/blobs/01testblob0000000000000004");
-            let session = store
-                .create_gha_upload_session(CreateGhaUploadSessionInput {
-                    session_id: "01ghasession00000000000001".to_owned(),
-                    org_id: org.clone(),
-                    scope: "main".to_owned(),
-                    cache_key: "Linux-cargo-123".to_owned(),
-                    version: "v1sha".to_owned(),
-                    blob_key: gha_blob.clone(),
-                    s3_upload_id: "s3-up-1".to_owned(),
-                    now,
-                    expires_at: future,
-                })
-                .await?;
-            let p1 = store
-                .allocate_gha_block_part(&session.session_id, "YmxvY2sx", Some(2))
-                .await?;
-            assert_eq!(p1, 2);
-            // Retry of same block_id reuses part 2.
-            assert_eq!(
-                store
-                    .allocate_gha_block_part(&session.session_id, "YmxvY2sx", Some(2))
-                    .await?,
-                2
-            );
-            store
-                .record_gha_block(&session.session_id, "YmxvY2sx", p1, "\"etag1\"", 10)
-                .await?;
-            assert_eq!(store.list_gha_blocks(&session.session_id).await?.len(), 1);
-            assert!(
-                store
-                    .mark_gha_session_uploaded(&session.session_id, &org, 10)
-                    .await?
-            );
-            let fin = store
-                .finalize_gha_session(&org, "main", "Linux-cargo-123", "v1sha", now)
-                .await?
-                .expect("finalized gha session");
-            assert_eq!(fin.entry_id, session.entry_id);
-            store
-                .put_object(PutObjectInput {
-                    org_id: org.clone(),
-                    scope: "main".to_owned(),
-                    protocol: "gha".to_owned(),
-                    cache_key: "v1sha/Linux-cargo-123".to_owned(),
-                    blob_key: gha_blob,
-                    size_bytes: 10,
-                    artifact_tag: Some("v1sha".to_owned()),
-                    artifact_duration_ms: None,
-                    now,
-                    expires_at: Some(future),
-                })
-                .await?;
-            let prefixed = store
-                .find_object_by_prefix(&org, "main", "gha", "v1sha/Linux-cargo-", now)
-                .await?
-                .expect("prefix match");
-            assert_eq!(prefixed.cache_key, "v1sha/Linux-cargo-123");
-
-            pool.close().await;
-            Ok(())
-        }
-        .await;
-
-        let cleanup = test_db.drop().await;
-        result?;
-        cleanup
-    }
-}
+mod tests;

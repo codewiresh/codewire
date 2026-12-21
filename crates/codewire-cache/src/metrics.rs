@@ -41,6 +41,16 @@ pub struct CacheMetrics {
 
     pub blob_deletions_completed: AtomicU64,
     pub blob_deletions_failed: AtomicU64,
+    pub blob_deletions_bytes_reclaimed: AtomicU64,
+    pub blob_deletions_pending: AtomicU64,
+
+    pub sweeper_is_leader: AtomicU64,
+    pub sweeper_runs_ok: AtomicU64,
+    pub sweeper_runs_error: AtomicU64,
+    pub evictions_expired_total: AtomicU64,
+    pub evictions_lru_non_protected_total: AtomicU64,
+    pub evictions_lru_protected_total: AtomicU64,
+    pub evicted_bytes_total: AtomicU64,
 
     pub bytes_uploaded: AtomicU64,
     pub bytes_downloaded: AtomicU64,
@@ -64,6 +74,10 @@ impl CacheMetrics {
 
     pub fn add(counter: &AtomicU64, n: u64) {
         counter.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn set(gauge: &AtomicU64, value: u64) {
+        gauge.store(value, Ordering::Relaxed);
     }
 
     pub fn render_prometheus(&self) -> String {
@@ -211,6 +225,90 @@ impl CacheMetrics {
             out,
             "codewire_cache_blob_deletions_total{{outcome=\"failed\"}} {}",
             load(&self.blob_deletions_failed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP codewire_cache_blob_deletions_bytes_total Total object-storage bytes reclaimed by async blob GC."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE codewire_cache_blob_deletions_bytes_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_blob_deletions_bytes_total {}",
+            load(&self.blob_deletions_bytes_reclaimed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP codewire_cache_blob_deletions_pending Current number of pending tombstone rows in cache_blob_deletions."
+        );
+        let _ = writeln!(out, "# TYPE codewire_cache_blob_deletions_pending gauge");
+        let _ = writeln!(
+            out,
+            "codewire_cache_blob_deletions_pending {}",
+            load(&self.blob_deletions_pending)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP codewire_cache_sweeper_leader Whether this replica currently holds the cache sweeper advisory lock (1=leader, 0=standby)."
+        );
+        let _ = writeln!(out, "# TYPE codewire_cache_sweeper_leader gauge");
+        let _ = writeln!(
+            out,
+            "codewire_cache_sweeper_leader {}",
+            load(&self.sweeper_is_leader)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP codewire_cache_sweeper_runs_total Total background cache sweeper cycles by outcome."
+        );
+        let _ = writeln!(out, "# TYPE codewire_cache_sweeper_runs_total counter");
+        let _ = writeln!(
+            out,
+            "codewire_cache_sweeper_runs_total{{outcome=\"ok\"}} {}",
+            load(&self.sweeper_runs_ok)
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_sweeper_runs_total{{outcome=\"error\"}} {}",
+            load(&self.sweeper_runs_error)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP codewire_cache_evictions_total Total cache objects evicted by reason."
+        );
+        let _ = writeln!(out, "# TYPE codewire_cache_evictions_total counter");
+        let _ = writeln!(
+            out,
+            "codewire_cache_evictions_total{{reason=\"expired\"}} {}",
+            load(&self.evictions_expired_total)
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_evictions_total{{reason=\"lru_non_protected\"}} {}",
+            load(&self.evictions_lru_non_protected_total)
+        );
+        let _ = writeln!(
+            out,
+            "codewire_cache_evictions_total{{reason=\"lru_protected\"}} {}",
+            load(&self.evictions_lru_protected_total)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP codewire_cache_evicted_bytes_total Total cache bytes evicted by LRU quota enforcement."
+        );
+        let _ = writeln!(out, "# TYPE codewire_cache_evicted_bytes_total counter");
+        let _ = writeln!(
+            out,
+            "codewire_cache_evicted_bytes_total {}",
+            load(&self.evicted_bytes_total)
         );
 
         let _ = writeln!(

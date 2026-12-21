@@ -20,6 +20,13 @@ pub struct OrgCacheState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgQuotaConfig {
+    pub org_id: String,
+    pub quota_bytes: u64,
+    pub protected_reserve_pct: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OidcRule {
     pub id: String,
     pub org_id: String,
@@ -43,6 +50,9 @@ pub enum PolicyError {
 pub trait PolicyStore: Send + Sync {
     async fn org_state(&self, org_id: &str) -> Result<Option<OrgCacheState>, PolicyError>;
     async fn oidc_rules(&self, org_id: &str, issuer: &str) -> Result<Vec<OidcRule>, PolicyError>;
+    async fn list_org_quotas(&self) -> Result<Vec<OrgQuotaConfig>, PolicyError> {
+        Ok(Vec::new())
+    }
     async fn health_check(&self) -> Result<(), PolicyError> {
         Ok(())
     }
@@ -62,6 +72,13 @@ impl PgPolicyStore {
 struct OrgStateRow {
     enabled: bool,
     policy_version: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct OrgQuotaRow {
+    org_id: String,
+    quota_bytes: i64,
+    protected_reserve_pct: i32,
 }
 
 #[derive(sqlx::FromRow)]
@@ -120,6 +137,26 @@ impl PolicyStore for PgPolicyStore {
                 write_scope_template: r.write_scope_template,
                 allowed_protocols: r.allowed_protocols,
                 max_ttl_secs: r.max_ttl_secs,
+            })
+            .collect())
+    }
+
+    async fn list_org_quotas(&self) -> Result<Vec<OrgQuotaConfig>, PolicyError> {
+        let rows: Vec<OrgQuotaRow> = sqlx::query_as(
+            "SELECT org_id, quota_bytes, protected_reserve_pct \
+               FROM cache_org_configs \
+              ORDER BY org_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| PolicyError::Unavailable(e.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| OrgQuotaConfig {
+                org_id: r.org_id,
+                quota_bytes: u64::try_from(r.quota_bytes).unwrap_or(0),
+                protected_reserve_pct: u8::try_from(r.protected_reserve_pct.clamp(0, 100))
+                    .unwrap_or(50),
             })
             .collect())
     }
@@ -221,6 +258,10 @@ impl CachedPolicyStore {
         issuer: &str,
     ) -> Result<Vec<OidcRule>, PolicyError> {
         self.inner.oidc_rules(org_id, issuer).await
+    }
+
+    pub async fn list_org_quotas(&self) -> Result<Vec<OrgQuotaConfig>, PolicyError> {
+        self.inner.list_org_quotas().await
     }
 
     pub async fn health_check(&self) -> Result<(), PolicyError> {
