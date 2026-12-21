@@ -1439,6 +1439,8 @@ test("Create Sandbox quick launch handles Start from, presets, profiles, More se
   await expect(card.locator('[data-sandbox-open="image"]:visible')).toHaveCount(1);
   await expect(card.locator('[data-sandbox-open="sources"]')).toBeVisible();
   await expect(card.locator('[data-sandbox-open="more"]')).toBeVisible();
+  await expect(card.locator('[data-sandbox-open="wallpaper"]')).toBeHidden();
+  await expect(card.locator('[data-sandbox-detail="wallpaper"]')).toBeHidden();
   await expect(back).toBeHidden();
   await expect(close).toBeVisible();
   await expect(createSubmit).toBeVisible();
@@ -1554,10 +1556,23 @@ test("Create Sandbox quick launch handles Start from, presets, profiles, More se
   await expect(moreDetail).toBeVisible();
   await expect(close).toBeHidden();
   await expect(createSubmit).toBeHidden();
-  for (const key of ["network", "mesh", "ports", "tailscale", "image", "runtime"]) {
+  for (const key of ["network", "mesh", "ports", "tailscale", "image", "runtime", "wallpaper"]) {
     await expect(moreDetail.locator(`[data-sandbox-open="${key}"]`)).toBeVisible();
   }
   await assertFits();
+
+  // Desktop wallpaper lives inside More settings, defaults to Anime, and summarizes non-default Black.
+  const moreWallpaperBtn = moreDetail.locator('[data-sandbox-open="wallpaper"]');
+  await expect(moreWallpaperBtn).toContainText("Anime");
+  await moreWallpaperBtn.click();
+  const wallpaperDetail = card.locator('[data-sandbox-detail="wallpaper"]');
+  await expect(wallpaperDetail).toBeVisible();
+  await expect(card.locator("[data-sandbox-settings-title]")).toHaveText("Desktop wallpaper");
+  await wallpaperDetail.locator('input[name="desktop_wallpaper"][value="black"]').check();
+  await back.click();
+  await expect(moreDetail).toBeVisible();
+  await expect(moreWallpaperBtn).toBeFocused();
+  await expect(moreWallpaperBtn).toContainText("Black");
 
   // Mesh Network custom name input stays hidden for None/existing networks, reveals for Custom, and aligns flush left.
   const moreMeshBtn = moreDetail.locator('[data-sandbox-open="mesh"]');
@@ -1608,7 +1623,10 @@ test("Create Sandbox quick launch handles Start from, presets, profiles, More se
   await expect(close).toBeVisible();
   await expect(createSubmit).toBeVisible();
   await expect(moreBtn.locator("[data-sandbox-summary]")).toContainText("Ports: 3000");
+  await expect(moreBtn.locator("[data-sandbox-summary]")).toContainText("Desktop wallpaper: Black");
   await expect(moreBtn.locator("[data-sandbox-summary]")).toHaveCSS("white-space", "nowrap");
+  const submittedWallpaper = await form.evaluate((node: HTMLFormElement) => new FormData(node).get("desktop_wallpaper"));
+  expect(submittedWallpaper).toBe("black");
   await assertFits();
 });
 

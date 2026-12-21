@@ -187,6 +187,7 @@
                 <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="tailscale"><span class="cw-sandbox-section-name">Tailscale</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Off</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
                 <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="image"><span class="cw-sandbox-section-name">Runtime image</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Codewire workspace</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
                 <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="runtime"><span class="cw-sandbox-section-name">Runtime commands</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Not set</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
+                <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="wallpaper"><span class="cw-sandbox-section-name">Desktop wallpaper</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Anime</span><svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></button>
               </div>
               <section class="cw-sandbox-inline" data-sandbox-detail="image" aria-label="Runtime image">
                 <label class="cw-label" for="environment-image">Runtime image</label>
@@ -258,6 +259,18 @@
                 <header class="cw-create-panel-heading cw-create-panel-heading--ports"><h3 id="ports-title" data-sandbox-detail-heading>Ports</h3><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-add-app-port><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Add</span></button></header>
                 <ul class="cw-port-rows cw-sandbox-list-box" data-app-port-rows><li class="cw-empty-inline" data-empty-app-ports>No preview ports configured</li></ul>
                 <p class="cw-field-help" data-create-preview-hint>Preview URLs are unavailable on this deployment.</p>
+              </section>
+              <section class="cw-sandbox-inline" data-sandbox-detail="wallpaper" aria-label="Desktop wallpaper">
+                <div class="cw-sandbox-option-list" role="radiogroup" aria-label="Desktop wallpaper">
+                  <label class="cw-sandbox-policy-option">
+                    <span class="cw-sandbox-policy-copy"><strong>Anime</strong><small>Pick a random anime wallpaper each time the Sandbox desktop starts.</small></span>
+                    <input class="cw-radio" type="radio" name="desktop_wallpaper" value="anime" checked>
+                  </label>
+                  <label class="cw-sandbox-policy-option">
+                    <span class="cw-sandbox-policy-copy"><strong>Black</strong><small>Solid black desktop background.</small></span>
+                    <input class="cw-radio" type="radio" name="desktop_wallpaper" value="black">
+                  </label>
+                </div>
               </section>
             </fieldset>
             <div class="cw-create-stack" data-create-isolation>

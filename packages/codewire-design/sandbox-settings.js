@@ -264,7 +264,7 @@
     setting(moreButton, "sliders");
     more.prepend(element("h3", "cw-label", copy.connectivity));
     more.querySelector('[data-sandbox-open="image"]').before(element("h3", "cw-label", copy.runtime));
-    const glyphs = { network: "network", ports: "plug", mesh: "mesh", tailscale: "tailscale", image: "layers", runtime: "terminal", "inbound-channels": "chat" };
+    const glyphs = { network: "network", ports: "plug", mesh: "mesh", tailscale: "tailscale", image: "layers", runtime: "terminal", "inbound-channels": "chat", wallpaper: "monitor" };
     for (const row of more.querySelectorAll("button")) {
       row.prepend(icon(glyphs[row.dataset.sandboxOpen]));
     }
@@ -434,6 +434,9 @@
       }
       const command = [install.value, script.value].map((text) => text.trim().split("\n").find((line) => !line.startsWith("#!"))).find(Boolean);
       const channels = field("inbound_channels_enabled")?.checked;
+      const wallpaper = selection("desktop_wallpaper");
+      const wallpaperDefault = form.querySelector('[name="desktop_wallpaper"][value="anime"]')?.closest("label")?.querySelector("strong")?.textContent || "Anime";
+      const wallpaperLabel = wallpaper?.closest("label")?.querySelector("strong")?.textContent;
       const values = {
         network: network?.value && network.closest("label").querySelector(".cw-sandbox-policy-copy span")?.textContent,
         ports: ports.join(", "),
@@ -442,8 +445,9 @@
         image: snapshot ? copy.fromSnapshot : custom && image.value.trim(),
         runtime: command && (command.length > 24 ? command.slice(0, 24) + "…" : command),
         "inbound-channels": channels && copy.on,
+        wallpaper: wallpaper?.value && wallpaper.value !== "anime" && wallpaperLabel,
       };
-      const defaults = { network: "Hosted default", image: copy.standardImage, runtime: "Not set", ports: portsSummary(0) };
+      const defaults = { network: "Hosted default", image: copy.standardImage, runtime: "Not set", ports: portsSummary(0), wallpaper: wallpaperDefault };
       const active = [];
       for (const row of more.querySelectorAll("[data-sandbox-open]")) {
         const key = row.dataset.sandboxOpen;

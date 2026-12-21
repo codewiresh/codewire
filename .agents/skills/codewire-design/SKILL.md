@@ -45,6 +45,13 @@ UI iteration checkpoint, which gates landing. Do not restate these elsewhere.
   `.cw-table-shell--plain`, rather than wrapping groups in extra bordered cards.
   Inside the Settings modal, render sub-flows as secondary screens with
   `.cw-back-link` instead of stacking a modal `<dialog>` on top of the modal.
+- Keep secondary, cosmetic, or optional controls (such as Desktop wallpaper,
+  cache scope, or advanced runtime options) inside `More settings` or the
+  relevant drill-down screen, never as top-level cards on primary creation
+  modals (`Create Machine`, etc.).
+- Inspect a rendered screenshot of any primary modal or settings screen
+  touched by a UI change before opening the PR to verify visual hierarchy and
+  prevent layout clutter.
 - Keep user-visible copy updated across every supported language (`en`, `ja`,
   `zh-CN`) in the same commit. Never add or change user-facing copy in English
   only (section 11).
