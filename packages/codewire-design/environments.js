@@ -464,6 +464,14 @@
       if (planGateCard) {
         const draftState = draftStates.get(form);
         if (draftState) saveDraft(form, draftState);
+        const dialog = parsed.getElementById("payg-card-dialog");
+        const drawerLayer = form.closest("[data-drawer]");
+        if (dialog && !document.querySelector("[data-card-setup]") && drawerLayer?.dataset.createUrl) {
+          const target = new URL(drawerLayer.dataset.createUrl, window.location.origin);
+          if (draftState?.draftId) target.searchParams.set("creation_draft", draftState.draftId);
+          window.location.assign(target.toString());
+          return;
+        }
         const currentCard = form.closest("#environment-create-card");
         if (!currentCard) throw new Error("invalid options response");
         const container = currentCard.parentElement;
@@ -471,7 +479,6 @@
         if (container) {
           document.getElementById("payg-card-dialog")?.remove();
           document.querySelector("[data-card-setup]")?.remove();
-          const dialog = parsed.getElementById("payg-card-dialog");
           const cardSetup = parsed.querySelector("[data-card-setup]");
           if (dialog) container.append(dialog);
           if (cardSetup) container.append(cardSetup);

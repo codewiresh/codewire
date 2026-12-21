@@ -573,3 +573,65 @@ async fn every_billing_answer_carries_the_strict_origin_referrer_policy() {
         );
     }
 }
+
+/// `GET /{slug}/new/` emits Stripe's billing CSP and `strict-origin` referrer
+/// policy ONLY when the inline plan picker (`#payg-card-dialog` + Checkout
+/// forms) is rendered for an org owner/admin. Members and active-plan orgs
+/// keep the strict non-Stripe CSP (#7762).
+#[tokio::test]
+async fn create_sandbox_plan_gate_emits_stripe_csp_only_for_admin_plan_picker() {
+    let no_plan = GetBillingOverviewResponse {
+        billing_enabled: true,
+        credit_enforced: true,
+        credit_balance_nano_eur: 20_000_000_000,
+        ..Default::default()
+    };
+
+    for (label, role, overview, expect_stripe) in [
+        ("owner-no-plan", OrgRole::Owner, Some(no_plan.clone()), true),
+        ("member-no-plan", OrgRole::Member, Some(no_plan), false),
+        ("owner-active-plan", OrgRole::Owner, Some(healthy()), false),
+    ] {
+        let (upstream, _calls) = upstream(Scenario {
+            role,
+            overview,
+            running: false,
+        })
+        .await;
+        let dashboard = serve(crate::app(config(&upstream.origin))).await;
+        let response = client()
+            .get(format!("{}/synthetic/new/", dashboard.origin))
+            .headers(session())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{label}");
+        let csp = response.headers()[axum::http::header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        let referrer = response.headers()[axum::http::header::REFERRER_POLICY]
+            .to_str()
+            .unwrap();
+        if expect_stripe {
+            assert!(
+                csp.contains("script-src 'self' https://js.stripe.com https://*.js.stripe.com"),
+                "{label}: {csp}"
+            );
+            assert!(
+                csp.contains("frame-src https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com"),
+                "{label}: {csp}"
+            );
+            assert!(
+                csp.contains(
+                    "form-action 'self' https://checkout.stripe.com https://invoice.stripe.com"
+                ),
+                "{label}: {csp}"
+            );
+            assert!(csp.contains("https://api.stripe.com"), "{label}: {csp}");
+            assert_eq!(referrer, "strict-origin", "{label}");
+        } else {
+            assert!(!csp.contains("stripe.com"), "{label}: {csp}");
+            assert_eq!(referrer, "same-origin", "{label}");
+        }
+    }
+}

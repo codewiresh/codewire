@@ -32,8 +32,9 @@ use crate::{
     environment_connect::{self, EnvironmentCreateOptions},
     error::WebError,
     response::{
-        HTMX_REQUEST, error_page, login_redirect, redirect, render_page_with_connect_origin,
-        render_template, render_template_with_connect_origin,
+        HTMX_REQUEST, error_page, login_redirect, redirect,
+        render_billing_page_with_connect_origin, render_page_with_connect_origin, render_template,
+        render_template_with_connect_origin,
     },
     routes::organization_governance::{
         action_context, action_context_without_rail, connect_page_error, get_context,
@@ -1048,17 +1049,17 @@ async fn render_page(
         None => return error_page(WebError::BrowserConfigurationUnavailable),
     };
     timing.mark("reads");
-    let mut response = with_csrf_cookie(
-        render_page_with_connect_origin(
-            OrganizationEnvironmentsTemplate {
-                view: &dashboard,
-                organization: &organization,
-                page: &page,
-            },
-            &websocket_origin,
-        ),
-        csrf_cookie(&state.public_origin, &token),
-    );
+    let template = OrganizationEnvironmentsTemplate {
+        view: &dashboard,
+        organization: &organization,
+        page: &page,
+    };
+    let rendered = if organization.can_admin && page.create_form.plan_gate.is_some() {
+        render_billing_page_with_connect_origin(template, &websocket_origin)
+    } else {
+        render_page_with_connect_origin(template, &websocket_origin)
+    };
+    let mut response = with_csrf_cookie(rendered, csrf_cookie(&state.public_origin, &token));
     timing.apply(&mut response);
     response
 }

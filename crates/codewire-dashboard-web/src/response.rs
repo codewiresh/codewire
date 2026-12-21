@@ -222,11 +222,30 @@ pub(crate) fn with_billing_referrer_policy(mut response: Response) -> Response {
 }
 
 pub(crate) fn render_billing_page(template: impl Template) -> Response {
-    let mut response = with_billing_referrer_policy(render_template(StatusCode::OK, template));
+    with_billing_policy(render_template(StatusCode::OK, template))
+}
+
+/// Renders a dashboard page that needs both a WebSocket connect origin and
+/// Stripe's billing CSP (used only when Create Sandbox renders the owner/admin
+/// inline plan picker and `#payg-card-dialog`).
+pub(crate) fn render_billing_page_with_connect_origin(
+    template: impl Template,
+    connect_origin: &str,
+) -> Response {
+    with_billing_policy(render_page_with_connect_origin(template, connect_origin))
+}
+
+fn with_billing_policy(response: Response) -> Response {
+    let mut response = with_billing_referrer_policy(response);
     if response.status() == StatusCode::OK {
+        let base_policy = response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or(CONTENT_SECURITY_POLICY);
         let mut policy = BILLING_POLICY
             .iter()
-            .fold(CONTENT_SECURITY_POLICY.to_owned(), |policy, (from, to)| {
+            .fold(base_policy.to_owned(), |policy, (from, to)| {
                 policy.replace(from, to)
             });
         policy.push_str("; ");
@@ -661,6 +680,55 @@ mod tests {
                 .unwrap();
             assert!(!policy.contains("stripe.com"), "{policy}");
         }
+    }
+
+    #[test]
+    fn billing_page_with_connect_origin_merges_websocket_and_stripe_csp() {
+        #[derive(Template)]
+        #[template(source = "<main>Create Sandbox Plan Gate</main>", ext = "html")]
+        struct PlanGate;
+
+        let response = render_billing_page_with_connect_origin(PlanGate, "wss://codewire.test");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "strict-origin");
+        assert!(!response.headers().contains_key(SHELL_SWAP_HEADER));
+        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        let directives: Vec<&str> = policy.split(';').map(str::trim).collect();
+        for name in [
+            "connect-src",
+            "form-action",
+            "script-src",
+            "frame-src",
+            "img-src",
+        ] {
+            let count = directives
+                .iter()
+                .filter(|directive| directive.split_whitespace().next() == Some(name))
+                .count();
+            assert_eq!(count, 1, "{name}: {policy}");
+        }
+        assert!(
+            directives.contains(&"connect-src 'self' https://api.stripe.com wss://codewire.test"),
+            "{policy}"
+        );
+        assert!(
+            directives.contains(&"script-src 'self' https://js.stripe.com https://*.js.stripe.com"),
+            "{policy}"
+        );
+        assert!(
+            directives.contains(
+                &"frame-src https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com"
+            ),
+            "{policy}"
+        );
+        assert!(
+            directives.contains(
+                &"form-action 'self' https://checkout.stripe.com https://invoice.stripe.com"
+            ),
+            "{policy}"
+        );
     }
 
     #[test]
