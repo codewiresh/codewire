@@ -100,6 +100,10 @@ pub struct CreateVmRequest {
     /// Optional workspace image digest pinned for trust evidence.
     #[serde(default)]
     pub image_digest: Option<String>,
+    /// Optional arbitrary OCI image reference (e.g. `ubuntu:24.04`). When
+    /// `None`, `cw-metal-worker` boots the node's baked `systemd` workspace image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_ref: Option<String>,
     /// Optional stable tenant-scoped virtual IP assigned on the overlay.
     #[serde(default)]
     pub virtual_ip: Option<Ipv4Addr>,
@@ -128,6 +132,7 @@ impl std::fmt::Debug for CreateVmRequest {
             .field("daemon_token", &"[REDACTED]")
             .field("egress_token", &"[REDACTED]")
             .field("image_digest", &self.image_digest)
+            .field("image_ref", &self.image_ref)
             .field("virtual_ip", &self.virtual_ip)
             .field("tenant_vni", &self.tenant_vni)
             .field("migration_epoch", &self.migration_epoch)
@@ -180,6 +185,10 @@ pub struct VmRecord {
     /// verified on this node so sparse `shared=off` migration is guaranteed.
     pub pagemap_verified: bool,
     pub image_digest: Option<String>,
+    /// Optional arbitrary OCI image reference requested for this VM (`None` for
+    /// the node's baked default `systemd` workspace image).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_ref: Option<String>,
     pub created_at: DateTime<Utc>,
     pub stopped_at: Option<DateTime<Utc>>,
 }
@@ -313,6 +322,7 @@ mod tests {
             daemon_token: "super-secret-daemon-token".into(),
             egress_token: "super-secret-egress-token".into(),
             image_digest: None,
+            image_ref: None,
             virtual_ip: None,
             tenant_vni: None,
             migration_epoch: None,

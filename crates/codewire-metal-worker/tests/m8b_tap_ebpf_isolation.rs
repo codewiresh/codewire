@@ -362,6 +362,7 @@ async fn manager_lifecycle_attaches_detaches_tap_ebpf_and_exposes_prometheus_met
         daemon_token: "daemon-tap-1".into(),
         egress_token: "egress-tap-1".into(),
         image_digest: None,
+        image_ref: None,
         virtual_ip: Some(VIRTUAL_IP),
         tenant_vni: None,
         migration_epoch: None,

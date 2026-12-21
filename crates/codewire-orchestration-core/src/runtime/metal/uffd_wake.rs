@@ -130,6 +130,7 @@ impl MetalDriver {
             daemon_token: Uuid::new_v4().to_string(),
             egress_token: Uuid::new_v4().to_string(),
             image_digest: req.image_digest,
+            image_ref: None,
             virtual_ip: Some(virtual_ip),
             tenant_vni: Some(tenant_vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),

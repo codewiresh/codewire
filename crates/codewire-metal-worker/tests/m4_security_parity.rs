@@ -140,6 +140,7 @@ fn sample_create_request(vm_id: &str, org_id: &str, vip: Ipv4Addr) -> CreateVmRe
         daemon_token: format!("daemon-token-{vm_id}"),
         egress_token: format!("egress-token-{vm_id}"),
         image_digest: Some("sha256:abcdef0123456789".into()),
+        image_ref: None,
         virtual_ip: Some(vip),
         tenant_vni: Some(derive_tenant_vni(org_id)),
         migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
@@ -1042,6 +1043,7 @@ fn m4_uid_pool_and_ch_args_enforce_unprivileged_confined_vmm_guardrails() {
         disk_path: PathBuf::from("/dev/vg0/sandbox-m4-conf"),
         snapshot_dir: Some(PathBuf::from("/var/lib/cw-metal-worker/golden/std-v1")),
         netns_path: None,
+        image_ref: None,
     };
 
     for mode in [
@@ -1397,6 +1399,7 @@ async fn m4_noisy_neighbor_bounds_reject_unbounded_cgroups_disk_limits_and_capac
         disk_path: PathBuf::from("/dev/vg0/sandbox-m4-nn"),
         snapshot_dir: None,
         netns_path: None,
+        image_ref: None,
     };
     let built = CloudHypervisorArgs::build_with_io_limits(
         Path::new("/usr/bin/cloud-hypervisor"),
@@ -1894,6 +1897,7 @@ async fn m4_p0_2_cloud_hypervisor_backend_fails_closed_without_valid_netns() {
         disk_path: disk.clone(),
         snapshot_dir: None,
         netns_path: None,
+        image_ref: None,
     };
     let err = backend
         .launch(&spec_missing)

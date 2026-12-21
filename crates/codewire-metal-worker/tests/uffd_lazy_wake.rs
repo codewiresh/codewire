@@ -476,6 +476,7 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
         disk_path: tmp.path().join("disk.raw"),
         snapshot_dir: Some(tmp.path().join("snapshots/snap-lazy-1")),
         netns_path: None,
+        image_ref: None,
     };
     let built =
         CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), &spec).expect("args");
@@ -509,6 +510,7 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
             daemon_token: "daemon-tok-uffd-1".into(),
             egress_token: "egress-tok-uffd-1".into(),
             image_digest: None,
+            image_ref: None,
             virtual_ip: None,
             tenant_vni: None,
             migration_epoch: None,
@@ -592,6 +594,7 @@ async fn cross_node_http_peer_uffd_wake_fetches_verified_chunks_and_enforces_ten
             daemon_token: "d-beta".into(),
             egress_token: "e-beta".into(),
             image_digest: None,
+            image_ref: None,
             virtual_ip: None,
             tenant_vni: None,
             migration_epoch: None,
@@ -626,6 +629,7 @@ async fn cross_node_http_peer_uffd_wake_fetches_verified_chunks_and_enforces_ten
             daemon_token: "d-alpha".into(),
             egress_token: "e-alpha".into(),
             image_digest: None,
+            image_ref: None,
             virtual_ip: None,
             tenant_vni: None,
             migration_epoch: None,

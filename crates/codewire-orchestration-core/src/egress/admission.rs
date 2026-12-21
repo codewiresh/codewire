@@ -225,6 +225,9 @@ pub fn admit_image_pull(guest: &MemberFacts) -> Result<(), GuestRefusal> {
         .spec_json
         .get("runtimeClassName")
         .and_then(serde_json::Value::as_str);
+    if runtime_class == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2) {
+        return admit_metal_v2_image_pull(guest);
+    }
     if runtime_class != Some(RUNTIME_CLASS_STANDARD) {
         return Err(GuestRefusal::NotImagePullPod);
     }
@@ -267,6 +270,31 @@ pub fn admit_image_pull(guest: &MemberFacts) -> Result<(), GuestRefusal> {
     if literal_env(POD_RUNTIME_VM_STATE_ENV) != Some(POD_RUNTIME_VM_STATE_NEW)
         || literal_env(POD_RUNTIME_IMAGE_SOURCE_ENV) != Some(POD_RUNTIME_IMAGE_SOURCE_OCI_PULL)
     {
+        return Err(GuestRefusal::NotImagePullPod);
+    }
+    Ok(())
+}
+
+/// Fail-closed Phase 1 arbitrary-OCI image-pull admission for `metal-v2` VMs
+/// (#8109): requires an attested non-pooled `metal-v2` workspace VM with
+/// broker egress mode, environment+organization identity labels, and
+/// `spec_json.imageSource == "oci-pull"`.
+fn admit_metal_v2_image_pull(guest: &MemberFacts) -> Result<(), GuestRefusal> {
+    if guest.labels.contains_key(MEMBER_POOL_LABEL) {
+        return Err(GuestRefusal::NotImagePullPod);
+    }
+    if label(guest, LABEL_TYPE) != Some("workspace")
+        || label(guest, EGRESS_MODE_LABEL) != Some(EGRESS_MODE_BROKER)
+        || !label(guest, LABEL_ENV_ID).is_some_and(|v| !v.is_empty())
+        || !label(guest, LABEL_ORG_ID).is_some_and(|v| !v.is_empty())
+    {
+        return Err(GuestRefusal::NotImagePullPod);
+    }
+    let image_source = guest
+        .spec_json
+        .get("imageSource")
+        .and_then(serde_json::Value::as_str);
+    if image_source != Some(POD_RUNTIME_IMAGE_SOURCE_OCI_PULL) {
         return Err(GuestRefusal::NotImagePullPod);
     }
     Ok(())

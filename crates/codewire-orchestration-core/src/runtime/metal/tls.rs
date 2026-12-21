@@ -224,6 +224,7 @@ mod tests {
             shared_memory_disabled: true,
             pagemap_verified: true,
             image_digest: None,
+            image_ref: None,
             virtual_ip: Ipv4Addr::new(100, 96, 0, 10),
             tenant_vni: 100,
             migration_epoch: 1,

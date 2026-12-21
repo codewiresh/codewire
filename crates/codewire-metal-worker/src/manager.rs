@@ -669,6 +669,7 @@ impl MetalVmManager {
             disk_path,
             snapshot_dir,
             netns_path: Some(netns.path.clone()),
+            image_ref: req.image_ref.clone(),
         };
 
         let admission_req = VmAdmissionRequest::for_launch(
@@ -750,6 +751,7 @@ impl MetalVmManager {
             shared_memory_disabled: true,
             pagemap_verified: self.pagemap_verified,
             image_digest: req.image_digest,
+            image_ref: req.image_ref,
             created_at: Utc::now(),
             stopped_at: None,
         };
@@ -926,6 +928,7 @@ impl MetalVmManager {
                     disk_path: vm.vm_state_dir.join("disk.raw"),
                     snapshot_dir,
                     netns_path: Some(vm.netns.path.clone()),
+                    image_ref: vm.record.image_ref.clone(),
                 },
                 vm.record.organization_id.clone(),
                 vm.cgroup.clone(),
@@ -1644,6 +1647,7 @@ mod tests {
             daemon_token: "daemon-tok-valid".into(),
             egress_token: "egress-tok-valid".into(),
             image_digest: None,
+            image_ref: None,
             virtual_ip: None,
             tenant_vni: None,
             migration_epoch: None,
@@ -1762,6 +1766,7 @@ mod tests {
                 daemon_token: "daemon-tok-burst-1".into(),
                 egress_token: "egress-tok-burst-1".into(),
                 image_digest: None,
+                image_ref: None,
                 virtual_ip: None,
                 tenant_vni: None,
                 migration_epoch: None,
@@ -1796,6 +1801,7 @@ mod tests {
                 daemon_token: "daemon-tok-ded-1".into(),
                 egress_token: "egress-tok-ded-1".into(),
                 image_digest: None,
+                image_ref: None,
                 virtual_ip: None,
                 tenant_vni: None,
                 migration_epoch: None,

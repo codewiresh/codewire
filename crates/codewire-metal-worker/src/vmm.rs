@@ -119,6 +119,9 @@ pub struct VmmLaunchSpec {
     /// Per-VM Linux network namespace path entered via `setns(CLONE_NEWNET)` in
     /// `pre_exec` before dropping privileges. Mandatory for real KVM launches.
     pub netns_path: Option<PathBuf>,
+    /// Optional arbitrary OCI image reference (`None` boots the baked default
+    /// `systemd` workspace image).
+    pub image_ref: Option<String>,
 }
 
 /// Validated Cloud Hypervisor `v55.0` command line.
@@ -832,6 +835,7 @@ mod tests {
             netns_path: Some(PathBuf::from(
                 "/var/lib/cw-metal-worker/netns/cw-vm-sandbox-test-1",
             )),
+            image_ref: None,
         }
     }
 

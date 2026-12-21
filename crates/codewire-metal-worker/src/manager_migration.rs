@@ -81,6 +81,7 @@ impl MetalVmManager {
             daemon_token: req.daemon_token,
             egress_token: req.egress_token,
             image_digest: req.image_digest,
+            image_ref: None,
             virtual_ip: Some(req.virtual_ip),
             tenant_vni: Some(req.tenant_vni),
             migration_epoch: Some(req.target_epoch),

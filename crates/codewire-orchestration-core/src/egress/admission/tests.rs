@@ -496,3 +496,53 @@ fn oci_cache_build_pods_are_admitted_only_for_image_pull_streams() {
         Err(GuestRefusal::NotImagePullPod)
     );
 }
+
+#[test]
+fn admit_image_pull_accepts_only_attested_metal_v2_oci_pull_vms() {
+    let metal_oci = || {
+        let mut vm = image_pull_guest();
+        vm.controllers.clear();
+        vm.annotations.clear();
+        vm.containers.clear();
+        vm.labels.clear();
+        vm.has_spec = true;
+        vm.labels
+            .insert(LABEL_TYPE.to_owned(), "workspace".to_owned());
+        vm.labels
+            .insert(EGRESS_MODE_LABEL.to_owned(), EGRESS_MODE_BROKER.to_owned());
+        vm.labels
+            .insert(LABEL_ENV_ID.to_owned(), "env-metal-oci".to_owned());
+        vm.labels
+            .insert(LABEL_ORG_ID.to_owned(), "org-metal".to_owned());
+        vm.spec_json = serde_json::json!({
+            "runtimeClassName": crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+            "imageSource": POD_RUNTIME_IMAGE_SOURCE_OCI_PULL,
+        });
+        vm
+    };
+
+    assert_eq!(admit_image_pull(&metal_oci()), Ok(()));
+
+    // Baked image-disk metal-v2 VM must be refused for ImagePull.
+    let mut baked = metal_oci();
+    baked.spec_json["imageSource"] = serde_json::json!("image-disk");
+    assert_eq!(admit_image_pull(&baked), Err(GuestRefusal::NotImagePullPod));
+
+    // Pooled metal-v2 member must be refused.
+    let mut pooled = metal_oci();
+    pooled
+        .labels
+        .insert(MEMBER_POOL_LABEL.to_owned(), "pool-1".to_owned());
+    assert_eq!(
+        admit_image_pull(&pooled),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+
+    // Missing org/env identity must be refused.
+    let mut missing_env = metal_oci();
+    missing_env.labels.remove(LABEL_ENV_ID);
+    assert_eq!(
+        admit_image_pull(&missing_env),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+}

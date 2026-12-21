@@ -468,6 +468,11 @@ impl MetalDriver {
             node_name: Some(rec.node_name.clone()),
             spec_json: serde_json::json!({
                 "runtimeClassName": RUNTIME_PROFILE_METAL_V2,
+                "imageSource": if rec.image_ref.is_some() {
+                    codewire_daemon_proto::POD_RUNTIME_IMAGE_SOURCE_OCI_PULL
+                } else {
+                    "image-disk"
+                },
                 "sharedMemoryDisabled": rec.shared_memory_disabled,
                 "pagemapVerified": rec.pagemap_verified,
                 "uid": rec.uid,
@@ -606,6 +611,7 @@ impl RuntimeClaims for MetalDriver {
             daemon_token: format_metal_v2_token(AttestTokenKind::Daemon, &vm_id),
             egress_token: format_metal_v2_token(AttestTokenKind::Egress, &vm_id),
             image_digest: None,
+            image_ref: claim.image_ref.clone(),
             virtual_ip: Some(virtual_ip),
             tenant_vni: Some(tenant_vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),

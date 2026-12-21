@@ -293,6 +293,10 @@ pub fn environment_claim_opts(
     } else {
         (0, 0, 0)
     };
+    let custom_metal_image_ref = (env.runtime_profile == RUNTIME_PROFILE_METAL_V2
+        && !is_canonical_workspace_runtime_image(image_ref)
+        && !image_ref.trim().is_empty())
+    .then(|| image_ref.trim().to_owned());
     ClaimOpts {
         environment_id: env_id.to_string(),
         org_id: env.org_id.clone(),
@@ -309,6 +313,7 @@ pub fn environment_claim_opts(
         memory_mib,
         disk_gib,
         dedicated_cpu: env.dedicated_cpu,
+        image_ref: custom_metal_image_ref,
         ..Default::default()
     }
 }

@@ -655,6 +655,7 @@ fn create_request(vm_id: &str, launch_mode: LaunchMode) -> CreateVmRequest {
         daemon_token: format!("daemon-{vm_id}"),
         egress_token: format!("egress-{vm_id}"),
         image_digest: None,
+        image_ref: None,
         virtual_ip: Some(Ipv4Addr::new(100, 96, 0, 10)),
         tenant_vni: None,
         migration_epoch: None,

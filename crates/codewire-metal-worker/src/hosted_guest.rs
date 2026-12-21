@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write as _;
 use std::net::SocketAddrV4;
-use std::os::unix::fs::{PermissionsExt as _, chown, symlink};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,15 +22,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
 use async_trait::async_trait;
+use codewire_local_vmm::image_disk::CustomImageDiskRecord;
+use codewire_local_vmm::oci::RegistryReference;
 use codewire_local_vmm::pod_runtime::metal_guest::{
-    GOLDEN_MANIFEST_FILE, GoldenSnapshotManifest, MetalHostedGuestConfig, MetalHostedStandbySpec,
-    MetalHostedVmSpec, PreAdmittedMetalRuntime, activate_metal_hosted_standby,
-    boot_metal_hosted_from_golden_snapshot, boot_metal_hosted_standby, boot_metal_hosted_vm,
-    capture_metal_hosted_golden_snapshot, compute_golden_snapshot_key,
-    metal_hosted_state_disk_exists, pre_admit_metal_hosted_runtime, prune_stale_golden_snapshots,
-    seed_empty_state_disk_from_template, stage_golden_snapshot_into_engine_root,
+    GOLDEN_MANIFEST_FILE, GoldenSnapshotManifest, MetalCustomOciImage, MetalHostedGuestConfig,
+    MetalHostedStandbySpec, MetalHostedVmSpec, MetalOciPullSpec, PreAdmittedMetalRuntime,
+    activate_metal_hosted_standby, boot_metal_hosted_from_golden_snapshot,
+    boot_metal_hosted_standby, boot_metal_hosted_vm, capture_metal_hosted_golden_snapshot,
+    compute_golden_snapshot_key_for_image, metal_hosted_state_disk_exists,
+    pre_admit_metal_hosted_runtime, prune_stale_golden_snapshots, pull_metal_oci_image,
+    seed_empty_state_disk_from_template, stage_custom_oci_image_disk,
+    stage_golden_snapshot_into_engine_root,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Notify;
@@ -77,6 +82,8 @@ const MAX_WARM_POOL_TOTAL: usize = 16;
 const WARM_POOL_UID_OFFSET: u32 = 10_000;
 /// Disjoint UID offset above `CW_METAL_UID_BASE` reserved for golden snapshot capture.
 const GOLDEN_UID_OFFSET: u32 = 20_000;
+/// Disjoint UID offset above `CW_METAL_UID_BASE` reserved for Phase 1 OCI image pulls.
+const OCI_PULL_UID_OFFSET: u32 = 30_000;
 /// Backoff after a failed standby boot before retrying refill.
 const WARM_POOL_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
@@ -84,6 +91,7 @@ const HOSTED_PASSTHROUGH_ENV_KEYS: &[&str] = &[
     "CODEWIRE_WORKSPACE_BINDING_URL",
     "CODEWIRE_WORKSPACE_BINDING_ADDR",
     "CODEWIRE_EGRESS_STREAM_ADDR",
+    "CODEWIRE_POD_RUNTIME_OCI_MIRROR_ADDR",
     "CODEWIRE_API_ADDR",
     "CODEWIRE_MESH_ADDR",
     "CODEWIRE_DERP_ADDR",
@@ -114,6 +122,10 @@ enum HostedSupervisorCommand {
         spec: MetalHostedVmSpec,
         manifest: Box<GoldenSnapshotManifest>,
     },
+    PullOciImage {
+        config: MetalHostedGuestConfig,
+        spec: MetalOciPullSpec,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -130,6 +142,10 @@ enum HostedSupervisorReply {
     },
     Captured {
         key: String,
+    },
+    Pulled {
+        build_id: String,
+        image_reference: String,
     },
     Ready {
         pid: u32,
@@ -194,6 +210,23 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
             match capture_metal_hosted_golden_snapshot(&config, &standby, &output_dir, key).await {
                 Ok(manifest) => {
                     write_supervisor_reply(&HostedSupervisorReply::Captured { key: manifest.key })?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
+                        message: err.to_string(),
+                    });
+                    return Err(anyhow!(err));
+                }
+            }
+        }
+        HostedSupervisorCommand::PullOciImage { config, spec } => {
+            match pull_metal_oci_image(&config, &spec).await {
+                Ok(record) => {
+                    write_supervisor_reply(&HostedSupervisorReply::Pulled {
+                        build_id: record.build_id,
+                        image_reference: record.image_reference,
+                    })?;
                     return Ok(());
                 }
                 Err(err) => {
@@ -351,11 +384,212 @@ struct WarmPoolState {
     next_seq: AtomicU64,
 }
 
+#[derive(Clone, Debug)]
+struct CachedOciImage {
+    cache_dir: PathBuf,
+    image_ref: String,
+    build_id: String,
+}
+
+struct OciImageCacheState {
+    cache_root: PathBuf,
+    staging_root: PathBuf,
+    uid_base: u32,
+    in_flight: Mutex<HashMap<String, Arc<Notify>>>,
+    next_seq: AtomicU64,
+}
+
+impl OciImageCacheState {
+    fn new(cache_root: PathBuf, staging_root: PathBuf, uid_base: u32) -> Self {
+        Self {
+            cache_root,
+            staging_root,
+            uid_base,
+            in_flight: Mutex::new(HashMap::new()),
+            next_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn key_for(normalized_ref: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"codewire-metal-oci-image-v1\0");
+        hasher.update(normalized_ref.as_bytes());
+        format!("{:x}", hasher.finalize())
+    }
+
+    fn dir_for_key(&self, key: &str) -> PathBuf {
+        self.cache_root.join(key)
+    }
+
+    fn load_ready(&self, key: &str, normalized_ref: &str) -> Option<CachedOciImage> {
+        let dir = self.dir_for_key(key);
+        let record_path = dir.join("record.json");
+        let disk_path = dir.join("image.raw");
+        if !record_path.is_file() || !disk_path.is_file() {
+            return None;
+        }
+        let raw = fs::read(&record_path).ok()?;
+        let record: CustomImageDiskRecord = serde_json::from_slice(&raw).ok()?;
+        if record.build_id.trim().is_empty() {
+            return None;
+        }
+        let parsed_rec = RegistryReference::parse(&record.image_reference).ok()?;
+        let parsed_req = RegistryReference::parse(normalized_ref).ok()?;
+        if parsed_rec != parsed_req {
+            return None;
+        }
+        Some(CachedOciImage {
+            cache_dir: dir,
+            image_ref: record.image_reference,
+            build_id: record.build_id,
+        })
+    }
+}
+
+/// Verify and seal a freshly pulled OCI image staging directory before
+/// publishing it into the shared node-local cache:
+/// - rejects symlinks on the directory itself, `image.raw`, and `record.json`
+/// - rejects hardlink aliasing (`nlink != 1`) and unexpected extra entries
+/// - transfers ownership to `target_owner` (`Some((0, 0))` in production) and
+///   seals permissions (`0400` files, `0500` directory) BEFORE reading and
+///   validating `record.json` so the pull UID can never TOCTOU-swap or poison
+///   cached images for subsequent tenants.
+fn seal_oci_cache_dir_for_publish(
+    tmp_dir: &Path,
+    expected_ref: &str,
+    target_owner: Option<(u32, u32)>,
+) -> Result<CustomImageDiskRecord, WorkerError> {
+    let dir_meta = fs::symlink_metadata(tmp_dir).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "stat OCI pull staging dir {}: {err}",
+            tmp_dir.display()
+        ))
+    })?;
+    if !dir_meta.file_type().is_dir() {
+        return Err(WorkerError::Vmm(format!(
+            "OCI pull staging path {} is not a real directory",
+            tmp_dir.display()
+        )));
+    }
+
+    let mut seen = BTreeSet::new();
+    for entry in fs::read_dir(tmp_dir).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "read OCI pull staging dir {}: {err}",
+            tmp_dir.display()
+        ))
+    })? {
+        let entry = entry.map_err(|err| {
+            WorkerError::Vmm(format!(
+                "iterate OCI pull staging dir {}: {err}",
+                tmp_dir.display()
+            ))
+        })?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return Err(WorkerError::Vmm(
+                "unexpected non-UTF8 entry in OCI pull staging dir".into(),
+            ));
+        };
+        if name_str != "image.raw" && name_str != "record.json" {
+            return Err(WorkerError::Vmm(format!(
+                "unexpected entry {name_str:?} in OCI pull staging dir"
+            )));
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| WorkerError::Vmm(format!("stat {}: {err}", path.display())))?;
+        if !meta.file_type().is_file() {
+            return Err(WorkerError::Vmm(format!(
+                "refusing non-regular OCI cache entry {}",
+                path.display()
+            )));
+        }
+        if meta.nlink() != 1 {
+            return Err(WorkerError::Vmm(format!(
+                "refusing hardlinked OCI cache entry {} (nlink={})",
+                path.display(),
+                meta.nlink()
+            )));
+        }
+        if let Some((uid, gid)) = target_owner {
+            chown(&path, Some(uid), Some(gid)).map_err(|err| {
+                WorkerError::Vmm(format!("chown {} to {uid}:{gid}: {err}", path.display()))
+            })?;
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400))
+            .map_err(|err| WorkerError::Vmm(format!("chmod {} 0400: {err}", path.display())))?;
+        seen.insert(name_str.to_owned());
+    }
+    if !seen.contains("image.raw") || !seen.contains("record.json") {
+        return Err(WorkerError::Vmm(
+            "OCI pull staging dir missing required image.raw or record.json".into(),
+        ));
+    }
+
+    if let Some((uid, gid)) = target_owner {
+        chown(tmp_dir, Some(uid), Some(gid)).map_err(|err| {
+            WorkerError::Vmm(format!("chown {} to {uid}:{gid}: {err}", tmp_dir.display()))
+        })?;
+    }
+    fs::set_permissions(tmp_dir, fs::Permissions::from_mode(0o500))
+        .map_err(|err| WorkerError::Vmm(format!("chmod {} 0500: {err}", tmp_dir.display())))?;
+
+    // Validate record.json strictly AFTER sealing ownership/permissions.
+    let raw = fs::read(tmp_dir.join("record.json"))
+        .map_err(|err| WorkerError::Vmm(format!("read sealed record.json: {err}")))?;
+    let record: CustomImageDiskRecord = serde_json::from_slice(&raw)
+        .map_err(|err| WorkerError::Vmm(format!("decode sealed record.json: {err}")))?;
+    if record.build_id.trim().is_empty() {
+        return Err(WorkerError::Vmm(
+            "sealed record.json has empty build_id".into(),
+        ));
+    }
+    let parsed_rec = RegistryReference::parse(&record.image_reference).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "invalid image_reference in sealed record.json: {err}"
+        ))
+    })?;
+    let parsed_expected = RegistryReference::parse(expected_ref).map_err(|err| {
+        WorkerError::InvalidRequest(format!("invalid expected OCI ref {expected_ref:?}: {err}"))
+    })?;
+    if parsed_rec != parsed_expected {
+        return Err(WorkerError::Vmm(format!(
+            "sealed record.json image_reference {} does not match requested {}",
+            record.image_reference, expected_ref
+        )));
+    }
+    Ok(record)
+}
+
+fn stage_cached_oci_image_into_engine_root(
+    cache_dir: &Path,
+    engine_root: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<PathBuf, WorkerError> {
+    let (custom_dir, created_paths) =
+        stage_custom_oci_image_disk(cache_dir, engine_root).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "stage cached OCI image {} -> {}: {err}",
+                cache_dir.display(),
+                engine_root.display()
+            ))
+        })?;
+    for path in &created_paths {
+        chown(path, Some(uid), Some(gid))
+            .map_err(|err| WorkerError::Vmm(format!("chown {}: {err}", path.display())))?;
+    }
+    Ok(custom_dir)
+}
+
+type GoldenCaptureJob = (WarmPoolShape, String, Option<CachedOciImage>);
+
 struct GoldenSnapshotState {
     golden_root: PathBuf,
     uid_base: u32,
     next_seq: AtomicU64,
-    queue: Mutex<VecDeque<(WarmPoolShape, String)>>,
+    queue: Mutex<VecDeque<GoldenCaptureJob>>,
     in_flight: Mutex<HashSet<String>>,
     active_keys: Mutex<BTreeSet<String>>,
     capture_notify: Notify,
@@ -384,7 +618,12 @@ impl GoldenSnapshotState {
 
     /// Enqueue a background golden capture for `(shape, key)` if not already
     /// cached on disk or in flight. Returns `true` if newly enqueued.
-    fn enqueue_capture(&self, shape: WarmPoolShape, key: String) -> bool {
+    fn enqueue_capture(
+        &self,
+        shape: WarmPoolShape,
+        key: String,
+        custom: Option<CachedOciImage>,
+    ) -> bool {
         self.active_keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -403,7 +642,7 @@ impl GoldenSnapshotState {
         self.queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push_back((shape, key));
+            .push_back((shape, key, custom));
         self.capture_notify.notify_one();
         true
     }
@@ -429,6 +668,7 @@ pub struct HostedGuestVmmBackend {
     engine_roots: Mutex<HashMap<String, PathBuf>>,
     warm_pool: Option<WarmPoolState>,
     golden_snapshots: Option<GoldenSnapshotState>,
+    oci_image_cache: OciImageCacheState,
 }
 
 type HashMapEntry = HashMap<String, ActiveHostedVm>;
@@ -545,6 +785,11 @@ impl HostedGuestVmmBackend {
                     base_uid.saturating_add(GOLDEN_UID_OFFSET),
                 )
             });
+        let oci_image_cache = OciImageCacheState::new(
+            state_root.join("oci-images"),
+            state_root.join("oci-images-staging"),
+            base_uid.saturating_add(OCI_PULL_UID_OFFSET),
+        );
         Ok(Some(Self {
             state_root,
             config,
@@ -553,6 +798,7 @@ impl HostedGuestVmmBackend {
             engine_roots: Mutex::new(HashMap::new()),
             warm_pool,
             golden_snapshots,
+            oci_image_cache,
         }))
     }
 
@@ -579,13 +825,14 @@ impl HostedGuestVmmBackend {
             // are captured immediately on startup and stale keys pruned.
             if let Some(pool) = &self.warm_pool {
                 for target in &pool.targets {
-                    if let Ok(key) = compute_golden_snapshot_key(
+                    if let Ok(key) = compute_golden_snapshot_key_for_image(
                         &self.config,
                         target.shape.vcpus,
                         target.shape.memory_mib,
                         target.shape.disk_gib,
+                        None,
                     ) {
-                        golden.enqueue_capture(target.shape, key);
+                        golden.enqueue_capture(target.shape, key, None);
                     }
                 }
             }
@@ -642,12 +889,15 @@ impl HostedGuestVmmBackend {
                     .unwrap_or_else(PoisonError::into_inner)
                     .pop_front()
             };
-            let Some((shape, key)) = next else {
+            let Some((shape, key, custom)) = next else {
                 golden.capture_notify.notified().await;
                 continue;
             };
             if !golden.has_ready(&key) {
-                match self.capture_golden_snapshot(shape, &key).await {
+                match self
+                    .capture_golden_snapshot(shape, &key, custom.as_ref())
+                    .await
+                {
                     Ok(()) => {
                         let keep = golden
                             .active_keys
@@ -686,6 +936,7 @@ impl HostedGuestVmmBackend {
         &self,
         shape: WarmPoolShape,
         key: &str,
+        custom: Option<&CachedOciImage>,
     ) -> Result<(), WorkerError> {
         let golden = self
             .golden_snapshots
@@ -715,6 +966,21 @@ impl HostedGuestVmmBackend {
 
         let engine_root = self.state_root.join("r").join(format!("g{seq}"));
         self.prepare_engine_root(&engine_root, uid, gid, shape.disk_gib)?;
+        let custom_image = match custom {
+            Some(cached) => {
+                let staged_dir = stage_cached_oci_image_into_engine_root(
+                    &cached.cache_dir,
+                    &engine_root,
+                    uid,
+                    gid,
+                )?;
+                Some(MetalCustomOciImage {
+                    image_ref: cached.image_ref.clone(),
+                    image_disk_dir: staged_dir,
+                })
+            }
+            None => None,
+        };
         let tmp_out = golden
             .golden_root
             .join(format!(".tmp-{}-{seq}", &key[..12.min(key.len())]));
@@ -745,6 +1011,7 @@ impl HostedGuestVmmBackend {
                 vcpus: shape.vcpus,
                 memory_mib: shape.memory_mib,
                 disk_gib: shape.disk_gib,
+                custom_image,
             },
             output_dir: tmp_out.clone(),
             key: key.to_owned(),
@@ -845,12 +1112,295 @@ impl HostedGuestVmmBackend {
         }
     }
 
+    async fn ensure_cached_oci_image(
+        &self,
+        raw_ref: &str,
+        spec: &VmmLaunchSpec,
+        claim_uid: &str,
+        egress_token: &str,
+    ) -> Result<CachedOciImage, WorkerError> {
+        let parsed = RegistryReference::parse(raw_ref).map_err(|err| {
+            WorkerError::InvalidRequest(format!("invalid OCI image reference {raw_ref:?}: {err}"))
+        })?;
+        let normalized_ref = if parsed.digest().is_some() {
+            format!(
+                "{}/{}@{}",
+                parsed.registry(),
+                parsed.repository(),
+                parsed.manifest_reference()
+            )
+        } else {
+            format!(
+                "{}/{}:{}",
+                parsed.registry(),
+                parsed.repository(),
+                parsed.manifest_reference()
+            )
+        };
+        let key = OciImageCacheState::key_for(&normalized_ref);
+
+        loop {
+            if let Some(cached) = self.oci_image_cache.load_ready(&key, &normalized_ref) {
+                return Ok(cached);
+            }
+            let waiter = {
+                let mut in_flight = self
+                    .oci_image_cache
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(notify) = in_flight.get(&key) {
+                    Some(Arc::clone(notify))
+                } else {
+                    in_flight.insert(key.clone(), Arc::new(Notify::new()));
+                    None
+                }
+            };
+            if let Some(notify) = waiter {
+                notify.notified().await;
+                continue;
+            }
+
+            let pull_res = self
+                .pull_oci_image_into_cache(&key, &normalized_ref, spec, claim_uid, egress_token)
+                .await;
+            let notify = self
+                .oci_image_cache
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+            if let Some(notify) = notify {
+                notify.notify_waiters();
+            }
+            return pull_res;
+        }
+    }
+
+    async fn pull_oci_image_into_cache(
+        &self,
+        key: &str,
+        normalized_ref: &str,
+        spec: &VmmLaunchSpec,
+        claim_uid: &str,
+        egress_token: &str,
+    ) -> Result<CachedOciImage, WorkerError> {
+        let pod_uid: uuid::Uuid = claim_uid.parse().map_err(|err| {
+            WorkerError::InvalidRequest(format!(
+                "claim_uid {claim_uid:?} is not a valid UUID for OCI pull: {err}"
+            ))
+        })?;
+        fs::create_dir_all(&self.oci_image_cache.cache_root).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "create OCI image cache root {}: {err}",
+                self.oci_image_cache.cache_root.display()
+            ))
+        })?;
+        // 0700 root-owned: no unprivileged tenant or pull UID can traverse or
+        // modify published shared OCI image cache entries.
+        fs::set_permissions(
+            &self.oci_image_cache.cache_root,
+            fs::Permissions::from_mode(0o700),
+        )
+        .map_err(|err| {
+            WorkerError::Vmm(format!(
+                "chmod OCI image cache root {}: {err}",
+                self.oci_image_cache.cache_root.display()
+            ))
+        })?;
+        fs::create_dir_all(&self.oci_image_cache.staging_root).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "create OCI image staging root {}: {err}",
+                self.oci_image_cache.staging_root.display()
+            ))
+        })?;
+        // 0711 root-owned: traversable by the dedicated non-tenant pull UID
+        // for its own staging subdir without listing or touching sibling dirs.
+        fs::set_permissions(
+            &self.oci_image_cache.staging_root,
+            fs::Permissions::from_mode(0o711),
+        )
+        .map_err(|err| {
+            WorkerError::Vmm(format!(
+                "chmod OCI image staging root {}: {err}",
+                self.oci_image_cache.staging_root.display()
+            ))
+        })?;
+
+        let seq = self
+            .oci_image_cache
+            .next_seq
+            .fetch_add(1, Ordering::Relaxed);
+        let engine_root = self.state_root.join("r").join(format!("p{seq}"));
+        // Dedicated non-tenant pull UID (disjoint from VM uid_slots) so no
+        // tenant VM ever shares a UID with the Phase 1 OCI pull supervisor.
+        let uid = self
+            .oci_image_cache
+            .uid_base
+            .saturating_add(u32::try_from(seq % 10_000).unwrap_or(0));
+        let gid = uid;
+        self.prepare_engine_root_dir(&engine_root, uid, gid)?;
+        let tmp_dir = self
+            .oci_image_cache
+            .staging_root
+            .join(format!(".tmp-{}-{seq}", &key[..12.min(key.len())]));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).map_err(|err| {
+            let _ = fs::remove_dir_all(&engine_root);
+            WorkerError::Vmm(format!(
+                "create OCI pull staging dir {}: {err}",
+                tmp_dir.display()
+            ))
+        })?;
+        fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            let _ = fs::remove_dir_all(&engine_root);
+            let _ = fs::remove_dir_all(&tmp_dir);
+            WorkerError::Vmm(format!("chmod {}: {err}", tmp_dir.display()))
+        })?;
+        chown(&tmp_dir, Some(uid), Some(gid)).map_err(|err| {
+            let _ = fs::remove_dir_all(&engine_root);
+            let _ = fs::remove_dir_all(&tmp_dir);
+            WorkerError::Vmm(format!("chown {}: {err}", tmp_dir.display()))
+        })?;
+
+        let mut req_line = serde_json::to_string(&HostedSupervisorCommand::PullOciImage {
+            config: self.config_for_supervisor().await,
+            spec: MetalOciPullSpec {
+                engine_root: engine_root.clone(),
+                image_reference: normalized_ref.to_owned(),
+                pod_uid,
+                egress_token: egress_token.to_owned(),
+                vcpus: spec.resources.vcpus.max(2),
+                memory_mib: spec.resources.memory_mib.max(1024),
+                target_directory: tmp_dir.clone(),
+            },
+        })
+        .map_err(|err| {
+            let _ = fs::remove_dir_all(&engine_root);
+            let _ = fs::remove_dir_all(&tmp_dir);
+            WorkerError::Vmm(format!("encode pull_oci_image command: {err}"))
+        })?;
+        req_line.push('\n');
+
+        let mut child = match self.spawn_unprivileged_supervisor(uid, gid) {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&engine_root);
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(err);
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
+                stop_supervisor_child(child).await;
+                let _ = fs::remove_dir_all(&engine_root);
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(WorkerError::Vmm(format!(
+                    "write pull_oci_image stdin: {err}"
+                )));
+            }
+            let _ = stdin.shutdown().await;
+        }
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| WorkerError::Vmm("pull_oci_image stdout missing".into()))?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let reply: HostedSupervisorReply = match reader.read_line(&mut line).await {
+            Ok(0) => {
+                let status = child.wait().await.ok();
+                let _ = fs::remove_dir_all(&engine_root);
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(WorkerError::Vmm(format!(
+                    "pull_oci_image supervisor exited before reply (status: {status:?})"
+                )));
+            }
+            Ok(_) => match serde_json::from_str(line.trim()) {
+                Ok(reply) => reply,
+                Err(err) => {
+                    stop_supervisor_child(child).await;
+                    let _ = fs::remove_dir_all(&engine_root);
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Err(WorkerError::Vmm(format!(
+                        "decode pull_oci_image reply: {err}"
+                    )));
+                }
+            },
+            Err(err) => {
+                stop_supervisor_child(child).await;
+                let _ = fs::remove_dir_all(&engine_root);
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(WorkerError::Vmm(format!(
+                    "read pull_oci_image reply: {err}"
+                )));
+            }
+        };
+        let _ = child.wait().await;
+        let _ = fs::remove_dir_all(&engine_root);
+
+        match reply {
+            HostedSupervisorReply::Pulled { .. } => {
+                // Verify non-symlink regular files, chown tmp_dir + files back
+                // to root (0:0), chmod 0500/0400, and validate record.json
+                // strictly BEFORE publishing into the shared cache.
+                let sealed_record =
+                    match seal_oci_cache_dir_for_publish(&tmp_dir, normalized_ref, Some((0, 0))) {
+                        Ok(record) => record,
+                        Err(err) => {
+                            let _ = fs::remove_dir_all(&tmp_dir);
+                            return Err(err);
+                        }
+                    };
+                let final_dir = self.oci_image_cache.dir_for_key(key);
+                if final_dir.exists() {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    if let Some(existing) = self.oci_image_cache.load_ready(key, normalized_ref) {
+                        return Ok(existing);
+                    }
+                } else {
+                    fs::rename(&tmp_dir, &final_dir).map_err(|err| {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        WorkerError::Vmm(format!(
+                            "publish cached OCI image {}: {err}",
+                            final_dir.display()
+                        ))
+                    })?;
+                }
+                tracing::info!(
+                    image = %sealed_record.image_reference,
+                    build_id = %sealed_record.build_id,
+                    key = %&key[..12.min(key.len())],
+                    "cached sealed root-owned custom OCI image disk on metal node"
+                );
+                Ok(CachedOciImage {
+                    cache_dir: final_dir,
+                    image_ref: sealed_record.image_reference,
+                    build_id: sealed_record.build_id,
+                })
+            }
+            HostedSupervisorReply::Error { message } => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                Err(WorkerError::Vmm(format!(
+                    "pull custom OCI image {normalized_ref}: {message}"
+                )))
+            }
+            _ => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                Err(WorkerError::Vmm(
+                    "unexpected reply from pull_oci_image supervisor".into(),
+                ))
+            }
+        }
+    }
+
     async fn try_restore_golden_snapshot(
         &self,
         spec: &VmmLaunchSpec,
         claim_uid: &str,
         daemon_token: &str,
         egress_token: &str,
+        custom: Option<&CachedOciImage>,
     ) -> Option<Result<VmmHandle, WorkerError>> {
         let golden = self.golden_snapshots.as_ref()?;
         let shape = WarmPoolShape {
@@ -858,11 +1408,12 @@ impl HostedGuestVmmBackend {
             memory_mib: spec.resources.memory_mib,
             disk_gib: spec.resources.disk_gib,
         };
-        let key = match compute_golden_snapshot_key(
+        let key = match compute_golden_snapshot_key_for_image(
             &self.config,
             shape.vcpus,
             shape.memory_mib,
             shape.disk_gib,
+            custom.map(|c| (c.image_ref.as_str(), c.build_id.as_str())),
         ) {
             Ok(key) => key,
             Err(err) => {
@@ -871,7 +1422,7 @@ impl HostedGuestVmmBackend {
             }
         };
         if !golden.has_ready(&key) {
-            golden.enqueue_capture(shape, key);
+            golden.enqueue_capture(shape, key, custom.cloned());
             return None;
         }
 
@@ -886,6 +1437,25 @@ impl HostedGuestVmmBackend {
         {
             return Some(Err(err));
         }
+
+        let custom_image = match custom {
+            Some(cached) => match stage_cached_oci_image_into_engine_root(
+                &cached.cache_dir,
+                &engine_root,
+                spec.uid_slot.uid,
+                spec.uid_slot.gid,
+            ) {
+                Ok(staged_dir) => Some(MetalCustomOciImage {
+                    image_ref: cached.image_ref.clone(),
+                    image_disk_dir: staged_dir,
+                }),
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&engine_root);
+                    return Some(Err(err));
+                }
+            },
+            None => None,
+        };
 
         let t_stage = Instant::now();
         let (manifest, mem_mode, created_paths) =
@@ -919,6 +1489,7 @@ impl HostedGuestVmmBackend {
             disk_gib: spec.resources.disk_gib,
             daemon_token: daemon_token.to_owned(),
             egress_token: egress_token.to_owned(),
+            custom_image,
         };
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
             config: self.config_for_supervisor().await,
@@ -1256,6 +1827,7 @@ impl HostedGuestVmmBackend {
                 vcpus: shape.vcpus,
                 memory_mib: shape.memory_mib,
                 disk_gib: shape.disk_gib,
+                custom_image: None,
             },
         })
         .map_err(|err| WorkerError::Vmm(format!("encode standby command: {err}")))?;
@@ -1312,7 +1884,9 @@ impl HostedGuestVmmBackend {
                 let _ = fs::remove_dir_all(&engine_root);
                 Err(WorkerError::Vmm(format!("boot standby VM: {message}")))
             }
-            HostedSupervisorReply::Ready { .. } | HostedSupervisorReply::Captured { .. } => {
+            HostedSupervisorReply::Ready { .. }
+            | HostedSupervisorReply::Captured { .. }
+            | HostedSupervisorReply::Pulled { .. } => {
                 stop_supervisor_child(child).await;
                 let _ = fs::remove_dir_all(&engine_root);
                 Err(WorkerError::Vmm(
@@ -1371,6 +1945,7 @@ impl HostedGuestVmmBackend {
             disk_gib: spec.resources.disk_gib,
             daemon_token: daemon_token.to_owned(),
             egress_token: egress_token.to_owned(),
+            custom_image: None,
         };
         let mut line = serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec })
             .map_err(|err| WorkerError::Vmm(format!("encode activate command: {err}")))?;
@@ -1437,7 +2012,9 @@ impl HostedGuestVmmBackend {
                     spec.vm_id
                 )))
             }
-            HostedSupervisorReply::Standby { .. } | HostedSupervisorReply::Captured { .. } => {
+            HostedSupervisorReply::Standby { .. }
+            | HostedSupervisorReply::Captured { .. }
+            | HostedSupervisorReply::Pulled { .. } => {
                 stop_supervisor_child(standby.child).await;
                 let _ = fs::remove_dir_all(&standby.engine_root);
                 Err(WorkerError::Vmm(format!(
@@ -1529,6 +2106,14 @@ impl VmmBackend for HostedGuestVmmBackend {
         let (cold_boot_engine_root, allow_fresh_fast_paths) =
             self.resolve_cold_boot_target(&spec.vm_id, spec.uid_slot.slot_index);
 
+        let cached_oci = match spec.image_ref.as_deref() {
+            Some(raw_ref) if !raw_ref.trim().is_empty() => Some(
+                self.ensure_cached_oci_image(raw_ref.trim(), spec, &claim_uid, &egress_token)
+                    .await?,
+            ),
+            _ => None,
+        };
+
         // Fast paths (warm-pool standby & golden snapshot) apply ONLY to fresh
         // ColdBoot creates with no existing engine_root / state.raw. On a
         // stop_vm -> start_vm resume, skip both and reuse the stopped VM's
@@ -1539,7 +2124,9 @@ impl VmmBackend for HostedGuestVmmBackend {
                 memory_mib: spec.resources.memory_mib,
                 disk_gib: spec.resources.disk_gib,
             };
-            if let Some(standby) = self.take_warm_standby(shape) {
+            if cached_oci.is_none()
+                && let Some(standby) = self.take_warm_standby(shape)
+            {
                 match self
                     .activate_standby(standby, spec, &claim_uid, &daemon_token, &egress_token)
                     .await
@@ -1578,10 +2165,16 @@ impl VmmBackend for HostedGuestVmmBackend {
             }
 
             // Fast path 2: restore from a content-addressed pre-handover golden
-            // snapshot (0 idle RAM, eliminates ~2.9s kernel+initrd boot). On
-            // any error, fall back seamlessly to cold boot.
+            // snapshot (0 idle RAM, eliminates ~2.9s kernel+initrd boot). Works
+            // for both the baked systemd image and cached custom OCI images.
             if let Some(res) = self
-                .try_restore_golden_snapshot(spec, &claim_uid, &daemon_token, &egress_token)
+                .try_restore_golden_snapshot(
+                    spec,
+                    &claim_uid,
+                    &daemon_token,
+                    &egress_token,
+                    cached_oci.as_ref(),
+                )
                 .await
             {
                 match res {
@@ -1604,6 +2197,21 @@ impl VmmBackend for HostedGuestVmmBackend {
             spec.uid_slot.gid,
             spec.resources.disk_gib,
         )?;
+        let custom_image = match &cached_oci {
+            Some(cached) => {
+                let staged_dir = stage_cached_oci_image_into_engine_root(
+                    &cached.cache_dir,
+                    &engine_root,
+                    spec.uid_slot.uid,
+                    spec.uid_slot.gid,
+                )?;
+                Some(MetalCustomOciImage {
+                    image_ref: cached.image_ref.clone(),
+                    image_disk_dir: staged_dir,
+                })
+            }
+            None => None,
+        };
 
         let vm_spec = MetalHostedVmSpec {
             engine_root: engine_root.clone(),
@@ -1614,6 +2222,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             disk_gib: spec.resources.disk_gib,
             daemon_token,
             egress_token,
+            custom_image,
         };
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::ColdBoot {
             config: self.config_for_supervisor().await,
@@ -1674,7 +2283,9 @@ impl VmmBackend for HostedGuestVmmBackend {
                 api_socket,
                 vsock_socket,
             } => (pid, api_socket, vsock_socket),
-            HostedSupervisorReply::Standby { .. } | HostedSupervisorReply::Captured { .. } => {
+            HostedSupervisorReply::Standby { .. }
+            | HostedSupervisorReply::Captured { .. }
+            | HostedSupervisorReply::Pulled { .. } => {
                 stop_supervisor_child(child).await;
                 return Err(WorkerError::Vmm(format!(
                     "unexpected Standby/Captured reply during cold boot of {}",
@@ -1865,15 +2476,15 @@ mod tests {
             disk_gib: 120,
         };
         let key = "a".repeat(64);
-        assert!(state.enqueue_capture(shape, key.clone()));
-        assert!(!state.enqueue_capture(shape, key.clone()));
+        assert!(state.enqueue_capture(shape, key.clone(), None));
+        assert!(!state.enqueue_capture(shape, key.clone(), None));
 
         let ready_key = "b".repeat(64);
         let ready_dir = state.snapshot_dir(&ready_key);
         fs::create_dir_all(&ready_dir).unwrap();
         fs::write(ready_dir.join(GOLDEN_MANIFEST_FILE), b"{}").unwrap();
         assert!(state.has_ready(&ready_key));
-        assert!(!state.enqueue_capture(shape, ready_key));
+        assert!(!state.enqueue_capture(shape, ready_key, None));
     }
 
     #[tokio::test]
@@ -1901,7 +2512,19 @@ mod tests {
             hosted_env: BTreeMap::new(),
             pre_admitted_runtime: None,
         };
-        let key = compute_golden_snapshot_key(&config, 1, 1024, 120).unwrap();
+        let key = compute_golden_snapshot_key_for_image(&config, 1, 1024, 120, None).unwrap();
+        let custom_key = compute_golden_snapshot_key_for_image(
+            &config,
+            1,
+            1024,
+            120,
+            Some(("docker.io/library/ubuntu:24.04", "build-1")),
+        )
+        .unwrap();
+        assert_ne!(
+            key, custom_key,
+            "custom OCI image must have a distinct golden snapshot key from the baked systemd image"
+        );
         let golden_dir = state_root.join("golden").join(&key);
         fs::create_dir_all(golden_dir.join("vmm")).unwrap();
         fs::create_dir_all(golden_dir.join("disks")).unwrap();
@@ -1916,6 +2539,11 @@ mod tests {
             engine_roots: Mutex::new(HashMap::new()),
             warm_pool: None,
             golden_snapshots: Some(GoldenSnapshotState::new(state_root.join("golden"), 220_000)),
+            oci_image_cache: OciImageCacheState::new(
+                state_root.join("oci-images"),
+                state_root.join("oci-images-staging"),
+                230_000,
+            ),
         };
 
         // Fresh VM on empty slot allows warm/golden fast paths.
@@ -1968,14 +2596,92 @@ mod tests {
             disk_path: PathBuf::from("/opt/codewire/rootfs"),
             snapshot_dir: None,
             netns_path: None,
+            image_ref: None,
         };
         assert!(
             backend
-                .try_restore_golden_snapshot(&spec, "uid", "daemon-tok", "egress-tok")
+                .try_restore_golden_snapshot(&spec, "uid", "daemon-tok", "egress-tok", None)
                 .await
                 .is_none(),
             "golden snapshot restore must be skipped when state.raw exists"
         );
         assert_eq!(fs::read(&state_disk).unwrap(), sentinel);
+    }
+
+    #[test]
+    fn seal_oci_cache_dir_rejects_symlinks_extra_files_and_mismatched_refs_and_seals_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_record = serde_json::json!({
+            "format_version": 1,
+            "build_id": "0123456789abcdef0123456789abcdef",
+            "image_reference": "docker.io/library/ubuntu:24.04",
+            "disk_bytes": 1024,
+        });
+        let valid_record_bytes = serde_json::to_vec(&valid_record).unwrap();
+
+        // 1. Reject symlink image.raw.
+        let sym_img_dir = dir.path().join("sym-img");
+        fs::create_dir_all(&sym_img_dir).unwrap();
+        let target = dir.path().join("outside.raw");
+        fs::write(&target, b"evil").unwrap();
+        symlink(&target, sym_img_dir.join("image.raw")).unwrap();
+        fs::write(sym_img_dir.join("record.json"), &valid_record_bytes).unwrap();
+        assert!(
+            seal_oci_cache_dir_for_publish(&sym_img_dir, "docker.io/library/ubuntu:24.04", None)
+                .is_err()
+        );
+
+        // 2. Reject unexpected extra entry.
+        let extra_dir = dir.path().join("extra");
+        fs::create_dir_all(&extra_dir).unwrap();
+        fs::write(extra_dir.join("image.raw"), b"disk").unwrap();
+        fs::write(extra_dir.join("record.json"), &valid_record_bytes).unwrap();
+        fs::write(extra_dir.join("poison"), b"x").unwrap();
+        assert!(
+            seal_oci_cache_dir_for_publish(&extra_dir, "docker.io/library/ubuntu:24.04", None)
+                .is_err()
+        );
+
+        // 3. Reject mismatched image_reference.
+        let mismatch_dir = dir.path().join("mismatch");
+        fs::create_dir_all(&mismatch_dir).unwrap();
+        fs::write(mismatch_dir.join("image.raw"), b"disk").unwrap();
+        fs::write(mismatch_dir.join("record.json"), &valid_record_bytes).unwrap();
+        assert!(
+            seal_oci_cache_dir_for_publish(&mismatch_dir, "docker.io/library/alpine:3.20", None)
+                .is_err()
+        );
+
+        // 4. Valid directory is verified and sealed to 0500 dir / 0400 files.
+        let ok_dir = dir.path().join("ok");
+        fs::create_dir_all(&ok_dir).unwrap();
+        fs::write(ok_dir.join("image.raw"), b"disk").unwrap();
+        fs::write(ok_dir.join("record.json"), &valid_record_bytes).unwrap();
+        let record =
+            seal_oci_cache_dir_for_publish(&ok_dir, "docker.io/library/ubuntu:24.04", None)
+                .expect("valid staging dir seals cleanly");
+        assert_eq!(record.build_id, "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            fs::symlink_metadata(&ok_dir).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+        assert_eq!(
+            fs::symlink_metadata(ok_dir.join("image.raw"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        assert_eq!(
+            fs::symlink_metadata(ok_dir.join("record.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        // Restore write bit so tempdir cleanup succeeds as non-root.
+        let _ = fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700));
     }
 }

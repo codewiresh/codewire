@@ -449,6 +449,7 @@ fn noisy_neighbor_cgroup_v2_and_ch_disk_io_bounds_are_enforced() {
         disk_path: PathBuf::from("/dev/vg0/sandbox-nn-1"),
         snapshot_dir: None,
         netns_path: None,
+        image_ref: None,
     };
 
     let custom_limits = DiskIoLimits {

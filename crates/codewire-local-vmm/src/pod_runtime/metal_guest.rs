@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write as _;
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -19,13 +19,15 @@ use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_DAEMON_GUEST_PORT, HostedSettings, HostedTokens, HostedWorkspaceInit,
 };
 use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
 
 use super::{
     BOOT_TIMEOUT, EgressMode, POD_VM_ID, PodImageSource, PodPaths, PodRuntimeError, PodSettings,
     VmState, admit_published_image, baked_catalog, boot_request, ensure_private_dir, guest_log,
-    hosted,
+    hosted, oci_pull,
 };
-use crate::runner::{CheckpointImageDisk, RestoreBoot, RunningVm};
+use crate::image_disk::{CustomImageDiskRecord, admit_custom};
+use crate::runner::{CheckpointImageDisk, OciPullRequest, RestoreBoot, RunningVm};
 use crate::state::{CHECKPOINT_IN, CHECKPOINT_VMM_FILES};
 use crate::{CloudHypervisorRunner, RunnerConfig};
 
@@ -159,6 +161,31 @@ pub async fn pre_admit_metal_hosted_runtime(
     })
 }
 
+/// Sealed custom OCI image disk mounted into a `metal-v2` VM instead of the
+/// node's baked default `systemd` workspace image (#8109).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetalCustomOciImage {
+    /// Normalized OCI image reference (e.g. `docker.io/library/ubuntu:24.04`).
+    pub image_ref: String,
+    /// Per-VM directory holding sealed `0400` `image.raw` and host-owned `record.json`.
+    pub image_disk_dir: PathBuf,
+}
+
+/// Inputs for running an isolated Phase 1 arbitrary-OCI pull+unpack VM on a
+/// `cw-metal-worker` node (#8109).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetalOciPullSpec {
+    pub engine_root: PathBuf,
+    pub image_reference: String,
+    pub pod_uid: uuid::Uuid,
+    pub egress_token: String,
+    pub vcpus: u32,
+    pub memory_mib: u32,
+    pub target_directory: PathBuf,
+}
+
 /// Shape inputs for booting an unclaimed standby VM (zero tenant identity or
 /// tokens) prior to [`activate_metal_hosted_standby`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -170,6 +197,10 @@ pub struct MetalHostedStandbySpec {
     pub vcpus: u32,
     pub memory_mib: u32,
     pub disk_gib: u32,
+    /// Optional sealed custom OCI image disk; when `None`, boots the baked
+    /// `systemd` workspace image.
+    #[serde(default)]
+    pub custom_image: Option<MetalCustomOciImage>,
 }
 
 /// Per-VM launch inputs passed by `cw-metal-worker` to boot one hosted guest.
@@ -186,6 +217,10 @@ pub struct MetalHostedVmSpec {
     pub disk_gib: u32,
     pub daemon_token: String,
     pub egress_token: String,
+    /// Optional sealed custom OCI image disk; when `None`, boots the baked
+    /// `systemd` workspace image.
+    #[serde(default)]
+    pub custom_image: Option<MetalCustomOciImage>,
 }
 
 /// Pre-booted standby VM waiting at the vsock hosted-control gate with full
@@ -340,17 +375,29 @@ async fn boot_standby_with_runner(
         .join("disks")
         .join("state.raw")
         .exists();
+    let (workspace_image, image_source, workspace_init) = match &spec.custom_image {
+        Some(custom) => (
+            custom.image_ref.clone(),
+            PodImageSource::OciPull,
+            HostedWorkspaceInit::Auto,
+        ),
+        None => (
+            cfg.workspace_image.clone(),
+            PodImageSource::ImageDisk {
+                image_disk_id: cfg.image_disk_id.clone(),
+                build_id: cfg.image_disk_build_id.clone(),
+            },
+            HostedWorkspaceInit::Systemd,
+        ),
+    };
     let settings = PodSettings {
         vcpus: u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(1),
         memory_mib: spec.memory_mib.max(512),
         state_disk_bytes: disk_bytes,
         root_disk_bytes: super::settings::DEFAULT_ROOT_DISK_BYTES,
         docker_disk_bytes: None,
-        workspace_image: cfg.workspace_image.clone(),
-        image_source: PodImageSource::ImageDisk {
-            image_disk_id: cfg.image_disk_id.clone(),
-            build_id: cfg.image_disk_build_id.clone(),
-        },
+        workspace_image,
+        image_source,
         platform_peers: cfg.platform_peers.clone(),
         udp_peers: Vec::new(),
         vm_state: if state_exists {
@@ -359,7 +406,7 @@ async fn boot_standby_with_runner(
             VmState::New
         },
         egress_mode: EgressMode::Broker,
-        workspace_init: HostedWorkspaceInit::Systemd,
+        workspace_init,
         restore_generation: None,
         runtime_image_digest: None,
         oci_pull_only: false,
@@ -369,12 +416,18 @@ async fn boot_standby_with_runner(
         migration_peer_cert_sha256: None,
     };
 
-    let image = admit_published_image(
-        &settings,
-        &paths,
-        &cfg.image_disk_id,
-        &cfg.image_disk_build_id,
-    )?;
+    let image = match &spec.custom_image {
+        Some(custom) => {
+            let disk = admit_custom(&custom.image_disk_dir, None)?;
+            oci_pull::admit_custom_image(&settings, disk)?
+        }
+        None => admit_published_image(
+            &settings,
+            &paths,
+            &cfg.image_disk_id,
+            &cfg.image_disk_build_id,
+        )?,
+    };
 
     let request = boot_request(
         &settings,
@@ -514,10 +567,88 @@ pub async fn boot_metal_hosted_vm(
             vcpus: spec.vcpus,
             memory_mib: spec.memory_mib,
             disk_gib: spec.disk_gib,
+            custom_image: spec.custom_image.clone(),
         },
     )
     .await?;
     activate_metal_hosted_standby(standby, cfg, spec).await
+}
+
+/// Run the isolated Phase 1 arbitrary-OCI pull+unpack VM for `metal-v2`,
+/// streaming layers through `cw-egress` (`StreamPurpose::ImagePull`) and
+/// sealing `image.raw` (`0400`) + host-owned `record.json` into
+/// `spec.target_directory`.
+pub async fn pull_metal_oci_image(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalOciPullSpec,
+) -> Result<CustomImageDiskRecord, PodRuntimeError> {
+    let engine_root = ensure_private_dir(&spec.engine_root)?;
+    let run_directory = ensure_private_dir(&engine_root.join("run"))?;
+    let paths = PodPaths {
+        artifact_root: cfg.runtime_root.join("artifacts"),
+        artifact_lock: cfg.runtime_root.join("artifacts.lock"),
+        state_volume: engine_root.clone(),
+        image_disk: cfg.image_disk_dir.clone(),
+        run_directory,
+        cw_runtime_lock: cfg.runtime_root.join("cw-runtime.lock.json"),
+        hosted: hosted::HostedPaths {
+            binding_tls_roots: cfg.binding_tls_roots_dir.clone(),
+            ..hosted::HostedPaths::default()
+        },
+        ..PodPaths::default()
+    };
+
+    let (runner, catalog) =
+        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let egress_stream_addr: SocketAddrV4 = cfg
+        .hosted_env
+        .get(codewire_daemon_proto::EGRESS_STREAM_ADDR_ENV)
+        .and_then(|raw| raw.trim().parse().ok())
+        .filter(|addr| cfg.platform_peers.contains(addr))
+        .ok_or(PodRuntimeError::Setting(
+            codewire_daemon_proto::EGRESS_STREAM_ADDR_ENV,
+        ))?;
+    let cluster_dns_ip: Option<Ipv4Addr> = cfg
+        .hosted_env
+        .get(codewire_daemon_proto::CLUSTER_DNS_IP_ENV)
+        .and_then(|raw| raw.trim().parse().ok());
+    let oci_mirror_addr: Option<SocketAddrV4> = cfg
+        .hosted_env
+        .get(codewire_daemon_proto::POD_RUNTIME_OCI_MIRROR_ADDR_ENV)
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| {
+            codewire_egress_policy::platform_peer(&raw).map_err(|_| {
+                PodRuntimeError::Setting(codewire_daemon_proto::POD_RUNTIME_OCI_MIRROR_ADDR_ENV)
+            })
+        })
+        .transpose()?;
+    if spec.egress_token.trim().is_empty() || spec.pod_uid.is_nil() {
+        return Err(PodRuntimeError::Setting("metal oci pull credentials"));
+    }
+    let request = OciPullRequest {
+        image_reference: spec.image_reference.clone(),
+        pod_uid: spec.pod_uid,
+        egress_stream_addr,
+        cluster_dns_ip,
+        oci_mirror_addr,
+        egress_token: Zeroizing::new(spec.egress_token.clone()),
+        cw_runtime_catalog_generation: catalog,
+        vcpus: u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(2),
+        memory_mib: spec.memory_mib.max(1024),
+        target_directory: spec.target_directory.clone(),
+    };
+    let t_pull = Instant::now();
+    let admitted = runner
+        .run_oci_pull_vm(request, std::future::pending())
+        .await?;
+    eprintln!(
+        "metal-hosted-timing: phase=oci-pull image={} build_id={} pull_ms={}",
+        admitted.record.image_reference,
+        admitted.record.build_id,
+        t_pull.elapsed().as_millis(),
+    );
+    Ok(admitted.record)
 }
 
 fn build_hosted_settings(
@@ -715,22 +846,51 @@ pub fn compute_golden_snapshot_key(
     memory_mib: u32,
     disk_gib: u32,
 ) -> Result<String, PodRuntimeError> {
+    compute_golden_snapshot_key_for_image(cfg, vcpus, memory_mib, disk_gib, None)
+}
+
+/// Content-addressed golden snapshot key for either the baked default `systemd`
+/// workspace image (`custom = None`) or a sealed custom OCI image
+/// (`custom = Some((normalized_image_ref, build_id))`).
+pub fn compute_golden_snapshot_key_for_image(
+    cfg: &MetalHostedGuestConfig,
+    vcpus: u32,
+    memory_mib: u32,
+    disk_gib: u32,
+    custom: Option<(&str, &str)>,
+) -> Result<String, PodRuntimeError> {
     let artifacts_lock = fs::read(cfg.runtime_root.join("artifacts.lock"))?;
     let cw_runtime_lock = fs::read(cfg.runtime_root.join("cw-runtime.lock.json"))?;
     let mut hasher = Sha256::new();
     hasher.update(GOLDEN_KEY_DOMAIN);
     feed_hash_field(&mut hasher, &artifacts_lock);
     feed_hash_field(&mut hasher, &cw_runtime_lock);
-    feed_hash_field(&mut hasher, cfg.image_disk_id.as_bytes());
-    feed_hash_field(&mut hasher, cfg.image_disk_build_id.as_bytes());
-    feed_hash_field(&mut hasher, cfg.workspace_image.as_bytes());
+    match custom {
+        Some((image_ref, build_id)) => {
+            feed_hash_field(&mut hasher, b"custom-oci");
+            feed_hash_field(&mut hasher, build_id.as_bytes());
+            feed_hash_field(&mut hasher, image_ref.as_bytes());
+        }
+        None => {
+            feed_hash_field(&mut hasher, cfg.image_disk_id.as_bytes());
+            feed_hash_field(&mut hasher, cfg.image_disk_build_id.as_bytes());
+            feed_hash_field(&mut hasher, cfg.workspace_image.as_bytes());
+        }
+    }
     let norm_vcpus = u8::try_from(vcpus.clamp(1, 64)).unwrap_or(1);
     let norm_memory_mib = memory_mib.max(512);
     let norm_disk_gib = disk_gib.max(2);
     hasher.update([norm_vcpus]);
     hasher.update(norm_memory_mib.to_le_bytes());
     hasher.update(norm_disk_gib.to_le_bytes());
-    feed_hash_field(&mut hasher, b"systemd");
+    feed_hash_field(
+        &mut hasher,
+        if custom.is_some() {
+            b"auto"
+        } else {
+            b"systemd"
+        },
+    );
     feed_hash_field(&mut hasher, b"broker");
     Ok(format!("{:x}", hasher.finalize()))
 }
@@ -773,8 +933,13 @@ pub async fn capture_metal_hosted_golden_snapshot(
     }
     move_or_clone_file(&src_state_disk, &out_disks.join("state.raw"), 0o400)?;
 
+    let workspace_image = spec
+        .custom_image
+        .as_ref()
+        .map(|custom| custom.image_ref.as_str())
+        .unwrap_or(cfg.workspace_image.as_str());
     let manifest =
-        GoldenSnapshotManifest::from_restore(key, spec, &cfg.workspace_image, &hibernation.restore);
+        GoldenSnapshotManifest::from_restore(key, spec, workspace_image, &hibernation.restore);
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|_| PodRuntimeError::Setting("encode golden snapshot manifest"))?;
     let manifest_path = out_root.join(GOLDEN_MANIFEST_FILE);
@@ -804,6 +969,31 @@ fn move_or_clone_file(src: &Path, dst: &Path, mode: u32) -> Result<(), PodRuntim
     }
     fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
     Ok(())
+}
+
+/// Stage a cached sealed custom OCI image disk (`image.raw` + `record.json`)
+/// into `<engine_root>/image-disks/custom/` via CoW reflink (with copy
+/// fallback), returning `(custom_dir, created_paths)` so the caller can
+/// `chown` every created path to the VM's dedicated unprivileged UID/GID.
+pub fn stage_custom_oci_image_disk(
+    cache_dir: &Path,
+    engine_root: &Path,
+) -> Result<(PathBuf, Vec<PathBuf>), PodRuntimeError> {
+    let image_disks_dir = ensure_private_dir(&engine_root.join("image-disks"))?;
+    let custom_dir = ensure_private_dir(&image_disks_dir.join("custom"))?;
+    let mut created_paths = vec![image_disks_dir, custom_dir.clone()];
+    for file_name in ["image.raw", "record.json"] {
+        let src_path = cache_dir.join(file_name);
+        let dst_path = custom_dir.join(file_name);
+        if dst_path.exists() {
+            continue;
+        }
+        let src = File::open(&src_path)?;
+        let (_target, _mode) = crate::fs_clone::clone_or_copy(&src, &dst_path, |_| Ok(()))?;
+        fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o400))?;
+        created_paths.push(dst_path);
+    }
+    Ok((custom_dir, created_paths))
 }
 
 /// Path to `<engine_root>/vms/<POD_VM_ID>/disks/state.raw`.
@@ -936,22 +1126,34 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
+    let (workspace_image, image_source, workspace_init) = match &spec.custom_image {
+        Some(custom) => (
+            custom.image_ref.clone(),
+            PodImageSource::OciPull,
+            HostedWorkspaceInit::Auto,
+        ),
+        None => (
+            cfg.workspace_image.clone(),
+            PodImageSource::ImageDisk {
+                image_disk_id: cfg.image_disk_id.clone(),
+                build_id: cfg.image_disk_build_id.clone(),
+            },
+            HostedWorkspaceInit::Systemd,
+        ),
+    };
     let settings = PodSettings {
         vcpus: u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(1),
         memory_mib: spec.memory_mib.max(512),
         state_disk_bytes: disk_bytes,
         root_disk_bytes: super::settings::DEFAULT_ROOT_DISK_BYTES,
         docker_disk_bytes: None,
-        workspace_image: cfg.workspace_image.clone(),
-        image_source: PodImageSource::ImageDisk {
-            image_disk_id: cfg.image_disk_id.clone(),
-            build_id: cfg.image_disk_build_id.clone(),
-        },
+        workspace_image,
+        image_source,
         platform_peers: cfg.platform_peers.clone(),
         udp_peers: Vec::new(),
         vm_state: VmState::Existing,
         egress_mode: EgressMode::Broker,
-        workspace_init: HostedWorkspaceInit::Systemd,
+        workspace_init,
         restore_generation: None,
         runtime_image_digest: None,
         oci_pull_only: false,
@@ -961,12 +1163,18 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
         migration_peer_cert_sha256: None,
     };
 
-    let image = admit_published_image(
-        &settings,
-        &paths,
-        &cfg.image_disk_id,
-        &cfg.image_disk_build_id,
-    )?;
+    let image = match &spec.custom_image {
+        Some(custom) => {
+            let disk = admit_custom(&custom.image_disk_dir, None)?;
+            oci_pull::admit_custom_image(&settings, disk)?
+        }
+        None => admit_published_image(
+            &settings,
+            &paths,
+            &cfg.image_disk_id,
+            &cfg.image_disk_build_id,
+        )?,
+    };
 
     let restore = manifest.to_restore_boot();
     let mut request = boot_request(
@@ -1117,6 +1325,7 @@ mod tests {
             disk_gib: 20,
             daemon_token: "cwmv2.daemon.payload.sig".to_owned(),
             egress_token: "cwmv2.egress.payload.sig".to_owned(),
+            custom_image: None,
         }
     }
 

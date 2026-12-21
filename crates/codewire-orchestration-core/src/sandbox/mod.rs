@@ -144,6 +144,9 @@ pub struct ClaimOpts {
     /// When `true`, the sandbox requested dedicated 1:1 CPU allocation and must
     /// not receive burstable vCPU headroom on `metal-v2`.
     pub dedicated_cpu: bool,
+    /// Optional arbitrary OCI image reference for `metal-v2` custom-image
+    /// sandboxes (`None` boots the node's baked default `systemd` image).
+    pub image_ref: Option<String>,
     /// Optional explicit Kubernetes `SandboxClaim` name (used by in-place
     /// checkpoint restore to stage `sandbox-<env_id>-r<gen>` alongside the
     /// untouched prior incarnation, #6819). Defaults to `claim_name(&environment_id)`.
