@@ -1217,6 +1217,8 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
             slug: "safe-org".into(),
             billing_plan: "unlimited".into(),
             billing_status: "active".into(),
+            has_payment_method: true,
+            credit_balance_nano_eur: 23_000_000_000,
             created: "2026-10-28".into(),
             created_timestamp: 1_793_145_600,
             url: "/admin/organizations/org_safe-1/".into(),
@@ -1291,8 +1293,14 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
     assert!(!body.contains(r#"name="environments""#));
     assert!(body.contains("Now 200 sandboxes, 400 vCPU and 1562.5 GiB."));
     assert!(body.contains("<span>Plan &amp; billing</span>"));
+    assert!(body.contains("<span>Card on file</span>"));
+    assert!(body.contains("<span>Credit</span>"));
+    assert!(
+        body.contains(r#"<span class="cw-status cw-status--quiet" data-tone="success">Yes</span>"#)
+    );
+    assert!(body.contains(r#"<td class="cw-table-num">$23.00</td>"#));
     assert!(body.contains(r#"<span class="cw-admin-org-slug">safe-org</span>"#));
-    assert_eq!(body.matches("<th scope=\"col\"").count(), 7);
+    assert_eq!(body.matches("<th scope=\"col\"").count(), 9);
     assert!(body.contains(r#"href="/admin/organizations/" aria-current="page">Organizations</a>"#));
     // The Sandbox totals across every organization, then each one's (#6086).
     for (label, value) in [
@@ -1323,6 +1331,8 @@ fn admin_organizations_template_says_when_the_sandbox_counts_are_unavailable() {
             slug: "example".into(),
             billing_plan: "none".into(),
             billing_status: "none".into(),
+            has_payment_method: false,
+            credit_balance_nano_eur: 0,
             created: "2026-10-28".into(),
             created_timestamp: 1_793_145_600,
             url: "/admin/organizations/org_example/".into(),

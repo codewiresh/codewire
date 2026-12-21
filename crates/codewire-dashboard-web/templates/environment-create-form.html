@@ -432,7 +432,7 @@
     <input type="hidden" name="plan" value="payg" data-card-plan-input>
     <header class="cw-dialog-header">
       <h2 id="payg-card-title" data-card-dialog-title>Add a card for Pay as you go</h2>
-      <p class="cw-muted" data-card-dialog-subtitle>{% if let Some(credit) = gate.credit_balance %}You already have {{ credit }} of free compute ($0 charged today). Add a card with $20 automatic top-up for when your credit runs out.{% else if let Some(credit) = gate.signup_credit %}Add a card to unlock {{ credit }} free compute credit ($0 charged today). Automatic top-up ($20) only charges when your credit runs out.{% else %}No monthly fee. Add a card with $20 automatic top-up so cloud sandboxes can run per second.{% endif %}</p>
+      <p class="cw-muted" data-card-dialog-subtitle>{% if let Some(credit) = gate.credit_balance %}You already have {{ credit }} of free compute ($0 charged today).{% if let Some(bonus) = gate.signup_credit %} Add a card to unlock {{ bonus }} bonus compute credit; automatic top-up ($20) only charges when your credit runs out.{% else %} Add a card with $20 automatic top-up for when your credit runs out.{% endif %}{% else if let Some(credit) = gate.signup_credit %}Add a card to unlock {{ credit }} free compute credit ($0 charged today). Automatic top-up ($20) only charges when your credit runs out.{% else %}No monthly fee. Add a card with $20 automatic top-up so cloud sandboxes can run per second.{% endif %}</p>
     </header>
     <div class="cw-dialog-body">
       <p class="cw-alert cw-alert--warning" role="alert" data-card-declined hidden></p>

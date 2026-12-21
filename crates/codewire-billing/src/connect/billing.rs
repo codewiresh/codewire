@@ -107,8 +107,13 @@ impl BillingService for BillingConnectService {
         let amount_nano_eur = crate::catalog::signup_credit_nano_eur(&self.state.pool)
             .await
             .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let card_added_credit_nano_eur =
+            crate::catalog::card_added_credit_nano_eur(&self.state.pool)
+                .await
+                .map_err(|error| rpc_app_error(&error, &ctx))?;
         connectrpc::Response::ok(GetSignupCreditResponse {
             amount_nano_eur,
+            card_added_credit_nano_eur,
             ..Default::default()
         })
     }

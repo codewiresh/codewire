@@ -139,10 +139,12 @@ class GetSignupCreditRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class GetSignupCreditResponse(_message.Message):
-    __slots__ = ("amount_nano_eur",)
+    __slots__ = ("amount_nano_eur", "card_added_credit_nano_eur")
     AMOUNT_NANO_EUR_FIELD_NUMBER: _ClassVar[int]
+    CARD_ADDED_CREDIT_NANO_EUR_FIELD_NUMBER: _ClassVar[int]
     amount_nano_eur: int
-    def __init__(self, amount_nano_eur: _Optional[int] = ...) -> None: ...
+    card_added_credit_nano_eur: int
+    def __init__(self, amount_nano_eur: _Optional[int] = ..., card_added_credit_nano_eur: _Optional[int] = ...) -> None: ...
 
 class GetPublicRatesRequest(_message.Message):
     __slots__ = ()

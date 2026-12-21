@@ -518,6 +518,29 @@ impl StripeHandle {
         .map_err(stripe_err)
     }
 
+    /// Retrieves `PaymentMethod.card.fingerprint` for card-bonus deduplication
+    /// (#8386). Callers hash it with SHA-256 and never log or persist the raw
+    /// Stripe fingerprint.
+    pub async fn retrieve_payment_method_card_fingerprint(
+        &self,
+        payment_method_id: &str,
+    ) -> Result<Option<String>, AppError> {
+        let client = self.client()?;
+        let method: stripe_shared::PaymentMethod = RequestBuilder::new(
+            StripeMethod::Get,
+            format!("/payment_methods/{payment_method_id}"),
+        )
+        .customize()
+        .send(client)
+        .await
+        .map_err(stripe_err)?;
+        Ok(method
+            .card
+            .and_then(|card| card.fingerprint)
+            .map(|fp| fp.trim().to_owned())
+            .filter(|fp| !fp.is_empty()))
+    }
+
     /// Customer update setting invoice_settings.default_payment_method.
     pub async fn set_default_payment_method(
         &self,

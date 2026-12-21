@@ -162,6 +162,7 @@ struct OrgPlanEnforcementRow {
     max_memory_gib: Option<i32>,
     max_disk_gib: Option<i32>,
     has_explicit_quota: bool,
+    credit_balance_nano_eur: i64,
 }
 
 impl OrgPlanEnforcementRow {
@@ -224,6 +225,12 @@ fn check_plan_status(
         row.sub_status.as_deref(),
         Some("canceled" | "unpaid" | "incomplete" | "incomplete_expired" | "paused")
     );
+    // An organization without a paid subscription can spend its positive
+    // compute credit balance without hitting plan_required (#8386). Inactive
+    // paid subscriptions with $0 still return plan_required.
+    if !is_inactive && row.credit_balance_nano_eur > 0 {
+        return Ok(());
+    }
     let plan_state = if is_inactive { "inactive" } else { "none" };
     let origin = std::env::var("FRONTEND_URL").ok();
     let plan_url = plan_selection_url(&row.slug, origin.as_deref());
@@ -276,7 +283,8 @@ async fn load_org_plan_enforcement(
                   d.max_vcpu,
                   d.max_memory_gib,
                   d.max_disk_gib,
-                  (q.org_id IS NOT NULL) AS has_explicit_quota
+                  (q.org_id IS NOT NULL) AS has_explicit_quota,
+                  COALESCE(b.balance_nano_eur, 0)::bigint AS credit_balance_nano_eur
            FROM organizations o
            LEFT JOIN environment_quotas q ON q.org_id = o.id
            LEFT JOIN org_subscriptions os ON os.org_id = o.id
@@ -285,6 +293,7 @@ async fn load_org_plan_enforcement(
                WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_plan
                ELSE NULL
            END
+           LEFT JOIN billing_credit_balances b ON b.organization_id = o.id
            WHERE o.id = $1"#,
     )
     .bind(org_id)
@@ -481,6 +490,7 @@ impl OrgQuotaState {
             max_memory_gib: self.max_memory_gib,
             max_disk_gib: self.max_disk_gib,
             has_explicit_quota: self.has_explicit_quota(),
+            credit_balance_nano_eur: self.credit_balance_nano_eur,
         }
     }
 
@@ -679,6 +689,27 @@ const ORG_QUOTA_STATE_SELECT: &str = r#"SELECT o.suspended_at IS NOT NULL AS sus
                WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_plan
                ELSE NULL
            END"#;
+
+async fn load_credit_balance_for_plan_check_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    org_id: &str,
+) -> Result<i64, AppError> {
+    let balance: Option<i64> = sqlx::query_scalar(
+        "SELECT balance_nano_eur FROM billing_credit_balances WHERE organization_id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|error| {
+        tracing::warn!(org_id, %error, "credit check: failed to read the balance");
+        coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "credit_unavailable",
+            "the organization's compute credit could not be checked; retry in a moment",
+        )
+    })?;
+    Ok(balance.unwrap_or(0))
+}
 
 /// Acquires the per-organization transaction-scoped quota admission advisory
 /// lock so concurrent finite-quota creates, starts, and resizes serialize
@@ -1160,7 +1191,15 @@ pub async fn check_sharded_quota_with_org_state_in(
     }
     let effective_quota = org_state.resolve_effective_quota();
     if request.backend.platform_compute() {
-        let plan_row = org_state.as_plan_row();
+        let mut plan_row = org_state.as_plan_row();
+        if !org_state.credit_loaded
+            && !plan_row.is_unmetered()
+            && request.credit_enforcement.is_on()
+            && plan_row.sub_status.is_none()
+        {
+            plan_row.credit_balance_nano_eur =
+                load_credit_balance_for_plan_check_in(transaction, org_id).await?;
+        }
         if !plan_row.is_unmetered() {
             check_plan_status(&plan_row, request.credit_enforcement)?;
             check_plan_shape_limits(
@@ -1321,7 +1360,16 @@ pub async fn check_quota_with_org_state_in(
     if request.backend.platform_compute()
         && let Some(row) = org_state
     {
-        evaluate_plan_enforcement(&row.as_plan_row(), usage, &request)?;
+        let mut plan_row = row.as_plan_row();
+        if !row.credit_loaded
+            && !plan_row.is_unmetered()
+            && request.credit_enforcement.is_on()
+            && plan_row.sub_status.is_none()
+        {
+            plan_row.credit_balance_nano_eur =
+                load_credit_balance_for_plan_check_in(transaction, org_id).await?;
+        }
+        evaluate_plan_enforcement(&plan_row, usage, &request)?;
     }
     // A host's compute is its owner's: it needs no credit (owner,
     // 2026-11-13, #3609) and no CPU or memory headroom, but still counts as
@@ -1390,6 +1438,40 @@ mod tests {
             dedicated_cpu: false,
             systemd_environments_enabled: false,
         }
+    }
+
+    #[test]
+    fn plan_status_allows_active_payg_and_positive_credit_without_paid_sub() {
+        use codewire_server_core::credit_enforcement::CreditEnforcement;
+
+        let make_row =
+            |sub_status: Option<&str>, credit_balance_nano_eur: i64| OrgPlanEnforcementRow {
+                rate_card: "regular".to_owned(),
+                billing_exempt: false,
+                slug: "acme".to_owned(),
+                sub_status: sub_status.map(str::to_owned),
+                plan_display_name: None,
+                max_concurrent_sandboxes: None,
+                max_vcpu: None,
+                max_memory_gib: None,
+                max_disk_gib: None,
+                has_explicit_quota: false,
+                credit_balance_nano_eur,
+            };
+
+        // Active payg passes plan status even at $0 (credit check returns credit_exhausted).
+        assert!(check_plan_status(&make_row(Some("active"), 0), CreditEnforcement::On).is_ok());
+        assert!(evaluate_credit("regular", 0).is_err());
+
+        // Legacy org with no plan row and positive credit spends credit without plan_required.
+        assert!(check_plan_status(&make_row(None, 3_000_000_000), CreditEnforcement::On).is_ok());
+
+        // No plan row and $0 credit still returns plan_required.
+        assert!(check_plan_status(&make_row(None, 0), CreditEnforcement::On).is_err());
+
+        // Canceled or unpaid paid subscription with $0 credit still returns plan_required.
+        assert!(check_plan_status(&make_row(Some("canceled"), 0), CreditEnforcement::On).is_err());
+        assert!(check_plan_status(&make_row(Some("unpaid"), 0), CreditEnforcement::On).is_err());
     }
 
     #[test]

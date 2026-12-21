@@ -307,6 +307,10 @@ message Organization {
   bool artifacts = 13;
   bool rex_hub = 14;
   bool mesh_inbox = 15;
+  // Cached flag from organizations.has_payment_method.
+  bool has_payment_method = 16;
+  // Current compute credit balance from billing_credit_balances.balance_nano_eur.
+  int64 credit_balance_nano_eur = 17;
 }
 
 message ListOrganizationsRequest {}

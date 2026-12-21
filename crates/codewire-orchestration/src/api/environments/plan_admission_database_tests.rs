@@ -434,8 +434,8 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
     .expect("BYOM Host runtime bypasses Cloud plan gating");
     tx.rollback().await.unwrap();
 
-    // Even with $20 prepaid credit (granted through the append-only ledger),
-    // missing plan is still refused with plan_required.
+    // With $20 prepaid credit (granted through the append-only ledger) and no
+    // paid subscription, positive credit is spendable without hitting plan_required (#8386).
     sqlx::query(
         r#"INSERT INTO billing_credit_ledger
                (organization_id, entry_kind, amount_nano_eur, idempotency_key, actor_user_id, reason)
@@ -447,7 +447,7 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
     .await
     .unwrap();
     let mut tx = pool.begin().await.unwrap();
-    let err = admission::check_quota_in(
+    admission::check_quota_in(
         &mut tx,
         org_id,
         req(
@@ -458,9 +458,7 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
         ),
     )
     .await
-    .expect_err("missing plan with $20 credit must still return plan_required");
-    assert_eq!(coded_code(&err), Some("plan_required"));
-    assert_eq!(coded_metadata(&err, "plan_state"), Some("none"));
+    .expect("missing plan with positive credit must spend credit without plan_required");
     tx.rollback().await.unwrap();
     sqlx::query(
         r#"INSERT INTO billing_credit_ledger

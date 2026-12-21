@@ -186,17 +186,22 @@ pub struct AdminOrg {
     pub artifacts: bool,
     pub rex_hub: bool,
     pub mesh_inbox: bool,
+    pub has_payment_method: bool,
+    pub credit_balance_nano_eur: i64,
 }
 
 /// Shared global organization query used by AdminService.
 pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult<Vec<AdminOrg>> {
     let rows = sqlx::query(
-        r#"SELECT id, name, slug, created_at, billing_plan, billing_status, dedicated_cpu,
-                  agent_chat, automations_enabled, gvisor_environments_enabled,
-                  assistant_channels_enabled, artifacts_enabled,
-                  rex_hub_enabled, mesh_inbox_enabled
-           FROM organizations
-           ORDER BY name ASC"#,
+        r#"SELECT o.id, o.name, o.slug, o.created_at, o.billing_plan, o.billing_status,
+                  o.dedicated_cpu, o.agent_chat, o.automations_enabled,
+                  o.gvisor_environments_enabled, o.assistant_channels_enabled,
+                  o.artifacts_enabled, o.rex_hub_enabled, o.mesh_inbox_enabled,
+                  o.has_payment_method,
+                  COALESCE(b.balance_nano_eur, 0)::bigint AS credit_balance_nano_eur
+           FROM organizations o
+           LEFT JOIN billing_credit_balances b ON b.organization_id = o.id
+           ORDER BY o.name ASC"#,
     )
     .fetch_all(&state.pool)
     .await
@@ -228,6 +233,10 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
             artifacts: r.try_get("artifacts_enabled").map_err(AppError::from)?,
             rex_hub: r.try_get("rex_hub_enabled").map_err(AppError::from)?,
             mesh_inbox: r.try_get("mesh_inbox_enabled").map_err(AppError::from)?,
+            has_payment_method: r.try_get("has_payment_method").map_err(AppError::from)?,
+            credit_balance_nano_eur: r
+                .try_get("credit_balance_nano_eur")
+                .map_err(AppError::from)?,
         });
     }
 

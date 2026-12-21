@@ -519,6 +519,8 @@ pub(crate) fn build_organizations_table(
     let sort = match query.sort.trim().to_ascii_lowercase().as_str() {
         "name" => "name",
         "plan" => "plan",
+        "card" => "card",
+        "credit" => "credit",
         "running" => "running",
         "sandboxes" => "sandboxes",
         "last_sandbox" => "last_sandbox",
@@ -574,6 +576,23 @@ pub(crate) fn build_organizations_table(
                 .to_ascii_lowercase()
                 .cmp(&b.billing_plan_label().to_ascii_lowercase())
                 .then_with(|| a.billing_status_label().cmp(b.billing_status_label()))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                }),
+            "card" => a
+                .has_payment_method
+                .cmp(&b.has_payment_method)
+                .then_with(|| a.credit_balance_nano_eur.cmp(&b.credit_balance_nano_eur))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                }),
+            "credit" => a
+                .credit_balance_nano_eur
+                .cmp(&b.credit_balance_nano_eur)
                 .then_with(|| {
                     a.name
                         .to_ascii_lowercase()
@@ -646,6 +665,8 @@ pub(crate) fn build_organizations_table(
         ],
         sort_name: builder.sort_header("name", SortDir::Asc),
         sort_plan: builder.sort_header("plan", SortDir::Asc),
+        sort_card: builder.sort_header("card", SortDir::Desc),
+        sort_credit: builder.sort_header("credit", SortDir::Desc),
         sort_running: builder.sort_header("running", SortDir::Desc),
         sort_sandboxes: builder.sort_header("sandboxes", SortDir::Desc),
         sort_last_sandbox: builder.sort_header("last_sandbox", SortDir::Desc),
@@ -1611,6 +1632,8 @@ mod tests {
             slug: slug.into(),
             billing_plan: plan.into(),
             billing_status: status.into(),
+            has_payment_method: status == "active",
+            credit_balance_nano_eur: running * 3_000_000_000,
             created: "Nov 1, 2026".into(),
             created_timestamp: created_ts,
             url: format!("/admin/organizations/{slug}/"),

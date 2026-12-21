@@ -430,7 +430,6 @@ pub(crate) async fn promote_subscription_default_payment_method(
             Ok(Some(_)) => {
                 crate::cards::sync_org_has_payment_method_best_effort(&state.pool, org_id, true)
                     .await;
-                crate::credit::grant_signup_credit_on_card_best_effort(&state.pool, org_id).await;
                 return;
             }
             Ok(None) => {}
@@ -460,7 +459,6 @@ pub(crate) async fn promote_subscription_default_payment_method(
     {
         Ok(()) => {
             crate::cards::sync_org_has_payment_method_best_effort(&state.pool, org_id, true).await;
-            crate::credit::grant_signup_credit_on_card_best_effort(&state.pool, org_id).await;
             tracing::info!(
                 org_id,
                 customer_id,
@@ -478,26 +476,16 @@ pub(crate) async fn promote_subscription_default_payment_method(
     }
 }
 
-/// Activates the Pay as you go ($0/mo) plan once the organization has a
-/// default saved payment method (or immediately when billing is unconfigured).
-/// Refuses when an existing non-canceled paid Stripe subscription is attached
-/// so callers use `SwitchOrganizationPlan` instead of orphaning it.
+/// Activates the Pay as you go ($0/mo) plan without requiring a payment card
+/// up front (#8386). Refuses when an existing non-canceled paid Stripe
+/// subscription is attached so callers use `SwitchOrganizationPlan` instead of
+/// orphaning it.
 pub async fn activate_payg_plan(
     state: &BillingState,
     user: &AuthUser,
     org_id: &str,
 ) -> AppResult<(String, String)> {
     require_org_billing_admin(&state.pool, user, org_id).await?;
-    if state.stripe.is_configured()
-        && !state
-            .stripe
-            .org_has_payment_method(&state.pool, org_id)
-            .await
-    {
-        return Err(AppError::Precondition(
-            "a saved payment method is required to activate Pay as you go".into(),
-        ));
-    }
 
     run_organization_billing_mutation(&state.pool, org_id, async {
         activate_payg_plan_db(&state.pool, org_id)

@@ -518,6 +518,8 @@ fn deletion_started_message_names_the_organization_when_present() {
             slug: ORG_SLUG.into(),
             billing_plan: "pro".into(),
             billing_status: "active".into(),
+            has_payment_method: true,
+            credit_balance_nano_eur: 20_000_000_000,
             created: "2026-12-06".into(),
             created_timestamp: 1_796_515_200,
             url: format!("/admin/organizations/{ORG_ID}/"),

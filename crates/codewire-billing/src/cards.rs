@@ -377,15 +377,46 @@ pub async fn finish_card_setup(
     })
     .await?;
     set_org_has_payment_method(&state.pool, org_id, true).await?;
-    // Grant the one-time sign-up credit before settlement so a newly eligible
-    // account receives its free compute credit with $0 charged today (#7411).
-    crate::credit::grant_signup_credit_on_card(&state.pool, org_id)
-        .await
-        .map_err(|error| {
-            AppError::InternalMsg(
-                format!("grant sign-up credit after a new card: {error:#}").into(),
-            )
-        })?;
+    // Grant the one-time card-added bonus credit (once per user account AND
+    // deduped by Stripe PaymentMethod.card.fingerprint) before settlement so an
+    // eligible account receives its bonus with $0 charged today (#8386).
+    let card_fingerprint = match intent.payment_method.as_ref() {
+        Some(stripe_types::Expandable::Object(pm)) => pm
+            .card
+            .as_ref()
+            .and_then(|card| card.fingerprint.as_deref())
+            .map(str::trim)
+            .filter(|fp| !fp.is_empty())
+            .map(str::to_owned),
+        _ => match state
+            .stripe
+            .retrieve_payment_method_card_fingerprint(&payment_method)
+            .await
+        {
+            Ok(fp) => fp,
+            Err(error) => {
+                tracing::warn!(
+                    organization_id = org_id,
+                    setup_intent_id,
+                    ?error,
+                    "billing: failed to fetch card fingerprint for card-added bonus credit"
+                );
+                None
+            }
+        },
+    };
+    crate::credit::grant_card_added_credit(
+        &state.pool,
+        org_id,
+        &user.user_id,
+        card_fingerprint.as_deref(),
+    )
+    .await
+    .map_err(|error| {
+        AppError::InternalMsg(
+            format!("grant card-added bonus credit after a new card: {error:#}").into(),
+        )
+    })?;
     let credit = match choices.credit_cents {
         Some(amount_cents) => Some(NewCardCredit {
             amount_cents,

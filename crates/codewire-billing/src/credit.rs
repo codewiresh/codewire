@@ -612,56 +612,140 @@ pub async fn complete_top_up(
 /// organization they created attaches its first payment method (#3381, #7411),
 /// returning the granted amount in nano-units.
 ///
-/// Atomically claims `users.signup_credit_granted_at` on the organization's
-/// creator (`organizations.created_by`) in one statement — row-locking `users`
-/// against concurrent card-setup or multi-org races and surviving card removal
-/// or organization deletion — while leaving eligibility untouched when
-/// `signup_credit_cents` is `0` or when the organization already has a
-/// `signup_credit` ledger entry. `UNIQUE (organization_id, idempotency_key)` on
-/// `billing_credit_ledger` stays as defense-in-depth.
-pub async fn grant_signup_credit_on_card(
+/// Computes the lowercase hex SHA-256 hash of a Stripe
+/// `PaymentMethod.card.fingerprint` for card-bonus deduplication (#8386).
+/// Returns `None` when the fingerprint is blank.
+pub fn card_fingerprint_sha256(fingerprint: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let trimmed = fingerprint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+/// Atomically grants the one-time card-added bonus credit
+/// (`card_added_credit_cents`, default $20) once per user account
+/// (`users.card_credit_granted_at`) AND deduplicated across all accounts by the
+/// SHA-256 hash of Stripe's `PaymentMethod.card.fingerprint`
+/// (`billing_card_credit_fingerprints`, #8386).
+///
+/// Leaves both user eligibility and the fingerprint table untouched when
+/// `card_added_credit_cents` is `0` or when `card_fingerprint` is absent.
+/// `UNIQUE (organization_id, idempotency_key)` on `billing_credit_ledger`
+/// stays as defense-in-depth.
+pub async fn grant_card_added_credit(
     pool: &PgPool,
     organization_id: &str,
+    user_id: &str,
+    card_fingerprint: Option<&str>,
 ) -> anyhow::Result<Option<i64>> {
+    let Some(fingerprint_sha256) = card_fingerprint.and_then(card_fingerprint_sha256) else {
+        tracing::warn!(
+            organization_id,
+            user_id,
+            "billing: skipping card-added bonus credit because card fingerprint is unavailable"
+        );
+        return Ok(None);
+    };
+
     let mut tx = pool.begin().await?;
-    let granted: Option<i64> = sqlx::query_scalar(
-        r#"WITH setting AS (
-               SELECT int_value::int8 * 10000000 AS amount_nano_eur
-                 FROM billing_catalog_settings
-                WHERE setting_key = 'signup_credit_cents'
-                  AND int_value > 0
-           ),
-           org AS (
-               SELECT id, created_by
-                 FROM organizations
-                WHERE id = $1
-                  AND NOT EXISTS (
-                      SELECT 1
-                        FROM billing_credit_ledger
-                       WHERE organization_id = $1
-                         AND idempotency_key = 'signup_credit'
-                  )
-           ),
-           claimed AS (
-               UPDATE users
-                  SET signup_credit_granted_at = NOW()
-                WHERE id = (SELECT created_by FROM org)
-                  AND signup_credit_granted_at IS NULL
-                  AND EXISTS (SELECT 1 FROM setting)
-               RETURNING id
-           ),
-           inserted AS (
-               INSERT INTO billing_credit_ledger
-                   (organization_id, entry_kind, amount_nano_eur, idempotency_key, reason)
-               SELECT $1, 'grant', s.amount_nano_eur, 'signup_credit', 'Sign-up credit'
-                 FROM setting s
-                 JOIN claimed ON TRUE
-               ON CONFLICT (organization_id, idempotency_key) DO NOTHING
-               RETURNING amount_nano_eur
-           )
-           SELECT amount_nano_eur FROM inserted"#,
+    let amount_nano_eur: Option<i64> = sqlx::query_scalar(
+        r#"SELECT int_value::int8 * 10000000
+             FROM billing_catalog_settings
+            WHERE setting_key = 'card_added_credit_cents'
+              AND int_value > 0"#,
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(amount_nano_eur) = amount_nano_eur else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+
+    let org_already_granted: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS(
+               SELECT 1
+                 FROM billing_credit_ledger
+                WHERE organization_id = $1
+                  AND idempotency_key = 'card_added_credit'
+           )"#,
     )
     .bind(organization_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if org_already_granted {
+        tx.commit().await?;
+        return Ok(None);
+    }
+
+    let user_already_granted: Option<bool> = sqlx::query_scalar(
+        r#"SELECT card_credit_granted_at IS NOT NULL
+             FROM users
+            WHERE id = $1
+              FOR UPDATE"#,
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if user_already_granted != Some(false) {
+        tx.commit().await?;
+        return Ok(None);
+    }
+
+    let claimed_fingerprint: Option<String> = sqlx::query_scalar(
+        r#"INSERT INTO billing_card_credit_fingerprints
+               (fingerprint_sha256, user_id, organization_id)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (fingerprint_sha256) DO NOTHING
+           RETURNING fingerprint_sha256"#,
+    )
+    .bind(&fingerprint_sha256)
+    .bind(user_id)
+    .bind(organization_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if claimed_fingerprint.is_none() {
+        tx.commit().await?;
+        tracing::info!(
+            organization_id,
+            user_id,
+            "billing: skipping card-added bonus credit because this card already claimed a bonus"
+        );
+        return Ok(None);
+    }
+
+    let claimed_user: Option<String> = sqlx::query_scalar(
+        r#"UPDATE users
+              SET card_credit_granted_at = NOW()
+            WHERE id = $1
+              AND card_credit_granted_at IS NULL
+           RETURNING id"#,
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if claimed_user.is_none() {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+
+    let granted: Option<i64> = sqlx::query_scalar(
+        r#"INSERT INTO billing_credit_ledger
+               (organization_id, entry_kind, amount_nano_eur, idempotency_key, reason)
+           VALUES ($1, 'grant', $2, 'card_added_credit', 'Card added bonus credit')
+           ON CONFLICT (organization_id, idempotency_key) DO NOTHING
+           RETURNING amount_nano_eur"#,
+    )
+    .bind(organization_id)
+    .bind(amount_nano_eur)
     .fetch_optional(&mut *tx)
     .await?;
     if granted.is_some() {
@@ -671,24 +755,12 @@ pub async fn grant_signup_credit_on_card(
     if let Some(amount_nano_eur) = granted {
         tracing::info!(
             organization_id,
+            user_id,
             amount_nano_eur,
-            "billing: granted sign-up compute credit on first payment card"
+            "billing: granted card-added bonus compute credit"
         );
     }
     Ok(granted)
-}
-
-/// Best-effort variant of [`grant_signup_credit_on_card`] for subscription
-/// payment-method backfill paths where a transient DB error must not fail an
-/// already-synced subscription.
-pub(crate) async fn grant_signup_credit_on_card_best_effort(pool: &PgPool, organization_id: &str) {
-    if let Err(error) = grant_signup_credit_on_card(pool, organization_id).await {
-        tracing::warn!(
-            organization_id,
-            %error,
-            "billing: failed to grant sign-up compute credit on payment card"
-        );
-    }
 }
 
 /// Records a declined top-up and, when the organization has no credit, that

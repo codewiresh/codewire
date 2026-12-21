@@ -70,6 +70,8 @@
                 <tr>
                   <th scope="col" data-sort-col="name" data-sort-initial="asc" aria-sort="none"><a class="cw-sort-link" href="admin-organizations.html?sort=name&dir=asc"><span>Organization</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
                   <th scope="col" data-sort-col="plan" data-sort-initial="asc" aria-sort="none"><a class="cw-sort-link" href="admin-organizations.html?sort=plan&dir=asc"><span>Plan &amp; billing</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
+                  <th scope="col" data-sort-col="card" data-sort-type="number" data-sort-initial="desc" aria-sort="none"><a class="cw-sort-link" href="admin-organizations.html?sort=card&dir=desc"><span>Card on file</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
+                  <th scope="col" class="cw-table-num" data-sort-col="credit" data-sort-type="number" data-sort-initial="desc" aria-sort="none"><a class="cw-sort-link cw-sort-link--end" href="admin-organizations.html?sort=credit&dir=desc"><span>Credit</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
                   <th scope="col" class="cw-table-num" data-sort-col="running" data-sort-type="number" data-sort-initial="desc" aria-sort="none"><a class="cw-sort-link cw-sort-link--end" href="admin-organizations.html?sort=running&dir=desc"><span>Running</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
                   <th scope="col" class="cw-table-num" data-sort-col="sandboxes" data-sort-type="number" data-sort-initial="desc" aria-sort="none"><a class="cw-sort-link cw-sort-link--end" href="admin-organizations.html?sort=sandboxes&dir=desc"><span>Sandboxes</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
                   <th scope="col" data-sort-col="last_sandbox" data-sort-type="number" data-sort-initial="desc" aria-sort="none"><a class="cw-sort-link" href="admin-organizations.html?sort=last_sandbox&dir=desc"><span>Last Sandbox</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></a></th>
@@ -78,72 +80,88 @@
                 </tr>
               </thead>
               <tbody data-admin-rows>
-                <tr data-search="New Arrivals new-arrivals no plan none" data-filters="" data-sort-name="New Arrivals" data-sort-plan="No plan" data-sort-running="0" data-sort-sandboxes="0" data-sort-last_sandbox="0" data-sort-created="1795420500">
+                <tr data-search="New Arrivals new-arrivals pay-as-you-go active" data-filters="active" data-sort-name="New Arrivals" data-sort-plan="Pay-as-you-go" data-sort-card="0" data-sort-credit="3000000000" data-sort-running="0" data-sort-sandboxes="0" data-sort-last_sandbox="0" data-sort-created="1795420500">
                   <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_new">New Arrivals</a></div><span class="cw-admin-org-slug">new-arrivals</span></div></td>
-                  <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">No plan</span><span class="cw-muted">None</span></div></td>
+                  <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Pay-as-you-go</span><span class="cw-status cw-status--quiet" data-tone="success">Active</span></div></td>
+                  <td><span class="cw-muted">No</span></td>
+                  <td class="cw-table-num">$3.00</td>
                   <td class="cw-table-num"><span class="cw-muted">0</span></td>
                   <td class="cw-table-num">0<span class="cw-admin-sandbox-sub">0 stopped</span></td>
                   <td class="cw-table-date"><span class="cw-muted">Never</span></td>
                   <td class="cw-table-date">Nov 23, 2026</td>
                   <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
                 </tr>
-                <tr data-search="Northwind Compute northwind-compute ultra active confidential" data-filters="active running confidential" data-sort-name="Northwind Compute" data-sort-plan="Ultra" data-sort-running="5" data-sort-sandboxes="31" data-sort-last_sandbox="1795419000" data-sort-created="1793880000">
+                <tr data-search="Northwind Compute northwind-compute ultra active confidential" data-filters="active running confidential" data-sort-name="Northwind Compute" data-sort-plan="Ultra" data-sort-card="1" data-sort-credit="23000000000" data-sort-running="5" data-sort-sandboxes="31" data-sort-last_sandbox="1795419000" data-sort-created="1793880000">
                   <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_northwind">Northwind Compute</a><span class="cw-badge" data-tone="success">Confidential</span></div><span class="cw-admin-org-slug">northwind-compute</span></div></td>
                   <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Ultra</span><span class="cw-status cw-status--quiet" data-tone="success">Active</span></div></td>
+                  <td><span class="cw-status cw-status--quiet" data-tone="success">Yes</span></td>
+                  <td class="cw-table-num">$23.00</td>
                   <td class="cw-table-num"><span class="cw-admin-running-active">5</span></td>
                   <td class="cw-table-num">31<span class="cw-admin-sandbox-sub">6 stopped · 1 failed</span></td>
                   <td class="cw-table-date">Nov 23, 2026, 07:30 UTC</td>
                   <td class="cw-table-date">Nov 5, 2026</td>
                   <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
                 </tr>
-                <tr data-search="Shortest Paths shortest-paths payg past due" data-filters="" data-sort-name="Shortest Paths" data-sort-plan="Pay-as-you-go" data-sort-running="0" data-sort-sandboxes="4" data-sort-last_sandbox="1791187200" data-sort-created="1790784300">
+                <tr data-search="Shortest Paths shortest-paths payg past due" data-filters="" data-sort-name="Shortest Paths" data-sort-plan="Pay-as-you-go" data-sort-card="1" data-sort-credit="0" data-sort-running="0" data-sort-sandboxes="4" data-sort-last_sandbox="1791187200" data-sort-created="1790784300">
                   <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_edsger">Shortest Paths</a></div><span class="cw-admin-org-slug">shortest-paths</span></div></td>
                   <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Pay-as-you-go</span><span class="cw-status cw-status--quiet" data-tone="warning">Past due</span></div></td>
+                  <td><span class="cw-status cw-status--quiet" data-tone="success">Yes</span></td>
+                  <td class="cw-table-num"><span class="cw-muted">$0.00</span></td>
                   <td class="cw-table-num"><span class="cw-muted">0</span></td>
                   <td class="cw-table-num">4<span class="cw-admin-sandbox-sub">0 stopped · 1 failed</span></td>
                   <td class="cw-table-date">Oct 5, 2026, 08:00 UTC</td>
                   <td class="cw-table-date">Sep 30, 2026</td>
                   <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
                 </tr>
-                <tr data-search="Bletchley Labs bletchley-labs max active running" data-filters="active running" data-sort-name="Bletchley Labs" data-sort-plan="Max" data-sort-running="3" data-sort-sandboxes="24" data-sort-last_sandbox="1795380000" data-sort-created="1786790400">
+                <tr data-search="Bletchley Labs bletchley-labs max active running" data-filters="active running" data-sort-name="Bletchley Labs" data-sort-plan="Max" data-sort-card="1" data-sort-credit="15400000000" data-sort-running="3" data-sort-sandboxes="24" data-sort-last_sandbox="1795380000" data-sort-created="1786790400">
                   <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_bletchley">Bletchley Labs</a></div><span class="cw-admin-org-slug">bletchley-labs</span></div></td>
                   <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Max</span><span class="cw-status cw-status--quiet" data-tone="success">Active</span></div></td>
+                  <td><span class="cw-status cw-status--quiet" data-tone="success">Yes</span></td>
+                  <td class="cw-table-num">$15.40</td>
                   <td class="cw-table-num"><span class="cw-admin-running-active">3</span></td>
                   <td class="cw-table-num">24<span class="cw-admin-sandbox-sub">5 stopped</span></td>
                   <td class="cw-table-date">Nov 22, 2026, 20:40 UTC</td>
                   <td class="cw-table-date">Aug 15, 2026</td>
                   <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
                 </tr>
-                <tr data-search="Kernel Forge kernel-forge pro trialing confidential" data-filters="active running confidential" data-sort-name="Kernel Forge" data-sort-plan="Pro" data-sort-running="2" data-sort-sandboxes="19" data-sort-last_sandbox="1795360000" data-sort-created="1782864000">
+                <tr data-search="Kernel Forge kernel-forge pro trialing confidential" data-filters="active running confidential" data-sort-name="Kernel Forge" data-sort-plan="Pro" data-sort-card="1" data-sort-credit="20000000000" data-sort-running="2" data-sort-sandboxes="19" data-sort-last_sandbox="1795360000" data-sort-created="1782864000">
                   <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_kernel">Kernel Forge</a><span class="cw-badge" data-tone="success">Confidential</span></div><span class="cw-admin-org-slug">kernel-forge</span></div></td>
                   <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Pro</span><span class="cw-status cw-status--quiet" data-tone="success">Trialing</span></div></td>
+                  <td><span class="cw-status cw-status--quiet" data-tone="success">Yes</span></td>
+                  <td class="cw-table-num">$20.00</td>
                   <td class="cw-table-num"><span class="cw-admin-running-active">2</span></td>
                   <td class="cw-table-num">19<span class="cw-admin-sandbox-sub">4 stopped</span></td>
                   <td class="cw-table-date">Nov 22, 2026, 15:06 UTC</td>
                   <td class="cw-table-date">Jul 1, 2026</td>
                   <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
                 </tr>
-                <tr data-search="Compiler Works compiler-works unlimited active" data-filters="active running" data-sort-name="Compiler Works" data-sort-plan="Unlimited" data-sort-running="3" data-sort-sandboxes="17" data-sort-last_sandbox="1795372800" data-sort-created="1779201000">
+                <tr data-search="Compiler Works compiler-works unlimited active" data-filters="active running" data-sort-name="Compiler Works" data-sort-plan="Unlimited" data-sort-card="0" data-sort-credit="0" data-sort-running="3" data-sort-sandboxes="17" data-sort-last_sandbox="1795372800" data-sort-created="1779201000">
                   <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_grace">Compiler Works</a></div><span class="cw-admin-org-slug">compiler-works</span></div></td>
                   <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Unlimited</span><span class="cw-status cw-status--quiet" data-tone="success">Active</span></div></td>
+                  <td><span class="cw-muted">No</span></td>
+                  <td class="cw-table-num"><span class="cw-muted">$0.00</span></td>
                   <td class="cw-table-num"><span class="cw-admin-running-active">3</span></td>
                   <td class="cw-table-num">17<span class="cw-admin-sandbox-sub">2 stopped</span></td>
                   <td class="cw-table-date">Nov 22, 2026, 18:40 UTC</td>
                   <td class="cw-table-date">May 19, 2026</td>
                   <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
                 </tr>
-                <tr data-search="Analytical Engines analytical-engines standard active confidential" data-filters="active running confidential" data-sort-name="Analytical Engines" data-sort-plan="Standard" data-sort-running="6" data-sort-sandboxes="42" data-sort-last_sandbox="1795425120" data-sort-created="1772618400">
+                <tr data-search="Analytical Engines analytical-engines standard active confidential" data-filters="active running confidential" data-sort-name="Analytical Engines" data-sort-plan="Standard" data-sort-card="1" data-sort-credit="42500000000" data-sort-running="6" data-sort-sandboxes="42" data-sort-last_sandbox="1795425120" data-sort-created="1772618400">
                   <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_ada">Analytical Engines</a><span class="cw-badge" data-tone="success">Confidential</span></div><span class="cw-admin-org-slug">analytical-engines</span></div></td>
                   <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Standard</span><span class="cw-status cw-status--quiet" data-tone="success">Active</span></div></td>
+                  <td><span class="cw-status cw-status--quiet" data-tone="success">Yes</span></td>
+                  <td class="cw-table-num">$42.50</td>
                   <td class="cw-table-num"><span class="cw-admin-running-active">6</span></td>
                   <td class="cw-table-num">42<span class="cw-admin-sandbox-sub">9 stopped · 2 failed</span></td>
                   <td class="cw-table-date">Nov 23, 2026, 09:12 UTC</td>
                   <td class="cw-table-date">Mar 4, 2026</td>
                   <td class="cw-table-chevron" aria-hidden="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg></td>
                 </tr>
-                <tr data-search="Lambda Archive lambda-archive pro canceled" data-filters="" data-sort-name="Lambda Archive" data-sort-plan="Pro" data-sort-running="0" data-sort-sandboxes="11" data-sort-last_sandbox="1770000000" data-sort-created="1768435200">
+                <tr data-search="Lambda Archive lambda-archive pro canceled" data-filters="" data-sort-name="Lambda Archive" data-sort-plan="Pro" data-sort-card="0" data-sort-credit="0" data-sort-running="0" data-sort-sandboxes="11" data-sort-last_sandbox="1770000000" data-sort-created="1768435200">
                   <td><div class="cw-admin-org-cell"><div class="cw-admin-org-title"><a class="cw-row-link" href="#org_lambda">Lambda Archive</a></div><span class="cw-admin-org-slug">lambda-archive</span></div></td>
                   <td><div class="cw-admin-plan-cell"><span class="cw-admin-plan-name">Pro</span><span class="cw-status cw-status--quiet" data-tone="danger">Canceled</span></div></td>
+                  <td><span class="cw-muted">No</span></td>
+                  <td class="cw-table-num"><span class="cw-muted">$0.00</span></td>
                   <td class="cw-table-num"><span class="cw-muted">0</span></td>
                   <td class="cw-table-num">11<span class="cw-admin-sandbox-sub">1 stopped · 1 failed</span></td>
                   <td class="cw-table-date">Feb 2, 2026, 02:40 UTC</td>

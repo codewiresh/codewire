@@ -217,6 +217,8 @@ pub(crate) struct AdminOrganizationRow {
     pub(crate) slug: String,
     pub(crate) billing_plan: String,
     pub(crate) billing_status: String,
+    pub(crate) has_payment_method: bool,
+    pub(crate) credit_balance_nano_eur: i64,
     pub(crate) created: String,
     pub(crate) created_timestamp: i64,
     pub(crate) url: String,
@@ -275,6 +277,10 @@ impl AdminOrganizationRow {
             self.billing_status.trim().to_ascii_lowercase().as_str(),
             "active" | "trialing"
         )
+    }
+
+    pub(crate) fn credit_display(&self) -> String {
+        euro_text(self.credit_balance_nano_eur)
     }
 
     pub(crate) fn running_sandboxes(&self) -> i64 {
@@ -952,6 +958,8 @@ pub(crate) async fn organizations(
                 slug: organization.slug,
                 billing_plan: organization.billing_plan,
                 billing_status: organization.billing_status,
+                has_payment_method: organization.has_payment_method,
+                credit_balance_nano_eur: organization.credit_balance_nano_eur,
                 created: timestamp_text(created_seconds),
                 created_timestamp: created_seconds.unwrap_or(0),
             }

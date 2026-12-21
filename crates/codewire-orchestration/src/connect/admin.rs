@@ -1053,6 +1053,8 @@ fn proto_organization(value: AdminOrg) -> AppResult<ProtoOrganization> {
         artifacts: value.artifacts,
         rex_hub: value.rex_hub,
         mesh_inbox: value.mesh_inbox,
+        has_payment_method: value.has_payment_method,
+        credit_balance_nano_eur: value.credit_balance_nano_eur,
         ..Default::default()
     })
 }

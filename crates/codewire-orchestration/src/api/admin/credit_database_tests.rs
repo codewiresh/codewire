@@ -454,3 +454,83 @@ async fn db_the_month_figures_sum_every_organization_s_draw_and_sessions() -> Re
     .await;
     db.finish(result).await
 }
+
+/// Admin credit grant activates `payg (active)` on an org without an active
+/// paid subscription, and `list_admin_organizations_core` exposes both
+/// `has_payment_method` and `credit_balance_nano_eur` (#8386).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_admin_credit_grant_activates_payg_and_admin_orgs_list_returns_card_and_credit()
+-> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        db.user(ADMIN).await?;
+        db.organization(ORGANIZATION).await?;
+        let pool = &db.pool;
+
+        // Seed an org with no plan and no card.
+        sqlx::query(
+            "UPDATE organizations SET billing_plan = 'none', billing_status = 'none', \
+             has_payment_method = false WHERE id = $1",
+        )
+        .bind(ORGANIZATION)
+        .execute(pool)
+        .await?;
+
+        let adjusted = adjust_organization_credit_core(
+            pool,
+            ADMIN,
+            ORGANIZATION,
+            25 * EURO,
+            "owner grant",
+            "grant-payg-8386",
+            None,
+        )
+        .await
+        .map_err(app_error)?;
+        ensure!(adjusted.applied && adjusted.balance_nano_eur == 25 * EURO);
+
+        let org_billing: (String, String) =
+            sqlx::query_as("SELECT billing_plan, billing_status FROM organizations WHERE id = $1")
+                .bind(ORGANIZATION)
+                .fetch_one(pool)
+                .await?;
+        ensure!(org_billing == ("payg".to_owned(), "active".to_owned()));
+
+        let sub_billing: (String, String) =
+            sqlx::query_as("SELECT plan, status FROM org_subscriptions WHERE org_id = $1")
+                .bind(ORGANIZATION)
+                .fetch_one(pool)
+                .await?;
+        ensure!(sub_billing == ("payg".to_owned(), "active".to_owned()));
+
+        // Verify list_admin_organizations_core exposes has_payment_method + credit_balance_nano_eur.
+        let state = crate::api::test_state::offline(pool.clone()).await;
+        let orgs = crate::api::admin::list_admin_organizations_core(&state)
+            .await
+            .map_err(app_error)?;
+        let listed = orgs
+            .iter()
+            .find(|o| o.id == ORGANIZATION)
+            .expect("listed org");
+        ensure!(!listed.has_payment_method);
+        ensure!(listed.credit_balance_nano_eur == 25 * EURO);
+
+        sqlx::query("UPDATE organizations SET has_payment_method = true WHERE id = $1")
+            .bind(ORGANIZATION)
+            .execute(pool)
+            .await?;
+        let orgs_after = crate::api::admin::list_admin_organizations_core(&state)
+            .await
+            .map_err(app_error)?;
+        let listed_after = orgs_after
+            .iter()
+            .find(|o| o.id == ORGANIZATION)
+            .expect("listed org");
+        ensure!(listed_after.has_payment_method);
+        ensure!(listed_after.credit_balance_nano_eur == 25 * EURO);
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

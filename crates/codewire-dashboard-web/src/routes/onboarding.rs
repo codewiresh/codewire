@@ -880,9 +880,8 @@ pub(super) async fn plan_page(
     } else {
         ""
     };
-    let signup_credit = if !org_only && !facts.has_payment_method && facts.credit_balance.is_none()
-    {
-        let amount = billing_connect::signup_credit_nano_eur(&state).await;
+    let signup_credit = if !org_only && !facts.has_payment_method {
+        let amount = billing_connect::card_added_credit_nano_eur(&state).await;
         billing_connect::signup_credit_text(amount)
     } else {
         None

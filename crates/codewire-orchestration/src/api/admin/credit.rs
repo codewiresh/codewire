@@ -318,6 +318,72 @@ pub(crate) async fn adjust_organization_credit_core(
     .is_some();
     let balance_nano_eur = balance(&mut *transaction, organization_id).await?;
     if applied {
+        if balance_nano_eur > 0 {
+            // Clear any prior credit exhaustion flag and ensure an organization
+            // without an active paid subscription is on active payg so granted
+            // credit is immediately spendable without hitting plan_required (#8386).
+            sqlx::query(
+                "UPDATE organizations SET credit_exhausted_at = NULL \
+                 WHERE id = $1 AND credit_exhausted_at IS NOT NULL",
+            )
+            .bind(organization_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(failure("clear credit exhaustion state"))?;
+
+            let existing_sub: Option<(String, String, Option<String>)> = sqlx::query_as(
+                r#"SELECT plan, status, stripe_subscription_id
+                   FROM org_subscriptions
+                   WHERE org_id = $1
+                   FOR UPDATE"#,
+            )
+            .bind(organization_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(failure("read organization subscription"))?;
+
+            let has_non_canceled_paid_sub =
+                existing_sub
+                    .as_ref()
+                    .is_some_and(|(_, status, stripe_sub_id)| {
+                        stripe_sub_id.as_deref().is_some_and(|id| !id.is_empty())
+                            && !matches!(status.as_str(), "canceled" | "incomplete_expired")
+                    });
+            let already_active_plan = existing_sub.as_ref().is_some_and(|(plan, status, _)| {
+                !matches!(plan.as_str(), "" | "none")
+                    && matches!(status.as_str(), "active" | "trialing" | "past_due")
+            });
+            if !has_non_canceled_paid_sub && !already_active_plan {
+                sqlx::query(
+                    r#"INSERT INTO org_subscriptions (
+                           org_id, plan, status, stripe_subscription_id,
+                           cancel_at_period_end, updated_at
+                       )
+                       VALUES ($1, 'payg', 'active', NULL, false, NOW())
+                       ON CONFLICT (org_id) DO UPDATE SET
+                           plan = 'payg',
+                           status = 'active',
+                           stripe_subscription_id = NULL,
+                           cancel_at_period_end = false,
+                           current_period_start = NULL,
+                           current_period_end = NULL,
+                           updated_at = NOW()"#,
+                )
+                .bind(organization_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(failure("activate payg for credited organization"))?;
+                sqlx::query(
+                    r#"UPDATE organizations
+                       SET billing_plan = 'payg', billing_status = 'active', updated_at = NOW()
+                       WHERE id = $1"#,
+                )
+                .bind(organization_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(failure("sync payg billing plan"))?;
+            }
+        }
         audit(
             &mut transaction,
             "admin.organization.credit_adjustment",

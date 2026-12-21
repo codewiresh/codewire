@@ -37,6 +37,8 @@ pub(crate) struct AdminOrganizationsTableView {
     pub(crate) filters: Vec<FilterTabView>,
     pub(crate) sort_name: SortHeaderView,
     pub(crate) sort_plan: SortHeaderView,
+    pub(crate) sort_card: SortHeaderView,
+    pub(crate) sort_credit: SortHeaderView,
     pub(crate) sort_running: SortHeaderView,
     pub(crate) sort_sandboxes: SortHeaderView,
     pub(crate) sort_last_sandbox: SortHeaderView,

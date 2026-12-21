@@ -37,20 +37,20 @@ const ADD_CREDIT_TIMEOUT: Duration = Duration::from_secs(40);
 const SIGNUP_CREDIT_TTL: Duration = Duration::from_secs(60);
 const SIGNUP_CREDIT_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// The sign-up credit the pricing page last read, and when.
+/// The sign-up and card-added bonus credits the pricing/onboarding pages last
+/// read, and when.
 #[derive(Default)]
-pub(crate) struct SignupCreditCache(tokio::sync::Mutex<Option<(std::time::Instant, i64)>>);
+pub(crate) struct SignupCreditCache(tokio::sync::Mutex<Option<(std::time::Instant, i64, i64)>>);
 
-/// The credit a new organization is granted now, in nano-euros, for the
-/// signed-out pricing page. Read through billing's one public method and kept
-/// for a minute. When billing doesn't answer it is 0, so the page promises
-/// nothing.
-pub(crate) async fn signup_credit_nano_eur(state: &AppState) -> i64 {
+/// The `(signup_credit_nano_eur, card_added_credit_nano_eur)` settings read
+/// through billing's public method and cached for a minute. When billing
+/// doesn't answer both are 0, so the page promises nothing.
+pub(crate) async fn signup_credits_nano_eur(state: &AppState) -> (i64, i64) {
     let mut cached = state.signup_credit.0.lock().await;
-    if let Some((read_at, amount)) = *cached
+    if let Some((read_at, signup, card_added)) = *cached
         && read_at.elapsed() < SIGNUP_CREDIT_TTL
     {
-        return amount;
+        return (signup, card_added);
     }
     let client = BillingServiceClient::new(
         BrowserTransport {
@@ -60,15 +60,31 @@ pub(crate) async fn signup_credit_nano_eur(state: &AppState) -> i64 {
         },
         ClientConfig::new(state.billing_origin.clone()).with_default_timeout(SIGNUP_CREDIT_TIMEOUT),
     );
-    let amount = match client
+    let (signup, card_added) = match client
         .get_signup_credit(GetSignupCreditRequest::default())
         .await
     {
-        Ok(response) => response.into_owned().amount_nano_eur.max(0),
-        Err(_) => 0,
+        Ok(response) => {
+            let owned = response.into_owned();
+            (
+                owned.amount_nano_eur.max(0),
+                owned.card_added_credit_nano_eur.max(0),
+            )
+        }
+        Err(_) => (0, 0),
     };
-    *cached = Some((std::time::Instant::now(), amount));
-    amount
+    *cached = Some((std::time::Instant::now(), signup, card_added));
+    (signup, card_added)
+}
+
+/// The credit a new organization is granted at sign-up, in nano-euros.
+pub(crate) async fn signup_credit_nano_eur(state: &AppState) -> i64 {
+    signup_credits_nano_eur(state).await.0
+}
+
+/// The bonus credit granted when adding a card, in nano-euros.
+pub(crate) async fn card_added_credit_nano_eur(state: &AppState) -> i64 {
+    signup_credits_nano_eur(state).await.1
 }
 
 /// The sign-up credit as the pricing page says it: whole euros without
@@ -1325,8 +1341,8 @@ pub(crate) async fn create_plan_gate(
     };
     let gate_state = overview_plan_gate_state(&overview)?;
     let credit_balance = signup_credit_text(overview.credit_balance_nano_eur);
-    let signup_credit = if !overview.has_payment_method && overview.credit_balance_nano_eur <= 0 {
-        let amount = signup_credit_nano_eur(state).await;
+    let signup_credit = if !overview.has_payment_method {
+        let amount = card_added_credit_nano_eur(state).await;
         signup_credit_text(amount)
     } else {
         None

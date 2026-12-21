@@ -51,18 +51,44 @@ async fn credit(pool: &PgPool, id: &str) -> (i64, Vec<(String, i64, String)>) {
 
 #[tokio::test]
 #[ignore = "requires disposable TEST_DATABASE_URL; run by the database capability gate"]
-async fn db_bare_organization_creation_grants_no_signup_credit_without_a_card() {
+async fn db_organization_creation_defaults_to_active_payg_and_grants_signup_credit_once_per_user() {
     let fixture = LeaseFixture::seed("synthetic-signup-credit").await;
     let pool = &fixture.pool;
-    set_signup_credit(pool, 2_000).await;
+    set_signup_credit(pool, 300).await;
 
-    let slug = format!("nocard-{}", &fixture.id[6..18]);
-    let org = create_organization(pool, &fixture.id, "Bare Signup Org", &slug)
+    let slug = format!("payg-{}", &fixture.id[6..18]);
+    let org = create_organization(pool, &fixture.id, "PAYG Signup Org", &slug)
         .await
         .unwrap();
 
-    // Bare signup without a payment card receives $0 and leaves user eligibility unclaimed.
-    assert_eq!(credit(pool, &org.id).await, (0, Vec::new()));
+    // New organizations default to payg (active) in both organizations and org_subscriptions.
+    let org_billing: (String, String) =
+        sqlx::query_as("SELECT billing_plan, billing_status FROM organizations WHERE id = $1")
+            .bind(&org.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(org_billing, ("payg".to_owned(), "active".to_owned()));
+    let sub_billing: (String, String) =
+        sqlx::query_as("SELECT plan, status FROM org_subscriptions WHERE org_id = $1")
+            .bind(&org.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(sub_billing, ("payg".to_owned(), "active".to_owned()));
+
+    // First organization for this user receives the $3 (300 cents) sign-up credit.
+    assert_eq!(
+        credit(pool, &org.id).await,
+        (
+            3_000_000_000,
+            vec![(
+                "grant".to_owned(),
+                3_000_000_000,
+                "signup_credit".to_owned()
+            )]
+        )
+    );
     let granted_at_set: bool =
         sqlx::query_scalar("SELECT signup_credit_granted_at IS NOT NULL FROM users WHERE id = $1")
             .bind(&fixture.id)
@@ -70,12 +96,20 @@ async fn db_bare_organization_creation_grants_no_signup_credit_without_a_card() 
             .await
             .unwrap();
     assert!(
-        !granted_at_set,
-        "bare organization creation must not claim users.signup_credit_granted_at"
+        granted_at_set,
+        "first organization creation must claim users.signup_credit_granted_at"
     );
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    // Second organization for the same user also defaults to active payg, with $0 credit.
+    let second_slug = format!("payg2-{}", &fixture.id[6..18]);
+    let second_org = create_organization(pool, &fixture.id, "Second Org", &second_slug)
+        .await
+        .unwrap();
+    assert_eq!(credit(pool, &second_org.id).await, (0, Vec::new()));
+
+    sqlx::query("DELETE FROM organizations WHERE id IN ($1, $2)")
         .bind(&org.id)
+        .bind(&second_org.id)
         .execute(pool)
         .await
         .unwrap();
@@ -125,7 +159,17 @@ async fn db_an_api_key_cannot_create_an_organization_and_a_sign_in_can() {
         "new organizations default agent_chat to true"
     );
     assert!(slug_exists(&fixture.pool, &signed_in).await);
-    assert_eq!(credit(&fixture.pool, &created.id).await, (0, Vec::new()));
+    assert_eq!(
+        credit(&fixture.pool, &created.id).await,
+        (
+            3_000_000_000,
+            vec![(
+                "grant".to_owned(),
+                3_000_000_000,
+                "signup_credit".to_owned()
+            )]
+        )
+    );
 
     sqlx::query("DELETE FROM organizations WHERE id = $1")
         .bind(&created.id)

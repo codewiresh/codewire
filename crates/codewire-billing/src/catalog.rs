@@ -58,10 +58,22 @@ pub struct CatalogResponse {
 
 /// Shared catalog read used by BillingCatalogService.
 /// The credit a new organization is granted now, in nano-euros: the
-/// `signup_credit_cents` setting a platform admin sets (#3381). 0 is none.
+/// `signup_credit_cents` setting a platform admin sets (#3381, #8386). 0 is none.
 pub async fn signup_credit_nano_eur(pool: &PgPool) -> AppResult<i64> {
     let cents: Option<i32> = sqlx::query_scalar(
         "SELECT int_value FROM billing_catalog_settings WHERE setting_key = 'signup_credit_cents'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(i64::from(cents.unwrap_or(0).max(0)) * 10_000_000)
+}
+
+/// The bonus credit granted once per user account and unique card when a
+/// payment card is added, in nano-euros: the `card_added_credit_cents` setting
+/// (#8386). 0 is none.
+pub async fn card_added_credit_nano_eur(pool: &PgPool) -> AppResult<i64> {
+    let cents: Option<i32> = sqlx::query_scalar(
+        "SELECT int_value FROM billing_catalog_settings WHERE setting_key = 'card_added_credit_cents'",
     )
     .fetch_optional(pool)
     .await?;

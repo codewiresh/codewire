@@ -318,11 +318,15 @@ pub async fn set_price_archived_core(
     Ok(())
 }
 
-/// The sign-up credit setting: euro cents a new organization is granted once
-/// at creation. 0 is off.
+/// The sign-up credit setting: USD cents a new organization is granted once
+/// per user account at creation. 0 is off.
 pub const SIGNUP_CREDIT_SETTING: &str = "signup_credit_cents";
 
-/// The largest sign-up credit: EUR 1,000, the largest automatic top-up.
+/// The card-added bonus credit setting: USD cents granted once per user
+/// account and unique physical card when adding a card. 0 is off.
+pub const CARD_ADDED_CREDIT_SETTING: &str = "card_added_credit_cents";
+
+/// The largest sign-up or card-added credit: $1,000, the largest automatic top-up.
 pub const MAX_SIGNUP_CREDIT_CENTS: i32 = 100_000;
 
 /// Shared catalog-setting update operation used by BillingCatalogService.
@@ -334,10 +338,13 @@ pub async fn update_setting_core(
     setting_key: &str,
     int_value: i32,
 ) -> AppResult<()> {
-    if setting_key == SIGNUP_CREDIT_SETTING && !(0..=MAX_SIGNUP_CREDIT_CENTS).contains(&int_value) {
+    if matches!(
+        setting_key,
+        SIGNUP_CREDIT_SETTING | CARD_ADDED_CREDIT_SETTING
+    ) && !(0..=MAX_SIGNUP_CREDIT_CENTS).contains(&int_value)
+    {
         return Err(AppError::BadRequest(
-            format!("{SIGNUP_CREDIT_SETTING} must be between 0 and {MAX_SIGNUP_CREDIT_CENTS}")
-                .into(),
+            format!("{setting_key} must be between 0 and {MAX_SIGNUP_CREDIT_CENTS}").into(),
         ));
     }
     let failed = |_| AppError::InternalMsg("failed to update billing catalog setting".into());

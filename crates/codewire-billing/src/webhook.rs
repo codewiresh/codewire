@@ -475,7 +475,6 @@ async fn handle_checkout_completed(
                     Ok(()) => {
                         crate::cards::sync_org_has_payment_method_best_effort(pool, &org_id, true)
                             .await;
-                        crate::credit::grant_signup_credit_on_card(pool, &org_id).await?;
                         tracing::info!(
                             customer_id,
                             "billing: payment method added via setup checkout"
@@ -805,7 +804,6 @@ async fn handle_credit_checkout(
         {
             Ok(()) => {
                 crate::cards::sync_org_has_payment_method_best_effort(pool, org_id, true).await;
-                crate::credit::grant_signup_credit_on_card(pool, org_id).await?;
             }
             Err(error) => {
                 tracing::error!(
