@@ -2061,7 +2061,7 @@ if [ "$event_selected" = false ]; then
         # database state transitions.
         select_token database
         ;;
-      crates/codewire-cache/src/index.rs|crates/codewire-cache/migrations/*)
+      crates/codewire-cache/src/index.rs|crates/codewire-cache/src/index/*|crates/codewire-cache/migrations/*)
         # Codewire Cache's dedicated PostgreSQL index owns its embedded SQLx
         # migration ledger and transactional blob-GC state.
         select_token database

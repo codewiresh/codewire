@@ -921,13 +921,67 @@ if [ "$build_runtime_set" = 1 ] && [ "$product_bake_target" != services ]; then
   exit 2
 fi
 
-# Build every missing service runtime target in one Bake transaction. The
-# daemon is not part of it: its static CW producer is the longest build, so
-# the daemon builds alone on its own protected worker and the two jobs never
-# race for the same immutable tag. Inspect exact source tags first so a retry
-# never overwrites an immutable target that a partially successful attempt
-# already published.
+# Build every missing service runtime target through Bake. The daemon is not
+# part of it: its static CW producer is the longest build, so the daemon builds
+# alone on its own protected worker and the two jobs never race for the same
+# immutable tag. Inspect exact source tags first so a retry never overwrites an
+# immutable target that a partially successful attempt already published.
+#
+# dashboard, services and mesh all compile the workspace's 17 MB generated
+# codewire-proto crate under [profile.runtime] with identical unified features
+# and WORKDIR /src. When two or more of them are missing (e.g. after a proto/
+# change invalidates sccache), baking them together launches concurrent cold
+# codewire-proto rustc processes that exhaust the trusted BuildKit builder's
+# memory before any one populates sccache. Prime the smallest missing consumer
+# first (mesh, else dashboard) so the remaining targets hit local/R2 sccache.
 readonly SERVICE_RUNTIME_TARGETS=(dashboard services mesh derp)
+bake_runtime_targets() {
+  local -a targets=("$@")
+  local -a bake_args=(
+    --push
+    --provenance "$provenance"
+    --sbom="generator=$SBOM_GENERATOR_IMAGE"
+    --file "$bake_file"
+    --metadata-file "$bake_metadata"
+    --set "rust-base.context=$context"
+  )
+  local runtime_target runtime_digest runtime_source_tag published_runtime_digest
+  for runtime_target in "${targets[@]}"; do
+    bake_args+=(
+      --set "$runtime_target.context=$context"
+      --set "$runtime_target.tags=${REGISTRY_REPOSITORY_PREFIX}/${runtime_target}:${source_sha}"
+    )
+    if [ "$sccache_mode" = r2 ]; then
+      bake_args+=(
+        --set "$runtime_target.secrets+=id=aws_shared_credentials,src=$credentials_file"
+      )
+    fi
+  done
+  DOCKER_CONFIG="$docker_config" \
+    CODEWIRE_IMAGE_SOURCE_SHA="$source_sha" \
+    CODEWIRE_IMAGE_SOURCE_URL="$public_source_url" \
+    CODEWIRE_SCCACHE_MODE="$sccache_mode" \
+    bash "$ROOT/scripts/ci/images/cw-image-consumer.sh" runtime "$cw_selected_source_dir" "$cw_image_work" -- \
+    docker buildx bake --builder "$buildx_builder" "${bake_args[@]}" \
+      "${targets[@]}"
+
+  for runtime_target in "${targets[@]}"; do
+    if ! runtime_digest="$(jq -er --arg target "$runtime_target" '
+      .[$target]["containerimage.digest"]
+      | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))
+    ' "$bake_metadata")"; then
+      echo "Bake metadata is missing the immutable $runtime_target image digest" >&2
+      exit 1
+    fi
+    runtime_source_tag="${REGISTRY_REPOSITORY_PREFIX}/${runtime_target}:${source_sha}"
+    if ! published_runtime_digest="$(inspect_manifest_digest "$runtime_source_tag")" \
+        || [ "$published_runtime_digest" != "$runtime_digest" ]; then
+      echo "Published $runtime_target source tag does not match its Bake digest" >&2
+      exit 1
+    fi
+  done
+}
+
 if [ "$build_runtime_set" = 1 ]; then
   missing_runtime_targets=()
   for runtime_target in "${SERVICE_RUNTIME_TARGETS[@]}"; do
@@ -955,55 +1009,49 @@ if [ "$build_runtime_set" = 1 ]; then
       exit 1
     }
     create_buildx_builder
-    bake_args=(
-      --push
-      --provenance "$provenance"
-      --sbom="generator=$SBOM_GENERATOR_IMAGE"
-      --file "$bake_file"
-      --metadata-file "$bake_metadata"
-      --set "rust-base.context=$context"
-    )
-    for runtime_target in "${missing_runtime_targets[@]}"; do
-      bake_args+=(
-        --set "$runtime_target.context=$context"
-        --set "$runtime_target.tags=${REGISTRY_REPOSITORY_PREFIX}/${runtime_target}:${source_sha}"
-      )
-      if [ "$sccache_mode" = r2 ]; then
-        bake_args+=(
-          --set "$runtime_target.secrets+=id=aws_shared_credentials,src=$credentials_file"
-        )
-      fi
-    done
-    bake_targets=("${missing_runtime_targets[@]}")
     cw_selected_source_dir="$(cd "$source_dir" && pwd -P)"
     [ "$(cd "$context" && pwd -P)" = "$cw_selected_source_dir" ] || {
       echo 'Protected CW image context differs from the selected release source' >&2
       exit 2
     }
     mkdir -p -- "$cw_image_work"
-    DOCKER_CONFIG="$docker_config" \
-      CODEWIRE_IMAGE_SOURCE_SHA="$source_sha" \
-      CODEWIRE_IMAGE_SOURCE_URL="$public_source_url" \
-      CODEWIRE_SCCACHE_MODE="$sccache_mode" \
-      bash "$ROOT/scripts/ci/images/cw-image-consumer.sh" runtime "$cw_selected_source_dir" "$cw_image_work" -- \
-      docker buildx bake --builder "$buildx_builder" "${bake_args[@]}" \
-        "${bake_targets[@]}"
 
+    proto_consumers_missing=0
+    has_missing_mesh=0
+    has_missing_dashboard=0
     for runtime_target in "${missing_runtime_targets[@]}"; do
-      if ! runtime_digest="$(jq -er --arg target "$runtime_target" '
-        .[$target]["containerimage.digest"]
-        | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))
-      ' "$bake_metadata")"; then
-        echo "Bake metadata is missing the immutable $runtime_target image digest" >&2
-        exit 1
-      fi
-      runtime_source_tag="${REGISTRY_REPOSITORY_PREFIX}/${runtime_target}:${source_sha}"
-      if ! published_runtime_digest="$(inspect_manifest_digest "$runtime_source_tag")" \
-          || [ "$published_runtime_digest" != "$runtime_digest" ]; then
-        echo "Published $runtime_target source tag does not match its Bake digest" >&2
-        exit 1
-      fi
+      case "$runtime_target" in
+        mesh)
+          has_missing_mesh=1
+          proto_consumers_missing=$((proto_consumers_missing + 1))
+          ;;
+        dashboard)
+          has_missing_dashboard=1
+          proto_consumers_missing=$((proto_consumers_missing + 1))
+          ;;
+        services)
+          proto_consumers_missing=$((proto_consumers_missing + 1))
+          ;;
+      esac
     done
+
+    if [ "$proto_consumers_missing" -ge 2 ]; then
+      if [ "$has_missing_mesh" = 1 ]; then
+        primer_target=mesh
+      elif [ "$has_missing_dashboard" = 1 ]; then
+        primer_target=dashboard
+      else
+        primer_target=''
+      fi
+      remaining_runtime_targets=()
+      for runtime_target in "${missing_runtime_targets[@]}"; do
+        [ "$runtime_target" = "$primer_target" ] || remaining_runtime_targets+=("$runtime_target")
+      done
+      bake_runtime_targets "$primer_target"
+      bake_runtime_targets "${remaining_runtime_targets[@]}"
+    else
+      bake_runtime_targets "${missing_runtime_targets[@]}"
+    fi
   fi
 fi
 

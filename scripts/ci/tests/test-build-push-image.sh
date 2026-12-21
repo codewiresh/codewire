@@ -1481,18 +1481,24 @@ runtime_builds_before="$(build_invocation_count)"
   CODEWIRE_SCCACHE_PREFIX=protected/codewire/test \
     "$BUILDER" services deployments/docker/services.Dockerfile .
 )
-[[ "$(build_invocation_count)" -eq $((runtime_builds_before + 1)) ]] ||
-  fail 'protected runtime set did not issue exactly one additional Bake build'
+[[ "$(build_invocation_count)" -eq $((runtime_builds_before + 2)) ]] ||
+  fail 'protected runtime set did not prime mesh before baking the remaining service targets'
 # The daemon and its static CW producer build in their own protected job, so
 # the service runtime set never runs the producer or touches the daemon tag.
 [[ "$(cw_producer_invocation_count)" -eq 0 ]] ||
   fail 'protected service runtime set ran the CW producer'
-grep -Eq ' buildx bake .* dashboard services mesh derp ?$' "$FAKE_DOCKER_CALLS" ||
-  fail 'protected runtime set did not execute exactly the four service targets'
-runtime_set_call="$(grep -E ' buildx bake .* dashboard services mesh derp ?$' "$FAKE_DOCKER_CALLS" | tail -1)"
-[[ "$(grep -oF 'secrets+=id=aws_shared_credentials\,src=' <<<"$runtime_set_call" | wc -l)" -eq 4 ]] ||
-  fail 'protected runtime Bake did not bind the private cache credential to all four service targets'
-[[ "$runtime_set_call" != *'daemon.'* && "$runtime_set_call" != *' default'* ]] ||
+primer_call="$(grep -E ' buildx bake ' "$FAKE_DOCKER_CALLS" | tail -2 | head -1)"
+remainder_call="$(grep -E ' buildx bake ' "$FAKE_DOCKER_CALLS" | tail -1)"
+grep -Eq ' buildx bake .* mesh ?$' <<<"$primer_call" ||
+  fail 'protected runtime set did not prime mesh alone first'
+grep -Eq ' buildx bake .* dashboard services derp ?$' <<<"$remainder_call" ||
+  fail 'protected runtime set did not bake the remaining three service targets after priming mesh'
+[[ "$(grep -oF 'secrets+=id=aws_shared_credentials\,src=' <<<"$primer_call" | wc -l)" -eq 1 ]] ||
+  fail 'protected runtime primer Bake did not bind the private cache credential to mesh'
+[[ "$(grep -oF 'secrets+=id=aws_shared_credentials\,src=' <<<"$remainder_call" | wc -l)" -eq 3 ]] ||
+  fail 'protected runtime remainder Bake did not bind the private cache credential to dashboard, services and derp'
+[[ "$primer_call" != *'daemon.'* && "$primer_call" != *' default'* \
+  && "$remainder_call" != *'daemon.'* && "$remainder_call" != *' default'* ]] ||
   fail 'protected service runtime set built or tagged the daemon'
 awk -F '\t' \
   -v reference="registry.example.invalid/codewire/daemon:$source_sha" \
@@ -1509,6 +1515,29 @@ for family in dashboard services mesh derp; do
 done
 grep -qxF "candidate_ref=registry.example.invalid/codewire/services@$digest" \
   "$GITHUB_OUTPUT" || fail 'protected runtime Bake did not preserve the anchor candidate digest'
+
+# When mesh is already present (e.g. carried forward) and both dashboard and
+# services are missing, dashboard primes sccache before services builds.
+for family in dashboard services; do
+  awk -F '\t' \
+    -v reference="registry.example.invalid/codewire/${family}:$source_sha" \
+    '$1 != reference' "$FAKE_MANIFESTS" >"$FAKE_MANIFESTS.tmp"
+  mv "$FAKE_MANIFESTS.tmp" "$FAKE_MANIFESTS"
+done
+two_consumer_builds_before="$(build_invocation_count)"
+(
+  cd "$source_fixture"
+  CODEWIRE_BUILD_RUNTIME_SET=1 \
+    "$BUILDER" services deployments/docker/services.Dockerfile .
+)
+[[ "$(build_invocation_count)" -eq $((two_consumer_builds_before + 2)) ]] ||
+  fail 'dashboard+services runtime set did not prime dashboard before services'
+two_consumer_primer="$(grep -E ' buildx bake ' "$FAKE_DOCKER_CALLS" | tail -2 | head -1)"
+two_consumer_remainder="$(grep -E ' buildx bake ' "$FAKE_DOCKER_CALLS" | tail -1)"
+grep -Eq ' buildx bake .* dashboard ?$' <<<"$two_consumer_primer" ||
+  fail 'dashboard+services runtime set did not prime dashboard alone first'
+grep -Eq ' buildx bake .* services ?$' <<<"$two_consumer_remainder" ||
+  fail 'dashboard+services runtime set did not bake services after priming dashboard'
 
 awk -F '\t' \
   -v reference="registry.example.invalid/codewire/mesh:$source_sha" \

@@ -31,7 +31,9 @@ RUN tar -xzf /tmp/zola.tar.gz -C /tmp zola LICENSE \
 FROM zola-${TARGETARCH} AS zola
 
 FROM codewire-rust-base AS builder
-WORKDIR /workspace
+# Match the /src workdir used by services.Dockerfile and mesh.Dockerfile so
+# build-script OUT_DIR paths align and sccache shares codewire-proto entries.
+WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 # Cargo needs every [patch] path the root manifest names (#3980).
 COPY third_party/sqlx-sqlite-unused ./third_party/sqlx-sqlite-unused
