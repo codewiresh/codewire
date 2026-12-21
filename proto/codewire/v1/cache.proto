@@ -44,6 +44,17 @@ message CacheOrgConfig {
   google.protobuf.Timestamp updated_at = 7;
 }
 
+message CacheUsageSummary {
+  int64 active_bytes = 1;
+  int64 included_bytes = 2;
+  int64 overage_bytes = 3;
+  int64 overage_rate_nano_eur_per_gib_hour = 4;
+  string plan_key = 5;
+  string rate_card = 6;
+  bool has_usage_sample = 7;
+  google.protobuf.Timestamp last_sampled_at = 8;
+}
+
 message CacheOidcRule {
   string id = 1;
   string org_id = 2;
@@ -70,6 +81,7 @@ message GetCacheConfigRequest {
 
 message GetCacheConfigResponse {
   CacheOrgConfig config = 1;
+  CacheUsageSummary usage = 2;
 }
 
 message UpdateCacheConfigRequest {

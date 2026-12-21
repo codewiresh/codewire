@@ -36,6 +36,7 @@ mod mesh_networks;
 mod my_invitations;
 pub(crate) mod network_policies;
 pub(crate) mod onboarding;
+pub(crate) mod org_cache;
 pub(crate) mod org_otel;
 mod organization_context;
 mod organization_governance;
@@ -945,6 +946,24 @@ fn organization_resource_routes() -> Router<AppState> {
         .route(
             "/{slug}/opentelemetry/_actions/delete",
             post(org_otel::delete).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route("/{slug}/cache", get(slash_redirect))
+        .route("/{slug}/cache/", get(org_cache::page))
+        .route(
+            "/{slug}/cache/_actions/save",
+            post(org_cache::save).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/{slug}/cache/_actions/purge",
+            post(org_cache::purge).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/{slug}/cache/_actions/oidc/create",
+            post(org_cache::create_oidc_rule).layer(DefaultBodyLimit::max(16384)),
+        )
+        .route(
+            "/{slug}/cache/_actions/oidc/delete",
+            post(org_cache::delete_oidc_rule).layer(DefaultBodyLimit::max(2048)),
         )
         .route("/{slug}/hosts", get(slash_redirect))
         .route("/{slug}/hosts/", get(hosts::page))

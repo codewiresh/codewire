@@ -19,6 +19,7 @@
     <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/network-policies/"{% if settings_scope == "organization" && settings_section == "network-policies" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.network_policies") }}</a></li>
     <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/tailscale/"{% if settings_scope == "organization" && settings_section == "tailscale" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.tailscale") }}</a></li>
     {% if view.selected_organization_can_admin %}
+    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/cache/"{% if settings_scope == "organization" && settings_section == "cache" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.cache") }}</a></li>
     <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/opentelemetry/"{% if settings_scope == "organization" && settings_section == "opentelemetry" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.opentelemetry") }}</a></li>
     {% endif %}
     <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/api-keys/"{% if settings_scope == "organization" && settings_section == "api-keys" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.api_keys") }}</a></li>

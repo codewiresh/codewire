@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="{{ view.i18n.lang() }}">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
+    <title>{{ view.i18n.t1("org.cache.page_title", "org", organization.name) }}</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/organizations-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/settings-v1.css">
+    <script src="/assets/codewire/htmx-2.0.10.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" defer></script>
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="organization">
+    {% include "billing-banner-slot.html" %}
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="{{ view.sidebar_collapsed }}">
+      <aside class="cw-sidebar-slot">{% include "sidebar.html" %}</aside>
+      <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-menu"/></svg></button><a class="cw-brand" href="/dashboard/"><img src="/assets/codewire/console-logo-v1.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+      <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+      <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
+      <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "cache" %}{% include "console-header.html" %}<div class="cw-page cw-context-page">
+        <div class="cw-context-layout"><aside class="cw-context-nav">{% include "organization-settings-nav.html" %}</aside><div class="cw-context-main cw-settings-content">
+          <header class="cw-page-header cw-page-header--stacked">
+            <div class="cw-page-header-row">
+              <h1 class="cw-page-title">{{ view.i18n.t("nav.cache") }}</h1>
+              {% if !page.unavailable %}
+                {% if page.data.config.enabled %}
+                <span class="cw-badge" data-tone="success">{{ view.i18n.t("org.cache.status_enabled") }}</span>
+                {% else %}
+                <span class="cw-badge">{{ view.i18n.t("org.cache.status_disabled") }}</span>
+                {% endif %}
+              {% endif %}
+            </div>
+            <p class="cw-page-description">{{ view.i18n.t1("org.cache.page_description", "org", organization.name) }}</p>
+          </header>
+
+          {% if !page.message_key.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ view.i18n.t(page.message_key) }}</p>{% endif %}
+          {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
+
+          {% if page.unavailable %}
+          <p class="cw-alert cw-alert--error" role="alert">{{ view.i18n.t("org.cache.unavailable") }}</p>
+          <p><a class="cw-text-action" href="/{{ organization.slug }}/cache/">{{ view.i18n.t("org.cache.retry") }}</a></p>
+          {% else %}
+          <section class="cw-section" aria-labelledby="cache-usage-title">
+            <div class="cw-section-header">
+              <div>
+                <h2 id="cache-usage-title" class="cw-section-title">{{ view.i18n.t("org.cache.usage_title") }}</h2>
+                <p class="cw-section-description">{{ view.i18n.t("org.cache.usage_description") }}</p>
+              </div>
+              <span class="cw-badge"{% if !page.data.usage.status_tone().is_empty() %} data-tone="{{ page.data.usage.status_tone() }}"{% endif %}>{{ view.i18n.t(page.data.usage.status_i18n_key()) }}</span>
+            </div>
+            <ul class="cw-settings-rows">
+              <li class="cw-settings-row">
+                <div class="cw-settings-row-copy">
+                  <span class="cw-settings-row-label">{{ view.i18n.t("org.cache.storage_used_label") }}</span>
+                  <span class="cw-settings-row-desc">{{ view.i18n.t1("org.cache.storage_plan_desc", "plan", page.data.usage.plan_key) }}</span>
+                </div>
+                <div class="cw-settings-row-control">
+                  <strong>{{ page.data.usage.active_text() }}</strong>
+                  <span class="cw-muted">/ {{ view.i18n.t1("org.cache.included_quota_suffix", "quota", page.data.usage.included_text()) }}</span>
+                </div>
+              </li>
+              <li class="cw-settings-row">
+                <div class="cw-settings-row-copy">
+                  <span class="cw-settings-row-label">{{ view.i18n.t("org.cache.quota_cap_label") }}</span>
+                  <span class="cw-settings-row-desc">{{ view.i18n.t("org.cache.quota_cap_desc") }}</span>
+                </div>
+                <div class="cw-settings-row-control">
+                  <strong>{{ page.quota_cap_text() }}</strong>
+                </div>
+              </li>
+              <li class="cw-settings-row">
+                <div class="cw-settings-row-copy">
+                  <span class="cw-settings-row-label">{{ view.i18n.t("org.cache.overage_label") }}</span>
+                  <span class="cw-settings-row-desc">
+                    {% if let Some(rate) = page.overage_rate_text() %}
+                    {{ view.i18n.t1("org.cache.overage_rate_desc", "rate", rate) }}
+                    {% else %}
+                    {{ view.i18n.t("org.cache.overage_included_desc") }}
+                    {% endif %}
+                  </span>
+                </div>
+                <div class="cw-settings-row-control">
+                  <strong>{{ page.data.usage.overage_text() }}</strong>
+                </div>
+              </li>
+              <li class="cw-settings-row">
+                <div class="cw-settings-row-copy">
+                  <span class="cw-settings-row-label">{{ view.i18n.t("org.cache.retention_label") }}</span>
+                  <span class="cw-settings-row-desc">{{ view.i18n.t("org.cache.retention_scopes_desc") }}</span>
+                </div>
+                <div class="cw-settings-row-control">
+                  <span>{{ view.i18n.t2("org.cache.retention_value", "days", page.data.config.default_ttl_days, "pct", page.data.config.protected_reserve_pct) }}</span>
+                </div>
+              </li>
+              <li class="cw-settings-row">
+                <div class="cw-settings-row-copy">
+                  <span class="cw-settings-row-label">{{ view.i18n.t("org.cache.last_sampled_label") }}</span>
+                </div>
+                <div class="cw-settings-row-control">
+                  {% if page.data.usage.has_usage_sample && !page.data.usage.last_sampled_at.is_empty() %}<code>{{ page.data.usage.last_sampled_at }}</code>{% else %}<span class="cw-muted">{{ view.i18n.t("org.cache.never_sampled") }}</span>{% endif %}
+                </div>
+              </li>
+              <li class="cw-settings-row">
+                <div class="cw-settings-row-copy">
+                  <span class="cw-settings-row-label">{{ view.i18n.t("org.cache.policy_version_label") }}</span>
+                </div>
+                <div class="cw-settings-row-control">
+                  <code>v{{ page.data.config.policy_version }}</code>
+                </div>
+              </li>
+            </ul>
+          </section>
+
+          <section class="cw-section" aria-labelledby="cache-config-title">
+            <div class="cw-section-header">
+              <div>
+                <h2 id="cache-config-title" class="cw-section-title">{{ view.i18n.t("org.cache.config_title") }}</h2>
+                <p class="cw-section-description">{{ view.i18n.t("org.cache.config_description") }}</p>
+              </div>
+            </div>
+            <form class="cw-form" method="post" action="/{{ organization.slug }}/cache/_actions/save">
+              <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+              <div class="cw-field">
+                <label class="cw-choice">
+                  <input class="cw-checkbox" type="checkbox" name="enabled" value="1"{% if page.enabled_input %} checked{% endif %}>
+                  <span>{{ view.i18n.t("org.cache.enable_label") }}</span>
+                </label>
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-quota-gib">{{ view.i18n.t("org.cache.quota_input_label") }}</label>
+                <input class="cw-input" id="cache-quota-gib" name="quota_gib" type="number" min="0" step="1" required value="{{ page.quota_gib_input }}">
+                <p class="cw-field-help">{{ view.i18n.t("org.cache.quota_input_help") }}</p>
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-protected-reserve">{{ view.i18n.t("org.cache.reserve_input_label") }}</label>
+                <input class="cw-input" id="cache-protected-reserve" name="protected_reserve_pct" type="number" min="0" max="100" step="1" required value="{{ page.protected_reserve_pct_input }}">
+                <p class="cw-field-help">{{ view.i18n.t("org.cache.reserve_input_help") }}</p>
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-default-ttl">{{ view.i18n.t("org.cache.ttl_input_label") }}</label>
+                <input class="cw-input" id="cache-default-ttl" name="default_ttl_days" type="number" min="1" max="365" step="1" required value="{{ page.default_ttl_days_input }}">
+                <p class="cw-field-help">{{ view.i18n.t("org.cache.ttl_input_help") }}</p>
+              </div>
+              <div class="cw-form-actions">
+                <button class="cw-button" type="submit">{{ view.i18n.t("org.cache.save_button") }}</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="cw-section" aria-labelledby="cache-oidc-title">
+            <div class="cw-section-header">
+              <div>
+                <h2 id="cache-oidc-title" class="cw-section-title">{{ view.i18n.t("org.cache.oidc_title") }}</h2>
+                <p class="cw-section-description">{{ view.i18n.t("org.cache.oidc_description") }}</p>
+              </div>
+            </div>
+            {% if page.data.oidc_rules.is_empty() %}
+            <p class="cw-muted">{{ view.i18n.t("org.cache.oidc_empty") }}</p>
+            {% else %}
+            <ul class="cw-settings-rows">
+              {% for rule in page.data.oidc_rules %}
+              <li class="cw-settings-row">
+                <div class="cw-settings-row-copy">
+                  <span class="cw-settings-row-label"><strong>{{ rule.name }}</strong> · <code>#{{ rule.priority }}</code></span>
+                  <span class="cw-settings-row-desc"><code>{{ rule.issuer }}</code></span>
+                  {% if !rule.match_claims_summary.is_empty() %}<span class="cw-settings-row-desc">{{ view.i18n.t1("org.cache.oidc_claims_summary", "claims", rule.match_claims_summary) }}</span>{% endif %}
+                  <span class="cw-settings-row-desc">
+                    {% if !rule.read_scopes.is_empty() %}{{ view.i18n.t1("org.cache.oidc_read_summary", "scopes", rule.read_scopes) }}{% endif %}
+                    {% if !rule.write_scope_template.is_empty() %} · {{ view.i18n.t1("org.cache.oidc_write_summary", "scope", rule.write_scope_template) }}{% else %} · {{ view.i18n.t("org.cache.oidc_read_only") }}{% endif %}
+                    · {{ rule.allowed_protocols }}
+                  </span>
+                </div>
+                <div class="cw-settings-row-control">
+                  <button class="cw-button cw-button--outline cw-button--small" type="button" data-dialog-open="delete-cache-oidc-{{ rule.id }}" aria-haspopup="dialog" aria-controls="delete-cache-oidc-{{ rule.id }}">{{ view.i18n.t("org.cache.oidc_remove") }}</button>
+                </div>
+              </li>
+              {% endfor %}
+            </ul>
+            {% endif %}
+
+            <form class="cw-form" method="post" action="/{{ organization.slug }}/cache/_actions/oidc/create">
+              <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+              <div class="cw-field">
+                <label class="cw-label" for="cache-oidc-name">{{ view.i18n.t("org.cache.oidc_name_label") }}</label>
+                <input class="cw-input" id="cache-oidc-name" name="name" type="text" required placeholder="main-ci" autocomplete="off">
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-oidc-priority">{{ view.i18n.t("org.cache.oidc_priority_label") }}</label>
+                <input class="cw-input" id="cache-oidc-priority" name="priority" type="number" min="0" step="1" value="10">
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-oidc-issuer">{{ view.i18n.t("org.cache.oidc_issuer_label") }}</label>
+                <input class="cw-input" id="cache-oidc-issuer" name="issuer" type="url" required placeholder="https://token.actions.githubusercontent.com" autocomplete="off">
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-oidc-repo">{{ view.i18n.t("org.cache.oidc_repo_label") }}</label>
+                <input class="cw-input" id="cache-oidc-repo" name="repository" type="text" required placeholder="org/repo" autocomplete="off">
+                <p class="cw-field-help">{{ view.i18n.t("org.cache.oidc_repo_help") }}</p>
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-oidc-event">{{ view.i18n.t("org.cache.oidc_event_label") }}</label>
+                <input class="cw-input" id="cache-oidc-event" name="event_name" type="text" placeholder="push" autocomplete="off">
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-oidc-ref">{{ view.i18n.t("org.cache.oidc_ref_label") }}</label>
+                <input class="cw-input" id="cache-oidc-ref" name="git_ref" type="text" placeholder="refs/heads/main" autocomplete="off">
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-oidc-ref-type">{{ view.i18n.t("org.cache.oidc_ref_type_label") }}</label>
+                <input class="cw-input" id="cache-oidc-ref-type" name="ref_type" type="text" placeholder="branch" autocomplete="off">
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-oidc-workflow-ref">{{ view.i18n.t("org.cache.oidc_workflow_ref_label") }}</label>
+                <input class="cw-input" id="cache-oidc-workflow-ref" name="workflow_ref" type="text" placeholder="org/repo/.github/workflows/ci.yml@refs/heads/main" autocomplete="off">
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-oidc-read-scopes">{{ view.i18n.t("org.cache.oidc_read_scopes_label") }}</label>
+                <input class="cw-input" id="cache-oidc-read-scopes" name="read_scopes" type="text" value="main" placeholder="main" autocomplete="off">
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-oidc-write-scope">{{ view.i18n.t("org.cache.oidc_write_scope_label") }}</label>
+                <input class="cw-input" id="cache-oidc-write-scope" name="write_scope_template" type="text" placeholder="pr/${pr}" autocomplete="off">
+                <p class="cw-field-help">{{ view.i18n.t("org.cache.oidc_write_scope_help") }}</p>
+              </div>
+              <div class="cw-field">
+                <span class="cw-label">{{ view.i18n.t("org.cache.oidc_protocols_label") }}</span>
+                <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="proto_webdav" value="1" checked><span>WebDAV (sccache)</span></label>
+                <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="proto_cas" value="1" checked><span>CAS</span></label>
+                <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="proto_turbo" value="1"><span>Turborepo</span></label>
+                <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="proto_gha" value="1"><span>GitHub Actions</span></label>
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-oidc-max-ttl">{{ view.i18n.t("org.cache.oidc_max_ttl_label") }}</label>
+                <input class="cw-input" id="cache-oidc-max-ttl" name="max_ttl_secs" type="number" min="60" max="3600" step="1" value="1800">
+              </div>
+              <div class="cw-form-actions">
+                <button class="cw-button cw-button--outline" type="submit">{{ view.i18n.t("org.cache.oidc_add_button") }}</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="cw-section cw-section--danger" aria-labelledby="cache-purge-title">
+            <div class="cw-section-header">
+              <div>
+                <h2 id="cache-purge-title" class="cw-section-title">{{ view.i18n.t("org.cache.purge_title") }}</h2>
+                <p class="cw-section-description">{{ view.i18n.t("org.cache.purge_description") }}</p>
+              </div>
+              <button class="cw-button cw-danger-button" type="button" data-dialog-open="purge-org-cache" aria-haspopup="dialog" aria-controls="purge-org-cache">{{ view.i18n.t("org.cache.purge_button") }}</button>
+            </div>
+          </section>
+          {% endif %}
+
+          {% if !page.unavailable %}
+          <dialog class="cw-dialog" data-dialog id="purge-org-cache" aria-labelledby="purge-org-cache-title">
+            <header class="cw-dialog-header"><h2 id="purge-org-cache-title">{{ view.i18n.t("org.cache.purge_confirm_title") }}</h2></header>
+            <form class="cw-dialog-body cw-form" method="post" action="/{{ organization.slug }}/cache/_actions/purge">
+              <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+              <p>{{ view.i18n.t("org.cache.purge_confirm_copy") }}</p>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-purge-scope">{{ view.i18n.t("org.cache.purge_scope_label") }}</label>
+                <input class="cw-input" id="cache-purge-scope" name="scope" type="text" required placeholder="pr/42" autocomplete="off">
+                <p class="cw-field-help">{{ view.i18n.t("org.cache.purge_scope_help") }}</p>
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="cache-purge-prefix">{{ view.i18n.t("org.cache.purge_prefix_label") }}</label>
+                <input class="cw-input" id="cache-purge-prefix" name="prefix" type="text" placeholder="webdav/" autocomplete="off">
+              </div>
+              <div class="cw-dialog-actions">
+                <button class="cw-button cw-button--outline" type="button" data-dialog-close>{{ view.i18n.t("common.cancel") }}</button>
+                <button class="cw-button cw-danger-button" type="submit">{{ view.i18n.t("org.cache.purge_confirm_button") }}</button>
+              </div>
+            </form>
+          </dialog>
+
+          {% for rule in page.data.oidc_rules %}
+          <dialog class="cw-dialog" data-dialog id="delete-cache-oidc-{{ rule.id }}" aria-labelledby="delete-cache-oidc-title-{{ rule.id }}">
+            <header class="cw-dialog-header"><h2 id="delete-cache-oidc-title-{{ rule.id }}">{{ view.i18n.t("org.cache.oidc_delete_confirm_title") }}</h2></header>
+            <form class="cw-dialog-body cw-form" method="post" action="/{{ organization.slug }}/cache/_actions/oidc/delete">
+              <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+              <input type="hidden" name="rule_id" value="{{ rule.id }}">
+              <p>{{ view.i18n.t1("org.cache.oidc_delete_confirm_copy", "name", rule.name) }}</p>
+              <div class="cw-dialog-actions">
+                <button class="cw-button cw-button--outline" type="button" data-dialog-close>{{ view.i18n.t("common.cancel") }}</button>
+                <button class="cw-button cw-danger-button" type="submit">{{ view.i18n.t("org.cache.oidc_remove") }}</button>
+              </div>
+            </form>
+          </dialog>
+          {% endfor %}
+          {% endif %}
+        </div></div>
+      </div></main>
+    </div>
+  </body>
+</html>

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use buffa_types::Timestamp;
 use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::{
-    CacheOidcRule, CacheOrgConfig, CacheService, CreateCacheOidcRuleRequest,
+    CacheOidcRule, CacheOrgConfig, CacheService, CacheUsageSummary, CreateCacheOidcRuleRequest,
     CreateCacheOidcRuleResponse, DeleteCacheOidcRuleRequest, DeleteCacheOidcRuleResponse,
     GetCacheConfigRequest, GetCacheConfigResponse, ListCacheOidcRulesRequest,
     ListCacheOidcRulesResponse, PurgeCacheScopeRequest, PurgeCacheScopeResponse,
@@ -17,9 +17,9 @@ use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use sqlx::PgPool;
 
 use crate::api::cache::{
-    CacheOidcRuleRow, CacheOrgConfigRow, CreateCacheOidcRuleInput, UpdateCacheConfigInput,
-    create_cache_oidc_rule, delete_cache_oidc_rule, get_cache_config, list_cache_oidc_rules,
-    purge_cache_scope, update_cache_config,
+    CacheOidcRuleRow, CacheOrgConfigRow, CacheUsageSummaryData, CreateCacheOidcRuleInput,
+    UpdateCacheConfigInput, create_cache_oidc_rule, delete_cache_oidc_rule, get_cache_config,
+    get_cache_usage_summary, list_cache_oidc_rules, purge_cache_scope, update_cache_config,
 };
 
 pub fn router(pool: PgPool) -> connectrpc::Router {
@@ -69,6 +69,20 @@ fn proto_rule(row: CacheOidcRuleRow) -> CacheOidcRule {
     }
 }
 
+fn proto_usage(data: CacheUsageSummaryData) -> CacheUsageSummary {
+    CacheUsageSummary {
+        active_bytes: data.active_bytes,
+        included_bytes: data.included_bytes,
+        overage_bytes: data.overage_bytes,
+        overage_rate_nano_eur_per_gib_hour: data.overage_rate_nano_eur_per_gib_hour,
+        plan_key: data.plan_key,
+        rate_card: data.rate_card,
+        has_usage_sample: data.has_usage_sample,
+        last_sampled_at: data.last_sampled_at.map(timestamp).into(),
+        ..Default::default()
+    }
+}
+
 #[allow(refining_impl_trait)]
 impl CacheService for CacheConnectService {
     async fn get_cache_config(
@@ -81,8 +95,12 @@ impl CacheService for CacheConnectService {
         let config = get_cache_config(&self.pool, &user, org_id)
             .await
             .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let usage = get_cache_usage_summary(&self.pool, &user, org_id)
+            .await
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
         connectrpc::Response::ok(GetCacheConfigResponse {
             config: Some(proto_config(config)).into(),
+            usage: Some(proto_usage(usage)).into(),
             ..Default::default()
         })
     }

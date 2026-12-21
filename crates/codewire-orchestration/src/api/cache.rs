@@ -14,6 +14,8 @@ use url::{Host, Url};
 use super::environments::{coded, coded_owned};
 
 const DEFAULT_QUOTA_BYTES: i64 = 25 * 1024 * 1024 * 1024;
+const BYTES_PER_GIB: i64 = 1_073_741_824;
+const DEFAULT_INCLUDED_CACHE_STORAGE_GIB: i32 = 10;
 const DEFAULT_PROTECTED_RESERVE_PCT: i32 = 50;
 const DEFAULT_TTL_DAYS: i32 = 14;
 const DEFAULT_MAX_TTL_SECS: i32 = 1800;
@@ -77,6 +79,28 @@ pub struct CreateCacheOidcRuleInput {
 pub struct PurgeCacheScopeResult {
     pub deleted_objects: i64,
     pub policy_version: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CacheUsageSummaryData {
+    pub active_bytes: i64,
+    pub included_bytes: i64,
+    pub overage_bytes: i64,
+    pub overage_rate_nano_eur_per_gib_hour: i64,
+    pub plan_key: String,
+    pub rate_card: String,
+    pub has_usage_sample: bool,
+    pub last_sampled_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct CacheUsageQueryRow {
+    plan_key: String,
+    rate_card: String,
+    included_cache_storage_gib: i32,
+    cache_storage_nano_eur_per_gib_hour: i64,
+    last_active_bytes: Option<i64>,
+    last_sampled_at: Option<DateTime<Utc>>,
 }
 
 fn invalid(code: &'static str, message: impl Into<String>) -> AppError {
@@ -291,6 +315,78 @@ pub async fn get_cache_config(
         policy_version: 1,
         updated_at: Utc::now(),
     }))
+}
+
+/// Returns the organization's sampled cache storage usage, plan included
+/// quota, and overage billing rate from `codewire-db` (#7880).
+pub async fn get_cache_usage_summary(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+) -> AppResult<CacheUsageSummaryData> {
+    require_org_member(pool, user, org_id).await?;
+    let row: Option<CacheUsageQueryRow> = sqlx::query_as(
+        r#"SELECT COALESCE(d.plan_key, 'payg') AS plan_key,
+                  o.rate_card,
+                  COALESCE(
+                      d.included_cache_storage_gib,
+                      (SELECT included_cache_storage_gib
+                         FROM billing_plan_definitions
+                        WHERE plan_key = 'payg'),
+                      $2
+                  ) AS included_cache_storage_gib,
+                  r.cache_storage_nano_eur_per_gib_hour,
+                  w.last_active_bytes,
+                  w.last_sampled_at
+           FROM organizations o
+           JOIN billing_rate_cards r ON r.rate_card = o.rate_card
+           LEFT JOIN org_subscriptions os ON os.org_id = o.id
+           LEFT JOIN billing_plan_definitions d ON d.plan_key = CASE
+               WHEN os.org_id IS NOT NULL THEN
+                   CASE
+                       WHEN os.status IN ('active', 'trialing', 'past_due') THEN os.plan
+                       ELSE NULL
+                   END
+               WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_plan
+               ELSE NULL
+           END
+           LEFT JOIN cache_storage_billing_watermarks w ON w.organization_id = o.id
+           WHERE o.id = $1"#,
+    )
+    .bind(org_id)
+    .bind(DEFAULT_INCLUDED_CACHE_STORAGE_GIB)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(match row {
+        Some(row) => {
+            let included_bytes =
+                i64::from(row.included_cache_storage_gib.max(0)).saturating_mul(BYTES_PER_GIB);
+            let active_bytes = row.last_active_bytes.unwrap_or(0).max(0);
+            let overage_bytes = active_bytes.saturating_sub(included_bytes).max(0);
+            CacheUsageSummaryData {
+                active_bytes,
+                included_bytes,
+                overage_bytes,
+                overage_rate_nano_eur_per_gib_hour: row.cache_storage_nano_eur_per_gib_hour.max(0),
+                plan_key: row.plan_key,
+                rate_card: row.rate_card,
+                has_usage_sample: row.last_sampled_at.is_some(),
+                last_sampled_at: row.last_sampled_at,
+            }
+        }
+        None => CacheUsageSummaryData {
+            active_bytes: 0,
+            included_bytes: i64::from(DEFAULT_INCLUDED_CACHE_STORAGE_GIB)
+                .saturating_mul(BYTES_PER_GIB),
+            overage_bytes: 0,
+            overage_rate_nano_eur_per_gib_hour: 0,
+            plan_key: "payg".to_owned(),
+            rate_card: "regular".to_owned(),
+            has_usage_sample: false,
+            last_sampled_at: None,
+        },
+    })
 }
 
 pub async fn update_cache_config(

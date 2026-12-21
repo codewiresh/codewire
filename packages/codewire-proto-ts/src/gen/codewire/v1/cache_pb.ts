@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/cache.proto.
  */
 export const file_codewire_v1_cache: GenFile = /*@__PURE__*/
-  fileDesc("Chdjb2Rld2lyZS92MS9jYWNoZS5wcm90bxILY29kZXdpcmUudjEixwEKDkNhY2hlT3JnQ29uZmlnEg4KBm9yZ19pZBgBIAEoCRIPCgdlbmFibGVkGAIgASgIEhMKC3F1b3RhX2J5dGVzGAMgASgDEh0KFXByb3RlY3RlZF9yZXNlcnZlX3BjdBgEIAEoBRIYChBkZWZhdWx0X3R0bF9kYXlzGAUgASgFEhYKDnBvbGljeV92ZXJzaW9uGAYgASgDEi4KCnVwZGF0ZWRfYXQYByABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wIvoCCg1DYWNoZU9pZGNSdWxlEgoKAmlkGAEgASgJEg4KBm9yZ19pZBgCIAEoCRIQCghwcmlvcml0eRgDIAEoBRIMCgRuYW1lGAQgASgJEg4KBmlzc3VlchgFIAEoCRJBCgxtYXRjaF9jbGFpbXMYBiADKAsyKy5jb2Rld2lyZS52MS5DYWNoZU9pZGNSdWxlLk1hdGNoQ2xhaW1zRW50cnkSEwoLcmVhZF9zY29wZXMYByADKAkSHAoUd3JpdGVfc2NvcGVfdGVtcGxhdGUYCCABKAkSGQoRYWxsb3dlZF9wcm90b2NvbHMYCSADKAkSFAoMbWF4X3R0bF9zZWNzGAogASgFEhIKCmNyZWF0ZWRfYnkYCyABKAkSLgoKY3JlYXRlZF9hdBgMIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXAaMgoQTWF0Y2hDbGFpbXNFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBIicKFUdldENhY2hlQ29uZmlnUmVxdWVzdBIOCgZvcmdfaWQYASABKAkiRQoWR2V0Q2FjaGVDb25maWdSZXNwb25zZRIrCgZjb25maWcYASABKAsyGy5jb2Rld2lyZS52MS5DYWNoZU9yZ0NvbmZpZyLoAQoYVXBkYXRlQ2FjaGVDb25maWdSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIUCgdlbmFibGVkGAIgASgISACIAQESGAoLcXVvdGFfYnl0ZXMYAyABKANIAYgBARIiChVwcm90ZWN0ZWRfcmVzZXJ2ZV9wY3QYBCABKAVIAogBARIdChBkZWZhdWx0X3R0bF9kYXlzGAUgASgFSAOIAQFCCgoIX2VuYWJsZWRCDgoMX3F1b3RhX2J5dGVzQhgKFl9wcm90ZWN0ZWRfcmVzZXJ2ZV9wY3RCEwoRX2RlZmF1bHRfdHRsX2RheXMiSAoZVXBkYXRlQ2FjaGVDb25maWdSZXNwb25zZRIrCgZjb25maWcYASABKAsyGy5jb2Rld2lyZS52MS5DYWNoZU9yZ0NvbmZpZyLEAgoaQ3JlYXRlQ2FjaGVPaWRjUnVsZVJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhAKCHByaW9yaXR5GAIgASgFEgwKBG5hbWUYAyABKAkSDgoGaXNzdWVyGAQgASgJEk4KDG1hdGNoX2NsYWltcxgFIAMoCzI4LmNvZGV3aXJlLnYxLkNyZWF0ZUNhY2hlT2lkY1J1bGVSZXF1ZXN0Lk1hdGNoQ2xhaW1zRW50cnkSEwoLcmVhZF9zY29wZXMYBiADKAkSHAoUd3JpdGVfc2NvcGVfdGVtcGxhdGUYByABKAkSGQoRYWxsb3dlZF9wcm90b2NvbHMYCCADKAkSFAoMbWF4X3R0bF9zZWNzGAkgASgFGjIKEE1hdGNoQ2xhaW1zRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4ASJHChtDcmVhdGVDYWNoZU9pZGNSdWxlUmVzcG9uc2USKAoEcnVsZRgBIAEoCzIaLmNvZGV3aXJlLnYxLkNhY2hlT2lkY1J1bGUiKwoZTGlzdENhY2hlT2lkY1J1bGVzUmVxdWVzdBIOCgZvcmdfaWQYASABKAkiRwoaTGlzdENhY2hlT2lkY1J1bGVzUmVzcG9uc2USKQoFcnVsZXMYASADKAsyGi5jb2Rld2lyZS52MS5DYWNoZU9pZGNSdWxlIj0KGkRlbGV0ZUNhY2hlT2lkY1J1bGVSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIPCgdydWxlX2lkGAIgASgJIi4KG0RlbGV0ZUNhY2hlT2lkY1J1bGVSZXNwb25zZRIPCgdkZWxldGVkGAEgASgIIkcKFlB1cmdlQ2FjaGVTY29wZVJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEg0KBXNjb3BlGAIgASgJEg4KBnByZWZpeBgDIAEoCSJKChdQdXJnZUNhY2hlU2NvcGVSZXNwb25zZRIXCg9kZWxldGVkX29iamVjdHMYASABKAMSFgoOcG9saWN5X3ZlcnNpb24YAiABKAMy8AQKDENhY2hlU2VydmljZRJeCg5HZXRDYWNoZUNvbmZpZxIiLmNvZGV3aXJlLnYxLkdldENhY2hlQ29uZmlnUmVxdWVzdBojLmNvZGV3aXJlLnYxLkdldENhY2hlQ29uZmlnUmVzcG9uc2UiA5ACARJiChFVcGRhdGVDYWNoZUNvbmZpZxIlLmNvZGV3aXJlLnYxLlVwZGF0ZUNhY2hlQ29uZmlnUmVxdWVzdBomLmNvZGV3aXJlLnYxLlVwZGF0ZUNhY2hlQ29uZmlnUmVzcG9uc2USaAoTQ3JlYXRlQ2FjaGVPaWRjUnVsZRInLmNvZGV3aXJlLnYxLkNyZWF0ZUNhY2hlT2lkY1J1bGVSZXF1ZXN0GiguY29kZXdpcmUudjEuQ3JlYXRlQ2FjaGVPaWRjUnVsZVJlc3BvbnNlEmoKEkxpc3RDYWNoZU9pZGNSdWxlcxImLmNvZGV3aXJlLnYxLkxpc3RDYWNoZU9pZGNSdWxlc1JlcXVlc3QaJy5jb2Rld2lyZS52MS5MaXN0Q2FjaGVPaWRjUnVsZXNSZXNwb25zZSIDkAIBEmgKE0RlbGV0ZUNhY2hlT2lkY1J1bGUSJy5jb2Rld2lyZS52MS5EZWxldGVDYWNoZU9pZGNSdWxlUmVxdWVzdBooLmNvZGV3aXJlLnYxLkRlbGV0ZUNhY2hlT2lkY1J1bGVSZXNwb25zZRJcCg9QdXJnZUNhY2hlU2NvcGUSIy5jb2Rld2lyZS52MS5QdXJnZUNhY2hlU2NvcGVSZXF1ZXN0GiQuY29kZXdpcmUudjEuUHVyZ2VDYWNoZVNjb3BlUmVzcG9uc2VCrQEKD2NvbS5jb2Rld2lyZS52MUIKQ2FjaGVQcm90b1ABWkFnaXRodWIuY29tL2NvZGV3aXJlc2gvY29kZXdpcmUvbGlicy9nZW4tZ28vY29kZXdpcmUvdjE7Y29kZXdpcmV2MaICA0NYWKoCC0NvZGV3aXJlLlYxygILQ29kZXdpcmVcVjHiAhdDb2Rld2lyZVxWMVxHUEJNZXRhZGF0YeoCDENvZGV3aXJlOjpWMWIGcHJvdG8z", [file_google_protobuf_timestamp]);
+  fileDesc("Chdjb2Rld2lyZS92MS9jYWNoZS5wcm90bxILY29kZXdpcmUudjEixwEKDkNhY2hlT3JnQ29uZmlnEg4KBm9yZ19pZBgBIAEoCRIPCgdlbmFibGVkGAIgASgIEhMKC3F1b3RhX2J5dGVzGAMgASgDEh0KFXByb3RlY3RlZF9yZXNlcnZlX3BjdBgEIAEoBRIYChBkZWZhdWx0X3R0bF9kYXlzGAUgASgFEhYKDnBvbGljeV92ZXJzaW9uGAYgASgDEi4KCnVwZGF0ZWRfYXQYByABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wIvgBChFDYWNoZVVzYWdlU3VtbWFyeRIUCgxhY3RpdmVfYnl0ZXMYASABKAMSFgoOaW5jbHVkZWRfYnl0ZXMYAiABKAMSFQoNb3ZlcmFnZV9ieXRlcxgDIAEoAxIqCiJvdmVyYWdlX3JhdGVfbmFub19ldXJfcGVyX2dpYl9ob3VyGAQgASgDEhAKCHBsYW5fa2V5GAUgASgJEhEKCXJhdGVfY2FyZBgGIAEoCRIYChBoYXNfdXNhZ2Vfc2FtcGxlGAcgASgIEjMKD2xhc3Rfc2FtcGxlZF9hdBgIIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXAi+gIKDUNhY2hlT2lkY1J1bGUSCgoCaWQYASABKAkSDgoGb3JnX2lkGAIgASgJEhAKCHByaW9yaXR5GAMgASgFEgwKBG5hbWUYBCABKAkSDgoGaXNzdWVyGAUgASgJEkEKDG1hdGNoX2NsYWltcxgGIAMoCzIrLmNvZGV3aXJlLnYxLkNhY2hlT2lkY1J1bGUuTWF0Y2hDbGFpbXNFbnRyeRITCgtyZWFkX3Njb3BlcxgHIAMoCRIcChR3cml0ZV9zY29wZV90ZW1wbGF0ZRgIIAEoCRIZChFhbGxvd2VkX3Byb3RvY29scxgJIAMoCRIUCgxtYXhfdHRsX3NlY3MYCiABKAUSEgoKY3JlYXRlZF9ieRgLIAEoCRIuCgpjcmVhdGVkX2F0GAwgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBoyChBNYXRjaENsYWltc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEiJwoVR2V0Q2FjaGVDb25maWdSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCSJ0ChZHZXRDYWNoZUNvbmZpZ1Jlc3BvbnNlEisKBmNvbmZpZxgBIAEoCzIbLmNvZGV3aXJlLnYxLkNhY2hlT3JnQ29uZmlnEi0KBXVzYWdlGAIgASgLMh4uY29kZXdpcmUudjEuQ2FjaGVVc2FnZVN1bW1hcnki6AEKGFVwZGF0ZUNhY2hlQ29uZmlnUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFAoHZW5hYmxlZBgCIAEoCEgAiAEBEhgKC3F1b3RhX2J5dGVzGAMgASgDSAGIAQESIgoVcHJvdGVjdGVkX3Jlc2VydmVfcGN0GAQgASgFSAKIAQESHQoQZGVmYXVsdF90dGxfZGF5cxgFIAEoBUgDiAEBQgoKCF9lbmFibGVkQg4KDF9xdW90YV9ieXRlc0IYChZfcHJvdGVjdGVkX3Jlc2VydmVfcGN0QhMKEV9kZWZhdWx0X3R0bF9kYXlzIkgKGVVwZGF0ZUNhY2hlQ29uZmlnUmVzcG9uc2USKwoGY29uZmlnGAEgASgLMhsuY29kZXdpcmUudjEuQ2FjaGVPcmdDb25maWcixAIKGkNyZWF0ZUNhY2hlT2lkY1J1bGVSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIQCghwcmlvcml0eRgCIAEoBRIMCgRuYW1lGAMgASgJEg4KBmlzc3VlchgEIAEoCRJOCgxtYXRjaF9jbGFpbXMYBSADKAsyOC5jb2Rld2lyZS52MS5DcmVhdGVDYWNoZU9pZGNSdWxlUmVxdWVzdC5NYXRjaENsYWltc0VudHJ5EhMKC3JlYWRfc2NvcGVzGAYgAygJEhwKFHdyaXRlX3Njb3BlX3RlbXBsYXRlGAcgASgJEhkKEWFsbG93ZWRfcHJvdG9jb2xzGAggAygJEhQKDG1heF90dGxfc2VjcxgJIAEoBRoyChBNYXRjaENsYWltc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEiRwobQ3JlYXRlQ2FjaGVPaWRjUnVsZVJlc3BvbnNlEigKBHJ1bGUYASABKAsyGi5jb2Rld2lyZS52MS5DYWNoZU9pZGNSdWxlIisKGUxpc3RDYWNoZU9pZGNSdWxlc1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJIkcKGkxpc3RDYWNoZU9pZGNSdWxlc1Jlc3BvbnNlEikKBXJ1bGVzGAEgAygLMhouY29kZXdpcmUudjEuQ2FjaGVPaWRjUnVsZSI9ChpEZWxldGVDYWNoZU9pZGNSdWxlUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSDwoHcnVsZV9pZBgCIAEoCSIuChtEZWxldGVDYWNoZU9pZGNSdWxlUmVzcG9uc2USDwoHZGVsZXRlZBgBIAEoCCJHChZQdXJnZUNhY2hlU2NvcGVSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRINCgVzY29wZRgCIAEoCRIOCgZwcmVmaXgYAyABKAkiSgoXUHVyZ2VDYWNoZVNjb3BlUmVzcG9uc2USFwoPZGVsZXRlZF9vYmplY3RzGAEgASgDEhYKDnBvbGljeV92ZXJzaW9uGAIgASgDMvAECgxDYWNoZVNlcnZpY2USXgoOR2V0Q2FjaGVDb25maWcSIi5jb2Rld2lyZS52MS5HZXRDYWNoZUNvbmZpZ1JlcXVlc3QaIy5jb2Rld2lyZS52MS5HZXRDYWNoZUNvbmZpZ1Jlc3BvbnNlIgOQAgESYgoRVXBkYXRlQ2FjaGVDb25maWcSJS5jb2Rld2lyZS52MS5VcGRhdGVDYWNoZUNvbmZpZ1JlcXVlc3QaJi5jb2Rld2lyZS52MS5VcGRhdGVDYWNoZUNvbmZpZ1Jlc3BvbnNlEmgKE0NyZWF0ZUNhY2hlT2lkY1J1bGUSJy5jb2Rld2lyZS52MS5DcmVhdGVDYWNoZU9pZGNSdWxlUmVxdWVzdBooLmNvZGV3aXJlLnYxLkNyZWF0ZUNhY2hlT2lkY1J1bGVSZXNwb25zZRJqChJMaXN0Q2FjaGVPaWRjUnVsZXMSJi5jb2Rld2lyZS52MS5MaXN0Q2FjaGVPaWRjUnVsZXNSZXF1ZXN0GicuY29kZXdpcmUudjEuTGlzdENhY2hlT2lkY1J1bGVzUmVzcG9uc2UiA5ACARJoChNEZWxldGVDYWNoZU9pZGNSdWxlEicuY29kZXdpcmUudjEuRGVsZXRlQ2FjaGVPaWRjUnVsZVJlcXVlc3QaKC5jb2Rld2lyZS52MS5EZWxldGVDYWNoZU9pZGNSdWxlUmVzcG9uc2USXAoPUHVyZ2VDYWNoZVNjb3BlEiMuY29kZXdpcmUudjEuUHVyZ2VDYWNoZVNjb3BlUmVxdWVzdBokLmNvZGV3aXJlLnYxLlB1cmdlQ2FjaGVTY29wZVJlc3BvbnNlQq0BCg9jb20uY29kZXdpcmUudjFCCkNhY2hlUHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_timestamp]);
 
 /**
  * @generated from message codewire.v1.CacheOrgConfig
@@ -60,6 +60,58 @@ export type CacheOrgConfig = Message<"codewire.v1.CacheOrgConfig"> & {
  */
 export const CacheOrgConfigSchema: GenMessage<CacheOrgConfig> = /*@__PURE__*/
   messageDesc(file_codewire_v1_cache, 0);
+
+/**
+ * @generated from message codewire.v1.CacheUsageSummary
+ */
+export type CacheUsageSummary = Message<"codewire.v1.CacheUsageSummary"> & {
+  /**
+   * @generated from field: int64 active_bytes = 1;
+   */
+  activeBytes: bigint;
+
+  /**
+   * @generated from field: int64 included_bytes = 2;
+   */
+  includedBytes: bigint;
+
+  /**
+   * @generated from field: int64 overage_bytes = 3;
+   */
+  overageBytes: bigint;
+
+  /**
+   * @generated from field: int64 overage_rate_nano_eur_per_gib_hour = 4;
+   */
+  overageRateNanoEurPerGibHour: bigint;
+
+  /**
+   * @generated from field: string plan_key = 5;
+   */
+  planKey: string;
+
+  /**
+   * @generated from field: string rate_card = 6;
+   */
+  rateCard: string;
+
+  /**
+   * @generated from field: bool has_usage_sample = 7;
+   */
+  hasUsageSample: boolean;
+
+  /**
+   * @generated from field: google.protobuf.Timestamp last_sampled_at = 8;
+   */
+  lastSampledAt?: Timestamp | undefined;
+};
+
+/**
+ * Describes the message codewire.v1.CacheUsageSummary.
+ * Use `create(CacheUsageSummarySchema)` to create a new message.
+ */
+export const CacheUsageSummarySchema: GenMessage<CacheUsageSummary> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_cache, 1);
 
 /**
  * @generated from message codewire.v1.CacheOidcRule
@@ -139,7 +191,7 @@ export type CacheOidcRule = Message<"codewire.v1.CacheOidcRule"> & {
  * Use `create(CacheOidcRuleSchema)` to create a new message.
  */
 export const CacheOidcRuleSchema: GenMessage<CacheOidcRule> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 1);
+  messageDesc(file_codewire_v1_cache, 2);
 
 /**
  * @generated from message codewire.v1.GetCacheConfigRequest
@@ -156,7 +208,7 @@ export type GetCacheConfigRequest = Message<"codewire.v1.GetCacheConfigRequest">
  * Use `create(GetCacheConfigRequestSchema)` to create a new message.
  */
 export const GetCacheConfigRequestSchema: GenMessage<GetCacheConfigRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 2);
+  messageDesc(file_codewire_v1_cache, 3);
 
 /**
  * @generated from message codewire.v1.GetCacheConfigResponse
@@ -166,6 +218,11 @@ export type GetCacheConfigResponse = Message<"codewire.v1.GetCacheConfigResponse
    * @generated from field: codewire.v1.CacheOrgConfig config = 1;
    */
   config?: CacheOrgConfig | undefined;
+
+  /**
+   * @generated from field: codewire.v1.CacheUsageSummary usage = 2;
+   */
+  usage?: CacheUsageSummary | undefined;
 };
 
 /**
@@ -173,7 +230,7 @@ export type GetCacheConfigResponse = Message<"codewire.v1.GetCacheConfigResponse
  * Use `create(GetCacheConfigResponseSchema)` to create a new message.
  */
 export const GetCacheConfigResponseSchema: GenMessage<GetCacheConfigResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 3);
+  messageDesc(file_codewire_v1_cache, 4);
 
 /**
  * @generated from message codewire.v1.UpdateCacheConfigRequest
@@ -210,7 +267,7 @@ export type UpdateCacheConfigRequest = Message<"codewire.v1.UpdateCacheConfigReq
  * Use `create(UpdateCacheConfigRequestSchema)` to create a new message.
  */
 export const UpdateCacheConfigRequestSchema: GenMessage<UpdateCacheConfigRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 4);
+  messageDesc(file_codewire_v1_cache, 5);
 
 /**
  * @generated from message codewire.v1.UpdateCacheConfigResponse
@@ -227,7 +284,7 @@ export type UpdateCacheConfigResponse = Message<"codewire.v1.UpdateCacheConfigRe
  * Use `create(UpdateCacheConfigResponseSchema)` to create a new message.
  */
 export const UpdateCacheConfigResponseSchema: GenMessage<UpdateCacheConfigResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 5);
+  messageDesc(file_codewire_v1_cache, 6);
 
 /**
  * @generated from message codewire.v1.CreateCacheOidcRuleRequest
@@ -284,7 +341,7 @@ export type CreateCacheOidcRuleRequest = Message<"codewire.v1.CreateCacheOidcRul
  * Use `create(CreateCacheOidcRuleRequestSchema)` to create a new message.
  */
 export const CreateCacheOidcRuleRequestSchema: GenMessage<CreateCacheOidcRuleRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 6);
+  messageDesc(file_codewire_v1_cache, 7);
 
 /**
  * @generated from message codewire.v1.CreateCacheOidcRuleResponse
@@ -301,7 +358,7 @@ export type CreateCacheOidcRuleResponse = Message<"codewire.v1.CreateCacheOidcRu
  * Use `create(CreateCacheOidcRuleResponseSchema)` to create a new message.
  */
 export const CreateCacheOidcRuleResponseSchema: GenMessage<CreateCacheOidcRuleResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 7);
+  messageDesc(file_codewire_v1_cache, 8);
 
 /**
  * @generated from message codewire.v1.ListCacheOidcRulesRequest
@@ -318,7 +375,7 @@ export type ListCacheOidcRulesRequest = Message<"codewire.v1.ListCacheOidcRulesR
  * Use `create(ListCacheOidcRulesRequestSchema)` to create a new message.
  */
 export const ListCacheOidcRulesRequestSchema: GenMessage<ListCacheOidcRulesRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 8);
+  messageDesc(file_codewire_v1_cache, 9);
 
 /**
  * @generated from message codewire.v1.ListCacheOidcRulesResponse
@@ -335,7 +392,7 @@ export type ListCacheOidcRulesResponse = Message<"codewire.v1.ListCacheOidcRules
  * Use `create(ListCacheOidcRulesResponseSchema)` to create a new message.
  */
 export const ListCacheOidcRulesResponseSchema: GenMessage<ListCacheOidcRulesResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 9);
+  messageDesc(file_codewire_v1_cache, 10);
 
 /**
  * @generated from message codewire.v1.DeleteCacheOidcRuleRequest
@@ -357,7 +414,7 @@ export type DeleteCacheOidcRuleRequest = Message<"codewire.v1.DeleteCacheOidcRul
  * Use `create(DeleteCacheOidcRuleRequestSchema)` to create a new message.
  */
 export const DeleteCacheOidcRuleRequestSchema: GenMessage<DeleteCacheOidcRuleRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 10);
+  messageDesc(file_codewire_v1_cache, 11);
 
 /**
  * @generated from message codewire.v1.DeleteCacheOidcRuleResponse
@@ -374,7 +431,7 @@ export type DeleteCacheOidcRuleResponse = Message<"codewire.v1.DeleteCacheOidcRu
  * Use `create(DeleteCacheOidcRuleResponseSchema)` to create a new message.
  */
 export const DeleteCacheOidcRuleResponseSchema: GenMessage<DeleteCacheOidcRuleResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 11);
+  messageDesc(file_codewire_v1_cache, 12);
 
 /**
  * @generated from message codewire.v1.PurgeCacheScopeRequest
@@ -401,7 +458,7 @@ export type PurgeCacheScopeRequest = Message<"codewire.v1.PurgeCacheScopeRequest
  * Use `create(PurgeCacheScopeRequestSchema)` to create a new message.
  */
 export const PurgeCacheScopeRequestSchema: GenMessage<PurgeCacheScopeRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 12);
+  messageDesc(file_codewire_v1_cache, 13);
 
 /**
  * @generated from message codewire.v1.PurgeCacheScopeResponse
@@ -423,7 +480,7 @@ export type PurgeCacheScopeResponse = Message<"codewire.v1.PurgeCacheScopeRespon
  * Use `create(PurgeCacheScopeResponseSchema)` to create a new message.
  */
 export const PurgeCacheScopeResponseSchema: GenMessage<PurgeCacheScopeResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_cache, 13);
+  messageDesc(file_codewire_v1_cache, 14);
 
 /**
  * CacheService manages organization Build Cache configuration, external CI

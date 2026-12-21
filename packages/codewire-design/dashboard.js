@@ -5554,8 +5554,8 @@ if (app) {
     "../../routes/tailscale.css",
   ];
   const FULL_NAV_ACTION_RE = /\/_actions\/(sign-out|delete-account|sign-in-methods\/connect|github\/(authorize|install)|(gmail|slack|notion)\/start|portal|switch-plan|accept)(\/|$|\?)/;
-  const SETTINGS_URL_RE = /^\/(settings(\/.*)?|admin(\/.*)?|[^/]+\/(members|billing|api-keys|presets|secrets|network-policies|hosts|tailscale|opentelemetry)(\/.*)?)$/;
-  const FIXTURE_SETTINGS_URL_RE = /\/reference\/fixtures\/(settings-[a-z0-9-]+\.html|organization-(members|billing|api-keys|presets|secrets|network-policies|tailscale|opentelemetry(-upgrade)?)\.html|application-secrets\.html|network-policies\.html|hosts(-[a-z0-9-]+)?\.html|tailscale-connections\.html|admin-[a-z0-9-]+\.html)$/;
+  const SETTINGS_URL_RE = /^\/(settings(\/.*)?|admin(\/.*)?|[^/]+\/(members|billing|api-keys|presets|secrets|network-policies|hosts|tailscale|cache|opentelemetry)(\/.*)?)$/;
+  const FIXTURE_SETTINGS_URL_RE = /\/reference\/fixtures\/(settings-[a-z0-9-]+\.html|organization-(members|billing|api-keys|presets|secrets|network-policies|tailscale|cache|opentelemetry(-upgrade)?)\.html|application-secrets\.html|network-policies\.html|hosts(-[a-z0-9-]+)?\.html|tailscale-connections\.html|admin-[a-z0-9-]+\.html)$/;
   const DEFAULT_ICON_SPRITE = "/assets/codewire/icons-v2.svg";
   const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -5614,6 +5614,7 @@ if (app) {
     if (pathname.includes("/network-policies/") || pathname.includes("network-policies.html")) return "icon-network";
     if (pathname.includes("/hosts/") || /\/hosts(-[a-z0-9-]+)?\.html$/.test(pathname)) return "icon-monitor";
     if (pathname.includes("/tailscale/") || pathname.includes("tailscale-connections")) return "icon-tailscale";
+    if (pathname.includes("/cache/") || pathname.includes("organization-cache")) return "icon-layers";
     if (pathname.includes("/opentelemetry/") || pathname.includes("organization-opentelemetry")) return "icon-plug";
     if (pathname === "/admin/" || pathname.includes("admin-overview")) return "icon-grid";
     if (pathname.startsWith("/admin/accounts") || pathname.includes("admin-accounts")) return "icon-user";
@@ -5796,6 +5797,7 @@ if (app) {
           ["network-policies.html", "Network policies"],
           ["hosts.html", "Hosts"],
           ["tailscale-connections.html", "Tailscale"],
+          ["organization-cache.html", "Cache"],
           ["organization-opentelemetry.html", "OpenTelemetry"],
           ["organization-members.html", "Members"],
           ["organization-billing.html", "Billing"],

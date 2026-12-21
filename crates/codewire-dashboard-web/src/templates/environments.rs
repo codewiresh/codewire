@@ -67,6 +67,15 @@ pub(crate) struct OrganizationOtelTemplate<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "organization-cache.html")]
+pub(crate) struct OrganizationCacheTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::org_cache::OrgCachePageView,
+    pub(crate) active_tab: &'static str,
+}
+
+#[derive(Template)]
 #[template(path = "workspace-tailscale-indicator.html")]
 pub(crate) struct WorkspaceTailscaleIndicatorTemplate<'a> {
     pub(crate) tailscale: Option<&'a crate::tailscale_connect::EnvironmentTailscaleView>,

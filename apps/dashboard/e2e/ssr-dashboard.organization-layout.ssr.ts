@@ -644,6 +644,7 @@ test("settings modal rail preserves Account, Organization (including Hosts), and
     { path: "/acme/network-policies/", label: "Network policies", scope: "organization", section: "network-policies" },
     { path: "/acme/hosts/", label: "Hosts", scope: "organization", section: "hosts" },
     { path: "/acme/tailscale/", label: "Tailscale", scope: "organization", section: "tailscale" },
+    { path: "/acme/cache/", label: "Cache", scope: "organization", section: "cache" },
     { path: "/acme/api-keys/", label: "API keys", scope: "organization", section: "api-keys" },
     { path: "/acme/members/", label: "Members", scope: "organization", section: "members" },
     { path: "/acme/billing/", label: "Billing", scope: "organization", section: "billing" },

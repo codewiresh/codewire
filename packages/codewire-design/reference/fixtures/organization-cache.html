@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Cache · Example organization · Codewire</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/organizations.css"><link rel="stylesheet" href="../../routes/settings.css">
+  <script src="../../dashboard.js" defer></script>
+</head>
+<body class="cw-body" data-dashboard-app>
+  <main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>example-org</span><span>/</span><strong>cache</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header><div class="cw-page cw-context-page"><div class="cw-context-layout"><aside class="cw-context-nav"><header class="cw-context-nav-heading"><h2>Settings</h2></header>
+<nav class="cw-context-nav-links" aria-label="Organization navigation">
+  <h3 id="settings-personal-title" class="cw-section-label">Personal</h3>
+  <ul aria-labelledby="settings-personal-title"><li><a class="cw-nav-link" href="settings-account.html">Account</a></li><li><a class="cw-nav-link" href="settings-credentials.html">Credentials</a></li><li><a class="cw-nav-link" href="settings-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="settings-api-keys.html">API keys</a></li><li><a class="cw-nav-link" href="settings-invitations.html">Invitations</a></li></ul>
+  <h3 id="settings-organization-title" class="cw-section-label">Organization · Example organization</h3>
+  <ul aria-labelledby="settings-organization-title"><li><a class="cw-nav-link" href="sandboxes.html">Sandboxes</a></li><li><a class="cw-nav-link" href="/example-org/snapshots/">Snapshots</a></li><li><a class="cw-nav-link" href="/example-org/presets/">Presets</a></li><li><a class="cw-nav-link" href="application-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="network-policies.html">Network policies</a></li><li><a class="cw-nav-link" href="tailscale-connections.html">Tailscale</a></li><li><a class="cw-nav-link" href="organization-cache.html" aria-current="page">Cache</a></li><li><a class="cw-nav-link" href="organization-opentelemetry.html">OpenTelemetry</a></li><li><a class="cw-nav-link" href="/example-org/api-keys/">API keys</a></li><li><a class="cw-nav-link" href="organization-members.html">Members</a></li><li><a class="cw-nav-link" href="organization-billing.html">Billing</a></li></ul>
+</nav></aside><div class="cw-context-main cw-settings-content">
+    <header class="cw-page-header cw-page-header--stacked">
+      <div class="cw-page-header-row">
+        <h1 class="cw-page-title">Cache</h1>
+        <span class="cw-badge" data-tone="success">Enabled</span>
+      </div>
+      <p class="cw-page-description">Manage Build Cache storage, retention, scope purges, and external CI OIDC rules for Example organization.</p>
+    </header>
+
+    <section class="cw-section" aria-labelledby="cache-usage-title">
+      <div class="cw-section-header">
+        <div>
+          <h2 id="cache-usage-title" class="cw-section-title">Storage &amp; billing</h2>
+          <p class="cw-section-description">Active stored cache bytes sampled from codewire-cache against your plan's included quota. Cache egress is $0 across all plans.</p>
+        </div>
+        <span class="cw-badge" data-tone="warning">Overage active</span>
+      </div>
+      <ul class="cw-settings-rows">
+        <li class="cw-settings-row">
+          <div class="cw-settings-row-copy">
+            <span class="cw-settings-row-label">Current storage</span>
+            <span class="cw-settings-row-desc">Included quota for plan pro</span>
+          </div>
+          <div class="cw-settings-row-control">
+            <strong>30 GiB</strong>
+            <span class="cw-muted">/ 25 GiB included</span>
+          </div>
+        </li>
+        <li class="cw-settings-row">
+          <div class="cw-settings-row-copy">
+            <span class="cw-settings-row-label">LRU quota cap</span>
+            <span class="cw-settings-row-desc">Automatic LRU sweeper evicts expired entries first, then oldest non-protected scopes above this cap.</span>
+          </div>
+          <div class="cw-settings-row-control"><strong>50 GiB</strong></div>
+        </li>
+        <li class="cw-settings-row">
+          <div class="cw-settings-row-copy">
+            <span class="cw-settings-row-label">Overage storage</span>
+            <span class="cw-settings-row-desc">Billed at €0.0001 / GiB-hour above included quota ($0 egress).</span>
+          </div>
+          <div class="cw-settings-row-control"><strong>5 GiB</strong></div>
+        </li>
+        <li class="cw-settings-row">
+          <div class="cw-settings-row-copy">
+            <span class="cw-settings-row-label">Retention &amp; reserve</span>
+            <span class="cw-settings-row-desc">Protected scopes (main, release) keep reserved capacity during LRU eviction.</span>
+          </div>
+          <div class="cw-settings-row-control"><span>14 days TTL · 50% protected reserve</span></div>
+        </li>
+        <li class="cw-settings-row">
+          <div class="cw-settings-row-copy"><span class="cw-settings-row-label">Last sampled</span></div>
+          <div class="cw-settings-row-control"><code>2026-12-21T10:05:00Z</code></div>
+        </li>
+        <li class="cw-settings-row">
+          <div class="cw-settings-row-copy"><span class="cw-settings-row-label">Policy version</span></div>
+          <div class="cw-settings-row-control"><code>v7</code></div>
+        </li>
+      </ul>
+    </section>
+
+    <section class="cw-section" aria-labelledby="cache-config-title">
+      <div class="cw-section-header">
+        <div>
+          <h2 id="cache-config-title" class="cw-section-title">Configuration</h2>
+          <p class="cw-section-description">Control Build Cache enablement, LRU quota cap, protected scope reserve, and default object TTL.</p>
+        </div>
+      </div>
+      <form class="cw-form" method="post" action="/example-org/cache/_actions/save">
+        <div class="cw-field">
+          <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="enabled" value="1" checked><span>Enable Build Cache for this organization</span></label>
+        </div>
+        <div class="cw-field">
+          <label class="cw-label" for="cache-quota-gib">Storage quota cap (GiB)</label>
+          <input class="cw-input" id="cache-quota-gib" name="quota_gib" type="number" min="0" step="1" required value="50">
+          <p class="cw-field-help">Maximum stored cache size before the background LRU sweeper evicts oldest objects.</p>
+        </div>
+        <div class="cw-field">
+          <label class="cw-label" for="cache-protected-reserve">Protected scope reserve (%)</label>
+          <input class="cw-input" id="cache-protected-reserve" name="protected_reserve_pct" type="number" min="0" max="100" step="1" required value="50">
+          <p class="cw-field-help">Percentage of quota reserved for protected scopes (main, release) before non-protected scopes.</p>
+        </div>
+        <div class="cw-field">
+          <label class="cw-label" for="cache-default-ttl">Default object TTL (days)</label>
+          <input class="cw-input" id="cache-default-ttl" name="default_ttl_days" type="number" min="1" max="365" step="1" required value="14">
+          <p class="cw-field-help">Objects expire automatically after this many days without access (1–365 days).</p>
+        </div>
+        <div class="cw-form-actions">
+          <button class="cw-button" type="submit">Save configuration</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="cw-section" aria-labelledby="cache-oidc-title">
+      <div class="cw-section-header">
+        <div>
+          <h2 id="cache-oidc-title" class="cw-section-title">External CI OIDC rules</h2>
+          <p class="cw-section-description">Authorize Forgejo Actions, GitHub Actions, or GitLab CI workflows to exchange short-lived OIDC JWTs for scoped cache tokens.</p>
+        </div>
+      </div>
+      <ul class="cw-settings-rows">
+        <li class="cw-settings-row">
+          <div class="cw-settings-row-copy">
+            <span class="cw-settings-row-label"><strong>main-ci</strong> · <code>#10</code></span>
+            <span class="cw-settings-row-desc"><code>https://token.actions.githubusercontent.com</code></span>
+            <span class="cw-settings-row-desc">Claims: event_name=push, ref=refs/heads/main, repository=acme/app</span>
+            <span class="cw-settings-row-desc">Read: main · Write: main · webdav, cas</span>
+          </div>
+          <div class="cw-settings-row-control">
+            <button class="cw-button cw-button--outline cw-button--small" type="button" data-dialog-open="delete-cache-oidc-rule-1" aria-haspopup="dialog" aria-controls="delete-cache-oidc-rule-1">Remove</button>
+          </div>
+        </li>
+      </ul>
+    </section>
+
+    <section class="cw-section cw-section--danger" aria-labelledby="cache-purge-title">
+      <div class="cw-section-header">
+        <div>
+          <h2 id="cache-purge-title" class="cw-section-title">Purge cache scope</h2>
+          <p class="cw-section-description">Invalidate cached objects for a scope (such as main, release, pr/42, or sandbox/&lt;id&gt;) and bump policy version.</p>
+        </div>
+        <button class="cw-button cw-danger-button" type="button" data-dialog-open="purge-org-cache" aria-haspopup="dialog" aria-controls="purge-org-cache">Purge cache scope</button>
+      </div>
+    </section>
+
+    <dialog class="cw-dialog" data-dialog id="purge-org-cache" aria-labelledby="purge-org-cache-title">
+      <header class="cw-dialog-header"><h2 id="purge-org-cache-title">Purge cache scope?</h2></header>
+      <form class="cw-dialog-body cw-form" method="post" action="/example-org/cache/_actions/purge">
+        <p>This invalidates cached artifacts in the target scope and increments the organization cache policy version. Subsequent builds will repopulate the cache.</p>
+        <div class="cw-field">
+          <label class="cw-label" for="cache-purge-scope">Scope</label>
+          <input class="cw-input" id="cache-purge-scope" name="scope" type="text" required placeholder="pr/42" autocomplete="off">
+          <p class="cw-field-help">Lowercase scope name, e.g. main, release, pr/42, or sandbox/env-123.</p>
+        </div>
+        <div class="cw-field">
+          <label class="cw-label" for="cache-purge-prefix">Optional key prefix</label>
+          <input class="cw-input" id="cache-purge-prefix" name="prefix" type="text" placeholder="webdav/" autocomplete="off">
+        </div>
+        <div class="cw-dialog-actions">
+          <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+          <button class="cw-button cw-danger-button" type="submit">Purge scope</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog class="cw-dialog" data-dialog id="delete-cache-oidc-rule-1" aria-labelledby="delete-cache-oidc-title-rule-1">
+      <header class="cw-dialog-header"><h2 id="delete-cache-oidc-title-rule-1">Remove OIDC rule?</h2></header>
+      <form class="cw-dialog-body cw-form" method="post" action="/example-org/cache/_actions/oidc/delete">
+        <input type="hidden" name="rule_id" value="rule-1">
+        <p>Remove the OIDC rule main-ci and bump the organization policy version? Active tokens minted by this rule will stop working within seconds.</p>
+        <div class="cw-dialog-actions">
+          <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+          <button class="cw-button cw-danger-button" type="submit">Remove</button>
+        </div>
+      </form>
+    </dialog>
+  </div></div></div></main>
+</body>
+</html>

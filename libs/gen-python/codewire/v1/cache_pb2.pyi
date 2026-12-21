@@ -25,6 +25,26 @@ class CacheOrgConfig(_message.Message):
     updated_at: _timestamp_pb2.Timestamp
     def __init__(self, org_id: _Optional[str] = ..., enabled: bool = ..., quota_bytes: _Optional[int] = ..., protected_reserve_pct: _Optional[int] = ..., default_ttl_days: _Optional[int] = ..., policy_version: _Optional[int] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
+class CacheUsageSummary(_message.Message):
+    __slots__ = ("active_bytes", "included_bytes", "overage_bytes", "overage_rate_nano_eur_per_gib_hour", "plan_key", "rate_card", "has_usage_sample", "last_sampled_at")
+    ACTIVE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    INCLUDED_BYTES_FIELD_NUMBER: _ClassVar[int]
+    OVERAGE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    OVERAGE_RATE_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
+    PLAN_KEY_FIELD_NUMBER: _ClassVar[int]
+    RATE_CARD_FIELD_NUMBER: _ClassVar[int]
+    HAS_USAGE_SAMPLE_FIELD_NUMBER: _ClassVar[int]
+    LAST_SAMPLED_AT_FIELD_NUMBER: _ClassVar[int]
+    active_bytes: int
+    included_bytes: int
+    overage_bytes: int
+    overage_rate_nano_eur_per_gib_hour: int
+    plan_key: str
+    rate_card: str
+    has_usage_sample: bool
+    last_sampled_at: _timestamp_pb2.Timestamp
+    def __init__(self, active_bytes: _Optional[int] = ..., included_bytes: _Optional[int] = ..., overage_bytes: _Optional[int] = ..., overage_rate_nano_eur_per_gib_hour: _Optional[int] = ..., plan_key: _Optional[str] = ..., rate_card: _Optional[str] = ..., has_usage_sample: bool = ..., last_sampled_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
 class CacheOidcRule(_message.Message):
     __slots__ = ("id", "org_id", "priority", "name", "issuer", "match_claims", "read_scopes", "write_scope_template", "allowed_protocols", "max_ttl_secs", "created_by", "created_at")
     class MatchClaimsEntry(_message.Message):
@@ -67,10 +87,12 @@ class GetCacheConfigRequest(_message.Message):
     def __init__(self, org_id: _Optional[str] = ...) -> None: ...
 
 class GetCacheConfigResponse(_message.Message):
-    __slots__ = ("config",)
+    __slots__ = ("config", "usage")
     CONFIG_FIELD_NUMBER: _ClassVar[int]
+    USAGE_FIELD_NUMBER: _ClassVar[int]
     config: CacheOrgConfig
-    def __init__(self, config: _Optional[_Union[CacheOrgConfig, _Mapping]] = ...) -> None: ...
+    usage: CacheUsageSummary
+    def __init__(self, config: _Optional[_Union[CacheOrgConfig, _Mapping]] = ..., usage: _Optional[_Union[CacheUsageSummary, _Mapping]] = ...) -> None: ...
 
 class UpdateCacheConfigRequest(_message.Message):
     __slots__ = ("org_id", "enabled", "quota_bytes", "protected_reserve_pct", "default_ttl_days")

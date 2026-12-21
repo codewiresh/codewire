@@ -17,6 +17,7 @@ Written first for Slice 1 (#5935); every step is **not yet observed**.
 | `cache-forgejo-ci-split` | #5935 | not yet observed | not yet observed |
 | `cache-sandbox-cold-build` | #5935 | not yet observed | not yet observed |
 | `cache-security-boundaries` | #5935 | not yet observed | not yet observed |
+| `cache-org-settings-ui` | #7880 | not yet observed | not yet observed |
 
 ## 1. `cache-oidc-rules`: configure and list organization CI OIDC rules
 
@@ -105,4 +106,37 @@ Written first for Slice 1 (#5935); every step is **not yet observed**.
   5. Attach a Sandbox under `locked` egress policy and confirm writable cache
      is not enabled.
 - **Proof:** exact HTTP/gRPC refusal status codes for all five checks.
+- **Observed:** not yet observed.
+
+## 5. `cache-org-settings-ui`: manage Build Cache in Organization Settings
+
+- **Entry points:** `/{slug}/cache/` inside Organization Settings (Settings modal
+  and direct URL), `POST /{slug}/cache/_actions/save`,
+  `POST /{slug}/cache/_actions/purge`, `POST /{slug}/cache/_actions/oidc/create`,
+  and `POST /{slug}/cache/_actions/oidc/delete`.
+- **States to exercise:** non-admin member refusal (`403` and hidden nav link),
+  disabled state with zero usage sampled, enabled state with usage vs plan
+  included quota and overage rate/status, quota/retention/reserve update,
+  CSRF-protected scope purge behind an explicit confirmation dialog (including
+  invalid scope error handling), and external CI OIDC rule creation and removal.
+- **Driving it:**
+  1. Sign in as a non-admin organization member; verify `Cache` does not appear
+     in Organization Settings navigation and `GET /{slug}/cache/` returns `403`.
+  2. Sign in as an organization admin and open Settings -> Organization ->
+     `Cache` (`/{slug}/cache/`).
+  3. Inspect Storage & billing: verify active stored bytes vs plan included
+     quota, configured LRU quota cap, overage rate/status (`$0` egress),
+     default TTL, protected scope reserve percentage, and `policy_version`.
+  4. Enable Build Cache, adjust quota cap / protected reserve / default TTL,
+     and submit; confirm the updated values and incremented `policy_version`
+     persist after reload.
+  5. Add an external CI OIDC rule (e.g. `main` push rule) and confirm it
+     appears in priority order; remove it behind the confirmation dialog and
+     confirm it disappears.
+  6. Open the `Purge cache scope` confirmation dialog, submit a valid scope
+     (e.g. `pr/42`), and confirm the success banner and incremented
+     `policy_version`; submit an invalid scope (e.g. `../bad`) and confirm an
+     actionable error alert is shown without losing page context.
+- **Proof:** SSR/unit tests, design fixtures, and live observation on Dev.
+- **Gotchas:** all mutations require a valid `_csrf` token and org-admin role.
 - **Observed:** not yet observed.
