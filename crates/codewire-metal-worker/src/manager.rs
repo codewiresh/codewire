@@ -108,6 +108,90 @@ pub(crate) enum ShardSlot {
     Ready(Box<ManagedVm>),
 }
 
+/// RAII rollback guard for `MetalVmManager::create_vm` / `provision_vm`.
+///
+/// Guarantees that every resource reserved during provisioning (shard slot,
+/// capacity counters, UID slot, state directory, credentials, cgroup, netns,
+/// UFFD session, eBPF TAP attachment) is deterministically released on BOTH
+/// explicit `Err(...)` returns AND async future cancellation (e.g., when an
+/// HTTP client disconnects or times out mid-`vmm.launch().await`).
+struct ProvisioningGuard<'a> {
+    manager: &'a MetalVmManager,
+    vm_id: String,
+    slot_reserved: bool,
+    capacity_reserved: Option<crate::types::VmResources>,
+    uid_slot: Option<UidSlot>,
+    vm_state_dir: Option<PathBuf>,
+    credentials: Option<ScopedVmCredentials>,
+    cgroup: Option<CgroupHandle>,
+    netns: Option<NetnsHandle>,
+    uffd_session: Option<Arc<ActiveUffdSession>>,
+    tap_attached: bool,
+}
+
+impl<'a> ProvisioningGuard<'a> {
+    fn new(manager: &'a MetalVmManager, vm_id: String) -> Self {
+        Self {
+            manager,
+            vm_id,
+            slot_reserved: true,
+            capacity_reserved: None,
+            uid_slot: None,
+            vm_state_dir: None,
+            credentials: None,
+            cgroup: None,
+            netns: None,
+            uffd_session: None,
+            tap_attached: false,
+        }
+    }
+
+    fn defuse(mut self) {
+        self.slot_reserved = false;
+        self.capacity_reserved = None;
+        self.uid_slot = None;
+        self.vm_state_dir = None;
+        self.credentials = None;
+        self.cgroup = None;
+        self.netns = None;
+        self.uffd_session = None;
+        self.tap_attached = false;
+    }
+}
+
+impl Drop for ProvisioningGuard<'_> {
+    fn drop(&mut self) {
+        if self.tap_attached {
+            self.manager.tap_ebpf.detach_vm(&self.vm_id);
+        }
+        if let Some(session) = self.uffd_session.take() {
+            session.cancel_and_abort();
+        }
+        if let Some(netns) = self.netns.take() {
+            let _ = self.manager.netns.destroy(&netns);
+        }
+        if let Some(cgroup) = self.cgroup.take() {
+            let _ = self.manager.cgroups.destroy(&cgroup);
+        }
+        if let Some(credentials) = self.credentials.take() {
+            credentials.wipe();
+        }
+        if let Some(vm_state_dir) = self.vm_state_dir.take() {
+            let _ = fs::remove_dir_all(&vm_state_dir);
+        }
+        if self.slot_reserved {
+            self.manager.release_provisioning_slot(&self.vm_id);
+        }
+        if let Some(uid_slot) = self.uid_slot.take() {
+            self.manager.uid_pool.release(uid_slot);
+        }
+        if let Some(resources) = self.capacity_reserved.take() {
+            self.manager
+                .release_capacity(resources.vcpus, resources.memory_mib);
+        }
+    }
+}
+
 /// High-concurrency sharded VM manager for a single bare-metal Talos node.
 pub struct MetalVmManager {
     pub(crate) config: WorkerConfig,
@@ -464,30 +548,15 @@ impl MetalVmManager {
             shard.insert(req.vm_id.clone(), ShardSlot::Provisioning);
         }
 
-        if let Err(err) = self.reserve_capacity(req.resources.vcpus, req.resources.memory_mib) {
-            self.release_provisioning_slot(&req.vm_id);
-            return Err(err);
-        }
-        let uid_slot = match self.uid_pool.allocate() {
-            Ok(slot) => slot,
-            Err(err) => {
-                self.release_capacity(req.resources.vcpus, req.resources.memory_mib);
-                self.release_provisioning_slot(&req.vm_id);
-                return Err(err);
-            }
-        };
+        let mut guard = ProvisioningGuard::new(self, req.vm_id.clone());
 
-        let vm_id_for_cleanup = req.vm_id.clone();
-        let result = self.provision_vm(req, uid_slot).await;
-        match result {
-            Ok(record) => Ok(record),
-            Err((err, resources)) => {
-                self.uid_pool.release(uid_slot);
-                self.release_capacity(resources.vcpus, resources.memory_mib);
-                self.release_provisioning_slot(&vm_id_for_cleanup);
-                Err(err)
-            }
-        }
+        self.reserve_capacity(req.resources.vcpus, req.resources.memory_mib)?;
+        guard.capacity_reserved = Some(req.resources);
+
+        let uid_slot = self.uid_pool.allocate()?;
+        guard.uid_slot = Some(uid_slot);
+
+        self.provision_vm(req, uid_slot, guard).await
     }
 
     fn release_provisioning_slot(&self, vm_id: &str) {
@@ -507,34 +576,24 @@ impl MetalVmManager {
         &self,
         req: CreateVmRequest,
         uid_slot: UidSlot,
-    ) -> Result<VmRecord, (WorkerError, crate::types::VmResources)> {
+        mut guard: ProvisioningGuard<'_>,
+    ) -> Result<VmRecord, WorkerError> {
         let resources = req.resources;
         let vm_state_dir = self.config.state_root.join("vms").join(&req.vm_id);
-        if let Err(err) = fs::create_dir_all(&vm_state_dir)
+        fs::create_dir_all(&vm_state_dir)
             .and_then(|()| fs::set_permissions(&vm_state_dir, fs::Permissions::from_mode(0o700)))
-        {
-            return Err((WorkerError::Io(err), resources));
-        }
-        if let Err(err) = chown_if_root(&vm_state_dir, uid_slot.uid, uid_slot.gid) {
-            // Best-effort cleanup of the newly created state dir on rollback.
-            let _ = fs::remove_dir_all(&vm_state_dir);
-            return Err((err, resources));
-        }
+            .map_err(WorkerError::Io)?;
+        guard.vm_state_dir = Some(vm_state_dir.clone());
+        chown_if_root(&vm_state_dir, uid_slot.uid, uid_slot.gid)?;
 
-        let credentials = match ScopedVmCredentials::materialize(
+        let credentials = ScopedVmCredentials::materialize(
             &vm_state_dir,
             &req.daemon_token,
             &req.egress_token,
             uid_slot.uid,
             uid_slot.gid,
-        ) {
-            Ok(creds) => creds,
-            Err(err) => {
-                // Best-effort cleanup of the newly created state dir on rollback.
-                let _ = fs::remove_dir_all(&vm_state_dir);
-                return Err((err, resources));
-            }
-        };
+        )?;
+        guard.credentials = Some(credentials.clone());
         let _ = fs::write(vm_state_dir.join("claim.uid"), req.claim_uid.as_bytes());
 
         let burst_vcpus = Self::effective_burst_vcpus(
@@ -547,124 +606,64 @@ impl MetalVmManager {
             vcpus: burst_vcpus,
             ..resources
         };
-        let cgroup = match self.cgroups.create(&req.vm_id, effective_resources) {
-            Ok(cg) => cg,
-            Err(err) => {
-                credentials.wipe();
-                let _ = fs::remove_dir_all(&vm_state_dir);
-                return Err((err, resources));
-            }
-        };
+        let cgroup = self.cgroups.create(&req.vm_id, effective_resources)?;
+        guard.cgroup = Some(cgroup.clone());
         if burst_vcpus > resources.vcpus {
             let weight = resources.vcpus.saturating_mul(100).clamp(1, 10_000);
-            if let Err(err) = self.cgroups.set_cpu_weight(&cgroup, weight) {
-                let _ = self.cgroups.destroy(&cgroup);
-                credentials.wipe();
-                let _ = fs::remove_dir_all(&vm_state_dir);
-                return Err((err, resources));
-            }
+            self.cgroups.set_cpu_weight(&cgroup, weight)?;
         }
 
-        let netns = match self.netns.create(&req.vm_id, uid_slot.slot_index) {
-            Ok(ns) => ns,
-            Err(err) => {
-                let _ = self.cgroups.destroy(&cgroup);
-                credentials.wipe();
-                let _ = fs::remove_dir_all(&vm_state_dir);
-                return Err((err, resources));
-            }
-        };
+        let netns = self.netns.create(&req.vm_id, uid_slot.slot_index)?;
+        guard.netns = Some(netns.clone());
 
         let disk_path = vm_state_dir.join("disk.raw");
         let snapshot_dir = match &req.launch_mode {
             LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => None,
             LaunchMode::GoldenSnapshotFork { snapshot_id } => {
                 if validate_vm_id(snapshot_id).is_err() {
-                    let _ = self.netns.destroy(&netns);
-                    let _ = self.cgroups.destroy(&cgroup);
-                    credentials.wipe();
-                    let _ = fs::remove_dir_all(&vm_state_dir);
-                    return Err((
-                        WorkerError::InvalidRequest(format!("invalid snapshot_id {snapshot_id:?}")),
-                        resources,
-                    ));
+                    return Err(WorkerError::InvalidRequest(format!(
+                        "invalid snapshot_id {snapshot_id:?}"
+                    )));
                 }
                 let golden_dir = self.config.snapshot_root.join(snapshot_id);
                 if golden_dir.join("config.json").exists() {
-                    match prepare_cow_restore_dir(&golden_dir, &vm_state_dir, &disk_path, uid_slot)
-                    {
-                        Ok(restore_dir) => Some(restore_dir),
-                        Err(err) => {
-                            let _ = self.netns.destroy(&netns);
-                            let _ = self.cgroups.destroy(&cgroup);
-                            credentials.wipe();
-                            let _ = fs::remove_dir_all(&vm_state_dir);
-                            return Err((err, resources));
-                        }
-                    }
+                    Some(prepare_cow_restore_dir(
+                        &golden_dir,
+                        &vm_state_dir,
+                        &disk_path,
+                        uid_slot,
+                    )?)
                 } else {
                     Some(golden_dir)
                 }
             }
             LaunchMode::UffdLazyWake { snapshot_id, .. } => {
                 if validate_vm_id(snapshot_id).is_err() {
-                    let _ = self.netns.destroy(&netns);
-                    let _ = self.cgroups.destroy(&cgroup);
-                    credentials.wipe();
-                    let _ = fs::remove_dir_all(&vm_state_dir);
-                    return Err((
-                        WorkerError::InvalidRequest(format!("invalid snapshot_id {snapshot_id:?}")),
-                        resources,
-                    ));
+                    return Err(WorkerError::InvalidRequest(format!(
+                        "invalid snapshot_id {snapshot_id:?}"
+                    )));
                 }
                 Some(self.config.snapshot_root.join(snapshot_id))
             }
         };
 
-        let uffd_session = match self
+        let uffd_session = self
             .prepare_uffd_session(&req.organization_id, &req.launch_mode)
-            .await
-        {
-            Ok(session) => session,
-            Err(err) => {
-                let _ = self.netns.destroy(&netns);
-                let _ = self.cgroups.destroy(&cgroup);
-                credentials.wipe();
-                let _ = fs::remove_dir_all(&vm_state_dir);
-                return Err((err, resources));
-            }
-        };
+            .await?;
+        guard.uffd_session = uffd_session.clone();
 
         if matches!(req.launch_mode, LaunchMode::ColdBoot) && !disk_path.exists() {
             const DEFAULT_SPARSE_DISK_BYTES: u64 = 64 * 1024 * 1024;
-            let init_disk = fs::OpenOptions::new()
+            fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .open(&disk_path)
                 .and_then(|file| {
                     file.set_len(DEFAULT_SPARSE_DISK_BYTES)?;
                     fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o600))
-                });
-            if let Err(err) = init_disk {
-                if let Some(session) = &uffd_session {
-                    session.cancel_and_abort();
-                }
-                let _ = self.netns.destroy(&netns);
-                let _ = self.cgroups.destroy(&cgroup);
-                credentials.wipe();
-                let _ = fs::remove_dir_all(&vm_state_dir);
-                return Err((WorkerError::Io(err), resources));
-            }
-            if let Err(err) = chown_if_root(&disk_path, uid_slot.uid, uid_slot.gid) {
-                if let Some(session) = &uffd_session {
-                    session.cancel_and_abort();
-                }
-                let _ = self.netns.destroy(&netns);
-                let _ = self.cgroups.destroy(&cgroup);
-                credentials.wipe();
-                let _ = fs::remove_dir_all(&vm_state_dir);
-                return Err((err, resources));
-            }
+                })
+                .map_err(WorkerError::Io)?;
+            chown_if_root(&disk_path, uid_slot.uid, uid_slot.gid)?;
         }
 
         let launch_spec = VmmLaunchSpec {
@@ -687,16 +686,7 @@ impl MetalVmManager {
             &cgroup,
             DiskIoLimits::default(),
         );
-        if let Err(err) = self.admission.admit(&admission_req) {
-            if let Some(session) = &uffd_session {
-                session.cancel_and_abort();
-            }
-            let _ = self.netns.destroy(&netns);
-            let _ = self.cgroups.destroy(&cgroup);
-            credentials.wipe();
-            let _ = fs::remove_dir_all(&vm_state_dir);
-            return Err((err, resources));
-        }
+        self.admission.admit(&admission_req)?;
 
         let tenant_vni = req
             .tenant_vni
@@ -706,22 +696,14 @@ impl MetalVmManager {
             .parse()
             .unwrap_or(Ipv4Addr::new(100, 64, 1, 1));
         let virtual_ip = req.virtual_ip.unwrap_or(guest_ip_v4);
-        if let Err(err) = self.tap_ebpf.attach_vm(
+        self.tap_ebpf.attach_vm(
             &req.vm_id,
             &req.organization_id,
             tenant_vni,
             guest_ip_v4,
             virtual_ip,
-        ) {
-            if let Some(session) = &uffd_session {
-                session.cancel_and_abort();
-            }
-            let _ = self.netns.destroy(&netns);
-            let _ = self.cgroups.destroy(&cgroup);
-            credentials.wipe();
-            let _ = fs::remove_dir_all(&vm_state_dir);
-            return Err((err, resources));
-        }
+        )?;
+        guard.tap_attached = true;
 
         let migration_epoch = req.migration_epoch.unwrap_or(INITIAL_MIGRATION_EPOCH);
         let daemon_addr = if req.virtual_ip.is_some() {
@@ -778,20 +760,7 @@ impl MetalVmManager {
             );
         }
 
-        let vmm_handle = match self.vmm.launch(&launch_spec).await {
-            Ok(handle) => handle,
-            Err(err) => {
-                self.tap_ebpf.detach_vm(&req.vm_id);
-                if let Some(session) = &uffd_session {
-                    session.cancel_and_abort();
-                }
-                let _ = self.netns.destroy(&netns);
-                let _ = self.cgroups.destroy(&cgroup);
-                credentials.wipe();
-                let _ = fs::remove_dir_all(&vm_state_dir);
-                return Err((err, resources));
-            }
-        };
+        let vmm_handle = self.vmm.launch(&launch_spec).await?;
 
         #[cfg(target_os = "linux")]
         if crate::fs_guard::is_effective_root() && self.vmm.requires_existing_artifact_paths() {
@@ -800,30 +769,14 @@ impl MetalVmManager {
                 .vsock_socket(&req.vm_id)
                 .map_or(uid_slot.uid, |(_, _, uid)| uid);
             if let Err(err) = crate::fs_guard::verify_pid_uid(vmm_handle.pid, expected_uid) {
-                self.tap_ebpf.detach_vm(&req.vm_id);
-                if let Some(session) = &uffd_session {
-                    session.cancel_and_abort();
-                }
                 let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
-                let _ = self.netns.destroy(&netns);
-                let _ = self.cgroups.destroy(&cgroup);
-                credentials.wipe();
-                let _ = fs::remove_dir_all(&vm_state_dir);
-                return Err((err, resources));
+                return Err(err);
             }
         }
 
         if let Err(err) = self.cgroups.attach_pid(&cgroup, vmm_handle.pid) {
-            self.tap_ebpf.detach_vm(&req.vm_id);
-            if let Some(session) = &uffd_session {
-                session.cancel_and_abort();
-            }
             let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
-            let _ = self.netns.destroy(&netns);
-            let _ = self.cgroups.destroy(&cgroup);
-            credentials.wipe();
-            let _ = fs::remove_dir_all(&vm_state_dir);
-            return Err((err, resources));
+            return Err(err);
         }
 
         record.phase = VmPhase::Running;
@@ -848,6 +801,7 @@ impl MetalVmManager {
                 .unwrap_or_else(PoisonError::into_inner);
             shard.insert(req.vm_id, ShardSlot::Ready(Box::new(managed)));
         }
+        guard.defuse();
         Ok(record)
     }
 
@@ -1905,5 +1859,161 @@ mod tests {
             .expect("create dedicated VM");
         assert_eq!(dedicated.resources.vcpus, 1);
         assert_eq!(dedicated.burst_vcpus, None);
+    }
+
+    #[tokio::test]
+    async fn cancelled_create_vm_releases_capacity_uid_and_launching_slot() {
+        struct HangingLaunchVmm {
+            started: Arc<tokio::sync::Notify>,
+            allow_complete: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl VmmBackend for HangingLaunchVmm {
+            async fn launch(&self, _spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+                self.started.notify_one();
+                if self.allow_complete.load(Ordering::Acquire) {
+                    return Ok(VmmHandle {
+                        pid: 4242,
+                        api_socket: PathBuf::from("/tmp/mock-vmm.sock"),
+                    });
+                }
+                std::future::pending::<Result<VmmHandle, WorkerError>>().await
+            }
+
+            async fn pause(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            async fn snapshot(
+                &self,
+                _vm_id: &str,
+                _handle: &VmmHandle,
+                _destination_dir: &Path,
+            ) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            async fn destroy(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            async fn receive_migration(
+                &self,
+                _vm_id: &str,
+                _handle: &VmmHandle,
+                _receiver_url: &MigrationTransportUrl,
+            ) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            async fn send_migration(
+                &self,
+                _vm_id: &str,
+                _handle: &VmmHandle,
+                _destination_url: &MigrationTransportUrl,
+            ) -> Result<crate::vmm::MigrationTransferStats, WorkerError> {
+                Ok(crate::vmm::MigrationTransferStats {
+                    bytes_transferred: 0,
+                    transfer_duration_ms: 0,
+                    sparse_pagemap_enabled: false,
+                })
+            }
+
+            fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+                Ok(true)
+            }
+
+            fn requires_existing_artifact_paths(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let started = Arc::new(tokio::sync::Notify::new());
+        let allow_complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let vmm = Arc::new(HangingLaunchVmm {
+            started: Arc::clone(&started),
+            allow_complete: Arc::clone(&allow_complete),
+        });
+        let manager = Arc::new(
+            MetalVmManager::new(
+                WorkerConfig {
+                    node_name: "metal-cancel-0".into(),
+                    state_root: dir.path().join("state"),
+                    kernel_path: dir.path().join("vmlinux"),
+                    snapshot_root: dir.path().join("snapshots"),
+                    total_vcpus: 4,
+                    total_memory_mib: 8192,
+                    max_vms: 2,
+                    uid_base: 210_000,
+                },
+                Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+                Arc::new(crate::netns::InMemoryNetnsManager::default()),
+                vmm,
+            )
+            .expect("manager"),
+        );
+
+        let make_req = || CreateVmRequest {
+            vm_id: "sandbox-cancel-1".into(),
+            environment_id: "env-cancel-1".into(),
+            organization_id: "org-cancel-1".into(),
+            claim_uid: "claim-cancel-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 4,
+                memory_mib: 8192,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "daemon-tok-cancel".into(),
+            egress_token: "egress-tok-cancel".into(),
+            image_digest: None,
+            image_ref: Some("ubuntu:24.04".into()),
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+        };
+
+        // Start create_vm, wait until vmm.launch() is active (so capacity, UID,
+        // credentials, and ShardSlot::Launching are all reserved), then abort/drop
+        // the future to simulate an HTTP client timeout or disconnect.
+        let mgr_task = Arc::clone(&manager);
+        let handle = tokio::spawn(async move { mgr_task.create_vm(make_req()).await });
+        started.notified().await;
+        assert_eq!(manager.capacity().used_memory_mib, 8192);
+        assert!(manager.get_vm("sandbox-cancel-1").is_ok());
+
+        handle.abort();
+        let _ = handle.await;
+
+        // Every reserved resource must be released immediately on drop.
+        let cap = manager.capacity();
+        assert_eq!(cap.used_memory_mib, 0);
+        assert_eq!(cap.used_vcpus, 0);
+        assert_eq!(cap.active_vms, 0);
+        assert!(matches!(
+            manager.get_vm("sandbox-cancel-1"),
+            Err(WorkerError::NotFound(_))
+        ));
+        assert!(!dir.path().join("state/vms/sandbox-cancel-1").exists());
+
+        // Re-creating the exact same VM with full node memory must now succeed.
+        allow_complete.store(true, Ordering::Release);
+        let recreated = manager
+            .create_vm(make_req())
+            .await
+            .expect("recreate after cancelled launch must succeed");
+        assert_eq!(recreated.phase, VmPhase::Running);
     }
 }

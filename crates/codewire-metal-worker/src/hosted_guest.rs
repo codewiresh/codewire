@@ -392,6 +392,44 @@ struct CachedOciImage {
     build_id: String,
 }
 
+struct InFlightOciPullGuard<'a> {
+    in_flight: &'a Mutex<HashMap<String, Arc<Notify>>>,
+    key: String,
+}
+
+impl Drop for InFlightOciPullGuard<'_> {
+    fn drop(&mut self) {
+        let notify = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+        if let Some(notify) = notify {
+            notify.notify_waiters();
+        }
+    }
+}
+
+struct OciPullCleanupGuard {
+    engine_root: Option<PathBuf>,
+    tmp_dir: Option<PathBuf>,
+    helper_cgroup: Option<crate::fs_guard::EphemeralHelperCgroup>,
+}
+
+impl Drop for OciPullCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(cg) = self.helper_cgroup.take() {
+            cg.kill_and_drain(Duration::from_secs(2));
+        }
+        if let Some(engine_root) = self.engine_root.take() {
+            let _ = fs::remove_dir_all(&engine_root);
+        }
+        if let Some(tmp_dir) = self.tmp_dir.take() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+        }
+    }
+}
+
 struct OciImageCacheState {
     cache_root: PathBuf,
     staging_root: PathBuf,
@@ -1199,19 +1237,15 @@ impl HostedGuestVmmBackend {
                 continue;
             }
 
-            let pull_res = self
+            // Ensure `in_flight` is removed and waiters are woken even if this
+            // future is cancelled mid-pull (e.g. HTTP client disconnect).
+            let _in_flight_guard = InFlightOciPullGuard {
+                in_flight: &self.oci_image_cache.in_flight,
+                key: key.clone(),
+            };
+            return self
                 .pull_oci_image_into_cache(&key, &normalized_ref, spec, claim_uid, egress_token)
                 .await;
-            let notify = self
-                .oci_image_cache
-                .in_flight
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&key);
-            if let Some(notify) = notify {
-                notify.notify_waiters();
-            }
-            return pull_res;
         }
     }
 
@@ -1278,28 +1312,34 @@ impl HostedGuestVmmBackend {
             .saturating_add(u32::try_from(seq % 10_000).unwrap_or(0));
         let gid = uid;
         self.prepare_engine_root_dir(&engine_root, uid, gid)?;
-        let tmp_dir = self
+        let mut cleanup = OciPullCleanupGuard {
+            engine_root: Some(engine_root.clone()),
+            tmp_dir: None,
+            helper_cgroup: None,
+        };
+        let staging_parent = self
             .oci_image_cache
             .staging_root
             .join(format!(".tmp-{}-{seq}", &key[..12.min(key.len())]));
-        let _ = fs::remove_dir_all(&tmp_dir);
-        fs::create_dir_all(&tmp_dir).map_err(|err| {
-            let _ = fs::remove_dir_all(&engine_root);
+        let _ = fs::remove_dir_all(&staging_parent);
+        fs::create_dir_all(&staging_parent).map_err(|err| {
             WorkerError::Vmm(format!(
                 "create OCI pull staging dir {}: {err}",
-                tmp_dir.display()
+                staging_parent.display()
             ))
         })?;
-        fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            let _ = fs::remove_dir_all(&engine_root);
-            let _ = fs::remove_dir_all(&tmp_dir);
-            WorkerError::Vmm(format!("chmod {}: {err}", tmp_dir.display()))
+        cleanup.tmp_dir = Some(staging_parent.clone());
+        fs::set_permissions(&staging_parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            WorkerError::Vmm(format!("chmod {}: {err}", staging_parent.display()))
         })?;
-        crate::fs_guard::chown_no_follow_if_root(&tmp_dir, uid, gid).map_err(|err| {
-            let _ = fs::remove_dir_all(&engine_root);
-            let _ = fs::remove_dir_all(&tmp_dir);
-            WorkerError::Vmm(format!("fchown {}: {err}", tmp_dir.display()))
+        crate::fs_guard::chown_no_follow_if_root(&staging_parent, uid, gid).map_err(|err| {
+            WorkerError::Vmm(format!("fchown {}: {err}", staging_parent.display()))
         })?;
+        // `run_oci_pull_vm` calls `set_permissions(parent, 0o700)` and creates
+        // a sibling `.staging-custom-*` dir inside `target_directory.parent()`,
+        // so `target_directory` must sit one level below the pull-UID-owned
+        // `staging_parent` (never directly under root-owned `staging_root`).
+        let target_dir = staging_parent.join("out");
 
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::PullOciImage {
             config: self.config_for_supervisor().await,
@@ -1310,25 +1350,14 @@ impl HostedGuestVmmBackend {
                 egress_token: egress_token.to_owned(),
                 vcpus: spec.resources.vcpus.max(2),
                 memory_mib: spec.resources.memory_mib.max(1024),
-                target_directory: tmp_dir.clone(),
+                target_directory: target_dir.clone(),
             },
         })
-        .map_err(|err| {
-            let _ = fs::remove_dir_all(&engine_root);
-            let _ = fs::remove_dir_all(&tmp_dir);
-            WorkerError::Vmm(format!("encode pull_oci_image command: {err}"))
-        })?;
+        .map_err(|err| WorkerError::Vmm(format!("encode pull_oci_image command: {err}")))?;
         req_line.push('\n');
 
-        let mut child = match self.spawn_unprivileged_supervisor(uid, gid) {
-            Ok(child) => child,
-            Err(err) => {
-                let _ = fs::remove_dir_all(&engine_root);
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(err);
-            }
-        };
-        let helper_cgroup = child.id().and_then(|pid| {
+        let mut child = self.spawn_unprivileged_supervisor(uid, gid)?;
+        cleanup.helper_cgroup = child.id().and_then(|pid| {
             crate::fs_guard::helper_cgroup_root().and_then(|root| {
                 crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
                     &root,
@@ -1340,11 +1369,6 @@ impl HostedGuestVmmBackend {
         if let Some(mut stdin) = child.stdin.take() {
             if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
                 stop_supervisor_child(child).await;
-                if let Some(cg) = helper_cgroup {
-                    cg.kill_and_drain(Duration::from_secs(2));
-                }
-                let _ = fs::remove_dir_all(&engine_root);
-                let _ = fs::remove_dir_all(&tmp_dir);
                 return Err(WorkerError::Vmm(format!(
                     "write pull_oci_image stdin: {err}"
                 )));
@@ -1360,11 +1384,6 @@ impl HostedGuestVmmBackend {
         let reply: HostedSupervisorReply = match reader.read_line(&mut line).await {
             Ok(0) => {
                 let status = child.wait().await.ok();
-                if let Some(cg) = helper_cgroup {
-                    cg.kill_and_drain(Duration::from_secs(2));
-                }
-                let _ = fs::remove_dir_all(&engine_root);
-                let _ = fs::remove_dir_all(&tmp_dir);
                 return Err(WorkerError::Vmm(format!(
                     "pull_oci_image supervisor exited before reply (status: {status:?})"
                 )));
@@ -1373,11 +1392,6 @@ impl HostedGuestVmmBackend {
                 Ok(reply) => reply,
                 Err(err) => {
                     stop_supervisor_child(child).await;
-                    if let Some(cg) = helper_cgroup {
-                        cg.kill_and_drain(Duration::from_secs(2));
-                    }
-                    let _ = fs::remove_dir_all(&engine_root);
-                    let _ = fs::remove_dir_all(&tmp_dir);
                     return Err(WorkerError::Vmm(format!(
                         "decode pull_oci_image reply: {err}"
                     )));
@@ -1385,44 +1399,33 @@ impl HostedGuestVmmBackend {
             },
             Err(err) => {
                 stop_supervisor_child(child).await;
-                if let Some(cg) = helper_cgroup {
-                    cg.kill_and_drain(Duration::from_secs(2));
-                }
-                let _ = fs::remove_dir_all(&engine_root);
-                let _ = fs::remove_dir_all(&tmp_dir);
                 return Err(WorkerError::Vmm(format!(
                     "read pull_oci_image reply: {err}"
                 )));
             }
         };
         let _ = child.wait().await;
-        if let Some(cg) = helper_cgroup {
+        if let Some(cg) = cleanup.helper_cgroup.take() {
             cg.kill_and_drain(Duration::from_secs(2));
         }
-        let _ = fs::remove_dir_all(&engine_root);
+        if let Some(dir) = cleanup.engine_root.take() {
+            let _ = fs::remove_dir_all(&dir);
+        }
 
         match reply {
             HostedSupervisorReply::Pulled { .. } => {
-                // Verify non-symlink regular files, chown tmp_dir + files back
+                // Verify non-symlink regular files, chown target_dir + files back
                 // to root (0:0), chmod 0500/0400, and validate record.json
                 // strictly BEFORE publishing into the shared cache.
                 let sealed_record =
-                    match seal_oci_cache_dir_for_publish(&tmp_dir, normalized_ref, Some((0, 0))) {
-                        Ok(record) => record,
-                        Err(err) => {
-                            let _ = fs::remove_dir_all(&tmp_dir);
-                            return Err(err);
-                        }
-                    };
+                    seal_oci_cache_dir_for_publish(&target_dir, normalized_ref, Some((0, 0)))?;
                 let final_dir = self.oci_image_cache.dir_for_key(key);
                 if final_dir.exists() {
-                    let _ = fs::remove_dir_all(&tmp_dir);
                     if let Some(existing) = self.oci_image_cache.load_ready(key, normalized_ref) {
                         return Ok(existing);
                     }
                 } else {
-                    fs::rename(&tmp_dir, &final_dir).map_err(|err| {
-                        let _ = fs::remove_dir_all(&tmp_dir);
+                    fs::rename(&target_dir, &final_dir).map_err(|err| {
                         WorkerError::Vmm(format!(
                             "publish cached OCI image {}: {err}",
                             final_dir.display()
@@ -1441,18 +1444,12 @@ impl HostedGuestVmmBackend {
                     build_id: sealed_record.build_id,
                 })
             }
-            HostedSupervisorReply::Error { message } => {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                Err(WorkerError::Vmm(format!(
-                    "pull custom OCI image {normalized_ref}: {message}"
-                )))
-            }
-            _ => {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                Err(WorkerError::Vmm(
-                    "unexpected reply from pull_oci_image supervisor".into(),
-                ))
-            }
+            HostedSupervisorReply::Error { message } => Err(WorkerError::Vmm(format!(
+                "pull custom OCI image {normalized_ref}: {message}"
+            ))),
+            _ => Err(WorkerError::Vmm(
+                "unexpected reply from pull_oci_image supervisor".into(),
+            )),
         }
     }
 
@@ -1850,7 +1847,8 @@ impl HostedGuestVmmBackend {
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
         // SAFETY: `drop_to_unprivileged_identity` invokes only async-signal-safe
         // syscalls (capability bounding-set drop, setgroups, setresgid,
         // setresuid, umask, PR_SET_NO_NEW_PRIVS) with no heap allocation.
@@ -2853,5 +2851,43 @@ mod tests {
         let _ = fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700));
         let _ = fs::set_permissions(ok_dir.join("vmm"), fs::Permissions::from_mode(0o700));
         let _ = fs::set_permissions(ok_dir.join("disks"), fs::Permissions::from_mode(0o700));
+    }
+
+    #[tokio::test]
+    async fn cancelled_oci_pull_clears_in_flight_and_staging_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_root = dir.path().join("r/p0");
+        let tmp_dir = dir.path().join("staging/.tmp-abc");
+        fs::create_dir_all(&engine_root).unwrap();
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let in_flight: Mutex<HashMap<String, Arc<Notify>>> = Mutex::new(HashMap::new());
+        let notify = Arc::new(Notify::new());
+        in_flight
+            .lock()
+            .unwrap()
+            .insert("img-key".to_owned(), Arc::clone(&notify));
+
+        let notified = notify.notified();
+        {
+            let _in_flight_guard = InFlightOciPullGuard {
+                in_flight: &in_flight,
+                key: "img-key".to_owned(),
+            };
+            let _cleanup_guard = OciPullCleanupGuard {
+                engine_root: Some(engine_root.clone()),
+                tmp_dir: Some(tmp_dir.clone()),
+                helper_cgroup: None,
+            };
+            // Drop both guards without completing to simulate async cancellation.
+        }
+
+        // Waiters must be woken immediately and key must be removed.
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("waiter must be woken when in-flight pull is cancelled");
+        assert!(in_flight.lock().unwrap().is_empty());
+        assert!(!engine_root.exists());
+        assert!(!tmp_dir.exists());
     }
 }
