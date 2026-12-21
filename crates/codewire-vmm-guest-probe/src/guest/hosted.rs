@@ -247,6 +247,14 @@ impl HostedState {
         create_owned_dir(&self.layout.run_dir, uid, gid)
     }
 
+    /// Returns whether the host has delivered any initial settings or tokens
+    /// yet. Pre-handover standby snapshots capture before `wait_for_first`
+    /// completes, with zero tenant state in memory or on disk.
+    fn has_received_first(&self) -> bool {
+        let received = self.lock();
+        received.settings.is_some() || received.tokens.is_some()
+    }
+
     /// Locks the hosted guest out of `Idle` before `checkpoint::resume`
     /// rotates `IDENTITY`, so any failure during resume fails closed and
     /// refuses `Thaw`, `RestoreSettings`, and `Tokens` (#6647).
@@ -398,6 +406,14 @@ impl HostedState {
 /// Active hosted control state for this boot, shared with `checkpoint::resume`
 /// and `checkpoint::act` (`Thaw`).
 static HOSTED_STATE: std::sync::OnceLock<Arc<HostedState>> = std::sync::OnceLock::new();
+
+/// Returns whether the hosted guest has already received initial settings or
+/// tokens from the host.
+pub(super) fn has_received_first() -> bool {
+    HOSTED_STATE
+        .get()
+        .is_some_and(|state| state.has_received_first())
+}
 
 /// Lock the hosted guest into `RestorePhase::Resuming` before `checkpoint::resume`
 /// rotates `IDENTITY`.

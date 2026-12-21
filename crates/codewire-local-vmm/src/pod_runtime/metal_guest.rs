@@ -6,9 +6,11 @@
 //! production guest (`cw-daemon` + `sshd` + `cwegress0` broker) without
 //! duplicating guest-boot or confinement logic.
 
-use std::collections::BTreeMap;
-use std::fs::File;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Write as _;
 use std::net::SocketAddrV4;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -16,13 +18,15 @@ use std::time::Instant;
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_DAEMON_GUEST_PORT, HostedSettings, HostedTokens, HostedWorkspaceInit,
 };
+use sha2::{Digest as _, Sha256};
 
 use super::{
     BOOT_TIMEOUT, EgressMode, POD_VM_ID, PodImageSource, PodPaths, PodRuntimeError, PodSettings,
     VmState, admit_published_image, baked_catalog, boot_request, ensure_private_dir, guest_log,
     hosted,
 };
-use crate::runner::RunningVm;
+use crate::runner::{CheckpointImageDisk, RestoreBoot, RunningVm};
+use crate::state::{CHECKPOINT_IN, CHECKPOINT_VMM_FILES};
 use crate::{CloudHypervisorRunner, RunnerConfig};
 
 /// Static node-level configuration for booting full Codewire hosted guests on
@@ -142,6 +146,14 @@ pub async fn boot_metal_hosted_standby(
     cfg: &MetalHostedGuestConfig,
     spec: &MetalHostedStandbySpec,
 ) -> Result<MetalHostedStandbyVm, PodRuntimeError> {
+    let (_runner, standby) = boot_standby_with_runner(cfg, spec).await?;
+    Ok(standby)
+}
+
+async fn boot_standby_with_runner(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalHostedStandbySpec,
+) -> Result<(CloudHypervisorRunner, MetalHostedStandbyVm), PodRuntimeError> {
     let t_boot = Instant::now();
     let engine_root = ensure_private_dir(&spec.engine_root)?;
     let run_directory = ensure_private_dir(&engine_root.join("run"))?;
@@ -267,10 +279,13 @@ pub async fn boot_metal_hosted_standby(
         t_boot.elapsed().as_millis(),
     );
 
-    Ok(MetalHostedStandbyVm {
-        running,
-        log_forwarder,
-    })
+    Ok((
+        runner,
+        MetalHostedStandbyVm {
+            running,
+            log_forwarder,
+        },
+    ))
 }
 
 /// Activate an already-started standby VM by handing over tenant settings +
@@ -442,6 +457,470 @@ pub fn seed_empty_state_disk_from_template(
     Ok(Some((dst, mode.as_str())))
 }
 
+pub const GOLDEN_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const GOLDEN_MANIFEST_FILE: &str = "manifest.json";
+const GOLDEN_KEY_DOMAIN: &[u8] = b"codewire-metal-golden-v1\0";
+
+/// Serializable metadata for a content-addressed pre-handover golden snapshot
+/// captured right after kernel + initrd + network readiness and strictly before
+/// `hosted::hand_over` or `systemd` starts (zero tenant state, zero machine-id,
+/// zero SSH host keys, zero tailnet identity).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoldenSnapshotManifest {
+    pub schema_version: u32,
+    pub key: String,
+    pub vcpus: u32,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+    pub workspace_image: String,
+    pub checkpoint_id: uuid::Uuid,
+    pub source_environment_id: uuid::Uuid,
+    pub source_generation: u64,
+    pub config_sha256: String,
+    pub state_sha256: String,
+    pub memory_bytes: u64,
+    pub setup_disk_bytes: Option<u64>,
+    pub vmm_sha256: String,
+    pub unified_disk: bool,
+    pub cw_runtime_catalog_generation: Option<String>,
+    pub daemon_vsock_port: u32,
+    pub image_disk: Option<CheckpointImageDisk>,
+}
+
+impl GoldenSnapshotManifest {
+    fn from_restore(
+        key: String,
+        spec: &MetalHostedStandbySpec,
+        workspace_image: &str,
+        restore: &RestoreBoot,
+    ) -> Self {
+        Self {
+            schema_version: GOLDEN_SNAPSHOT_SCHEMA_VERSION,
+            key,
+            vcpus: spec.vcpus,
+            memory_mib: spec.memory_mib,
+            disk_gib: spec.disk_gib,
+            workspace_image: workspace_image.to_owned(),
+            checkpoint_id: restore.checkpoint_id,
+            source_environment_id: restore.source_environment_id,
+            source_generation: restore.source_generation,
+            config_sha256: restore.config_sha256.clone(),
+            state_sha256: restore.state_sha256.clone(),
+            memory_bytes: restore.memory_bytes,
+            setup_disk_bytes: restore.setup_disk_bytes,
+            vmm_sha256: restore.vmm_sha256.clone(),
+            unified_disk: restore.unified_disk,
+            cw_runtime_catalog_generation: restore.cw_runtime_catalog_generation.clone(),
+            daemon_vsock_port: restore.daemon_vsock_port,
+            image_disk: restore.image_disk.clone(),
+        }
+    }
+
+    pub fn to_restore_boot(&self) -> RestoreBoot {
+        RestoreBoot {
+            checkpoint_id: self.checkpoint_id,
+            source_environment_id: self.source_environment_id,
+            config_sha256: self.config_sha256.clone(),
+            state_sha256: self.state_sha256.clone(),
+            memory_bytes: self.memory_bytes,
+            setup_disk_bytes: self.setup_disk_bytes,
+            vmm_sha256: self.vmm_sha256.clone(),
+            source_generation: self.source_generation,
+            skill_snapshot_sha256: None,
+            environment_projection_sha256: None,
+            managed_credential_clients: Default::default(),
+            docker: false,
+            unified_disk: self.unified_disk,
+            cw_runtime_catalog_generation: self.cw_runtime_catalog_generation.clone(),
+            daemon_vsock_port: self.daemon_vsock_port,
+            intercept: false,
+            image_disk: self.image_disk.clone(),
+            bound_secrets: Default::default(),
+            state_identity: None,
+        }
+    }
+}
+
+fn feed_hash_field(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// Compute the content-addressed cache key for a pre-handover golden snapshot.
+///
+/// Any change to `artifacts.lock` (Cloud Hypervisor, kernel, initramfs),
+/// `cw-runtime.lock.json` (`cw`, `cw-daemon`), workspace image disk ID/build,
+/// workspace image ref, or normalized VM shape produces a distinct key so
+/// snapshots automatically invalidate with zero manual intervention.
+pub fn compute_golden_snapshot_key(
+    cfg: &MetalHostedGuestConfig,
+    vcpus: u32,
+    memory_mib: u32,
+    disk_gib: u32,
+) -> Result<String, PodRuntimeError> {
+    let artifacts_lock = fs::read(cfg.runtime_root.join("artifacts.lock"))?;
+    let cw_runtime_lock = fs::read(cfg.runtime_root.join("cw-runtime.lock.json"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(GOLDEN_KEY_DOMAIN);
+    feed_hash_field(&mut hasher, &artifacts_lock);
+    feed_hash_field(&mut hasher, &cw_runtime_lock);
+    feed_hash_field(&mut hasher, cfg.image_disk_id.as_bytes());
+    feed_hash_field(&mut hasher, cfg.image_disk_build_id.as_bytes());
+    feed_hash_field(&mut hasher, cfg.workspace_image.as_bytes());
+    let norm_vcpus = u8::try_from(vcpus.clamp(1, 64)).unwrap_or(1);
+    let norm_memory_mib = memory_mib.max(512);
+    let norm_disk_gib = disk_gib.max(2);
+    hasher.update([norm_vcpus]);
+    hasher.update(norm_memory_mib.to_le_bytes());
+    hasher.update(norm_disk_gib.to_le_bytes());
+    feed_hash_field(&mut hasher, b"systemd");
+    feed_hash_field(&mut hasher, b"broker");
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Boot a clean unclaimed standby VM, pause + snapshot it right before
+/// `hosted::hand_over` (zero tenant state / machine-id / SSH keys), stop the
+/// template VMM so 0 idle RAM remains, and write the self-contained golden
+/// bundle into `output_dir` (`manifest.json`, `vmm/*`, `disks/state.raw`).
+pub async fn capture_metal_hosted_golden_snapshot(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalHostedStandbySpec,
+    output_dir: &Path,
+    key: String,
+) -> Result<GoldenSnapshotManifest, PodRuntimeError> {
+    let t_capture = Instant::now();
+    let (runner, mut standby) = boot_standby_with_runner(cfg, spec).await?;
+    let op_id = uuid::Uuid::new_v4();
+    let hibernation = match runner.hibernate(&mut standby.running, op_id).await {
+        Ok(hibernation) => hibernation,
+        Err(error) => {
+            standby.log_forwarder.abort();
+            let _ = standby.running.stop().await;
+            return Err(error.into());
+        }
+    };
+    standby.log_forwarder.abort();
+
+    let vm_dir = spec.engine_root.join("vms").join(POD_VM_ID.to_string());
+    let src_vmm = vm_dir.join("checkpoints").join(CHECKPOINT_IN);
+    let src_state_disk = vm_dir.join("disks").join("state.raw");
+
+    let out_root = ensure_private_dir(output_dir)?;
+    let out_vmm = ensure_private_dir(&out_root.join("vmm"))?;
+    let out_disks = ensure_private_dir(&out_root.join("disks"))?;
+
+    for name in CHECKPOINT_VMM_FILES {
+        let src = src_vmm.join(name);
+        let dst = out_vmm.join(name);
+        move_or_clone_file(&src, &dst, 0o400)?;
+    }
+    move_or_clone_file(&src_state_disk, &out_disks.join("state.raw"), 0o400)?;
+
+    let manifest =
+        GoldenSnapshotManifest::from_restore(key, spec, &cfg.workspace_image, &hibernation.restore);
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|_| PodRuntimeError::Setting("encode golden snapshot manifest"))?;
+    let manifest_path = out_root.join(GOLDEN_MANIFEST_FILE);
+    let mut file = File::create(&manifest_path)?;
+    file.write_all(&manifest_bytes)?;
+    file.sync_all()?;
+    file.set_permissions(fs::Permissions::from_mode(0o400))?;
+
+    eprintln!(
+        "metal-hosted-timing: phase=golden-capture key={} vcpus={} memory_mib={} disk_gib={} memory_write_ms={} capture_total_ms={}",
+        &manifest.key[..12.min(manifest.key.len())],
+        spec.vcpus,
+        spec.memory_mib,
+        spec.disk_gib,
+        hibernation.timings.memory_write.as_millis(),
+        t_capture.elapsed().as_millis(),
+    );
+
+    Ok(manifest)
+}
+
+fn move_or_clone_file(src: &Path, dst: &Path, mode: u32) -> Result<(), PodRuntimeError> {
+    if fs::rename(src, dst).is_err() {
+        let source = File::open(src)?;
+        let (_target, _mode) = crate::fs_clone::clone_or_copy(&source, dst, |_| Ok(()))?;
+        let _ = fs::remove_file(src);
+    }
+    fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// Path to `<engine_root>/vms/<POD_VM_ID>/disks/state.raw`.
+pub fn metal_hosted_state_disk_path(engine_root: &Path) -> PathBuf {
+    engine_root
+        .join("vms")
+        .join(POD_VM_ID.to_string())
+        .join("disks")
+        .join("state.raw")
+}
+
+/// Returns `true` if `<engine_root>/vms/<POD_VM_ID>/disks/state.raw` already
+/// exists (including as a symlink). Used to fail closed before any golden
+/// snapshot staging or warm-pool claim so a `stop_vm -> start_vm` resume can
+/// never overwrite or delete a stopped VM's persistent workspace disk.
+pub fn metal_hosted_state_disk_exists(engine_root: &Path) -> bool {
+    fs::symlink_metadata(metal_hosted_state_disk_path(engine_root)).is_ok()
+}
+
+/// Stage a golden snapshot bundle into a fresh per-VM `engine_root` using CoW
+/// reflink (or sparse copy fallback) for `state.raw` and `memory-ranges`.
+/// Refuses (fail-closed) if `state.raw` already exists under `engine_root`.
+/// Returns `(manifest, memory_clone_mode, created_paths)` where `created_paths`
+/// lists every directory and file created beneath `engine_root` in parent-first
+/// order so the caller can `chown` them to the VM's unprivileged `uid:gid`.
+pub fn stage_golden_snapshot_into_engine_root(
+    golden_dir: &Path,
+    engine_root: &Path,
+) -> Result<(GoldenSnapshotManifest, &'static str, Vec<PathBuf>), PodRuntimeError> {
+    if metal_hosted_state_disk_exists(engine_root) {
+        return Err(PodRuntimeError::Setting(
+            "refusing to overwrite existing VM state.raw with golden snapshot",
+        ));
+    }
+    let manifest_bytes = fs::read(golden_dir.join(GOLDEN_MANIFEST_FILE))?;
+    let manifest: GoldenSnapshotManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|_| PodRuntimeError::Setting("decode golden snapshot manifest"))?;
+    if manifest.schema_version != GOLDEN_SNAPSHOT_SCHEMA_VERSION {
+        return Err(PodRuntimeError::Setting(
+            "unsupported golden snapshot schema version",
+        ));
+    }
+
+    let vms_dir = ensure_private_dir(&engine_root.join("vms"))?;
+    let vm_dir = ensure_private_dir(&vms_dir.join(POD_VM_ID.to_string()))?;
+    let disks_dir = ensure_private_dir(&vm_dir.join("disks"))?;
+    let checkpoints_dir = ensure_private_dir(&vm_dir.join("checkpoints"))?;
+    let checkpoint_in_dir = ensure_private_dir(&checkpoints_dir.join(CHECKPOINT_IN))?;
+
+    let mut created = vec![
+        vms_dir,
+        vm_dir,
+        disks_dir.clone(),
+        checkpoints_dir,
+        checkpoint_in_dir.clone(),
+    ];
+
+    let state_dst = disks_dir.join("state.raw");
+    let state_src = File::open(golden_dir.join("disks").join("state.raw"))?;
+    let (_target, _state_mode) =
+        crate::fs_clone::clone_or_copy(&state_src, &state_dst, |_| Ok(()))?;
+    fs::set_permissions(&state_dst, fs::Permissions::from_mode(0o600))?;
+    created.push(state_dst);
+
+    let mut mem_mode = "copy";
+    for name in CHECKPOINT_VMM_FILES {
+        let src_path = golden_dir.join("vmm").join(name);
+        let dst_path = checkpoint_in_dir.join(name);
+        if name == "memory-ranges" {
+            let src = File::open(&src_path)?;
+            let (_target, mode) = crate::fs_clone::clone_or_copy(&src, &dst_path, |_| Ok(()))?;
+            mem_mode = mode.as_str();
+        } else {
+            fs::copy(&src_path, &dst_path)?;
+        }
+        fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o400))?;
+        created.push(dst_path);
+    }
+
+    Ok((manifest, mem_mode, created))
+}
+
+/// Restore a fresh hosted guest VM from a staged pre-handover golden snapshot
+/// (`cloud-hypervisor --restore ... memory_restore_mode=copyonwrite,resume=true`),
+/// reseed guest RNG + step wall clock + rotate boot identity + rekey network
+/// agent, attach the host network worker, and hand over tenant settings/tokens
+/// so `systemd` + `cw-daemon` boot fresh with zero shared tenant state.
+pub async fn boot_metal_hosted_from_golden_snapshot(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalHostedVmSpec,
+    manifest: &GoldenSnapshotManifest,
+) -> Result<MetalHostedVm, PodRuntimeError> {
+    let t_boot = Instant::now();
+    let expected_key =
+        compute_golden_snapshot_key(cfg, spec.vcpus, spec.memory_mib, spec.disk_gib)?;
+    if manifest.key != expected_key {
+        return Err(PodRuntimeError::Setting(
+            "golden snapshot key does not match current runtime/image/shape",
+        ));
+    }
+    let _ = build_hosted_settings(cfg, spec)?;
+    let tokens = HostedTokens {
+        binding: spec.daemon_token.clone(),
+        credential: Some(spec.daemon_token.clone()),
+        egress: Some(spec.egress_token.clone()),
+    };
+    tokens
+        .validate()
+        .map_err(|_| PodRuntimeError::Setting("metal hosted daemon tokens"))?;
+
+    let engine_root = ensure_private_dir(&spec.engine_root)?;
+    let run_directory = ensure_private_dir(&engine_root.join("run"))?;
+    let paths = PodPaths {
+        artifact_root: cfg.runtime_root.join("artifacts"),
+        artifact_lock: cfg.runtime_root.join("artifacts.lock"),
+        state_volume: engine_root.clone(),
+        image_disk: cfg.image_disk_dir.clone(),
+        run_directory,
+        cw_runtime_lock: cfg.runtime_root.join("cw-runtime.lock.json"),
+        hosted: hosted::HostedPaths {
+            binding_tls_roots: cfg.binding_tls_roots_dir.clone(),
+            ..hosted::HostedPaths::default()
+        },
+        ..PodPaths::default()
+    };
+
+    let runner = CloudHypervisorRunner::new(RunnerConfig {
+        state_root: engine_root.clone(),
+        artifact_root: paths.artifact_root.clone(),
+        artifact_lock: paths.artifact_lock.clone(),
+    })
+    .await?;
+    let (cw_runtime_root, catalog) =
+        baked_catalog::resolve_cw_runtime(&engine_root, &paths.cw_runtime_lock)?;
+    let runner = runner.with_cw_runtime_root(cw_runtime_root)?;
+
+    let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
+    let settings = PodSettings {
+        vcpus: u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(1),
+        memory_mib: spec.memory_mib.max(512),
+        state_disk_bytes: disk_bytes,
+        root_disk_bytes: super::settings::DEFAULT_ROOT_DISK_BYTES,
+        docker_disk_bytes: None,
+        workspace_image: cfg.workspace_image.clone(),
+        image_source: PodImageSource::ImageDisk {
+            image_disk_id: cfg.image_disk_id.clone(),
+            build_id: cfg.image_disk_build_id.clone(),
+        },
+        platform_peers: cfg.platform_peers.clone(),
+        udp_peers: Vec::new(),
+        vm_state: VmState::Existing,
+        egress_mode: EgressMode::Broker,
+        workspace_init: HostedWorkspaceInit::Systemd,
+        restore_generation: None,
+        runtime_image_digest: None,
+        oci_pull_only: false,
+        workspace_block_device: None,
+        migration_generation: None,
+        migration_listen_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+        migration_peer_cert_sha256: None,
+    };
+
+    let image = admit_published_image(
+        &settings,
+        &paths,
+        &cfg.image_disk_id,
+        &cfg.image_disk_build_id,
+    )?;
+
+    let restore = manifest.to_restore_boot();
+    let mut request = boot_request(
+        &settings,
+        &paths,
+        &engine_root,
+        &image,
+        catalog,
+        Some(restore),
+        false,
+    )?;
+    // Ensure generation strictly advances beyond the golden snapshot's source
+    // generation so admit_restore and guest CheckpointAction::Resume rotate
+    // boot identity, reseed RNG, step wall clock, and rekey the network agent.
+    request.generation = request
+        .generation
+        .max(manifest.source_generation.saturating_add(1));
+
+    let t_prepare = Instant::now();
+    let prepared = runner
+        .prepare_hosted(
+            request,
+            settings.egress_mode.hosted(),
+            settings.workspace_init,
+        )
+        .await?;
+    let prepare_ms = t_prepare.elapsed().as_millis();
+    let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
+    let t_restore = Instant::now();
+    let mut running = match runner.start(prepared).await {
+        Ok(running) => running,
+        Err(error) => {
+            log_forwarder.abort();
+            return Err(error.into());
+        }
+    };
+    let restore_ms = t_restore.elapsed().as_millis();
+
+    let t_net = Instant::now();
+    if let Err(error) = running
+        .start_network_worker(&cfg.cw_binary, BOOT_TIMEOUT)
+        .await
+    {
+        log_forwarder.abort();
+        let _ = running.stop().await;
+        return Err(error.into());
+    }
+    let network_worker_ms = t_net.elapsed().as_millis();
+
+    let vm = activate_metal_hosted_standby(
+        MetalHostedStandbyVm {
+            running,
+            log_forwarder,
+        },
+        cfg,
+        spec,
+    )
+    .await?;
+
+    eprintln!(
+        "metal-hosted-timing: phase=golden-restore vm_id={} key={} prepare_ms={} restore_ms={} network_worker_ms={} restore_total_ms={}",
+        spec.vm_id,
+        &manifest.key[..12.min(manifest.key.len())],
+        prepare_ms,
+        restore_ms,
+        network_worker_ms,
+        t_boot.elapsed().as_millis(),
+    );
+
+    Ok(vm)
+}
+
+/// Remove any stale golden snapshot directories (keys not in `keep_keys`) and
+/// abandoned `.tmp-*` staging directories under `golden_root`.
+pub fn prune_stale_golden_snapshots(
+    golden_root: &Path,
+    keep_keys: &BTreeSet<String>,
+) -> Result<usize, PodRuntimeError> {
+    let entries = match fs::read_dir(golden_root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if keep_keys.contains(name) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            fs::remove_dir_all(&path)?;
+            removed += 1;
+        } else {
+            fs::remove_file(&path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,5 +1027,203 @@ mod tests {
             std::fs::metadata(&disk_a).expect("meta a").ino(),
             std::fs::metadata(&disk_b).expect("meta b").ino()
         );
+    }
+
+    #[test]
+    fn compute_golden_snapshot_key_is_deterministic_and_invalidates_on_any_input_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_root = dir.path().join("runtime");
+        fs::create_dir_all(&runtime_root).unwrap();
+        fs::write(
+            runtime_root.join("artifacts.lock"),
+            b"kernel=aaa\ninitramfs=bbb\n",
+        )
+        .unwrap();
+        fs::write(
+            runtime_root.join("cw-runtime.lock.json"),
+            b"{\"gen\":\"1\"}",
+        )
+        .unwrap();
+
+        let mut cfg = sample_config(BTreeMap::new());
+        cfg.runtime_root = runtime_root.clone();
+
+        let k1 = compute_golden_snapshot_key(&cfg, 1, 1024, 120).unwrap();
+        let k2 = compute_golden_snapshot_key(&cfg, 1, 1024, 120).unwrap();
+        assert_eq!(k1, k2);
+        assert_eq!(k1.len(), 64);
+
+        // Changing VM shape changes the key.
+        assert_ne!(k1, compute_golden_snapshot_key(&cfg, 2, 1024, 120).unwrap());
+        assert_ne!(k1, compute_golden_snapshot_key(&cfg, 1, 2048, 120).unwrap());
+        assert_ne!(k1, compute_golden_snapshot_key(&cfg, 1, 1024, 60).unwrap());
+
+        // Changing image disk build or ref changes the key.
+        let mut cfg_build = cfg.clone();
+        cfg_build.image_disk_build_id = "fedcba9876543210fedcba9876543210".to_owned();
+        assert_ne!(
+            k1,
+            compute_golden_snapshot_key(&cfg_build, 1, 1024, 120).unwrap()
+        );
+
+        let mut cfg_img = cfg.clone();
+        cfg_img.workspace_image = "registry.example.test/codewire/workspace:v2".to_owned();
+        assert_ne!(
+            k1,
+            compute_golden_snapshot_key(&cfg_img, 1, 1024, 120).unwrap()
+        );
+
+        // Changing artifacts.lock (kernel/initramfs/VMM) changes the key.
+        fs::write(
+            runtime_root.join("artifacts.lock"),
+            b"kernel=ccc\ninitramfs=bbb\n",
+        )
+        .unwrap();
+        let k_kernel = compute_golden_snapshot_key(&cfg, 1, 1024, 120).unwrap();
+        assert_ne!(k1, k_kernel);
+
+        // Changing cw-runtime.lock.json changes the key.
+        fs::write(
+            runtime_root.join("cw-runtime.lock.json"),
+            b"{\"gen\":\"2\"}",
+        )
+        .unwrap();
+        assert_ne!(
+            k_kernel,
+            compute_golden_snapshot_key(&cfg, 1, 1024, 120).unwrap()
+        );
+    }
+
+    #[test]
+    fn stage_and_prune_golden_snapshot_sets_permissions_and_cleans_stale_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let golden_root = dir.path().join("golden");
+        let active_key = "a".repeat(64);
+        let stale_key = "b".repeat(64);
+        let active_dir = golden_root.join(&active_key);
+        fs::create_dir_all(active_dir.join("vmm")).unwrap();
+        fs::create_dir_all(active_dir.join("disks")).unwrap();
+        fs::create_dir_all(golden_root.join(&stale_key)).unwrap();
+        fs::create_dir_all(golden_root.join(".tmp-abandoned")).unwrap();
+
+        let manifest = GoldenSnapshotManifest {
+            schema_version: GOLDEN_SNAPSHOT_SCHEMA_VERSION,
+            key: active_key.clone(),
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 120,
+            workspace_image: "registry.example.test/codewire/workspace:dev".to_owned(),
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_environment_id: POD_VM_ID,
+            source_generation: 1,
+            config_sha256: "c".repeat(64),
+            state_sha256: "d".repeat(64),
+            memory_bytes: 4096,
+            setup_disk_bytes: None,
+            vmm_sha256: "e".repeat(64),
+            unified_disk: true,
+            cw_runtime_catalog_generation: Some("f".repeat(64)),
+            daemon_vsock_port: 7777,
+            image_disk: Some(CheckpointImageDisk {
+                image_disk_id: "1".repeat(64),
+                build_id: "2".repeat(32),
+            }),
+        };
+        fs::write(
+            active_dir.join(GOLDEN_MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(active_dir.join("vmm/config.json"), b"{}").unwrap();
+        fs::write(active_dir.join("vmm/state.json"), b"{}").unwrap();
+        fs::write(active_dir.join("vmm/memory-ranges"), vec![0x5a_u8; 4096]).unwrap();
+        fs::write(active_dir.join("disks/state.raw"), vec![0x00_u8; 4096]).unwrap();
+
+        let engine_root = dir.path().join("engine");
+        fs::create_dir_all(&engine_root).unwrap();
+        let (staged, _mode, created) =
+            stage_golden_snapshot_into_engine_root(&active_dir, &engine_root).unwrap();
+        assert_eq!(staged, manifest);
+        assert_eq!(staged.to_restore_boot().source_generation, 1);
+        assert!(!created.is_empty());
+
+        let vm_dir = engine_root.join("vms").join(POD_VM_ID.to_string());
+        let state_mode = fs::metadata(vm_dir.join("disks/state.raw"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(state_mode, 0o600);
+        for name in CHECKPOINT_VMM_FILES {
+            let mode = fs::metadata(vm_dir.join("checkpoints").join(CHECKPOINT_IN).join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o400);
+        }
+
+        let keep = BTreeSet::from([active_key.clone()]);
+        let removed = prune_stale_golden_snapshots(&golden_root, &keep).unwrap();
+        assert_eq!(removed, 2);
+        assert!(active_dir.exists());
+        assert!(!golden_root.join(&stale_key).exists());
+        assert!(!golden_root.join(".tmp-abandoned").exists());
+    }
+
+    #[test]
+    fn stage_golden_snapshot_refuses_to_overwrite_existing_state_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let golden_dir = dir.path().join("golden/key");
+        fs::create_dir_all(golden_dir.join("vmm")).unwrap();
+        fs::create_dir_all(golden_dir.join("disks")).unwrap();
+        let manifest = GoldenSnapshotManifest {
+            schema_version: GOLDEN_SNAPSHOT_SCHEMA_VERSION,
+            key: "a".repeat(64),
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 120,
+            workspace_image: "registry.example.test/codewire/workspace:dev".to_owned(),
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_environment_id: POD_VM_ID,
+            source_generation: 1,
+            config_sha256: "c".repeat(64),
+            state_sha256: "d".repeat(64),
+            memory_bytes: 4096,
+            setup_disk_bytes: None,
+            vmm_sha256: "e".repeat(64),
+            unified_disk: true,
+            cw_runtime_catalog_generation: Some("f".repeat(64)),
+            daemon_vsock_port: 7777,
+            image_disk: None,
+        };
+        fs::write(
+            golden_dir.join(GOLDEN_MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(golden_dir.join("vmm/config.json"), b"{}").unwrap();
+        fs::write(golden_dir.join("vmm/state.json"), b"{}").unwrap();
+        fs::write(golden_dir.join("vmm/memory-ranges"), vec![0x5a_u8; 4096]).unwrap();
+        fs::write(golden_dir.join("disks/state.raw"), b"empty-golden-template").unwrap();
+
+        let engine_root = dir.path().join("engine");
+        let state_path = engine_root
+            .join("vms")
+            .join(POD_VM_ID.to_string())
+            .join("disks")
+            .join("state.raw");
+        fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        let sentinel = b"tenant-persisted-workspace-data";
+        fs::write(&state_path, sentinel).unwrap();
+        assert!(metal_hosted_state_disk_exists(&engine_root));
+
+        let err = stage_golden_snapshot_into_engine_root(&golden_dir, &engine_root)
+            .expect_err("must refuse overwriting an existing state.raw");
+        assert!(
+            err.to_string()
+                .contains("refusing to overwrite existing VM state.raw")
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), sentinel);
     }
 }

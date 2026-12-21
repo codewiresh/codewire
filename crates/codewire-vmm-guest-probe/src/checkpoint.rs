@@ -94,6 +94,10 @@ pub(super) struct BootIdentity {
 static IDENTITY: OnceLock<Mutex<BootIdentity>> = OnceLock::new();
 /// The daemon's and the network agent's PIDs, once both run.
 static REKEY_TARGETS: OnceLock<(u32, u32)> = OnceLock::new();
+/// The network agent's PID, recorded as soon as it is ready so pre-handover
+/// standby golden snapshots (#8109) can re-key the network agent before the
+/// workspace daemon or systemd has ever started.
+static NETWORK_REKEY_TARGET: OnceLock<u32> = OnceLock::new();
 
 /// Installs this boot's identity. The progress server and the hook read it.
 pub(super) fn install_identity(seed: &Seed) -> Result<()> {
@@ -114,6 +118,13 @@ pub(super) fn with_identity<T>(read: impl FnOnce(&BootIdentity) -> T) -> Result<
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     Ok(read(&identity))
+}
+
+/// Records the network agent PID once it is ready, before hosted handover.
+pub(super) fn set_network_rekey_target(network: u32) -> Result<()> {
+    NETWORK_REKEY_TARGET
+        .set(network)
+        .map_err(|_| anyhow::anyhow!("network checkpoint re-key target is already set"))
 }
 
 /// Records the processes `Resume` re-keys.
@@ -384,9 +395,19 @@ fn resume(request: &CheckpointRequest) -> Result<Option<(ResumeReport, i64)>> {
     if !resume_transition_allowed(current.0, current.1, request.vm_id, request.generation) {
         return Ok(None);
     }
-    let (daemon, network) = *REKEY_TARGETS
-        .get()
-        .context("the guest daemon and network agent are not running yet")?;
+    let pre_handover_standby = REKEY_TARGETS.get().is_none()
+        && super::hosted::active()
+        && !super::hosted::has_received_first();
+    let (daemon, network) = if let Some(&(daemon, network)) = REKEY_TARGETS.get() {
+        (Some(daemon), network)
+    } else if pre_handover_standby {
+        let network = *NETWORK_REKEY_TARGET
+            .get()
+            .context("the guest network agent is not ready yet")?;
+        (None, network)
+    } else {
+        anyhow::bail!("the guest daemon and network agent are not running yet");
+    };
     // The seed was authenticated by the request's MAC; read it again for the
     // token now that the transition is allowed.
     let seed = read_seed_direct()?;
@@ -399,10 +420,12 @@ fn resume(request: &CheckpointRequest) -> Result<Option<(ResumeReport, i64)>> {
     let skew_ms = step_clock(request.host_time_ns, max_skew())?;
 
     let fork = request.vm_id != current.0;
-    // Lock a hosted guest into a non-thawable restoring phase BEFORE rotating
-    // IDENTITY, so any failure below (egress trust, rekey, or prepare_restore)
-    // fails closed and never allows a subsequent Thaw under the new key (#6647).
-    if super::hosted::active() {
+    // Lock a post-handover hosted guest into a non-thawable restoring phase
+    // BEFORE rotating IDENTITY, so any failure below (egress trust, rekey, or
+    // prepare_restore) fails closed and never allows a subsequent Thaw under
+    // the new key (#6647). Pre-handover standby snapshots have zero tenant
+    // state and stay in RestorePhase::Idle to receive their first handover.
+    if super::hosted::active() && !pre_handover_standby {
         super::hosted::begin_restore()
             .context("lock the hosted workspace before rotating boot identity")?;
     }
@@ -425,10 +448,11 @@ fn resume(request: &CheckpointRequest) -> Result<Option<(ResumeReport, i64)>> {
         rewrite_container_identity(request.vm_id, request.generation)?;
     }
     let mut removed_logins = false;
-    for (name, pid) in [(DAEMON_ACK, daemon), (NETWORK_ACK, network)] {
-        removed_logins |= rekey(name, pid, request.vm_id, request.generation)?;
+    if let Some(daemon) = daemon {
+        removed_logins |= rekey(DAEMON_ACK, daemon, request.vm_id, request.generation)?;
     }
-    if super::hosted::active() {
+    removed_logins |= rekey(NETWORK_ACK, network, request.vm_id, request.generation)?;
+    if super::hosted::active() && !pre_handover_standby {
         super::hosted::prepare_restore(request.generation)
             .context("prepare the hosted workspace for restore")?;
     }

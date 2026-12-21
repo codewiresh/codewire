@@ -559,6 +559,7 @@ pub fn run_init() -> Result<()> {
         record_network_agent_failure(NETWORK_AGENT_HOST_FAILURE_STAGE)?;
         return Err(error);
     }
+    checkpoint::set_network_rekey_target(network.pid()?)?;
     let docker = if docker_active {
         Some(spawn_docker_daemon(&plan.identity)?)
     } else {
@@ -4260,6 +4261,13 @@ impl GuestNetworkAgent {
             NETWORK_AGENT_HOST_READY,
             NETWORK_AGENT_HOST_TIMEOUT,
         )
+    }
+
+    fn pid(&self) -> Result<u32> {
+        self.child
+            .as_ref()
+            .map(std::process::Child::id)
+            .ok_or_else(|| anyhow::anyhow!("guest network agent child is absent"))
     }
 
     fn into_child(mut self) -> Result<std::process::Child> {
