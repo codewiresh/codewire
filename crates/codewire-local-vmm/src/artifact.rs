@@ -153,7 +153,8 @@ pub struct GitSpec {
 
 /// The admitted git of a macOS runtime.
 #[cfg(target_os = "macos")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdmittedGit {
     pub git: AdmittedArtifact,
     pub git_remote_https: AdmittedArtifact,
@@ -161,7 +162,8 @@ pub struct AdmittedGit {
 
 /// The admitted e2fsprogs of a macOS runtime.
 #[cfg(target_os = "macos")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdmittedE2fsprogs {
     pub mkfs_ext4: AdmittedArtifact,
     pub e2fsck: AdmittedArtifact,
@@ -171,7 +173,8 @@ pub struct AdmittedE2fsprogs {
     pub mke2fs_conf: AdmittedArtifact,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdmittedArtifact {
     root: PathBuf,
     relative_path: PathBuf,
@@ -212,6 +215,16 @@ impl AdmittedArtifact {
 
     pub fn identity(&self) -> &FileIdentity {
         &self.identity
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_spec(&self, root: &Path, spec: &ArtifactSpec, executable: bool) -> bool {
+        self.root == root
+            && self.relative_path == spec.path
+            && self.path == root.join(&spec.path)
+            && self.size == spec.size
+            && self.sha256 == spec.sha256
+            && self.executable == executable
     }
 
     /// Re-open beneath the private dirfd and verify identity before a spawn.
@@ -304,7 +317,8 @@ impl AdmittedArtifact {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdmittedArtifacts {
     #[cfg(target_os = "linux")]
     pub cloud_hypervisor: AdmittedArtifact,
@@ -331,6 +345,28 @@ impl AdmittedArtifacts {
             file.revalidate()?;
         }
         Ok(())
+    }
+
+    /// Returns true iff every admitted artifact matches the exact `root`,
+    /// relative path, size, SHA-256, and executable bit declared in `lock`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_lock(&self, root: &Path, lock: &ArtifactLock) -> bool {
+        let virtiofsd_ok = match (&self.virtiofsd, &lock.virtiofsd) {
+            (Some(a), Some(s)) => a.matches_spec(root, &s.artifact, true),
+            (None, None) => true,
+            _ => false,
+        };
+        let igvm_ok = match (&self.igvm, &lock.igvm) {
+            (Some(a), Some(s)) => a.matches_spec(root, s, false),
+            (None, None) => true,
+            _ => false,
+        };
+        self.cloud_hypervisor
+            .matches_spec(root, &lock.cloud_hypervisor.artifact, true)
+            && virtiofsd_ok
+            && self.kernel.matches_spec(root, &lock.kernel, false)
+            && self.initramfs.matches_spec(root, &lock.initramfs, false)
+            && igvm_ok
     }
 
     /// The admitted data files, in the order of `ArtifactLock::data_files`.

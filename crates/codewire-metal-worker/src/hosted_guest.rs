@@ -24,9 +24,10 @@ use anyhow::{Context as _, anyhow};
 use async_trait::async_trait;
 use codewire_local_vmm::pod_runtime::metal_guest::{
     GOLDEN_MANIFEST_FILE, GoldenSnapshotManifest, MetalHostedGuestConfig, MetalHostedStandbySpec,
-    MetalHostedVmSpec, activate_metal_hosted_standby, boot_metal_hosted_from_golden_snapshot,
-    boot_metal_hosted_standby, boot_metal_hosted_vm, capture_metal_hosted_golden_snapshot,
-    compute_golden_snapshot_key, metal_hosted_state_disk_exists, prune_stale_golden_snapshots,
+    MetalHostedVmSpec, PreAdmittedMetalRuntime, activate_metal_hosted_standby,
+    boot_metal_hosted_from_golden_snapshot, boot_metal_hosted_standby, boot_metal_hosted_vm,
+    capture_metal_hosted_golden_snapshot, compute_golden_snapshot_key,
+    metal_hosted_state_disk_exists, pre_admit_metal_hosted_runtime, prune_stale_golden_snapshots,
     seed_empty_state_disk_from_template, stage_golden_snapshot_into_engine_root,
 };
 use serde::{Deserialize, Serialize};
@@ -418,6 +419,10 @@ struct ActiveHostedVm {
 pub struct HostedGuestVmmBackend {
     state_root: PathBuf,
     config: MetalHostedGuestConfig,
+    /// Immutable runtime artifacts + `cw-runtime` disk admitted once by the
+    /// parent daemon and passed to each per-VM supervisor child for fast
+    /// `FileIdentity + (ctime, mtime)` revalidation (#8109).
+    pre_admitted_runtime: Arc<tokio::sync::OnceCell<Option<PreAdmittedMetalRuntime>>>,
     vms: Mutex<HashMapEntry>,
     /// Tracks each VM's short `<state_root>/r/<slot>` directory across
     /// `stop` -> `start` cycles so `destroy` always cleans it up with 0 leaks.
@@ -492,6 +497,7 @@ impl HostedGuestVmmBackend {
             platform_peers,
             binding_tls_roots_dir,
             hosted_env,
+            pre_admitted_runtime: None,
         };
         let base_uid = std::env::var("CW_METAL_UID_BASE")
             .ok()
@@ -526,6 +532,7 @@ impl HostedGuestVmmBackend {
         Ok(Some(Self {
             state_root,
             config,
+            pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
             vms: Mutex::new(HashMapEntry::new()),
             engine_roots: Mutex::new(HashMap::new()),
             warm_pool,
@@ -571,6 +578,35 @@ impl HostedGuestVmmBackend {
                 backend.golden_snapshot_capture_loop().await;
             });
         }
+    }
+
+    async fn config_for_supervisor(&self) -> MetalHostedGuestConfig {
+        let mut config = self.config.clone();
+        config.pre_admitted_runtime = self
+            .pre_admitted_runtime
+            .get_or_init(|| async {
+                let started = Instant::now();
+                match pre_admit_metal_hosted_runtime(&self.config.runtime_root).await {
+                    Ok(pre) => {
+                        tracing::info!(
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            cw_runtime_generation = %pre.cw_runtime_disk.generation,
+                            "pre-admitted immutable metal-hosted runtime artifacts once for supervisor children"
+                        );
+                        Some(pre)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to pre-admit metal-hosted runtime artifacts; supervisor children will admit per launch"
+                        );
+                        None
+                    }
+                }
+            })
+            .await
+            .clone();
+        config
     }
 
     async fn golden_snapshot_capture_loop(self: Arc<Self>) {
@@ -682,7 +718,7 @@ impl HostedGuestVmmBackend {
         })?;
 
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::CaptureGolden {
-            config: self.config.clone(),
+            config: self.config_for_supervisor().await,
             standby: MetalHostedStandbySpec {
                 engine_root: engine_root.clone(),
                 vcpus: shape.vcpus,
@@ -864,7 +900,7 @@ impl HostedGuestVmmBackend {
             egress_token: egress_token.to_owned(),
         };
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
-            config: self.config.clone(),
+            config: self.config_for_supervisor().await,
             spec: vm_spec,
             manifest: Box::new(manifest),
         }) {
@@ -1193,7 +1229,7 @@ impl HostedGuestVmmBackend {
             .ok_or_else(|| WorkerError::Vmm("standby supervisor stdout missing".into()))?;
 
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::Standby {
-            config: self.config.clone(),
+            config: self.config_for_supervisor().await,
             standby: MetalHostedStandbySpec {
                 engine_root: engine_root.clone(),
                 vcpus: shape.vcpus,
@@ -1559,7 +1595,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             egress_token,
         };
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::ColdBoot {
-            config: self.config.clone(),
+            config: self.config_for_supervisor().await,
             spec: vm_spec,
         })
         .map_err(|err| WorkerError::Vmm(format!("encode hosted supervisor request: {err}")))?;
@@ -1842,6 +1878,7 @@ mod tests {
             platform_peers: vec![],
             binding_tls_roots_dir: PathBuf::from("/nonexistent/binding-roots"),
             hosted_env: BTreeMap::new(),
+            pre_admitted_runtime: None,
         };
         let key = compute_golden_snapshot_key(&config, 1, 1024, 120).unwrap();
         let golden_dir = state_root.join("golden").join(&key);
@@ -1853,6 +1890,7 @@ mod tests {
         let backend = HostedGuestVmmBackend {
             state_root: state_root.clone(),
             config,
+            pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
             vms: Mutex::new(HashMapEntry::new()),
             engine_roots: Mutex::new(HashMap::new()),
             warm_pool: None,

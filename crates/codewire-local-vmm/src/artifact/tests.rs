@@ -969,3 +969,44 @@ fn cached_guest_seed_abi_accepts_unchanged_and_rejects_inplace_modification() {
         Err(ArtifactError::IdentityChanged(_))
     ));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn admitted_artifacts_serde_and_matches_lock_reject_tampered_spec() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_path = dir.path().join("artifacts");
+    std::fs::create_dir(&root_path).unwrap();
+    std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = PrivateRoot::open(&root_path).unwrap();
+
+    let vmm_bytes = b"vmm-bytes";
+    let kernel_bytes = b"kernel-bytes";
+    let initramfs_bytes = b"initramfs-bytes";
+    write_artifact(&root_path.join("cloud-hypervisor"), vmm_bytes, 0o500);
+    write_artifact(&root_path.join("kernel"), kernel_bytes, 0o400);
+    write_artifact(&root_path.join("initramfs"), initramfs_bytes, 0o400);
+
+    let lock = ArtifactLock::for_test(
+        spec("cloud-hypervisor", vmm_bytes),
+        spec("kernel", kernel_bytes),
+        spec("initramfs", initramfs_bytes),
+    );
+    let vmm = admit_one(&root, &lock.cloud_hypervisor.artifact, true).unwrap();
+    let kernel = admit_one(&root, &lock.kernel, false).unwrap();
+    let initramfs = admit_one(&root, &lock.initramfs, false).unwrap();
+    let admitted = AdmittedArtifacts::for_test(vmm, kernel, initramfs);
+
+    // Round-trip through JSON (as passed over the parent->supervisor pipe)
+    // and verify matches_lock + revalidate succeed.
+    let encoded = serde_json::to_vec(&admitted).unwrap();
+    let decoded: AdmittedArtifacts = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, admitted);
+    assert!(decoded.matches_lock(&root_path, &lock));
+    decoded.revalidate().unwrap();
+
+    // Tampered lock SHA-256 or different root is rejected.
+    let mut wrong_lock = lock.clone();
+    wrong_lock.kernel.sha256 = "0".repeat(64);
+    assert!(!decoded.matches_lock(&root_path, &wrong_lock));
+    assert!(!decoded.matches_lock(Path::new("/other/artifacts"), &lock));
+}

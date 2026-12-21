@@ -59,6 +59,86 @@ pub struct MetalHostedGuestConfig {
     /// daemon (e.g. `CODEWIRE_WORKSPACE_BINDING_URL`, `CODEWIRE_EGRESS_STREAM_ADDR`,
     /// `CODEWIRE_WORKSPACE_BINDING_ADDR`, `CODEWIRE_API_ADDR`, `CODEWIRE_CLUSTER_DNS_IP`).
     pub hosted_env: BTreeMap<String, String>,
+    /// Optional runtime artifacts + `cw-runtime` disk already admitted by the
+    /// trusted parent `cw-metal-worker` daemon at startup (#8109). The child
+    /// supervisor still verifies every entry against on-disk `artifacts.lock`
+    /// and `cw-runtime.lock.json` and calls `revalidate()` /
+    /// `revalidate_attachment()` (`FileIdentity + (ctime, mtime)` with full
+    /// SHA-256 fallback) before launching Cloud Hypervisor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_admitted_runtime: Option<PreAdmittedMetalRuntime>,
+}
+
+/// Parent-admitted immutable runtime artifacts and `cw-runtime` catalog disk
+/// passed over the private stdin pipe from `cw-metal-worker` to each short-lived
+/// unprivileged supervisor child, avoiding ~575ms of redundant 160 MiB SHA-256
+/// re-hashing per VM launch while preserving full `PrivateRoot` + `FileIdentity`
+/// + `(ctime, mtime)` revalidation on every launch (#8109).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreAdmittedMetalRuntime {
+    pub artifacts: crate::artifact::AdmittedArtifacts,
+    pub cw_runtime_root: PathBuf,
+    pub cw_runtime_disk: crate::cw_runtime::AdmittedCwRuntimeDisk,
+    pub cw_runtime_timestamps: ((i64, i64), (i64, i64)),
+}
+
+/// Admit the immutable runtime artifacts (`artifacts.lock`) and baked
+/// `cw-runtime` catalog (`cw-runtime.lock.json`) once in the parent
+/// `cw-metal-worker` daemon so per-VM supervisor children can revalidate via
+/// `FileIdentity + (ctime, mtime)` instead of re-hashing ~160 MiB per launch.
+pub async fn pre_admit_metal_hosted_runtime(
+    runtime_root: &Path,
+) -> Result<PreAdmittedMetalRuntime, PodRuntimeError> {
+    let artifact_root = runtime_root.join("artifacts");
+    let artifact_lock_path = runtime_root.join("artifacts.lock");
+    let cw_runtime_lock = runtime_root.join("cw-runtime.lock.json");
+
+    let artifact_lock = crate::artifact::ArtifactLock::read(&artifact_lock_path)
+        .map_err(crate::RunnerError::from)?;
+    let (cw_runtime_root, catalog) =
+        baked_catalog::resolve_cw_runtime(runtime_root, &cw_runtime_lock)?;
+
+    let artifacts_fut = async {
+        artifact_lock
+            .admit(&artifact_root)
+            .await
+            .map_err(|e| PodRuntimeError::from(crate::RunnerError::from(e)))
+    };
+    let cw_root_for_task = cw_runtime_root.clone();
+    let catalog_for_task = catalog.clone();
+    let cw_runtime_fut = async move {
+        tokio::task::spawn_blocking(
+            move || -> Result<crate::cw_runtime::AdmittedCwRuntimeDisk, PodRuntimeError> {
+                let root = crate::host::path::PrivateRoot::open(&cw_root_for_task)
+                    .map_err(crate::RunnerError::from)?;
+                let store = crate::cw_runtime::CwRuntimeStore::open_existing(&root)
+                    .map_err(crate::RunnerError::from)?;
+                store
+                    .open_catalog(&catalog_for_task)
+                    .map_err(|e| PodRuntimeError::from(crate::RunnerError::from(e)))
+            },
+        )
+        .await
+        .map_err(|err| {
+            PodRuntimeError::from(std::io::Error::other(format!(
+                "cw-runtime pre-admission task failed: {err}"
+            )))
+        })?
+    };
+
+    let (artifacts, cw_runtime_disk) = tokio::try_join!(artifacts_fut, cw_runtime_fut)?;
+    let cw_runtime_timestamps = cw_runtime_disk.admitted_timestamps.ok_or_else(|| {
+        PodRuntimeError::from(std::io::Error::other(
+            "pre-admitted cw-runtime disk missing verified timestamps",
+        ))
+    })?;
+    Ok(PreAdmittedMetalRuntime {
+        artifacts,
+        cw_runtime_root,
+        cw_runtime_disk,
+        cw_runtime_timestamps,
+    })
 }
 
 /// Shape inputs for booting an unclaimed standby VM (zero tenant identity or
@@ -151,14 +231,43 @@ pub async fn boot_metal_hosted_standby(
 }
 
 /// Initialize `CloudHypervisorRunner` (artifact admission) and admit the
-/// `cw-runtime` catalog disk (`runtime.raw` SHA-256) in parallel across cores,
-/// overlapping the ~208ms `cw-runtime` hash with `ArtifactLock::admit` (#8109).
+/// `cw-runtime` catalog disk (`runtime.raw` SHA-256).
+///
+/// When `pre_admitted` is supplied by the parent `cw-metal-worker` daemon and
+/// matches the on-disk `artifacts.lock` + `cw-runtime.lock.json`, revalidates
+/// every artifact beneath `PrivateRoot` via `FileIdentity + (ctime, mtime)`
+/// (~1ms, with full SHA-256 fallback on any metadata change) instead of
+/// re-hashing ~160 MiB per short-lived supervisor spawn (#8109).
 async fn init_metal_hosted_runner(
     engine_root: &Path,
     paths: &PodPaths,
+    pre_admitted: Option<&PreAdmittedMetalRuntime>,
 ) -> Result<(CloudHypervisorRunner, String), PodRuntimeError> {
     let (cw_runtime_root, catalog) =
         baked_catalog::resolve_cw_runtime(engine_root, &paths.cw_runtime_lock)?;
+    if let Some(pre) = pre_admitted {
+        let artifact_lock = crate::artifact::ArtifactLock::read(&paths.artifact_lock)
+            .map_err(crate::RunnerError::from)?;
+        if pre
+            .artifacts
+            .matches_lock(&paths.artifact_root, &artifact_lock)
+            && pre.cw_runtime_root == cw_runtime_root
+            && pre.cw_runtime_disk.generation == catalog
+        {
+            pre.artifacts
+                .revalidate()
+                .map_err(crate::RunnerError::from)?;
+            let mut cw_disk = pre.cw_runtime_disk.clone();
+            cw_disk.admitted_timestamps = Some(pre.cw_runtime_timestamps);
+            let runner = CloudHypervisorRunner::from_admitted(
+                engine_root.to_path_buf(),
+                pre.artifacts.clone(),
+            )?
+            .with_cw_runtime_root(cw_runtime_root)?
+            .with_admitted_cw_runtime_disk(cw_disk);
+            return Ok((runner, catalog));
+        }
+    }
     let runner_fut = async {
         CloudHypervisorRunner::new(RunnerConfig {
             state_root: engine_root.to_path_buf(),
@@ -218,7 +327,8 @@ async fn boot_standby_with_runner(
     };
 
     let t_runner_init = Instant::now();
-    let (runner, catalog) = init_metal_hosted_runner(&engine_root, &paths).await?;
+    let (runner, catalog) =
+        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
@@ -819,7 +929,8 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
     };
 
     let t_runner_init = Instant::now();
-    let (runner, catalog) = init_metal_hosted_runner(&engine_root, &paths).await?;
+    let (runner, catalog) =
+        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
@@ -990,6 +1101,7 @@ mod tests {
             platform_peers: vec![],
             binding_tls_roots_dir: PathBuf::from("/nonexistent/binding-roots"),
             hosted_env,
+            pre_admitted_runtime: None,
         }
     }
 
