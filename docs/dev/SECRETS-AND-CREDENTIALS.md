@@ -2565,7 +2565,7 @@ What applies when, for a running hosted Sandbox:
 | Rotate or replace material, Reconnect, revoke, delete, an OAuth refresh | The next request |
 | Organization membership or role, organization deletion, rebinding the running environment, personal-credential confirmation, environment state, Pod lineage | Within 60 seconds |
 | The creator leaves or is removed from the organization, or their account is disabled | Within 60 seconds for every request (`credential_owner_departed`, `credential_owner_disabled`); a delivered Codex or Claude login is removed within 2 minutes |
-| Switch to a different profile | Through the restart it already triggers |
+| Switch to a different profile (#5798) | Live with no restart for a running Pod-scoped intercepted Sandbox that already has a credential bridge and keeps a projection selection: the next connection proxies newly selected hosts, removed hosts stop being intercepted (closing their open front-door connections and never swapping their old placeholders again), and new shells/launches receive the new placeholders while already-running programs keep what they read at start until those programs restart. Falls back to a restart when application secrets also change, when clearing a profile leaves no projection selection, when the Sandbox has no live intercepted Pod-scoped bridge, or when a newly selected slot collides with a declared environment variable |
 | Edit the selected personal profile: change, add or clear a slot (#6736, #6339, #6798) | The next request; a slot added or a form changed reaches each process at its next launch |
 | SSH key change or revocation | The next signature |
 | Codex or Claude placeholder login delivery | Unchanged: every delivery runs full checks |
@@ -2853,23 +2853,27 @@ above.
   selected credential: an environment variable or application secret, a
   sign-in made inside the environment, or a key in a file. On a host
   nothing selected names, it reaches the host under the network policy.
-- **When the set is decided.** With the selection, which is fixed for a
-  boot and for a Pod: a local boot binds the set its selection names when
-  it starts, and a hosted Sandbox's assignment carries the set its live
-  binding names. Changing the selection is a managed restart locally and a
-  replacement Pod hosted ("Switch to a different profile" above; a binding
-  whose managed clients changed is not current, so orchestration recovers
-  the environment onto a new Pod, `worker/create.rs`), so a host is never
-  added to or removed from a live front-door session or epoch: a new set
-  arrives with a new boot or Pod, and with its own front door and epochs.
-  `cw-egress` never changes a pair's bindings in place; a bound Pod whose
-  assignment carries a different set ends its pair, front door and session
-  included, and the guest's redial starts a new one (`supervisor/pod.rs`,
-  `a_change_to_a_pairs_front_door_ends_the_pair`). So no host stays bound,
-  and refusing, once nothing selected names it. A hosted binding whose
-  selection names no host gets an assignment with interception off, so its
-  pair runs without a front door rather than failing closed; its trust frame
-  and delivery still follow its stored decision.
+- **When the set is decided.** At boot or Pod start from the initial
+  selection, and updated in place on a live profile switch (#5798) or profile
+  edit (#6736). On a hosted live profile switch (`cw update ENV --profile`),
+  orchestration updates `sandbox_workspace_bindings` with the new selection's
+  exact active/intercepted client set (`WorkspaceBindingClients::fixed`),
+  rotates the credential bridge epoch so new launches receive the new
+  placeholders and `codewire-credential-service` never swaps removed slots'
+  placeholders again, and updates `cw-egress`'s assignment. `cw-egress` never
+  mutates a pair's bindings in place; when a bound Pod's assignment carries a
+  different set it ends the pair (closing open front-door connections to
+  removed hosts) and the guest's redial starts a new pair with the new set
+  (`supervisor/pod.rs`, `a_change_to_a_pairs_front_door_ends_the_pair`). So a
+  removed host stops being proxied and becomes ordinary traffic under the
+  network policy, while an added host is proxied from the next connection.
+  When a live switch cannot apply in place (for example, application secrets
+  also change, a Sandbox has no live intercepted Pod-scoped bridge, or
+  clearing a profile leaves no projection selection), `cw update` falls back
+  to the managed restart path. A hosted binding whose selection names no host
+  gets an assignment with interception off, so its pair runs without a front
+  door rather than failing closed; its trust frame and delivery still follow
+  its stored decision.
 - **The front door.** The runner starts it in `prepare()`, as its own process,
   confined (no new privileges, a deny-all Landlock domain and a seccomp
   floor it shares with the credential broker) before it makes the CA. Only

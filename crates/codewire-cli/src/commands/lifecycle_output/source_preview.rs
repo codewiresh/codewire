@@ -251,6 +251,8 @@ impl CreateCard {
 /// What applying an update does to the environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateEffect {
+    /// It is running and applies the profile change live without restarting (#5798).
+    Live,
     /// It is running, so it restarts with the new sources.
     Restart,
     /// It is stopped, so it uses them from its next start.
@@ -285,6 +287,9 @@ pub(crate) fn update_preview(
         current.render_styled(plain, false),
         replacement.render_styled(plain, true),
         match effect {
+            UpdateEffect::Live => {
+                "Applies without restarting; new connections and new shells use the new profile. Programs already running keep what they read until they restart."
+            }
             UpdateEffect::Restart => "This restarts the environment; its workspace is kept.",
             UpdateEffect::NextStart => "The environment uses them from its next start.",
         }
@@ -309,6 +314,9 @@ pub(crate) fn print_result(name: &str, location: VmLocation, effect: UpdateEffec
         "Sources changed for environment {}; {}\n→ {}",
         terminal_text(name),
         match effect {
+            UpdateEffect::Live => {
+                "applied without a restart. Programs already running keep what they read until they restart."
+            }
             UpdateEffect::Restart => "it restarted with them.",
             UpdateEffect::NextStart => "it uses them from its next start.",
         },
@@ -481,6 +489,13 @@ mod tests {
                 UpdateEffect::NextStart
             )
             .ends_with("The environment uses them from its next start.\n")
+        );
+        let live = update_preview("app", VmLocation::Cloud, &now, &then, UpdateEffect::Live);
+        assert!(
+            live.ends_with(
+                "Applies without restarting; new connections and new shells use the new profile. Programs already running keep what they read until they restart.\n"
+            ),
+            "{live}"
         );
     }
 

@@ -58,6 +58,7 @@ separately.
 | `hosted-enforcement` | #4000, #6111 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (`cw info` on a selected and a changed revision and on `locked`), 2026-11-24, Dev source d9abce139c (a lockdown not applied fails closed), 2026-12-06, Dev source 0b06869b4d (#5565: `locked` blocks API/dashboard/preview from inside with one-line `cw` refusal and refusal-log counts while outside `cw exec`/`shell` work; custom policy allowing `codewire-dev.sh` restores inside `cw ls`), and 2026-12-16, Dev source `eaee81ed6c` (`codewire/deploy` `eeb2aa3c`, #6111: isolated scratch-Pod `lockdown_not_applied` refusal and recovery in `cw info` and dashboard Sandbox details, plus stopped `UNCONFIRMED`; running `UNCONFIRMED` not forced on shared Dev nodes) | not yet observed |
 | `opt-in-outbound-udp` | #6844 | not yet observed | not yet observed | not yet observed | not yet observed |
 | `policy-deny` | #5456 | not yet observed | not yet observed | n/a | n/a |
+| `cred-profile-live-change` | #5798 | not yet observed | not yet observed | not yet observed | not yet observed |
 
 #2537's status comment of 2026-10-24 records an earlier host walk of
 `policy-select` (select at create and update, and a live edit across two VMs).
@@ -3496,4 +3497,51 @@ Issue: #5456. Code: `crates/codewire-egress-policy`,
     host), while another VM with the same credential still reaches Anthropic;
   - `cw --local policy rm no-claude api.anthropic.com` removes the deny rule in
     a new revision and `claude -p` works again without restarting the VM.
+- **Observed:** not yet observed.
+
+## `cred-profile-live-change`: switch a running sandbox's credential profile without a restart
+
+Issue: #5798. Spec: `docs/dev/SECRETS-AND-CREDENTIALS.md` ("What applies when"
+and "When the set is decided"). Code:
+`crates/codewire-orchestration/src/api/environment_sources.rs`,
+`crates/codewire-egress-node/src/supervisor/pod.rs`,
+`crates/codewire-daemon/src/credential_bridge/hotsync.rs`,
+`crates/codewire-cli/src/commands/environment/sources.rs`.
+
+- **Entry points:** `cw --cloud update ENV --profile OTHER` (and
+  `cw --local update ENV --profile OTHER` once the local VM slice lands);
+  `cw info ENV`; `cw exec --in ENV`.
+- **States to exercise:**
+  - a running hosted Sandbox created with profile A (e.g., Anthropic key)
+    switched to profile B (e.g., OpenAI key, no Anthropic);
+  - a running hosted Sandbox switched to a profile that adds a credential slot;
+  - an open HTTPS connection to a host removed by the new profile;
+  - a running process holding the old profile's `cwp1_` placeholder vs a newly
+    launched `cw exec` shell;
+  - a running Sandbox whose profile switch cannot apply live (e.g., changing
+    `--secrets` at the same time, or clearing the profile with no secrets)
+    falling back to the restart path.
+- **Driving it:**
+
+  ```sh
+  cw --cloud create --name live-switch-walk --profile profile-a -y
+  cw --cloud exec --in live-switch-walk -- cat /proc/sys/kernel/random/boot_id
+  # Hold an open TLS connection to api.anthropic.com while switching to profile-b (OpenAI only)
+  cw --cloud update live-switch-walk --profile profile-b -y
+  cw --cloud exec --in live-switch-walk -- cat /proc/sys/kernel/random/boot_id
+  cw --cloud exec --in live-switch-walk -- env | grep -E 'OPENAI_API_KEY|ANTHROPIC_AUTH_TOKEN'
+  ```
+
+- **Proof:**
+  - `cw update` previews and reports that the change applied without a restart,
+    and notes that already-running programs keep what they read until they
+    restart;
+  - the Sandbox's `boot_id`, uptime, Pod UID, and `operation_generation` are
+    unchanged throughout;
+  - a newly selected host (`api.openai.com`) is proxied from the next
+    connection and new shells receive its `cwp1_` placeholder;
+  - a host removed by the new profile (`api.anthropic.com`) stops being
+    proxied, its open front-door connection is closed, its old placeholder is
+    never swapped again, and the next connection to it is ordinary traffic
+    under the network policy.
 - **Observed:** not yet observed.

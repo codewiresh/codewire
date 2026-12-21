@@ -481,23 +481,56 @@ pub async fn replace_environment_sources_in(
         Some(&current),
     )
     .await?;
-    let outcome = update_outcome(&state, &desired, current == selection, body.allow_restart)?;
-    let result = EnvironmentSourcesUpdate {
-        environment_id: environment.to_owned(),
-        operation_generation: body.expected_operation_generation,
-        selection: selection.clone(),
-        outcome,
-    };
-    if outcome == EnvironmentSourcesUpdateOutcome::Unchanged {
-        return Ok(result);
+    if !matches!(
+        (state.as_str(), desired.as_str()),
+        ("running", "started") | ("stopped", "stopped")
+    ) {
+        return Err(AppError::Precondition(
+            "environment must be running or stopped before changing sources".into(),
+        ));
     }
-    if outcome == EnvironmentSourcesUpdateOutcome::RestartRequired
-        && running_setup_ready != Some(true)
-    {
+    if current == selection {
+        return Ok(EnvironmentSourcesUpdate {
+            environment_id: environment.to_owned(),
+            operation_generation: body.expected_operation_generation,
+            selection,
+            outcome: EnvironmentSourcesUpdateOutcome::Unchanged,
+        });
+    }
+    if state == "running" && running_setup_ready != Some(true) {
         return Err(AppError::Precondition(
             "environment setup must finish before changing running sources".into(),
         ));
     }
+    let live_pod_uids: Vec<String> = if state == "running"
+        && runtime_backend != "host"
+        && is_profile_only_change(&current, &selection)
+    {
+        sqlx::query_scalar(
+            "SELECT pod_uid FROM sandbox_workspace_bindings \
+             WHERE environment_id = $1 \
+               AND released_at IS NULL \
+               AND credential_scope = 'pod' \
+               AND operation_generation = $2 \
+               AND interception = true \
+               AND projection_selection_sha256 IS NOT NULL \
+             ORDER BY pod_uid FOR UPDATE",
+        )
+        .bind(environment)
+        .bind(generation)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(database_error)?
+    } else {
+        Vec::new()
+    };
+    let initial_outcome = update_outcome(
+        &state,
+        &desired,
+        false,
+        body.allow_restart,
+        !live_pod_uids.is_empty(),
+    )?;
     confirm_sources(
         user,
         &selection,
@@ -552,17 +585,128 @@ pub async fn replace_environment_sources_in(
                 .map_err(profile_error)?;
         }
     }
-    spec.secrets = selection.secrets;
-    spec.credentials = selection.credentials;
-    sqlx::query(
-        "UPDATE environments SET project_spec=$2,state=CASE WHEN $3 THEN 'stopping' ELSE state END, \
-         state_changed_at=CASE WHEN $3 THEN now() ELSE state_changed_at END WHERE id=$1",
-    )
-    .bind(environment)
-    .bind(serde_json::to_value(spec).map_err(|_| unavailable())?)
-    .bind(outcome == EnvironmentSourcesUpdateOutcome::RestartRequired)
-    .execute(&mut **tx).await.map_err(database_error)?;
-    Ok(result)
+    spec.secrets = selection.secrets.clone();
+    spec.credentials = selection.credentials.clone();
+    sqlx::query("UPDATE environments SET project_spec=$2 WHERE id=$1")
+        .bind(environment)
+        .bind(serde_json::to_value(&spec).map_err(|_| unavailable())?)
+        .execute(&mut **tx)
+        .await
+        .map_err(database_error)?;
+
+    let outcome = if state == "running" {
+        let synced_live = if !live_pod_uids.is_empty() {
+            sync_live_profile_switch_in(tx, environment, generation, &live_pod_uids).await?
+        } else {
+            false
+        };
+        if synced_live {
+            EnvironmentSourcesUpdateOutcome::Stored
+        } else {
+            if !body.allow_restart {
+                return Err(AppError::Precondition(
+                    "changing sources on a running environment requires restart confirmation"
+                        .into(),
+                ));
+            }
+            sqlx::query(
+                "UPDATE environments SET state='stopping', state_changed_at=now() WHERE id=$1",
+            )
+            .bind(environment)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+            EnvironmentSourcesUpdateOutcome::RestartRequired
+        }
+    } else {
+        initial_outcome
+    };
+
+    Ok(EnvironmentSourcesUpdate {
+        environment_id: environment.to_owned(),
+        operation_generation: body.expected_operation_generation,
+        selection,
+        outcome,
+    })
+}
+
+/// Whether `replacement` changes only the credential profile or its pinned
+/// revision, leaving application secret bindings untouched (#5798).
+fn is_profile_only_change(
+    current: &EnvironmentSourceSelection,
+    replacement: &EnvironmentSourceSelection,
+) -> bool {
+    current.secrets == replacement.secrets
+        && (current.credentials != replacement.credentials
+            || current.profile_revision != replacement.profile_revision)
+}
+
+/// Synchronize live Pod-scoped `sandbox_workspace_bindings` in place for a
+/// hosted credential profile switch (#5798) and wake `credential_relay`.
+///
+/// Unlike a personal profile edit (`WorkspaceBindingClients::advance`), a
+/// profile switch writes `WorkspaceBindingClients::fixed(next_active)` so hosts
+/// removed by the new profile stop being intercepted (ending the old `cw-egress`
+/// pair and closing open front-door connections) while newly selected hosts are
+/// proxied from the next connection. Returns `Ok(false)` if the updated
+/// selection cannot be captured for live bridge projection (for example, a
+/// reserved env var collision or clearing the profile with no secrets left),
+/// letting the caller fall back to the restart path.
+async fn sync_live_profile_switch_in(
+    tx: &mut Transaction<'_, Postgres>,
+    environment: &str,
+    generation: i64,
+    live_pod_uids: &[String],
+) -> AppResult<bool> {
+    let env = crate::worker::env_data::load_environment_in(&mut *tx, environment)
+        .await
+        .map_err(|_| unavailable())?;
+    let Some(captured) = crate::worker::workspace_binding::pod_scope_capture(&env) else {
+        return Ok(false);
+    };
+    if captured.operation_generation != generation || captured.projection_selection_sha256.is_none()
+    {
+        return Ok(false);
+    }
+    let Ok(next_active) =
+        codewire_access::ManagedCredentialClients::decode(&captured.managed_credential_clients)
+    else {
+        return Err(unavailable());
+    };
+    let next_encoded = codewire_access::WorkspaceBindingClients::fixed(next_active).encode();
+    let mut updated_any = false;
+    for pod_uid in live_pod_uids {
+        let result = sqlx::query(
+            "UPDATE sandbox_workspace_bindings \
+                SET managed_credential_clients = $3, \
+                    projection_selection_sha256 = $4 \
+              WHERE pod_uid = $1 \
+                AND environment_id = $2 \
+                AND released_at IS NULL \
+                AND credential_scope = 'pod' \
+                AND operation_generation = $5",
+        )
+        .bind(pod_uid)
+        .bind(environment)
+        .bind(&next_encoded)
+        .bind(&captured.projection_selection_sha256)
+        .bind(generation)
+        .execute(&mut **tx)
+        .await
+        .map_err(database_error)?;
+        if result.rows_affected() > 0 {
+            updated_any = true;
+        }
+    }
+    if updated_any {
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(crate::worker::credential_relay::CREDENTIAL_RELAY_BINDINGS_CHANNEL)
+            .bind(environment)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+    }
+    Ok(updated_any)
 }
 
 async fn admit_host_source_replacement_in(
@@ -975,6 +1119,7 @@ fn update_outcome(
     desired: &str,
     unchanged: bool,
     allow_restart: bool,
+    live_eligible: bool,
 ) -> AppResult<EnvironmentSourcesUpdateOutcome> {
     if !matches!(
         (state, desired),
@@ -987,7 +1132,7 @@ fn update_outcome(
     if unchanged {
         return Ok(EnvironmentSourcesUpdateOutcome::Unchanged);
     }
-    if state == "stopped" {
+    if state == "stopped" || live_eligible {
         return Ok(EnvironmentSourcesUpdateOutcome::Stored);
     }
     if !allow_restart {
@@ -1184,22 +1329,26 @@ mod tests {
     }
 
     #[test]
-    fn running_changes_require_restart_but_stopped_and_noop_never_start() {
+    fn running_changes_require_restart_unless_live_eligible_and_stopped_never_starts() {
         assert_eq!(
-            update_outcome("running", "started", true, false).unwrap(),
+            update_outcome("running", "started", true, false, false).unwrap(),
             EnvironmentSourcesUpdateOutcome::Unchanged
         );
         assert_eq!(
-            update_outcome("stopped", "stopped", true, true).unwrap(),
+            update_outcome("stopped", "stopped", true, true, false).unwrap(),
             EnvironmentSourcesUpdateOutcome::Unchanged
         );
         assert_eq!(
-            update_outcome("stopped", "stopped", false, true).unwrap(),
+            update_outcome("stopped", "stopped", false, true, false).unwrap(),
             EnvironmentSourcesUpdateOutcome::Stored
         );
-        assert!(update_outcome("running", "started", false, false).is_err());
+        assert!(update_outcome("running", "started", false, false, false).is_err());
         assert_eq!(
-            update_outcome("running", "started", false, true).unwrap(),
+            update_outcome("running", "started", false, false, true).unwrap(),
+            EnvironmentSourcesUpdateOutcome::Stored
+        );
+        assert_eq!(
+            update_outcome("running", "started", false, true, false).unwrap(),
             EnvironmentSourcesUpdateOutcome::RestartRequired
         );
         for (state, desired) in [
@@ -1210,9 +1359,43 @@ mod tests {
             ("error", "started"),
             ("destroyed", "destroyed"),
         ] {
-            assert!(update_outcome(state, desired, false, true).is_err());
-            assert!(update_outcome(state, desired, true, true).is_err());
+            assert!(update_outcome(state, desired, false, true, false).is_err());
+            assert!(update_outcome(state, desired, true, true, false).is_err());
+            assert!(update_outcome(state, desired, false, false, true).is_err());
         }
+    }
+
+    #[test]
+    fn profile_only_change_distinguishes_profile_switches_from_secret_edits() {
+        let profile_a = EnvironmentSourceSelection {
+            credentials: Some(CredentialBinding {
+                profile: PROFILE.into(),
+            }),
+            profile_revision: Some(1),
+            ..Default::default()
+        };
+        let profile_b = EnvironmentSourceSelection {
+            credentials: Some(CredentialBinding {
+                profile: "platform:id:11111111-1111-4111-8111-111111111111".into(),
+            }),
+            profile_revision: Some(1),
+            ..Default::default()
+        };
+        let profile_a_rev2 = EnvironmentSourceSelection {
+            profile_revision: Some(2),
+            ..profile_a.clone()
+        };
+        let mut with_secrets = profile_b.clone();
+        with_secrets.secrets.organization = true;
+
+        assert!(is_profile_only_change(&profile_a, &profile_b));
+        assert!(is_profile_only_change(&profile_a, &profile_a_rev2));
+        assert!(is_profile_only_change(
+            &profile_a,
+            &EnvironmentSourceSelection::default()
+        ));
+        assert!(!is_profile_only_change(&profile_a, &profile_a));
+        assert!(!is_profile_only_change(&profile_a, &with_secrets));
     }
 
     #[test]

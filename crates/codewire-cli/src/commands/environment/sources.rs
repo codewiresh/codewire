@@ -541,8 +541,11 @@ pub(super) async fn update_platform_sources(
         source_preview::report_unchanged(&name, args.output);
         return Ok(());
     }
-    let restart = environment.state == "running";
-    let effect = if restart {
+    let live_expected = is_live_profile_switch(&environment, expected, &replacement);
+    let restart = environment.state == "running" && !live_expected;
+    let effect = if live_expected {
+        UpdateEffect::Live
+    } else if restart {
         UpdateEffect::Restart
     } else {
         UpdateEffect::NextStart
@@ -617,7 +620,12 @@ pub(super) async fn update_platform_sources(
             source_preview::report_unchanged(&name, args.output)
         }
         (OutputFormat::Text, EnvironmentSourcesUpdateOutcome::Stored) => {
-            source_preview::print_result(&name, VmLocation::Cloud, UpdateEffect::NextStart)
+            let applied_effect = if environment.state == "running" {
+                UpdateEffect::Live
+            } else {
+                UpdateEffect::NextStart
+            };
+            source_preview::print_result(&name, VmLocation::Cloud, applied_effect)
         }
         (OutputFormat::Text, EnvironmentSourcesUpdateOutcome::RestartRequired) => {
             source_preview::print_result(&name, VmLocation::Cloud, UpdateEffect::Restart)
@@ -631,6 +639,25 @@ pub(super) async fn update_platform_sources(
         &caps,
     );
     Ok(())
+}
+
+/// Whether `cw update` expects a running hosted Sandbox to apply a credential
+/// profile change live without a restart (#5798).
+fn is_live_profile_switch(
+    environment: &crate::presentation::Environment,
+    expected: &EnvironmentSourceSelection,
+    replacement: &EnvironmentSourceSelection,
+) -> bool {
+    let has_projection = |selection: &EnvironmentSourceSelection| {
+        selection.credentials.is_some() || !selection.secrets.is_empty()
+    };
+    environment.state == "running"
+        && environment.host.is_none()
+        && expected.secrets == replacement.secrets
+        && (expected.credentials != replacement.credentials
+            || expected.profile_revision != replacement.profile_revision)
+        && has_projection(expected)
+        && has_projection(replacement)
 }
 
 #[cfg(test)]
@@ -1191,5 +1218,94 @@ mod tests {
             error.to_string(),
             "`--file` changes only the startup script and doesn't combine with --secrets or --idle-stop; run them as separate updates"
         );
+    }
+
+    #[test]
+    fn live_profile_switch_applies_only_to_running_cloud_profile_only_changes_with_projection() {
+        let mut env: crate::presentation::Environment = serde_json::from_value(serde_json::json!({
+            "id": "env-1",
+            "org_id": "org-1",
+            "created_by": "user-1",
+            "preset_id": "preset-1",
+            "type": "sandbox",
+            "name": "app",
+            "state": "running",
+            "desired_state": "started",
+            "recoverable": true,
+            "state_changed_at": "2026-12-01T00:00:00Z",
+            "retry_count": 0,
+            "setup_phase": 0,
+            "setup_complete": true,
+            "cpu_millicores": 2000,
+            "memory_mb": 4096,
+            "disk_gb": 20,
+            "total_running_seconds": 10,
+            "created_at": "2026-12-01T00:00:00Z",
+            "protected": false,
+        }))
+        .unwrap();
+
+        let profile_a = EnvironmentSourceSelection {
+            credentials: Some(codewire_project::CredentialBinding {
+                profile: format!("platform:id:{DEFAULT}"),
+            }),
+            profile_revision: Some(1),
+            ..Default::default()
+        };
+        let profile_b = EnvironmentSourceSelection {
+            credentials: Some(codewire_project::CredentialBinding {
+                profile: "platform:id:33333333-3333-4333-8333-333333333333".into(),
+            }),
+            profile_revision: Some(1),
+            ..Default::default()
+        };
+
+        // Running cloud Sandbox switching Profile A -> Profile B applies live.
+        assert!(is_live_profile_switch(&env, &profile_a, &profile_b));
+
+        // Unchanged selection is not a live switch.
+        assert!(!is_live_profile_switch(&env, &profile_a, &profile_a));
+
+        // Changing secrets alongside profile requires restart.
+        let mut with_secrets = profile_b.clone();
+        with_secrets.secrets.organization = true;
+        assert!(!is_live_profile_switch(&env, &profile_a, &with_secrets));
+
+        // Clearing profile with no secrets left requires restart.
+        assert!(!is_live_profile_switch(
+            &env,
+            &profile_a,
+            &EnvironmentSourceSelection::default()
+        ));
+
+        // Clearing profile while secrets remain selected applies live.
+        let mut a_with_secrets = profile_a.clone();
+        a_with_secrets.secrets.organization = true;
+        let mut none_with_secrets = EnvironmentSourceSelection::default();
+        none_with_secrets.secrets.organization = true;
+        assert!(is_live_profile_switch(
+            &env,
+            &a_with_secrets,
+            &none_with_secrets
+        ));
+
+        // Attaching a profile when secrets were already selected applies live.
+        assert!(is_live_profile_switch(
+            &env,
+            &none_with_secrets,
+            &a_with_secrets
+        ));
+
+        // Stopped Sandbox uses NextStart, not Live.
+        env.state = "stopped".into();
+        assert!(!is_live_profile_switch(&env, &profile_a, &profile_b));
+
+        // BYOM host-backed Sandbox requires restart.
+        env.state = "running".into();
+        env.host = Some(crate::presentation::EnvironmentHost {
+            id: "host-1".into(),
+            name: "my-host".into(),
+        });
+        assert!(!is_live_profile_switch(&env, &profile_a, &profile_b));
     }
 }
