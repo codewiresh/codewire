@@ -151,6 +151,8 @@ pub struct LocalCredentialBrokerLeaseClient<S> {
     inner: LocalCredentialBrokerLeaseServiceClient<Channel>,
     bound_secrets: Arc<bound_secret::Grants>,
     bound_credentials: Arc<bound_credential::Grants>,
+    bridge_projection_selection_sha256: Option<[u8; 32]>,
+    bridge_placeholders: Arc<Vec<(String, codewire_access::CredentialPlaceholder)>>,
     protected_store: S,
     protected_store_operations: Arc<Semaphore>,
     channel_binding: Uuid,
@@ -164,6 +166,8 @@ impl<S: Clone> Clone for LocalCredentialBrokerLeaseClient<S> {
             inner: self.inner.clone(),
             bound_secrets: Arc::clone(&self.bound_secrets),
             bound_credentials: Arc::clone(&self.bound_credentials),
+            bridge_projection_selection_sha256: self.bridge_projection_selection_sha256,
+            bridge_placeholders: Arc::clone(&self.bridge_placeholders),
             protected_store: self.protected_store.clone(),
             protected_store_operations: Arc::clone(&self.protected_store_operations),
             channel_binding: self.channel_binding,
@@ -261,6 +265,8 @@ where
                 .max_encoding_message_size(MAX_BROKER_LEASE_RPC_MESSAGE_BYTES),
             bound_secrets: Arc::default(),
             bound_credentials: Arc::default(),
+            bridge_projection_selection_sha256: None,
+            bridge_placeholders: Arc::default(),
             protected_store,
             protected_store_operations: Arc::new(Semaphore::new(
                 MAX_BROKER_PROTECTED_STORE_OPERATIONS,
@@ -271,6 +277,7 @@ where
         };
         client.load_bound_secret_grants().await?;
         client.load_bound_credential_grants().await?;
+        client.load_bridge_projection().await?;
         Ok(client)
     }
 
@@ -1472,6 +1479,23 @@ where
         self.lease_bound_credential_admission(request.into_inner())
             .await
             .map(Response::new)
+    }
+
+    async fn get_broker_bridge_projection(
+        &self,
+        _request: Request<v1::BrokerBridgeProjectionRequest>,
+    ) -> Result<Response<v1::BrokerBridgeProjectionResponse>, Status> {
+        if self.require_local_mode().is_err() {
+            return Ok(Response::new(v1::BrokerBridgeProjectionResponse {
+                projection_selection_sha256: self
+                    .projection
+                    .as_ref()
+                    .map(|binding| binding.selection_sha256.to_vec())
+                    .unwrap_or_default(),
+                placeholders: Vec::new(),
+            }));
+        }
+        self.broker_bridge_projection().await.map(Response::new)
     }
 }
 

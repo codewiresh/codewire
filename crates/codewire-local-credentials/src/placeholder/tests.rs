@@ -1142,6 +1142,13 @@ impl LocalCredentialBrokerLeaseService for FixedLeaseResponse {
     ) -> Result<Response<v1::BoundCredentialLeaseResponse>, Status> {
         Err(Status::unimplemented("not under test"))
     }
+
+    async fn get_broker_bridge_projection(
+        &self,
+        _: Request<v1::BrokerBridgeProjectionRequest>,
+    ) -> Result<Response<v1::BrokerBridgeProjectionResponse>, Status> {
+        Err(Status::unimplemented("not under test"))
+    }
 }
 
 impl Fixture {

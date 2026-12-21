@@ -425,3 +425,97 @@ async fn a_concurrent_projection_waits_for_the_permit_and_then_succeeds() {
     first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn bridge_projection_returns_selection_sha256_and_local_profile_placeholders() {
+    let store = Store::default();
+    let (_temp, authority, mut context) = fixture(store.clone());
+    context.selection_sha256 = [0x42; 32];
+    let environment_id =
+        EnvironmentId::parse(Uuid::from_bytes(context.environment_id).to_string()).unwrap();
+
+    // Add a synthetic OpenAI API key, put it in a profile, and bind the environment.
+    let credential_id = authority
+        .add_credential(
+            crate::NewCredential {
+                provider: codewire_access::ProviderId::parse("openai").unwrap(),
+                authentication_kind: codewire_access::CredentialAuthKind::ApiKey,
+                display_name: "synthetic-openai".into(),
+                account_hint: None,
+                expires_at_unix: None,
+            },
+            ProtectedValue::from_slice(b"sk-proj-synthetic-test-key").unwrap(),
+        )
+        .unwrap()
+        .metadata
+        .id;
+    let mut entries = std::collections::BTreeMap::new();
+    entries.insert(CapabilitySlot::openai(), credential_id);
+    let profile = authority
+        .create_profile(
+            codewire_access::AccessProfileName::parse("live-switch-test").unwrap(),
+            entries,
+        )
+        .unwrap()
+        .profile;
+    let local_binding = EnvironmentAccessBinding {
+        environment_id: environment_id.clone(),
+        profile_id: profile.id.clone(),
+        profile_revision: profile.revision,
+    };
+    authority
+        .create_environment_access_binding(local_binding.clone())
+        .unwrap();
+    let expected_placeholders = authority
+        .environment_slot_placeholders(
+            &environment_id,
+            context.operation_generation,
+            &local_binding,
+            &[CapabilitySlot::openai()],
+        )
+        .unwrap();
+    assert_eq!(expected_placeholders.len(), 1);
+
+    let (server_stream, client_stream) = tokio::net::UnixStream::pair().unwrap();
+    let server_authority = Arc::clone(&authority);
+    let server_env = environment_id.clone();
+    let server_binding = binding(&context);
+    let server = tokio::spawn(async move {
+        serve_broker_lease_channel_with_ready(
+            BrokerChannelRefreshLifetime::new(server_authority),
+            server_stream,
+            server_env,
+            context.operation_generation,
+            Arc::new(BrokerLeaseAuditLog::default()),
+            Some(server_binding),
+            BrokerLeaseChannelControl {
+                local_profile: Some(local_binding),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+
+    let client = LocalCredentialBrokerLeaseClient::connect(
+        client_stream,
+        store,
+        environment_id,
+        context.operation_generation,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        client.bridge_projection_selection_sha256(),
+        Some(context.selection_sha256)
+    );
+    let bridge_placeholders = client.bridge_placeholders();
+    assert_eq!(bridge_placeholders.len(), 1);
+    assert_eq!(bridge_placeholders[0].capability_slot, "openai");
+    assert_eq!(
+        bridge_placeholders[0].placeholder,
+        expected_placeholders[0].1.as_str()
+    );
+
+    drop(client);
+    let _ = server.await;
+}

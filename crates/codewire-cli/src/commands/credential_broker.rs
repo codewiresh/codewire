@@ -499,6 +499,8 @@ async fn run_broker(args: LocalCredentialBrokerArgs, stage: &BrokerStage) -> any
             capabilities,
             managed_credential_clients,
             Vec::new(),
+            None,
+            Vec::new(),
         );
         return run_platform_relay(
             stage,
@@ -549,14 +551,32 @@ async fn run_broker(args: LocalCredentialBrokerArgs, stage: &BrokerStage) -> any
     #[cfg(target_os = "linux")]
     apply_broker_seccomp_confinement().context("seal credential broker runtime")?;
     // Open the guest's credential bridge after loading this epoch's generic
-    // host-bound credential grants so `CredentialBridgeOpen.bound_credentials`
-    // projects active `header` env vars and `basic` Git helpers (#5043). Never
-    // project bound credentials when this broker has no paired front door.
+    // host-bound credential grants and hot-synced placeholders (#5043, #5798).
+    // Never project placeholders or bound credentials when this broker has no
+    // paired front door.
     let bridge_bound_credentials = if front_door.is_some() {
         leases.bridge_bound_credentials()
     } else {
         Vec::new()
     };
+    let bridge_placeholders = if front_door.is_some() {
+        let mut placeholders = leases.bridge_placeholders();
+        placeholders.retain(|entry| {
+            if entry.capability_slot == "anthropic"
+                && managed_credential_clients.is_some_and(|clients| clients.anthropic_sign_in())
+            {
+                return false;
+            }
+            if entry.capability_slot == "github" && !args.network_policy_allows_github {
+                return false;
+            }
+            true
+        });
+        placeholders
+    } else {
+        Vec::new()
+    };
+    let bridge_projection_selection_sha256 = leases.bridge_projection_selection_sha256();
     stage.set("bridge.open");
     let bridge = open_guest_bridge(
         daemon,
@@ -564,6 +584,8 @@ async fn run_broker(args: LocalCredentialBrokerArgs, stage: &BrokerStage) -> any
         args.environment_generation,
         capabilities,
         managed_credential_clients,
+        bridge_placeholders,
+        bridge_projection_selection_sha256,
         bridge_bound_credentials,
     )
     .await?;
@@ -717,12 +739,15 @@ where
 /// Open the guest's credential bridge with `capabilities` on its epoch. This
 /// is the only call made with `daemon`, which it consumes, so no daemon
 /// client outlives it (#5957).
+#[allow(clippy::too_many_arguments)]
 async fn open_guest_bridge(
     daemon: codewire_daemon::client::SessionClient,
     environment_id: Uuid,
     environment_generation: u64,
     capabilities: Vec<&'static str>,
     managed_credential_clients: Option<codewire_access::ManagedCredentialClients>,
+    placeholders: Vec<codewire_daemon_proto::codewire::bridge::v1::CredentialBridgePlaceholder>,
+    projection_selection_sha256: Option<[u8; 32]>,
     bound_credentials: Vec<
         codewire_daemon_proto::codewire::bridge::v1::CredentialBridgeBoundCredential,
     >,
@@ -733,6 +758,8 @@ async fn open_guest_bridge(
             environment_generation,
             &capabilities,
             managed_credential_clients,
+            placeholders,
+            projection_selection_sha256,
             bound_credentials,
         )
         .await

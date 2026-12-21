@@ -676,17 +676,15 @@ impl Supervisor {
                     operation = self.core().checkpoint_operation(&operation)?;
                 }
                 LifecycleEffect::RecordStopped => {
-                    if transition.live_profile_switch {
-                        operation = self.core().checkpoint_operation(&operation)?;
-                    } else {
-                        operation = self.commit_operation(&operation, |next| {
+                    operation = self.commit_operation(&operation, |next| {
+                        if !transition.live_profile_switch {
                             next.environments
                                 .get_mut(&transition.name)
                                 .ok_or(SupervisorError::InvalidState)?
                                 .state = StoredEnvironmentState::Stopped;
-                            Ok(())
-                        })?;
-                    }
+                        }
+                        Ok(())
+                    })?;
                 }
                 LifecycleEffect::ApplySourceAccessBinding => {
                     let expected = transition.expected.local_binding(environment_id)?;
@@ -737,30 +735,25 @@ impl Supervisor {
                     operation = self.core().checkpoint_operation(&operation)?;
                 }
                 LifecycleEffect::RecordStarting => {
-                    if transition.live_profile_switch {
-                        operation = self.core().checkpoint_operation(&operation)?;
-                    } else {
-                        operation = self.commit_operation(&operation, |next| {
-                            if transition.was_running {
-                                let environment = next
-                                    .environments
-                                    .get_mut(&transition.name)
-                                    .ok_or(SupervisorError::InvalidState)?;
-                                if !matches!(
-                                    environment.state,
-                                    StoredEnvironmentState::Stopped
-                                        | StoredEnvironmentState::Starting
-                                ) {
-                                    return Err(SupervisorError::InvalidState);
-                                }
-                                environment.state = StoredEnvironmentState::Starting;
-                                if let Some(runner) = environment.runner.as_mut() {
-                                    runner.error_code = None;
-                                }
+                    operation = self.commit_operation(&operation, |next| {
+                        if transition.was_running && !transition.live_profile_switch {
+                            let environment = next
+                                .environments
+                                .get_mut(&transition.name)
+                                .ok_or(SupervisorError::InvalidState)?;
+                            if !matches!(
+                                environment.state,
+                                StoredEnvironmentState::Stopped | StoredEnvironmentState::Starting
+                            ) {
+                                return Err(SupervisorError::InvalidState);
                             }
-                            Ok(())
-                        })?;
-                    }
+                            environment.state = StoredEnvironmentState::Starting;
+                            if let Some(runner) = environment.runner.as_mut() {
+                                runner.error_code = None;
+                            }
+                        }
+                        Ok(())
+                    })?;
                 }
                 LifecycleEffect::EnsureRunner => {
                     if transition.was_running && !transition.live_profile_switch {

@@ -321,6 +321,11 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         Ok((admission, placeholder))
     }
 
+    /// Whether this authority has already loaded its root placeholder key.
+    pub(crate) fn has_loaded_placeholder_key(&self) -> bool {
+        self.placeholder_key.loaded.get().is_some()
+    }
+
     /// The admitted slot's placeholder from a key already loaded: no store
     /// access and no failure, so it cannot fail or delay the lease.
     fn loaded_placeholder(

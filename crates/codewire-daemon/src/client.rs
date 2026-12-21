@@ -1036,19 +1036,25 @@ impl SessionClient {
             capabilities,
             managed_credential_clients,
             Vec::new(),
+            None,
+            Vec::new(),
         )
         .await
     }
 
-    /// [`Self::open_credential_bridge_with_clients`], also forwarding active
-    /// generic host-bound credential projections (`header` env vars and `basic`
-    /// per-host Git credential helpers) on `CredentialBridgeOpen` (#5043).
+    /// [`Self::open_credential_bridge_with_clients`], also forwarding hot-synced
+    /// placeholders, projection selection digest (#5798), and active generic
+    /// host-bound credential projections (`header` env vars and `basic` per-host
+    /// Git credential helpers) on `CredentialBridgeOpen` (#5043).
+    #[allow(clippy::too_many_arguments)]
     pub async fn open_credential_bridge_with_projection(
         &self,
         environment_id: Uuid,
         environment_generation: u64,
         capabilities: &[&str],
         managed_credential_clients: Option<codewire_access::ManagedCredentialClients>,
+        placeholders: Vec<bridge_v1::CredentialBridgePlaceholder>,
+        projection_selection_sha256: Option<[u8; 32]>,
         bound_credentials: Vec<bridge_v1::CredentialBridgeBoundCredential>,
     ) -> Result<CredentialBridgeConnection, SessionClientError> {
         if environment_id.is_nil() || environment_generation == 0 {
@@ -1064,11 +1070,13 @@ impl SessionClient {
                         environment_id: environment_id.to_string(),
                         environment_generation,
                         capabilities: listed,
-                        placeholders: Vec::new(),
+                        placeholders,
                         managed_credential_clients: managed_credential_clients
                             .map(|clients| clients.encode().to_owned())
                             .unwrap_or_default(),
-                        projection_selection_sha256: Vec::new(),
+                        projection_selection_sha256: projection_selection_sha256
+                            .map(|digest| digest.to_vec())
+                            .unwrap_or_default(),
                         registry_credentials: Vec::new(),
                         bound_credentials,
                     },

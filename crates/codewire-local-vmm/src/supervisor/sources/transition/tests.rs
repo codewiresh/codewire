@@ -1190,3 +1190,119 @@ fn live_profile_switch_preserves_generation_without_allow_restart_and_rejects_se
         restarting.expected_generation + 1
     );
 }
+
+#[test]
+fn live_profile_switch_commits_record_stopped_and_record_starting_without_stopping_environment() {
+    const PROFILE_B: &str = "22222222-2222-4222-8222-222222222222";
+    let mut env = project_environment();
+    env.state = StoredEnvironmentState::Running;
+    env.runner = Some(RunnerRecord {
+        cw_runtime_catalog_generation: None,
+        process: ProcessIdentity {
+            pid: 4242,
+            boot_id: "boot".to_owned(),
+            start_time_ticks: 100,
+            executable: PathBuf::from("/proc/self/exe"),
+            executable_file: crate::host::path::FileIdentity {
+                device: 1,
+                inode: 2,
+                size: 3,
+                uid: 4,
+                mode: 0o100500,
+                links: 1,
+                pin: Default::default(),
+            },
+            executable_sha256: "f".repeat(64),
+        },
+        socket: SocketIdentity {
+            device: 1,
+            inode: 2,
+            uid: 4,
+            mode: 0o140600,
+            pin: Default::default(),
+        },
+        artifact_generation: "artifact-1".into(),
+        error_code: None,
+    });
+    let mut project: ProjectSpec =
+        serde_json::from_slice(env.project_spec_json.as_deref().unwrap()).unwrap();
+    project.credentials = Some(codewire_project::CredentialBinding {
+        profile: format!("local:id:{PROFILE_ID}"),
+    });
+    let json = project.canonical_json().unwrap();
+    env.project_spec_sha256 = Some(format!("{:x}", Sha256::digest(&json)));
+    env.project_spec_json = Some(json);
+    env.access_profile = Some("user/profile-a".parse().unwrap());
+    env.access_binding = Some(EnvironmentAccessBinding {
+        environment_id: access_environment_id(env.id).unwrap(),
+        profile_id: AccessProfileId::parse(PROFILE_ID).unwrap(),
+        profile_revision: 1,
+    });
+    let (_temp, core) = test_supervisor_core(env.clone());
+    let supervisor = test_supervisor(core);
+
+    let mut req = target_request(&env);
+    edit_target(&mut req, |p| {
+        p.secrets = project.secrets.clone();
+        p.credentials = Some(codewire_project::CredentialBinding {
+            profile: format!("local:id:{PROFILE_B}"),
+        });
+    });
+    req.access_profile_id = PROFILE_B.into();
+    req.access_profile_revision = 1;
+    req.access_profile_reference = "user/profile-b".into();
+    req.allow_restart = false;
+
+    let transition = SourceTransition::new(&req, &env).unwrap();
+    assert!(transition.live_profile_switch);
+
+    // Checkpoint 1 is LifecycleEffect::RecordStopped (EffectDurability::StateCommit).
+    let op_record_stopped = begin_at(&supervisor.core(), &transition, 1);
+    assert_eq!(
+        supervisor_effect(op_record_stopped.kind, op_record_stopped.checkpoint).unwrap(),
+        Some(LifecycleEffect::RecordStopped)
+    );
+    let advanced = supervisor
+        .commit_operation(&op_record_stopped, |next| {
+            if !transition.live_profile_switch {
+                next.environments
+                    .get_mut(&transition.name)
+                    .ok_or(SupervisorError::InvalidState)?
+                    .state = StoredEnvironmentState::Stopped;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(advanced.checkpoint, 2);
+    assert_eq!(
+        supervisor.environment(&env.name).unwrap().state,
+        StoredEnvironmentState::Running
+    );
+    assert_eq!(
+        supervisor.environment(&env.name).unwrap().generation,
+        env.generation
+    );
+
+    // Checkpoint 5 is LifecycleEffect::RecordStarting (EffectDurability::StateCommit).
+    let op_record_starting = begin_at(&supervisor.core(), &transition, 5);
+    assert_eq!(
+        supervisor_effect(op_record_starting.kind, op_record_starting.checkpoint).unwrap(),
+        Some(LifecycleEffect::RecordStarting)
+    );
+    let advanced = supervisor
+        .commit_operation(&op_record_starting, |next| {
+            if transition.was_running && !transition.live_profile_switch {
+                next.environments
+                    .get_mut(&transition.name)
+                    .ok_or(SupervisorError::InvalidState)?
+                    .state = StoredEnvironmentState::Starting;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(advanced.checkpoint, 6);
+    assert_eq!(
+        supervisor.environment(&env.name).unwrap().state,
+        StoredEnvironmentState::Running
+    );
+}

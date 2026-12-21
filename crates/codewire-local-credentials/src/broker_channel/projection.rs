@@ -170,9 +170,127 @@ impl<S: ProtectedStore + 'static> BrokerLeaseRpc<S> {
             .map_err(|_| projection_denied())?;
         Ok(v1::BrokerEnvironmentProjectionResponse { sealed_projection })
     }
+
+    /// Return the hot-synced epoch projection digest and local profile's
+    /// derived credential placeholders for `CredentialBridgeOpen` (#5798).
+    pub(super) async fn broker_bridge_projection(
+        &self,
+    ) -> Result<v1::BrokerBridgeProjectionResponse, Status> {
+        let projection_selection_sha256 = self
+            .projection
+            .as_ref()
+            .map(|binding| binding.selection_sha256.to_vec())
+            .unwrap_or_default();
+        let placeholders = match self.local_profile.clone() {
+            Some(selected) if self.authority.has_loaded_placeholder_key() => {
+                let slots = codewire_access::PROJECTED_PLACEHOLDER_SLOTS
+                    .iter()
+                    .map(|slot| CapabilitySlot::parse(*slot))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| Status::internal("invalid projected placeholder slot"))?;
+                let authority = Arc::clone(&self.authority);
+                let environment_id = self.environment_id.clone();
+                let generation = self.environment_generation;
+                let derived = tokio::task::spawn_blocking(move || {
+                    authority.environment_slot_placeholders(
+                        &environment_id,
+                        generation,
+                        &selected,
+                        &slots,
+                    )
+                })
+                .await
+                .map_err(|_| Status::unavailable("credential authority is unavailable"))?
+                .map_err(|error| match audit_decision_for_error(&error) {
+                    BrokerLeaseAuditDecision::Unavailable => {
+                        Status::unavailable("credential authority is unavailable")
+                    }
+                    _ => projection_denied(),
+                })?;
+                derived
+                    .into_iter()
+                    .map(|(slot, placeholder)| v1::EnvironmentCredentialPlaceholder {
+                        capability_slot: slot.as_str().to_owned(),
+                        placeholder: placeholder.as_str().to_owned(),
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        Ok(v1::BrokerBridgeProjectionResponse {
+            projection_selection_sha256,
+            placeholders,
+        })
+    }
 }
 
 impl<S> LocalCredentialBrokerLeaseClient<S> {
+    /// Load this channel's hot-synced projection digest and derived local
+    /// credential placeholders once at connect time (#5798). Tolerates
+    /// `Unimplemented` from older test mocks.
+    pub(super) async fn load_bridge_projection(&mut self) -> Result<(), BrokerLeaseChannelError> {
+        let response = match self
+            .inner
+            .get_broker_bridge_projection(v1::BrokerBridgeProjectionRequest {})
+            .await
+        {
+            Ok(response) => response.into_inner(),
+            Err(status) if status.code() == tonic::Code::Unimplemented => return Ok(()),
+            Err(status) => return Err(map_client_status(status)),
+        };
+        let selection_sha256 = if response.projection_selection_sha256.is_empty() {
+            None
+        } else {
+            let digest: [u8; 32] = response
+                .projection_selection_sha256
+                .try_into()
+                .map_err(|_| BrokerLeaseChannelError::InvalidResponse)?;
+            if digest == [0; 32] {
+                return Err(BrokerLeaseChannelError::InvalidResponse);
+            }
+            Some(digest)
+        };
+        codewire_access::ProjectedPlaceholders::from_entries(
+            response
+                .placeholders
+                .iter()
+                .map(|entry| (entry.capability_slot.as_str(), entry.placeholder.as_str())),
+        )
+        .map_err(|_| BrokerLeaseChannelError::InvalidResponse)?;
+        let mut placeholders = Vec::with_capacity(response.placeholders.len());
+        for entry in response.placeholders {
+            let placeholder = codewire_access::CredentialPlaceholder::parse(&entry.placeholder)
+                .map_err(|_| BrokerLeaseChannelError::InvalidResponse)?;
+            placeholders.push((entry.capability_slot, placeholder));
+        }
+        self.bridge_projection_selection_sha256 = selection_sha256;
+        self.bridge_placeholders = Arc::new(placeholders);
+        Ok(())
+    }
+
+    /// This channel's 32-byte projection selection digest for
+    /// `CredentialBridgeOpen.projection_selection_sha256`, or `None` when
+    /// this broker serves no launch projections.
+    pub fn bridge_projection_selection_sha256(&self) -> Option<[u8; 32]> {
+        self.bridge_projection_selection_sha256
+    }
+
+    /// This channel's derived local credential placeholders for
+    /// `CredentialBridgeOpen.placeholders` (never raw tokens).
+    pub fn bridge_placeholders(
+        &self,
+    ) -> Vec<codewire_daemon_proto::codewire::bridge::v1::CredentialBridgePlaceholder> {
+        self.bridge_placeholders
+            .iter()
+            .map(|(slot, placeholder)| {
+                codewire_daemon_proto::codewire::bridge::v1::CredentialBridgePlaceholder {
+                    capability_slot: slot.clone(),
+                    placeholder: placeholder.as_str().to_owned(),
+                }
+            })
+            .collect()
+    }
+
     /// Request ciphertext for the sources already bound by the trusted owner.
     /// This client has no raw-value method and cannot change that selection.
     pub async fn project_environment(
