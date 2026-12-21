@@ -2153,6 +2153,96 @@ done
 [[ "$(build_invocation_count)" -eq "$build_calls_before" ]] ||
   fail 'a refused provenance commit reached a build'
 
+# A carried-forward runtime image (build-push-runtime-images.sh, #2353) keeps
+# the SLSA provenance of the ancestor commit that built it. Reusing it for a
+# release (REQUIRE_EXISTING_SOURCE_IMAGE=1) succeeds only when every other SLSA
+# invariant holds and verify-runtime-alias.py proves from Git that the building
+# commit is an ancestor with identical inputs for that runtime family.
+carried_derp_digest='sha256:6666666666666666666666666666666666666666666666666666666666666666'
+carried_derp_source_tag="registry.example.invalid/codewire/derp:$source_sha"
+carried_egress_digest='sha256:7777777777777777777777777777777777777777777777777777777777777777'
+carried_egress_source_tag="registry.example.invalid/codewire/egress:$source_sha"
+runtime_alias_calls="$work/runtime-alias-calls"
+cat >"$work/runtime-alias-verifier" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${STUB_RUNTIME_ALIAS_LOG:?}"
+exit "${STUB_RUNTIME_ALIAS_RC:-0}"
+STUB
+chmod +x "$work/runtime-alias-verifier"
+printf '%s\t%s\n' "$carried_derp_source_tag" "$carried_derp_digest" >>"$FAKE_MANIFESTS"
+printf '%s\t%s\n' "$carried_egress_source_tag" "$carried_egress_digest" >>"$FAKE_MANIFESTS"
+runtime_carry_reuse() {
+  : >"$GITHUB_OUTPUT"
+  : >"$runtime_alias_calls"
+  (
+    cd "$source_fixture"
+    env FAKE_SOURCE_SHA="$alias_origin_sha" REQUIRE_EXISTING_SOURCE_IMAGE=1 \
+      CODEWIRE_RELEASE_TAG='v0.3.997' CODEWIRE_SOURCE_SHA="$source_sha" \
+      RUNTIME_ALIAS_VERIFIER="$work/runtime-alias-verifier" \
+      STUB_RUNTIME_ALIAS_LOG="$runtime_alias_calls" "$@" \
+      "$BUILDER" derp deployments/docker/derp.Dockerfile .
+  ) >"$work/runtime-carry-reuse.out" 2>&1
+}
+build_calls_before="$(build_invocation_count)"
+runtime_carry_reuse ||
+  fail "a proved carried-forward runtime image was refused: $(cat "$work/runtime-carry-reuse.out")"
+grep -qF "Reusing immutable source image $carried_derp_source_tag@$carried_derp_digest" "$work/runtime-carry-reuse.out" ||
+  fail 'the carried-forward runtime image was not reused as it is'
+grep -qxF "source_sha=$source_sha" "$GITHUB_OUTPUT" ||
+  fail 'the carried-forward runtime image was not reported under the release source'
+grep -qxF "candidate_ref=registry.example.invalid/codewire/derp@$carried_derp_digest" "$GITHUB_OUTPUT" ||
+  fail 'the carried-forward runtime image did not report its exact candidate digest'
+grep -qF "registry.example.invalid/codewire/derp:v0.3.997" "$FAKE_MANIFESTS" ||
+  fail 'the carried-forward runtime image did not receive its release tag'
+grep -qxF -- "--repository $source_fixture --source $source_sha --origin $alias_origin_sha --family derp" "$runtime_alias_calls" ||
+  fail "the runtime alias verifier received unexpected arguments: $(cat "$runtime_alias_calls")"
+# In-toto Statement/v1 envelope provenance is verified with the same contract.
+runtime_carry_reuse FAKE_PROVENANCE_ENVELOPE=true ||
+  fail "a carried-forward runtime image with envelope provenance was refused: $(cat "$work/runtime-carry-reuse.out")"
+# When the Git alias proof fails, the carried-forward runtime image is refused.
+if runtime_carry_reuse STUB_RUNTIME_ALIAS_RC=1; then
+  fail 'a carried-forward runtime image whose Git alias proof failed was accepted'
+fi
+grep -qF 'Protected image provenance is invalid' "$work/runtime-carry-reuse.out" ||
+  fail "the unproved carried-forward runtime refusal was not attributable: $(cat "$work/runtime-carry-reuse.out")"
+# Any other SLSA provenance violation fails closed before consulting the verifier.
+if runtime_carry_reuse FAKE_PROVENANCE_BUILDER_ID='https://attacker.invalid/builder'; then
+  fail 'a carried-forward runtime image with an untrusted builder was accepted'
+fi
+grep -qF 'Protected image provenance is invalid' "$work/runtime-carry-reuse.out" ||
+  fail 'an untrusted builder on a carried-forward runtime image was not refused attributably'
+[ ! -s "$runtime_alias_calls" ] ||
+  fail 'an untrusted builder reached the runtime alias verifier'
+# Build mode (REQUIRE_EXISTING_SOURCE_IMAGE=0) never accepts another commit's provenance.
+if runtime_carry_reuse REQUIRE_EXISTING_SOURCE_IMAGE=0; then
+  fail 'REQUIRE_EXISTING_SOURCE_IMAGE=0 accepted another commit'"'"'s provenance for a runtime image'
+fi
+grep -qF 'Protected image provenance is invalid' "$work/runtime-carry-reuse.out" ||
+  fail 'build-mode carried-forward refusal was not attributable'
+[ ! -s "$runtime_alias_calls" ] ||
+  fail 'REQUIRE_EXISTING_SOURCE_IMAGE=0 reached the runtime alias verifier'
+# Non-carried-forward image families (such as egress) never invoke the runtime alias verifier.
+: >"$runtime_alias_calls"
+if (
+  cd "$source_fixture"
+  env FAKE_SOURCE_SHA="$alias_origin_sha" REQUIRE_EXISTING_SOURCE_IMAGE=1 \
+    CODEWIRE_RELEASE_TAG='v0.3.997' CODEWIRE_SOURCE_SHA="$source_sha" \
+    RUNTIME_ALIAS_VERIFIER="$work/runtime-alias-verifier" \
+    STUB_RUNTIME_ALIAS_LOG="$runtime_alias_calls" \
+    "$BUILDER" egress deployments/docker/egress.Dockerfile .
+) >"$work/egress-carry-refused.out" 2>&1; then
+  fail 'egress accepted another commit'"'"'s provenance'
+fi
+grep -qF 'Protected image provenance is invalid' "$work/egress-carry-refused.out" ||
+  fail 'egress provenance refusal was not attributable'
+[ ! -s "$runtime_alias_calls" ] ||
+  fail 'egress reached the runtime alias verifier'
+[[ "$(build_invocation_count)" -eq "$build_calls_before" ]] ||
+  fail 'carried-forward runtime provenance tests triggered a build'
+remove_source_manifest "$carried_derp_source_tag"
+remove_source_manifest "$carried_egress_source_tag"
+remove_source_manifest 'registry.example.invalid/codewire/derp:v0.3.997'
+
 # A historical release recipe compiled its arm64 cw under emulation and cannot
 # build arm64. Its recovered pair keeps the single native platform it shipped with.
 historical_source="$work/historical-source"

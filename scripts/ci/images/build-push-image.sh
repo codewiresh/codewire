@@ -698,7 +698,7 @@ expected_platforms_json() {
 
 verify_build_provenance() {
   local reference="${canonical_repository}@${source_digest}"
-  local provenance_output provenance_error attempt
+  local provenance_output provenance_error attempt actual_revision runtime_alias_verifier
   for attempt in 1 2 3; do
     provenance_output="$(mktemp "$work/provenance-output.XXXXXX")"
     provenance_error="$(mktemp "$work/provenance-error.XXXXXX")"
@@ -728,6 +728,52 @@ verify_build_provenance() {
           '"$(attestation_selection SLSA valid_slsa)"'
         ' "$provenance_output" >/dev/null; then
         return 0
+      fi
+      # A reused runtime image may have been carried forward by Dev delivery
+      # from an earlier ancestor commit whose inputs for that family are
+      # identical (build-push-runtime-images.sh, #2353). Accept its provenance
+      # only when every other SLSA invariant holds and verify-runtime-alias.py
+      # proves from Git that the provenance commit is an ancestor of
+      # source_sha with identical family inputs.
+      if [ "$require_existing_source_image" = 1 ] \
+          && [ "$provenance_revision" = "$source_sha" ] \
+          && [ -z "$verify_platforms" ]; then
+        case "$image_name" in
+          dashboard|daemon|derp|services|mesh)
+            if actual_revision="$(jq -er \
+              --arg builder "$provenance_builder_id" \
+              --arg source "$PROVENANCE_SOURCE_URL" '
+                (.predicate // .) as $predicate
+                | select(
+                    (if has("predicate") then
+                       ._type == "https://in-toto.io/Statement/v1"
+                       and .predicateType == "https://slsa.dev/provenance/v1"
+                     else true
+                     end)
+                    and ($predicate | type == "object")
+                    and $predicate.buildDefinition.buildType
+                      == "https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md"
+                    and $predicate.runDetails.builder.id == $builder
+                    and $predicate.runDetails.metadata.buildkit_metadata.vcs.source == $source
+                    and ([($predicate.buildDefinition.internalParameters // {}) | keys[]
+                      | select(startswith("github_"))] | length == 0)
+                  )
+                | $predicate.runDetails.metadata.buildkit_metadata.vcs.revision
+                | select(type == "string" and test("^[0-9a-f]{40}$")
+                         and . != "0000000000000000000000000000000000000000")
+              ' "$provenance_output" 2>/dev/null)" \
+              && [ "$actual_revision" != "$source_sha" ]; then
+              runtime_alias_verifier="${RUNTIME_ALIAS_VERIFIER:-$ROOT/scripts/ci/plan/verify-runtime-alias.py}"
+              if "$runtime_alias_verifier" \
+                --repository "$source_dir" \
+                --source "$source_sha" \
+                --origin "$actual_revision" \
+                --family "$image_name"; then
+                return 0
+              fi
+            fi
+            ;;
+        esac
       fi
       echo "Protected image provenance is invalid for $reference" >&2
       return 1
