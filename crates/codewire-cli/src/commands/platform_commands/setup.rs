@@ -7,6 +7,7 @@ pub(crate) async fn handle_setup_command(globals: &Globals, args: SetupArgs) -> 
     match args.command {
         Some(SetupCommand::Ssh(ssh)) => return handle_config_ssh_command(ssh),
         Some(SetupCommand::Rex(rex)) => return handle_setup_rex_command(rex),
+        Some(SetupCommand::Herdr(herdr)) => return handle_setup_herdr_command(herdr),
         None => {}
     }
     validate_setup_placement(&args, globals.placement)?;

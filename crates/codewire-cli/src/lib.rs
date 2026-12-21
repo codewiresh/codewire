@@ -1175,6 +1175,12 @@ where
         Command::Ui(args) => {
             if args.rail {
                 Box::pin(commands::sessions::handle_rex_rail_command(&globals)).await
+            } else if args.picker {
+                Box::pin(commands::sessions::handle_picker_command(
+                    &globals,
+                    args.emit_target,
+                ))
+                .await
             } else {
                 Box::pin(commands::sessions::handle_console_command(
                     &globals, args.view,

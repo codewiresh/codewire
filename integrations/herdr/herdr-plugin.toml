@@ -1,16 +1,23 @@
 id = "codewire"
 name = "Codewire"
-version = "0.1.0"
+version = "0.2.0"
 min_herdr_version = "0.9.0"
-description = "Open shells and coding agents in Codewire environments, local VMs or cloud sandboxes, as herdr tabs."
+description = "Manage Codewire VMs, cloud sandboxes, and durable coding-agent sessions as native herdr tabs with live OSC 7501 status."
 platforms = ["linux", "macos"]
 
 [[panes]]
 id = "environments"
-title = "Codewire environments"
-description = "Choose an environment, then open a shell or an agent in it."
+title = "Codewire environments & sessions"
+description = "Fuzzy picker for VMs, durable sessions, and blocked Attention items."
 placement = "overlay"
 command = ["sh", "bin/codewire.sh", "pane", "environments"]
+
+[[panes]]
+id = "attach"
+title = "Codewire session"
+description = "Attach to a durable Codewire session in pure screen mode."
+placement = "tab"
+command = ["sh", "bin/codewire.sh", "pane", "attach"]
 
 [[panes]]
 id = "new"
@@ -32,6 +39,13 @@ placement = "tab"
 command = ["sh", "bin/codewire.sh", "pane", "agent"]
 
 [[panes]]
+id = "action"
+title = "Codewire action"
+description = "Run a Codewire action against the focused pane's environment or session."
+placement = "split"
+command = ["sh", "bin/codewire.sh", "pane", "action"]
+
+[[panes]]
 id = "doctor"
 title = "Codewire doctor"
 placement = "split"
@@ -39,8 +53,8 @@ command = ["sh", "bin/codewire.sh", "pane", "doctor"]
 
 [[actions]]
 id = "environments"
-title = "Codewire: environments"
-description = "List environments; open a shell or an agent in one."
+title = "Codewire: environments & sessions"
+description = "Fuzzy VM, sessions, and Attention picker; focuses existing tabs or attaches."
 contexts = ["workspace"]
 command = ["sh", "bin/codewire.sh", "open", "environments"]
 
@@ -62,7 +76,63 @@ id = "agent"
 title = "Codewire: Claude Code in the current environment"
 description = "Claude Code in the environment `cw use` selected."
 contexts = ["workspace"]
-command = ["sh", "bin/codewire.sh", "open", "agent"]
+command = ["sh", "bin/codewire.sh", "open", "agent", "CW_AGENT=claude"]
+
+[[actions]]
+id = "codex"
+title = "Codewire: Codex in the current environment"
+description = "OpenAI Codex in the environment `cw use` selected."
+contexts = ["workspace"]
+command = ["sh", "bin/codewire.sh", "open", "agent", "CW_AGENT=codex"]
+
+[[actions]]
+id = "agy"
+title = "Codewire: Antigravity in the current environment"
+description = "Antigravity (agy) in the environment `cw use` selected."
+contexts = ["workspace"]
+command = ["sh", "bin/codewire.sh", "open", "agent", "CW_AGENT=agy"]
+
+[[actions]]
+id = "msg"
+title = "Codewire: message session in pane"
+description = "Send a message to the Codewire session in the focused pane."
+contexts = ["pane", "workspace"]
+command = ["sh", "bin/codewire.sh", "open", "action", "CW_ACTION=msg"]
+
+[[actions]]
+id = "steer"
+title = "Codewire: steer agent in pane"
+description = "Send a steering instruction to the agent in the focused pane."
+contexts = ["pane", "workspace"]
+command = ["sh", "bin/codewire.sh", "open", "action", "CW_ACTION=steer"]
+
+[[actions]]
+id = "interrupt"
+title = "Codewire: interrupt agent in pane"
+description = "Interrupt the running turn in the focused Codewire pane."
+contexts = ["pane", "workspace"]
+command = ["sh", "bin/codewire.sh", "open", "action", "CW_ACTION=interrupt"]
+
+[[actions]]
+id = "ports"
+title = "Codewire: ports for pane environment"
+description = "Show forwarded ports for the focused pane's environment."
+contexts = ["pane", "workspace"]
+command = ["sh", "bin/codewire.sh", "open", "action", "CW_ACTION=ports"]
+
+[[actions]]
+id = "vscode"
+title = "Codewire: open pane environment in VS Code"
+description = "Open the focused pane's environment in VS Code."
+contexts = ["pane", "workspace"]
+command = ["sh", "bin/codewire.sh", "open", "action", "CW_ACTION=vscode"]
+
+[[actions]]
+id = "snapshot"
+title = "Codewire: snapshot pane environment"
+description = "Create a snapshot of the focused pane's environment."
+contexts = ["pane", "workspace"]
+command = ["sh", "bin/codewire.sh", "open", "action", "CW_ACTION=snapshot"]
 
 [[actions]]
 id = "doctor"

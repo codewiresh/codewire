@@ -12,6 +12,7 @@ mod entry;
 pub(crate) mod exec;
 mod logs_filter;
 mod navigation;
+mod picker_target;
 pub(super) use logs_filter::LogsOutputFilter;
 mod place;
 mod platform_attach;
@@ -25,6 +26,7 @@ mod vt;
 pub(crate) use attach_mode::platform_session_is_terminal;
 use attach_mode::{AttachKind, session_is_terminal};
 pub(crate) use console::handle_console_command;
+pub(crate) use picker_target::handle_picker_command;
 use place::{
     SessionPlace, cleanup_unknown_refusal, duplicate_session_name, session_command_hint,
     session_reference,

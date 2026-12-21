@@ -25,6 +25,7 @@ pub(crate) fn validate_placement_scope(
         let name = match setup {
             SetupCommand::Ssh(_) => "ssh",
             SetupCommand::Rex(_) => "rex",
+            SetupCommand::Herdr(_) => "herdr",
         };
         anyhow::bail!("the {flag} flag does not apply to `cw setup {name}`");
     }

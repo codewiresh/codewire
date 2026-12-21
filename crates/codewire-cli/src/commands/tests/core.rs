@@ -1524,6 +1524,66 @@ fn setup_rex_installs_or_removes_and_takes_no_placement() {
 }
 
 #[test]
+fn setup_herdr_installs_links_or_removes_and_takes_no_placement() {
+    let cli = Cli::try_parse_from(["cw", "setup", "herdr"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::Setup(SetupArgs {
+            command: Some(SetupCommand::Herdr(HerdrSetupArgs {
+                link: None,
+                command: None,
+            })),
+            ..
+        })
+    ));
+    let cli = Cli::try_parse_from(["cw", "setup", "herdr", "--link", "integrations/herdr"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::Setup(SetupArgs {
+            command: Some(SetupCommand::Herdr(HerdrSetupArgs {
+                link: Some(ref path),
+                command: None,
+            })),
+            ..
+        }) if path == std::path::Path::new("integrations/herdr")
+    ));
+    let cli = Cli::try_parse_from(["cw", "setup", "herdr", "remove"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::Setup(SetupArgs {
+            command: Some(SetupCommand::Herdr(HerdrSetupArgs {
+                link: None,
+                command: Some(HerdrSetupCommand::Remove),
+            })),
+            ..
+        })
+    ));
+    assert!(Cli::try_parse_from(["cw", "setup", "herdr", "--link", ".", "remove"]).is_err());
+    let cli = Cli::try_parse_from(["cw", "--local", "setup", "herdr"]).unwrap();
+    let error =
+        crate::validate_placement_scope(&cli.command, "setup", cli.placement().unwrap())
+            .unwrap_err();
+    assert_eq!(error.to_string(), "the --local flag does not apply to `cw setup herdr`");
+}
+
+#[test]
+fn ui_picker_and_emit_target_flags_validate_combinations() {
+    let cli = Cli::try_parse_from(["cw", "ui", "--picker", "--emit-target"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::Ui(UiArgs {
+            view: None,
+            rail: false,
+            picker: true,
+            emit_target: true,
+        })
+    ));
+    assert!(Cli::try_parse_from(["cw", "ui", "--emit-target"]).is_err());
+    assert!(Cli::try_parse_from(["cw", "ui", "--picker", "--rail"]).is_err());
+    assert!(Cli::try_parse_from(["cw", "ui", "--picker", "--view", "sidebar"]).is_err());
+}
+
+#[test]
 fn removed_platform_github_commands_and_setup_flags_are_rejected() {
     for command in [
         vec!["cw", "github", "status"],

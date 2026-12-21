@@ -24,6 +24,7 @@ Updated 2026-12-08. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb
 | `sidebar-sessions-osc-7577-cli` | not yet observed | observed 2026-12-06 (`434fbf03fb`) | not yet observed |
 | `sidebar-sessions-rex-rail` | not yet observed | observed 2026-12-17 (host Rex walk; see below) | not yet observed |
 | `sidebar-sessions-herdr-bridge` | not yet observed | not yet observed | not yet observed |
+| `sidebar-sessions-herdr-plugin` | not yet observed | not yet observed | not yet observed |
 
 ## `sidebar-sessions-desktop`: Desktop sidebar sessions, pill chrome, tabs and alignment
 
@@ -200,3 +201,24 @@ Updated 2026-12-08. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb
   - outside Herdr or when `herdr` is unavailable, attachment proceeds normally with zero errors.
 - **Gotchas:** never spawn `herdr` synchronously on the PTY read/write path; preserve `--seq` ordering across rapid status updates.
 - **Observed:** not yet observed on Dev, Kind, or Production.
+
+## `sidebar-sessions-herdr-plugin`: Herdr Plugin v2 (`cw ui --picker --emit-target` + `cw setup herdr`)
+
+- **Entry points:** `cw setup herdr [remove]`, `cw ui --picker --emit-target`, and Herdr plugin actions (`codewire.environments`, `codewire.msg`, `codewire.steer`, `codewire.interrupt`, `codewire.ports`, `codewire.vscode`, `codewire.snapshot`) (#8026 Herdr Phase 2).
+- **States to exercise:**
+  - `cw ui --picker --emit-target` on an interactive TTY with stdout piped: renders the fuzzy VM/Sessions/Attention overlay on stderr, prints one tab-separated `attach\t<placement>\t<env>\t<session_id>\t<session_name>` line on stdout when a session is chosen (including after waking a stopped VM or creating a new session/VM), prints nothing and exits `0` on cancel, and refuses cleanly when stderr/stdin is not an interactive terminal;
+  - `cw setup herdr` invokes `herdr plugin install codewiresh/codewire/integrations/herdr` (or `herdr plugin link DIR` with `--link DIR`), prints the outcome and suggested keybinding in plain/colored output without raw ANSI escapes when piped, and `cw setup herdr remove` invokes `herdr plugin remove codewire`;
+  - Herdr Plugin v2 (`integrations/herdr/bin/codewire.sh`) runs with zero `jq` dependency and zero `HERDR_AGENT=claude` override, focuses an existing Herdr pane already attached to `(env, session_id)` instead of opening a duplicate tab, opens new attachments with `cw [--local|--cloud] attach <env> --session <id> --view screen`, supports `claude`/`codex`/`agy` agent actions, and resolves `$cw_env`/`$cw_session`/`$cw_placement` pane metadata for `msg`, `steer`, `interrupt`, `ports`, `vscode`, and `snapshot`.
+- **Driving it:**
+  1. Run `cw setup herdr` and `cw setup herdr remove` against a stub or installed `herdr` binary and check plain/piped/`NO_COLOR`/`TERM=dumb` output.
+  2. Run `cw ui --picker --emit-target` piped (non-TTY) to confirm actionable refusal, and via `integrations/herdr/tests/test-plugin.sh` against stub `cw` and `herdr` to verify overlay picking, pane deduplication/focus, `--view screen` attach, multi-agent launch, and active-pane actions.
+- **Proof:**
+  - `integrations/herdr/tests/test-plugin.sh` passes without `jq` and passes `shellcheck -s sh`;
+  - `cw ui --picker --emit-target` emits sanitized single-line TSV with zero credentials and zero control characters;
+  - `cw setup herdr [remove]` exits `0` on success, fails with an actionable hint when `herdr` is missing, and emits zero ANSI escapes when piped or under `NO_COLOR=1` / `TERM=dumb`.
+- **Gotchas:** `cw ui --picker --emit-target` must keep all interactive UI and prompts on stderr so command substitution `target="$(cw ui --picker --emit-target)"` captures only the emitted target line.
+- **Observed:** partly observed on host with built `cw` (`feat/8026-cli-osc-sessions-slice2`) on 2026-12-21:
+  - **`cw ui --picker --emit-target` non-TTY refusal:** exited `1` with zero stdout and stderr ``x `cw ui --picker` requires an interactive terminal (stdin and stderr must be a TTY)``.
+  - **`cw setup herdr`, `cw setup herdr --link`, `cw setup herdr remove`:** invoked `herdr plugin install codewiresh/codewire/integrations/herdr`, `herdr plugin link …`, and `herdr plugin remove codewire` cleanly; piped, `NO_COLOR=1`, and `TERM=dumb` outputs emitted zero ANSI escapes; missing `herdr` exited `1` with actionable hint.
+  - **Plugin v2 (`integrations/herdr/tests/test-plugin.sh`):** 8/8 checks passed (zero `jq` dependency, zero `HERDR_AGENT=claude`, `--picker --emit-target` consumption, duplicate-pane focus via `herdr pane list`, `--view screen` attach, `claude`/`codex`/`agy` launch, active-pane `msg`/`steer`/`interrupt`/`ports`/`vscode`/`snapshot` metadata lookup, and `shellcheck -s sh`).
+  - **Unit tests:** `commands::herdr::tests`, `commands::sessions::picker_target::tests`, `commands::tests::{setup_herdr_*, ui_picker_*}`, and `completion::*` (54/54) passed. Not yet observed: live Herdr TUI walk on Dev, Kind, and Production.

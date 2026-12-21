@@ -95,12 +95,14 @@ mod labels;
 pub(crate) use labels::{LabelArgs, handle_label};
 pub(crate) mod tailscale;
 pub(crate) use tailscale::{TailscaleArgs, handle_tailscale};
+mod herdr;
 pub(crate) mod mesh_peer;
 mod osc_bridge;
 pub(crate) mod report_types;
 mod rex;
 mod run_args;
 mod servers;
+pub(crate) use herdr::handle_setup_herdr_command;
 pub(crate) use osc_bridge::{BridgeState, OscSessionBridge};
 pub(crate) use report_types::ReportStatus;
 pub(crate) use rex::{handle_setup_rex_command, refresh_rex_selection};
@@ -277,6 +279,33 @@ pub(crate) enum SetupCommand {
         long_about = "Writes a Lua plugin beside Rex's config (REX_CONFIG, else rex/init.lua in your configuration directory) and a managed Codewire section in that config that loads it, checks the config with `rex config check`, and reloads it. Rex's command palette then offers Codewire actions: run a command, open a shell, attach to a session, choose an environment, and message the session in the focused pane. Each opens beside the pane you are in.\n\nA session attached in a Rex pane, by `cw attach` or `cw run`, is reported to Rex, which shows it with the pane: attached, reconnecting, or how it ended.\n\n`cw setup rex remove` takes the section and the plugin out again."
     )]
     Rex(RexSetupArgs),
+    #[command(
+        about = "Install the Codewire plugin in Herdr",
+        long_about = "Installs the Codewire plugin (`codewiresh/codewire/integrations/herdr`) into Herdr via `herdr plugin install`, or links a local checkout with `--link DIR`. Herdr then exposes Codewire's fuzzy VM, Sessions & Attention picker (`codewire.environments`) and active-pane actions (`msg`, `steer`, `interrupt`, `ports`, `vscode`, `snapshot`).\n\n`cw setup herdr remove` uninstalls the plugin via `herdr plugin remove codewire`."
+    )]
+    Herdr(HerdrSetupArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub(crate) struct HerdrSetupArgs {
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Link a local integrations/herdr directory instead of installing from GitHub"
+    )]
+    pub(crate) link: Option<std::path::PathBuf>,
+    #[command(subcommand)]
+    pub(crate) command: Option<HerdrSetupCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum HerdrSetupCommand {
+    #[command(
+        about = "Remove the Codewire plugin from Herdr",
+        long_about = "Uninstalls the Codewire plugin from Herdr via `herdr plugin remove codewire`."
+    )]
+    Remove,
 }
 
 #[derive(Debug, Args)]
@@ -2289,15 +2318,27 @@ pub(crate) struct UiArgs {
         long,
         value_enum,
         value_name = "MODE",
-        conflicts_with = "rail",
+        conflicts_with_all = ["rail", "picker"],
         help = "Layout mode: auto (sidebar on wide terminals), screen (full-screen), or sidebar"
     )]
     pub(crate) view: Option<osc_bridge::ViewMode>,
     #[arg(
         long,
+        conflicts_with = "picker",
         help = "Run as a docked VM & sessions rail inside a Rex split pane (opens sibling Rex panes with zero nested VT)"
     )]
     pub(crate) rail: bool,
+    #[arg(
+        long,
+        help = "Open the interactive fuzzy VM, Sessions & Attention picker directly"
+    )]
+    pub(crate) picker: bool,
+    #[arg(
+        long,
+        requires = "picker",
+        help = "Print the chosen attach target on stdout instead of attaching (for multiplexers and plugins)"
+    )]
+    pub(crate) emit_target: bool,
 }
 
 #[derive(Debug, Args)]
