@@ -1147,6 +1147,7 @@ mod tests {
             assistant_channels: false,
             artifacts: false,
             mesh_inbox: false,
+            otel_export: false,
             environments_url: "/environments".into(),
             presets_url: "/presets".into(),
             secrets_url: "/secrets".into(),

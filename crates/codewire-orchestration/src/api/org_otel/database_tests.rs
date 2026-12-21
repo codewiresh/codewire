@@ -135,13 +135,89 @@ async fn org_otel_crud_plan_gate_encrypted_headers_audit_and_test_connection() -
             via_api_key: false,
         };
 
+        // 0. Orgs default to otel_export_enabled = false: all 4 RPCs fail closed even on Max.
+        let gate_client =
+            transport::OtelHttpClient::new_for_loopback_test(Duration::from_secs(2))?;
+        let get_gated = service::get_org_otel_config_core(&state, &admin, "otel-org-max")
+            .await
+            .expect_err("org gate off must reject GetOrgOtelConfig");
+        ensure!(matches!(
+            get_gated,
+            AppError::Coded {
+                status: StatusCode::FORBIDDEN,
+                code: "otel_export_disabled",
+                ..
+            }
+        ));
+        let update_gated = service::update_org_otel_config_core(
+            &state,
+            &admin,
+            service::UpdateOrgOtelConfigInput {
+                org_id: "otel-org-max".to_owned(),
+                enabled: true,
+                endpoint_url: "https://otlp.vendor.com".to_owned(),
+                metrics_enabled: true,
+                traces_enabled: true,
+                logs_enabled: true,
+                headers: vec![],
+            },
+        )
+        .await
+        .expect_err("org gate off must reject UpdateOrgOtelConfig");
+        ensure!(matches!(
+            update_gated,
+            AppError::Coded {
+                status: StatusCode::FORBIDDEN,
+                code: "otel_export_disabled",
+                ..
+            }
+        ));
+        let delete_gated = service::delete_org_otel_config_core(&state, &admin, "otel-org-max")
+            .await
+            .expect_err("org gate off must reject DeleteOrgOtelConfig");
+        ensure!(matches!(
+            delete_gated,
+            AppError::Coded {
+                status: StatusCode::FORBIDDEN,
+                code: "otel_export_disabled",
+                ..
+            }
+        ));
+        let test_gated = service::test_org_otel_connection_with_client(
+            &state,
+            &admin,
+            "otel-org-max",
+            &gate_client,
+        )
+        .await
+        .expect_err("org gate off must reject TestOrgOtelConnection");
+        ensure!(matches!(
+            test_gated,
+            AppError::Coded {
+                status: StatusCode::FORBIDDEN,
+                code: "otel_export_disabled",
+                ..
+            }
+        ));
+
+        // Enable the per-org feature gate for both test organizations.
+        for org_id in ["otel-org-pro", "otel-org-max"] {
+            crate::api::admin::set_organization_otel_export_core(
+                &db.pool,
+                "otel-admin",
+                org_id,
+                true,
+            )
+            .await?;
+        }
+
         // 1. Member is forbidden on GetOrgOtelConfig.
         let member_err = service::get_org_otel_config_core(&state, &member, "otel-org-max")
             .await
             .expect_err("member must be denied");
         ensure!(member_err.status() == StatusCode::FORBIDDEN);
 
-        // 2. Pro admin sees plan_eligible=false and gets FAILED_PRECONDITION on update.
+        // 2. Pro ($40/mo) admin sees plan_eligible=false and gets FAILED_PRECONDITION on update & test.
         let pro_view = service::get_org_otel_config_core(&state, &admin, "otel-org-pro").await?;
         ensure!(!pro_view.plan_eligible);
         ensure!(pro_view.current_plan_key == "pro");
@@ -167,6 +243,22 @@ async fn org_otel_crud_plan_gate_encrypted_headers_audit_and_test_connection() -
         ensure!(matches!(
             pro_err,
             AppError::Coded {
+                code: "plan_upgrade_required",
+                ..
+            }
+        ));
+        let pro_test_err = service::test_org_otel_connection_with_client(
+            &state,
+            &admin,
+            "otel-org-pro",
+            &gate_client,
+        )
+        .await
+        .expect_err("pro plan must fail precondition on TestOrgOtelConnection");
+        ensure!(matches!(
+            pro_test_err,
+            AppError::Coded {
+                status: StatusCode::PRECONDITION_FAILED,
                 code: "plan_upgrade_required",
                 ..
             }

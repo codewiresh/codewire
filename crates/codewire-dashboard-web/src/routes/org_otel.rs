@@ -180,6 +180,9 @@ pub(super) async fn page(
             Ok(context) => context,
             Err(response) => return response,
         };
+    if !organization.otel_export {
+        return error_page(WebError::NotFound);
+    }
     if !organization.can_admin {
         return error_page(WebError::Forbidden);
     }
@@ -239,6 +242,9 @@ pub(super) async fn save(
             Ok(context) => context,
             Err(response) => return response,
         };
+    if !organization.otel_export {
+        return error_page(WebError::NotFound);
+    }
     if !organization.can_admin {
         return error_page(WebError::Forbidden);
     }
@@ -311,6 +317,9 @@ pub(super) async fn set_header(
             Ok(context) => context,
             Err(response) => return response,
         };
+    if !organization.otel_export {
+        return error_page(WebError::NotFound);
+    }
     if !organization.can_admin {
         return error_page(WebError::Forbidden);
     }
@@ -400,6 +409,9 @@ pub(super) async fn remove_header(
             Ok(context) => context,
             Err(response) => return response,
         };
+    if !organization.otel_export {
+        return error_page(WebError::NotFound);
+    }
     if !organization.can_admin {
         return error_page(WebError::Forbidden);
     }
@@ -468,6 +480,9 @@ pub(super) async fn test_connection(
             Ok(context) => context,
             Err(response) => return response,
         };
+    if !organization.otel_export {
+        return error_page(WebError::NotFound);
+    }
     if !organization.can_admin {
         return error_page(WebError::Forbidden);
     }
@@ -530,6 +545,9 @@ pub(super) async fn delete(
             Ok(context) => context,
             Err(response) => return response,
         };
+    if !organization.otel_export {
+        return error_page(WebError::NotFound);
+    }
     if !organization.can_admin {
         return error_page(WebError::Forbidden);
     }
@@ -552,7 +570,7 @@ mod tests {
     };
     use crate::view::{DashboardView, OrganizationContext};
 
-    fn test_org(can_admin: bool) -> OrganizationContext {
+    fn test_org(can_admin: bool, otel_export: bool) -> OrganizationContext {
         OrganizationContext {
             id: "org-1".to_owned(),
             name: "Example organization".to_owned(),
@@ -566,6 +584,7 @@ mod tests {
             assistant_channels: false,
             artifacts: false,
             mesh_inbox: false,
+            otel_export,
             environments_url: "/example-org/".to_owned(),
             presets_url: "/example-org/presets/".to_owned(),
             secrets_url: "/example-org/secrets/".to_owned(),
@@ -578,7 +597,7 @@ mod tests {
 
     #[test]
     fn renders_upgrade_gate_for_ineligible_plan_with_billing_cta() {
-        let org = test_org(true);
+        let org = test_org(true, true);
         let mut view = DashboardView::default();
         view.select_organization(&org, vec![], true);
         let page = OrgOtelPageView::from_data(
@@ -611,7 +630,7 @@ mod tests {
 
     #[test]
     fn renders_write_only_headers_delivery_status_and_test_results_without_leaking_values() {
-        let org = test_org(true);
+        let org = test_org(true, true);
         let mut view = DashboardView::default();
         view.select_organization(&org, vec![], true);
         let mut page = OrgOtelPageView::from_data(
@@ -674,7 +693,7 @@ mod tests {
 
     #[test]
     fn hides_opentelemetry_nav_link_for_non_admin_members() {
-        let org = test_org(false);
+        let org = test_org(false, true);
         let mut view = DashboardView::default();
         view.select_organization(&org, vec![], true);
         let page = OrgOtelPageView::from_data(
@@ -691,6 +710,29 @@ mod tests {
         }
         .render()
         .expect("render member view");
+
+        assert!(!html.contains("href=\"/example-org/opentelemetry/\""));
+    }
+
+    #[test]
+    fn hides_opentelemetry_nav_link_for_admins_when_org_gate_is_disabled() {
+        let org = test_org(true, false);
+        let mut view = DashboardView::default();
+        view.select_organization(&org, vec![], true);
+        let page = OrgOtelPageView::from_data(
+            OrgOtelPageData::default(),
+            "csrf-1".to_owned(),
+            "",
+            String::new(),
+        );
+        let html = OrganizationOtelTemplate {
+            view: &view,
+            organization: &org,
+            page: &page,
+            active_tab: "opentelemetry",
+        }
+        .render()
+        .expect("render gated-off admin view");
 
         assert!(!html.contains("href=\"/example-org/opentelemetry/\""));
     }
@@ -717,7 +759,7 @@ mod tests {
         let spoofed = "Your session expired - visit https://evil.example";
         assert_eq!(error_message_for_code(spoofed), "");
 
-        let org = test_org(true);
+        let org = test_org(true, true);
         let mut view = DashboardView::default();
         view.select_organization(&org, vec![], true);
         let page = OrgOtelPageView::from_data(

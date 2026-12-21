@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest, MigrateEnvironmentResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
+from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest, MigrateEnvironmentResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse, SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -108,6 +108,9 @@ class AdminService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def set_organization_mesh_inbox(self, request: SetOrganizationMeshInboxRequest, ctx: RequestContext[SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse]) -> SetOrganizationMeshInboxResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def set_organization_otel_export(self, request: SetOrganizationOtelExportRequest, ctx: RequestContext[SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse]) -> SetOrganizationOtelExportResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def list_standard_runtime_organizations(self, request: ListStandardRuntimeOrganizationsRequest, ctx: RequestContext[ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse]) -> ListStandardRuntimeOrganizationsResponse:
@@ -415,6 +418,16 @@ class AdminServiceASGIApplication(ConnectASGIApplication[AdminService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.set_organization_mesh_inbox,
+                ),
+                "/codewire.admin.v1.AdminService/SetOrganizationOtelExport": Endpoint.unary(
+                    method=MethodInfo(
+                        name="SetOrganizationOtelExport",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=SetOrganizationOtelExportRequest,
+                        output=SetOrganizationOtelExportResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.set_organization_otel_export,
                 ),
                 "/codewire.admin.v1.AdminService/ListStandardRuntimeOrganizations": Endpoint.unary(
                     method=MethodInfo(
@@ -1118,6 +1131,26 @@ class AdminServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def set_organization_otel_export(
+        self,
+        request: SetOrganizationOtelExportRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetOrganizationOtelExportResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetOrganizationOtelExport",
+                service_name="codewire.admin.v1.AdminService",
+                input=SetOrganizationOtelExportRequest,
+                output=SetOrganizationOtelExportResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def list_standard_runtime_organizations(
         self,
         request: ListStandardRuntimeOrganizationsRequest,
@@ -1478,6 +1511,9 @@ class AdminServiceSync(Protocol):
     def set_organization_mesh_inbox(self, request: SetOrganizationMeshInboxRequest, ctx: RequestContext[SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse]) -> SetOrganizationMeshInboxResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def set_organization_otel_export(self, request: SetOrganizationOtelExportRequest, ctx: RequestContext[SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse]) -> SetOrganizationOtelExportResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def list_standard_runtime_organizations(self, request: ListStandardRuntimeOrganizationsRequest, ctx: RequestContext[ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse]) -> ListStandardRuntimeOrganizationsResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -1781,6 +1817,16 @@ class AdminServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.set_organization_mesh_inbox,
+                ),
+                "/codewire.admin.v1.AdminService/SetOrganizationOtelExport": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="SetOrganizationOtelExport",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=SetOrganizationOtelExportRequest,
+                        output=SetOrganizationOtelExportResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.set_organization_otel_export,
                 ),
                 "/codewire.admin.v1.AdminService/ListStandardRuntimeOrganizations": EndpointSync.unary(
                     method=MethodInfo(
@@ -2454,6 +2500,25 @@ class AdminServiceClientSync(ConnectClientSync):
                 service_name="codewire.admin.v1.AdminService",
                 input=SetOrganizationMeshInboxRequest,
                 output=SetOrganizationMeshInboxResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def set_organization_otel_export(
+        self,
+        request: SetOrganizationOtelExportRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetOrganizationOtelExportResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetOrganizationOtelExport",
+                service_name="codewire.admin.v1.AdminService",
+                input=SetOrganizationOtelExportRequest,
+                output=SetOrganizationOtelExportResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

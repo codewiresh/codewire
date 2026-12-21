@@ -47,7 +47,8 @@ use codewire_admin_proto::codewire::admin::v1::{
     SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest,
     SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest,
     SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest,
-    SetOrganizationMeshInboxResponse, SetOrganizationRateCardRequest,
+    SetOrganizationMeshInboxResponse, SetOrganizationOtelExportRequest,
+    SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest,
     SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse,
     SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse,
     SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse,
@@ -636,6 +637,31 @@ impl AdminService for AdminConnectService {
         })
     }
 
+    async fn set_organization_otel_export(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, SetOrganizationOtelExportRequest>,
+    ) -> ServiceResult<SetOrganizationOtelExportResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let organization_id = required_organization_id(request.organization_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let previous = admin::set_organization_otel_export_core(
+            &self.state.pool,
+            &actor.user_id,
+            organization_id,
+            request.otel_export,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(SetOrganizationOtelExportResponse {
+            organization_id: organization_id.to_owned(),
+            otel_export: request.otel_export,
+            previous_otel_export: previous,
+            ..Default::default()
+        })
+    }
+
     async fn list_standard_runtime_organizations(
         &self,
         ctx: RequestContext,
@@ -1053,6 +1079,7 @@ fn proto_organization(value: AdminOrg) -> AppResult<ProtoOrganization> {
         artifacts: value.artifacts,
         rex_hub: value.rex_hub,
         mesh_inbox: value.mesh_inbox,
+        otel_export: value.otel_export,
         has_payment_method: value.has_payment_method,
         credit_balance_nano_eur: value.credit_balance_nano_eur,
         ..Default::default()
@@ -1182,6 +1209,7 @@ fn proto_organization_overview(
             artifacts: value.artifacts,
             rex_hub: value.rex_hub,
             mesh_inbox: value.mesh_inbox,
+            otel_export: value.otel_export,
             ..Default::default()
         })
         .into(),
@@ -1490,6 +1518,7 @@ mod tests {
                 artifacts: enabled,
                 rex_hub: enabled,
                 mesh_inbox: enabled,
+                otel_export: enabled,
                 members: Vec::new(),
                 billing: admin::AdminOrganizationBilling {
                     billing_plan: "none".into(),
@@ -1531,6 +1560,7 @@ mod tests {
             assert_eq!(org.artifacts, enabled);
             assert_eq!(org.rex_hub, enabled);
             assert_eq!(org.mesh_inbox, enabled);
+            assert_eq!(org.otel_export, enabled);
         }
     }
 }

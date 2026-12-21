@@ -15,9 +15,10 @@ use codewire_admin_proto::codewire::admin::v1::{
     SetOrganizationAssistantChannelsRequest, SetOrganizationAutomationsRequest,
     SetOrganizationConfidentialEnvironmentsRequest, SetOrganizationDedicatedCpuRequest,
     SetOrganizationEnvironmentQuotaRequest, SetOrganizationGvisorEnvironmentsRequest,
-    SetOrganizationMeshInboxRequest, SetOrganizationRateCardRequest, SetOrganizationRexHubRequest,
-    SetPlanArchivedRequest, SetPriceArchivedRequest, SuspendAccountRequest,
-    UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest, UpdateSettingRequest,
+    SetOrganizationMeshInboxRequest, SetOrganizationOtelExportRequest,
+    SetOrganizationRateCardRequest, SetOrganizationRexHubRequest, SetPlanArchivedRequest,
+    SetPriceArchivedRequest, SuspendAccountRequest, UnsuspendAccountRequest, UpdatePlanRequest,
+    UpdatePriceRequest, UpdateSettingRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -397,6 +398,7 @@ pub(crate) struct AdminOrganizationView {
     pub(crate) artifacts: bool,
     pub(crate) rex_hub: bool,
     pub(crate) mesh_inbox: bool,
+    pub(crate) otel_export: bool,
     /// The card's name, as the page shows it.
     pub(crate) rate_card: String,
     pub(crate) rate_cards: Vec<RateCardOption>,
@@ -1002,6 +1004,7 @@ pub(crate) async fn organization(
         artifacts: organization.artifacts,
         rex_hub: organization.rex_hub,
         mesh_inbox: organization.mesh_inbox,
+        otel_export: organization.otel_export,
         confidential_environments: confidential
             .as_ref()
             .map(|ids| ids.contains(&organization.id)),
@@ -1246,6 +1249,22 @@ pub(crate) async fn set_organization_mesh_inbox(
         .set_organization_mesh_inbox(SetOrganizationMeshInboxRequest {
             organization_id: organization_id.to_owned(),
             mesh_inbox,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn set_organization_otel_export(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization_id: &str,
+    otel_export: bool,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .set_organization_otel_export(SetOrganizationOtelExportRequest {
+            organization_id: organization_id.to_owned(),
+            otel_export,
             ..Default::default()
         })
         .await?;

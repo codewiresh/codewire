@@ -34,6 +34,8 @@ fn submission(
         rex_hub: None,
         mesh_inbox_was: None,
         mesh_inbox: None,
+        otel_export_was: None,
+        otel_export: None,
     }
 }
 
@@ -107,6 +109,18 @@ fn mesh_inbox_has_its_own_switch() {
     form.mesh_inbox_was = Some(true);
     form.mesh_inbox = None;
     assert_eq!(changes(&form), [(Feature::MeshInbox, false)]);
+}
+
+#[test]
+fn otel_export_has_its_own_switch() {
+    let mut form = submission((None, false), (None, false), (Some(true), true));
+    form.otel_export_was = Some(false);
+    form.otel_export = Some("on".into());
+    assert_eq!(changes(&form), [(Feature::OtelExport, true)]);
+
+    form.otel_export_was = Some(true);
+    form.otel_export = None;
+    assert_eq!(changes(&form), [(Feature::OtelExport, false)]);
 }
 
 #[test]

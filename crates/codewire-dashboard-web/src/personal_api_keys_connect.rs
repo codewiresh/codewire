@@ -142,6 +142,7 @@ fn organization_rows(
             assistant_channels: organization.assistant_channels,
             artifacts: organization.artifacts,
             mesh_inbox: organization.mesh_inbox,
+            otel_export: organization.otel_export,
             slug: organization.slug,
             role,
             can_admin: matches!(role, "Owner" | "Admin")

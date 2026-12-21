@@ -121,6 +121,7 @@ async fn fake_upstream(scenario: UpstreamScenario) -> (TestServer, Calls) {
                                 assistant_channels: false,
                                 artifacts: false,
                                 mesh_inbox: false,
+                                otel_export: false,
                                 ..Default::default()
                             })
                             .into(),
@@ -137,6 +138,7 @@ async fn fake_upstream(scenario: UpstreamScenario) -> (TestServer, Calls) {
                                 assistant_channels: false,
                                 artifacts: false,
                                 mesh_inbox: false,
+                                otel_export: false,
                                 ..Default::default()
                             })
                             .into(),
@@ -318,6 +320,7 @@ fn navigation_renders_automations_link_only_when_selected_organization_is_enable
             assistant_channels: false,
             artifacts: false,
             mesh_inbox: false,
+            otel_export: false,
         };
         let org = OrganizationContext::from_row(&row);
         let mut view = DashboardView::default();

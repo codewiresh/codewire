@@ -96,6 +96,7 @@ fn admin_audit_template_escapes_sensitive_upstream_fields() {
         selected_organization_tailscale: false,
         selected_organization_artifacts: false,
         selected_organization_mesh_inbox: false,
+        selected_organization_otel_export: false,
         sandboxes: Vec::new(),
         recent_sandboxes: Vec::new(),
         sandbox_rail_available: false,
@@ -504,6 +505,7 @@ fn admin_accounts_template_escapes_access_request_fields() {
         selected_organization_tailscale: false,
         selected_organization_artifacts: false,
         selected_organization_mesh_inbox: false,
+        selected_organization_otel_export: false,
         sandboxes: Vec::new(),
         recent_sandboxes: Vec::new(),
         sandbox_rail_available: false,
@@ -597,6 +599,7 @@ fn admin_account_access_formats_microsecond_timestamps_as_dates() {
         selected_organization_tailscale: false,
         selected_organization_artifacts: false,
         selected_organization_mesh_inbox: false,
+        selected_organization_otel_export: false,
         sandboxes: Vec::new(),
         recent_sandboxes: Vec::new(),
         sandbox_rail_available: false,
@@ -689,6 +692,7 @@ fn only_an_unverified_account_offers_to_resend_its_verification_email() {
         selected_organization_tailscale: false,
         selected_organization_artifacts: false,
         selected_organization_mesh_inbox: false,
+        selected_organization_otel_export: false,
         sandboxes: Vec::new(),
         recent_sandboxes: Vec::new(),
         sandbox_rail_available: false,
@@ -798,6 +802,7 @@ fn account_access_offers_suspend_and_unsuspend_behind_a_confirmation() {
         selected_organization_tailscale: false,
         selected_organization_artifacts: false,
         selected_organization_mesh_inbox: false,
+        selected_organization_otel_export: false,
         sandboxes: Vec::new(),
         recent_sandboxes: Vec::new(),
         sandbox_rail_available: false,
@@ -925,6 +930,7 @@ fn organization_template_escapes_upstream_data() {
         assistant_channels: false,
         artifacts: false,
         mesh_inbox: false,
+        otel_export: false,
     }];
     let body = OrganizationListTemplate {
         organizations: &organizations,
@@ -1163,6 +1169,7 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
         artifacts: false,
         rex_hub: false,
         mesh_inbox: false,
+        otel_export: false,
         rate_card: "Discounted".into(),
         rate_cards: crate::admin_connect::RATE_CARDS
             .iter()
@@ -1688,6 +1695,7 @@ fn sandbox_workspace_and_rail_share_environment_id_hooks_for_tab_persistence() {
         assistant_channels: false,
         artifacts: false,
         mesh_inbox: false,
+        otel_export: false,
         environments_url: "/acme/".to_owned(),
         presets_url: "/acme/presets/".to_owned(),
         secrets_url: "/acme/secrets/".to_owned(),

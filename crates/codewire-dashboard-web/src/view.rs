@@ -1458,6 +1458,8 @@ pub(crate) struct DashboardView {
     pub(crate) selected_organization_artifacts: bool,
     /// Active organization opted in to the Agent Mesh Inbox & Orbit view.
     pub(crate) selected_organization_mesh_inbox: bool,
+    /// Active organization opted in to Organization OpenTelemetry export (#8418).
+    pub(crate) selected_organization_otel_export: bool,
     pub(crate) sandboxes: Vec<EnvironmentRow>,
     pub(crate) recent_sandboxes: Vec<EnvironmentRow>,
     pub(crate) sandbox_rail_available: bool,
@@ -1534,6 +1536,7 @@ impl DashboardView {
         self.selected_organization_tailscale = organization.tailscale;
         self.selected_organization_artifacts = organization.artifacts;
         self.selected_organization_mesh_inbox = organization.mesh_inbox;
+        self.selected_organization_otel_export = organization.otel_export;
         self.sandbox_total = sandboxes.len();
         self.sandbox_running = sandboxes
             .iter()
@@ -1595,6 +1598,8 @@ pub(crate) struct OrganizationRow {
     pub(crate) artifacts: bool,
     /// Organization opted in to the Agent Mesh Inbox & Orbit view.
     pub(crate) mesh_inbox: bool,
+    /// Organization opted in to Organization OpenTelemetry export (#8418).
+    pub(crate) otel_export: bool,
 }
 
 impl OrganizationRow {
@@ -1633,6 +1638,7 @@ mod organization_row_tests {
             assistant_channels: false,
             artifacts: false,
             mesh_inbox: false,
+            otel_export: false,
         };
         assert_eq!(row("Alpha team").display_name(), "Alpha team");
         assert_eq!(row("  ").display_name(), "alpha-team");
@@ -1654,6 +1660,7 @@ pub(crate) struct OrganizationContext {
     pub(crate) assistant_channels: bool,
     pub(crate) artifacts: bool,
     pub(crate) mesh_inbox: bool,
+    pub(crate) otel_export: bool,
     pub(crate) environments_url: String,
     pub(crate) presets_url: String,
     pub(crate) secrets_url: String,
@@ -1679,6 +1686,7 @@ impl OrganizationContext {
             assistant_channels: row.assistant_channels,
             artifacts: row.artifacts,
             mesh_inbox: row.mesh_inbox,
+            otel_export: row.otel_export,
             environments_url: format!("{local_base}/"),
             presets_url: format!("{local_base}/presets/"),
             secrets_url: format!("{local_base}/secrets/"),

@@ -86,6 +86,7 @@ pub(crate) async fn organizations(
                             assistant_channels: organization.assistant_channels,
                             artifacts: organization.artifacts,
                             mesh_inbox: organization.mesh_inbox,
+                            otel_export: organization.otel_export,
                         })
                     })
                     .collect())

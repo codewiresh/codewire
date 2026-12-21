@@ -1402,6 +1402,7 @@ mod tests {
                 assistant_channels: false,
                 artifacts: false,
                 mesh_inbox: false,
+                otel_export: false,
             }
         }
 
@@ -1548,6 +1549,7 @@ mod tests {
             selected_organization_automations: true,
             selected_organization_artifacts: true,
             selected_organization_mesh_inbox: true,
+            selected_organization_otel_export: false,
             sandboxes: vec![
                 sandbox_row(
                     "00000000-0000-0000-0000-000000000001",
@@ -1653,6 +1655,7 @@ mod tests {
             selected_organization_automations: true,
             selected_organization_artifacts: true,
             selected_organization_mesh_inbox: true,
+            selected_organization_otel_export: false,
             sandbox_rail_available: true,
             updates_enabled: true,
             ..crate::view::DashboardView::default()

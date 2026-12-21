@@ -171,6 +171,12 @@ service AdminService {
   rpc SetOrganizationMeshInbox(SetOrganizationMeshInboxRequest)
       returns (SetOrganizationMeshInboxResponse);
 
+  // SetOrganizationOtelExport enables or disables Organization OpenTelemetry
+  // export (`/{slug}/opentelemetry/` and `OrgOtelService` RPCs) for one
+  // organization and writes an audit entry when that value changes.
+  rpc SetOrganizationOtelExport(SetOrganizationOtelExportRequest)
+      returns (SetOrganizationOtelExportResponse);
+
   // ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
   // standard runtime gating has been retired and `standard` is controlled by
   // the deployment's default runtime profile for all organizations. Returns all
@@ -311,6 +317,7 @@ message Organization {
   bool has_payment_method = 16;
   // Current compute credit balance from billing_credit_balances.balance_nano_eur.
   int64 credit_balance_nano_eur = 17;
+  bool otel_export = 18;
 }
 
 message ListOrganizationsRequest {}
@@ -797,6 +804,17 @@ message SetOrganizationMeshInboxResponse {
   string organization_id = 1;
   bool mesh_inbox = 2;
   bool previous_mesh_inbox = 3;
+}
+
+message SetOrganizationOtelExportRequest {
+  string organization_id = 1;
+  bool otel_export = 2;
+}
+
+message SetOrganizationOtelExportResponse {
+  string organization_id = 1;
+  bool otel_export = 2;
+  bool previous_otel_export = 3;
 }
 
 message ListStandardRuntimeOrganizationsRequest {}

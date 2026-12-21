@@ -1594,6 +1594,7 @@ mod tests {
             selected_organization_tailscale: false,
             selected_organization_artifacts: false,
             selected_organization_mesh_inbox: false,
+            selected_organization_otel_export: false,
             sandboxes: Vec::new(),
             recent_sandboxes: Vec::new(),
             sandbox_rail_available: false,
@@ -1810,6 +1811,7 @@ mod tests {
             assistant_channels: false,
             artifacts: false,
             mesh_inbox: false,
+            otel_export: false,
         })
     }
 

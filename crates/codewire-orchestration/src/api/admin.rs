@@ -42,8 +42,12 @@ mod gvisor_database_tests;
 mod mesh_inbox_database_tests;
 pub mod migrate;
 pub mod node_maintenance;
+mod otel_export;
+#[cfg(test)]
+mod otel_export_database_tests;
 #[cfg(test)]
 mod quota_database_tests;
+pub(crate) use otel_export::set_organization_otel_export_core;
 pub mod rate_limits;
 #[cfg(test)]
 mod rex_hub_database_tests;
@@ -186,6 +190,7 @@ pub struct AdminOrg {
     pub artifacts: bool,
     pub rex_hub: bool,
     pub mesh_inbox: bool,
+    pub otel_export: bool,
     pub has_payment_method: bool,
     pub credit_balance_nano_eur: i64,
 }
@@ -197,6 +202,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
                   o.dedicated_cpu, o.agent_chat, o.automations_enabled,
                   o.gvisor_environments_enabled, o.assistant_channels_enabled,
                   o.artifacts_enabled, o.rex_hub_enabled, o.mesh_inbox_enabled,
+                  o.otel_export_enabled,
                   o.has_payment_method,
                   COALESCE(b.balance_nano_eur, 0)::bigint AS credit_balance_nano_eur
            FROM organizations o
@@ -233,6 +239,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
             artifacts: r.try_get("artifacts_enabled").map_err(AppError::from)?,
             rex_hub: r.try_get("rex_hub_enabled").map_err(AppError::from)?,
             mesh_inbox: r.try_get("mesh_inbox_enabled").map_err(AppError::from)?,
+            otel_export: r.try_get("otel_export_enabled").map_err(AppError::from)?,
             has_payment_method: r.try_get("has_payment_method").map_err(AppError::from)?,
             credit_balance_nano_eur: r
                 .try_get("credit_balance_nano_eur")
@@ -1631,6 +1638,7 @@ pub struct AdminOrganizationOverview {
     pub artifacts: bool,
     pub rex_hub: bool,
     pub mesh_inbox: bool,
+    pub otel_export: bool,
     pub members: Vec<AdminOrganizationMember>,
     pub billing: AdminOrganizationBilling,
     /// The rate card, credit balance and newest ledger entries (#3381).
@@ -1646,35 +1654,37 @@ pub(crate) async fn get_organization_overview_core(
     organization_id: &str,
 ) -> AppResult<AdminOrganizationOverview> {
     let failure = |action: &'static str| move |error| quota_failure(action, error);
-    type OrganizationRow = (
-        String,
-        String,
-        String,
-        Option<chrono::NaiveDateTime>,
-        String,
-        String,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-    );
-    let organization: Option<OrganizationRow> = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct OrganizationOverviewRow {
+        id: String,
+        name: String,
+        slug: String,
+        created_at: Option<chrono::NaiveDateTime>,
+        billing_plan: String,
+        billing_status: String,
+        billing_exempt: bool,
+        dedicated_cpu: bool,
+        agent_chat: bool,
+        automations_enabled: bool,
+        gvisor_environments_enabled: bool,
+        assistant_channels_enabled: bool,
+        artifacts_enabled: bool,
+        rex_hub_enabled: bool,
+        mesh_inbox_enabled: bool,
+        otel_export_enabled: bool,
+    }
+    let organization: Option<OrganizationOverviewRow> = sqlx::query_as(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, billing_exempt,
                   dedicated_cpu, agent_chat, automations_enabled, gvisor_environments_enabled,
                   assistant_channels_enabled, artifacts_enabled,
-                  rex_hub_enabled, mesh_inbox_enabled
+                  rex_hub_enabled, mesh_inbox_enabled, otel_export_enabled
            FROM organizations WHERE id = $1"#,
     )
     .bind(organization_id)
     .fetch_optional(pool)
     .await
     .map_err(failure("read organization"))?;
-    let Some((
+    let Some(OrganizationOverviewRow {
         id,
         name,
         slug,
@@ -1684,13 +1694,14 @@ pub(crate) async fn get_organization_overview_core(
         billing_exempt,
         dedicated_cpu,
         agent_chat,
-        automations,
-        gvisor_environments,
-        assistant_channels,
-        artifacts,
-        rex_hub,
-        mesh_inbox,
-    )) = organization
+        automations_enabled: automations,
+        gvisor_environments_enabled: gvisor_environments,
+        assistant_channels_enabled: assistant_channels,
+        artifacts_enabled: artifacts,
+        rex_hub_enabled: rex_hub,
+        mesh_inbox_enabled: mesh_inbox,
+        otel_export_enabled: otel_export,
+    }) = organization
     else {
         return Err(AppError::NotFound("organization not found".into()));
     };
@@ -1792,6 +1803,7 @@ pub(crate) async fn get_organization_overview_core(
         artifacts,
         rex_hub,
         mesh_inbox,
+        otel_export,
         members,
         billing: AdminOrganizationBilling {
             billing_plan,

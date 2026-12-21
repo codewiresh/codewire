@@ -149,6 +149,7 @@ pub struct OrgWithMembers {
     pub artifacts: bool,
     pub rex_hub: bool,
     pub mesh_inbox: bool,
+    pub otel_export: bool,
 }
 
 pub(crate) async fn get_organization_core(
@@ -165,7 +166,7 @@ pub(crate) async fn get_organization_core(
                   deletion_state, deletion_operation_id, deletion_failure_code,
                   agent_chat, automations_enabled, gvisor_environments_enabled,
                   assistant_channels_enabled, artifacts_enabled,
-                  rex_hub_enabled, mesh_inbox_enabled,
+                  rex_hub_enabled, mesh_inbox_enabled, otel_export_enabled,
                   cloud_activated_at IS NULL AS cloud_activation_pending
            FROM organizations WHERE id = $1"#,
     )
@@ -254,6 +255,9 @@ pub(crate) async fn get_organization_core(
         rex_hub: org_row.try_get("rex_hub_enabled").map_err(AppError::from)?,
         mesh_inbox: org_row
             .try_get("mesh_inbox_enabled")
+            .map_err(AppError::from)?,
+        otel_export: org_row
+            .try_get("otel_export_enabled")
             .map_err(AppError::from)?,
     })
 }
@@ -1267,6 +1271,7 @@ pub struct OrgWithRole {
     pub artifacts: bool,
     pub rex_hub: bool,
     pub mesh_inbox: bool,
+    pub otel_export: bool,
 }
 
 #[derive(Debug)]
@@ -1353,6 +1358,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
                          o.cloud_activated_at IS NULL AS cloud_activation_pending,
                          o.assistant_channels_enabled,
                          o.artifacts_enabled, o.rex_hub_enabled, o.mesh_inbox_enabled,
+                         o.otel_export_enabled,
                          ARRAY(SELECT a.assignment FROM org_member_assignments a
                                 WHERE a.org_member_id = m.id) AS assignments
                   FROM organizations o
@@ -1409,6 +1415,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
             artifacts: r.try_get("artifacts_enabled").map_err(AppError::from)?,
             rex_hub: r.try_get("rex_hub_enabled").map_err(AppError::from)?,
             mesh_inbox: r.try_get("mesh_inbox_enabled").map_err(AppError::from)?,
+            otel_export: r.try_get("otel_export_enabled").map_err(AppError::from)?,
         });
     }
     Ok(result)
@@ -1502,6 +1509,7 @@ mod tests {
             artifacts: false,
             rex_hub: false,
             mesh_inbox: false,
+            otel_export: false,
         }
     }
 

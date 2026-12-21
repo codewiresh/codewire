@@ -14,29 +14,39 @@ fn plan_eligibility_matrix_enforces_max_ultra_unlimited_and_subscription_precede
         billing_status: "none",
         billing_exempt: false,
         rate_card: "standard",
+        plan_monthly_price_cents: None,
     };
 
     // Free, payg, and pro are ineligible.
-    for (plan, status) in [
-        ("free", "none"),
-        ("payg", "active"),
-        ("pro", "active"),
-        ("pro", "trialing"),
+    for (plan, status, cents) in [
+        ("free", "none", None),
+        ("payg", "active", Some(0)),
+        ("pro", "active", Some(4_000)),
+        ("pro", "trialing", Some(4_000)),
+        ("custom-99", "active", Some(9_999)),
     ] {
         let got = classify_org_otel_plan_eligibility(OrgOtelPlanFacts {
             billing_plan: plan,
             billing_status: status,
+            plan_monthly_price_cents: cents,
             ..base
         });
         assert!(!got.eligible, "expected {plan}/{status} to be ineligible");
     }
 
-    // Max and Ultra with active/trialing/past_due are eligible.
-    for plan in ["max", "ultra"] {
+    // Plans priced at $100/mo (10_000 cents) and up with active/trialing/past_due are eligible.
+    for (plan, cents) in [
+        ("max", Some(10_000)),
+        ("ultra", Some(50_000)),
+        ("team", Some(10_000)),
+        ("max", None),
+        ("ultra", None),
+    ] {
         for status in ["active", "trialing", "past_due"] {
             let got = classify_org_otel_plan_eligibility(OrgOtelPlanFacts {
                 billing_plan: plan,
                 billing_status: status,
+                plan_monthly_price_cents: cents,
                 ..base
             });
             assert!(got.eligible, "expected {plan}/{status} to be eligible");
@@ -47,6 +57,7 @@ fn plan_eligibility_matrix_enforces_max_ultra_unlimited_and_subscription_precede
             let got = classify_org_otel_plan_eligibility(OrgOtelPlanFacts {
                 billing_plan: plan,
                 billing_status: status,
+                plan_monthly_price_cents: cents,
                 ..base
             });
             assert!(!got.eligible, "expected {plan}/{status} to be ineligible");

@@ -222,8 +222,16 @@ fn plan_upgrade_required_error() -> AppError {
     AppError::Coded {
         status: StatusCode::PRECONDITION_FAILED,
         code: "plan_upgrade_required",
-        detail: "organization OpenTelemetry export requires the Max, Ultra, or unlimited plan"
+        detail: "organization OpenTelemetry export requires a plan priced at $100/month or higher (Max, Ultra, or unlimited)"
             .into(),
+    }
+}
+
+fn otel_export_disabled_error() -> AppError {
+    AppError::Coded {
+        status: StatusCode::FORBIDDEN,
+        code: "otel_export_disabled",
+        detail: "OpenTelemetry export is not enabled for this organization".into(),
     }
 }
 
@@ -252,6 +260,21 @@ async fn require_org_admin(pool: &PgPool, user: &AuthUser, org_id: &str) -> AppR
             code: "org_admin_required",
             detail: "organization owner or admin role is required".into(),
         });
+    }
+    Ok(())
+}
+
+async fn require_org_otel_enabled(pool: &PgPool, org_id: &str) -> AppResult<()> {
+    let enabled: Option<bool> = sqlx::query_scalar(
+        "SELECT otel_export_enabled FROM organizations \
+         WHERE id = $1 AND deletion_state = 'active' AND suspended_at IS NULL",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?;
+    if enabled != Some(true) {
+        return Err(otel_export_disabled_error());
     }
     Ok(())
 }
@@ -387,6 +410,7 @@ pub async fn get_org_otel_config_core(
     org_id: &str,
 ) -> AppResult<GetOrgOtelConfigResult> {
     require_org_admin(&state.pool, user, org_id).await?;
+    require_org_otel_enabled(&state.pool, org_id).await?;
     let eligibility = resolve_org_otel_plan_eligibility(&state.pool, org_id).await?;
     let row = fetch_config_row(&state.pool, org_id).await?;
     let delivery_status = build_delivery_status(row.as_ref(), &eligibility, Utc::now());
@@ -449,6 +473,7 @@ pub async fn update_org_otel_config_core(
     input: UpdateOrgOtelConfigInput,
 ) -> AppResult<UpdateOrgOtelConfigResult> {
     require_org_admin(&state.pool, user, &input.org_id).await?;
+    require_org_otel_enabled(&state.pool, &input.org_id).await?;
     let eligibility = resolve_org_otel_plan_eligibility(&state.pool, &input.org_id).await?;
     let existing = fetch_config_row(&state.pool, &input.org_id).await?;
 
@@ -693,6 +718,7 @@ pub async fn delete_org_otel_config_core(
     org_id: &str,
 ) -> AppResult<bool> {
     require_org_admin(&state.pool, user, org_id).await?;
+    require_org_otel_enabled(&state.pool, org_id).await?;
     let mut tx = state.pool.begin().await.map_err(AppError::from)?;
 
     let existing_endpoint: Option<String> = sqlx::query_scalar(
@@ -757,6 +783,7 @@ pub(crate) async fn test_org_otel_connection_with_client(
     client: &OtelHttpClient,
 ) -> AppResult<TestOrgOtelConnectionResult> {
     require_org_admin(&state.pool, user, org_id).await?;
+    require_org_otel_enabled(&state.pool, org_id).await?;
     let eligibility = resolve_org_otel_plan_eligibility(&state.pool, org_id).await?;
     if !eligibility.eligible {
         return Err(plan_upgrade_required_error());

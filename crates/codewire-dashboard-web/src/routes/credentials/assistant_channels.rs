@@ -892,6 +892,7 @@ mod tests {
             assistant_channels: assistant_channels_enabled,
             artifacts: false,
             mesh_inbox: false,
+            otel_export: false,
             tailscale: false,
         };
         let org = OrganizationContext::from_row(&row);
@@ -1112,6 +1113,7 @@ mod tests {
                 assistant_channels: true,
                 artifacts: false,
                 mesh_inbox: false,
+                otel_export: false,
                 tailscale: false,
             }],
             ..Default::default()
@@ -1213,6 +1215,7 @@ mod tests {
             assistant_channels: true,
             artifacts: false,
             mesh_inbox: false,
+            otel_export: false,
             tailscale: false,
         };
         let org_ctx = crate::view::OrganizationContext::from_row(&org);

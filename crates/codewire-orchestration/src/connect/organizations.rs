@@ -493,6 +493,7 @@ fn proto_membership(membership: OrgWithRole) -> AppResult<OrganizationMembership
         artifacts: membership.artifacts,
         rex_hub: membership.rex_hub,
         mesh_inbox: membership.mesh_inbox,
+        otel_export: membership.otel_export,
         ..Default::default()
     };
     let trial_ends_at = membership
@@ -547,6 +548,7 @@ fn proto_organization_with_members(
         artifacts: organization.artifacts,
         rex_hub: organization.rex_hub,
         mesh_inbox: organization.mesh_inbox,
+        otel_export: organization.otel_export,
         ..Default::default()
     };
     Ok(GetOrganizationResponse {
@@ -696,6 +698,7 @@ mod tests {
             artifacts: false,
             rex_hub: false,
             mesh_inbox: false,
+            otel_export: false,
         })
         .unwrap();
         let json = serde_json::to_value(response).unwrap();

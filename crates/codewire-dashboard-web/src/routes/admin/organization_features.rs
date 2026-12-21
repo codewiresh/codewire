@@ -45,6 +45,8 @@ pub(in crate::routes) struct FeaturesSubmission {
     rex_hub: Option<String>,
     mesh_inbox_was: Option<bool>,
     mesh_inbox: Option<String>,
+    otel_export_was: Option<bool>,
+    otel_export: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,7 @@ pub(super) enum Feature {
     Artifacts,
     RexHub,
     MeshInbox,
+    OtelExport,
 }
 
 /// The switches the administrator changed, with their new values: each one
@@ -104,6 +107,11 @@ pub(super) fn changes(form: &FeaturesSubmission) -> Vec<(Feature, bool)> {
             Feature::MeshInbox,
             form.mesh_inbox_was,
             form.mesh_inbox.is_some(),
+        ),
+        (
+            Feature::OtelExport,
+            form.otel_export_was,
+            form.otel_export.is_some(),
         ),
     ]
     .into_iter()
@@ -198,6 +206,15 @@ pub(in crate::routes) async fn set_organization_features(
             Feature::MeshInbox => {
                 admin_connect::set_organization_mesh_inbox(&state, cookie, organization_id, enabled)
                     .await
+            }
+            Feature::OtelExport => {
+                admin_connect::set_organization_otel_export(
+                    &state,
+                    cookie,
+                    organization_id,
+                    enabled,
+                )
+                .await
             }
         };
         match result {

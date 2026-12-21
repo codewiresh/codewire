@@ -38,6 +38,10 @@ pub const MAX_HEADER_VALUE_BYTES: usize = 4096;
 /// ciphertexts cannot be transplanted into `tenant_secrets` (`/org-secrets/{org_id}`).
 pub const ORG_OTEL_HEADERS_PATH_PREFIX: &str = "/org-otel-headers";
 
+/// Minimum monthly plan price in USD cents ($100/month) required for
+/// organization-level OpenTelemetry export (`#8418`).
+pub const ORG_OTEL_MIN_MONTHLY_PRICE_CENTS: i32 = 10_000;
+
 /// Authoritative plan eligibility for organization-level OpenTelemetry export.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OrgOtelPlanEligibility {
@@ -55,13 +59,17 @@ pub struct OrgOtelPlanFacts<'a> {
     pub billing_status: &'a str,
     pub billing_exempt: bool,
     pub rate_card: &'a str,
+    /// Monthly price in USD cents from `billing_plan_definitions` for the active plan, when known.
+    pub plan_monthly_price_cents: Option<i32>,
 }
 
 /// Classifies plan eligibility from Postgres facts without live Stripe calls.
 ///
-/// Eligible plans are `max`, `ultra`, `rate_card = 'unlimited'`, or
-/// `billing_exempt = true` on active organizations. When an `org_subscriptions`
-/// row exists it is authoritative over `organizations.billing_plan`.
+/// Eligible plans are those priced at [`ORG_OTEL_MIN_MONTHLY_PRICE_CENTS`]
+/// ($100/month) and above (currently `max` at $100/mo and `ultra` at $500/mo),
+/// `rate_card = 'unlimited'`, or `billing_exempt = true` on active
+/// organizations. When an `org_subscriptions` row exists it is authoritative
+/// over `organizations.billing_plan`.
 pub fn classify_org_otel_plan_eligibility(facts: OrgOtelPlanFacts<'_>) -> OrgOtelPlanEligibility {
     let rate_card = facts.rate_card.trim();
     let (active_plan, active_status) = match (facts.sub_plan, facts.sub_status) {
@@ -86,9 +94,13 @@ pub fn classify_org_otel_plan_eligibility(facts: OrgOtelPlanFacts<'_>) -> OrgOte
         };
     }
 
+    let plan_meets_price_floor = match facts.plan_monthly_price_cents {
+        Some(cents) => cents >= ORG_OTEL_MIN_MONTHLY_PRICE_CENTS,
+        None => matches!(active_plan, "max" | "ultra"),
+    };
     let eligible = rate_card == "unlimited"
         || facts.billing_exempt
-        || (matches!(active_plan, "max" | "ultra") && is_active_subscription_status(active_status));
+        || (plan_meets_price_floor && is_active_subscription_status(active_status));
 
     OrgOtelPlanEligibility {
         eligible,
@@ -109,6 +121,7 @@ struct OrgOtelPlanRow {
     billing_status: String,
     billing_exempt: bool,
     rate_card: String,
+    plan_monthly_price_cents: Option<i32>,
 }
 
 /// Resolves whether an active organization is eligible for OpenTelemetry export.
@@ -123,9 +136,15 @@ pub async fn resolve_org_otel_plan_eligibility(
                   o.billing_plan,
                   o.billing_status,
                   o.billing_exempt,
-                  o.rate_card
+                  o.rate_card,
+                  bpd.monthly_price_cents AS plan_monthly_price_cents
              FROM organizations o
              LEFT JOIN org_subscriptions os ON os.org_id = o.id
+             LEFT JOIN billing_plan_definitions bpd
+               ON bpd.plan_key = CASE
+                   WHEN os.plan IS NOT NULL AND os.status IS NOT NULL THEN os.plan
+                   ELSE o.billing_plan
+               END
             WHERE o.id = $1"#,
     )
     .bind(org_id)
@@ -142,6 +161,7 @@ pub async fn resolve_org_otel_plan_eligibility(
             billing_status: &row.billing_status,
             billing_exempt: row.billing_exempt,
             rate_card: &row.rate_card,
+            plan_monthly_price_cents: row.plan_monthly_price_cents,
         }),
         None => OrgOtelPlanEligibility {
             eligible: false,

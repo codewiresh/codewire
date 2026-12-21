@@ -1591,6 +1591,12 @@ database_lane_orchestration_admin() {
       'api::admin::mesh_inbox_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "admin organization OpenTelemetry export opt-in matrix" admin-organization-otel-export \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::admin::otel_export_database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "organization Mesh Rex Hub config matrix" organization-mesh-rex-hub \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \

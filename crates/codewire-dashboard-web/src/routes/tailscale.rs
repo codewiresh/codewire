@@ -395,6 +395,7 @@ mod tests {
             assistant_channels: false,
             artifacts: false,
             mesh_inbox: false,
+            otel_export: false,
             tailscale: true,
             cloud_activation_pending: false,
         })
@@ -411,6 +412,7 @@ mod tests {
             selected_organization_tailscale: true,
             selected_organization_artifacts: false,
             selected_organization_mesh_inbox: false,
+            selected_organization_otel_export: false,
             ..DashboardView::default()
         };
         let page = TailscalePageView {
@@ -530,6 +532,7 @@ mod tests {
             selected_organization_tailscale: false,
             selected_organization_artifacts: false,
             selected_organization_mesh_inbox: false,
+            selected_organization_otel_export: false,
             ..DashboardView::default()
         };
         let page = TailscalePageView {

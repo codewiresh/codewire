@@ -4,20 +4,23 @@ Proves organization-level OpenTelemetry (OTLP/HTTP) export for Metrics, Traces, 
 
 ## `org-otel-plan-gate`
 
-Plan eligibility enforcement for `Max`, `Ultra`, and `unlimited` / `billing_exempt` organizations versus `Payg` and `Pro`.
+Per-organization feature gate (`organizations.otel_export_enabled`, default `false`) and `$100/month+` plan eligibility enforcement (`Max` $100/mo, `Ultra` $500/mo, `unlimited` rate card, or `billing_exempt = true` versus `Free`, `Pay as you go` $0/mo, and `Pro` $40/mo; `#8418`).
 
-- **Entry points:** Dashboard `/{slug}/opentelemetry/` (Settings → Organization → OpenTelemetry), `OrgOtelService` Connect-RPCs (`GetOrgOtelConfig`, `UpdateOrgOtelConfig`, `DeleteOrgOtelConfig`, `TestOrgOtelConnection`).
+- **Entry points:** Admin Organization settings (`AdminService.SetOrganizationOtelExport`), Dashboard `/{slug}/opentelemetry/` (Settings → Organization → OpenTelemetry), `OrgOtelService` Connect-RPCs (`GetOrgOtelConfig`, `UpdateOrgOtelConfig`, `DeleteOrgOtelConfig`, `TestOrgOtelConnection`).
 - **States to exercise:**
-  - `ORG_ROLE_MEMBER` attempting to open `/{slug}/opentelemetry/` or call `OrgOtelService` RPCs (`PERMISSION_DENIED`; nav link hidden).
-  - Admin on `payg` or `pro` org seeing the upgrade card with `Upgrade plan` CTA to `/{slug}/billing/` and receiving `FAILED_PRECONDITION` (`plan_upgrade_required`) on `UpdateOrgOtelConfig` / `TestOrgOtelConnection`.
-  - Admin on `max`, `ultra`, or `unlimited` / `billing_exempt` org configuring and saving an endpoint.
+  - Organization with `otel_export_enabled = false` (default on Production): `OpenTelemetry` link hidden from Settings → Organization navigation even for org admins, `/{slug}/opentelemetry/` and action routes return `404 Not Found`, and all `OrgOtelService` RPCs fail closed with `PERMISSION_DENIED` (`otel_export_disabled`).
+  - `ORG_ROLE_MEMBER` on an enabled org attempting to open `/{slug}/opentelemetry/` or call `OrgOtelService` RPCs (`PERMISSION_DENIED`; nav link hidden).
+  - Admin on an enabled `free`, `payg`, or `pro` (<$100/mo) org seeing the upgrade card with `Upgrade plan` CTA to `/{slug}/billing/` and receiving `FAILED_PRECONDITION` (`plan_upgrade_required`) on `UpdateOrgOtelConfig` / `TestOrgOtelConnection`.
+  - Admin on an enabled `max` ($100/mo), `ultra` ($500/mo), or `unlimited` / `billing_exempt` org configuring and saving an endpoint.
   - Downgraded org pausing export (`paused_plan_ineligible`) within 30 s while still permitting disable and `DeleteOrgOtelConfig`.
 - **Driving it:**
-  1. Sign in as a member, a `payg`/`pro` admin, and a `max`/`ultra`/`unlimited` admin on Dev.
-  2. Visit `/{slug}/opentelemetry/` and invoke `GetOrgOtelConfig` / `UpdateOrgOtelConfig` for each role and plan.
-  3. Downgrade or toggle plan eligibility and verify delivery halts and `DeleteOrgOtelConfig` succeeds.
-- **Proof:** `PERMISSION_DENIED` for members, `FAILED_PRECONDITION` (`plan_upgrade_required`) for `payg`/`pro`, successful save for `max`/`ultra`/`unlimited`, and `paused_plan_ineligible` plus clean deletion after downgrade.
-- **Gotchas:** `org_subscriptions` takes precedence over `organizations.billing_plan`; verify both active subscription rows and `rate_card = 'unlimited'` / `billing_exempt = true`.
+  1. Verify a freshly created organization has `otel_export_enabled = false`, hides the OpenTelemetry nav link, returns `404` on `/{slug}/opentelemetry/`, and rejects all `OrgOtelService` RPCs with `PERMISSION_DENIED` (`otel_export_disabled`).
+  2. Enable OpenTelemetry export for the organization via Admin → Organizations → Organization settings (`SetOrganizationOtelExport`).
+  3. Sign in as a member, a `payg`/`pro` (<$100/mo) admin, and a `max`/`ultra`/`unlimited` ($100+/mo) admin on Dev.
+  4. Visit `/{slug}/opentelemetry/` and invoke `GetOrgOtelConfig` / `UpdateOrgOtelConfig` for each role and plan.
+  5. Downgrade or toggle plan eligibility and verify delivery halts and `DeleteOrgOtelConfig` succeeds.
+- **Proof:** `404` + hidden nav + `PERMISSION_DENIED` (`otel_export_disabled`) when org gate is off; `PERMISSION_DENIED` for members; `FAILED_PRECONDITION` (`plan_upgrade_required`) for `<$100/mo` plans (`free`/`payg`/`pro`); successful save for `$100+/mo` (`max`/`ultra`/`unlimited`); and `paused_plan_ineligible` plus clean deletion after downgrade.
+- **Gotchas:** `org_subscriptions` takes precedence over `organizations.billing_plan`, and plan prices are read from `billing_plan_definitions.monthly_price_cents >= 10000`; verify both active subscription rows and `rate_card = 'unlimited'` / `billing_exempt = true`.
 - **Observed:** not yet observed.
 
 ## `org-otel-config-and-headers`

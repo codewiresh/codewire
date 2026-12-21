@@ -756,6 +756,7 @@ mod tests {
             selected_organization_url: "/codewire/".into(),
             selected_organization_artifacts: true,
             selected_organization_mesh_inbox: true,
+            selected_organization_otel_export: false,
             new_organization_url: "/organizations/new/".into(),
             settings_url: "/codewire/settings/".into(),
             ..DashboardView::default()
@@ -778,6 +779,7 @@ mod tests {
             assistant_channels: false,
             artifacts: true,
             mesh_inbox: true,
+            otel_export: false,
         });
         (view, org)
     }

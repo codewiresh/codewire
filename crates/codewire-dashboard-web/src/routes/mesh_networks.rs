@@ -454,6 +454,7 @@ mod tests {
             assistant_channels: false,
             artifacts: false,
             mesh_inbox: false,
+            otel_export: false,
         })
     }
 

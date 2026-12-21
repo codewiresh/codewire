@@ -593,6 +593,7 @@ mod tests {
             assistant_channels: false,
             artifacts: false,
             mesh_inbox: false,
+            otel_export: false,
             environments_url: "/example-org/".to_owned(),
             presets_url: "/example-org/presets/".to_owned(),
             secrets_url: "/example-org/secrets/".to_owned(),

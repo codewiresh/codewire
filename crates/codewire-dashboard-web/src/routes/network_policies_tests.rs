@@ -27,6 +27,7 @@ fn organization(can_admin: bool) -> OrganizationContext {
         assistant_channels: false,
         artifacts: false,
         mesh_inbox: false,
+        otel_export: false,
     })
 }
 

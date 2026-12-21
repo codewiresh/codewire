@@ -107,6 +107,9 @@ const (
 	// AdminServiceSetOrganizationMeshInboxProcedure is the fully-qualified name of the AdminService's
 	// SetOrganizationMeshInbox RPC.
 	AdminServiceSetOrganizationMeshInboxProcedure = "/codewire.admin.v1.AdminService/SetOrganizationMeshInbox"
+	// AdminServiceSetOrganizationOtelExportProcedure is the fully-qualified name of the AdminService's
+	// SetOrganizationOtelExport RPC.
+	AdminServiceSetOrganizationOtelExportProcedure = "/codewire.admin.v1.AdminService/SetOrganizationOtelExport"
 	// AdminServiceListStandardRuntimeOrganizationsProcedure is the fully-qualified name of the
 	// AdminService's ListStandardRuntimeOrganizations RPC.
 	AdminServiceListStandardRuntimeOrganizationsProcedure = "/codewire.admin.v1.AdminService/ListStandardRuntimeOrganizations"
@@ -244,6 +247,10 @@ type AdminServiceClient interface {
 	// view (`/{slug}/messages/`) for one organization and writes an audit entry
 	// when that value changes.
 	SetOrganizationMeshInbox(context.Context, *connect.Request[v1.SetOrganizationMeshInboxRequest]) (*connect.Response[v1.SetOrganizationMeshInboxResponse], error)
+	// SetOrganizationOtelExport enables or disables Organization OpenTelemetry
+	// export (`/{slug}/opentelemetry/` and `OrgOtelService` RPCs) for one
+	// organization and writes an audit entry when that value changes.
+	SetOrganizationOtelExport(context.Context, *connect.Request[v1.SetOrganizationOtelExportRequest]) (*connect.Response[v1.SetOrganizationOtelExportResponse], error)
 	// ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
 	// standard runtime gating has been retired and `standard` is controlled by
 	// the deployment's default runtime profile for all organizations. Returns all
@@ -492,6 +499,12 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationMeshInbox")),
 			connect.WithClientOptions(opts...),
 		),
+		setOrganizationOtelExport: connect.NewClient[v1.SetOrganizationOtelExportRequest, v1.SetOrganizationOtelExportResponse](
+			httpClient,
+			baseURL+AdminServiceSetOrganizationOtelExportProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationOtelExport")),
+			connect.WithClientOptions(opts...),
+		),
 		listStandardRuntimeOrganizations: connect.NewClient[v1.ListStandardRuntimeOrganizationsRequest, v1.ListStandardRuntimeOrganizationsResponse](
 			httpClient,
 			baseURL+AdminServiceListStandardRuntimeOrganizationsProcedure,
@@ -608,6 +621,7 @@ type adminServiceClient struct {
 	setOrganizationArtifacts          *connect.Client[v1.SetOrganizationArtifactsRequest, v1.SetOrganizationArtifactsResponse]
 	setOrganizationRexHub             *connect.Client[v1.SetOrganizationRexHubRequest, v1.SetOrganizationRexHubResponse]
 	setOrganizationMeshInbox          *connect.Client[v1.SetOrganizationMeshInboxRequest, v1.SetOrganizationMeshInboxResponse]
+	setOrganizationOtelExport         *connect.Client[v1.SetOrganizationOtelExportRequest, v1.SetOrganizationOtelExportResponse]
 	listStandardRuntimeOrganizations  *connect.Client[v1.ListStandardRuntimeOrganizationsRequest, v1.ListStandardRuntimeOrganizationsResponse]
 	setOrganizationStandardRuntime    *connect.Client[v1.SetOrganizationStandardRuntimeRequest, v1.SetOrganizationStandardRuntimeResponse]
 	adjustOrganizationCredit          *connect.Client[v1.AdjustOrganizationCreditRequest, v1.AdjustOrganizationCreditResponse]
@@ -753,6 +767,11 @@ func (c *adminServiceClient) SetOrganizationRexHub(ctx context.Context, req *con
 // SetOrganizationMeshInbox calls codewire.admin.v1.AdminService.SetOrganizationMeshInbox.
 func (c *adminServiceClient) SetOrganizationMeshInbox(ctx context.Context, req *connect.Request[v1.SetOrganizationMeshInboxRequest]) (*connect.Response[v1.SetOrganizationMeshInboxResponse], error) {
 	return c.setOrganizationMeshInbox.CallUnary(ctx, req)
+}
+
+// SetOrganizationOtelExport calls codewire.admin.v1.AdminService.SetOrganizationOtelExport.
+func (c *adminServiceClient) SetOrganizationOtelExport(ctx context.Context, req *connect.Request[v1.SetOrganizationOtelExportRequest]) (*connect.Response[v1.SetOrganizationOtelExportResponse], error) {
+	return c.setOrganizationOtelExport.CallUnary(ctx, req)
 }
 
 // ListStandardRuntimeOrganizations calls
@@ -924,6 +943,10 @@ type AdminServiceHandler interface {
 	// view (`/{slug}/messages/`) for one organization and writes an audit entry
 	// when that value changes.
 	SetOrganizationMeshInbox(context.Context, *connect.Request[v1.SetOrganizationMeshInboxRequest]) (*connect.Response[v1.SetOrganizationMeshInboxResponse], error)
+	// SetOrganizationOtelExport enables or disables Organization OpenTelemetry
+	// export (`/{slug}/opentelemetry/` and `OrgOtelService` RPCs) for one
+	// organization and writes an audit entry when that value changes.
+	SetOrganizationOtelExport(context.Context, *connect.Request[v1.SetOrganizationOtelExportRequest]) (*connect.Response[v1.SetOrganizationOtelExportResponse], error)
 	// ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
 	// standard runtime gating has been retired and `standard` is controlled by
 	// the deployment's default runtime profile for all organizations. Returns all
@@ -1168,6 +1191,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationMeshInbox")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceSetOrganizationOtelExportHandler := connect.NewUnaryHandler(
+		AdminServiceSetOrganizationOtelExportProcedure,
+		svc.SetOrganizationOtelExport,
+		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationOtelExport")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServiceListStandardRuntimeOrganizationsHandler := connect.NewUnaryHandler(
 		AdminServiceListStandardRuntimeOrganizationsProcedure,
 		svc.ListStandardRuntimeOrganizations,
@@ -1306,6 +1335,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceSetOrganizationRexHubHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationMeshInboxProcedure:
 			adminServiceSetOrganizationMeshInboxHandler.ServeHTTP(w, r)
+		case AdminServiceSetOrganizationOtelExportProcedure:
+			adminServiceSetOrganizationOtelExportHandler.ServeHTTP(w, r)
 		case AdminServiceListStandardRuntimeOrganizationsProcedure:
 			adminServiceListStandardRuntimeOrganizationsHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationStandardRuntimeProcedure:
@@ -1441,6 +1472,10 @@ func (UnimplementedAdminServiceHandler) SetOrganizationRexHub(context.Context, *
 
 func (UnimplementedAdminServiceHandler) SetOrganizationMeshInbox(context.Context, *connect.Request[v1.SetOrganizationMeshInboxRequest]) (*connect.Response[v1.SetOrganizationMeshInboxResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationMeshInbox is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) SetOrganizationOtelExport(context.Context, *connect.Request[v1.SetOrganizationOtelExportRequest]) (*connect.Response[v1.SetOrganizationOtelExportResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationOtelExport is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) ListStandardRuntimeOrganizations(context.Context, *connect.Request[v1.ListStandardRuntimeOrganizationsRequest]) (*connect.Response[v1.ListStandardRuntimeOrganizationsResponse], error) {
