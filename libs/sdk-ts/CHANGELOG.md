@@ -2,6 +2,11 @@
 
 All notable changes to `@codewire/sdk` are documented here.
 
+## 0.2.4
+
+### Fixed
+- Inline compiled public `@codewire/proto-ts` schemas under `dist/{esm,cjs}/_proto` and remove the unpublished `@codewire/proto-ts` dependency from the published `package.json`, fixing 404 resolution failures in Bun, pnpm, and strict lockfile installers (#8329).
+
 ## 0.2.3
 
 ### Added
