@@ -586,7 +586,12 @@ impl HostedGuestVmmBackend {
             .pre_admitted_runtime
             .get_or_init(|| async {
                 let started = Instant::now();
-                match pre_admit_metal_hosted_runtime(&self.config.runtime_root).await {
+                match pre_admit_metal_hosted_runtime(
+                    &self.config.runtime_root,
+                    &self.config.cw_binary,
+                )
+                .await
+                {
                     Ok(pre) => {
                         tracing::info!(
                             elapsed_ms = started.elapsed().as_millis() as u64,

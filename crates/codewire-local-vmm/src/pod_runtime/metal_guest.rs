@@ -81,14 +81,22 @@ pub struct PreAdmittedMetalRuntime {
     pub cw_runtime_root: PathBuf,
     pub cw_runtime_disk: crate::cw_runtime::AdmittedCwRuntimeDisk,
     pub cw_runtime_timestamps: ((i64, i64), (i64, i64)),
+    /// Pre-verified `(device, inode, size, ctime, mtime, sha256)` stamps for
+    /// immutable executables (`cw`, `cloud-hypervisor`) so per-VM
+    /// `LiveProcess::capture_child` verifies metadata on `/proc/<pid>/exe`
+    /// instead of re-hashing the 168 MiB `cw` binary twice per VM launch (#8109).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executable_digests: Vec<crate::host::process::ExecutableDigestStamp>,
 }
 
-/// Admit the immutable runtime artifacts (`artifacts.lock`) and baked
-/// `cw-runtime` catalog (`cw-runtime.lock.json`) once in the parent
-/// `cw-metal-worker` daemon so per-VM supervisor children can revalidate via
-/// `FileIdentity + (ctime, mtime)` instead of re-hashing ~160 MiB per launch.
+/// Admit the immutable runtime artifacts (`artifacts.lock`), baked
+/// `cw-runtime` catalog (`cw-runtime.lock.json`), and `cw_binary` executable
+/// digest once in the parent `cw-metal-worker` daemon so per-VM supervisor
+/// children can revalidate via `FileIdentity + (ctime, mtime)` instead of
+/// re-hashing ~500 MiB per launch.
 pub async fn pre_admit_metal_hosted_runtime(
     runtime_root: &Path,
+    cw_binary: &Path,
 ) -> Result<PreAdmittedMetalRuntime, PodRuntimeError> {
     let artifact_root = runtime_root.join("artifacts");
     let artifact_lock_path = runtime_root.join("artifacts.lock");
@@ -119,9 +127,24 @@ pub async fn pre_admit_metal_hosted_runtime(
             )))
         })?
     };
+    let cw_bin_for_task = cw_binary.to_path_buf();
+    let cw_bin_fut = async move {
+        tokio::task::spawn_blocking(move || {
+            crate::host::process::hash_executable_path(&cw_bin_for_task)
+                .map_err(|e| PodRuntimeError::from(crate::RunnerError::from(e)))
+        })
+        .await
+        .map_err(|err| {
+            PodRuntimeError::from(std::io::Error::other(format!(
+                "cw binary pre-hash task failed: {err}"
+            )))
+        })?
+    };
 
-    let (artifacts, (cw_runtime_root, cw_runtime_disk)) =
-        tokio::try_join!(artifacts_fut, cw_runtime_fut)?;
+    let (artifacts, (cw_runtime_root, cw_runtime_disk), cw_bin_stamp) =
+        tokio::try_join!(artifacts_fut, cw_runtime_fut, cw_bin_fut)?;
+    let ch_stamp = crate::host::process::hash_executable_path(artifacts.cloud_hypervisor.path())
+        .map_err(crate::RunnerError::from)?;
     let cw_runtime_timestamps = cw_runtime_disk.admitted_timestamps.ok_or_else(|| {
         PodRuntimeError::from(std::io::Error::other(
             "pre-admitted cw-runtime disk missing verified timestamps",
@@ -132,6 +155,7 @@ pub async fn pre_admit_metal_hosted_runtime(
         cw_runtime_root,
         cw_runtime_disk,
         cw_runtime_timestamps,
+        executable_digests: vec![cw_bin_stamp, ch_stamp],
     })
 }
 
@@ -260,6 +284,9 @@ async fn init_metal_hosted_runner(
             pre.artifacts
                 .revalidate()
                 .map_err(crate::RunnerError::from)?;
+            for stamp in &pre.executable_digests {
+                crate::host::process::seed_executable_digest_cache(stamp);
+            }
             let runner = CloudHypervisorRunner::from_admitted(
                 engine_root.to_path_buf(),
                 pre.artifacts.clone(),

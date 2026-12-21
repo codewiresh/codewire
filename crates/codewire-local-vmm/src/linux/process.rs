@@ -1,17 +1,111 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use codewire_cw_release::sha256::Sha256;
 use rustix::process::{
     Pid, PidfdFlags, PidfdGetfdFlags, Signal, pidfd_getfd, pidfd_open, pidfd_send_signal,
 };
+use serde::{Deserialize, Serialize};
 
 use super::path::FileIdentity;
 pub use crate::supervisor_metadata::legacy::ProcessIdentity;
+
+const MAX_EXECUTABLE_DIGEST_CACHE_ENTRIES: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ExecutableCacheKey {
+    device: u64,
+    inode: u64,
+    size: u64,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+}
+
+impl ExecutableCacheKey {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.size(),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        }
+    }
+}
+
+/// Verified SHA-256 digest of a read-only executable keyed by its immutable
+/// filesystem identity `(device, inode, size, ctime, mtime)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutableDigestStamp {
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub ctime: (i64, i64),
+    pub mtime: (i64, i64),
+    pub sha256: String,
+}
+
+fn executable_digest_cache() -> &'static Mutex<HashMap<ExecutableCacheKey, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<ExecutableCacheKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_insert(key: ExecutableCacheKey, sha256: String) {
+    let mut cache = executable_digest_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= MAX_EXECUTABLE_DIGEST_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, sha256);
+}
+
+/// Hash an executable on disk and return its metadata-bound digest stamp.
+pub fn hash_executable_path(path: &Path) -> Result<ExecutableDigestStamp, RecoveryError> {
+    let file = fs::File::open(path).map_err(RecoveryError::ReadProcess)?;
+    let meta = file.metadata().map_err(RecoveryError::ReadProcess)?;
+    let key = ExecutableCacheKey::from_metadata(&meta);
+    let sha256 = sha256_reader(file)?;
+    cache_insert(key, sha256.clone());
+    Ok(ExecutableDigestStamp {
+        device: key.device,
+        inode: key.inode,
+        size: key.size,
+        ctime: key.ctime,
+        mtime: key.mtime,
+        sha256,
+    })
+}
+
+/// Seed the process-local executable digest cache with a stamp verified by the
+/// trusted parent daemon. `ProcessIdentity::capture` still verifies `/proc/<pid>/exe`
+/// metadata (`device, inode, size, ctime, mtime`) on every capture and falls
+/// back to a full SHA-256 read on any mismatch (#8109).
+pub fn seed_executable_digest_cache(stamp: &ExecutableDigestStamp) {
+    if stamp.sha256.len() != 64
+        || !stamp
+            .sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return;
+    }
+    let key = ExecutableCacheKey {
+        device: stamp.device,
+        inode: stamp.inode,
+        size: stamp.size,
+        ctime: stamp.ctime,
+        mtime: stamp.mtime,
+    };
+    cache_insert(key, stamp.sha256.clone());
+}
 
 impl ProcessIdentity {
     pub fn capture(pid: u32) -> Result<Self, RecoveryError> {
@@ -32,7 +126,20 @@ impl ProcessIdentity {
             .metadata()
             .map_err(RecoveryError::ReadProcess)?;
         let executable_file = FileIdentity::from_metadata(&executable_metadata);
-        let executable_sha256 = sha256_reader(executable_handle)?;
+        let cache_key = ExecutableCacheKey::from_metadata(&executable_metadata);
+        let cached = executable_digest_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cache_key)
+            .cloned();
+        let executable_sha256 = match cached {
+            Some(digest) => digest,
+            None => {
+                let digest = sha256_reader(executable_handle)?;
+                cache_insert(cache_key, digest.clone());
+                digest
+            }
+        };
         Ok(Self {
             pid,
             boot_id,
@@ -580,5 +687,43 @@ mod tests {
             }
             Err(error) => panic!("unexpected exact pidfd inspection failure: {error}"),
         }
+    }
+
+    #[test]
+    fn executable_digest_cache_hits_unchanged_and_rehashes_on_inplace_modification() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fake-exe");
+        fs::write(&path, b"payload-version-1").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let stamp1 = hash_executable_path(&path).unwrap();
+        seed_executable_digest_cache(&stamp1);
+        let key1 = ExecutableCacheKey::from_metadata(&fs::metadata(&path).unwrap());
+        assert_eq!(
+            executable_digest_cache()
+                .lock()
+                .unwrap()
+                .get(&key1)
+                .map(String::as_str),
+            Some(stamp1.sha256.as_str())
+        );
+
+        // Same-inode, same-size in-place modification advances ctime,
+        // producing a distinct cache key and a fresh SHA-256 digest.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all(b"PAYLOAD-VERSION-2").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let key2 = ExecutableCacheKey::from_metadata(&fs::metadata(&path).unwrap());
+        assert_ne!(key1, key2);
+        let stamp2 = hash_executable_path(&path).unwrap();
+        assert_ne!(stamp1.sha256, stamp2.sha256);
     }
 }
