@@ -286,8 +286,30 @@ async fn provider_buttons_follow_the_providers_the_identity_service_names() {
                 "{providers:?} {path}"
             );
             assert_eq!(body.contains("cw-auth-providers"), github || google);
+            assert_eq!(body.contains("cw-auth-alternatives"), github || google);
+            assert_eq!(body.contains("cw-auth-divider"), github || google);
             // The password form is always there.
             assert!(body.contains("name=\"password\""));
+            if github || google {
+                let providers_at = body
+                    .find("<ul class=\"cw-auth-providers\">")
+                    .expect("OAuth providers list");
+                let divider_at = body
+                    .find("<p class=\"cw-auth-divider\">or continue with email</p>")
+                    .expect("email divider");
+                let form_at = body
+                    .find("<form class=\"cw-form\"")
+                    .expect("email/password form");
+                assert!(
+                    providers_at < divider_at && divider_at < form_at,
+                    "OAuth buttons and divider must precede the email/password form on {path}"
+                );
+            } else {
+                assert!(
+                    !body.contains("or continue with email"),
+                    "no stray divider when OAuth is disabled on {path}"
+                );
+            }
             // The buttons are links, so no provider joins form-action (the iOS
             // app's scheme is pinned per page by the test below).
             let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
@@ -304,15 +326,27 @@ async fn provider_buttons_follow_the_providers_the_identity_service_names() {
             // The button keeps the OIDC request and the return target; its icon
             // comes from the sprite, whose URL carries the asset's content hash.
             assert!(providers_markup.contains(
-                "<a class=\"cw-button cw-button--outline cw-button--pill cw-button--large\" href=\"/api/auth/oauth/github/start?authRequestID=oidc-request&#38;return_to=%2Fdashboard%2F\"><svg class=\"cw-icon\" aria-hidden=\"true\"><use href=\"/assets/codewire/icons-v2.svg"
+                "<a class=\"cw-button cw-button--pill cw-button--large\" href=\"/api/auth/oauth/github/start?authRequestID=oidc-request&#38;return_to=%2Fdashboard%2F\"><svg class=\"cw-icon\" aria-hidden=\"true\"><use href=\"/assets/codewire/icons-v2.svg"
             ), "{providers_markup}");
             assert!(
                 providers_markup
                     .contains("#icon-github\"/></svg><span>Continue with GitHub</span></a>"),
                 "{providers_markup}"
             );
+            assert!(
+                body.contains(
+                    "cw-button cw-button--outline cw-button--pill cw-button--large cw-auth-submit"
+                ),
+                "email submit button should be secondary when OAuth is primary"
+            );
             let (_, _, body) = page(&server, "/signup?return_to=%2Fdevice", None).await;
             assert!(body.contains("href=\"/api/auth/oauth/github/start?return_to=%2Fdevice\""));
+        } else if !google {
+            let (_, _, body) = page(&server, "/login?authRequestID=oidc-request", None).await;
+            assert!(
+                body.contains("cw-button cw-button--pill cw-button--large cw-auth-submit"),
+                "email submit button should remain primary when OAuth is absent"
+            );
         }
     }
 }

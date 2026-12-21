@@ -409,6 +409,7 @@
 "auth.confirm_password" = "パスワード（確認）"
 "auth.forgot_password" = "パスワードをお忘れですか？"
 "auth.or" = "または"
+"auth.or_continue_with_email" = "またはメールアドレスで続ける"
 
 
 # Settings — Account, Security, Sessions, Delete Account

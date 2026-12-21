@@ -1302,3 +1302,42 @@ test("Clusters page capabilities and estimator align cleanly on desktop and stac
     }
   }
 });
+
+test("auth pages place OAuth provider buttons above the divider and email/password form", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system for fixture checks");
+  for (const fixture of ["login.html", "login-preview.html", "signup.html"]) {
+    await page.goto(`${origin}/reference/fixtures/${fixture}`);
+    await page.evaluate(() => document.fonts.ready);
+
+    const github = page.getByRole("link", { name: "Continue with GitHub" });
+    const google = page.getByRole("link", { name: "Continue with Google" });
+    const divider = page.locator(".cw-auth-divider");
+    const email = page.locator("#email");
+    const password = page.locator("#password");
+
+    await expect(github, `${fixture}: GitHub CTA`).toBeVisible();
+    await expect(google, `${fixture}: Google CTA`).toBeVisible();
+    await expect(divider, `${fixture}: divider text`).toHaveText("or continue with email");
+    await expect(email, `${fixture}: email field`).toBeVisible();
+    await expect(password, `${fixture}: password field`).toBeVisible();
+
+    const [githubBox, googleBox, dividerBox, emailBox, passwordBox] = await Promise.all([
+      github.boundingBox(),
+      google.boundingBox(),
+      divider.boundingBox(),
+      email.boundingBox(),
+      password.boundingBox(),
+    ]);
+    expect(githubBox && googleBox && dividerBox && emailBox && passwordBox, `${fixture}: boxes`).toBeTruthy();
+    expect(googleBox!.y, `${fixture}: Google sits below GitHub`).toBeGreaterThan(githubBox!.y + githubBox!.height);
+    expect(dividerBox!.y, `${fixture}: divider sits below OAuth buttons`).toBeGreaterThan(googleBox!.y + googleBox!.height);
+    expect(emailBox!.y, `${fixture}: email input sits below divider`).toBeGreaterThan(dividerBox!.y + dividerBox!.height);
+    expect(passwordBox!.y, `${fixture}: password input sits below email`).toBeGreaterThan(emailBox!.y + emailBox!.height);
+  }
+
+  await page.goto(`${origin}/reference/fixtures/signup-invited.html`);
+  await expect(page.locator(".cw-auth-alternatives")).toHaveCount(0);
+  await expect(page.locator(".cw-auth-divider")).toHaveCount(0);
+  await expect(page.locator("#email")).toBeVisible();
+});

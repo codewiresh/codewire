@@ -30,8 +30,8 @@
 .cw-auth-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
 .cw-auth-code { text-align: center; }
 
-/* Provider sign-in (GitHub, Google): one full-width outline button per
-   configured provider, then a rule with "or" before the email form. */
+/* Provider sign-in (GitHub, Google): one full-width primary button per
+   configured provider, then a rule before the email form. */
 .cw-auth-alternatives { display: grid; gap: var(--space-6); }
 .cw-auth-providers { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
 .cw-auth-providers .cw-button { width: 100%; }

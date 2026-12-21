@@ -408,6 +408,7 @@
 "auth.confirm_password" = "确认密码"
 "auth.forgot_password" = "忘记密码？"
 "auth.or" = "或"
+"auth.or_continue_with_email" = "或使用电子邮箱继续"
 
 
 # Settings — Account, Security, Sessions, Delete Account

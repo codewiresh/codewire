@@ -21,6 +21,13 @@
           <p class="cw-auth-copy">You'll return to the preview after signing in.</p>
           <p class="cw-auth-switch">Don't have an account? <a href="/signup">Sign up.</a></p>
         </header>
+        <div class="cw-auth-alternatives">
+          <ul class="cw-auth-providers">
+            <li><a class="cw-button cw-button--pill cw-button--large" href="/api/auth/oauth/github/start"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-github"/></svg><span>Continue with GitHub</span></a></li>
+            <li><a class="cw-button cw-button--pill cw-button--large" href="/api/auth/oauth/google/start"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-google"/></svg><span>Continue with Google</span></a></li>
+          </ul>
+          <p class="cw-auth-divider">or continue with email</p>
+        </div>
         <form class="cw-form" method="post" action="/login/_actions/sign-in">
           <input type="hidden" name="return_to" value="/api/v1/preview-auth/authorize?challenge=synthetic-continuation">
           <div class="cw-field">
@@ -34,15 +41,8 @@
             </div>
             <input class="cw-input cw-input--large" id="password" name="password" type="password" autocomplete="current-password" required>
           </div>
-          <button class="cw-button cw-button--pill cw-button--large cw-auth-submit" type="submit">Sign in</button>
+          <button class="cw-button cw-button--outline cw-button--pill cw-button--large cw-auth-submit" type="submit">Sign in</button>
         </form>
-        <div class="cw-auth-alternatives">
-          <p class="cw-auth-divider">or</p>
-          <ul class="cw-auth-providers">
-            <li><a class="cw-button cw-button--outline cw-button--pill cw-button--large" href="/api/auth/oauth/github/start"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-github"/></svg><span>Continue with GitHub</span></a></li>
-            <li><a class="cw-button cw-button--outline cw-button--pill cw-button--large" href="/api/auth/oauth/google/start"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-google"/></svg><span>Continue with Google</span></a></li>
-          </ul>
-        </div>
       </section>
     </main>
   </body>

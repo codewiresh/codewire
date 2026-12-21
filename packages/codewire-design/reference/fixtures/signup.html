@@ -21,6 +21,13 @@
           <h1 id="auth-title" class="cw-page-title">Request Codewire access</h1>
           <p class="cw-auth-switch">Already have an account? <a href="/login">Sign in.</a></p>
         </header>
+        <div class="cw-auth-alternatives">
+          <ul class="cw-auth-providers">
+            <li><a class="cw-button cw-button--pill cw-button--large" href="/api/auth/oauth/github/start"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-github"/></svg><span>Continue with GitHub</span></a></li>
+            <li><a class="cw-button cw-button--pill cw-button--large" href="/api/auth/oauth/google/start"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-google"/></svg><span>Continue with Google</span></a></li>
+          </ul>
+          <p class="cw-auth-divider">or continue with email</p>
+        </div>
         <form class="cw-form" method="post" action="/signup/_actions/sign-up" data-signup>
           <fieldset class="cw-signup-step" data-signup-step="1">
           <legend class="cw-signup-legend">Your account <span class="cw-signup-count">Step 1 of 2</span></legend>
@@ -43,7 +50,7 @@
             <label class="cw-label" for="confirm-password">Confirm password</label>
             <input class="cw-input cw-input--large" id="confirm-password" name="confirm_password" type="password" autocomplete="new-password" minlength="12" required>
           </div>
-          <button class="cw-button cw-button--pill cw-button--large cw-auth-submit" type="button" data-signup-next hidden>Continue</button>
+          <button class="cw-button cw-button--outline cw-button--pill cw-button--large cw-auth-submit" type="button" data-signup-next hidden>Continue</button>
           </fieldset>
           <fieldset class="cw-signup-step" data-signup-step="2">
           <legend class="cw-signup-legend">Your request <span class="cw-signup-count">Step 2 of 2</span></legend>
@@ -60,13 +67,6 @@
           <button class="cw-button cw-button--pill cw-button--large cw-auth-submit" type="submit">Request access</button>
           <button class="cw-button cw-button--outline cw-button--pill cw-button--large cw-auth-submit" type="button" data-signup-back hidden>Back</button>
         </form>
-        <div class="cw-auth-alternatives">
-          <p class="cw-auth-divider">or</p>
-          <ul class="cw-auth-providers">
-            <li><a class="cw-button cw-button--outline cw-button--pill cw-button--large" href="/api/auth/oauth/github/start"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-github"/></svg><span>Continue with GitHub</span></a></li>
-            <li><a class="cw-button cw-button--outline cw-button--pill cw-button--large" href="/api/auth/oauth/google/start"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-google"/></svg><span>Continue with Google</span></a></li>
-          </ul>
-        </div>
         <p class="cw-auth-legal">By signing up, you agree to the <a href="/terms">Terms of Service</a> and <a href="/privacy">Privacy Policy</a>.</p>
       </section>
     </main>

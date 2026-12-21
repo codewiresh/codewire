@@ -408,6 +408,7 @@
 "auth.confirm_password" = "Confirm password"
 "auth.forgot_password" = "Forgot password?"
 "auth.or" = "or"
+"auth.or_continue_with_email" = "or continue with email"
 
 
 # Settings — Account, Security, Sessions, Delete Account

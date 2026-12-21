@@ -647,3 +647,37 @@ fn only_a_plausible_token_and_an_address_hint_are_kept() {
     assert_eq!(super::email_hint("not an address"), "");
     assert_eq!(super::email_hint("a@b\ninjected"), "");
 }
+
+#[tokio::test]
+async fn sign_up_renders_oauth_buttons_above_email_form_and_omits_divider_when_invited() {
+    let http = reqwest::Client::new();
+    for mode in ["open", "review"] {
+        let (identity, _) = identity_in_mode(mode).await;
+        let dashboard = dashboard_for(&identity).await;
+        let response = http
+            .get(format!("{}/signup", dashboard.origin))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{mode}");
+        let body = response.text().await.unwrap();
+        let providers_at = body
+            .find("<ul class=\"cw-auth-providers\">")
+            .unwrap_or_else(|| panic!("{mode}: missing OAuth providers"));
+        let divider_at = body
+            .find("<p class=\"cw-auth-divider\">or continue with email</p>")
+            .unwrap_or_else(|| panic!("{mode}: missing divider"));
+        let form_at = body
+            .find("<form class=\"cw-form\"")
+            .unwrap_or_else(|| panic!("{mode}: missing email/password form"));
+        assert!(
+            providers_at < divider_at && divider_at < form_at,
+            "{mode}: expected OAuth providers before divider and email form"
+        );
+    }
+
+    let invited_body = invited_sign_up_page("open").await;
+    assert!(!invited_body.contains("cw-auth-alternatives"));
+    assert!(!invited_body.contains("cw-auth-divider"));
+    assert!(invited_body.contains("cw-button cw-button--pill cw-button--large cw-auth-submit"));
+}

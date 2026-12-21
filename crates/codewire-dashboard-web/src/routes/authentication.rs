@@ -2005,13 +2005,25 @@ mod tests {
 
     #[test]
     fn preview_sign_in_template_and_fixture_share_the_copy_and_order() {
-        let view = login_view(
+        let mut view = login_view(
             AuthQuery {
                 return_to: preview_continuation(),
                 ..Default::default()
             },
             String::new(),
         );
+        view.oauth_providers = vec![
+            OAuthProviderLink {
+                label: "GitHub",
+                icon: "icon-github",
+                href: "/api/auth/oauth/github/start".to_owned(),
+            },
+            OAuthProviderLink {
+                label: "Google",
+                icon: "icon-google",
+                href: "/api/auth/oauth/google/start".to_owned(),
+            },
+        ];
         let product = AuthFormTemplate { view: &view }
             .render()
             .expect("render preview sign-in");
@@ -2030,9 +2042,13 @@ mod tests {
                 PREVIEW_HEADING,
                 PREVIEW_CONTEXT,
                 "<p class=\"cw-auth-switch\">Don't have an account? <a href=\"",
+                "<ul class=\"cw-auth-providers\">",
+                "<span>Continue with GitHub</span>",
+                "<span>Continue with Google</span>",
+                "<p class=\"cw-auth-divider\">or continue with email</p>",
                 "<form class=\"cw-form\" method=\"post\" action=\"/login/_actions/sign-in\">",
                 "<input type=\"hidden\" name=\"return_to\" value=\"",
-                "<button class=\"cw-button cw-button--pill cw-button--large cw-auth-submit\" type=\"submit\">Sign in</button>",
+                "<button class=\"cw-button cw-button--outline cw-button--pill cw-button--large cw-auth-submit\" type=\"submit\">Sign in</button>",
             ] {
                 let at = html[from..]
                     .find(fragment)

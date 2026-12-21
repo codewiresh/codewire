@@ -57,6 +57,17 @@
           {%- endif %}</div>
         {% endif %}
         {% let steps = is_signup && !view.open_signup %}
+        {% let has_oauth = !view.oauth_providers.is_empty() %}
+        {% if has_oauth %}
+        <div class="cw-auth-alternatives">
+          <ul class="cw-auth-providers">
+            {% for provider in view.oauth_providers %}
+            <li><a class="cw-button cw-button--pill cw-button--large" href="{{ provider.href }}"{% if is_signup %} data-umami-event="signup-submit" data-umami-event-method="{{ provider.label }}"{% endif %}><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{{ provider.icon }}"/></svg><span>Continue with {{ provider.label }}</span></a></li>
+            {% endfor %}
+          </ul>
+          <p class="cw-auth-divider">{{ view.i18n.t("auth.or_continue_with_email") }}</p>
+        </div>
+        {% endif %}
         <form class="cw-form" method="post" action="{{ view.action }}"{% if steps %} data-signup{% endif %}>
           <input type="hidden" name="_csrf" value="{{ view.csrf_token }}">
           {% if !view.auth_request_id.is_empty() %}
@@ -102,7 +113,7 @@
           </div>
           {% endif %}
           {% if steps %}
-          <button class="cw-button cw-button--pill cw-button--large cw-auth-submit" type="button" data-signup-next hidden>Continue</button>
+          <button class="cw-button{% if has_oauth %} cw-button--outline{% endif %} cw-button--pill cw-button--large cw-auth-submit" type="button" data-signup-next hidden>Continue</button>
           </fieldset>
           <fieldset class="cw-signup-step" data-signup-step="2">
           <legend class="cw-signup-legend">Your request <span class="cw-signup-count">Step 2 of 2</span></legend>
@@ -134,21 +145,11 @@
           {% if steps %}
           </fieldset>
           {% endif %}
-          <button class="cw-button cw-button--pill cw-button--large cw-auth-submit" type="submit"{% if is_signup %} data-umami-event="signup-submit" data-umami-event-method="email"{% endif %}>{{ view.submit_label }}</button>
+          <button class="cw-button{% if has_oauth && !steps %} cw-button--outline{% endif %} cw-button--pill cw-button--large cw-auth-submit" type="submit"{% if is_signup %} data-umami-event="signup-submit" data-umami-event-method="email"{% endif %}>{{ view.submit_label }}</button>
           {% if steps %}
           <button class="cw-button cw-button--outline cw-button--pill cw-button--large cw-auth-submit" type="button" data-signup-back hidden>Back</button>
           {% endif %}
         </form>
-        {% if !view.oauth_providers.is_empty() %}
-        <div class="cw-auth-alternatives">
-          <p class="cw-auth-divider">or</p>
-          <ul class="cw-auth-providers">
-            {% for provider in view.oauth_providers %}
-            <li><a class="cw-button cw-button--outline cw-button--pill cw-button--large" href="{{ provider.href }}"{% if is_signup %} data-umami-event="signup-submit" data-umami-event-method="{{ provider.label }}"{% endif %}><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{{ provider.icon }}"/></svg><span>Continue with {{ provider.label }}</span></a></li>
-            {% endfor %}
-          </ul>
-        </div>
-        {% endif %}
         {% if is_signup || is_signup_complete %}
         <p class="cw-auth-legal">By signing up, you agree to the <a href="/terms">Terms of Service</a> and <a href="/privacy">Privacy Policy</a>.</p>
         {% endif %}
