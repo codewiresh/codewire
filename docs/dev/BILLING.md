@@ -201,3 +201,20 @@ Metering draws each organization's running usage from its active
 without Stripe configured, bypass plan gating and quotas. Local VMs
 (`cw create --local`) remain free with no account or plan required.
 
+## Build cache storage metering (#7880)
+
+Each self-serve cloud plan includes a base Codewire Cache storage quota in
+`billing_plan_definitions.included_cache_storage_gib` (`payg`: 10 GiB, `pro`:
+25 GiB, `max`: 50 GiB, `ultra`: 100 GiB) with `$0` egress.
+
+When `CACHE_INDEX_DATABASE_URL` is configured on `codewire-billing`, the
+leader-gated `cache-storage-metering` loop samples each organization's active
+(non-expired) stored bytes from `codewire-cache-db` (`cache_objects`) every 5
+minutes, tracks per-organization watermarks in
+`cache_storage_billing_watermarks`, and bills active stored GiB-hours above the
+organization's included plan quota at
+`billing_rate_cards.cache_storage_nano_eur_per_gib_hour` (`regular`: 100,000
+nano-EUR/GiB-hr, `discounted`: 50,000 nano-EUR/GiB-hr, `unlimited`: 0).
+Overage draws from the organization's active monthly plan allowance first and
+then prepaid credit in `billing_credit_ledger` (`entry_kind = 'usage'`).
+

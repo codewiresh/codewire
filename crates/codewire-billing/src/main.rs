@@ -36,6 +36,7 @@ fn metrics_addr(value: Option<&str>) -> anyhow::Result<SocketAddr> {
 const DEFAULT_BILLING_LOOPS: &[&str] = &[
     "env-usage-metering",
     "credit-metering",
+    "cache-storage-metering",
     "stripe-delivery-check",
 ];
 
@@ -131,13 +132,26 @@ async fn main() -> anyhow::Result<()> {
         ),
     );
 
-    // Leader-gated billing loops: usage and credit metering, and the
-    // webhook delivery check. BILLING_LOOPS remains an explicit override for
-    // focused diagnostics; unset means the Rust-owned production set.
+    // Leader-gated billing loops: usage, credit, and cache storage metering,
+    // and the webhook delivery check. BILLING_LOOPS remains an explicit
+    // override for focused diagnostics; unset means the Rust-owned production
+    // set.
     let loops = billing_loops_from_env();
     if !loops.is_empty() {
+        let cache_index_pool =
+            match std::env::var(codewire_billing::cache_storage::CACHE_INDEX_DATABASE_URL_ENV)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+            {
+                Some(cache_url) => Some(
+                    codewire_server_core::db::connect_published(&cache_url, "cache_index").await?,
+                ),
+                None => None,
+            };
         let deps = Arc::new(codewire_billing::metering::MeteringDeps {
             pool: pool.clone(),
+            cache_index_pool,
             stripe: Arc::new(StripeHandle::from_env()),
             email: Arc::new(email),
             credit_enforcement,
@@ -282,6 +296,7 @@ mod tests {
             vec![
                 "env-usage-metering",
                 "credit-metering",
+                "cache-storage-metering",
                 "stripe-delivery-check"
             ]
         );

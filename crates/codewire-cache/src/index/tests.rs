@@ -235,7 +235,7 @@ async fn pg_cache_index_migrations_overwrite_expiry_and_gc_roundtrip() -> anyhow
             .await?
         );
         assert!(crate::sweeper::is_primary_alive(&mut leader_a).await?);
-        drop(leader_a);
+        leader_a.close().await?;
         assert!(
             crate::sweeper::try_acquire_advisory_lock(
                 &mut leader_b,
@@ -243,7 +243,7 @@ async fn pg_cache_index_migrations_overwrite_expiry_and_gc_roundtrip() -> anyhow
             )
             .await?
         );
-        drop(leader_b);
+        leader_b.close().await?;
 
         let lru_org = format!("lru-org-{}", uuid::Uuid::new_v4());
         store

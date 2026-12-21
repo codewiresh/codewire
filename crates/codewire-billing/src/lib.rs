@@ -6,6 +6,7 @@
 //! authority.
 
 pub mod billing_teardown;
+pub mod cache_storage;
 pub mod cards;
 pub mod catalog;
 pub mod catalog_admin;

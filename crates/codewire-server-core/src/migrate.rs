@@ -105,6 +105,7 @@ mod tests {
     mod blank_pvc_slots;
     mod bound_credentials;
     mod build_cache;
+    mod cache_storage_billing;
     mod checkpoint_ram_blobs_gc_backoff;
     mod checkpoint_ram_blobs_purpose;
     mod cloud_activation;
@@ -219,9 +220,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0157.
+    // (which equals the 41-migration history it replaced), 0002 to 0158.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "d82be5cb9b6bf0e753355925ad23d3894903fff4a888c3e6b632e9578e171b58";
+        "a6f2982524c669f12bb62486797d7be3ab93cd8e1a1fa9f0d5e05fcf193fd422";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -557,6 +558,8 @@ mod tests {
     const APPLIED_SIGNUP_CREDIT_3_USD_AND_CARD_BONUS_CHECKSUM: &str = "e067bc2dc470df09e882a397c013639fbb54ceecdbe21946f4fcd108b7aec3185a47eff70681cc1e105e48eaf94b9348";
     // SHA-384 of 0157_environment_cache_scope.sql (#8387).
     const APPLIED_ENVIRONMENT_CACHE_SCOPE_CHECKSUM: &str = "85914b293f22f39bc0c0256242bcd08cf41937bd1fb616b3afc65a589d9b5bc8ed4fcb6f330cf5281a66c783c10ea0db";
+    // SHA-384 of 0158_cache_storage_billing.sql.
+    const APPLIED_CACHE_STORAGE_BILLING_CHECKSUM: &str = "4de36f5d38a38177639a3012acf81819e724baa782f0c72c9a4055db406386f683c3545da9f0b5f38221e8b1d48581b6";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1797,6 +1800,7 @@ mod tests {
             (155, APPLIED_ENVIRONMENT_DESKTOP_WALLPAPER_CHECKSUM),
             (156, APPLIED_SIGNUP_CREDIT_3_USD_AND_CARD_BONUS_CHECKSUM),
             (157, APPLIED_ENVIRONMENT_CACHE_SCOPE_CHECKSUM),
+            (158, APPLIED_CACHE_STORAGE_BILLING_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1966,8 +1970,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 157
-                    && first.iter().map(|migration| migration.0).eq(1..=157)
+                first.len() == 158
+                    && first.iter().map(|migration| migration.0).eq(1..=158)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

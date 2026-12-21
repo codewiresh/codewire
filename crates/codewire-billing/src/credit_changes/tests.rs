@@ -79,6 +79,7 @@ async fn db_a_credit_change_names_its_organization_and_settling_it_marks_it_at_o
     };
     let deps = MeteringDeps {
         pool: pool.clone(),
+        cache_index_pool: None,
         stripe: Arc::new(crate::stripe_client::StripeHandle::default()),
         email: Arc::new(crate::email::EmailClient::disabled()),
         database_url: String::new(),

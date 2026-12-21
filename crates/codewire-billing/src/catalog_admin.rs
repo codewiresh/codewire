@@ -408,13 +408,15 @@ pub struct RateCardRates {
     pub disk_nano_eur_per_gib_hour: i64,
     /// Per GiB-hour of disk while a Sandbox is suspended or hibernated.
     pub parked_storage_nano_eur_per_gib_hour: i64,
+    /// Per GiB-hour of active stored Codewire Cache above the plan's included quota.
+    pub cache_storage_nano_eur_per_gib_hour: i64,
     /// gVisor compute (CPU + memory) multiplier in basis points (`0..=10_000`).
     pub gvisor_compute_multiplier_bps: i32,
 }
 
 impl RateCardRates {
     /// Each unit rate by its column name, which is also its request field.
-    fn named_unit_rates(self) -> [(&'static str, i64); 7] {
+    fn named_unit_rates(self) -> [(&'static str, i64); 8] {
         [
             (
                 "cpu_nano_eur_per_vcpu_hour",
@@ -444,6 +446,10 @@ impl RateCardRates {
                 "parked_storage_nano_eur_per_gib_hour",
                 self.parked_storage_nano_eur_per_gib_hour,
             ),
+            (
+                "cache_storage_nano_eur_per_gib_hour",
+                self.cache_storage_nano_eur_per_gib_hour,
+            ),
         ]
     }
 }
@@ -459,6 +465,7 @@ pub struct RateCardUpdate {
     pub memory_nano_eur_per_gib_hour: i64,
     pub disk_nano_eur_per_gib_hour: i64,
     pub parked_storage_nano_eur_per_gib_hour: i64,
+    pub cache_storage_nano_eur_per_gib_hour: Option<i64>,
     pub gvisor_compute_multiplier_bps: Option<i32>,
 }
 
@@ -474,6 +481,7 @@ impl From<RateCardRates> for RateCardUpdate {
             memory_nano_eur_per_gib_hour: rates.memory_nano_eur_per_gib_hour,
             disk_nano_eur_per_gib_hour: rates.disk_nano_eur_per_gib_hour,
             parked_storage_nano_eur_per_gib_hour: rates.parked_storage_nano_eur_per_gib_hour,
+            cache_storage_nano_eur_per_gib_hour: Some(rates.cache_storage_nano_eur_per_gib_hour),
             gvisor_compute_multiplier_bps: Some(rates.gvisor_compute_multiplier_bps),
         }
     }
@@ -498,6 +506,7 @@ pub async fn list_rate_cards_core(pool: &PgPool) -> AppResult<Vec<RateCard>> {
                   confidential_cpu_nano_eur_per_vcpu_hour,
                   memory_nano_eur_per_gib_hour, disk_nano_eur_per_gib_hour,
                   parked_storage_nano_eur_per_gib_hour,
+                  cache_storage_nano_eur_per_gib_hour,
                   gvisor_compute_multiplier_bps, updated_at
              FROM billing_rate_cards
             ORDER BY rate_card"#,
@@ -520,6 +529,7 @@ pub async fn regular_rates_core<'e>(
                   confidential_cpu_nano_eur_per_vcpu_hour,
                   memory_nano_eur_per_gib_hour,
                   disk_nano_eur_per_gib_hour, parked_storage_nano_eur_per_gib_hour,
+                  cache_storage_nano_eur_per_gib_hour,
                   gvisor_compute_multiplier_bps
              FROM billing_rate_cards
             WHERE rate_card = 'regular'"#,
@@ -591,6 +601,9 @@ pub async fn update_rate_card_core(
         memory_nano_eur_per_gib_hour: update.memory_nano_eur_per_gib_hour,
         disk_nano_eur_per_gib_hour: update.disk_nano_eur_per_gib_hour,
         parked_storage_nano_eur_per_gib_hour: update.parked_storage_nano_eur_per_gib_hour,
+        cache_storage_nano_eur_per_gib_hour: update
+            .cache_storage_nano_eur_per_gib_hour
+            .unwrap_or(0),
         gvisor_compute_multiplier_bps: update
             .gvisor_compute_multiplier_bps
             .unwrap_or(crate::credit::GVISOR_COMPUTE_MULTIPLIER_BPS),
@@ -608,6 +621,7 @@ pub async fn update_rate_card_core(
                   confidential_cpu_nano_eur_per_vcpu_hour,
                   memory_nano_eur_per_gib_hour, disk_nano_eur_per_gib_hour,
                   parked_storage_nano_eur_per_gib_hour,
+                  cache_storage_nano_eur_per_gib_hour,
                   gvisor_compute_multiplier_bps, updated_at
              FROM billing_rate_cards
             WHERE rate_card = $1
@@ -639,6 +653,9 @@ pub async fn update_rate_card_core(
         memory_nano_eur_per_gib_hour: update.memory_nano_eur_per_gib_hour,
         disk_nano_eur_per_gib_hour: update.disk_nano_eur_per_gib_hour,
         parked_storage_nano_eur_per_gib_hour: update.parked_storage_nano_eur_per_gib_hour,
+        cache_storage_nano_eur_per_gib_hour: update
+            .cache_storage_nano_eur_per_gib_hour
+            .unwrap_or(previous.rates.cache_storage_nano_eur_per_gib_hour),
         gvisor_compute_multiplier_bps: update
             .gvisor_compute_multiplier_bps
             .unwrap_or(previous.rates.gvisor_compute_multiplier_bps),
@@ -677,7 +694,8 @@ pub async fn update_rate_card_core(
                   memory_nano_eur_per_gib_hour = $6,
                   disk_nano_eur_per_gib_hour = $7,
                   parked_storage_nano_eur_per_gib_hour = $8,
-                  gvisor_compute_multiplier_bps = $9,
+                  cache_storage_nano_eur_per_gib_hour = $9,
+                  gvisor_compute_multiplier_bps = $10,
                   updated_at = NOW()
             WHERE rate_card = $1
         RETURNING rate_card, display_name, cpu_nano_eur_per_vcpu_hour,
@@ -686,6 +704,7 @@ pub async fn update_rate_card_core(
                   confidential_cpu_nano_eur_per_vcpu_hour,
                   memory_nano_eur_per_gib_hour, disk_nano_eur_per_gib_hour,
                   parked_storage_nano_eur_per_gib_hour,
+                  cache_storage_nano_eur_per_gib_hour,
                   gvisor_compute_multiplier_bps, updated_at"#,
     )
     .bind(rate_card)
@@ -696,6 +715,7 @@ pub async fn update_rate_card_core(
     .bind(rates.memory_nano_eur_per_gib_hour)
     .bind(rates.disk_nano_eur_per_gib_hour)
     .bind(rates.parked_storage_nano_eur_per_gib_hour)
+    .bind(rates.cache_storage_nano_eur_per_gib_hour)
     .bind(rates.gvisor_compute_multiplier_bps)
     .fetch_one(&mut *transaction)
     .await
@@ -732,6 +752,7 @@ pub struct AdminPlanDefinition {
     pub max_creates_per_minute: i32,
     pub max_creates_per_hour: i32,
     pub max_starts_per_minute: i32,
+    pub included_cache_storage_gib: i32,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -750,6 +771,9 @@ pub struct PlanDefinitionLimits {
     pub max_creates_per_minute: Option<i32>,
     pub max_creates_per_hour: Option<i32>,
     pub max_starts_per_minute: Option<i32>,
+    /// Optional included base Codewire Cache storage quota in GiB (>= 0).
+    /// `None` preserves the plan's stored value.
+    pub included_cache_storage_gib: Option<i32>,
 }
 
 /// List every self-serve cloud plan definition ordered by display tier
@@ -762,6 +786,7 @@ pub async fn list_plan_definitions_core<'e>(
                   included_compute_nano_usd, max_concurrent_sandboxes,
                   max_vcpu, max_memory_gib, max_disk_gib, max_team_members,
                   max_creates_per_minute, max_creates_per_hour, max_starts_per_minute,
+                  included_cache_storage_gib,
                   updated_at
              FROM billing_plan_definitions
             ORDER BY CASE plan_key
@@ -848,6 +873,14 @@ pub fn plan_definition_limit_issues(limits: PlanDefinitionLimits) -> Vec<Validat
             });
         }
     }
+    if let Some(cache_gib) = limits.included_cache_storage_gib
+        && cache_gib < 0
+    {
+        issues.push(ValidationIssue {
+            path: Cow::Borrowed("/included_cache_storage_gib"),
+            message: Cow::Borrowed("must not be negative"),
+        });
+    }
     issues
 }
 
@@ -872,6 +905,7 @@ pub async fn update_plan_definition_core(
                   included_compute_nano_usd, max_concurrent_sandboxes,
                   max_vcpu, max_memory_gib, max_disk_gib, max_team_members,
                   max_creates_per_minute, max_creates_per_hour, max_starts_per_minute,
+                  included_cache_storage_gib,
                   updated_at
              FROM billing_plan_definitions
             WHERE plan_key = $1
@@ -945,6 +979,9 @@ pub async fn update_plan_definition_core(
     let max_starts_per_minute = limits
         .max_starts_per_minute
         .unwrap_or(previous.max_starts_per_minute);
+    let included_cache_storage_gib = limits
+        .included_cache_storage_gib
+        .unwrap_or(previous.included_cache_storage_gib);
     if previous.max_creates_per_minute != max_creates_per_minute {
         changed.insert(
             "max_creates_per_minute".to_owned(),
@@ -972,6 +1009,15 @@ pub async fn update_plan_definition_core(
             }),
         );
     }
+    if previous.included_cache_storage_gib != included_cache_storage_gib {
+        changed.insert(
+            "included_cache_storage_gib".to_owned(),
+            serde_json::json!({
+                "previous_value": previous.included_cache_storage_gib,
+                "value": included_cache_storage_gib,
+            }),
+        );
+    }
     if changed.is_empty() {
         return Ok(previous);
     }
@@ -986,12 +1032,14 @@ pub async fn update_plan_definition_core(
                   max_creates_per_minute = $7,
                   max_creates_per_hour = $8,
                   max_starts_per_minute = $9,
+                  included_cache_storage_gib = $10,
                   updated_at = NOW()
             WHERE plan_key = $1
         RETURNING plan_key, display_name, monthly_price_cents,
                   included_compute_nano_usd, max_concurrent_sandboxes,
                   max_vcpu, max_memory_gib, max_disk_gib, max_team_members,
                   max_creates_per_minute, max_creates_per_hour, max_starts_per_minute,
+                  included_cache_storage_gib,
                   updated_at"#,
     )
     .bind(plan_key)
@@ -1003,6 +1051,7 @@ pub async fn update_plan_definition_core(
     .bind(max_creates_per_minute)
     .bind(max_creates_per_hour)
     .bind(max_starts_per_minute)
+    .bind(included_cache_storage_gib)
     .fetch_one(&mut *transaction)
     .await
     .map_err(failed)?;
@@ -1516,6 +1565,7 @@ mod tests {
             memory_nano_eur_per_gib_hour: 0,
             disk_nano_eur_per_gib_hour: -1,
             parked_storage_nano_eur_per_gib_hour: 0,
+            cache_storage_nano_eur_per_gib_hour: 0,
             gvisor_compute_multiplier_bps: crate::credit::GVISOR_COMPUTE_MULTIPLIER_BPS,
         };
         let issues = |rate_card| {
@@ -1724,6 +1774,7 @@ mod tests {
             memory_nano_eur_per_gib_hour: 2,
             disk_nano_eur_per_gib_hour: 3,
             parked_storage_nano_eur_per_gib_hour: 4,
+            cache_storage_nano_eur_per_gib_hour: 8,
             gvisor_compute_multiplier_bps: 7_500,
         };
         sqlx::query(
@@ -1733,6 +1784,7 @@ mod tests {
                     confidential_cpu_nano_eur_per_vcpu_hour = $8, \
                     memory_nano_eur_per_gib_hour = $2, disk_nano_eur_per_gib_hour = $3, \
                     parked_storage_nano_eur_per_gib_hour = $4, \
+                    cache_storage_nano_eur_per_gib_hour = $9, \
                     gvisor_compute_multiplier_bps = $5 \
               WHERE rate_card = 'regular'",
         )
@@ -1744,6 +1796,7 @@ mod tests {
         .bind(changed.gvisor_cpu_nano_eur_per_vcpu_hour)
         .bind(changed.reserved_cpu_nano_eur_per_vcpu_hour)
         .bind(changed.confidential_cpu_nano_eur_per_vcpu_hour)
+        .bind(changed.cache_storage_nano_eur_per_gib_hour)
         .execute(&mut *transaction)
         .await
         .unwrap();
@@ -1787,6 +1840,7 @@ mod tests {
             max_creates_per_minute: Some(120),
             max_creates_per_hour: Some(1200),
             max_starts_per_minute: Some(120),
+            included_cache_storage_gib: Some(25),
         };
         assert!(plan_definition_limit_issues(valid).is_empty());
 
@@ -1799,6 +1853,7 @@ mod tests {
             max_creates_per_minute: Some(0),
             max_creates_per_hour: Some(-1),
             max_starts_per_minute: Some(0),
+            included_cache_storage_gib: Some(-1),
         };
         let small_paths: Vec<_> = plan_definition_limit_issues(too_small)
             .into_iter()
@@ -1815,6 +1870,7 @@ mod tests {
                 "/max_creates_per_minute",
                 "/max_creates_per_hour",
                 "/max_starts_per_minute",
+                "/included_cache_storage_gib",
             ]
         );
 
@@ -1827,6 +1883,7 @@ mod tests {
             max_creates_per_minute: None,
             max_creates_per_hour: None,
             max_starts_per_minute: None,
+            included_cache_storage_gib: None,
         };
         let large_paths: Vec<_> = plan_definition_limit_issues(too_large)
             .into_iter()
@@ -1867,6 +1924,7 @@ mod tests {
             max_creates_per_minute: None,
             max_creates_per_hour: None,
             max_starts_per_minute: None,
+            included_cache_storage_gib: None,
         };
         let updated = update_plan_definition_core(&pool, &actor, "pro", raised, before.updated_at)
             .await
@@ -1938,6 +1996,7 @@ mod tests {
                 max_creates_per_minute: Some(before.max_creates_per_minute),
                 max_creates_per_hour: Some(before.max_creates_per_hour),
                 max_starts_per_minute: Some(before.max_starts_per_minute),
+                included_cache_storage_gib: Some(before.included_cache_storage_gib),
             },
             updated.updated_at,
         )

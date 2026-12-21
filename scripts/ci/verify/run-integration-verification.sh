@@ -1450,6 +1450,11 @@ database_lane_core_platform() {
     cargo test -p codewire-billing --lib 'credit::tests::db_' \
       -- --nocapture
 
+  counted_suite "cache storage overage metering matrix" cache-storage-metering \
+    DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test -p codewire-billing --lib 'cache_storage::tests::db_' \
+      -- --nocapture
+
   counted_suite "credit changes: a notice names its organization and settles it" credit-changes \
     DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test -p codewire-billing --lib 'credit_changes::tests::db_' \

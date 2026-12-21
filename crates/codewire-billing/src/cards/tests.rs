@@ -1147,6 +1147,7 @@ async fn db_waiting_pro_onboarding_reserve_plan_and_activation_do_not_charge_top
     let (state, user, org) = (&harness.state, owner.user(), owner.organization_id.as_str());
     let deps = crate::metering::MeteringDeps {
         pool: pool.clone(),
+        cache_index_pool: None,
         stripe: Arc::new(state.stripe.clone()),
         email: Arc::new(EmailClient::disabled()),
         database_url: String::new(),

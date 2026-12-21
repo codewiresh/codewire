@@ -33,6 +33,7 @@ const LEADER_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct MeteringDeps {
     pub pool: PgPool,
+    pub cache_index_pool: Option<PgPool>,
     pub stripe: Arc<StripeHandle>,
     pub email: Arc<EmailClient>,
     pub database_url: String,
@@ -125,6 +126,60 @@ pub fn start_loops(deps: Arc<MeteringDeps>, loops: &[String]) {
                     }
                 });
                 tracing::info!("Stripe webhook delivery check: started");
+            }
+            "cache-storage-metering" => {
+                if dry_run {
+                    tracing::info!("cache storage metering: disabled (dry run)");
+                    continue;
+                }
+                let Some(cache_pool) = deps.cache_index_pool.clone() else {
+                    tracing::info!(
+                        "cache storage metering: disabled ({} not set)",
+                        crate::cache_storage::CACHE_INDEX_DATABASE_URL_ENV
+                    );
+                    continue;
+                };
+                let deps = deps.clone();
+                let is_leader = is_leader.clone();
+                tokio::spawn(async move {
+                    interval_loop(
+                        crate::cache_storage::CACHE_STORAGE_METERING_INTERVAL,
+                        is_leader,
+                        move || {
+                            let billing_pool = deps.pool.clone();
+                            let cache_pool = cache_pool.clone();
+                            async move {
+                                match crate::cache_storage::sample_and_draw_cache_storage(
+                                    &billing_pool,
+                                    &cache_pool,
+                                )
+                                .await
+                                {
+                                    Ok(summary)
+                                        if summary.organizations > 0 || summary.failed > 0 =>
+                                    {
+                                        tracing::info!(
+                                            organizations = summary.organizations,
+                                            failed = summary.failed,
+                                            drawn_nano_eur = summary.drawn_nano_eur,
+                                            "cache storage metering: sampled usage"
+                                        );
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => tracing::error!(
+                                        error = %error,
+                                        "cache storage metering: sampling failed"
+                                    ),
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                });
+                tracing::info!(
+                    interval = ?crate::cache_storage::CACHE_STORAGE_METERING_INTERVAL,
+                    "cache storage metering: started"
+                );
             }
             other => tracing::warn!(name = other, "billing: unknown loop name, ignoring"),
         }

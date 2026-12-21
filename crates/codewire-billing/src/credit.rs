@@ -294,14 +294,18 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     if amount > 0 {
         let started = due.iter().map(|row| row.4).min().unwrap_or(now);
         let ended = due.iter().map(|row| row.5).max().unwrap_or(now);
+        let idempotency_key = format!(
+            "usage:{}",
+            now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        );
         record_usage_draw(
             &mut transaction,
             organization_id,
             &rate_card,
             now,
-            started,
-            ended,
+            (started, ended),
             amount,
+            &idempotency_key,
         )
         .await?;
     }
@@ -321,14 +325,14 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     Ok(amount)
 }
 
-async fn record_usage_draw(
+pub(crate) async fn record_usage_draw(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     organization_id: &str,
     rate_card: &str,
     now: DateTime<Utc>,
-    started: DateTime<Utc>,
-    ended: DateTime<Utc>,
+    (started, ended): (DateTime<Utc>, DateTime<Utc>),
     amount: i64,
+    idempotency_key: &str,
 ) -> anyhow::Result<()> {
     let mut remaining = amount;
     // Two-bucket metering (#6659): draw from the active cycle's monthly
@@ -374,10 +378,7 @@ async fn record_usage_draw(
         )
         .bind(organization_id)
         .bind(-remaining)
-        .bind(format!(
-            "usage:{}",
-            now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-        ))
+        .bind(idempotency_key)
         .bind(rate_card)
         .bind(started)
         .bind(ended)

@@ -617,6 +617,7 @@ impl BillingCatalogService for BillingCatalogConnectService {
                 memory_nano_eur_per_gib_hour: request.memory_nano_eur_per_gib_hour,
                 disk_nano_eur_per_gib_hour: request.disk_nano_eur_per_gib_hour,
                 parked_storage_nano_eur_per_gib_hour: request.parked_storage_nano_eur_per_gib_hour,
+                cache_storage_nano_eur_per_gib_hour: None,
                 gvisor_compute_multiplier_bps: request.gvisor_compute_multiplier_bps,
             },
             expected_updated_at,
@@ -671,6 +672,7 @@ impl BillingCatalogService for BillingCatalogConnectService {
                 max_creates_per_minute: request.max_creates_per_minute,
                 max_creates_per_hour: request.max_creates_per_hour,
                 max_starts_per_minute: request.max_starts_per_minute,
+                included_cache_storage_gib: None,
             },
             expected_updated_at,
         )
