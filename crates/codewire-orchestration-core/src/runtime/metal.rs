@@ -609,6 +609,7 @@ impl RuntimeClaims for MetalDriver {
             virtual_ip: Some(virtual_ip),
             tenant_vni: Some(tenant_vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
+            dedicated_cpu: claim.dedicated_cpu,
         };
 
         // Record the target worker before awaiting `POST /v1/vms` so guest

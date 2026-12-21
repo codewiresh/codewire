@@ -658,6 +658,7 @@ fn create_request(vm_id: &str, launch_mode: LaunchMode) -> CreateVmRequest {
         virtual_ip: Some(Ipv4Addr::new(100, 96, 0, 10)),
         tenant_vni: None,
         migration_epoch: None,
+        dedicated_cpu: false,
     }
 }
 

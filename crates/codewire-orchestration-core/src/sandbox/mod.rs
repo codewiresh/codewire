@@ -141,6 +141,9 @@ pub struct ClaimOpts {
     pub cpu_millicores: i64,
     pub memory_mib: i64,
     pub disk_gib: i64,
+    /// When `true`, the sandbox requested dedicated 1:1 CPU allocation and must
+    /// not receive burstable vCPU headroom on `metal-v2`.
+    pub dedicated_cpu: bool,
     /// Optional explicit Kubernetes `SandboxClaim` name (used by in-place
     /// checkpoint restore to stage `sandbox-<env_id>-r<gen>` alongside the
     /// untouched prior incarnation, #6819). Defaults to `claim_name(&environment_id)`.

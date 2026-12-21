@@ -579,6 +579,7 @@ mod tests {
                     cpu_millicores: 1000,
                     memory_mib: 512,
                     disk_gib: 10,
+                    dedicated_cpu: false,
                     claim_name_override: None,
                 },
             )

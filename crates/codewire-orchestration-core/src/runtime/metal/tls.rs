@@ -215,6 +215,7 @@ mod tests {
                 memory_mib: 2_048,
                 disk_gib: 20,
             },
+            burst_vcpus: None,
             guest_ip: "100.96.0.10".into(),
             worker_ip: None,
             daemon_addr: "100.96.0.10:8080".into(),

@@ -139,6 +139,8 @@ pub struct MetalVmManager {
     pub(crate) r2_auth_token: Option<Arc<String>>,
     /// Optional pod/host IPv4 address of this worker reported on [`VmRecord`].
     worker_ip: Option<Ipv4Addr>,
+    /// Maximum bounded burst vCPUs granted to non-dedicated VMs (`0` = disabled).
+    cpu_burst_max_vcpus: u32,
     active_vms: AtomicU32,
     used_vcpus: AtomicU32,
     used_memory_mib: AtomicU32,
@@ -203,6 +205,7 @@ impl MetalVmManager {
             peer_auth_token: None,
             r2_auth_token: None,
             worker_ip: None,
+            cpu_burst_max_vcpus: 0,
             active_vms: AtomicU32::new(0),
             used_vcpus: AtomicU32::new(0),
             used_memory_mib: AtomicU32::new(0),
@@ -281,6 +284,32 @@ impl MetalVmManager {
     pub fn with_worker_ip(mut self, ip: Ipv4Addr) -> Self {
         self.worker_ip = Some(ip);
         self
+    }
+
+    /// Configure the maximum bounded burst vCPU ceiling granted to
+    /// non-dedicated VMs (`0` disables bursting and pins VMs 1:1).
+    pub fn with_cpu_burst_max_vcpus(mut self, max_vcpus: u32) -> Self {
+        self.cpu_burst_max_vcpus = max_vcpus.min(256);
+        self
+    }
+
+    /// Resolve the bounded vCPU count for a VM's cgroup `cpu.max` and guest
+    /// topology: dedicated-CPU VMs stay strictly 1:1, while burstable VMs may
+    /// burst up to `min(cpu_burst_max_vcpus, total_vcpus, 256)` with CFS
+    /// `cpu.weight` proportional to their billed `requested_vcpus`.
+    pub fn effective_burst_vcpus(
+        requested_vcpus: u32,
+        dedicated_cpu: bool,
+        cpu_burst_max_vcpus: u32,
+        total_vcpus: u32,
+    ) -> u32 {
+        if dedicated_cpu || cpu_burst_max_vcpus <= requested_vcpus {
+            return requested_vcpus;
+        }
+        cpu_burst_max_vcpus
+            .min(total_vcpus)
+            .min(256)
+            .max(requested_vcpus)
     }
 
     /// Configure the bearer token presented when fetching snapshot manifests
@@ -500,7 +529,17 @@ impl MetalVmManager {
         };
         let _ = fs::write(vm_state_dir.join("claim.uid"), req.claim_uid.as_bytes());
 
-        let cgroup = match self.cgroups.create(&req.vm_id, resources) {
+        let burst_vcpus = Self::effective_burst_vcpus(
+            resources.vcpus,
+            req.dedicated_cpu,
+            self.cpu_burst_max_vcpus,
+            self.config.total_vcpus,
+        );
+        let effective_resources = crate::types::VmResources {
+            vcpus: burst_vcpus,
+            ..resources
+        };
+        let cgroup = match self.cgroups.create(&req.vm_id, effective_resources) {
             Ok(cg) => cg,
             Err(err) => {
                 credentials.wipe();
@@ -508,6 +547,15 @@ impl MetalVmManager {
                 return Err((err, resources));
             }
         };
+        if burst_vcpus > resources.vcpus {
+            let weight = resources.vcpus.saturating_mul(100).clamp(1, 10_000);
+            if let Err(err) = self.cgroups.set_cpu_weight(&cgroup, weight) {
+                let _ = self.cgroups.destroy(&cgroup);
+                credentials.wipe();
+                let _ = fs::remove_dir_all(&vm_state_dir);
+                return Err((err, resources));
+            }
+        }
 
         let netns = match self.netns.create(&req.vm_id, uid_slot.slot_index) {
             Ok(ns) => ns,
@@ -615,7 +663,7 @@ impl MetalVmManager {
             vm_id: req.vm_id.clone(),
             vm_state_dir: vm_state_dir.clone(),
             uid_slot,
-            resources,
+            resources: effective_resources,
             launch_mode: req.launch_mode.clone(),
             kernel_path: self.config.kernel_path.clone(),
             disk_path,
@@ -687,6 +735,7 @@ impl MetalVmManager {
             node_name: self.config.node_name.clone(),
             phase: VmPhase::Creating,
             resources,
+            burst_vcpus: (burst_vcpus > resources.vcpus).then_some(burst_vcpus),
             uid: uid_slot.uid,
             gid: uid_slot.gid,
             cgroup_path: cgroup.path.display().to_string(),
@@ -862,12 +911,16 @@ impl MetalVmManager {
                     Some(self.config.snapshot_root.join(snapshot_id))
                 }
             };
+            let effective_resources = crate::types::VmResources {
+                vcpus: vm.record.burst_vcpus.unwrap_or(vm.record.resources.vcpus),
+                ..vm.record.resources
+            };
             (
                 VmmLaunchSpec {
                     vm_id: vm_id.to_owned(),
                     vm_state_dir: vm.vm_state_dir.clone(),
                     uid_slot: vm.uid_slot,
-                    resources: vm.record.resources,
+                    resources: effective_resources,
                     launch_mode: vm.launch_mode.clone(),
                     kernel_path: self.config.kernel_path.clone(),
                     disk_path: vm.vm_state_dir.join("disk.raw"),
@@ -1594,6 +1647,7 @@ mod tests {
             virtual_ip: None,
             tenant_vni: None,
             migration_epoch: None,
+            dedicated_cpu: false,
         };
 
         let mgr_task = Arc::clone(&manager);
@@ -1658,5 +1712,98 @@ mod tests {
             .expect("join retry")
             .expect("retry create_vm succeeds after failed launch cleanup");
         assert_eq!(record.phase, VmPhase::Running);
+    }
+
+    #[tokio::test]
+    async fn cpu_burst_grants_bounded_headroom_only_for_non_dedicated_vms() {
+        assert_eq!(MetalVmManager::effective_burst_vcpus(1, false, 0, 128), 1);
+        assert_eq!(MetalVmManager::effective_burst_vcpus(1, false, 8, 128), 8);
+        assert_eq!(MetalVmManager::effective_burst_vcpus(1, true, 8, 128), 1);
+        assert_eq!(MetalVmManager::effective_burst_vcpus(4, false, 8, 6), 6);
+        assert_eq!(MetalVmManager::effective_burst_vcpus(12, false, 8, 128), 12);
+        assert_eq!(
+            MetalVmManager::effective_burst_vcpus(1, false, 512, 512),
+            256
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vmm = Arc::new(crate::vmm::InProcessVmmBackend::default());
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-burst-test".into(),
+                state_root: tmp.path().join("state"),
+                kernel_path: tmp.path().join("vmlinux"),
+                snapshot_root: tmp.path().join("snapshots"),
+                total_vcpus: 16,
+                total_memory_mib: 32_768,
+                max_vms: 16,
+                uid_base: 210_000,
+            },
+            Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+            Arc::new(crate::netns::InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .expect("manager")
+        .with_cpu_burst_max_vcpus(8);
+
+        let burstable = manager
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-burst-1".into(),
+                environment_id: "env-burst-1".into(),
+                organization_id: "org-1".into(),
+                claim_uid: "claim-burst-1".into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "daemon-tok-burst-1".into(),
+                egress_token: "egress-tok-burst-1".into(),
+                image_digest: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+            })
+            .await
+            .expect("create burstable VM");
+        assert_eq!(burstable.resources.vcpus, 1);
+        assert_eq!(burstable.burst_vcpus, Some(8));
+        assert_eq!(manager.capacity().used_vcpus, 1);
+
+        // stop_vm -> start_vm must preserve burst_vcpus and pass admission.
+        manager.stop_vm("sandbox-burst-1").await.expect("stop");
+        let resumed = manager.start_vm("sandbox-burst-1").await.expect("start");
+        assert_eq!(resumed.burst_vcpus, Some(8));
+        assert_eq!(resumed.resources.vcpus, 1);
+
+        // dedicated_cpu = true must stay strictly pinned 1:1.
+        let dedicated = manager
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-dedicated-1".into(),
+                environment_id: "env-dedicated-1".into(),
+                organization_id: "org-1".into(),
+                claim_uid: "claim-dedicated-1".into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "daemon-tok-ded-1".into(),
+                egress_token: "egress-tok-ded-1".into(),
+                image_digest: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: true,
+            })
+            .await
+            .expect("create dedicated VM");
+        assert_eq!(dedicated.resources.vcpus, 1);
+        assert_eq!(dedicated.burst_vcpus, None);
     }
 }

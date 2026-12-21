@@ -133,6 +133,7 @@ impl MetalDriver {
             virtual_ip: Some(virtual_ip),
             tenant_vni: Some(tenant_vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
+            dedicated_cpu: false,
         };
 
         let url = format!("{}/v1/vms", target_ep.base_url.trim_end_matches('/'));

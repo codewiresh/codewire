@@ -109,6 +109,10 @@ pub struct CreateVmRequest {
     /// Optional initial migration epoch; defaults to `1`.
     #[serde(default)]
     pub migration_epoch: Option<u64>,
+    /// When `true`, the VM requested dedicated 1:1 CPU allocation and must not
+    /// receive burstable vCPU headroom above `resources.vcpus`.
+    #[serde(default)]
+    pub dedicated_cpu: bool,
 }
 
 impl std::fmt::Debug for CreateVmRequest {
@@ -127,6 +131,7 @@ impl std::fmt::Debug for CreateVmRequest {
             .field("virtual_ip", &self.virtual_ip)
             .field("tenant_vni", &self.tenant_vni)
             .field("migration_epoch", &self.migration_epoch)
+            .field("dedicated_cpu", &self.dedicated_cpu)
             .finish()
     }
 }
@@ -142,6 +147,11 @@ pub struct VmRecord {
     pub node_name: String,
     pub phase: VmPhase,
     pub resources: VmResources,
+    /// Effective bounded burst vCPU ceiling when CPU burst is enabled for a
+    /// non-dedicated VM (`Some(n)` with `n > resources.vcpus`), or `None` when
+    /// strictly pinned 1:1 to `resources.vcpus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_vcpus: Option<u32>,
     /// Unique unprivileged UID assigned exclusively to this VM's VMM process.
     pub uid: u32,
     /// Unique unprivileged GID assigned exclusively to this VM's VMM process.
@@ -306,6 +316,7 @@ mod tests {
             virtual_ip: None,
             tenant_vni: None,
             migration_epoch: None,
+            dedicated_cpu: false,
         };
         let create_dbg = format!("{create:?}");
         assert!(!create_dbg.contains("super-secret-daemon-token"));

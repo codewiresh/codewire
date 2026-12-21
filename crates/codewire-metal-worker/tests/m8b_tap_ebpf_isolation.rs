@@ -365,6 +365,7 @@ async fn manager_lifecycle_attaches_detaches_tap_ebpf_and_exposes_prometheus_met
         virtual_ip: Some(VIRTUAL_IP),
         tenant_vni: None,
         migration_epoch: None,
+        dedicated_cpu: false,
     };
     let record = manager.create_vm(req).await.expect("create vm");
     assert_eq!(manager.tap_isolation().metrics().active_programs(), 1);

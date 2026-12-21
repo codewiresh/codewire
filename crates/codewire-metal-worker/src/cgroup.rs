@@ -125,6 +125,12 @@ pub fn validate_cgroup_v2_limits(dir: &Path, resources: VmResources) -> Result<(
 /// Manages per-VM cgroup v2 slices.
 pub trait CgroupManager: Send + Sync {
     fn create(&self, vm_id: &str, resources: VmResources) -> Result<CgroupHandle, WorkerError>;
+    /// Optional CFS `cpu.weight` (1..=10000) proportional to billed vCPUs so
+    /// burstable VMs share contended host cores fairly while bursting on idle
+    /// cores up to their bounded `cpu.max` ceiling.
+    fn set_cpu_weight(&self, _handle: &CgroupHandle, _weight: u32) -> Result<(), WorkerError> {
+        Ok(())
+    }
     fn attach_pid(&self, handle: &CgroupHandle, pid: u32) -> Result<(), WorkerError>;
     fn destroy(&self, handle: &CgroupHandle) -> Result<(), WorkerError>;
 }
@@ -259,6 +265,11 @@ impl CgroupManager for LinuxCgroupV2Manager {
             memory_max_bytes,
             pids_max,
         })
+    }
+
+    fn set_cpu_weight(&self, handle: &CgroupHandle, weight: u32) -> Result<(), WorkerError> {
+        let clamped = weight.clamp(1, 10_000);
+        write_cgroup_file(&handle.path, "cpu.weight", &format!("{clamped}\n"))
     }
 
     fn attach_pid(&self, handle: &CgroupHandle, pid: u32) -> Result<(), WorkerError> {

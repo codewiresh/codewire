@@ -308,6 +308,7 @@ pub fn environment_claim_opts(
         cpu_millicores,
         memory_mib,
         disk_gib,
+        dedicated_cpu: env.dedicated_cpu,
         ..Default::default()
     }
 }

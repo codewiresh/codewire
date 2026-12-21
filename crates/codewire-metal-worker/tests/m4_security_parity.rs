@@ -143,6 +143,7 @@ fn sample_create_request(vm_id: &str, org_id: &str, vip: Ipv4Addr) -> CreateVmRe
         virtual_ip: Some(vip),
         tenant_vni: Some(derive_tenant_vni(org_id)),
         migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
+        dedicated_cpu: false,
     }
 }
 

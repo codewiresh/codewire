@@ -512,6 +512,7 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
             virtual_ip: None,
             tenant_vni: None,
             migration_epoch: None,
+            dedicated_cpu: false,
         })
         .await
         .expect("create UFFD lazy wake VM");
@@ -594,6 +595,7 @@ async fn cross_node_http_peer_uffd_wake_fetches_verified_chunks_and_enforces_ten
             virtual_ip: None,
             tenant_vni: None,
             migration_epoch: None,
+            dedicated_cpu: false,
         })
         .await
         .expect_err("cross-tenant peer wake must be refused");
@@ -627,6 +629,7 @@ async fn cross_node_http_peer_uffd_wake_fetches_verified_chunks_and_enforces_ten
             virtual_ip: None,
             tenant_vni: None,
             migration_epoch: None,
+            dedicated_cpu: false,
         })
         .await
         .expect("same-tenant cross-node UFFD wake");

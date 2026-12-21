@@ -84,6 +84,7 @@ impl MetalVmManager {
             virtual_ip: Some(req.virtual_ip),
             tenant_vni: Some(req.tenant_vni),
             migration_epoch: Some(req.target_epoch),
+            dedicated_cpu: false,
         };
 
         let _ = self.create_vm(create_req).await?;

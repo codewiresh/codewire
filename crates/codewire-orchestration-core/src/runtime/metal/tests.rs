@@ -73,6 +73,7 @@ fn sample_claim(org_id: &str, env_id: &str) -> ClaimOpts {
         cpu_millicores: 2_000,
         memory_mib: 2_048,
         disk_gib: 20,
+        dedicated_cpu: false,
         claim_name_override: None,
     }
 }

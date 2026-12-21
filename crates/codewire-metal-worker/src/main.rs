@@ -367,6 +367,9 @@ async fn main() -> anyhow::Result<()> {
         DEFAULT_UID_REUSE_COOLDOWN.as_secs(),
         |s| s.parse().map_err(Into::into),
     )?;
+    let cpu_burst_max_vcpus: u32 = env_or(None, "CW_METAL_CPU_BURST_MAX_VCPUS", 0, |s| {
+        s.parse().map_err(Into::into)
+    })?;
 
     let mut tap_config = TapIsolationConfig::for_node(&config.node_name);
     tap_config.node_ip = tap_node_ip;
@@ -407,6 +410,7 @@ async fn main() -> anyhow::Result<()> {
             .context("initialize cw-metal-worker VM manager")?
             .with_uid_reuse_cooldown(Duration::from_secs(uid_reuse_cooldown_secs))
             .context("configure per-VM UID reuse cooldown")?
+            .with_cpu_burst_max_vcpus(cpu_burst_max_vcpus)
             .with_tap_isolation(Arc::clone(&tap_ebpf))
             .with_peer_auth_token(peer_auth_token)
             .with_migration_tunnel_addrs(migration_bind_ip, migration_advertise_ip)
