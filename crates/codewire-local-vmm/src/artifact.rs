@@ -177,6 +177,8 @@ pub struct AdmittedArtifact {
     relative_path: PathBuf,
     path: PathBuf,
     identity: FileIdentity,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
     size: u64,
     sha256: String,
     executable: bool,
@@ -211,11 +213,27 @@ impl AdmittedArtifact {
         &self.identity
     }
 
-    /// Re-open beneath the private dirfd and re-hash immediately before a
-    /// spawn. Same-UID replacement remains explicitly inside the host trust
-    /// boundary; a different inode is still rejected rather than adopted.
+    /// Re-open beneath the private dirfd and verify identity before a spawn.
+    /// When `FileIdentity` (dev/ino/size/uid/mode/links) plus `(ctime, mtime)`
+    /// match the metadata captured at SHA-256 admission time, avoids re-hashing
+    /// ~100+ MiB of unchanged read-only artifacts on every launch (matching
+    /// `CwRuntimeAttachment::revalidate`). Any timestamp or metadata change
+    /// falls back to a full SHA-256 check and rejects mismatches.
     pub fn revalidate(&self) -> Result<(), ArtifactError> {
+        use std::os::unix::fs::MetadataExt as _;
+
         let file = self.open_exact()?;
+        let metadata = file.metadata().map_err(|source| {
+            ArtifactError::ConfinedPath(PathError::Io {
+                path: self.path.clone(),
+                source,
+            })
+        })?;
+        if (metadata.ctime(), metadata.ctime_nsec()) == self.ctime
+            && (metadata.mtime(), metadata.mtime_nsec()) == self.mtime
+        {
+            return Ok(());
+        }
         if sha256_file(&file, &self.path)? != self.sha256 {
             return Err(ArtifactError::IdentityChanged(self.path.clone()));
         }
@@ -258,6 +276,8 @@ impl AdmittedArtifact {
                 links: 1,
                 pin: Default::default(),
             },
+            ctime: (0, 0),
+            mtime: (0, 0),
             size: 1,
             sha256: "a".repeat(64),
             executable: false,
@@ -793,51 +813,113 @@ impl ArtifactLock {
         let architecture = self.validate_metadata()?;
         let root = PrivateRoot::open(root_path).map_err(ArtifactError::ConfinedPath)?;
         #[cfg(target_os = "linux")]
-        let executables = self.admit_linux_executables(&root, architecture).await?;
+        {
+            // Hash and structurally validate all Linux runtime artifacts in
+            // parallel across cores so per-VM runner startup avoids serializing
+            // ~100+ MiB of SHA-256 reads on one thread.
+            let (cloud_hypervisor, virtiofsd, kernel, initramfs, igvm) =
+                std::thread::scope(|scope| {
+                    let ch_task = scope.spawn(|| {
+                        let artifact = admit_one(&root, &self.cloud_hypervisor.artifact, true)?;
+                        with_opened(&root, &artifact, |file| {
+                            validate_elf(file, artifact.path(), architecture)
+                        })?;
+                        Ok::<_, ArtifactError>(artifact)
+                    });
+                    let virtiofsd_task = scope.spawn(|| {
+                        if let Some(spec) = &self.virtiofsd {
+                            let artifact = admit_one(&root, &spec.artifact, true)?;
+                            with_opened(&root, &artifact, |file| {
+                                validate_elf(file, artifact.path(), architecture)
+                            })?;
+                            Ok::<_, ArtifactError>(Some(artifact))
+                        } else {
+                            Ok(None)
+                        }
+                    });
+                    let kernel_task = scope.spawn(|| {
+                        let artifact = admit_one(&root, &self.kernel, false)?;
+                        with_opened(&root, &artifact, |file| {
+                            validate_kernel(file, artifact.path(), architecture)
+                        })?;
+                        Ok::<_, ArtifactError>(artifact)
+                    });
+                    let initramfs_task = scope.spawn(|| {
+                        let artifact = admit_one(&root, &self.initramfs, false)?;
+                        with_opened(&root, &artifact, |file| {
+                            validate_initramfs(file, artifact.path(), architecture)
+                        })?;
+                        Ok::<_, ArtifactError>(artifact)
+                    });
+                    let igvm_task = scope.spawn(|| {
+                        if let Some(spec) = &self.igvm {
+                            let artifact = admit_one(&root, spec, false)?;
+                            with_opened(&root, &artifact, |file| {
+                                igvm::validate_igvm(file, artifact.path())
+                            })?;
+                            Ok::<_, ArtifactError>(Some(artifact))
+                        } else {
+                            Ok(None)
+                        }
+                    });
+
+                    let cloud_hypervisor =
+                        ch_task.join().map_err(|_| ArtifactError::VersionProbe)??;
+                    let virtiofsd = virtiofsd_task
+                        .join()
+                        .map_err(|_| ArtifactError::VersionProbe)??;
+                    let kernel = kernel_task
+                        .join()
+                        .map_err(|_| ArtifactError::VersionProbe)??;
+                    let initramfs = initramfs_task
+                        .join()
+                        .map_err(|_| ArtifactError::VersionProbe)??;
+                    let igvm = igvm_task
+                        .join()
+                        .map_err(|_| ArtifactError::VersionProbe)??;
+                    Ok::<_, ArtifactError>((cloud_hypervisor, virtiofsd, kernel, initramfs, igvm))
+                })?;
+
+            let ch_ver = verify_cloud_hypervisor_version(cloud_hypervisor.path());
+            let vfs_ver = async {
+                if let Some(artifact) = &virtiofsd {
+                    verify_virtiofsd_version(artifact.path()).await?;
+                }
+                Ok::<(), ArtifactError>(())
+            };
+            tokio::try_join!(ch_ver, vfs_ver)?;
+
+            Ok(AdmittedArtifacts {
+                cloud_hypervisor,
+                virtiofsd,
+                kernel,
+                initramfs,
+                igvm,
+            })
+        }
         #[cfg(target_os = "macos")]
-        let vz_runner = admit_macho(&root, &self.vz_runner)?;
-        #[cfg(target_os = "macos")]
-        let (e2fsprogs, git) = self.admit_tools(&root)?;
+        {
+            let vz_runner = admit_macho(&root, &self.vz_runner)?;
+            let (e2fsprogs, git) = self.admit_tools(&root)?;
 
-        let kernel = admit_one(&root, &self.kernel, false)?;
-        with_opened(&root, &kernel, |file| {
-            validate_kernel(file, kernel.path(), architecture)
-        })?;
-
-        let initramfs = admit_one(&root, &self.initramfs, false)?;
-        with_opened(&root, &initramfs, |file| {
-            validate_initramfs(file, initramfs.path(), architecture)
-        })?;
-
-        #[cfg(target_os = "linux")]
-        let igvm = if let Some(spec) = &self.igvm {
-            let artifact = admit_one(&root, spec, false)?;
-            with_opened(&root, &artifact, |file| {
-                igvm::validate_igvm(file, artifact.path())
+            let kernel = admit_one(&root, &self.kernel, false)?;
+            with_opened(&root, &kernel, |file| {
+                validate_kernel(file, kernel.path(), architecture)
             })?;
-            Some(artifact)
-        } else {
-            None
-        };
 
-        #[cfg(target_os = "linux")]
-        let (cloud_hypervisor, virtiofsd) = executables;
-        Ok(AdmittedArtifacts {
-            #[cfg(target_os = "linux")]
-            cloud_hypervisor,
-            #[cfg(target_os = "linux")]
-            virtiofsd,
-            #[cfg(target_os = "macos")]
-            vz_runner,
-            #[cfg(target_os = "macos")]
-            e2fsprogs,
-            #[cfg(target_os = "macos")]
-            git,
-            kernel,
-            initramfs,
-            #[cfg(target_os = "linux")]
-            igvm,
-        })
+            let initramfs = admit_one(&root, &self.initramfs, false)?;
+            with_opened(&root, &initramfs, |file| {
+                validate_initramfs(file, initramfs.path(), architecture)
+            })?;
+
+            Ok(AdmittedArtifacts {
+                vz_runner,
+                e2fsprogs,
+                git,
+                kernel,
+                initramfs,
+            })
+        }
     }
 
     /// Admits only a macOS runtime's host tools and makes them the ones this
@@ -892,31 +974,6 @@ impl ArtifactLock {
         };
         crate::host::use_runtime_tools(&e2fsprogs, &git);
         Ok((e2fsprogs, git))
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn admit_linux_executables(
-        &self,
-        root: &PrivateRoot,
-        architecture: ArtifactArchitecture,
-    ) -> Result<(AdmittedArtifact, Option<AdmittedArtifact>), ArtifactError> {
-        let cloud_hypervisor = admit_one(root, &self.cloud_hypervisor.artifact, true)?;
-        with_opened(root, &cloud_hypervisor, |file| {
-            validate_elf(file, cloud_hypervisor.path(), architecture)
-        })?;
-        verify_cloud_hypervisor_version(cloud_hypervisor.path()).await?;
-
-        let virtiofsd = if let Some(spec) = &self.virtiofsd {
-            let artifact = admit_one(root, &spec.artifact, true)?;
-            with_opened(root, &artifact, |file| {
-                validate_elf(file, artifact.path(), architecture)
-            })?;
-            verify_virtiofsd_version(artifact.path()).await?;
-            Some(artifact)
-        } else {
-            None
-        };
-        Ok((cloud_hypervisor, virtiofsd))
     }
 }
 
@@ -1039,6 +1096,8 @@ fn admit_one(
     spec: &ArtifactSpec,
     executable: bool,
 ) -> Result<AdmittedArtifact, ArtifactError> {
+    use std::os::unix::fs::MetadataExt as _;
+
     let opened = root
         .open_regular(
             &spec.path,
@@ -1052,11 +1111,19 @@ fn admit_one(
     if sha256_file(opened.file(), &path)? != spec.sha256 {
         return Err(ArtifactError::DigestMismatch(path));
     }
+    let metadata = opened.file().metadata().map_err(|source| {
+        ArtifactError::ConfinedPath(PathError::Io {
+            path: path.clone(),
+            source,
+        })
+    })?;
     Ok(AdmittedArtifact {
         root: root.path().to_owned(),
         relative_path: spec.path.clone(),
         path,
         identity: opened.identity().clone(),
+        ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        mtime: (metadata.mtime(), metadata.mtime_nsec()),
         size: spec.size,
         sha256: spec.sha256.clone(),
         executable,

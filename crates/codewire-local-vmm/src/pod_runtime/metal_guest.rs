@@ -171,6 +171,7 @@ async fn boot_standby_with_runner(
         ..PodPaths::default()
     };
 
+    let t_runner_init = Instant::now();
     let runner = CloudHypervisorRunner::new(RunnerConfig {
         state_root: engine_root.clone(),
         artifact_root: paths.artifact_root.clone(),
@@ -180,6 +181,7 @@ async fn boot_standby_with_runner(
     let (cw_runtime_root, catalog) =
         baked_catalog::resolve_cw_runtime(&engine_root, &paths.cw_runtime_lock)?;
     let runner = runner.with_cw_runtime_root(cw_runtime_root)?;
+    let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
     let state_exists = engine_root
@@ -269,10 +271,11 @@ async fn boot_standby_with_runner(
     }
     let network_worker_ms = t_net.elapsed().as_millis();
     eprintln!(
-        "metal-hosted-timing: phase=standby vcpus={} memory_mib={} disk_gib={} prepare_ms={} start_ms={} network_worker_ms={} standby_total_ms={}",
+        "metal-hosted-timing: phase=standby vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} start_ms={} network_worker_ms={} standby_total_ms={}",
         spec.vcpus,
         spec.memory_mib,
         spec.disk_gib,
+        runner_init_ms,
         prepare_ms,
         start_ms,
         network_worker_ms,
@@ -777,6 +780,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
         ..PodPaths::default()
     };
 
+    let t_runner_init = Instant::now();
     let runner = CloudHypervisorRunner::new(RunnerConfig {
         state_root: engine_root.clone(),
         artifact_root: paths.artifact_root.clone(),
@@ -786,6 +790,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
     let (cw_runtime_root, catalog) =
         baked_catalog::resolve_cw_runtime(&engine_root, &paths.cw_runtime_lock)?;
     let runner = runner.with_cw_runtime_root(cw_runtime_root)?;
+    let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
     let settings = PodSettings {
@@ -856,6 +861,17 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
         }
     };
     let restore_ms = t_restore.elapsed().as_millis();
+    let (admit_ms, vmm_ms, resume_ms, thaw_ms) = running
+        .restore_report()
+        .map(|report| {
+            (
+                report.admit.as_millis(),
+                report.vmm.as_millis(),
+                report.resume.as_millis(),
+                report.thaw.as_millis(),
+            )
+        })
+        .unwrap_or((0, 0, 0, 0));
 
     let t_net = Instant::now();
     if let Err(error) = running
@@ -879,11 +895,16 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
     .await?;
 
     eprintln!(
-        "metal-hosted-timing: phase=golden-restore vm_id={} key={} prepare_ms={} restore_ms={} network_worker_ms={} restore_total_ms={}",
+        "metal-hosted-timing: phase=golden-restore vm_id={} key={} runner_init_ms={} prepare_ms={} admit_ms={} restore_ms={} vmm_ms={} resume_ms={} thaw_ms={} network_worker_ms={} restore_total_ms={}",
         spec.vm_id,
         &manifest.key[..12.min(manifest.key.len())],
+        runner_init_ms,
         prepare_ms,
+        admit_ms,
         restore_ms,
+        vmm_ms,
+        resume_ms,
+        thaw_ms,
         network_worker_ms,
         t_boot.elapsed().as_millis(),
     );

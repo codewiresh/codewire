@@ -219,7 +219,7 @@ mod tests {
                 "daemon_started_ms",
             ]
         );
-        assert!(matches!(fields[2].1, LogField::Count(50)));
+        assert!(matches!(fields[2].1, LogField::Count(10)));
         // Every stage has its own field, and none is a guest-supplied name.
         let mut all: Vec<_> = (1..=19)
             .filter_map(|value| GuestBootStage::try_from(value).ok())

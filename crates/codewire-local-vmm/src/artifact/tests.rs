@@ -875,3 +875,36 @@ fn lock_accepts_optional_igvm_and_rejects_explicit_null() {
         .insert("igvm".to_owned(), serde_json::Value::Null);
     assert!(serde_json::from_value::<ArtifactLock>(null_igvm).is_err());
 }
+
+#[test]
+fn revalidate_fast_path_accepts_unchanged_and_rejects_inplace_modification() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root_path = dir.path().join("artifacts");
+    std::fs::create_dir(&root_path).unwrap();
+    std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = PrivateRoot::open(&root_path).unwrap();
+
+    let original = b"codewire-artifact-payload-v1";
+    let artifact = AdmittedArtifact::admit_test_file(&root, "kernel", original);
+
+    // Unchanged file succeeds via metadata fast path.
+    artifact.revalidate().unwrap();
+
+    // Same-inode, same-size in-place byte modification updates ctime, forcing
+    // a SHA-256 check and rejecting the tampered artifact.
+    let path = root_path.join("kernel");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all(b"CODEWIRE-ARTIFACT-PAYLOAD-V2").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    assert!(matches!(
+        artifact.revalidate(),
+        Err(ArtifactError::IdentityChanged(_))
+    ));
+}

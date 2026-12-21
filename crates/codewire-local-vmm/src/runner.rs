@@ -192,7 +192,7 @@ const GUEST_POWEROFF_TIMEOUT: Duration = Duration::from_secs(30);
 const GUEST_POWEROFF_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNAL_STOP_TIMEOUT: Duration = Duration::from_secs(2);
-pub(crate) const NETWORK_WORKER_RETRY_DELAY: Duration = Duration::from_millis(50);
+pub(crate) const NETWORK_WORKER_RETRY_DELAY: Duration = Duration::from_millis(10);
 const NETWORK_WORKER_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const EGRESS_BROKER_READY_TIMEOUT: Duration =
     EGRESS_BROKER_CONFINEMENT_ADMISSION_TIMEOUT.saturating_add(Duration::from_secs(5));
@@ -4407,7 +4407,7 @@ async fn wait_for_vsock_endpoint(
         if tokio::time::Instant::now() >= deadline {
             return Err(RunnerError::StartTimeout);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -4445,7 +4445,7 @@ async fn wait_for_endpoints_with_timeout(
         if tokio::time::Instant::now() >= deadline {
             return Err(RunnerError::StartTimeout);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
