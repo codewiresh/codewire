@@ -77,6 +77,20 @@ pub(super) fn resolve_cw_runtime(
     engine_root: &Path,
     lock_path: &Path,
 ) -> Result<(PathBuf, String), PodRuntimeError> {
+    let (dir, admitted) = resolve_cw_runtime_admitted(engine_root, lock_path, None)?;
+    Ok((dir, admitted.generation))
+}
+
+/// Resolve and admit the `cw-runtime` catalog, returning both its store root
+/// and the admitted disk. When `pre_admitted` matches the baked catalog
+/// generation, uses `store.revalidate_attachment(pre_admitted)` (`FileIdentity`
+/// and `(ctime, mtime)` with full SHA-256 fallback) instead of re-hashing the
+/// ~60 MiB `runtime.raw` image on every supervisor launch (#8109).
+pub(super) fn resolve_cw_runtime_admitted(
+    engine_root: &Path,
+    lock_path: &Path,
+    pre_admitted: Option<&crate::cw_runtime::AdmittedCwRuntimeDisk>,
+) -> Result<(PathBuf, crate::cw_runtime::AdmittedCwRuntimeDisk), PodRuntimeError> {
     if let Some(runtime_dir) = lock_path.parent() {
         let baked_path = runtime_dir.join("cw-runtimes").join(BAKED_MANIFEST_NAME);
         match fs::symlink_metadata(&baked_path) {
@@ -91,7 +105,12 @@ pub(super) fn resolve_cw_runtime(
                 }
                 let runtime_root = PrivateRoot::open(runtime_dir)?;
                 let store = CwRuntimeStore::open_existing(&runtime_root)?;
-                let admitted = store.open_catalog(&baked.generation)?;
+                let admitted = match pre_admitted {
+                    Some(disk) if disk.generation == baked.generation => {
+                        store.revalidate_attachment(disk)?
+                    }
+                    _ => store.open_catalog(&baked.generation)?,
+                };
                 let active = admitted
                     .manifest
                     .catalog
@@ -100,7 +119,7 @@ pub(super) fn resolve_cw_runtime(
                 if active.image_index_sha256 != lock.image_index_sha256 {
                     return Err(CwRuntimeError::InvalidManifest.into());
                 }
-                return Ok((runtime_dir.to_owned(), admitted.generation));
+                return Ok((runtime_dir.to_owned(), admitted));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -108,10 +127,8 @@ pub(super) fn resolve_cw_runtime(
     }
     let store = CwRuntimeStore::create(&PrivateRoot::open(engine_root)?)?;
     let asset = store.admit_source(lock_path)?;
-    let generation = store
-        .prepare_catalog(&asset.provenance, &BTreeMap::new())?
-        .generation;
-    Ok((engine_root.to_owned(), generation))
+    let admitted = store.prepare_catalog(&asset.provenance, &BTreeMap::new())?;
+    Ok((engine_root.to_owned(), admitted))
 }
 
 fn read_asset_lock(path: &Path) -> Result<CwRuntimeAssetLock, PodRuntimeError> {

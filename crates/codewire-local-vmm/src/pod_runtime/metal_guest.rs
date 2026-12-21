@@ -96,8 +96,6 @@ pub async fn pre_admit_metal_hosted_runtime(
 
     let artifact_lock = crate::artifact::ArtifactLock::read(&artifact_lock_path)
         .map_err(crate::RunnerError::from)?;
-    let (cw_runtime_root, catalog) =
-        baked_catalog::resolve_cw_runtime(runtime_root, &cw_runtime_lock)?;
 
     let artifacts_fut = async {
         artifact_lock
@@ -105,20 +103,15 @@ pub async fn pre_admit_metal_hosted_runtime(
             .await
             .map_err(|e| PodRuntimeError::from(crate::RunnerError::from(e)))
     };
-    let cw_root_for_task = cw_runtime_root.clone();
-    let catalog_for_task = catalog.clone();
+    let runtime_root_for_task = runtime_root.to_path_buf();
     let cw_runtime_fut = async move {
-        tokio::task::spawn_blocking(
-            move || -> Result<crate::cw_runtime::AdmittedCwRuntimeDisk, PodRuntimeError> {
-                let root = crate::host::path::PrivateRoot::open(&cw_root_for_task)
-                    .map_err(crate::RunnerError::from)?;
-                let store = crate::cw_runtime::CwRuntimeStore::open_existing(&root)
-                    .map_err(crate::RunnerError::from)?;
-                store
-                    .open_catalog(&catalog_for_task)
-                    .map_err(|e| PodRuntimeError::from(crate::RunnerError::from(e)))
-            },
-        )
+        tokio::task::spawn_blocking(move || {
+            baked_catalog::resolve_cw_runtime_admitted(
+                &runtime_root_for_task,
+                &cw_runtime_lock,
+                None,
+            )
+        })
         .await
         .map_err(|err| {
             PodRuntimeError::from(std::io::Error::other(format!(
@@ -127,7 +120,8 @@ pub async fn pre_admit_metal_hosted_runtime(
         })?
     };
 
-    let (artifacts, cw_runtime_disk) = tokio::try_join!(artifacts_fut, cw_runtime_fut)?;
+    let (artifacts, (cw_runtime_root, cw_runtime_disk)) =
+        tokio::try_join!(artifacts_fut, cw_runtime_fut)?;
     let cw_runtime_timestamps = cw_runtime_disk.admitted_timestamps.ok_or_else(|| {
         PodRuntimeError::from(std::io::Error::other(
             "pre-admitted cw-runtime disk missing verified timestamps",
@@ -243,8 +237,17 @@ async fn init_metal_hosted_runner(
     paths: &PodPaths,
     pre_admitted: Option<&PreAdmittedMetalRuntime>,
 ) -> Result<(CloudHypervisorRunner, String), PodRuntimeError> {
-    let (cw_runtime_root, catalog) =
-        baked_catalog::resolve_cw_runtime(engine_root, &paths.cw_runtime_lock)?;
+    let pre_cw_disk = pre_admitted.map(|pre| {
+        let mut disk = pre.cw_runtime_disk.clone();
+        disk.admitted_timestamps = Some(pre.cw_runtime_timestamps);
+        disk
+    });
+    let (cw_runtime_root, admitted_cw_runtime) = baked_catalog::resolve_cw_runtime_admitted(
+        engine_root,
+        &paths.cw_runtime_lock,
+        pre_cw_disk.as_ref(),
+    )?;
+    let catalog = admitted_cw_runtime.generation.clone();
     if let Some(pre) = pre_admitted {
         let artifact_lock = crate::artifact::ArtifactLock::read(&paths.artifact_lock)
             .map_err(crate::RunnerError::from)?;
@@ -257,51 +260,23 @@ async fn init_metal_hosted_runner(
             pre.artifacts
                 .revalidate()
                 .map_err(crate::RunnerError::from)?;
-            let mut cw_disk = pre.cw_runtime_disk.clone();
-            cw_disk.admitted_timestamps = Some(pre.cw_runtime_timestamps);
             let runner = CloudHypervisorRunner::from_admitted(
                 engine_root.to_path_buf(),
                 pre.artifacts.clone(),
             )?
             .with_cw_runtime_root(cw_runtime_root)?
-            .with_admitted_cw_runtime_disk(cw_disk);
+            .with_admitted_cw_runtime_disk(admitted_cw_runtime);
             return Ok((runner, catalog));
         }
     }
-    let runner_fut = async {
-        CloudHypervisorRunner::new(RunnerConfig {
-            state_root: engine_root.to_path_buf(),
-            artifact_root: paths.artifact_root.clone(),
-            artifact_lock: paths.artifact_lock.clone(),
-        })
-        .await
-        .map_err(PodRuntimeError::from)
-    };
-    let cw_root_for_task = cw_runtime_root.clone();
-    let catalog_for_task = catalog.clone();
-    let cw_runtime_fut = async move {
-        tokio::task::spawn_blocking(
-            move || -> Result<crate::cw_runtime::AdmittedCwRuntimeDisk, PodRuntimeError> {
-                let root = crate::host::path::PrivateRoot::open(&cw_root_for_task)
-                    .map_err(crate::RunnerError::from)?;
-                let store = crate::cw_runtime::CwRuntimeStore::open_existing(&root)
-                    .map_err(crate::RunnerError::from)?;
-                store
-                    .open_catalog(&catalog_for_task)
-                    .map_err(|e| PodRuntimeError::from(crate::RunnerError::from(e)))
-            },
-        )
-        .await
-        .map_err(|err| {
-            PodRuntimeError::from(std::io::Error::other(format!(
-                "cw-runtime admission task failed: {err}"
-            )))
-        })?
-    };
-    let (runner, admitted_cw_runtime) = tokio::try_join!(runner_fut, cw_runtime_fut)?;
-    let runner = runner
-        .with_cw_runtime_root(cw_runtime_root)?
-        .with_admitted_cw_runtime_disk(admitted_cw_runtime);
+    let runner = CloudHypervisorRunner::new(RunnerConfig {
+        state_root: engine_root.to_path_buf(),
+        artifact_root: paths.artifact_root.clone(),
+        artifact_lock: paths.artifact_lock.clone(),
+    })
+    .await?
+    .with_cw_runtime_root(cw_runtime_root)?
+    .with_admitted_cw_runtime_disk(admitted_cw_runtime);
     Ok((runner, catalog))
 }
 
