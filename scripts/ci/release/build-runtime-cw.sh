@@ -5,7 +5,8 @@ usage() {
   cat <<'EOF'
 usage: build-runtime-cw.sh --target TARGET --version VERSION --rust-std FILE --rust-std FILE
                            --protoc-zip FILE --zig FILE --output DIR [--jobs N]
-                           [--cargo-cache DIR] [--zigbuild-tools DIR] [--sccache FILE]
+                           [--cargo-cache DIR] [--zigbuild-tools DIR]
+                           [--sccache FILE] [--sccache-dir DIR]
                            [--job-container CONTAINER]
 
 Builds a sealed cw runtime, DIR/cw-runtime.lock.json and DIR/runtime.pack, for
@@ -41,7 +42,7 @@ die() {
 }
 
 target="" version="" protoc_zip="" zig="" output="" jobs=4 job_container=""
-cargo_cache="" zigbuild_tools="" sccache_tarball=""
+cargo_cache="" zigbuild_tools="" sccache_tarball="" sccache_dir=""
 rust_std=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -55,6 +56,7 @@ while [ $# -gt 0 ]; do
     --cargo-cache) cargo_cache="${2:-}"; shift 2 ;;
     --zigbuild-tools) zigbuild_tools="${2:-}"; shift 2 ;;
     --sccache) sccache_tarball="${2:-}"; shift 2 ;;
+    --sccache-dir) sccache_dir="${2:-}"; shift 2 ;;
     --job-container) job_container="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1" ;;
@@ -90,6 +92,9 @@ if [ -n "$zigbuild_tools" ]; then
 fi
 if [ -n "$sccache_tarball" ]; then
   absolute_file sccache "$sccache_tarball"
+fi
+if [ -n "$sccache_dir" ]; then
+  absolute_dir sccache-dir "$sccache_dir"
 fi
 [ ! -e "$output" ] || die "output already exists"
 parent="$(dirname "$output")"
@@ -223,6 +228,7 @@ if [ -n "$cargo_cache" ]; then
   seed_cargo_home_cache "$cargo_cache" "$scratch/cargo-home"
 fi
 sccache_r2_active=0
+sccache_local_active=0
 if [ -n "$sccache_tarball" ] && [ "${CODEWIRE_SCCACHE_MODE:-disabled}" = r2 ]; then
   if [ -n "${SCCACHE_BUCKET:-}" ] && [[ "${SCCACHE_ENDPOINT:-}" == https://* ]] \
       && [ -n "${CODEWIRE_SCCACHE_PREFIX:-}" ] \
@@ -234,6 +240,12 @@ if [ -n "$sccache_tarball" ] && [ "${CODEWIRE_SCCACHE_MODE:-disabled}" = r2 ]; t
     sccache_r2_active=1
   else
     echo "build-runtime-cw: warning: R2 sccache inputs incomplete; compiling without sccache" >&2
+  fi
+elif [ -n "$sccache_tarball" ] && [ "${CODEWIRE_SCCACHE_MODE:-disabled}" = local ]; then
+  if [ -n "$sccache_dir" ] && [ -w "$sccache_dir" ]; then
+    sccache_local_active=1
+  else
+    echo "build-runtime-cw: warning: local sccache directory missing or not writable; compiling without sccache" >&2
   fi
 fi
 
@@ -253,7 +265,7 @@ rmdir /tmp/rust-std-extract
 mkdir /opt/protoc /opt/zig
 unzip -q "$PROTOC_ZIP" -d /opt/protoc
 tar -xJf "$ZIG" -C /opt/zig --strip-components=1
-if [ "${SCCACHE_R2_ACTIVE:-0}" = 1 ]; then
+if [ "${SCCACHE_R2_ACTIVE:-0}" = 1 ] || [ "${SCCACHE_LOCAL_ACTIVE:-0}" = 1 ]; then
   mkdir -p /tmp/sccache-extract
   tar -xzf "$SCCACHE_TARBALL" -C /tmp/sccache-extract
   install -m 0755 "/tmp/sccache-extract/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl/sccache" /usr/local/bin/sccache
@@ -327,6 +339,28 @@ if [ \"\${SCCACHE_R2_ACTIVE:-0}\" = 1 ]; then
     echo \"build-runtime-cw: warning: sccache did not start with R2; compiling without it\" >&2
     /usr/local/bin/sccache --stop-server >/dev/null 2>&1 || true
   fi
+elif [ \"\${SCCACHE_LOCAL_ACTIVE:-0}\" = 1 ]; then
+  # Strictly local disk-only sccache: never allow ambient S3/R2 cache
+  # variables to reach a remote cache (#7909).
+  unset SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_USE_SSL
+  unset SCCACHE_S3_KEY_PREFIX SCCACHE_MULTILEVEL_CHAIN SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY
+  unset AWS_SHARED_CREDENTIALS_FILE AWS_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+  export AWS_EC2_METADATA_DISABLED=true
+  printf \"server_startup_timeout_ms = 60000\n\" > /tmp/codewire-sccache.conf
+  export SCCACHE_CONF=/tmp/codewire-sccache.conf
+  export SCCACHE_DIR=\"\$SCCACHE_LOCAL_DIR\"
+  export SCCACHE_CACHE_SIZE=\"\${SCCACHE_CACHE_SIZE:-20G}\"
+  export SCCACHE_SERVER_UDS=/tmp/codewire-sccache.sock
+  export SCCACHE_BASEDIRS=\"\$REPO\"
+  export SCCACHE_DIRECT=false
+  export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+  if /usr/local/bin/sccache --zero-stats >/dev/null; then
+    sccache_started=1
+    export RUSTC_WRAPPER=/usr/local/bin/sccache
+  else
+    echo \"build-runtime-cw: warning: sccache did not start with local disk cache; compiling without it\" >&2
+    /usr/local/bin/sccache --stop-server >/dev/null 2>&1 || true
+  fi
 fi
 rc=0
 python3 \"\$REPO/scripts/dev/build-native-managed-agent.py\" --target \"\$TARGET\" --version \"\$VERSION\" \
@@ -344,7 +378,9 @@ exit \"\$rc\"
 ro_mounts=("$repo" "$git_common" "${rust_std[@]}" "$protoc_zip" "$zig")
 [ -z "$zigbuild_tools" ] || ro_mounts+=("$zigbuild_tools")
 [ -z "$sccache_tarball" ] || ro_mounts+=("$sccache_tarball")
-runtime_container_mounts "$job_container" "${ro_mounts[@]}" -- "$parent" ||
+rw_mounts=("$parent")
+[ "$sccache_local_active" -ne 1 ] || rw_mounts+=("$sccache_dir")
+runtime_container_mounts "$job_container" "${ro_mounts[@]}" -- "${rw_mounts[@]}" ||
   die "the build's paths cannot be mounted"
 # shellcheck source=scripts/dev/cpu-slice.sh
 . "$repo/scripts/dev/cpu-slice.sh"
@@ -359,6 +395,14 @@ if [ "$sccache_r2_active" -eq 1 ]; then
     -e SCCACHE_BUCKET
     -e SCCACHE_ENDPOINT
     -e CODEWIRE_SCCACHE_PREFIX
+  )
+elif [ "$sccache_local_active" -eq 1 ]; then
+  sccache_docker_env=(
+    -e SCCACHE_LOCAL_ACTIVE=1
+    -e SCCACHE_TARBALL="$sccache_tarball"
+    -e SCCACHE_VERSION="$sccache_version"
+    -e SCCACHE_LOCAL_DIR="$sccache_dir"
+    -e SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-20G}"
   )
 fi
 # The job's bounded cargo network settings (cli-release.yaml), when set,

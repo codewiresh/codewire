@@ -670,19 +670,23 @@ LEGS=(
 )
 
 # resolve_archive_scope: populate ARCHIVE_PACKAGE_ARGS and ARCHIVE_SCOPE_LABEL
-# for leg_archive. On narrow pull requests (complete v3 selection without
-# |rust_workspace| or |contracts_proto|), build only the selected root-workspace
-# crates plus every default-feature consumer crate read from archive.tar.zst by
-# selected database/service jobs. Push runs (main and merge queue), dispatches,
-# local runs, rust_workspace/contracts_proto PRs, and empty selections fail
-# closed to --workspace (infra#1534).
+# for leg_archive. On narrow pull requests and merge-queue batches
+# (refs/heads/mq/*) with a complete v3 selection without |rust_workspace| or
+# |contracts_proto|, build only the selected root-workspace crates plus every
+# default-feature consumer crate read from archive.tar.zst by selected
+# database/service jobs. Main pushes, other branch pushes, dispatches, local
+# runs, rust_workspace/contracts_proto runs, and empty selections fail closed
+# to --workspace (infra#1534, #7909).
 resolve_archive_scope() {
   local selection="${VERIFICATION_SELECTION:-}" manifest dir token package
   local -A seen=()
   local -a packages=()
   ARCHIVE_PACKAGE_ARGS=(--workspace)
   ARCHIVE_SCOPE_LABEL='workspace'
-  [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || return 0
+  case "${GITHUB_EVENT_NAME:-}|${GITHUB_REF:-}" in
+    pull_request\|*|'push|refs/heads/mq/'*) ;;
+    *) return 0 ;;
+  esac
   [[ "$selection" == '|valid:v3|'*'|complete|' ]] || return 0
   [[ "$selection" != *'|rust_workspace|'* ]] || return 0
   [[ "$selection" != *'|contracts_proto|'* ]] || return 0

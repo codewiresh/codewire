@@ -332,6 +332,16 @@ jobs:
           work="$GITHUB_WORKSPACE/.local-runtime"
           mkdir -m 0700 "$work" "$work/tmp"
           status=0
+          # Reuse the trusted warm VM's local disk sccache when mounted
+          # (zero credentials, strictly disk-only; #7909).
+          if [ -n "${CODEWIRE_CI_WARM_SEATS:-}" ] && [ -d "$CODEWIRE_CI_WARM_SEATS" ] \
+              && [ ! -L "$CODEWIRE_CI_WARM_SEATS" ] && [ -w "$CODEWIRE_CI_WARM_SEATS" ]; then
+            local_sccache_dir="$CODEWIRE_CI_WARM_SEATS/cw-runtime-sccache"
+            mkdir -p "$local_sccache_dir"
+            chmod 0700 "$local_sccache_dir"
+            export CODEWIRE_SCCACHE_MODE=local
+            export CODEWIRE_SCCACHE_LOCAL_DIR="$local_sccache_dir"
+          fi
           # A push or the schedule builds no slow part. A dispatch verifies a
           # release candidate, whose receipt needs the Mac to walk a VM, so it
           # builds a missing arm64 kernel, and only that (#5253).

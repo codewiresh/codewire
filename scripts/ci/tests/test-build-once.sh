@@ -181,39 +181,49 @@ while read -r name; do
     fail "the $name leg does not build in targets/$name"
 done < <(VERIFICATION_SELECTION="${all}rust|transport|" BUILD_ONCE_LOCAL_VMM=true "$SCRIPT" legs)
 
-# PR archive scoping: narrow pull requests build only the selected crates plus
-# every default-feature consumer crate read from archive.tar.zst; push runs,
+# PR and merge-queue archive scoping: narrow pull requests and refs/heads/mq/*
+# batches build only the selected crates plus every default-feature consumer
+# crate read from archive.tar.zst; main pushes, other branch pushes,
 # rust_workspace, contracts_proto, desktop-only and incomplete selections fail
-# closed to --workspace (infra#1534).
+# closed to --workspace (infra#1534, #7909).
 archive_scope_case() {
-  local name="$1" event="$2" selection="$3" expected="$4" actual
-  actual="$(cd "$ROOT" && GITHUB_EVENT_NAME="$event" VERIFICATION_SELECTION="$selection" \
+  local name="$1" event="$2" ref="$3" selection="$4" expected="$5" actual
+  actual="$(cd "$ROOT" && GITHUB_EVENT_NAME="$event" GITHUB_REF="$ref" VERIFICATION_SELECTION="$selection" \
     "$SCRIPT" archive-scope | tr '\n' ' ')"
   actual="${actual% }"
   [ "$actual" = "$expected" ] || fail "archive-scope $name: got '$actual', expected '$expected'"
 }
-archive_scope_case pr-narrow pull_request \
+archive_scope_case pr-narrow pull_request refs/pull/1/head \
   '|valid:v3|rust|rust_pkg_codewire_cli|rust_pkg_codewire_cli_bin|rust_pkg_codewire_desktop|complete|' \
   '-p codewire-cli -p codewire-cli-bin'
-archive_scope_case pr-database pull_request \
+archive_scope_case pr-database pull_request refs/pull/1/head \
   '|valid:v3|rust|rust_pkg_codewire_billing|database|complete|' \
   '-p codewire-billing -p codewire-credential-service -p codewire-mesh -p codewire-orchestration -p codewire-orchestration-core -p codewire-orchestration-worker -p codewire-platform-credentials -p codewire-server-core'
-archive_scope_case pr-services pull_request \
+archive_scope_case pr-services pull_request refs/pull/1/head \
   '|valid:v3|rust|rust_pkg_codewire_idp|service_idp|service_nats|service_orchestration|complete|' \
   '-p codewire-cli-bin -p codewire-coordinator -p codewire-idp -p codewire-mesh -p codewire-orchestration -p codewire-server-core'
-archive_scope_case pr-workspace pull_request \
+archive_scope_case pr-workspace pull_request refs/pull/1/head \
   '|valid:v3|rust|rust_workspace|rust_pkg_codewire_cli|complete|' \
   '--workspace'
-archive_scope_case pr-contracts-proto pull_request \
+archive_scope_case pr-contracts-proto pull_request refs/pull/1/head \
   '|valid:v3|contracts|contracts_proto|rust|rust_pkg_codewire_proto|complete|' \
   '--workspace'
-archive_scope_case push-narrow push \
+archive_scope_case mq-narrow push refs/heads/mq/123456 \
+  '|valid:v3|rust|rust_pkg_codewire_cli|rust_pkg_codewire_cli_bin|complete|' \
+  '-p codewire-cli -p codewire-cli-bin'
+archive_scope_case mq-workspace push refs/heads/mq/123456 \
+  '|valid:v3|rust|rust_workspace|rust_pkg_codewire_cli|complete|' \
+  '--workspace'
+archive_scope_case push-main-narrow push refs/heads/main \
   '|valid:v3|rust|rust_pkg_codewire_cli|complete|' \
   '--workspace'
-archive_scope_case pr-desktop-only pull_request \
+archive_scope_case push-other-narrow push refs/heads/feature \
+  '|valid:v3|rust|rust_pkg_codewire_cli|complete|' \
+  '--workspace'
+archive_scope_case pr-desktop-only pull_request refs/pull/1/head \
   '|valid:v3|rust|rust_pkg_codewire_desktop|complete|' \
   '--workspace'
-archive_scope_case pr-incomplete pull_request \
+archive_scope_case pr-incomplete pull_request refs/pull/1/head \
   '|rust|rust_pkg_codewire_cli|' \
   '--workspace'
 

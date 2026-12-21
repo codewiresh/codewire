@@ -488,6 +488,18 @@ cw_runtime() {
   local -a sccache_args=()
   if [ -f "$work/sccache.tar.gz" ]; then
     sccache_args=(--sccache "$work/sccache.tar.gz")
+    if [ "${CODEWIRE_SCCACHE_MODE:-disabled}" = local ] \
+        && [ -n "${CODEWIRE_SCCACHE_LOCAL_DIR:-}" ] \
+        && [ -d "$CODEWIRE_SCCACHE_LOCAL_DIR" ] \
+        && [ ! -L "$CODEWIRE_SCCACHE_LOCAL_DIR" ] \
+        && [ -w "$CODEWIRE_SCCACHE_LOCAL_DIR" ]; then
+      # Separate per-target cache directory so parallel x86_64 and aarch64
+      # cw-runtime containers never contend on the same disk cache (#7909).
+      local target_sccache_dir="$CODEWIRE_SCCACHE_LOCAL_DIR/$target"
+      mkdir -p "$target_sccache_dir"
+      chmod 0700 "$target_sccache_dir"
+      sccache_args+=(--sccache-dir "$target_sccache_dir")
+    fi
   fi
   "$release_dir/build-runtime-cw.sh" --target "$target" --version "$version" "${rust_std[@]}" \
     --protoc-zip "$work/protoc.zip" --zig "$work/zig.tar.xz" \
@@ -584,8 +596,11 @@ linux() {
   done
   fetch "$(pin guest_root_builder protoc url)" "$(pin guest_root_builder protoc sha256)" "$work/protoc.zip"
   fetch "$(pin cw_runtime_builder zig url)" "$(pin cw_runtime_builder zig sha256)" "$work/zig.tar.xz"
-  if [ "${CODEWIRE_SCCACHE_MODE:-disabled}" = r2 ] && [ -n "${CODEWIRE_SCCACHE_CREDENTIALS_FILE:-}" ] \
-      && [ -f "$CODEWIRE_SCCACHE_CREDENTIALS_FILE" ] && [ -s "$CODEWIRE_SCCACHE_CREDENTIALS_FILE" ]; then
+  if { [ "${CODEWIRE_SCCACHE_MODE:-disabled}" = r2 ] && [ -n "${CODEWIRE_SCCACHE_CREDENTIALS_FILE:-}" ] \
+        && [ -f "$CODEWIRE_SCCACHE_CREDENTIALS_FILE" ] && [ -s "$CODEWIRE_SCCACHE_CREDENTIALS_FILE" ]; } \
+      || { [ "${CODEWIRE_SCCACHE_MODE:-disabled}" = local ] && [ -n "${CODEWIRE_SCCACHE_LOCAL_DIR:-}" ] \
+        && [ -d "$CODEWIRE_SCCACHE_LOCAL_DIR" ] && [ ! -L "$CODEWIRE_SCCACHE_LOCAL_DIR" ] \
+        && [ -w "$CODEWIRE_SCCACHE_LOCAL_DIR" ]; }; then
     fetch "$(pin cw_runtime_builder sccache url)" "$(pin cw_runtime_builder sccache sha256)" "$work/sccache.tar.gz"
   fi
   if [[ " ${linux_parts_missing[*]} " == *" cloud-hypervisor-x86_64 "* ]]; then
