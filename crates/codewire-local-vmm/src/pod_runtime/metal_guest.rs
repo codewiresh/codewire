@@ -432,7 +432,10 @@ pub fn seed_empty_state_disk_from_template(
     disk_gib: u32,
 ) -> Result<Option<(PathBuf, &'static str)>, PodRuntimeError> {
     let disk_gib = disk_gib.max(2);
-    let disk_bytes = u64::from(disk_gib) * 1024 * 1024 * 1024;
+    // Match `PodSettings::unified_disk_bytes()` (`state_disk_bytes + DEFAULT_ROOT_DISK_BYTES`),
+    // which `boot_request` expects for `HostedVolumeLayout::Unified`.
+    let disk_bytes =
+        u64::from(disk_gib) * 1024 * 1024 * 1024 + super::settings::DEFAULT_ROOT_DISK_BYTES;
     let vm_dir = engine_root.join("vms").join(POD_VM_ID.to_string());
     let disks_dir = vm_dir.join("disks");
     let dst = disks_dir.join("state.raw");
@@ -441,7 +444,7 @@ pub fn seed_empty_state_disk_from_template(
     }
 
     ensure_private_dir(template_root)?;
-    let template_engine = ensure_private_dir(&template_root.join(format!("state-{disk_gib}g")))?;
+    let template_engine = ensure_private_dir(&template_root.join(format!("unified-{disk_gib}g")))?;
     let template_path = {
         let _guard = TEMPLATE_FORMAT_LOCK
             .lock()
@@ -1008,7 +1011,7 @@ mod tests {
         assert!(matches!(mode_a, "reflink" | "copy"));
         assert_eq!(
             std::fs::metadata(&disk_a).expect("meta a").len(),
-            2 * 1024 * 1024 * 1024
+            2 * 1024 * 1024 * 1024 + super::super::settings::DEFAULT_ROOT_DISK_BYTES
         );
 
         // Second call on same engine root must preserve existing disk.

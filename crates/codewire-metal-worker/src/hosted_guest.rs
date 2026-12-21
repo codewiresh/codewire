@@ -1267,14 +1267,34 @@ impl HostedGuestVmmBackend {
 
     fn take_warm_standby(&self, shape: WarmPoolShape) -> Option<StandbySupervisor> {
         let pool = self.warm_pool.as_ref()?;
-        let popped = {
-            let mut guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.get_mut(&shape).and_then(VecDeque::pop_front)
-        };
-        if popped.is_some() {
+        let mut popped_any = false;
+        let mut live = None;
+        loop {
+            let next = {
+                let mut guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.get_mut(&shape).and_then(VecDeque::pop_front)
+            };
+            let Some(mut standby) = next else {
+                break;
+            };
+            popped_any = true;
+            if let Ok(Some(status)) = standby.child.try_wait() {
+                tracing::info!(
+                    ?shape,
+                    ?status,
+                    engine_root = %standby.engine_root.display(),
+                    "discarded exited warm-pool standby VM before claim"
+                );
+                let _ = fs::remove_dir_all(&standby.engine_root);
+                continue;
+            }
+            live = Some(standby);
+            break;
+        }
+        if popped_any {
             pool.refill_notify.notify_one();
         }
-        popped
+        live
     }
 
     async fn activate_standby(
