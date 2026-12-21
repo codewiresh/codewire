@@ -1257,3 +1257,88 @@ async fn metal_driver_and_routing_attest_scoped_daemon_and_egress_tokens() {
         "stopped metal-v2 VM must not be reported as a live member"
     );
 }
+
+#[test]
+fn record_to_member_facts_creating_oci_pull_passes_egress_image_pull_admission() {
+    let rec = VmRecord {
+        vm_id: "sandbox-env-oci-pull-1".to_owned(),
+        environment_id: "env-oci-pull-1".to_owned(),
+        organization_id: "org-oci-pull-1".to_owned(),
+        claim_uid: "11111111-2222-3333-4444-555555555555".to_owned(),
+        operation_generation: 1,
+        node_name: "node-oci-0".to_owned(),
+        phase: VmPhase::Creating,
+        resources: VmResources {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+        },
+        burst_vcpus: None,
+        uid: 200_000,
+        gid: 200_000,
+        cgroup_path: "/sys/fs/cgroup/cw/sandbox-env-oci-pull-1".to_owned(),
+        netns_name: "cw-vm-0".to_owned(),
+        guest_ip: "100.64.0.2".to_owned(),
+        virtual_ip: std::net::Ipv4Addr::new(10, 92, 4, 22),
+        worker_ip: Some(std::net::Ipv4Addr::new(10, 92, 4, 227)),
+        tenant_vni: 1001,
+        migration_epoch: 1,
+        daemon_addr: "10.92.4.22:7777".to_owned(),
+        ssh_addr: "10.92.4.22:2222".to_owned(),
+        shared_memory_disabled: true,
+        pagemap_verified: true,
+        image_digest: None,
+        image_ref: Some("ubuntu:24.04".to_owned()),
+        created_at: chrono::Utc::now(),
+        stopped_at: None,
+    };
+
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let facts = MetalDriver::record_to_member_facts(&placement, &rec);
+    assert_eq!(facts.phase.as_deref(), Some("Pending"));
+    assert_eq!(
+        facts
+            .labels
+            .get(crate::sandbox::LABEL_ORG_ID)
+            .map(String::as_str),
+        Some(rec.organization_id.as_str())
+    );
+    assert_eq!(
+        facts
+            .labels
+            .get(crate::sandbox::LABEL_ENV_ID)
+            .map(String::as_str),
+        Some(rec.environment_id.as_str())
+    );
+
+    let identity = crate::egress::admission::Reviewed {
+        namespace: RUNTIME_PROFILE_METAL_V2,
+        pod_name: &rec.vm_id,
+        pod_uid: &rec.claim_uid,
+    };
+    let peer: std::net::IpAddr = rec.virtual_ip.into();
+
+    crate::egress::admission::admit_guest_for_stream(
+        identity,
+        &facts,
+        &rec.node_name,
+        peer,
+        "dev-sandboxes",
+        true,
+    )
+    .expect("Creating metal-v2 VM with image_ref must pass image_pull stream admission");
+    crate::egress::admission::admit_image_pull(&facts)
+        .expect("Creating metal-v2 VM with image_ref must pass admit_image_pull");
+
+    assert_eq!(
+        crate::egress::admission::admit_guest_for_stream(
+            identity,
+            &facts,
+            &rec.node_name,
+            peer,
+            "dev-sandboxes",
+            false,
+        ),
+        Err(crate::egress::admission::GuestRefusal::NotARunningWorkspace)
+    );
+}

@@ -418,17 +418,20 @@ impl MetalDriver {
             crate::sandbox::RUNTIME_PROFILE_LABEL.to_owned(),
             RUNTIME_PROFILE_METAL_V2.to_owned(),
         );
-        labels.insert("codewire.sh/type".to_owned(), "workspace".to_owned());
+        labels.insert(
+            crate::sandbox::LABEL_TYPE.to_owned(),
+            "workspace".to_owned(),
+        );
         labels.insert(
             crate::egress::admission::EGRESS_MODE_LABEL.to_owned(),
             crate::egress::admission::EGRESS_MODE_BROKER.to_owned(),
         );
         labels.insert(
-            "codewire.sh/environment-id".to_owned(),
+            crate::sandbox::LABEL_ENV_ID.to_owned(),
             rec.environment_id.clone(),
         );
         labels.insert(
-            "codewire.sh/organization-id".to_owned(),
+            crate::sandbox::LABEL_ORG_ID.to_owned(),
             rec.organization_id.clone(),
         );
         let phase_str = match rec.phase {
