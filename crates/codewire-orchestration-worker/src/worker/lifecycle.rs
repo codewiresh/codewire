@@ -397,9 +397,8 @@ pub async fn handle_environment_stop(
             let arm_outcome = hibernate::arm_pre_stop_hibernate(
                 ctx,
                 runtime,
-                &env.runtime_profile,
+                &env,
                 &backend.namespace,
-                env_id,
                 &backend.pod_name,
                 stored_hibernate
                     .as_ref()
@@ -502,7 +501,7 @@ pub async fn handle_environment_stop(
     // Record hibernate metadata (or discard a parked hibernate CA on fallback)
     // before transitioning state to `stopped`, so live SSE observers never
     // flash plain `stopped` ahead of `hibernated` (#7009, #7010).
-    hibernate::finalize_stop_hibernate(&ctx.pool, authority, env_id, hibernated_outcome).await;
+    hibernate::finalize_stop_hibernate(ctx, authority, env_id, hibernated_outcome).await;
     if let Err(e) = svc.complete_stop(env_id).await {
         record_environment_error(&svc, authority, env_id, &format!("{e:#}")).await?;
         return Err(e);
@@ -1145,6 +1144,7 @@ pub async fn handle_environment_start(
     }
     if env.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD {
         hibernate::finalize_start_restore(
+            &ctx.pool,
             runtime,
             authority,
             &["running"],

@@ -1554,6 +1554,17 @@ impl RuntimeAccess for RoutingRuntimeDriver {
             .await
     }
 
+    async fn stage_ram_blob_upload_grant(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        grant_json: &[u8],
+    ) -> anyhow::Result<()> {
+        self.driver_for_member(placement, member_name)
+            .stage_ram_blob_upload_grant(placement, member_name, grant_json)
+            .await
+    }
+
     async fn ssh_stream(
         &self,
         placement: &Placement,

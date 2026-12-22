@@ -492,6 +492,23 @@ pub fn prepare_pod_runtime_catalog() -> Result<String, PodRuntimeError> {
     prepare_baked_catalog(&PodPaths::default())
 }
 
+/// Host-only helper (`cw __pod-runtime-stage-ram-blob-grant`) invoked by
+/// orchestration over Kubernetes `pods/exec` right before SIGTERM hibernate on
+/// a raw Block PVC Pod (#8320): validates the one-shot upload grant JSON read
+/// from stdin and writes it atomically (`0600`, `O_NOFOLLOW`) to
+/// `/codewire/run/ram-blob-upload.json` (or `CODEWIRE_RAM_BLOB_UPLOAD_GRANT_FILE`).
+pub fn stage_pod_runtime_ram_blob_upload_grant() -> Result<(), ram_blob::RamBlobError> {
+    let paths = PodPaths::default();
+    let grant_path = std::env::var_os(ram_blob::RAM_BLOB_UPLOAD_GRANT_FILE_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            paths
+                .run_directory
+                .join(ram_blob::RAM_BLOB_UPLOAD_GRANT_FILE_NAME)
+        });
+    ram_blob::stage_upload_grant_from_reader(io::stdin().lock(), &grant_path)
+}
+
 /// Per-phase millisecond timings collected across a `standard` Pod boot (#5602).
 struct BootTimings {
     started: std::time::Instant,

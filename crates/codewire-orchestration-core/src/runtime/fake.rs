@@ -104,6 +104,10 @@ pub struct FakeRuntimeDriver {
     pub reapply_hangs: Mutex<Vec<String>>,
     /// What a read of a `standard` member's runtime log returns.
     pub runtime_log: Mutex<Option<Result<Vec<u8>, String>>>,
+    /// Recorded `stage_ram_blob_upload_grant(member_name, grant_json)` calls.
+    pub staged_ram_blob_grants: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Scripted error for `stage_ram_blob_upload_grant`.
+    pub stage_ram_blob_error: Mutex<Option<String>>,
     /// Recorded `set_vm_restore_generation(environment_id, generation)` calls.
     pub vm_restore_generation_calls: Mutex<Vec<(String, Option<u64>)>>,
     /// Recorded `set_claim_vm_restore_generation(claim_name, generation)` calls.
@@ -1316,6 +1320,22 @@ impl RuntimeAccess for FakeRuntimeDriver {
             Some(Err(message)) => Err(anyhow::anyhow!(message)),
             None => anyhow::bail!("not scripted"),
         }
+    }
+
+    async fn stage_ram_blob_upload_grant(
+        &self,
+        _placement: &Placement,
+        member_name: &str,
+        grant_json: &[u8],
+    ) -> anyhow::Result<()> {
+        if let Some(error) = self.stage_ram_blob_error.lock().unwrap().clone() {
+            anyhow::bail!(error);
+        }
+        self.staged_ram_blob_grants
+            .lock()
+            .unwrap()
+            .push((member_name.to_owned(), grant_json.to_vec()));
+        Ok(())
     }
 
     async fn ssh_stream(

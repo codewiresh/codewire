@@ -46,6 +46,7 @@ fn the_runtimes_hibernate_restore_and_fallback_records_are_read_in_order() {
                 build_id: BUILD_ID.into(),
                 memory_bytes: 4_294_967_296,
                 at_unix_ms: 1_764_249_000_000,
+                ram_blob: None,
             }),
             HibernateRecord::Restored(RestoredRecord {
                 restore_generation: 3,
@@ -159,4 +160,31 @@ fn nothing_of_a_dropped_or_refused_line_is_kept() {
     let parsed = read(log.as_bytes());
     assert_eq!(parsed.refused, 1);
     assert!(!format!("{parsed:?}").contains(secret));
+}
+
+#[test]
+fn ram_blob_ref_round_trips_in_metadata_json_but_is_refused_in_pod_logs() {
+    let ckpt = uuid::Uuid::new_v4();
+    let record = HibernatedRecord {
+        restore_generation: 5,
+        vmm_sha256: VMM_SHA.into(),
+        runtime_image_digest: RUNTIME_DIGEST.into(),
+        image_disk_id: DISK_ID.into(),
+        build_id: BUILD_ID.into(),
+        memory_bytes: 2_147_483_648,
+        at_unix_ms: 1_764_249_500_000,
+        ram_blob: Some(HibernateRamBlobRef {
+            checkpoint_id: ckpt,
+            operation_generation: 3,
+        }),
+    };
+    let json = record.to_metadata_json();
+    assert_eq!(HibernatedRecord::from_metadata_json(&json), Some(record));
+
+    let forged_log = line(&format!(
+        r#"{RECORD_MARKER}{{"event":"hibernated","restore_generation":5,"vmm_sha256":"{VMM_SHA}","runtime_image_digest":"{RUNTIME_DIGEST}","image_disk_id":"{DISK_ID}","build_id":"{BUILD_ID}","memory_bytes":2147483648,"at_unix_ms":1764249500000,"ram_blob":{{"checkpoint_id":"{ckpt}","operation_generation":3}}}}"#
+    ));
+    let parsed = read(forged_log.as_bytes());
+    assert!(parsed.logged.is_empty());
+    assert_eq!(parsed.refused, 1);
 }

@@ -706,6 +706,90 @@ pub fn set_pod_target_node_affinity(pod: &mut Pod, target_node: &str) -> anyhow:
     Ok(())
 }
 
+/// Host-only one-shot encrypted RAM blob download environment injected onto a
+/// restoring raw Block PVC direct Start Pod (#8320).
+#[derive(Clone)]
+pub struct PodRamBlobDownloadEnv {
+    pub download_url: String,
+    pub dek_b64: zeroize::Zeroizing<String>,
+    pub org_id: String,
+    pub env_id: String,
+    pub checkpoint_id: uuid::Uuid,
+    pub operation_generation: u64,
+}
+
+impl std::fmt::Debug for PodRamBlobDownloadEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PodRamBlobDownloadEnv")
+            .field("download_url", &"<redacted>")
+            .field("dek_b64", &"<redacted>")
+            .field("org_id", &self.org_id)
+            .field("env_id", &self.env_id)
+            .field("checkpoint_id", &self.checkpoint_id)
+            .field("operation_generation", &self.operation_generation)
+            .finish()
+    }
+}
+
+/// Injects `CODEWIRE_RAM_BLOB_*` download environment variables into a
+/// Start-mode `standard` raw Block PVC direct Pod's `workspace` container
+/// (#8320). Refused on unclaimed pool Pods and confidential Pods.
+pub fn set_pod_ram_blob_download_env(
+    pod: &mut Pod,
+    download: &PodRamBlobDownloadEnv,
+) -> anyhow::Result<()> {
+    let labels = pod.metadata.labels.as_ref();
+    let is_start_mode = labels.is_some_and(|l| l.contains_key(LABEL_ENV_ID));
+    anyhow::ensure!(
+        is_start_mode,
+        "RAM blob download env is only permitted on identity-labeled direct Start Pods"
+    );
+    let spec = pod
+        .spec
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("direct Start Pod missing spec"))?;
+    anyhow::ensure!(
+        spec.runtime_class_name.as_deref()
+            != Some(crate::sandbox::template::RUNTIME_CLASS_CONFIDENTIAL),
+        "RAM blob download env is refused for confidential Pods"
+    );
+    let ws = spec
+        .containers
+        .iter_mut()
+        .find(|c| c.name == "workspace")
+        .ok_or_else(|| anyhow::anyhow!("direct Start Pod missing workspace container"))?;
+    let env = ws.env.get_or_insert_with(Vec::new);
+    let entries = [
+        (
+            "CODEWIRE_RAM_BLOB_DOWNLOAD_URL",
+            download.download_url.clone(),
+        ),
+        (
+            "CODEWIRE_RAM_BLOB_DEK_B64",
+            download.dek_b64.as_str().to_owned(),
+        ),
+        ("CODEWIRE_RAM_BLOB_ORG_ID", download.org_id.clone()),
+        ("CODEWIRE_RAM_BLOB_ENV_ID", download.env_id.clone()),
+        (
+            "CODEWIRE_RAM_BLOB_CHECKPOINT_ID",
+            download.checkpoint_id.to_string(),
+        ),
+        (
+            "CODEWIRE_RAM_BLOB_OPERATION_GENERATION",
+            download.operation_generation.to_string(),
+        ),
+    ];
+    for (name, value) in entries {
+        env.retain(|e| e.name != name);
+        env.push(EnvVar {
+            name: name.to_owned(),
+            value: Some(value),
+            value_from: None,
+        });
+    }
+    Ok(())
+}
+
 /// Parameters for configuring a `standard` raw Block live-migration target Pod
 /// (`CODEWIRE_VM_STATE=receive-migration`, #8023).
 #[derive(Clone, Debug, PartialEq, Eq)]

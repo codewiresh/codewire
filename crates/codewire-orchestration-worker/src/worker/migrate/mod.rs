@@ -429,9 +429,9 @@ impl<'a> Phase1MigrationBackend<'a> {
                 Utc::now(),
             );
             let vm_restore_generation = match plan {
-                hibernate::StartRestorePlan::Restore { restore_generation } => {
-                    Some(restore_generation)
-                }
+                hibernate::StartRestorePlan::Restore {
+                    restore_generation, ..
+                } => Some(restore_generation),
                 _ => None,
             };
             return Ok(HibernateStageOutcome {
@@ -469,11 +469,11 @@ impl<'a> Phase1MigrationBackend<'a> {
             Utc::now(),
         );
         match plan {
-            hibernate::StartRestorePlan::Restore { restore_generation } => {
-                Ok(HibernateStageOutcome {
-                    vm_restore_generation: Some(restore_generation),
-                })
-            }
+            hibernate::StartRestorePlan::Restore {
+                restore_generation, ..
+            } => Ok(HibernateStageOutcome {
+                vm_restore_generation: Some(restore_generation),
+            }),
             hibernate::StartRestorePlan::ExpiredFallback { reason } => {
                 if let Err(restart_err) = self
                     .restore_on_node_inner(
@@ -546,6 +546,26 @@ impl<'a> Phase1MigrationBackend<'a> {
                 .await
                 .map_err(|e| format!("capture start authority: {e}"))?;
 
+        let stored_ram_blob = if vm_restore_generation.is_some() {
+            hibernate::load_hibernate_state(&self.ctx.pool, env_id)
+                .await
+                .ok()
+                .and_then(|s| s.hibernate_record)
+                .and_then(|v| crate::hibernate_records::HibernatedRecord::from_metadata_json(&v))
+                .and_then(|r| r.ram_blob)
+        } else {
+            None
+        };
+        let requested_plan = match vm_restore_generation {
+            Some(restore_generation) => hibernate::StartRestorePlan::Restore {
+                restore_generation,
+                ram_blob: stored_ram_blob,
+            },
+            None => hibernate::StartRestorePlan::ColdStart,
+        };
+        let (effective_restore_gen, ram_blob_download, effective_plan) =
+            hibernate::prepare_start_restore_for_direct(self.ctx, &env, requested_plan).await;
+
         let recreated = direct::recreate_direct_pod_and_bind(
             self.ctx,
             &env,
@@ -554,7 +574,8 @@ impl<'a> Phase1MigrationBackend<'a> {
             START_MUTATION_STATES,
             None,
             true,
-            vm_restore_generation,
+            effective_restore_gen,
+            ram_blob_download.as_ref(),
             Some(node_name),
         )
         .await
@@ -574,20 +595,15 @@ impl<'a> Phase1MigrationBackend<'a> {
         }
 
         if let Some(runtime) = self.ctx.runtime.as_deref() {
-            let plan = match vm_restore_generation {
-                Some(restore_generation) => {
-                    hibernate::StartRestorePlan::Restore { restore_generation }
-                }
-                None => hibernate::StartRestorePlan::ColdStart,
-            };
             hibernate::finalize_start_restore_direct(
+                &self.ctx.pool,
                 runtime,
                 &authority,
                 MIGRATION_RESTORE_STATES,
                 &Placement::new(&backend.namespace),
                 env_id,
                 &recreated.slot_name,
-                &plan,
+                &effective_plan,
             )
             .await;
         }

@@ -7,11 +7,16 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 use crate::daemon_rpc::{DaemonHibernate, environment_daemon_hibernate_for_worker};
-use crate::hibernate_records::{self, HibernateRecord, HibernatedRecord};
+use crate::env_data::EnvironmentRow;
+use crate::hibernate_records::{self, HibernateRamBlobRef, HibernateRecord, HibernatedRecord};
 use crate::runtime::{Placement, RuntimeDriver};
-use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+use crate::sandbox::direct_pool::PodRamBlobDownloadEnv;
+use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, StandardStorageLayout};
 use crate::worker::WorkerContext;
 use crate::worker::activity_authority::ActivityAuthority;
+use codewire_orchestration_core::ram_blob::{
+    DEFAULT_PRESIGN_TTL, RamBlobObjectKey, RamBlobPurpose, RamBlobUploadGrant,
+};
 
 /// How long orchestration polls the Pod log for a host-observed
 /// `vm-hibernate-record {"event":"hibernated"}` (or `hibernate-failed`) line
@@ -79,6 +84,16 @@ pub(crate) fn hibernate_reason_for_stop(stop_reason: Option<&str>) -> Option<&'s
     }
 }
 
+/// Pending encrypted R2 RAM blob upload staged for a raw Block PVC hibernate
+/// stop (#8320). Confirmed in `checkpoint_ram_blobs` only after `pod-runtime`
+/// emits `vm-hibernate-record {"event":"hibernated"}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PendingHibernateRamBlob {
+    pub(super) blob_id: uuid::Uuid,
+    pub(super) checkpoint_id: uuid::Uuid,
+    pub(super) operation_generation: u64,
+}
+
 /// Armed hibernate handoff waiting for Kubernetes SIGTERM (`scale_down`) to
 /// trigger `cw __pod-runtime`'s freeze and memory write
 /// (`docs/dev/SANDBOX-SLEEP.md`, "Hibernating a Sandbox" steps 2–5).
@@ -86,6 +101,7 @@ pub(crate) fn hibernate_reason_for_stop(stop_reason: Option<&str>) -> Option<&'s
 pub(super) struct ArmedHibernate {
     pub(super) reason: &'static str,
     pub(super) pod_name: String,
+    pub(super) pending_ram_blob: Option<PendingHibernateRamBlob>,
 }
 
 /// Result of attempting to arm hibernate-on-SIGTERM before scaling a Pod down.
@@ -118,35 +134,67 @@ pub(super) enum HibernateStopOutcome {
     Hibernated {
         reason: &'static str,
         record: HibernatedRecord,
+        pending_ram_blob: Option<PendingHibernateRamBlob>,
     },
     /// Hibernate was requested but failed; completed as a plain stop with a
     /// clear fallback reason surfaced to callers and operators.
     Fallback { reason: String },
 }
 
-/// Step 1 (before `scale_down`): invokes `DaemonService.Hibernate` to drop old
-/// Pod credentials and arm hibernate-on-SIGTERM in `pod-runtime`, and captures
-/// the target Pod name whose logs will be polled concurrently with
-/// `wait_scaled_down` after `scale_down` delivers SIGTERM.
+/// Serializes an orchestration-minted [`RamBlobUploadGrant`] into the JSON
+/// payload consumed by `cw __pod-runtime-stage-ram-blob-grant` and
+/// `pod_runtime::ram_blob::RamBlobUploadGrant::consume_from_file`.
+pub(super) fn serialize_ram_blob_upload_grant_json(
+    key: &RamBlobObjectKey,
+    grant: &RamBlobUploadGrant,
+) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let multipart = grant.multipart.as_ref().map(|mp| {
+        serde_json::json!({
+            "part_size_bytes": mp.part_size_bytes,
+            "part_urls": mp.part_urls.iter().map(url::Url::as_str).collect::<Vec<_>>(),
+            "complete_url": mp.complete_url.as_str(),
+            "abort_url": mp.abort_url.as_ref().map(url::Url::as_str),
+        })
+    });
+    let payload = serde_json::json!({
+        "presigned_put_url": grant.presigned_put_url.as_str(),
+        "dek_b64": grant.dek_b64.as_str(),
+        "wrapped_dek": grant.wrapped_dek,
+        "org_id": key.org_id,
+        "env_id": key.env_id,
+        "checkpoint_id": key.checkpoint_id,
+        "operation_generation": key.operation_generation,
+        "multipart": multipart,
+    });
+    Ok(zeroize::Zeroizing::new(serde_json::to_vec(&payload)?))
+}
+
+/// Step 1 (before `scale_down`): for raw Block PVC Sandboxes, mints and stages
+/// a host-only encrypted R2 RAM blob upload grant into `/codewire/run`; then
+/// invokes `DaemonService.Hibernate` to drop old Pod credentials and arm
+/// hibernate-on-SIGTERM in `pod-runtime`, capturing the target Pod name whose
+/// logs will be polled concurrently with `wait_scaled_down` after `scale_down`
+/// delivers SIGTERM.
 ///
 /// Returns [`ArmHibernateOutcome::NotRequested`] on non-`standard` profiles or
-/// ordinary stops, and [`ArmHibernateOutcome::Fallback`] on any daemon
-/// refusal/error so the caller completes a plain stop and surfaces the reason.
+/// ordinary stops, and [`ArmHibernateOutcome::Fallback`] on any preparation,
+/// staging, or daemon refusal/error so the caller completes a plain stop and
+/// surfaces the reason.
 pub(super) async fn arm_pre_stop_hibernate(
     ctx: &WorkerContext,
     runtime: &dyn RuntimeDriver,
-    runtime_profile: &str,
+    env: &EnvironmentRow,
     namespace: &str,
-    env_id: &str,
     pod_name_hint: &str,
     stop_reason: Option<&str>,
 ) -> ArmHibernateOutcome {
-    if runtime_profile != RUNTIME_PROFILE_STANDARD {
+    if env.runtime_profile != RUNTIME_PROFILE_STANDARD {
         return ArmHibernateOutcome::NotRequested;
     }
     let Some(reason) = hibernate_reason_for_stop(stop_reason) else {
         return ArmHibernateOutcome::NotRequested;
     };
+    let env_id = env.id.as_str();
     let placement = Placement::new(namespace);
     let pod_name = if !pod_name_hint.trim().is_empty() {
         pod_name_hint.trim().to_owned()
@@ -165,6 +213,100 @@ pub(super) async fn arm_pre_stop_hibernate(
             }
         }
     };
+
+    let pending_ram_blob = if env.storage_layout == StandardStorageLayout::Block {
+        let Some(store) = ctx.ram_blob_store.as_ref() else {
+            tracing::warn!(
+                environment_id = env_id,
+                pod_name = %pod_name,
+                "environment.stop: block PVC hibernate refused because RAM blob store is not configured; falling back to plain stop"
+            );
+            return ArmHibernateOutcome::Fallback {
+                reason: "ram-blob-store-unconfigured",
+            };
+        };
+        let checkpoint_id = uuid::Uuid::new_v4();
+        let operation_generation = u64::try_from(env.operation_generation).unwrap_or(1).max(1);
+        let key = match RamBlobObjectKey::new(
+            &env.org_id,
+            env_id,
+            checkpoint_id,
+            operation_generation,
+        ) {
+            Ok(key) => key,
+            Err(error) => {
+                tracing::warn!(
+                    environment_id = env_id,
+                    error = %error,
+                    "environment.stop: invalid RAM blob object key for block hibernate; falling back to plain stop"
+                );
+                return ArmHibernateOutcome::Fallback {
+                    reason: "ram-blob-upload-prepare-failed",
+                };
+            }
+        };
+        let estimated_plaintext_bytes = u64::try_from(env.memory_mb.max(0))
+            .unwrap_or(0)
+            .saturating_mul(1024 * 1024)
+            .saturating_add(16 * 1024 * 1024);
+        let grant = match store
+            .prepare_upload_with_purpose(
+                &ctx.pool,
+                &key,
+                RamBlobPurpose::Hibernate,
+                DEFAULT_PRESIGN_TTL,
+                Some(estimated_plaintext_bytes),
+            )
+            .await
+        {
+            Ok(grant) => grant,
+            Err(error) => {
+                tracing::warn!(
+                    environment_id = env_id,
+                    error = %error,
+                    "environment.stop: failed to prepare encrypted RAM blob upload grant; falling back to plain stop"
+                );
+                return ArmHibernateOutcome::Fallback {
+                    reason: "ram-blob-upload-prepare-failed",
+                };
+            }
+        };
+        let grant_json = match serialize_ram_blob_upload_grant_json(&key, &grant) {
+            Ok(json) => json,
+            Err(error) => {
+                tracing::warn!(
+                    environment_id = env_id,
+                    error = %error,
+                    "environment.stop: failed to serialize RAM blob upload grant; falling back to plain stop"
+                );
+                return ArmHibernateOutcome::Fallback {
+                    reason: "ram-blob-upload-stage-failed",
+                };
+            }
+        };
+        if let Err(error) = runtime
+            .stage_ram_blob_upload_grant(&placement, &pod_name, &grant_json)
+            .await
+        {
+            tracing::warn!(
+                environment_id = env_id,
+                pod_name = %pod_name,
+                error = %error,
+                "environment.stop: failed to stage RAM blob upload grant in pod; falling back to plain stop"
+            );
+            return ArmHibernateOutcome::Fallback {
+                reason: "ram-blob-upload-stage-failed",
+            };
+        }
+        Some(PendingHibernateRamBlob {
+            blob_id: grant.blob_id,
+            checkpoint_id,
+            operation_generation,
+        })
+    } else {
+        None
+    };
+
     let answer = match environment_daemon_hibernate_for_worker(
         &ctx.pool,
         Some(runtime),
@@ -196,7 +338,11 @@ pub(super) async fn arm_pre_stop_hibernate(
             reason: "daemon-hibernate-refused",
         };
     }
-    ArmHibernateOutcome::Armed(ArmedHibernate { reason, pod_name })
+    ArmHibernateOutcome::Armed(ArmedHibernate {
+        reason,
+        pod_name,
+        pending_ram_blob,
+    })
 }
 
 /// Step 2 (after `scale_down` delivers SIGTERM, running concurrently with
@@ -244,6 +390,7 @@ pub(super) async fn observe_hibernate_during_scale_down(
                 return HibernateStopOutcome::Hibernated {
                     reason: armed.reason,
                     record: record.clone(),
+                    pending_ram_blob: armed.pending_ram_blob,
                 };
             }
             if let Some((_, failed)) = parsed.last_hibernate_failed() {
@@ -338,18 +485,90 @@ async fn record_hibernate_fallback(
     Ok(())
 }
 
-/// Finalizes hibernate state after a stop: marks the environment hibernated
-/// when a host-observed `hibernated` record was captured, or discards any
-/// parked hibernate interception CA and surfaces `hibernate_fallback_reason`
-/// when a hibernate stop fell back to a plain stop (#7009, #8320).
+/// Finalizes hibernate state after a stop: confirms any Block PVC encrypted
+/// RAM blob upload and marks the environment hibernated when a host-observed
+/// `hibernated` record was captured, or discards any parked hibernate
+/// interception CA and unused hibernate RAM blobs and surfaces
+/// `hibernate_fallback_reason` when a hibernate stop fell back to a plain stop
+/// (#7009, #8320).
 pub(super) async fn finalize_stop_hibernate(
-    pool: &PgPool,
+    ctx: &WorkerContext,
     authority: &ActivityAuthority,
     env_id: &str,
     outcome: HibernateStopOutcome,
 ) {
     match outcome {
-        HibernateStopOutcome::Hibernated { reason, record } => {
+        HibernateStopOutcome::Hibernated {
+            reason,
+            mut record,
+            pending_ram_blob,
+        } => {
+            if let Some(pending) = pending_ram_blob {
+                let bytes = i64::try_from(record.memory_bytes).unwrap_or(0);
+                let confirmed = match ctx.ram_blob_store.as_ref() {
+                    Some(store) => {
+                        match store
+                            .confirm_hibernate_upload(&ctx.pool, pending.blob_id, bytes, bytes)
+                            .await
+                        {
+                            Ok(true) => true,
+                            Ok(false) => {
+                                tracing::warn!(
+                                    environment_id = env_id,
+                                    blob_id = %pending.blob_id,
+                                    "environment.stop: hibernate RAM blob row was not in uploading state; falling back to plain stop"
+                                );
+                                false
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    environment_id = env_id,
+                                    blob_id = %pending.blob_id,
+                                    error = %error,
+                                    "environment.stop: confirm hibernate RAM blob upload failed; falling back to plain stop"
+                                );
+                                false
+                            }
+                        }
+                    }
+                    None => false,
+                };
+                if !confirmed {
+                    discard_hibernated_interception_ca(&ctx.pool, env_id).await;
+                    if let Err(error) =
+                        record_hibernate_fallback(authority, env_id, "ram-blob-confirm-failed")
+                            .await
+                    {
+                        tracing::warn!(
+                            environment_id = env_id,
+                            error = %error,
+                            "environment.stop: record hibernate fallback reason failed"
+                        );
+                    }
+                    return;
+                }
+                if let Err(error) = sqlx::query(
+                    "UPDATE checkpoint_ram_blobs \
+                     SET state = 'deleting', updated_at = now() \
+                     WHERE environment_id = $1 AND purpose = 'hibernate' \
+                       AND id <> $2 AND state <> 'deleting'",
+                )
+                .bind(env_id)
+                .bind(pending.blob_id)
+                .execute(&ctx.pool)
+                .await
+                {
+                    tracing::warn!(
+                        environment_id = env_id,
+                        error = %error,
+                        "environment.stop: failed to mark superseded hibernate RAM blobs for deletion"
+                    );
+                }
+                record.ram_blob = Some(HibernateRamBlobRef {
+                    checkpoint_id: pending.checkpoint_id,
+                    operation_generation: pending.operation_generation,
+                });
+            }
             if let Err(error) = mark_hibernated(authority, env_id, reason, &record).await {
                 tracing::warn!(
                     environment_id = env_id,
@@ -359,7 +578,7 @@ pub(super) async fn finalize_stop_hibernate(
             }
         }
         HibernateStopOutcome::Fallback { reason } => {
-            discard_hibernated_interception_ca(pool, env_id).await;
+            discard_hibernated_interception_ca(&ctx.pool, env_id).await;
             if let Err(error) = record_hibernate_fallback(authority, env_id, &reason).await {
                 tracing::warn!(
                     environment_id = env_id,
@@ -370,7 +589,7 @@ pub(super) async fn finalize_stop_hibernate(
             }
         }
         HibernateStopOutcome::NotRequested => {
-            discard_hibernated_interception_ca(pool, env_id).await;
+            discard_hibernated_interception_ca(&ctx.pool, env_id).await;
         }
     }
 }
@@ -383,10 +602,134 @@ pub(super) async fn prepare_start_restore_generation(
     plan: &StartRestorePlan,
 ) -> Option<u64> {
     match plan {
-        StartRestorePlan::Restore { restore_generation } => Some(*restore_generation),
+        StartRestorePlan::Restore {
+            restore_generation, ..
+        } => Some(*restore_generation),
         _ => {
             discard_hibernated_interception_ca(pool, env_id).await;
             None
+        }
+    }
+}
+
+/// Prepares a direct-Pod start from `plan`: for raw Block PVC restores, unwraps
+/// the recorded hibernate RAM blob's DEK and mints a one-shot presigned `GET`
+/// download grant; falls back cleanly to cold boot if the RAM blob or store is
+/// unavailable (#8320).
+pub(crate) async fn prepare_start_restore_for_direct(
+    ctx: &WorkerContext,
+    env: &EnvironmentRow,
+    plan: StartRestorePlan,
+) -> (Option<u64>, Option<PodRamBlobDownloadEnv>, StartRestorePlan) {
+    match plan {
+        StartRestorePlan::Restore {
+            restore_generation,
+            ram_blob,
+        } => {
+            if env.storage_layout != StandardStorageLayout::Block {
+                return (
+                    Some(restore_generation),
+                    None,
+                    StartRestorePlan::Restore {
+                        restore_generation,
+                        ram_blob,
+                    },
+                );
+            }
+            let (Some(store), Some(blob_ref)) = (ctx.ram_blob_store.as_ref(), ram_blob) else {
+                tracing::warn!(
+                    environment_id = %env.id,
+                    has_store = ctx.ram_blob_store.is_some(),
+                    has_ram_blob_ref = ram_blob.is_some(),
+                    "environment.start: block PVC hibernate restore missing RAM blob store or coordinates; falling back to cold boot"
+                );
+                discard_hibernated_interception_ca(&ctx.pool, &env.id).await;
+                return (
+                    None,
+                    None,
+                    StartRestorePlan::ExpiredFallback {
+                        reason: "ram-blob-download-unavailable",
+                    },
+                );
+            };
+            let key = match RamBlobObjectKey::new(
+                &env.org_id,
+                &env.id,
+                blob_ref.checkpoint_id,
+                blob_ref.operation_generation,
+            ) {
+                Ok(key) => key,
+                Err(error) => {
+                    tracing::warn!(
+                        environment_id = %env.id,
+                        error = %error,
+                        "environment.start: invalid hibernate RAM blob key; falling back to cold boot"
+                    );
+                    discard_hibernated_interception_ca(&ctx.pool, &env.id).await;
+                    return (
+                        None,
+                        None,
+                        StartRestorePlan::ExpiredFallback {
+                            reason: "ram-blob-download-unavailable",
+                        },
+                    );
+                }
+            };
+            match store
+                .prepare_hibernate_download(&ctx.pool, &key, DEFAULT_PRESIGN_TTL)
+                .await
+            {
+                Ok(Some(download)) => (
+                    Some(restore_generation),
+                    Some(PodRamBlobDownloadEnv {
+                        download_url: download.presigned_get_url.to_string(),
+                        dek_b64: download.dek_b64,
+                        org_id: env.org_id.clone(),
+                        env_id: env.id.clone(),
+                        checkpoint_id: blob_ref.checkpoint_id,
+                        operation_generation: blob_ref.operation_generation,
+                    }),
+                    StartRestorePlan::Restore {
+                        restore_generation,
+                        ram_blob: Some(blob_ref),
+                    },
+                ),
+                Ok(None) => {
+                    tracing::warn!(
+                        environment_id = %env.id,
+                        checkpoint_id = %blob_ref.checkpoint_id,
+                        "environment.start: ready hibernate RAM blob not found; falling back to cold boot"
+                    );
+                    discard_hibernated_interception_ca(&ctx.pool, &env.id).await;
+                    (
+                        None,
+                        None,
+                        StartRestorePlan::ExpiredFallback {
+                            reason: "ram-blob-download-unavailable",
+                        },
+                    )
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        environment_id = %env.id,
+                        checkpoint_id = %blob_ref.checkpoint_id,
+                        error = %error,
+                        "environment.start: prepare hibernate RAM blob download failed; falling back to cold boot"
+                    );
+                    discard_hibernated_interception_ca(&ctx.pool, &env.id).await;
+                    (
+                        None,
+                        None,
+                        StartRestorePlan::ExpiredFallback {
+                            reason: "ram-blob-download-unavailable",
+                        },
+                    )
+                }
+            }
+        }
+        other => {
+            discard_hibernated_interception_ca(&ctx.pool, &env.id).await;
+            (None, None, other)
         }
     }
 }
@@ -431,8 +774,12 @@ async fn discard_hibernated_interception_ca(pool: &PgPool, env_id: &str) {
 pub(crate) enum StartRestorePlan {
     /// Ordinary cold start (was not hibernated).
     ColdStart,
-    /// Restore from the recorded hibernate generation.
-    Restore { restore_generation: u64 },
+    /// Restore from the recorded hibernate generation (and optional encrypted
+    /// R2 RAM blob coordinates on raw Block PVCs).
+    Restore {
+        restore_generation: u64,
+        ram_blob: Option<HibernateRamBlobRef>,
+    },
     /// Hibernated state cannot be restored (expired, stale runtime digest, or
     /// invalid metadata); cold-boot on the current runtime and surface `reason`
     /// as `hibernate_fallback_reason`.
@@ -472,6 +819,7 @@ pub(crate) fn plan_start_restore(
             }
             StartRestorePlan::Restore {
                 restore_generation: record.restore_generation,
+                ram_blob: record.ram_blob,
             }
         }
         None => StartRestorePlan::ExpiredFallback {
@@ -482,7 +830,9 @@ pub(crate) fn plan_start_restore(
 
 /// Clears the hibernated mark on start and records any host-observed fallback
 /// reason from the restoring Pod's container log.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn finalize_start_restore(
+    pool: &PgPool,
     runtime: &dyn RuntimeDriver,
     authority: &ActivityAuthority,
     states: &[&str],
@@ -492,7 +842,7 @@ pub(super) async fn finalize_start_restore(
     plan: &StartRestorePlan,
 ) {
     finalize_start_restore_inner(
-        runtime, authority, states, placement, env_id, pod_name, plan, true,
+        pool, runtime, authority, states, placement, env_id, pod_name, plan, true,
     )
     .await;
 }
@@ -500,7 +850,9 @@ pub(super) async fn finalize_start_restore(
 /// Clears the hibernated mark after a direct warm-Pod start. Direct Pods have
 /// no `Sandbox` CR to strip `CODEWIRE_VM_RESTORE_GENERATION` from because each
 /// start renders a fresh Pod from the current `StartRestorePlan`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_start_restore_direct(
+    pool: &PgPool,
     runtime: &dyn RuntimeDriver,
     authority: &ActivityAuthority,
     states: &[&str],
@@ -510,13 +862,14 @@ pub(crate) async fn finalize_start_restore_direct(
     plan: &StartRestorePlan,
 ) {
     finalize_start_restore_inner(
-        runtime, authority, states, placement, env_id, pod_name, plan, false,
+        pool, runtime, authority, states, placement, env_id, pod_name, plan, false,
     )
     .await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn finalize_start_restore_inner(
+    pool: &PgPool,
     runtime: &dyn RuntimeDriver,
     authority: &ActivityAuthority,
     states: &[&str],
@@ -529,7 +882,9 @@ async fn finalize_start_restore_inner(
     let fallback_reason: Option<String> = match plan {
         StartRestorePlan::ColdStart => None,
         StartRestorePlan::ExpiredFallback { reason } => Some((*reason).to_owned()),
-        StartRestorePlan::Restore { restore_generation } => {
+        StartRestorePlan::Restore {
+            restore_generation, ..
+        } => {
             let mut observed_fallback = None;
             if let Ok(log) = runtime
                 .runtime_log_since(
@@ -588,6 +943,23 @@ async fn finalize_start_restore_inner(
             "environment.start: failed to finalize hibernate restore state"
         );
     }
+
+    if matches!(plan, StartRestorePlan::Restore { .. })
+        && let Err(error) = sqlx::query(
+            "UPDATE checkpoint_ram_blobs \
+             SET state = 'deleting', updated_at = now() \
+             WHERE environment_id = $1 AND purpose = 'hibernate' AND state <> 'deleting'",
+        )
+        .bind(env_id)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(
+            environment_id = env_id,
+            error = %error,
+            "environment.start: failed to mark consumed hibernate RAM blobs for deletion"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -603,6 +975,7 @@ mod tests {
             build_id: "d".repeat(32),
             memory_bytes: 4_294_967_296,
             at_unix_ms: 1_764_249_000_000,
+            ram_blob: None,
         }
         .to_metadata_json()
     }
@@ -620,13 +993,15 @@ mod tests {
         assert_eq!(
             plan_start_restore("standard", &fresh, Some(&current_digest), now),
             StartRestorePlan::Restore {
-                restore_generation: 7
+                restore_generation: 7,
+                ram_blob: None,
             }
         );
         assert_eq!(
             plan_start_restore("standard", &fresh, None, now),
             StartRestorePlan::Restore {
-                restore_generation: 7
+                restore_generation: 7,
+                ram_blob: None,
             }
         );
         // When the cluster's current pod-runtime digest advances past the
@@ -682,6 +1057,7 @@ mod tests {
         let armed = ArmedHibernate {
             reason: "maintenance",
             pod_name: "sbx-1".into(),
+            pending_ram_blob: None,
         };
         assert_eq!(
             scale_down_timeout(Some(&armed), default),
@@ -700,6 +1076,7 @@ mod tests {
         let armed = ArmedHibernate {
             reason: "user",
             pod_name: "sbx-block-1".into(),
+            pending_ram_blob: None,
         };
         let token = tokio_util::sync::CancellationToken::new();
         let outcome = observe_hibernate_during_scale_down(
@@ -727,6 +1104,7 @@ mod tests {
         let armed = ArmedHibernate {
             reason: "user",
             pod_name: "sbx-empty-1".into(),
+            pending_ram_blob: None,
         };
         let token = tokio_util::sync::CancellationToken::new();
         token.cancel();
@@ -761,6 +1139,7 @@ mod tests {
         let armed = ArmedHibernate {
             reason: "user",
             pod_name: "sbx-ok-1".into(),
+            pending_ram_blob: None,
         };
         let token = tokio_util::sync::CancellationToken::new();
         let outcome = observe_hibernate_during_scale_down(
@@ -775,9 +1154,59 @@ mod tests {
             outcome,
             HibernateStopOutcome::Hibernated {
                 reason: "user",
-                record
+                record,
+                pending_ram_blob: None,
             } if record.restore_generation == 3 && record.memory_bytes == 4_294_967_296
         ));
+    }
+
+    #[test]
+    fn serialize_ram_blob_upload_grant_json_matches_pod_runtime_schema() {
+        let ckpt = uuid::Uuid::new_v4();
+        let key = RamBlobObjectKey::new("org-1", "env-1", ckpt, 2).expect("valid key");
+        let grant = RamBlobUploadGrant {
+            blob_id: uuid::Uuid::new_v4(),
+            object_key: key.as_str().to_owned(),
+            presigned_put_url: url::Url::parse(
+                "https://r2.example.test/bucket/obj?X-Amz-Signature=abc",
+            )
+            .unwrap(),
+            dek_b64: zeroize::Zeroizing::new(
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+            ),
+            wrapped_dek: "vault:v1:wrapped".to_owned(),
+            expires_at: Utc::now() + chrono::Duration::minutes(10),
+            multipart: Some(
+                codewire_orchestration_core::ram_blob::RamBlobMultipartUploadGrant {
+                    upload_id: "upload-1".to_owned(),
+                    part_size_bytes: 64 * 1024 * 1024,
+                    part_urls: vec![
+                        url::Url::parse("https://r2.example.test/bucket/obj?partNumber=1").unwrap(),
+                    ],
+                    complete_url: url::Url::parse("https://r2.example.test/bucket/obj?uploadId=1")
+                        .unwrap(),
+                    abort_url: Some(
+                        url::Url::parse("https://r2.example.test/bucket/obj?uploadId=1&abort=1")
+                            .unwrap(),
+                    ),
+                },
+            ),
+        };
+        let bytes = serialize_ram_blob_upload_grant_json(&key, &grant).expect("serialize grant");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid json");
+        assert_eq!(parsed["org_id"], "org-1");
+        assert_eq!(parsed["env_id"], "env-1");
+        assert_eq!(parsed["checkpoint_id"], ckpt.to_string());
+        assert_eq!(parsed["operation_generation"], 2);
+        assert_eq!(parsed["wrapped_dek"], "vault:v1:wrapped");
+        assert_eq!(
+            parsed["multipart"]["part_size_bytes"],
+            serde_json::json!(64 * 1024 * 1024)
+        );
+        assert_eq!(
+            parsed["multipart"]["part_urls"][0],
+            "https://r2.example.test/bucket/obj?partNumber=1"
+        );
     }
 
     #[tokio::test]

@@ -20,6 +20,16 @@ pub const RECORD_MARKER: &str = "standard runtime: vm-hibernate-record ";
 pub const READ_WINDOW: Duration = Duration::from_secs(120);
 pub const READ_LIMIT_BYTES: i64 = 8 * 1024 * 1024;
 
+/// Orchestration-recorded encrypted R2 RAM blob coordinates attached to
+/// `environments.hibernate_record` after a raw Block PVC hibernate upload is
+/// confirmed (#8320). Never accepted from a Pod log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HibernateRamBlobRef {
+    pub checkpoint_id: uuid::Uuid,
+    pub operation_generation: u64,
+}
+
 /// A completed host-observed hibernate record emitted by `cw __pod-runtime`
 /// after `CloudHypervisorRunner::hibernate` and durable metadata write succeed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +42,8 @@ pub struct HibernatedRecord {
     pub build_id: String,
     pub memory_bytes: u64,
     pub at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_blob: Option<HibernateRamBlobRef>,
 }
 
 impl HibernatedRecord {
@@ -42,6 +54,10 @@ impl HibernatedRecord {
             && is_sha256_digest(&self.runtime_image_digest)
             && is_lowercase_hex(&self.image_disk_id, 64)
             && is_lowercase_hex(&self.build_id, 32)
+            && self
+                .ram_blob
+                .as_ref()
+                .is_none_or(|blob| blob.operation_generation >= 1)
     }
 
     /// Serializes the host-observed record for `environments.hibernate_record`.
@@ -202,7 +218,13 @@ pub fn read(log: &[u8]) -> Read {
             continue;
         };
         match serde_json::from_str::<HibernateRecord>(json) {
-            Ok(record) if record.is_valid() => {
+            Ok(record)
+                if record.is_valid()
+                    && !matches!(
+                        &record,
+                        HibernateRecord::Hibernated(hib) if hib.ram_blob.is_some()
+                    ) =>
+            {
                 read.logged.push(Logged { at_unix_ms, record });
             }
             _ => read.refused += 1,

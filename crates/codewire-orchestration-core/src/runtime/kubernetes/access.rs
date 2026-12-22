@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use k8s_openapi::api::core::v1::Pod;
-use kube::api::{Api, LogParams};
+use kube::api::{Api, AttachParams, LogParams};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::super::{
     BoundPodHint, ClaimReadiness, DeferredDaemonServiceOp, ExecTarget, MemberEvidence, Placement,
@@ -351,6 +352,70 @@ impl RuntimeAccess for KubernetesDriver {
             )
             .await?;
         Ok(logs.into_bytes())
+    }
+
+    async fn stage_ram_blob_upload_grant(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        grant_json: &[u8],
+    ) -> anyhow::Result<()> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &placement.namespace);
+        let params = AttachParams {
+            container: Some("workspace".into()),
+            stdin: true,
+            stdout: false,
+            stderr: true,
+            tty: false,
+            ..Default::default()
+        };
+        let mut attached = pods
+            .exec(
+                member_name,
+                ["/usr/local/bin/cw", "__pod-runtime-stage-ram-blob-grant"],
+                &params,
+            )
+            .await?;
+        let status_fut = attached.take_status();
+        let mut stderr_reader = attached.stderr();
+        let stderr_task = async {
+            let mut buf = Vec::new();
+            if let Some(reader) = stderr_reader.as_mut() {
+                let _ = reader.take(8 * 1024).read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let write_task = async {
+            let mut stdin = attached
+                .stdin()
+                .ok_or_else(|| anyhow::anyhow!("pods/exec stdin unavailable"))?;
+            stdin.write_all(grant_json).await?;
+            stdin.shutdown().await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        let (write_res, stderr_bytes, status) = match status_fut {
+            Some(status_fut) => {
+                let (w, err, st) = tokio::join!(write_task, stderr_task, status_fut);
+                (w, err, st)
+            }
+            None => {
+                let (w, err) = tokio::join!(write_task, stderr_task);
+                (w, err, None)
+            }
+        };
+        attached.join().await?;
+        write_res?;
+        if let Some(status) = status
+            && status.status.as_deref() != Some("Success")
+        {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            anyhow::bail!(
+                "stage RAM blob upload grant failed ({:?}): {}",
+                status.message,
+                stderr.trim()
+            );
+        }
+        Ok(())
     }
 
     async fn ssh_stream(

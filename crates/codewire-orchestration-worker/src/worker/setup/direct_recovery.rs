@@ -240,6 +240,7 @@ async fn recover_direct_setup_phase(
         SETUP_MUTATION_STATES,
         ops.activity_ctx.as_ref(),
         None,
+        None,
     )
     .await?;
 

@@ -1488,6 +1488,19 @@ pub trait RuntimeAccess: Send + Sync {
         anyhow::bail!("this runtime keeps no pause records")
     }
 
+    /// Stages a host-only one-shot encrypted RAM blob upload grant into
+    /// `/codewire/run/ram-blob-upload.json` inside the `workspace` container
+    /// right before SIGTERM hibernate on a raw Block PVC Pod (#8320).
+    async fn stage_ram_blob_upload_grant(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        grant_json: &[u8],
+    ) -> anyhow::Result<()> {
+        let _ = (placement, member_name, grant_json);
+        anyhow::bail!("this runtime does not support staging RAM blob upload grants")
+    }
+
     /// A stream to the SSH server of the environment's current runtime, proven
     /// to be the one its bound claim controls.
     async fn ssh_stream(

@@ -105,9 +105,8 @@ pub(crate) async fn stop_direct_environment(
     let arm_outcome = hibernate::arm_pre_stop_hibernate(
         ctx,
         runtime,
-        &env.runtime_profile,
+        env,
         &backend.namespace,
-        env_id,
         &backend.pod_name,
         stored_hibernate
             .as_ref()
@@ -211,7 +210,7 @@ pub(crate) async fn stop_direct_environment(
 
     // Record hibernate metadata (or discard any parked hibernate CA on fallback)
     // before transitioning to `stopped` so SSE observers never flash plain `stopped` (#7009, #7010).
-    hibernate::finalize_stop_hibernate(&ctx.pool, authority, env_id, hibernated_outcome).await;
+    hibernate::finalize_stop_hibernate(ctx, authority, env_id, hibernated_outcome).await;
 
     if let Err(error) = svc.complete_stop(env_id).await {
         if error
@@ -685,6 +684,7 @@ pub(crate) async fn render_and_prepare_direct_slot(
     states: &[&str],
     activity_ctx: Option<&ActivityContext>,
     vm_restore_generation: Option<u64>,
+    ram_blob_download: Option<&crate::sandbox::direct_pool::PodRamBlobDownloadEnv>,
 ) -> anyhow::Result<PreparedDirectSlot> {
     let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(kube.clone(), slot.ns);
     let pvc = pvcs_api.get_opt(slot.pvc_name).await?.ok_or_else(|| {
@@ -794,6 +794,9 @@ pub(crate) async fn render_and_prepare_direct_slot(
     }
     if let Some(target_node) = slot.target_node {
         set_pod_target_node_affinity(&mut objects.pod, target_node)?;
+    }
+    if let Some(download) = ram_blob_download {
+        crate::sandbox::direct_pool::set_pod_ram_blob_download_env(&mut objects.pod, download)?;
     }
 
     Ok(PreparedDirectSlot {
@@ -950,6 +953,7 @@ pub(crate) async fn recreate_direct_pod_and_bind(
     activity_ctx: Option<&ActivityContext>,
     observe_resume: bool,
     vm_restore_generation: Option<u64>,
+    ram_blob_download: Option<&crate::sandbox::direct_pool::PodRamBlobDownloadEnv>,
     target_node: Option<&str>,
 ) -> anyhow::Result<RecreatedDirectPod> {
     let env_id = env.id.as_str();
@@ -1020,6 +1024,7 @@ pub(crate) async fn recreate_direct_pod_and_bind(
         states,
         activity_ctx,
         vm_restore_generation,
+        ram_blob_download,
     )
     .await?;
 
@@ -1202,8 +1207,8 @@ pub(super) async fn start_direct_environment(
     let ns = backend.namespace.as_str();
     let placement = Placement::new(ns);
     let profile = start_profile(&ctx.sandbox_cfg, env);
-    let vm_restore_generation =
-        hibernate::prepare_start_restore_generation(&ctx.pool, env_id, restore_plan).await;
+    let (vm_restore_generation, ram_blob_download, effective_restore_plan) =
+        hibernate::prepare_start_restore_for_direct(ctx, env, restore_plan.clone()).await;
 
     let recreated = match recreate_direct_pod_and_bind(
         ctx,
@@ -1214,6 +1219,7 @@ pub(super) async fn start_direct_environment(
         Some(&activity_ctx),
         true,
         vm_restore_generation,
+        ram_blob_download.as_ref(),
         None,
     )
     .await
@@ -1245,13 +1251,14 @@ pub(super) async fn start_direct_environment(
         && let Ok(runtime) = ctx.require_runtime()
     {
         hibernate::finalize_start_restore_direct(
+            &ctx.pool,
             runtime,
             authority,
             &["running"],
             &placement,
             env_id,
             &recreated.slot_name,
-            restore_plan,
+            &effective_restore_plan,
         )
         .await;
     }

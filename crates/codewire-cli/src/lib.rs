@@ -592,6 +592,12 @@ What to do next:
     #[cfg(target_os = "linux")]
     #[command(name = "__pod-runtime-prepare-catalog", hide = true)]
     PodRuntimePrepareCatalog,
+    /// Host-only helper invoked by orchestration over `pods/exec` to stage a
+    /// one-shot encrypted RAM blob upload grant into `/codewire/run` before
+    /// SIGTERM hibernate on raw Block PVC Pods (#8320).
+    #[cfg(target_os = "linux")]
+    #[command(name = "__pod-runtime-stage-ram-blob-grant", hide = true)]
+    PodRuntimeStageRamBlobGrant,
     /// Isolated Phase 1 arbitrary-OCI pull+unpack helper invoked by guest init
     /// inside a `Seed::for_oci_pull` VM.
     #[cfg(target_os = "linux")]
@@ -1118,6 +1124,11 @@ where
         Command::PodRuntimePrepareCatalog => {
             codewire_local_vmm::pod_runtime::prepare_pod_runtime_catalog()
                 .map(drop)
+                .map_err(anyhow::Error::from)
+        }
+        #[cfg(target_os = "linux")]
+        Command::PodRuntimeStageRamBlobGrant => {
+            codewire_local_vmm::pod_runtime::stage_pod_runtime_ram_blob_upload_grant()
                 .map_err(anyhow::Error::from)
         }
         #[cfg(target_os = "linux")]

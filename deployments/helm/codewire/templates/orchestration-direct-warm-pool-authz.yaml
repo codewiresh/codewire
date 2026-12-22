@@ -434,6 +434,24 @@ spec:
         variables.standardBlockPod && c.name == 'workspace' &&
         e.name == 'CODEWIRE_VM_WORKSPACE_BLOCK_DEVICE' && dyn(e).all(k, k in ['name', 'value']) &&
         has(e.value) && e.value == '/dev/codewire-workspace' ||
+        variables.isStartMode && variables.standardBlockPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_RAM_BLOB_DOWNLOAD_URL' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value.startsWith('https://') ||
+        variables.isStartMode && variables.standardBlockPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_RAM_BLOB_DEK_B64' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value.matches('^[A-Za-z0-9+/]{43}=$') ||
+        variables.isStartMode && variables.standardBlockPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_RAM_BLOB_ORG_ID' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value == object.metadata.labels['codewire.sh/org-id'] ||
+        variables.isStartMode && variables.standardBlockPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_RAM_BLOB_ENV_ID' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value == object.metadata.labels['codewire.sh/environment-id'] ||
+        variables.isStartMode && variables.standardBlockPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_RAM_BLOB_CHECKPOINT_ID' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value.matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') ||
+        variables.isStartMode && variables.standardBlockPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_RAM_BLOB_OPERATION_GENERATION' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value.matches('^[1-9][0-9]*$') ||
         variables.migrationTargetPod && c.name == 'workspace' &&
         e.name == 'CODEWIRE_VM_MIGRATION_GENERATION' && dyn(e).all(k, k in ['name', 'value']) &&
         has(e.value) && e.value.matches('^[1-9][0-9]*$') &&

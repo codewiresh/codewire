@@ -718,13 +718,14 @@ fn decode_dek_b64(raw: &str) -> Result<Zeroizing<[u8; AES_256_KEY_BYTES]>, RamBl
     Ok(out)
 }
 
+/// Maximum byte length of a staged host-only upload grant JSON file (2 MiB,
+/// enough for 10,000 multipart part URLs while bounding stdin memory).
+pub const MAX_UPLOAD_GRANT_FILE_BYTES: usize = 2 * 1024 * 1024;
+
 impl RamBlobUploadGrant {
-    /// Reads and immediately unlinks a host-only upload grant file so the
-    /// one-shot presigned URL and DEK never remain on disk.
-    pub fn consume_from_file(path: &Path) -> Result<Self, RamBlobError> {
-        let raw = Zeroizing::new(std::fs::read_to_string(path)?);
-        let _ = std::fs::remove_file(path);
-        let parsed: RawUploadGrantFile = serde_json::from_str(&raw)
+    /// Parses and validates a host-only upload grant JSON document.
+    pub fn from_json_str(raw: &str) -> Result<Self, RamBlobError> {
+        let parsed: RawUploadGrantFile = serde_json::from_str(raw)
             .map_err(|_| RamBlobError::InvalidHeader("malformed RAM blob upload grant"))?;
         let presigned_put_url = url::Url::parse(parsed.presigned_put_url.trim())
             .map_err(|_| RamBlobError::InvalidPresignedUrl("invalid upload URL"))?;
@@ -786,6 +787,86 @@ impl RamBlobUploadGrant {
             multipart,
         })
     }
+
+    /// Reads and immediately unlinks a host-only upload grant file so the
+    /// one-shot presigned URL and DEK never remain on disk.
+    pub fn consume_from_file(path: &Path) -> Result<Self, RamBlobError> {
+        let raw = Zeroizing::new(std::fs::read_to_string(path)?);
+        let _ = std::fs::remove_file(path);
+        Self::from_json_str(&raw)
+    }
+}
+
+/// Validates a host-only upload grant JSON payload from `reader` and stages it
+/// atomically at `target_path` (mode `0600`, `O_NOFOLLOW`, refusing symlinked
+/// parent directories or targets) for `cw __pod-runtime` to consume on SIGTERM.
+pub fn stage_upload_grant_from_reader<R: Read>(
+    reader: R,
+    target_path: &Path,
+) -> Result<(), RamBlobError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut raw_bytes = Zeroizing::new(Vec::new());
+    reader
+        .take((MAX_UPLOAD_GRANT_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw_bytes)?;
+    if raw_bytes.is_empty() || raw_bytes.len() > MAX_UPLOAD_GRANT_FILE_BYTES {
+        return Err(RamBlobError::InvalidHeader(
+            "RAM blob upload grant size out of bounds",
+        ));
+    }
+    let raw_str = Zeroizing::new(
+        String::from_utf8(raw_bytes.to_vec())
+            .map_err(|_| RamBlobError::InvalidHeader("RAM blob upload grant is not UTF-8"))?,
+    );
+    let _validated = RamBlobUploadGrant::from_json_str(&raw_str)?;
+
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "grant path has no parent"))?;
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    if !parent_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "grant parent is not a directory",
+        )
+        .into());
+    }
+    if let Ok(target_meta) = std::fs::symlink_metadata(target_path)
+        && target_meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to overwrite symlinked grant path",
+        )
+        .into());
+    }
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid grant filename"))?;
+    let staged_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&staged_path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&staged_path)?;
+    if let Err(error) = file
+        .write_all(raw_str.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&staged_path);
+        return Err(error.into());
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&staged_path, target_path) {
+        let _ = std::fs::remove_file(&staged_path);
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 /// Host-only one-shot download grant passed to a restoring raw Block PVC Pod.
@@ -1722,5 +1803,46 @@ mod tests {
             .unwrap(),
             vec![0x9e_u8; 5000]
         );
+    }
+
+    #[test]
+    fn stage_upload_grant_validates_writes_0600_and_refuses_symlinks_and_garbage() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(RAM_BLOB_UPLOAD_GRANT_FILE_NAME);
+        let ckpt = Uuid::new_v4();
+        let valid_json = serde_json::json!({
+            "presigned_put_url": "https://r2.example.test/bucket/obj?X-Amz-Signature=abc",
+            "dek_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "wrapped_dek": "vault:v1:wrapped",
+            "org_id": "org-1",
+            "env_id": "env-1",
+            "checkpoint_id": ckpt,
+            "operation_generation": 4,
+        })
+        .to_string();
+
+        stage_upload_grant_from_reader(valid_json.as_bytes(), &target).expect("stage valid grant");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let consumed = RamBlobUploadGrant::consume_from_file(&target).expect("consume grant");
+        assert!(!target.exists(), "consume_from_file must unlink grant");
+        assert_eq!(consumed.aad.org_id, "org-1");
+        assert_eq!(consumed.aad.env_id, "env-1");
+        assert_eq!(consumed.aad.checkpoint_id, ckpt);
+        assert_eq!(consumed.aad.operation_generation, 4);
+
+        // Malformed JSON is refused without creating the file.
+        assert!(stage_upload_grant_from_reader(&b"{not-json"[..], &target).is_err());
+        assert!(!target.exists());
+
+        // Symlinked target is refused.
+        let decoy = dir.path().join("decoy");
+        std::fs::write(&decoy, b"keep").unwrap();
+        std::os::unix::fs::symlink(&decoy, &target).unwrap();
+        assert!(stage_upload_grant_from_reader(valid_json.as_bytes(), &target).is_err());
+        assert_eq!(std::fs::read(&decoy).unwrap(), b"keep");
     }
 }
