@@ -1123,6 +1123,12 @@ pub(crate) struct EnvDeleteArgs {
     )]
     pub(crate) include_hosts: bool,
     #[arg(
+        long,
+        conflicts_with = "all",
+        help = "Exit 0 when the named environment does not exist"
+    )]
+    pub(crate) if_exists: bool,
+    #[arg(
         short,
         long,
         help = "Remove without asking; needed without a terminal or with --output json"

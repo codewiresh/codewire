@@ -118,7 +118,9 @@ pub(crate) fn choose_placement<T>(
             id,
             local_unavailable: None,
         }),
-        (LocalAnswer::Absent, None) => anyhow::bail!("environment {target_ref:?} not found"),
+        (LocalAnswer::Absent, None) => {
+            Err(super::lifecycle_output::no_environment_anywhere(target_ref))
+        }
         (LocalAnswer::Unavailable(error), Some((id, EnvironmentMatchKind::ExactId))) => {
             Ok(PlacementChoice::Cloud {
                 id,
@@ -381,5 +383,28 @@ mod tests {
                 "! Local VMs could not be checked: they are served by a cw started with other configuration (process 9, /opt/cw/cw): --platform-config-dir is /tmp/smoke/cw-config, this cw uses /home/user/.config/cw\n  {CLOUD_ID} is a cloud environment; the cloud answered.\n→ Stop its VMs with the cw and configuration that started it, then end it with `kill 9`; the next cw command starts this cw's own\n"
             )
         );
+    }
+
+    #[test]
+    fn absent_in_both_placements_exits_not_found_but_local_unavailable_does_not() {
+        let missing =
+            choose_placement::<()>("missing", LocalAnswer::Absent, None, ambiguous).unwrap_err();
+        assert!(super::lifecycle_output::is_environment_not_found(&missing));
+        assert_eq!(
+            crate::failure_exit_code(&missing),
+            super::lifecycle_output::ENVIRONMENT_NOT_FOUND_EXIT_CODE
+        );
+
+        let unavailable = choose_placement::<()>(
+            "missing",
+            LocalAnswer::Unavailable(unreachable()),
+            None,
+            ambiguous,
+        )
+        .unwrap_err();
+        assert!(!super::lifecycle_output::is_environment_not_found(
+            &unavailable
+        ));
+        assert_eq!(crate::failure_exit_code(&unavailable), 1);
     }
 }

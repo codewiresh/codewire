@@ -1,7 +1,7 @@
 ---
 title: Environments
 description: CLI reference for create, fork, ls, info, trust, start, stop, restart, rm, update, resize, ports, local-https, cp, checkpoint, snapshots, presets, and setup.
-updated: 2026-12-18
+updated: 2026-12-22
 weight: 2
 aliases: ["/cli/environments"]
 ---
@@ -79,10 +79,10 @@ Lists all environments across placements (`›` marks `cw use`; `--all` includes
 cw start ENV [--start-with-uncleared-disk]
 cw stop ENV
 cw restart ENV                                   # local VMs & hosts only
-cw rm ENV [-y]                                   # non-interactive/JSON requires -y
+cw rm ENV [-y] [--if-exists]                     # non-interactive/JSON requires -y
 ```
 
-`start` boots a stopped environment (or recovers `error`); cloud `start` waits until Git identity and `startup_script` complete. `stop` works in any non-stopped state (including `error`), releasing compute resources while keeping the disk; `stop`/`start` on an already-stopped/running environment exits `0` in both placements. Cloud `create`/`start` with zero credit exits `1` ([When credit runs out](@/organizations/usage.md#when-credit-runs-out)). See [Lifecycle](@/environments/lifecycle.md).
+`start` boots a stopped environment (or recovers `error`); cloud `start` waits until Git identity and `startup_script` complete. `stop` works in any non-stopped state (including `error`), releasing compute resources while keeping the disk; `stop`/`start` on an already-stopped/running environment exits `0` in both placements. `cw info` and `cw rm` exit `3` when the named environment does not exist (distinct from `1` for network, auth, or other failures, and `2` for invalid arguments); `cw rm --if-exists` exits `0` without prompting when the environment is already absent. Cloud `create`/`start` with zero credit exits `1` ([When credit runs out](@/organizations/usage.md#when-credit-runs-out)). See [Lifecycle](@/environments/lifecycle.md).
 
 ## cw update, resize, refresh-skills
 

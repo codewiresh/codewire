@@ -91,6 +91,34 @@ pub(crate) fn environment_command(location: VmLocation, command: &str, name: &st
     Address::from(location).command(command, name)
 }
 
+/// The exit status when a named environment does not exist, distinct from `1`
+/// (network, auth, or other errors) and `2` (invalid arguments).
+pub(crate) const ENVIRONMENT_NOT_FOUND_EXIT_CODE: i32 = 3;
+
+/// Marker error for a confirmed missing environment so `cw` exits with
+/// [`ENVIRONMENT_NOT_FOUND_EXIT_CODE`] and `cw rm --if-exists` can treat it
+/// as a no-op without masking network or auth failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnvironmentNotFound(String);
+
+impl fmt::Display for EnvironmentNotFound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EnvironmentNotFound {}
+
+/// Whether `error` is a confirmed missing-environment error.
+pub(crate) fn is_environment_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<EnvironmentNotFound>())
+}
+
+/// The exit status for `error` when it reports a missing environment.
+pub(crate) fn environment_not_found_exit_code(error: &anyhow::Error) -> Option<i32> {
+    is_environment_not_found(error).then_some(ENVIRONMENT_NOT_FOUND_EXIT_CODE)
+}
+
 /// That no environment in `location` is named `target_ref`, and the command
 /// that lists them (docs/dev/CLI-PARITY.md, A1).
 fn no_environment(location: VmLocation, target_ref: &str) -> anyhow::Error {
@@ -99,9 +127,18 @@ fn no_environment(location: VmLocation, target_ref: &str) -> anyhow::Error {
         VmLocation::Cloud => "cloud",
     };
     crate::error_report::with_next_step(
-        anyhow::anyhow!("no {word} environment is named {target_ref:?}"),
+        anyhow::Error::new(EnvironmentNotFound(format!(
+            "no {word} environment is named {target_ref:?}"
+        ))),
         format!("cw {} ls", placement_flag(location)),
     )
+}
+
+/// That no environment in either placement is named `target_ref`.
+pub(crate) fn no_environment_anywhere(target_ref: &str) -> anyhow::Error {
+    anyhow::Error::new(EnvironmentNotFound(format!(
+        "environment {target_ref:?} not found"
+    )))
 }
 
 /// That no local environment is named `target_ref`, and the command that
@@ -453,6 +490,12 @@ pub(crate) fn already_line(name: &str, already: Already) -> String {
         Already::Hibernated => "hibernated",
     };
     format!("Environment {name} is already {state}.\n")
+}
+
+/// What `cw rm --if-exists` prints in text mode when the named environment is
+/// already absent: one plain line and exit 0.
+pub(crate) fn already_absent_line(name: &str) -> String {
+    format!("Environment {name} does not exist.\n")
 }
 
 /// A lifecycle wait that Ctrl-C ended. Its text is the one line that says
@@ -850,5 +893,49 @@ mod tests {
                 "expected full durable summary for stdout_tty={stdout_tty}, stderr_tty={stderr_tty}"
             );
         }
+    }
+
+    #[test]
+    fn missing_environment_errors_exit_3_and_preserve_rendered_shape() {
+        let local = no_local_environment("missing");
+        assert!(is_environment_not_found(&local));
+        assert_eq!(
+            crate::failure_exit_code(&local),
+            ENVIRONMENT_NOT_FOUND_EXIT_CODE
+        );
+        assert_eq!(
+            crate::error_report::render(&local, PLAIN),
+            "✗ No local environment is named \"missing\"\n→ cw --local ls\n"
+        );
+
+        let cloud = no_cloud_environment("missing");
+        assert!(is_environment_not_found(&cloud));
+        assert_eq!(
+            crate::failure_exit_code(&cloud),
+            ENVIRONMENT_NOT_FOUND_EXIT_CODE
+        );
+        assert_eq!(
+            crate::error_report::render(&cloud, PLAIN),
+            "✗ No cloud environment is named \"missing\"\n→ cw --cloud ls\n"
+        );
+
+        let anywhere = no_environment_anywhere("missing");
+        assert!(is_environment_not_found(&anywhere));
+        assert_eq!(
+            crate::failure_exit_code(&anywhere),
+            ENVIRONMENT_NOT_FOUND_EXIT_CODE
+        );
+
+        let network = anyhow::anyhow!("connection refused");
+        assert!(!is_environment_not_found(&network));
+        assert_eq!(crate::failure_exit_code(&network), 1);
+    }
+
+    #[test]
+    fn already_absent_says_so_in_one_line() {
+        assert_eq!(
+            already_absent_line("app"),
+            "Environment app does not exist.\n"
+        );
     }
 }

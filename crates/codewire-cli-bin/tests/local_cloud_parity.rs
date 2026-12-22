@@ -472,12 +472,13 @@ async fn representative_commands_behave_the_same_in_local_and_cloud() {
         // Inventory
         (&["ls"], 0, None),
         (&["ls", "--output", "json"], 0, None),
-        (&["info", "parity-missing"], 1, None),
+        (&["info", "parity-missing"], 3, None),
         (&["use"], 1, None),
         // Lifecycle
-        (&["start", "parity-missing"], 1, None),
-        (&["stop", "parity-missing"], 1, None),
-        (&["rm", "parity-missing", "--yes"], 1, None),
+        (&["start", "parity-missing"], 3, None),
+        (&["stop", "parity-missing"], 3, None),
+        (&["rm", "parity-missing", "--yes"], 3, None),
+        (&["rm", "parity-missing", "--if-exists"], 0, None),
         (&["prune"], 0, None),
         (&["prune", "--dry-run"], 0, None),
         // Create, run, exec

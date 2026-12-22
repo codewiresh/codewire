@@ -300,10 +300,25 @@ pub(super) async fn platform_info(
 ) -> anyhow::Result<()> {
     let env_ref = args.environment.as_deref().unwrap_or("self");
     let environment_id = resolve_environment_id(environment_client, org_id, env_ref).await?;
-    let environment = environment_client
+    let environment = match environment_client
         .get_environment(org_id, &environment_id)
         .await
-        .context("get environment")?;
+    {
+        Ok(environment) => environment,
+        Err(error)
+            if error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<codewire_client::ClientError>())
+                .is_some_and(|client_error| {
+                    client_error.code() == codewire_client::ErrorCode::NotFound
+                }) =>
+        {
+            return Err(super::super::lifecycle_output::no_cloud_environment(
+                env_ref,
+            ));
+        }
+        Err(error) => return Err(error).context("get environment"),
+    };
     let sandbox_socket = crate::sandbox_api_client::discover_sandbox_api_socket(&OsEnv).is_some()
         && config::Env::var(&OsEnv, config::CODEWIRE_API_KEY_ENV).is_none();
     // Managed conversations are read only while it runs and isn't suspended (#2982).

@@ -1004,6 +1004,7 @@ pub(super) fn stop_result(environment: &v1::Environment) -> ResultBlock {
 pub(crate) async fn remove_native_environment(
     name: &str,
     yes: bool,
+    if_exists: bool,
     output: OutputFormat,
 ) -> anyhow::Result<()> {
     let caps = crate::commands::lifecycle_output::capabilities(output);
@@ -1027,6 +1028,16 @@ pub(crate) async fn remove_native_environment(
         Ok(removed) => {
             progress.complete();
             removed
+        }
+        Err(status) if status.code() == tonic::Code::NotFound => {
+            if if_exists {
+                progress.complete();
+                return crate::commands::environment::remove::print_already_absent(name, output);
+            }
+            let _ = progress.fail(); // NotFound replaces the stage name.
+            return Err(crate::commands::lifecycle_output::no_local_environment(
+                name,
+            ));
         }
         Err(status) => {
             let stage = progress.fail();

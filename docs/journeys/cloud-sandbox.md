@@ -940,6 +940,12 @@ server it belongs to and says what it can do, instead of asking for a URL.
     second start `Environment walk is already running.`, each exiting 0, as
     `cw --local stop` and `cw --local start` of a local VM do (not yet
     observed);
+  - `cw info` and `cw rm` on a missing environment exit `3` in both
+    placements (distinct from `1` for network/auth/other errors), and
+    `cw rm --if-exists` on a missing environment prints
+    `Environment NAME does not exist.` (JSON:
+    `{"environment": "NAME", "deleted": false, "not_found": true}`) and exits
+    `0` without prompting (#5044; not yet observed on Dev);
   - stopping an environment in `error` transitions it to `stopped` and
     releases its compute resources in both placements (#4979; not yet
     observed);

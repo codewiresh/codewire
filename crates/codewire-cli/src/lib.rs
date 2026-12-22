@@ -923,11 +923,12 @@ pub use error_report::report_error;
 
 /// The exit status for an error `main` reports: 130 when Ctrl-C ended a
 /// lifecycle wait (`cw start`, `cw create` and the like), whose text already
-/// says what continues in the background; 2 when `cw identity token` ran
-/// outside a cloud Sandbox; otherwise 1.
+/// says what continues in the background; 3 when a named environment does not
+/// exist; 2 when `cw identity token` ran outside a cloud Sandbox; otherwise 1.
 pub fn failure_exit_code(error: &anyhow::Error) -> i32 {
     wsl_delegate::exit_code(error)
         .or_else(|| commands::lifecycle_output::interrupted_exit_code(error))
+        .or_else(|| commands::lifecycle_output::environment_not_found_exit_code(error))
         .or_else(|| identity_token::exit_code(error))
         .unwrap_or(1)
 }

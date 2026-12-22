@@ -18,7 +18,7 @@ mod policy_notice;
 mod report_text;
 pub(crate) use report_text::format_env_report_text;
 pub(crate) mod progress;
-mod remove;
+pub(crate) mod remove;
 mod runtime;
 mod server_errors;
 mod shown;
@@ -1763,13 +1763,25 @@ async fn handle_unified_environment_lifecycle(
     placement: Option<EnvironmentPlacement>,
     command: UnifiedEnvironmentLifecycle,
 ) -> anyhow::Result<()> {
-    let target = resolve_unified_environment_target(
+    let target = match resolve_unified_environment_target(
         globals,
         placement,
         command.environment(),
         command.command_name(),
     )
-    .await?;
+    .await
+    {
+        Ok(target) => target,
+        Err(error) => {
+            if let UnifiedEnvironmentLifecycle::Remove(args) = &command
+                && args.if_exists
+                && lifecycle_output::is_environment_not_found(&error)
+            {
+                return remove::print_already_absent(command.environment(), args.output);
+            }
+            return Err(error);
+        }
+    };
     match (target, command) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         (UnifiedEnvironmentTarget::NativeLocal(name), UnifiedEnvironmentLifecycle::Start(args)) => {
@@ -1803,7 +1815,15 @@ async fn handle_unified_environment_lifecycle(
         (
             UnifiedEnvironmentTarget::NativeLocal(name),
             UnifiedEnvironmentLifecycle::Remove(args),
-        ) => Box::pin(remove_native_environment(&name, args.yes, args.output)).await,
+        ) => {
+            Box::pin(remove_native_environment(
+                &name,
+                args.yes,
+                args.if_exists,
+                args.output,
+            ))
+            .await
+        }
         (UnifiedEnvironmentTarget::Platform(id), lifecycle) => {
             let command = match lifecycle {
                 UnifiedEnvironmentLifecycle::Start(args) => EnvCommand::Start(args.of(id)),
@@ -1833,6 +1853,7 @@ async fn handle_unified_environment_lifecycle(
                     all: false,
                     except: Vec::new(),
                     include_hosts: false,
+                    if_exists: args.if_exists,
                     yes: args.yes,
                     output: args.output,
                 }),
@@ -2018,7 +2039,7 @@ pub(crate) async fn resolve_unified_environment_target_with(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     match platform_match {
         Some((id, _)) => Ok(UnifiedEnvironmentTarget::Platform(id)),
-        None => anyhow::bail!("environment {target_ref:?} not found"),
+        None => Err(super::lifecycle_output::no_environment_anywhere(target_ref)),
     }
 }
 

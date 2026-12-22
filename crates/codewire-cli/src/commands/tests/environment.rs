@@ -2172,7 +2172,20 @@ fn env_lifecycle_parsers_accept_targets_and_output() {
     };
     assert_eq!(args.environment.as_deref(), Some("builder"));
     assert!(!args.all);
+    assert!(!args.if_exists);
     assert!(args.yes);
+
+    let cli = Cli::try_parse_from(["cw", "rm", "builder", "--if-exists"]).unwrap();
+    let (_, _, EnvCommand::Rm(args)) = env_operation(cli) else {
+        panic!("expected env delete command");
+    };
+    assert_eq!(args.environment.as_deref(), Some("builder"));
+    assert!(!args.all);
+    assert!(args.if_exists);
+    assert!(!args.yes);
+
+    // --if-exists conflicts with --all.
+    assert!(Cli::try_parse_from(["cw", "rm", "--cloud", "--all", "--if-exists"]).is_err());
 
     // #2900: `cw rm --local|--cloud --all --except NAME`
     let cli = Cli::try_parse_from([

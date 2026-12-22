@@ -6,6 +6,32 @@ use std::future::Future;
 
 use super::*;
 
+/// Prints the `cw rm --if-exists` result when the named environment is already
+/// absent, and returns `Ok(())`.
+pub(crate) fn print_already_absent(requested: &str, output: OutputFormat) -> anyhow::Result<()> {
+    match output {
+        OutputFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "environment": requested,
+                    "deleted": false,
+                    "not_found": true,
+                }))?
+            );
+        }
+        OutputFormat::Text => {
+            print!(
+                "{}",
+                super::lifecycle_output::already_absent_line(&super::progress::terminal_text(
+                    requested
+                ))
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `cw rm ENV` in the cloud: the confirmation, the removal and its result.
 pub(super) async fn remove(
     platform: &config::ResolvedPlatformConfig,
@@ -18,7 +44,15 @@ pub(super) async fn remove(
         .environment
         .as_deref()
         .context("an environment name or ID is required")?;
-    let environment_id = resolve_environment_id(environment_client, org_id, requested).await?;
+    let environment_id = match resolve_environment_id(environment_client, org_id, requested).await {
+        Ok(environment_id) => environment_id,
+        Err(error)
+            if args.if_exists && super::lifecycle_output::is_environment_not_found(&error) =>
+        {
+            return print_already_absent(requested, args.output);
+        }
+        Err(error) => return Err(error),
+    };
     let caps = super::lifecycle_output::capabilities(args.output);
     let shown = display_name_for(
         environment_client,
@@ -701,5 +735,114 @@ mod tests {
         let err = confirm_remove_all("Remove 2?", false, OutputFormat::Json).unwrap_err();
         assert!(err.to_string().contains("--yes"), "{err}");
         assert!(confirm_remove_all("Remove 2?", true, OutputFormat::Json).unwrap());
+    }
+
+    #[tokio::test]
+    async fn cloud_remove_if_exists_succeeds_on_missing_and_preserves_other_errors() {
+        use buffa::Message as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.EnvironmentService/ListEnvironments"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/proto")
+                    .set_body_bytes(
+                        codewire_client::ListEnvironmentsResponse::default().encode_to_vec(),
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let platform =
+            config::ResolvedPlatformConfig::static_token(server.uri(), "test-token", false, None);
+        let client = EnvironmentClient::new(&platform).unwrap();
+        let config_dir = Path::new("/nonexistent");
+
+        // Without --if-exists, missing environment fails with exit code 3.
+        let err = remove(
+            &platform,
+            config_dir,
+            &client,
+            "org-1",
+            EnvDeleteArgs {
+                environment: Some("missing-env".to_owned()),
+                all: false,
+                except: Vec::new(),
+                include_hosts: false,
+                if_exists: false,
+                yes: true,
+                output: OutputFormat::Json,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(super::lifecycle_output::is_environment_not_found(&err));
+        assert_eq!(
+            crate::failure_exit_code(&err),
+            super::lifecycle_output::ENVIRONMENT_NOT_FOUND_EXIT_CODE
+        );
+
+        // With --if-exists, missing environment succeeds without prompting even when --yes is false.
+        remove(
+            &platform,
+            config_dir,
+            &client,
+            "org-1",
+            EnvDeleteArgs {
+                environment: Some("missing-env".to_owned()),
+                all: false,
+                except: Vec::new(),
+                include_hosts: false,
+                if_exists: true,
+                yes: false,
+                output: OutputFormat::Json,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Auth/server errors are never masked by --if-exists and keep exit code 1.
+        let failing_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.EnvironmentService/ListEnvironments"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .insert_header("content-type", "application/json")
+                    .set_body_json(serde_json::json!({
+                        "code": "internal",
+                        "message": "backend unavailable"
+                    })),
+            )
+            .mount(&failing_server)
+            .await;
+        let failing_platform = config::ResolvedPlatformConfig::static_token(
+            failing_server.uri(),
+            "test-token",
+            false,
+            None,
+        );
+        let failing_client = EnvironmentClient::new(&failing_platform).unwrap();
+        let err = remove(
+            &failing_platform,
+            config_dir,
+            &failing_client,
+            "org-1",
+            EnvDeleteArgs {
+                environment: Some("missing-env".to_owned()),
+                all: false,
+                except: Vec::new(),
+                include_hosts: false,
+                if_exists: true,
+                yes: true,
+                output: OutputFormat::Text,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!super::lifecycle_output::is_environment_not_found(&err));
+        assert_eq!(crate::failure_exit_code(&err), 1);
     }
 }
