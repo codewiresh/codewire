@@ -347,7 +347,7 @@ spec:
         !('codewire.sh/isolation-tier' in object.metadata.labels) &&
         (!has(object.metadata.annotations) || !('codewire.sh/confidential-init-data' in object.metadata.annotations)) &&
         request.name.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}$') &&
-        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/runtime-profile', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation'] || (variables.migrationTargetPod && k == 'codewire.sh/migration-target')) &&
+        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/runtime-profile', 'codewire.sh/claimed', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation'] || (variables.migrationTargetPod && k == 'codewire.sh/migration-target')) &&
         (!('codewire.sh/migration-target' in object.metadata.labels) || variables.migrationTargetPod) &&
         (variables.gvisorPod ? ('codewire.sh/runtime-profile' in object.metadata.labels && object.metadata.labels['codewire.sh/runtime-profile'] == 'gvisor') : !('codewire.sh/runtime-profile' in object.metadata.labels)) &&
         object.metadata.labels['codewire.sh/type'] == 'workspace' &&
@@ -365,22 +365,25 @@ spec:
         !variables.isUpdate || (
         has(oldObject.metadata.labels) && has(object.metadata.labels) &&
         oldObject.metadata.labels.all(k, k in object.metadata.labels && object.metadata.labels[k] == oldObject.metadata.labels[k]) &&
-        object.metadata.labels.all(k, k in oldObject.metadata.labels || k in variables.identity) &&
+        object.metadata.labels.all(k, k in oldObject.metadata.labels || k in variables.identity || k == 'codewire.sh/claimed') &&
         !variables.identity.exists(k, k in oldObject.metadata.labels) &&
+        !('codewire.sh/claimed' in oldObject.metadata.labels) &&
         variables.identity.all(k, k in object.metadata.labels) &&
+        (!('codewire.sh/claimed' in object.metadata.labels) || object.metadata.labels['codewire.sh/claimed'] == 'true') &&
         object.metadata.labels['codewire.sh/environment-id'].matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') &&
         size(object.metadata.labels['codewire.sh/org-id']) > 0 &&
         object.metadata.labels['codewire.sh/environment-operation-generation'].matches('^[0-9]+$') &&
         (has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
         (has(object.metadata.finalizers) ? object.metadata.finalizers : []) == (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
         object.spec == oldObject.spec)
-      message: direct warm-pool Pod UPDATE may only stamp the three environment identity labels once on an unclaimed slot without changing spec, annotations, finalizers or existing labels
+      message: direct warm-pool Pod UPDATE may only stamp the three environment identity labels (and optional codewire.sh/claimed=true) once on an unclaimed slot without changing spec, annotations, finalizers or existing labels
     # CREATE is either pool mode (no identity labels) or Start-from-stopped
     # mode (all three identity labels valid).
     - expression: >-
         !variables.isCreate || (
-        !variables.identity.exists(k, k in object.metadata.labels) || (
+        (!variables.identity.exists(k, k in object.metadata.labels) && !('codewire.sh/claimed' in object.metadata.labels)) || (
         variables.identity.all(k, k in object.metadata.labels) &&
+        (!('codewire.sh/claimed' in object.metadata.labels) || object.metadata.labels['codewire.sh/claimed'] == 'true') &&
         object.metadata.labels['codewire.sh/environment-id'].matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') &&
         size(object.metadata.labels['codewire.sh/org-id']) > 0 &&
         object.metadata.labels['codewire.sh/environment-operation-generation'].matches('^[0-9]+$')))

@@ -35,8 +35,9 @@ use crate::sandbox::warm_pool::{
     POOL_REVISION_ANNOTATION, WARM_POOL_NAME_PREFIX, is_warm_pool_name,
 };
 use crate::sandbox::{
-    DIRECT_CLAIM_PREFIX, DIRECT_WARM_POOL_LABEL, LABEL_ENV_ID, LABEL_OPERATION_GENERATION,
-    LABEL_ORG_ID, LABEL_TYPE, MIGRATION_TARGET_LABEL, RUNTIME_PROFILE_LABEL,
+    DIRECT_CLAIM_PREFIX, DIRECT_WARM_POOL_LABEL, LABEL_CLAIMED, LABEL_ENV_ID,
+    LABEL_OPERATION_GENERATION, LABEL_ORG_ID, LABEL_TYPE, MIGRATION_TARGET_LABEL,
+    RUNTIME_PROFILE_LABEL,
 };
 
 /// Slot name prefix pinned by `codewire-orchestration-direct-warm-pool` VAP.
@@ -371,6 +372,9 @@ fn render_direct_slot_objects_inner(
         labels.insert(EGRESS_MODE_LABEL.to_owned(), egress_mode.to_owned());
     }
     if let Some(id) = start_identity {
+        if !is_confidential {
+            labels.insert(LABEL_CLAIMED.to_owned(), "true".to_owned());
+        }
         labels.insert(LABEL_ENV_ID.to_owned(), id.environment_id.to_owned());
         labels.insert(LABEL_ORG_ID.to_owned(), id.organization_id.to_owned());
         labels.insert(
@@ -601,21 +605,23 @@ fn switch_pod_spec_to_existing_volume(pod_spec: &mut Value) {
     }
 }
 
-/// JSON Patch operations that stamp the three environment identity labels once
-/// on an unclaimed direct warm-Pod, fenced by the observed `pod_uid`.
+/// JSON Patch operations that stamp the three environment identity labels and
+/// the low-cardinality `codewire.sh/claimed=true` marker once on an unclaimed
+/// direct warm-Pod, fenced by the observed `pod_uid`.
 pub fn identity_label_json_patch(
     pod_uid: &str,
     env_id: &str,
     org_id: &str,
     operation_generation: i64,
 ) -> Value {
-    let mut ops = Vec::with_capacity(4);
+    let mut ops = Vec::with_capacity(5);
     ops.push(json!({
         "op": "test",
         "path": "/metadata/uid",
         "value": pod_uid,
     }));
     for (key, value) in [
+        (LABEL_CLAIMED, "true".to_owned()),
         (LABEL_ENV_ID, env_id.to_owned()),
         (LABEL_ORG_ID, org_id.to_owned()),
         (LABEL_OPERATION_GENERATION, operation_generation.to_string()),

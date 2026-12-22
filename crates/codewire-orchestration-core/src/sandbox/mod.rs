@@ -37,6 +37,11 @@ pub const LABEL_TYPE: &str = "codewire.sh/type";
 
 /// Direct warm-Pod pool label, static NetworkPolicy names, and claim prefix (#7060, #7140).
 pub const DIRECT_WARM_POOL_LABEL: &str = "codewire.sh/direct-warm-pool";
+/// Low-cardinality boolean marker (`"true"`) stamped on claimed direct Pods
+/// alongside the per-environment identity labels so `cw-direct-warm-claimed`
+/// and `cw-live-migration` can select claimed Pods without depending on
+/// per-sandbox UUID `codewire.sh/environment-id` in CNI identities (#7838).
+pub const LABEL_CLAIMED: &str = "codewire.sh/claimed";
 pub const RUNTIME_PROFILE_LABEL: &str = "codewire.sh/runtime-profile";
 /// Label gating a `standard` raw Block live-migration target Pod in the
 /// `codewire-orchestration-direct-warm-pool` VAP and `cw-live-migration`

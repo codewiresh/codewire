@@ -220,7 +220,7 @@ pub fn lockdown_applied_with_policies(
                 policy: claimed_name.to_owned(),
             });
         }
-        if !selects_direct_claimed(expected_claimed, guest) {
+        if !selects_direct_claimed(&claimed.facts, guest) {
             return Err(LockdownRefusal::PolicyDoesNotSelect);
         }
         claimed_name
@@ -279,24 +279,102 @@ fn is_direct_claimed_policy(
 }
 
 /// Whether `policy` is the cluster-owned `cw-live-migration` NetworkPolicy
-/// with the exact rendered spec (#8023). Never accepted by name alone.
+/// with the exact rendered spec (#8023), or its low-cardinality claimed-label
+/// selector variant (`codewire.sh/claimed In ["true"]`, #7838). Never accepted
+/// by name alone.
 fn is_live_migration_policy(
     policy: &NamedNetworkPolicy,
     rendered: Option<&NetworkPolicyFacts>,
 ) -> bool {
-    policy.name == crate::sandbox::LIVE_MIGRATION_NETWORK_POLICY && rendered == Some(&policy.facts)
+    policy.name == crate::sandbox::LIVE_MIGRATION_NETWORK_POLICY
+        && rendered.is_some_and(|expected| live_migration_facts_match(&policy.facts, expected))
+}
+
+/// Whether a live `cw-live-migration` NetworkPolicy matches `expected` exactly
+/// or differs only by replacing all three `codewire.sh/environment-id: Exists`
+/// selector expressions (podSelector, ingress peer, egress peer) with
+/// `codewire.sh/claimed In ["true"]` (#7838).
+pub fn live_migration_facts_match(
+    live: &NetworkPolicyFacts,
+    expected: &NetworkPolicyFacts,
+) -> bool {
+    if live == expected {
+        return true;
+    }
+    claimed_label_live_migration_spec(&expected.spec).is_some_and(|variant| live.spec == variant)
+}
+
+/// Replace `codewire.sh/environment-id: Exists` with
+/// `codewire.sh/claimed In ["true"]` in a `podSelector.matchExpressions` array.
+fn swap_env_id_exists_to_claimed_in_expressions(expressions: &mut [serde_json::Value]) -> bool {
+    let claimed_expr = serde_json::json!({
+        "key": crate::sandbox::LABEL_CLAIMED,
+        "operator": "In",
+        "values": ["true"],
+    });
+    let mut replaced = false;
+    for req in expressions.iter_mut() {
+        if req.get("key").and_then(serde_json::Value::as_str) == Some(LABEL_ENV_ID)
+            && req.get("operator").and_then(serde_json::Value::as_str) == Some("Exists")
+        {
+            *req = claimed_expr.clone();
+            replaced = true;
+        }
+    }
+    replaced
+}
+
+fn claimed_label_direct_warm_spec(expected: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut variant = expected.clone();
+    let expressions = variant
+        .pointer_mut("/podSelector/matchExpressions")
+        .and_then(serde_json::Value::as_array_mut)?;
+    swap_env_id_exists_to_claimed_in_expressions(expressions).then_some(variant)
+}
+
+fn claimed_label_live_migration_spec(expected: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut variant = expected.clone();
+    let pod_swapped = variant
+        .pointer_mut("/podSelector/matchExpressions")
+        .and_then(serde_json::Value::as_array_mut)
+        .is_some_and(|exprs| swap_env_id_exists_to_claimed_in_expressions(exprs));
+    let ingress_swapped = variant
+        .pointer_mut("/ingress/0/from/0/podSelector/matchExpressions")
+        .and_then(serde_json::Value::as_array_mut)
+        .is_some_and(|exprs| swap_env_id_exists_to_claimed_in_expressions(exprs));
+    let egress_swapped = variant
+        .pointer_mut("/egress/0/to/0/podSelector/matchExpressions")
+        .and_then(serde_json::Value::as_array_mut)
+        .is_some_and(|exprs| swap_env_id_exists_to_claimed_in_expressions(exprs));
+    (pod_swapped && ingress_swapped && egress_swapped).then_some(variant)
 }
 
 /// Whether a live `cw-direct-warm-claimed` NetworkPolicy matches `expected`.
 ///
-/// Accepts an exact match (or its pre-#3319 world-peers variant), or during
-/// the rolling transition to `gvisor` exclusion (#6935) an otherwise matching
-/// spec whose only difference is omitting the
+/// Accepts an exact match (or its pre-#3319 world-peers variant), its
+/// low-cardinality `codewire.sh/claimed In ["true"]` selector variant (#7838),
+/// or during the rolling transition to `gvisor` exclusion (#6935) an otherwise
+/// matching spec whose only difference is omitting the
 /// `codewire.sh/runtime-profile NotIn ["gvisor"]` selector expression. Because
 /// `gvisor`'s `expected` spec never contains `standard`'s world UDP 31000
 /// ingress rule, a legacy `standard` policy still fails closed for `gvisor`
 /// Pods until GitOps adds the `NotIn` selector.
 pub fn direct_warm_claimed_facts_match(
+    live: &NetworkPolicyFacts,
+    expected: &NetworkPolicyFacts,
+) -> bool {
+    if direct_warm_claimed_spec_matches_with_gvisor_fallback(live, expected) {
+        return true;
+    }
+    claimed_label_direct_warm_spec(&expected.spec).is_some_and(|variant| {
+        direct_warm_claimed_spec_matches_with_gvisor_fallback(
+            live,
+            &NetworkPolicyFacts { spec: variant },
+        )
+    })
+}
+
+fn direct_warm_claimed_spec_matches_with_gvisor_fallback(
     live: &NetworkPolicyFacts,
     expected: &NetworkPolicyFacts,
 ) -> bool {
@@ -477,9 +555,9 @@ fn selects(policy: &NetworkPolicyFacts, guest: &MemberFacts) -> bool {
 }
 
 /// Whether `cw-direct-warm-claimed` strictly selects `guest`: its selector must
-/// require both `codewire.sh/direct-warm-pool` Exists and
-/// `codewire.sh/environment-id` Exists, and every selector term must hold with
-/// no unknown operator.
+/// require `codewire.sh/direct-warm-pool` Exists plus either
+/// `codewire.sh/environment-id` Exists or `codewire.sh/claimed In ["true"]`,
+/// and every selector term must hold with no unknown operator.
 fn selects_direct_claimed(policy: &NetworkPolicyFacts, guest: &MemberFacts) -> bool {
     let Some(selector) = policy.spec.get("podSelector") else {
         return false;
@@ -496,7 +574,17 @@ fn selects_direct_claimed(policy: &NetworkPolicyFacts, guest: &MemberFacts) -> b
                 && req.get("operator").and_then(serde_json::Value::as_str) == Some("Exists")
         })
     };
-    if !has_exists(crate::sandbox::DIRECT_WARM_POOL_LABEL) || !has_exists(LABEL_ENV_ID) {
+    let has_claimed_true = expressions.iter().any(|req| {
+        req.get("key").and_then(serde_json::Value::as_str) == Some(crate::sandbox::LABEL_CLAIMED)
+            && req.get("operator").and_then(serde_json::Value::as_str) == Some("In")
+            && req
+                .get("values")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|vals| vals.len() == 1 && vals[0].as_str() == Some("true"))
+    });
+    if !has_exists(crate::sandbox::DIRECT_WARM_POOL_LABEL)
+        || (!has_exists(LABEL_ENV_ID) && !has_claimed_true)
+    {
         return false;
     }
     let labels_hold = selector.get("matchLabels").is_none_or(|labels| {

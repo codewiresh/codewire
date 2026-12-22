@@ -98,6 +98,7 @@ fn render_direct_slot_objects_pool_mode_and_start_mode_for_runc_and_gvisor() {
             pod_labels.get(LABEL_TYPE).map(String::as_str),
             Some("workspace")
         );
+        assert!(!pod_labels.contains_key(LABEL_CLAIMED));
         assert!(!pod_labels.contains_key(LABEL_ENV_ID));
         assert!(!pod_labels.contains_key(LABEL_ORG_ID));
         assert!(!pod_labels.contains_key(LABEL_OPERATION_GENERATION));
@@ -177,6 +178,10 @@ fn render_direct_slot_objects_pool_mode_and_start_mode_for_runc_and_gvisor() {
         .expect("render start slot");
         let start_labels = start_objs.pod.metadata.labels.as_ref().unwrap();
         assert_eq!(
+            start_labels.get(LABEL_CLAIMED).map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
             start_labels.get(LABEL_ENV_ID).map(String::as_str),
             Some("11111111-1111-1111-1111-111111111111")
         );
@@ -205,6 +210,7 @@ fn identity_label_patch_fences_uid_and_escapes_slashes() {
         patch,
         json!([
             { "op": "test", "path": "/metadata/uid", "value": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" },
+            { "op": "add", "path": "/metadata/labels/codewire.sh~1claimed", "value": "true" },
             { "op": "add", "path": "/metadata/labels/codewire.sh~1environment-id", "value": "11111111-1111-1111-1111-111111111111" },
             { "op": "add", "path": "/metadata/labels/codewire.sh~1org-id", "value": "org-42" },
             { "op": "add", "path": "/metadata/labels/codewire.sh~1environment-operation-generation", "value": "2" },

@@ -1440,3 +1440,161 @@ fn confidential_lockdown_accepts_7777_only_and_refuses_ssh_or_preview_ingress() 
         differs(&policy_name(ENVIRONMENT))
     );
 }
+
+#[test]
+fn low_cardinality_claimed_label_selectors_satisfy_lockdown_and_fail_closed() {
+    use crate::sandbox::template::{
+        RUNTIME_PROFILE_STANDARD, render_direct_warm_claimed_network_policy,
+        render_direct_warm_pool_network_policy, render_live_migration_network_policy,
+        render_workspace_daemon_network_policy,
+    };
+
+    let mut standard_opts = broker_template_opts(RUNTIME_PROFILE_STANDARD);
+    standard_opts.environment_id = ENVIRONMENT.into();
+    let own_facts = NetworkPolicyFacts {
+        spec: render_workspace_daemon_network_policy("dev-sandboxes", &standard_opts)["spec"]
+            .clone(),
+    };
+    let pool_facts = NetworkPolicyFacts {
+        spec: render_direct_warm_pool_network_policy(&standard_opts)["spec"].clone(),
+    };
+    let expected_claimed_facts = NetworkPolicyFacts {
+        spec: render_direct_warm_claimed_network_policy(&standard_opts)["spec"].clone(),
+    };
+    let expected_migration_facts = NetworkPolicyFacts {
+        spec: render_live_migration_network_policy()["spec"].clone(),
+    };
+
+    let swap_to_claimed = |exprs: &mut Vec<serde_json::Value>| {
+        for req in exprs.iter_mut() {
+            if req.get("key").and_then(serde_json::Value::as_str) == Some(LABEL_ENV_ID)
+                && req.get("operator").and_then(serde_json::Value::as_str) == Some("Exists")
+            {
+                *req = json!({
+                    "key": crate::sandbox::LABEL_CLAIMED,
+                    "operator": "In",
+                    "values": ["true"],
+                });
+            }
+        }
+    };
+
+    let mut live_claimed_v2 = expected_claimed_facts.clone();
+    swap_to_claimed(
+        live_claimed_v2.spec["podSelector"]["matchExpressions"]
+            .as_array_mut()
+            .unwrap(),
+    );
+    let mut live_migration_v2 = expected_migration_facts.clone();
+    swap_to_claimed(
+        live_migration_v2.spec["podSelector"]["matchExpressions"]
+            .as_array_mut()
+            .unwrap(),
+    );
+    swap_to_claimed(
+        live_migration_v2.spec["ingress"][0]["from"][0]["podSelector"]["matchExpressions"]
+            .as_array_mut()
+            .unwrap(),
+    );
+    swap_to_claimed(
+        live_migration_v2.spec["egress"][0]["to"][0]["podSelector"]["matchExpressions"]
+            .as_array_mut()
+            .unwrap(),
+    );
+
+    let mut guest_with_claimed = bound();
+    guest_with_claimed.controllers.clear();
+    guest_with_claimed.labels.insert(
+        crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
+        "cw-pool-2000m-8192mi-120gi-44f0fd83".into(),
+    );
+    guest_with_claimed
+        .labels
+        .insert(crate::sandbox::LABEL_CLAIMED.into(), "true".into());
+
+    let expected = LockdownExpected {
+        own: Some(&own_facts),
+        template: None,
+        warm_bridge: None,
+        direct_pool: Some(&pool_facts),
+        direct_claimed: Some(&expected_claimed_facts),
+        live_migration: Some(&expected_migration_facts),
+    };
+
+    let pool_name = crate::sandbox::DIRECT_WARM_POOL_NETWORK_POLICY;
+    let claimed_name = crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY;
+    let migration_name = crate::sandbox::LIVE_MIGRATION_NETWORK_POLICY;
+
+    // Live policies using codewire.sh/claimed=true pass for a claimed direct Pod carrying the label.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &guest_with_claimed,
+            ENVIRONMENT,
+            &expected,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, live_claimed_v2.clone()),
+                named(migration_name, live_migration_v2.clone()),
+            ],
+        ),
+        Ok(())
+    );
+
+    // A direct Pod missing codewire.sh/claimed=true must fail closed against a live claimed-label policy.
+    let mut guest_without_claimed = guest_with_claimed.clone();
+    guest_without_claimed
+        .labels
+        .remove(crate::sandbox::LABEL_CLAIMED);
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &guest_without_claimed,
+            ENVIRONMENT,
+            &expected,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, live_claimed_v2.clone()),
+            ],
+        ),
+        Err(LockdownRefusal::PolicyDoesNotSelect)
+    );
+
+    // A live cw-direct-warm-claimed that relaxes codewire.sh/claimed to Exists or ["true","false"] fails closed.
+    let mut widened_claimed = live_claimed_v2.clone();
+    widened_claimed.spec["podSelector"]["matchExpressions"][1] = json!({
+        "key": crate::sandbox::LABEL_CLAIMED,
+        "operator": "Exists",
+    });
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &guest_with_claimed,
+            ENVIRONMENT,
+            &expected,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, widened_claimed),
+            ],
+        ),
+        differs(claimed_name)
+    );
+
+    // Partial swap on cw-live-migration (only podSelector swapped, ingress/egress left on environment-id) fails closed.
+    let mut partial_migration = expected_migration_facts.clone();
+    swap_to_claimed(
+        partial_migration.spec["podSelector"]["matchExpressions"]
+            .as_array_mut()
+            .unwrap(),
+    );
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &guest_with_claimed,
+            ENVIRONMENT,
+            &expected,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, live_claimed_v2),
+                named(migration_name, partial_migration),
+            ],
+        ),
+        differs(migration_name)
+    );
+}
