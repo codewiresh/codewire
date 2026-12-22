@@ -18,7 +18,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use uuid::Uuid;
 
 use super::openai_serve::redacted_openai;
-use super::swap::{Presented, credential_conflict_response, forwarded_body};
+use super::swap::{Presented, SwapCarrier, credential_conflict_response, forwarded_body};
 use super::{
     BrokerHttpResponse, BrokerLeaseProvider, BrokerRequestError, BrokerUpgradedStream,
     BrokerUpstreamRequest, BrokerUpstreamResponse, BrokerUpstreamTransport, BrokerUpstreamUpgrade,
@@ -31,10 +31,14 @@ use crate::transparent::without_framing;
 use crate::{BrokerCredentialLease as _, PreparedOpenAiRequest, PreparedOpenAiResponse};
 
 /// The slot, host and path of every handshake that may upgrade: Codex's
-/// model call, which the pinned Codex opens as a WebSocket and falls back to
-/// HTTPS POST for. Token endpoints never upgrade.
-const UPGRADABLE: [(&str, &str, &str); 1] =
-    [("codex", "chatgpt.com", "/backend-api/codex/responses")];
+/// model call on `chatgpt.com` and OpenAI's WebSocket endpoints on
+/// `api.openai.com` (`/v1/responses`, `/v1/realtime`). Token endpoints never
+/// upgrade.
+const UPGRADABLE: [(&str, &str, &str); 3] = [
+    ("codex", "chatgpt.com", "/backend-api/codex/responses"),
+    ("openai", "api.openai.com", "/responses"),
+    ("openai", "api.openai.com", "/realtime"),
+];
 
 /// The handshake headers the client sends and the provider must see. The
 /// broker frames the request itself: `Connection` and `Upgrade` are its own.
@@ -147,7 +151,16 @@ where
             return Err(BrokerRequestError::UpstreamFailed);
         }
         let handshake = take_handshake(&mut request.headers)?;
-        let presented = match Presented::of(&request.headers) {
+        let is_openai_api = request.slot == CapabilitySlot::openai();
+        if is_openai_api && super::entry::carries_openai_stand_in(&request.headers) {
+            return Err(BrokerRequestError::SelectedCredentialOnly);
+        }
+        let presented = if is_openai_api {
+            Presented::of_for(&request.headers, SwapCarrier::Standard)
+        } else {
+            Presented::of(&request.headers)
+        };
+        let presented = match presented {
             Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
             Presented::Conflict => {
                 return Ok(BrokerUpgradeOutcome::Response(
@@ -157,21 +170,33 @@ where
             Presented::Foreign => None,
             Presented::Placeholder(placeholder) => Some(placeholder),
         };
-        let provider_request = self
-            .oauth_adapter
-            .validate_front_door(
+        let provider_request = if is_openai_api {
+            self.api_key_adapter.validate_request(
                 &request.method,
                 &request.path,
                 request.query.as_deref(),
                 request.headers,
                 request.body,
             )
-            .map_err(map_adapter_error)?;
+        } else {
+            self.oauth_adapter.validate_front_door(
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                request.headers,
+                request.body,
+            )
+        }
+        .map_err(map_adapter_error)?;
         let Some(presented) = presented else {
-            return self.forward_upgrade(provider_request, &handshake).await;
+            return self
+                .forward_upgrade(provider_request, &handshake, is_openai_api)
+                .await;
         };
         if self.placeholders.known_foreign(&request.slot, &presented) {
-            return self.forward_upgrade(provider_request, &handshake).await;
+            return self
+                .forward_upgrade(provider_request, &handshake, is_openai_api)
+                .await;
         }
         let operation = BrokerOperationId::parse(OPENAI_OPERATION)
             .map_err(|_| BrokerRequestError::InvalidRequest)?;
@@ -199,11 +224,16 @@ where
             .is_some_and(|ours| ours.ct_eq(&presented))
         {
             drop(lease);
-            return self.forward_upgrade(provider_request, &handshake).await;
+            return self
+                .forward_upgrade(provider_request, &handshake, is_openai_api)
+                .await;
         }
-        if lease.credential_metadata().authentication_kind
-            != codewire_access::CredentialAuthKind::OAuth
-        {
+        let expected_auth_kind = if is_openai_api {
+            codewire_access::CredentialAuthKind::ApiKey
+        } else {
+            codewire_access::CredentialAuthKind::OAuth
+        };
+        if lease.credential_metadata().authentication_kind != expected_auth_kind {
             return Err(BrokerRequestError::Denied);
         }
         let credential = lease.credential_metadata().id.clone();
@@ -328,6 +358,7 @@ where
         &self,
         provider_request: ValidatedOpenAiRequest,
         handshake: &HeaderMap,
+        is_openai_api: bool,
     ) -> Result<BrokerUpgradeOutcome, BrokerRequestError> {
         // A handshake names no admitted address, so it is never pinned; the
         // transport refuses a routed name it would have to resolve (#3999).
@@ -337,9 +368,12 @@ where
             headers,
             pinned,
             ..
-        } = provider_request
-            .into_forwarded()
-            .map_err(map_adapter_error)?;
+        } = if is_openai_api {
+            provider_request.into_forwarded_api()
+        } else {
+            provider_request.into_forwarded()
+        }
+        .map_err(map_adapter_error)?;
         self.untouched_forward_allowed(&target, false)?;
         let upgraded = timing::timed(
             Phase::Provider,

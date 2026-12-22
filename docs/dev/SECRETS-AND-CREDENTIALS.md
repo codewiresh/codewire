@@ -2790,14 +2790,16 @@ with the authority checks above, each route's one operation in grants
 request limit, which is below Anthropic's own. The loopback routes carry no
 WebSockets.
 
-WebSockets cross only the TLS front door (#3999), and only for Codex's model
-call, `GET chatgpt.com/backend-api/codex/responses`; any other upgrade is
-refused before a lease. The swap rule and the route's response policy cover
-the handshake: the placeholder is swapped for the sign-in, a 401 is
-refreshed and retried once under the same rule as a request's (#4974), and
-the `101`'s headers pass the response policy
-without `set-cookie`. A `101` that echoes the injected credential fails the
-upgrade. After the `101` the socket's bytes are neither read nor redacted, so a
+WebSockets cross only the TLS front door (#3999, #8472), on both local and
+hosted/platform-delegated front-door sessions, and only for Codex's model call
+(`GET chatgpt.com/backend-api/codex/responses`) and OpenAI's WebSocket
+endpoints (`GET api.openai.com/v1/responses` and `GET api.openai.com/v1/realtime`);
+any other upgrade is refused before a lease. The swap rule and the route's
+response policy cover the handshake: the placeholder is swapped for the sign-in
+or API key (refusing the `codewire-managed` stand-in on `api.openai.com`), a
+401 on a Codex sign-in is refreshed and retried once under the same rule as a
+request's (#4974), and the `101`'s headers pass the response policy without
+`set-cookie`. A `101` that echoes the injected credential fails the upgrade. After the `101` the socket's bytes are neither read nor redacted, so a
 credential the agent puts inside a frame reaches the provider as it is. While
 a swapped socket is open the broker leases its credential again every 30
 seconds; a refusal, a lease that does not answer within 5 seconds, another
@@ -4655,9 +4657,9 @@ below), and no VM is started. These rules hold:
   runner reads the pairing secret within 2 seconds of the connect, before
   the relay's delegation can be admitted, so the relay pairs at once, before
   confinement: the secret, then the role tag. Its Open lists a fixed set,
-  `CREDENTIAL_BRIDGE_DELEGATED_FRONT_DOOR_CAPABILITIES` (the front door and
-  streamed request bodies, what the platform's front-door entry serves; no
-  WebSockets, which it doesn't). The relay holds that Open until its first
+  `CREDENTIAL_BRIDGE_DELEGATED_FRONT_DOOR_CAPABILITIES` (the front door,
+  streamed request bodies, and `websocket.v1`, matching what the platform's
+  front-door entry serves). The relay holds that Open until its first
   join is accepted, or 8 seconds after the tag, inside the front door's 10:
   the front door gives all new work to the newest session as soon as it
   opens, so a session opened before its join would answer every new request

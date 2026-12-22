@@ -356,3 +356,150 @@ async fn without_the_policys_answer_a_users_own_token_opens_no_socket() {
     assert_eq!(recorded.leases(), 0);
     assert!(recorded.outbound().is_empty());
 }
+
+fn openai_api_handshake(path: &str, credential: Option<String>) -> v1::CredentialBridgeUpgrade {
+    let mut headers = vec![
+        v1::CredentialHttpHeader {
+            name: "sec-websocket-key".into(),
+            value: b"test-nonce".to_vec(),
+        },
+        v1::CredentialHttpHeader {
+            name: "sec-websocket-version".into(),
+            value: b"13".to_vec(),
+        },
+    ];
+    if let Some(credential) = credential {
+        headers.push(v1::CredentialHttpHeader {
+            name: "authorization".into(),
+            value: credential.into_bytes(),
+        });
+    }
+    v1::CredentialBridgeUpgrade {
+        request_id: Uuid::new_v4().to_string(),
+        method: "GET".into(),
+        path: path.into(),
+        query: String::new(),
+        headers,
+        capability_slot: "openai".into(),
+        route: "openai-api".into(),
+        intercepted_host: "api.openai.com".into(),
+        initial_credit_bytes: codewire_daemon_proto::CREDENTIAL_BRIDGE_STREAM_WINDOW_BYTES,
+        intercept_decision: Vec::new(),
+    }
+}
+
+fn openai_api_key() -> Recorded {
+    Recorded {
+        placeholder: Some(OURS),
+        codex_sign_in: false,
+        ..Recorded::default()
+    }
+}
+
+#[tokio::test]
+async fn openai_api_key_placeholder_on_responses_and_realtime_handshakes_is_swapped() {
+    for (path, expected_url) in [
+        ("/responses", "https://api.openai.com/v1/responses"),
+        ("/realtime", "https://api.openai.com/v1/realtime"),
+    ] {
+        let recorded = openai_api_key();
+        let broker = recorded.broker();
+        let Ok(BrokerUpgradeOutcome::Switched { headers, grant, .. }) = broker
+            .execute_front_door_upgrade(openai_api_handshake(path, Some(format!("Bearer {OURS}"))))
+            .await
+        else {
+            panic!("the {path} handshake switches");
+        };
+        assert!(grant.is_some(), "a swapped socket is leased again");
+        assert_eq!(headers["sec-websocket-accept"], "test-accept");
+        for gone in ["set-cookie", "connection", "upgrade"] {
+            assert!(headers.get(gone).is_none(), "{gone} reached the front door");
+        }
+        let outbound = recorded.outbound();
+        let sent = &outbound[0];
+        assert_eq!(sent.1, expected_url);
+        assert!(header(sent, "authorization")[0].starts_with(b"Bearer "));
+        assert!(
+            sent.2.iter().all(|(_, value)| !contains(value, OURS)),
+            "the placeholder never leaves"
+        );
+        assert_eq!(recorded.leases(), 1);
+    }
+}
+
+#[tokio::test]
+async fn openai_api_stand_in_and_disallowed_paths_are_refused_on_upgrade() {
+    let recorded = openai_api_key();
+    let broker = recorded.broker();
+    let stand_in = broker
+        .execute_front_door_upgrade(openai_api_handshake(
+            "/responses",
+            Some(format!(
+                "Bearer {}",
+                codewire_access::OPENAI_API_KEY_STAND_IN
+            )),
+        ))
+        .await;
+    assert!(matches!(
+        stand_in,
+        Err(BrokerRequestError::SelectedCredentialOnly)
+    ));
+    let other_path = broker
+        .execute_front_door_upgrade(openai_api_handshake(
+            "/models",
+            Some(format!("Bearer {OURS}")),
+        ))
+        .await;
+    assert!(matches!(
+        other_path,
+        Err(BrokerRequestError::InvalidRequest)
+    ));
+    assert_eq!(recorded.leases(), 0);
+    assert!(recorded.outbound().is_empty());
+}
+
+#[tokio::test]
+async fn an_openai_api_websocket_crosses_the_front_door_session_end_to_end() {
+    let recorded = openai_api_key();
+    let sessions = TwoSessions::start(&recorded).await;
+    let request = http::Request::get("/_codewire/openai/v1/responses")
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-key", "test-nonce")
+        .header("sec-websocket-version", "13")
+        .header("authorization", format!("Bearer {OURS}"))
+        .body(())
+        .unwrap();
+    let codewire_credential_bridge::UpgradeAnswer::Switched {
+        response,
+        mut socket,
+    } = sessions
+        .guest
+        .upgrade_intercepted("api.openai.com", request)
+        .await
+    else {
+        panic!("the front door's handshake switches");
+    };
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(response.headers()["sec-websocket-accept"], "test-accept");
+    let mut provider = recorded.sockets.lock().unwrap().pop().unwrap();
+    socket.write_all(b"ping").await.unwrap();
+    let mut got = [0_u8; 4];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        provider.read_exact(&mut got),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&got, b"ping");
+    provider.write_all(b"pong").await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        socket.read_exact(&mut got),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&got, b"pong");
+}

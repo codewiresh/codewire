@@ -350,12 +350,11 @@ async fn a_first_frame_that_is_not_this_bindings_ready_is_refused() {
 }
 
 #[tokio::test]
-async fn a_request_outside_the_pin_is_answered_by_the_relay() {
+async fn a_websocket_upgrade_crosses_the_delegated_front_door() {
     let (mut relay, mut platform) = joined(&pinned());
     let open = relay.front_door.attach().await;
     assert!(
-        !open
-            .capabilities
+        open.capabilities
             .iter()
             .any(|capability| capability == CREDENTIAL_BRIDGE_CAPABILITY_WEBSOCKET)
     );
@@ -370,8 +369,55 @@ async fn a_request_outside_the_pin_is_answered_by_the_relay() {
             )),
         })
         .await;
+    let seen = platform
+        .guest
+        .recv()
+        .await
+        .expect("upgrade forwarded to platform");
+    assert!(matches!(
+        seen.payload,
+        Some(v1::credential_bridge_guest_message::Payload::Upgrade(ref u))
+            if u.request_id == "socket"
+    ));
+    platform
+        .host
+        .send(Ok(v1::CredentialBridgeHostMessage {
+            payload: Some(
+                v1::credential_bridge_host_message::Payload::UpgradeAccepted(
+                    v1::CredentialBridgeUpgradeAccepted {
+                        request_id: "socket".into(),
+                        headers: Vec::new(),
+                    },
+                ),
+            ),
+        }))
+        .await
+        .unwrap();
+    let accepted = relay.front_door.receive().await;
+    assert!(matches!(
+        accepted.payload,
+        Some(v1::credential_bridge_host_message::Payload::UpgradeAccepted(ref a))
+            if a.request_id == "socket"
+    ));
+}
+
+#[tokio::test]
+async fn a_non_front_door_frame_is_answered_by_the_relay() {
+    let (mut relay, mut platform) = joined(&pinned());
+    let _open = relay.front_door.attach().await;
+    relay
+        .front_door
+        .send(v1::CredentialBridgeGuestMessage {
+            payload: Some(v1::credential_bridge_guest_message::Payload::CodexLogin(
+                v1::CodexLoginRequest {
+                    request_id: "login".into(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await;
     let answer = relay.front_door.receive().await;
-    assert!(answer.payload.is_some(), "{answer:?}");
+    assert!(failure_for(&answer, "login"), "{answer:?}");
     assert!(platform.guest.try_recv().is_err());
 }
 

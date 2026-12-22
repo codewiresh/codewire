@@ -348,10 +348,7 @@ async fn join_admitted(
     };
     ensure!(
         admitted.capabilities
-            == [
-                codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITY_FRONT_DOOR,
-                codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITY_REQUEST_BODY_STREAM,
-            ],
+            == codewire_daemon_proto::CREDENTIAL_BRIDGE_DELEGATED_FRONT_DOOR_CAPABILITIES,
         "{:?}",
         admitted.capabilities
     );

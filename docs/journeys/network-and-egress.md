@@ -1456,8 +1456,11 @@ session through a relay".
   - **after an idle spell** of more than two minutes, when the platform has
     ended the joined stream, the next request is served, not failed: the
     relay joins again while it waits;
-  - **a WebSocket upgrade** to an intercepted host is refused by the relay:
-    the platform's front door serves no WebSockets;
+  - **a WebSocket upgrade** to an allowed intercepted host endpoint
+    (`chatgpt.com/backend-api/codex/responses`, `api.openai.com/v1/responses`,
+    `api.openai.com/v1/realtime`) is carried through the platform's front-door
+    entry with credential swap and 30 s grant re-lease; any other path is
+    refused before a lease;
   - **with the front door gone,** a request to an intercepted host is
     refused by the egress broker and counted, and nothing is dialled
     directly;
@@ -1773,10 +1776,12 @@ Issues: #3999 (local VMs; changes 8 and 11), #4001 (hosted Sandboxes).
 
 ## `agent-codex-websocket`: Codex's socket across a refresh and a revocation
 
-Issues: #3999 (changes 9 and 10).
+Issues: #3999 (changes 9 and 10), #8472 (hosted Sandboxes, platform-delegated
+local VMs, and `api.openai.com` WebSocket endpoints).
 
 - **Entry points:** none of its own. Codex opens the socket itself, for a
-  model call, in a local VM set up as in `agent-codex`.
+  model call, in a hosted Sandbox or a local VM set up as in `agent-codex` (or
+  with an OpenAI API key against `wss://api.openai.com/v1/responses`).
 - **States to exercise:**
   - a socket that stays open across a refresh;
   - a socket closed by revocation;

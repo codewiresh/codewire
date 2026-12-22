@@ -98,6 +98,7 @@ async fn a_front_door_stream_with_the_epochs_handle_joins_and_lists_its_operatio
         [
             codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITY_FRONT_DOOR,
             codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITY_REQUEST_BODY_STREAM,
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITY_WEBSOCKET,
         ]
     );
     assert_eq!(

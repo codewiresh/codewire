@@ -80,11 +80,13 @@ fn the_injected_credential_is_found_wherever_a_reply_echoes_it() {
 }
 
 #[test]
-fn only_codex_model_calls_on_chatgpt_may_upgrade() {
-    assert_eq!(UPGRADABLE.len(), 1);
-    let (slot, host, path) = UPGRADABLE[0];
+fn only_allowed_codex_and_openai_endpoints_may_upgrade() {
     assert_eq!(
-        (slot, host, path),
-        ("codex", "chatgpt.com", "/backend-api/codex/responses")
+        UPGRADABLE,
+        [
+            ("codex", "chatgpt.com", "/backend-api/codex/responses"),
+            ("openai", "api.openai.com", "/responses"),
+            ("openai", "api.openai.com", "/realtime"),
+        ]
     );
 }
