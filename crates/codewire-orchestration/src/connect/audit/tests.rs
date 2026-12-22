@@ -144,3 +144,50 @@ fn a_person_reads_with_their_own_sign_in_and_no_other_clients_token() {
         );
     }
 }
+
+#[test]
+fn selected_policy_from_view_populates_builtins_and_stored_and_omits_unselected() {
+    use crate::api::network_policies::{EnforcementView, EnvironmentPolicyView};
+
+    assert!(selected_policy_from_view(EnvironmentPolicyView::unselected()).is_none());
+
+    for builtin in ["locked", "web", "open"] {
+        let view = EnvironmentPolicyView {
+            reference: builtin.into(),
+            name: builtin.into(),
+            revision: 0,
+            digest: String::new(),
+            enforcement: EnforcementView::Unconfirmed,
+        };
+        let selected = selected_policy_from_view(view).expect("built-in selection");
+        assert!(selected.as_stored().is_none());
+        let proto = selected.into_proto();
+        assert_eq!(proto.name, builtin);
+        assert_eq!(proto.revision, 0);
+    }
+
+    let stored = EnvironmentPolicyView {
+        reference: "platform:id:pol-1".into(),
+        name: "docs".into(),
+        revision: 3,
+        digest: String::new(),
+        enforcement: EnforcementView::Unconfirmed,
+    };
+    let selected = selected_policy_from_view(stored).expect("stored selection");
+    let inner = selected.as_stored().expect("stored policy");
+    assert_eq!(inner.id, "pol-1");
+    assert_eq!(inner.name, "docs");
+    assert_eq!(inner.current, 3);
+    let proto = selected.into_proto();
+    assert_eq!(proto.name, "docs");
+    assert_eq!(proto.revision, 3);
+
+    let zero_rev_stored = EnvironmentPolicyView {
+        reference: "platform:id:pol-zero".into(),
+        name: "broken".into(),
+        revision: 0,
+        digest: String::new(),
+        enforcement: EnforcementView::Unconfirmed,
+    };
+    assert!(selected_policy_from_view(zero_rev_stored).is_none());
+}

@@ -64,7 +64,7 @@ impl AuditService for AuditConnectService {
                     }
                 })
                 .collect();
-            let allowed = match &selected {
+            let allowed = match selected.as_ref().and_then(SelectedPolicy::as_stored) {
                 Some(selected) => {
                     let refusals: Vec<(&str, &Refusal)> = refusals
                         .iter()
@@ -79,11 +79,7 @@ impl AuditService for AuditConnectService {
         .await
         .map_err(|error| rpc_app_error(&error, &ctx))?;
         let (page, selected, allowed) = result;
-        let policy = selected.map(|selected| AuditPolicyRevision {
-            name: selected.name,
-            revision: selected.current,
-            ..Default::default()
-        });
+        let policy = selected.map(SelectedPolicy::into_proto);
         connectrpc::Response::ok(ListAuditEventsResponse {
             environment: Some(AuditEnvironment {
                 id: page.environment.id,
@@ -155,21 +151,64 @@ fn query(request: ListAuditEventsRequest) -> AppResult<Query> {
     })
 }
 
-/// The environment's selected stored policy at its current revision; none
-/// for a built-in or no selection.
-async fn selected_policy(pool: &PgPool, environment_id: &str) -> AppResult<Option<Selected>> {
+/// The environment's selected policy, if any.
+enum SelectedPolicy {
+    /// A stored organization policy at its current revision; can answer
+    /// `allowed_since`.
+    Stored(Selected),
+    /// A built-in policy (`open`, `web`, `locked`), immutable at revision 0.
+    Builtin(String),
+}
+
+impl SelectedPolicy {
+    fn as_stored(&self) -> Option<&Selected> {
+        match self {
+            Self::Stored(selected) => Some(selected),
+            Self::Builtin(_) => None,
+        }
+    }
+
+    fn into_proto(self) -> AuditPolicyRevision {
+        match self {
+            Self::Stored(selected) => AuditPolicyRevision {
+                name: selected.name,
+                revision: selected.current,
+                ..Default::default()
+            },
+            Self::Builtin(name) => AuditPolicyRevision {
+                name,
+                revision: 0,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+fn selected_policy_from_view(
+    view: crate::api::network_policies::EnvironmentPolicyView,
+) -> Option<SelectedPolicy> {
+    if view.reference.is_empty() {
+        return None;
+    }
+    if let Some(id) = view.reference.strip_prefix("platform:id:") {
+        return (view.revision > 0).then(|| {
+            SelectedPolicy::Stored(Selected {
+                id: id.to_owned(),
+                name: view.name,
+                current: view.revision,
+            })
+        });
+    }
+    (!view.name.is_empty()).then_some(SelectedPolicy::Builtin(view.name))
+}
+
+/// The environment's selected policy (stored or built-in), or `None` when it
+/// selects none.
+async fn selected_policy(pool: &PgPool, environment_id: &str) -> AppResult<Option<SelectedPolicy>> {
     let mut connection = pool.acquire().await?;
     let view = crate::api::network_policies::environment_policy_in(&mut connection, environment_id)
         .await?;
-    let id = view
-        .reference
-        .strip_prefix("platform:id:")
-        .map(str::to_owned);
-    Ok(id.filter(|_| view.revision > 0).map(|id| Selected {
-        id,
-        name: view.name,
-        current: view.revision,
-    }))
+    Ok(selected_policy_from_view(view))
 }
 
 fn from_timestamp(value: &Timestamp) -> Option<OffsetDateTime> {

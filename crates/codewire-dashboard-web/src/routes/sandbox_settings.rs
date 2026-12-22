@@ -1698,6 +1698,138 @@ mod tests {
         assert!(unavailable_html.contains("Recent refusals aren't available on this server yet."));
     }
 
+    #[test]
+    fn network_refusals_fragment_renders_make_policy_from_locked_from_audit_response() {
+        use crate::templates::SandboxNetworkRefusalsTemplate;
+        use codewire_proto::codewire::v1::{
+            AuditActor, AuditEnvironment, AuditEvent, AuditEventKind, AuditPolicyRevision,
+            AuditProtocol, AuditRefusal, AuditSandbox, ListAuditEventsResponse,
+        };
+
+        let organization = OrganizationContext::from_row(&crate::view::OrganizationRow {
+            id: ORG.into(),
+            name: "Synthetic".into(),
+            slug: "synthetic".into(),
+            billing_plan: "none".into(),
+            role: "Admin",
+            can_admin: true,
+            url: "/synthetic/".into(),
+            joined: String::new(),
+            only_owner: false,
+            agent_chat: false,
+            automations: false,
+            gvisor_environments: false,
+            tailscale: false,
+            cloud_activation_pending: false,
+            assistant_channels: false,
+            artifacts: false,
+            mesh_inbox: false,
+            otel_export: false,
+        });
+        let response = ListAuditEventsResponse {
+            environment: Some(AuditEnvironment {
+                id: ENV_ID.into(),
+                name: "locked-box".into(),
+                deleted: false,
+                ..Default::default()
+            })
+            .into(),
+            policy: Some(AuditPolicyRevision {
+                name: "locked".into(),
+                revision: 0,
+                ..Default::default()
+            })
+            .into(),
+            events: vec![
+                AuditEvent {
+                    id: "aud_locked_ip".into(),
+                    kind: AuditEventKind::AUDIT_EVENT_KIND_REFUSED.into(),
+                    first: Some(buffa_types::Timestamp::from_unix(1_763_899_200, 0)).into(),
+                    count: 1,
+                    actor: Some(AuditActor {
+                        actor: Some(AuditSandbox::default().into()),
+                        ..Default::default()
+                    })
+                    .into(),
+                    detail: Some(
+                        AuditRefusal {
+                            destination: String::new(),
+                            address: "203.0.113.14".into(),
+                            port: Some(443),
+                            protocol: AuditProtocol::AUDIT_PROTOCOL_TCP.into(),
+                            reason: "address_not_allowed".into(),
+                            source: "network".into(),
+                            policy: "locked".into(),
+                            revision: 0,
+                            ..Default::default()
+                        }
+                        .into(),
+                    ),
+                    ..Default::default()
+                },
+                AuditEvent {
+                    id: "aud_locked_host".into(),
+                    kind: AuditEventKind::AUDIT_EVENT_KIND_REFUSED.into(),
+                    first: Some(buffa_types::Timestamp::from_unix(1_763_899_100, 0)).into(),
+                    count: 1,
+                    actor: Some(AuditActor {
+                        actor: Some(AuditSandbox::default().into()),
+                        ..Default::default()
+                    })
+                    .into(),
+                    detail: Some(
+                        AuditRefusal {
+                            destination: "crates.io".into(),
+                            port: Some(443),
+                            protocol: AuditProtocol::AUDIT_PROTOCOL_TCP.into(),
+                            reason: "name_not_allowed".into(),
+                            source: "network".into(),
+                            policy: "locked".into(),
+                            revision: 0,
+                            ..Default::default()
+                        }
+                        .into(),
+                    ),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let admin_rows = super::super::sandbox_audit::view::refusal_rows(&response, true, 5);
+        let admin_html = SandboxNetworkRefusalsTemplate {
+            organization: &organization,
+            environment_id: ENV_ID,
+            unavailable: false,
+            error: "",
+            rows: &admin_rows,
+            csrf_token: CSRF,
+        }
+        .render()
+        .expect("render admin locked refusals");
+        assert!(admin_html.contains(
+            r#"href="/synthetic/network-policies/?create=1&amp;target=203.0.113.14&amp;ports=443">Make a policy from locked with 203.0.113.14:443</a>"#
+        ));
+        assert!(admin_html.contains(
+            r#"href="/synthetic/network-policies/?create=1&amp;target=crates.io&amp;ports=443">Make a policy from locked with crates.io:443</a>"#
+        ));
+
+        let member_rows = super::super::sandbox_audit::view::refusal_rows(&response, false, 5);
+        let member_html = SandboxNetworkRefusalsTemplate {
+            organization: &organization,
+            environment_id: ENV_ID,
+            unavailable: false,
+            error: "",
+            rows: &member_rows,
+            csrf_token: CSRF,
+        }
+        .render()
+        .expect("render member locked refusals");
+        assert!(!member_html.contains("Make a policy from locked"));
+        assert!(member_html.contains("Ask an owner or admin to allow 203.0.113.14:443"));
+        assert!(member_html.contains("Ask an owner or admin to allow crates.io:443"));
+    }
+
     #[tokio::test]
     async fn allow_network_refusal_enforces_csrf_origin_admin_role_and_returns_json() {
         use codewire_proto::codewire::v1::{GetNetworkPolicyResponse, NetworkPolicy};
