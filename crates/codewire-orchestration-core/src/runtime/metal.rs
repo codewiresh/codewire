@@ -572,7 +572,15 @@ impl RuntimeClaims for MetalDriver {
             .clone()
             .unwrap_or_else(|| Self::vm_id_for_env(&claim.environment_id));
 
-        if let Some((_, existing)) = self.find_vm(&vm_id).await? {
+        // On multi-worker fleets, check all workers first so a retry after a
+        // partial failure never schedules a duplicate VM on a different worker.
+        // On a single-worker fleet, `POST /v1/vms` itself atomically checks for
+        // `vm_id` and returns 409 Conflict if it already exists, so skipping
+        // the pre-POST `GET /v1/vms/{vm_id}` saves a full cross-DC round-trip
+        // on every fresh create while preserving retry idempotency.
+        if self.config.endpoints.len() > 1
+            && let Some((_, existing)) = self.find_vm(&vm_id).await?
+        {
             return Ok(ClaimCreated {
                 claim: ClaimRef {
                     placement: placement.clone(),
@@ -584,6 +592,8 @@ impl RuntimeClaims for MetalDriver {
                 },
                 resource_version: None,
                 freshly_created: false,
+                member_ip: (!existing.virtual_ip.is_unspecified())
+                    .then(|| existing.virtual_ip.to_string()),
             });
         }
 
@@ -632,7 +642,7 @@ impl RuntimeClaims for MetalDriver {
         // owning worker on attempt #1 instead of scanning or retrying.
         self.record_vm_endpoint(&vm_id, idx);
         let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
-        let response = match self
+        let raw_response = match self
             .client
             .post(&url)
             .bearer_auth(&self.config.auth_token)
@@ -640,10 +650,35 @@ impl RuntimeClaims for MetalDriver {
             .send()
             .await
             .with_context(|| format!("POST {url}"))
-            .and_then(|resp| {
-                resp.error_for_status()
-                    .with_context(|| format!("POST {url} status"))
-            }) {
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.forget_vm_endpoint(&vm_id);
+                return Err(err);
+            }
+        };
+        if raw_response.status() == reqwest::StatusCode::CONFLICT
+            && let Some((_, existing)) = self.find_vm(&vm_id).await?
+        {
+            return Ok(ClaimCreated {
+                claim: ClaimRef {
+                    placement: placement.clone(),
+                    environment_id: claim.environment_id.clone(),
+                    organization_id: claim.org_id.clone(),
+                    operation_generation: existing.operation_generation,
+                    name: existing.vm_id,
+                    uid: existing.claim_uid,
+                },
+                resource_version: None,
+                freshly_created: false,
+                member_ip: (!existing.virtual_ip.is_unspecified())
+                    .then(|| existing.virtual_ip.to_string()),
+            });
+        }
+        let response = match raw_response
+            .error_for_status()
+            .with_context(|| format!("POST {url} status"))
+        {
             Ok(resp) => resp,
             Err(err) => {
                 self.forget_vm_endpoint(&vm_id);
@@ -675,6 +710,7 @@ impl RuntimeClaims for MetalDriver {
             },
             resource_version: None,
             freshly_created: true,
+            member_ip: (!record.virtual_ip.is_unspecified()).then(|| record.virtual_ip.to_string()),
         })
     }
 }

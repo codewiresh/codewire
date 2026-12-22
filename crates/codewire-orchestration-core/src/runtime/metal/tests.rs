@@ -140,6 +140,17 @@ async fn metal_driver_enforces_org_gate_and_drives_full_runtime_driver_lifecycle
         .await
         .expect("claim metal VM");
     assert!(created.freshly_created);
+    assert!(created.member_ip.is_some());
+
+    // Single-worker retry skips pre-POST GET and handles 409 Conflict
+    // idempotently, returning the existing VM and its virtual IP.
+    let retried = runtime
+        .claim_with_details(&placement, &sample_claim("org-opted-in", "env-1"))
+        .await
+        .expect("idempotent retry on single-worker 409 Conflict");
+    assert!(!retried.freshly_created);
+    assert_eq!(retried.claim.uid, created.claim.uid);
+    assert_eq!(retried.member_ip, created.member_ip);
 
     let probe = runtime
         .probe(&placement, "env-1")
@@ -149,6 +160,7 @@ async fn metal_driver_enforces_org_gate_and_drives_full_runtime_driver_lifecycle
     assert!(probe.claim_ready);
     assert_eq!(probe.launch_type, "metal-v2");
     assert!(!probe.pod_ip.is_empty());
+    assert_eq!(created.member_ip.as_deref(), Some(probe.pod_ip.as_str()));
 
     let obs = runtime
         .observe(&created.claim)

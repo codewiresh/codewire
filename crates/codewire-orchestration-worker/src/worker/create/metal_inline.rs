@@ -26,7 +26,7 @@ use codewire_server_core::org_deletion::OrganizationMutationLeaseHandle;
 
 use super::super::activity_authority::{ActivityAuthority, await_external_mutation};
 use super::super::env_data::{EnvironmentRow, load_environment};
-use super::super::environment_auth::WorkspaceCredentialScope;
+use super::super::environment_auth::{WorkspaceCredentialScope, daemon_credential_for};
 use super::super::setup::DaemonReadiness;
 use super::super::start_timing::{
     duration_ms, record_create_milestone, start_profile, with_since_accepted,
@@ -56,7 +56,11 @@ const METAL_DAEMON_STATUS_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// Retry window while `cw-daemon` finishes `BindWorkspace` and flips
 /// `Starting -> Ready` with `WORKSPACE_DEFAULTS_DIAGNOSTIC`.
 const METAL_DAEMON_RETRY_WINDOW: Duration = Duration::from_millis(1_500);
-const METAL_DAEMON_RETRY_POLL: Duration = Duration::from_millis(10);
+/// Tight poll cadence once `host_key_notifications` signals the guest bound.
+const METAL_DAEMON_RETRY_POLL: Duration = Duration::from_millis(3);
+/// Fallback wait before first tunnel probe when `host_key_notifications` is
+/// unavailable or the host key was recorded on another replica.
+const METAL_DAEMON_INITIAL_NOTIFY_WAIT: Duration = Duration::from_millis(25);
 
 /// In-memory context carried from `POST /environments` into the single-pass
 /// `metal-v2` inline create fast path.
@@ -153,12 +157,20 @@ pub async fn try_metal_v2_inline_create(
     let claim_elapsed = claim_started.elapsed();
     let vm_id = created.claim.name;
     let claim_uid = created.claim.uid;
+    let claimed_member_ip = created.member_ip.filter(|ip| !ip.is_empty());
     observe_create_stage(
         StartStage::CreateClaim,
         StartPath::Cold,
         profile,
         claim_elapsed,
     );
+
+    // Subscribe to host-key notifications BEFORE TX1 commits so we never miss
+    // a fast `BindWorkspace` / `RecordHostKey` notification on this replica.
+    let host_key_notify = ctx
+        .host_key_notifications
+        .as_ref()
+        .map(|hub| hub.subscribe(env_id));
 
     // TX1: Re-fence authority, store `(sandbox_claim_name, sandbox_claim_uid)`,
     // and commit the Pod-scoped workspace binding + `pg_notify` in one commit.
@@ -240,6 +252,9 @@ pub async fn try_metal_v2_inline_create(
     let ((proven_pod_uid, pod_ip), daemon) = authority
         .run_while_authoritative_for_states_after_commit(CREATE_MUTATION_STATES, async {
             let prove_ip_fut = async {
+                if let Some(ip) = claimed_member_ip {
+                    return Ok::<_, anyhow::Error>((claim_uid.clone(), ip));
+                }
                 let member = runtime.observe_member(&placement, &vm_id).await?;
                 if let Some(member) = member
                     && member.phase.as_deref() == Some("Running")
@@ -266,7 +281,7 @@ pub async fn try_metal_v2_inline_create(
                 anyhow::ensure!(!ip.is_empty(), "metal VM {vm_id} reported empty virtual IP");
                 Ok((proven, ip))
             };
-            let daemon_fut = read_metal_daemon_readiness(ctx, env_id);
+            let daemon_fut = read_metal_daemon_readiness(ctx, env_id, &claim_uid, host_key_notify);
             let (prove_res, daemon) = tokio::join!(prove_ip_fut, daemon_fut);
             Ok((prove_res?, daemon))
         })
@@ -368,14 +383,32 @@ pub async fn try_metal_v2_inline_create(
     Ok(Some(handover))
 }
 
-/// Queries `cw-daemon` over the `metal-v2` tunnel, retrying briefly while
-/// `cw-daemon` finishes `BindWorkspace` and reports `Ready` with its
-/// `WORKSPACE_DEFAULTS_DIAGNOSTIC` generation so TX3 can fold no-op setup in
-/// one pass.
-async fn read_metal_daemon_readiness(ctx: &WorkerContext, env_id: &str) -> Option<DaemonReadiness> {
+/// Queries `cw-daemon` over the `metal-v2` tunnel using its in-memory
+/// Pod-scoped credential, waking immediately when `host_key_notifications`
+/// signals that `BindWorkspace` / `RecordHostKey` succeeded so we avoid both
+/// per-retry Postgres queries and pre-bind tunnel churn (#8109).
+async fn read_metal_daemon_readiness(
+    ctx: &WorkerContext,
+    env_id: &str,
+    claim_uid: &str,
+    mut host_key_notify: Option<crate::workspace_binding::store::BindingSubscription>,
+) -> Option<DaemonReadiness> {
     let runtime = ctx.runtime.as_deref()?;
+    let token = daemon_credential_for(
+        &ctx.sandbox_cfg.session_secret,
+        env_id,
+        claim_uid,
+        WorkspaceCredentialScope::Pod,
+    )
+    .ok()?;
     let deadline = tokio::time::Instant::now() + METAL_DAEMON_STATUS_TIMEOUT;
     let retry_deadline = tokio::time::Instant::now() + METAL_DAEMON_RETRY_WINDOW;
+    if let Some(sub) = host_key_notify.as_mut() {
+        // Wait briefly for the guest's host-key / binding notification before
+        // dialing the first metal tunnel, avoiding doomed pre-bind dials while
+        // still falling back quickly if the bind hit another replica.
+        let _ = tokio::time::timeout(METAL_DAEMON_INITIAL_NOTIFY_WAIT, sub.notified()).await;
+    }
     let mut last_readiness: Option<DaemonReadiness> = None;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -384,13 +417,11 @@ async fn read_metal_daemon_readiness(ctx: &WorkerContext, env_id: &str) -> Optio
         }
         let status = tokio::time::timeout(
             remaining,
-            crate::daemon_rpc::environment_daemon_status_for_worker_at_pod_ip(
-                &ctx.pool,
-                Some(runtime),
-                &ctx.sandbox_cfg.session_secret,
+            crate::daemon_rpc::environment_daemon_status_for_metal_with_token(
+                runtime,
                 RUNTIME_PROFILE_METAL_V2,
                 env_id,
-                None,
+                token.clone(),
             ),
         )
         .await;
@@ -422,15 +453,30 @@ async fn read_metal_daemon_readiness(ctx: &WorkerContext, env_id: &str) -> Optio
                     return Some(readiness);
                 }
                 last_readiness = Some(readiness);
-                tokio::time::sleep(METAL_DAEMON_RETRY_POLL).await;
+                wait_for_daemon_retry(&mut host_key_notify, METAL_DAEMON_RETRY_POLL).await;
             }
             Ok(Err(codewire_server_core::AppError::Upstream(_)))
                 if tokio::time::Instant::now() < retry_deadline =>
             {
-                tokio::time::sleep(METAL_DAEMON_RETRY_POLL).await;
+                wait_for_daemon_retry(&mut host_key_notify, METAL_DAEMON_RETRY_POLL).await;
             }
             _ => return last_readiness,
         }
+    }
+}
+
+async fn wait_for_daemon_retry(
+    host_key_notify: &mut Option<crate::workspace_binding::store::BindingSubscription>,
+    poll: Duration,
+) {
+    match host_key_notify.as_mut() {
+        Some(sub) => {
+            tokio::select! {
+                _ = tokio::time::sleep(poll) => {}
+                _ = sub.notified() => {}
+            }
+        }
+        None => tokio::time::sleep(poll).await,
     }
 }
 

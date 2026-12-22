@@ -138,6 +138,9 @@ pub struct ClaimCreated {
     /// True when this call created the claim fresh (HTTP 201), so its identity
     /// labels already match without a follow-up GET.
     pub freshly_created: bool,
+    /// Optional member IP already known from the create response (e.g. metal-v2
+    /// `VmRecord.virtual_ip`), avoiding a redundant follow-up `observe_member` GET.
+    pub member_ip: Option<String>,
 }
 
 /// Live address of a just-bound Pod passed from `bind_before_ready` to
@@ -295,6 +298,7 @@ pub trait RuntimeClaims: Send + Sync {
             claim,
             resource_version: None,
             freshly_created: false,
+            member_ip: None,
         })
     }
 }

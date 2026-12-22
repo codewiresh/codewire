@@ -291,6 +291,25 @@ pub async fn environment_daemon_status_for_worker_at_pod_ip(
     evict_daemon_channels_on_upstream_error(environment_id, result)
 }
 
+/// Queries `cw-daemon` status over the `metal-v2` daemon tunnel using an
+/// already-derived Pod-scoped daemon credential, avoiding a Postgres
+/// `sandbox_workspace_bindings` query on every readiness poll retry (#8109).
+pub async fn environment_daemon_status_for_metal_with_token(
+    runtime: &dyn RuntimeDriver,
+    namespace: &str,
+    environment_id: &str,
+    token: String,
+) -> AppResult<EnvironmentDaemonStatus> {
+    let channel = connect_metal_daemon_channel(
+        runtime,
+        namespace,
+        environment_id,
+        DaemonRequestBudget::Control,
+    )
+    .await?;
+    query_daemon(channel, token, "").await
+}
+
 /// The CLI's name for a daemon state, as `cw` renders the public
 /// `EnvironmentDaemonState`. Setup's `daemon_ready` row carries it.
 pub fn daemon_state_token(state: v1::DaemonState) -> &'static str {

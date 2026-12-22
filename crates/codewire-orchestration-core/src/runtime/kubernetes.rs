@@ -237,6 +237,7 @@ impl RuntimeClaims for KubernetesDriver {
             },
             resource_version,
             freshly_created,
+            member_ip: None,
         })
     }
 }
