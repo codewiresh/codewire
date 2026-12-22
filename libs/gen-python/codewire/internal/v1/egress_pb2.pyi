@@ -152,14 +152,16 @@ class ReportEnforcementResponse(_message.Message):
     def __init__(self) -> None: ...
 
 class ReportRecordsRequest(_message.Message):
-    __slots__ = ("pod_uid", "pod_name", "records")
+    __slots__ = ("pod_uid", "pod_name", "records", "dropped")
     POD_UID_FIELD_NUMBER: _ClassVar[int]
     POD_NAME_FIELD_NUMBER: _ClassVar[int]
     RECORDS_FIELD_NUMBER: _ClassVar[int]
+    DROPPED_FIELD_NUMBER: _ClassVar[int]
     pod_uid: str
     pod_name: str
     records: _containers.RepeatedCompositeFieldContainer[EgressRecord]
-    def __init__(self, pod_uid: _Optional[str] = ..., pod_name: _Optional[str] = ..., records: _Optional[_Iterable[_Union[EgressRecord, _Mapping]]] = ...) -> None: ...
+    dropped: int
+    def __init__(self, pod_uid: _Optional[str] = ..., pod_name: _Optional[str] = ..., records: _Optional[_Iterable[_Union[EgressRecord, _Mapping]]] = ..., dropped: _Optional[int] = ...) -> None: ...
 
 class ReportRecordsResponse(_message.Message):
     __slots__ = ()

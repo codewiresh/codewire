@@ -9,9 +9,10 @@ use codewire_proto::codewire::v1::__buffa::oneof::{audit_actor, list_audit_event
 use codewire_proto::codewire::v1::{
     AuditAccess, AuditActor, AuditApiKey, AuditCredentials, AuditEnvironment, AuditEvent,
     AuditEventKind, AuditLifecycle, AuditPlatform, AuditPlatformReason, AuditPolicyChange,
-    AuditPolicyRevision, AuditProtocol, AuditRefusal, AuditRefusalOverflow, AuditRole,
-    AuditSandbox, AuditService, AuditSize, AuditSurface, AuditUser, ListAuditEventsRequest,
-    ListAuditEventsResponse, audit_credentials, audit_lifecycle, audit_policy_change,
+    AuditPolicyRevision, AuditProtocol, AuditRefusal, AuditRefusalDropped, AuditRefusalOverflow,
+    AuditRole, AuditSandbox, AuditService, AuditSize, AuditSurface, AuditUser,
+    ListAuditEventsRequest, ListAuditEventsResponse, audit_credentials, audit_lifecycle,
+    audit_policy_change,
 };
 use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
 use codewire_server_core::{AppError, AppResult};
@@ -217,6 +218,7 @@ fn proto_event(event: &StoredEvent) -> Option<AuditEvent> {
             ..Default::default()
         }
         .into(),
+        What::RefusedDropped => AuditRefusalDropped::default().into(),
         What::Credentials(credentials) => proto_credentials(credentials).into(),
     });
     Some(proto)

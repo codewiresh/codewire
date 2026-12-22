@@ -49,6 +49,7 @@ pub trait Reports: Send + Sync + 'static {
         pod_uid: &str,
         pod_name: &str,
         records: Vec<WireRecord>,
+        dropped: u64,
     ) -> impl Future<Output = Result<(), CallError>> + Send;
 }
 
@@ -67,8 +68,9 @@ impl Reports for Orchestration {
         pod_uid: &str,
         pod_name: &str,
         records: Vec<WireRecord>,
+        dropped: u64,
     ) -> impl Future<Output = Result<(), CallError>> + Send {
-        self.report_records(pod_uid, pod_name, records)
+        self.report_records(pod_uid, pod_name, records, dropped)
     }
 }
 
@@ -139,6 +141,9 @@ struct PodState {
     admission: u64,
     last: Option<Enforcement>,
     records: Vec<WireRecord>,
+    /// Refusal reports dropped by the worker or broker, accumulated until
+    /// carried on the next `ReportRecords` call.
+    dropped: u64,
     /// Most recent refusal batch's trace context, carried to the next
     /// `ReportRecords` flush (docs/CONFIGURATION.md, "Tracing").
     records_trace: TraceContext,
@@ -186,6 +191,7 @@ async fn handle<R: Reports>(sink: &R, pods: &mut HashMap<Uuid, PodState>, messag
                 admission,
                 last: None,
                 records: Vec::new(),
+                dropped: 0,
                 records_trace: TraceContext::default(),
             });
             if admission >= state.admission {
@@ -222,7 +228,7 @@ async fn handle<R: Reports>(sink: &R, pods: &mut HashMap<Uuid, PodState>, messag
                     send_enforcement(sink, &pod, &state.name, &failed, &trace_context).await;
                     state.last = Some(failed);
                 }
-                PodEvent::Records(records) => {
+                PodEvent::Records { records, dropped } => {
                     let wire: Vec<WireRecord> = records.iter().filter_map(wire_record).collect();
                     let refused = records.len() - wire.len();
                     if refused > 0 {
@@ -232,6 +238,7 @@ async fn handle<R: Reports>(sink: &R, pods: &mut HashMap<Uuid, PodState>, messag
                         state.records_trace = trace_context;
                     }
                     state.records.extend(wire);
+                    state.dropped = state.dropped.saturating_add(dropped);
                     let over = state.records.len().saturating_sub(RECORDS_WAITING);
                     if over > 0 {
                         state.records.drain(..over);
@@ -306,24 +313,27 @@ async fn send_records<R: Reports>(sink: &R, pod: &Uuid, state: &mut PodState) {
     use tracing::Instrument as _;
 
     let trace_context = std::mem::take(&mut state.records_trace);
-    while !state.records.is_empty() {
+    while !state.records.is_empty() || state.dropped > 0 {
         let batch: Vec<WireRecord> = state
             .records
             .drain(..state.records.len().min(RECORDS_PER_CALL))
             .collect();
+        let dropped = std::mem::take(&mut state.dropped);
         let record_count = batch.len();
         let span = tracing::debug_span!(
             "egress.flush_records",
             otel.name = "egress.flush_records",
             pod_uid = %pod,
             record_count,
+            dropped,
         );
         trace_context.attach_to(&span);
         if let Err(error) = sink
-            .records(&pod.to_string(), &state.name, batch)
+            .records(&pod.to_string(), &state.name, batch, dropped)
             .instrument(span)
             .await
         {
+            state.dropped = state.dropped.saturating_add(dropped);
             tracing::warn!(pod = %pod, %error, "reporting egress records to orchestration failed");
             return;
         }

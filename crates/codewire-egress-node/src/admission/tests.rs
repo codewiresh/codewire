@@ -116,6 +116,7 @@ impl Reports for Silent {
         _pod_uid: &str,
         _pod_name: &str,
         _records: Vec<codewire_proto::codewire::internal::v1::EgressRecord>,
+        _dropped: u64,
     ) -> impl Future<Output = Result<(), CallError>> + Send {
         std::future::ready(Ok(()))
     }

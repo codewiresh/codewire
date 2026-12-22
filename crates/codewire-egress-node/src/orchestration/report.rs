@@ -65,12 +65,14 @@ impl Orchestration {
         Ok(())
     }
 
-    /// Reports up to [`RECORDS_PER_CALL`] of `pod_uid`'s records.
+    /// Reports up to [`RECORDS_PER_CALL`] of `pod_uid`'s records and any
+    /// worker/broker dropped refusal count.
     pub async fn report_records(
         &self,
         pod_uid: &str,
         pod_name: &str,
         records: Vec<WireRecord>,
+        dropped: u64,
     ) -> Result<(), CallError> {
         debug_assert!(records.len() <= RECORDS_PER_CALL);
         self.client()?
@@ -79,6 +81,7 @@ impl Orchestration {
                     pod_uid: pod_uid.to_owned(),
                     pod_name: pod_name.to_owned(),
                     records,
+                    dropped,
                     ..Default::default()
                 },
                 self.options()?,

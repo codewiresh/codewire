@@ -109,6 +109,9 @@ message AuditEvent {
     // An hour's refusals past its 1,000 subjects, counted together; the
     // event's count is the refusals.
     AuditRefusalOverflow refused_overflow = 15;
+    // Refusal reports dropped by the worker or broker before reaching
+    // orchestration; the event's count is the dropped reports.
+    AuditRefusalDropped refused_dropped = 16;
   }
 }
 
@@ -284,6 +287,10 @@ message AuditRefusalOverflow {
   // exactly.
   bool at_least = 2;
 }
+
+// Refusal reports dropped by the egress worker or broker before reaching
+// orchestration; the enclosing AuditEvent's count holds the dropped count.
+message AuditRefusalDropped {}
 
 message AuditCredentials {
   enum Action {

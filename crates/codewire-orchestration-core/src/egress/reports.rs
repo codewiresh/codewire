@@ -261,6 +261,7 @@ pub async fn record_records(
     pool: &PgPool,
     pod_uid: &str,
     records: &[ReportedRecord],
+    dropped: u64,
 ) -> Result<bool, ReportError> {
     if records.len() > MAX_RECORDS_PER_REPORT {
         return Err(ReportError::TooManyRecords);
@@ -279,12 +280,16 @@ pub async fn record_records(
         tracing::info!(
             pod_uid,
             records = records.len(),
+            dropped,
             "egress records dropped: the Pod serves no environment"
         );
         return Ok(false);
     };
     // A reporter's clock never puts a record in the future.
     let now = chrono::Utc::now();
+    if let Some(event) = audit::refused_dropped(&org, &environment, dropped, now) {
+        crate::audit::record(&mut tx, &event).await?;
+    }
     let mut names = audit::PolicyNames::default();
     for record in records {
         let (transport, port) = match record.transport {

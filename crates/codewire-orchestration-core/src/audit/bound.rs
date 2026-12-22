@@ -86,14 +86,14 @@ pub(super) async fn overflowed(
     hour: DateTime<Utc>,
     pending_key: &str,
 ) -> Result<bool, AuditError> {
-    // The overflow's own columns, as the read decodes them. An overflow
-    // names no subject, so it is never held to the bound itself.
+    // The overflow and dropped rows name no destination subject, so they are
+    // never held to the subject bound themselves.
     let read = What::RefusedOverflow(RefusalOverflow {
         subjects: 0,
         at_least: false,
     })
     .columns("")?;
-    if columns.action == read.action {
+    if columns.action == read.action || columns.action == "dropped" {
         return Ok(false);
     }
     let hour_key = hour.to_rfc3339();
@@ -106,7 +106,7 @@ pub(super) async fn overflowed(
         .execute(&mut *connection)
         .await?;
     let (exists, folds): (Option<bool>, i64) = sqlx::query_as(
-        "SELECT bool_or(pending_key = $3), count(*) FILTER (WHERE action <> $5) \
+        "SELECT bool_or(pending_key = $3), count(*) FILTER (WHERE action NOT IN ($5, 'dropped')) \
            FROM sandbox_audit_pending \
           WHERE environment_id = $1 AND kind = $2 AND pending = 'fold' \
             AND right(pending_key, length($4)) = $4",

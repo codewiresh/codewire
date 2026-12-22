@@ -313,6 +313,9 @@ pub enum What {
     Policy(Policy),
     Refused(Refusal),
     RefusedOverflow(RefusalOverflow),
+    /// Refusal reports dropped by the egress worker or broker before reaching
+    /// orchestration; the event's `count` is the dropped count.
+    RefusedDropped,
     Credentials(Credentials),
 }
 
@@ -333,7 +336,7 @@ impl What {
             Self::Access(_) => Kind::Access,
             Self::Lifecycle(_) => Kind::Lifecycle,
             Self::Policy(_) => Kind::Policy,
-            Self::Refused(_) | Self::RefusedOverflow(_) => Kind::Refused,
+            Self::Refused(_) | Self::RefusedOverflow(_) | Self::RefusedDropped => Kind::Refused,
             Self::Credentials(_) => Kind::Credentials,
         }
     }
@@ -401,6 +404,12 @@ impl What {
                 "overflow".to_owned(),
                 serde_json::to_value(overflow)?,
             ),
+            Self::RefusedDropped => (
+                "dropped".to_owned(),
+                true,
+                "dropped".to_owned(),
+                serde_json::json!({}),
+            ),
             Self::Refused(refusal) => {
                 let detail = serde_json::to_value(refusal)?;
                 let subject = format!(
@@ -464,6 +473,7 @@ impl What {
             "refused" if action == "overflow" => {
                 serde_json::from_value(detail.clone()).map(Self::RefusedOverflow)
             }
+            "refused" if action == "dropped" => Ok(Self::RefusedDropped),
             "refused" => serde_json::from_value(detail.clone()).map(Self::Refused),
             "credentials" => serde_json::from_value(tagged()).map(Self::Credentials),
             other => Err(serde_json::Error::custom(format!("unknown kind {other:?}"))),

@@ -168,7 +168,7 @@ async fn db_records_fold_into_the_bound_environment_and_stay_bounded() -> anyhow
         // An unbound Pod has no log.
         record_enforcement(&db.pool, POD, "runtime-a", &Enforcement::Disconnected).await?;
         anyhow::ensure!(
-            !record_records(&db.pool, POD, &[refused("a.example", 443, 1, 2, 1)]).await?
+            !record_records(&db.pool, POD, &[refused("a.example", 443, 1, 2, 1)], 0).await?
         );
         bind(&db, POD).await?;
 
@@ -177,12 +177,14 @@ async fn db_records_fold_into_the_bound_environment_and_stay_bounded() -> anyhow
             &db.pool,
             POD,
             &[refused("example.com", 443, 2_000, 3_000, 2)],
+            0,
         )
         .await?;
         record_records(
             &db.pool,
             POD,
             &[refused("example.com", 443, 1_000, 5_000, 3)],
+            0,
         )
         .await?;
         let (count, first, last): (
@@ -214,7 +216,7 @@ async fn db_records_fold_into_the_bound_environment_and_stay_bounded() -> anyhow
             })
             .collect::<anyhow::Result<_>>()?;
         for chunk in many.chunks(MAX_RECORDS_PER_REPORT) {
-            record_records(&db.pool, POD, chunk).await?;
+            record_records(&db.pool, POD, chunk, 0).await?;
         }
         let (rows, kept_oldest): (i64, bool) = sqlx::query_as(
             "SELECT count(*), bool_or(destination = 'example.com') FROM environment_egress_records \
@@ -229,7 +231,7 @@ async fn db_records_fold_into_the_bound_environment_and_stay_bounded() -> anyhow
         // Too many in one report is refused before any write.
         let oversized = vec![refused("x.example", 1, 1, 1, 1); MAX_RECORDS_PER_REPORT + 1];
         anyhow::ensure!(matches!(
-            record_records(&db.pool, POD, &oversized).await,
+            record_records(&db.pool, POD, &oversized, 0).await,
             Err(ReportError::TooManyRecords)
         ));
         anyhow::Ok(())
@@ -282,7 +284,7 @@ async fn db_refused_records_are_the_sandboxs_refused_events_folded_per_hour() ->
         record_enforcement(&db.pool, POD, "runtime-a", &Enforcement::Disconnected).await?;
         let at = ms(now)?;
         anyhow::ensure!(
-            !record_records(&db.pool, POD, &[refused("a.example", 443, at, at, 1)]).await?
+            !record_records(&db.pool, POD, &[refused("a.example", 443, at, at, 1)], 5).await?
         );
         anyhow::ensure!(audit_rows(&db).await?.is_empty(), "unbound writes nothing");
 
@@ -299,33 +301,38 @@ async fn db_refused_records_are_the_sandboxs_refused_events_folded_per_hour() ->
             &db.pool,
             POD,
             &[refused("example.com", 443, at, at, 2), withheld, pass],
+            7,
         )
         .await?;
-        // The next report's delta adds to the same hour's fold.
-        record_records(&db.pool, POD, &[refused("example.com", 443, at, at, 3)]).await?;
+        // The next report's delta adds to the same hour's fold, including dropped.
+        record_records(&db.pool, POD, &[refused("example.com", 443, at, at, 3)], 11).await?;
+        // A dropped-only report with no rows still adds to the dropped fold.
+        record_records(&db.pool, POD, &[], 4).await?;
         // The same subject in another hour is another fold.
         let before = ms(earlier)?;
         record_records(
             &db.pool,
             POD,
             &[refused("example.com", 443, before, before, 1)],
+            0,
         )
         .await?;
 
-        let row = |subject: &str, count: i64, withheld: bool| AuditRow {
+        let row = |subject: &str, count: i64, withheld: Option<bool>| AuditRow {
             org_id: ORG.to_owned(),
             environment_id: ENV.to_owned(),
             subject: subject.to_owned(),
             count,
             actor_type: "sandbox".to_owned(),
-            withheld: Some(withheld),
+            withheld,
         };
         let rows = audit_rows(&db).await?;
         anyhow::ensure!(
             rows == [
-                row("example.com|tcp|443|name_not_allowed|web|2", 1, false),
-                row("(withheld)|tcp|22|name_not_allowed|web|2", 4, true),
-                row("example.com|tcp|443|name_not_allowed|web|2", 5, false),
+                row("example.com|tcp|443|name_not_allowed|web|2", 1, Some(false)),
+                row("(withheld)|tcp|22|name_not_allowed|web|2", 4, Some(true)),
+                row("example.com|tcp|443|name_not_allowed|web|2", 5, Some(false)),
+                row("dropped", 22, None),
             ],
             "{rows:#?}"
         );
@@ -386,6 +393,7 @@ async fn db_a_refusal_under_a_stored_policy_id_names_the_organizations_policy() 
                 under("theirs.example", THEIRS),
                 under("nobodys.example", NOBODYS),
             ],
+            0,
         )
         .await?;
         let rows: Vec<(String, Option<String>, Option<i64>)> = sqlx::query_as(

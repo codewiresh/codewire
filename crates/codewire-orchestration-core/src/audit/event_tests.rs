@@ -260,3 +260,18 @@ fn an_overflow_reads_back_without_the_subjects_the_writer_keeps() {
         })
     );
 }
+
+#[test]
+fn dropped_refusals_fold_under_refused_and_round_trip() {
+    let stored = columns(&What::RefusedDropped);
+    assert_eq!(stored.kind, Kind::Refused);
+    assert_eq!(stored.action, "dropped");
+    assert_eq!(stored.subject, "dropped");
+    assert!(stored.folds);
+    assert_eq!(stored.detail, json!({}));
+    assert_eq!(
+        What::from_stored(stored.kind.as_str(), &stored.action, &stored.detail)
+            .expect("dropped refusals read back"),
+        What::RefusedDropped
+    );
+}

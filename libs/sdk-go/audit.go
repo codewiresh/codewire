@@ -86,7 +86,12 @@ type AuditEvent struct {
 	// RefusedOverflow counts an hour's refusals past its 1,000 subjects
 	// together; the event's Count is the refusals.
 	RefusedOverflow *AuditRefusalOverflow `json:"refused_overflow,omitempty"`
+	// RefusedDropped counts refusal reports dropped by the egress worker or
+	// broker before reaching orchestration; the event's Count is the drops.
+	RefusedDropped *AuditRefusalDropped `json:"refused_dropped,omitempty"`
 }
+
+type AuditRefusalDropped struct{}
 
 // AuditActor is who did it, as they were when it happened: exactly one of
 // its fields is set, or none for an actor this SDK does not know yet.
@@ -248,7 +253,7 @@ func ensureAuditConverterCoverage() error {
 			{"AuditEvent", map[protoreflect.FieldNumber]protoreflect.Name{
 				1: "id", 2: "kind", 3: "first", 4: "last", 5: "count", 6: "actor",
 				10: "access", 11: "lifecycle", 12: "policy", 13: "refused", 14: "credentials",
-				15: "refused_overflow"}},
+				15: "refused_overflow", 16: "refused_dropped"}},
 			{"AuditActor", map[protoreflect.FieldNumber]protoreflect.Name{1: "user", 2: "api_key", 3: "platform", 4: "sandbox"}},
 			{"AuditUser", map[protoreflect.FieldNumber]protoreflect.Name{1: "id", 2: "email", 3: "role"}},
 			{"AuditApiKey", map[protoreflect.FieldNumber]protoreflect.Name{1: "id", 2: "name"}},
@@ -266,6 +271,7 @@ func ensureAuditConverterCoverage() error {
 				1: "destination", 2: "withheld", 3: "address", 4: "port", 5: "protocol", 6: "reason",
 				7: "source", 8: "policy", 9: "revision", 10: "allowed_since_revision"}},
 			{"AuditRefusalOverflow", map[protoreflect.FieldNumber]protoreflect.Name{1: "subjects", 2: "at_least"}},
+			{"AuditRefusalDropped", map[protoreflect.FieldNumber]protoreflect.Name{}},
 			{"AuditCredentials", map[protoreflect.FieldNumber]protoreflect.Name{
 				1: "action", 2: "provider", 3: "name", 4: "host", 5: "withheld"}},
 		}
@@ -342,6 +348,8 @@ func fromProtoAuditEvent(event *codewirev1.AuditEvent) AuditEvent {
 	case *codewirev1.AuditEvent_RefusedOverflow:
 		result.RefusedOverflow = &AuditRefusalOverflow{Subjects: detail.RefusedOverflow.GetSubjects(),
 			AtLeast: detail.RefusedOverflow.GetAtLeast()}
+	case *codewirev1.AuditEvent_RefusedDropped:
+		result.RefusedDropped = &AuditRefusalDropped{}
 	case *codewirev1.AuditEvent_Credentials:
 		value := detail.Credentials
 		result.Credentials = &AuditCredentials{Action: auditEnumName(value.GetAction(), "ACTION_"),

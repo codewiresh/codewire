@@ -216,6 +216,7 @@ fn detail(detail: Option<&Detail>) -> (String, Map<String, Value>) {
             fields.insert("at_least".into(), json!(overflow.at_least));
             "overflow".to_owned()
         }
+        Some(Detail::RefusedDropped(_)) => "dropped".to_owned(),
         Some(Detail::Credentials(credentials)) => {
             let action = credentials
                 .action

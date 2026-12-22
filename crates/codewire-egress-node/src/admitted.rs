@@ -68,7 +68,12 @@ pub enum PodEvent {
         digest: PolicyDigest,
     },
     FailedClosed(FailureCode),
-    Records(Vec<EgressRecord>),
+    Records {
+        records: Vec<EgressRecord>,
+        /// Refusal reports dropped by the worker or broker before reaching
+        /// cw-egress, as a delta for this batch.
+        dropped: u64,
+    },
     /// The pair is gone; nothing follows from this stream. `moved` says this
     /// cw-egress was draining, so the guest is expected on another cw-egress:
     /// the reporter sends no `DISCONNECTED`, which could land after that

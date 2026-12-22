@@ -162,6 +162,9 @@ pub fn render(event: &AuditEvent) -> Line {
         Some(audit_event::Detail::RefusedOverflow(overflow)) => {
             overflow_line(&mut line, overflow, event.count, first, last);
         }
+        Some(audit_event::Detail::RefusedDropped(_)) => {
+            dropped_line(&mut line, event.count, first, last);
+        }
         Some(audit_event::Detail::Credentials(credentials)) => {
             credentials_line(&mut line, credentials, &actor, event.count, first);
         }
@@ -510,6 +513,21 @@ fn overflow_line(
     let span = span(first, last);
     if !span.is_empty() {
         line.details.push(span);
+    }
+}
+
+/// Refusal reports dropped by the egress worker or broker before reaching
+/// orchestration: counted, never shown one by one, and never offered a step.
+fn dropped_line(line: &mut Line, count: u64, first: Option<i64>, last: Option<i64>) {
+    let requests = if count == 1 { "request" } else { "requests" };
+    line.sentence = vec![Piece::text(format!(
+        "Refused {count} {requests} not recorded"
+    ))];
+    if first != last {
+        let span = span(first, last);
+        if !span.is_empty() {
+            line.details.push(span);
+        }
     }
 }
 

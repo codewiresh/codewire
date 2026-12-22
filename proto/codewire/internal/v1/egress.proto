@@ -227,6 +227,9 @@ message ReportRecordsRequest {
   string pod_uid = 1;
   string pod_name = 2;
   repeated EgressRecord records = 3;
+  // Refusal reports dropped by the worker or broker before they reached
+  // cw-egress, as a delta since the last report. 0 when unset.
+  uint64 dropped = 4;
 }
 
 message ReportRecordsResponse {}

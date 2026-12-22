@@ -186,6 +186,7 @@ impl Reports for NoopReports {
         _pod_uid: &str,
         _pod_name: &str,
         _records: Vec<WireRecord>,
+        _dropped: u64,
     ) -> Result<(), CallError> {
         Ok(())
     }
@@ -335,7 +336,14 @@ async fn leaf_signing_and_refusal_reporting_emit_spans_without_leaking_keys_or_h
         count: 1,
     };
     async {
-        assert!(events.send(PodEvent::Records(vec![record])).await);
+        assert!(
+            events
+                .send(PodEvent::Records {
+                    records: vec![record],
+                    dropped: 0,
+                })
+                .await
+        );
         assert!(events.send(PodEvent::Ended { moved: false }).await);
     }
     .instrument(refusal_span)

@@ -4,8 +4,8 @@
 pub use codewire_proto::codewire::v1::{
     AuditAccess, AuditActor, AuditApiKey, AuditCredentials, AuditEnvironment, AuditEvent,
     AuditEventKind, AuditLifecycle, AuditPlatform, AuditPlatformReason, AuditPolicyChange,
-    AuditPolicyRevision, AuditProtocol, AuditRefusal, AuditRefusalOverflow, AuditRole,
-    AuditSandbox, AuditSize, AuditSurface, AuditUser, ListAuditEventsRequest,
+    AuditPolicyRevision, AuditProtocol, AuditRefusal, AuditRefusalDropped, AuditRefusalOverflow,
+    AuditRole, AuditSandbox, AuditSize, AuditSurface, AuditUser, ListAuditEventsRequest,
     ListAuditEventsResponse, audit_actor, audit_credentials, audit_event, audit_lifecycle,
     audit_policy_change, list_audit_events_request,
 };
@@ -183,6 +183,12 @@ mod tests {
                 }
                 .into(),
             ),
+            event(
+                "event-dropped",
+                AuditEventKind::AUDIT_EVENT_KIND_REFUSED,
+                sandbox(),
+                AuditRefusalDropped::default().into(),
+            ),
         ]
     }
 
@@ -270,6 +276,7 @@ mod tests {
                     assert_eq!((value.subjects, value.at_least), (1000, true));
                     "refused_overflow"
                 }
+                Some(audit_event::Detail::RefusedDropped(_)) => "refused_dropped",
                 None => "none",
             })
             .collect();
@@ -283,10 +290,11 @@ mod tests {
                 "dns",
                 "credentials",
                 "refused_overflow",
+                "refused_dropped",
                 "none"
             ]
         );
         // A kind this client does not know yet still decodes.
-        assert_eq!(answered.events[7].kind, EnumValue::Unknown(99));
+        assert_eq!(answered.events[8].kind, EnumValue::Unknown(99));
     }
 }

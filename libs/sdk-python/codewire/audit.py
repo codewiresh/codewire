@@ -141,10 +141,15 @@ class AuditCredentials(TypedDict):
     withheld: bool
 
 
+class AuditRefusalDropped(TypedDict):
+    pass
+
+
 class AuditEvent(TypedDict):
     """One event: exactly one of ``access``, ``lifecycle``, ``policy``,
-    ``refused``, ``refused_overflow`` or ``credentials`` is set and the others
-    are None. ``kind`` names it, ``"refused"`` for both refusal keys."""
+    ``refused``, ``refused_overflow``, ``refused_dropped`` or ``credentials``
+    is set and the others are None. ``kind`` names it, ``"refused"`` for the
+    refusal keys."""
 
     id: str
     kind: str
@@ -160,6 +165,7 @@ class AuditEvent(TypedDict):
     refused: AuditRefusal | None
     credentials: AuditCredentials | None
     refused_overflow: AuditRefusalOverflow | None
+    refused_dropped: AuditRefusalDropped | None
 
 
 class AuditEventPage(TypedDict):
@@ -293,6 +299,7 @@ def _event(value: pb.AuditEvent) -> AuditEvent:
         "refused_overflow": ({"subjects": value.refused_overflow.subjects,
                               "at_least": value.refused_overflow.at_least}
                              if detail == "refused_overflow" else None),
+        "refused_dropped": ({} if detail == "refused_dropped" else None),
     }
 
 

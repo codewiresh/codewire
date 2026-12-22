@@ -317,7 +317,7 @@ async fn grouped(
              max(last_at) OVER subject_rows AS last_at, \
              (sum(count) OVER subject_rows)::bigint AS count, \
              actor_type, actor_id, actor_label, actor_role, client_ip, detail \
-           FROM ({}) e WHERE action <> 'overflow' \
+           FROM ({}) e WHERE action NOT IN ('overflow', 'dropped') \
            WINDOW subject_rows AS (PARTITION BY kind, subject) \
            ORDER BY kind, subject, COALESCE(last_at, first_at) DESC, id DESC \
          ) g ORDER BY COALESCE(g.last_at, g.first_at) DESC, g.id DESC LIMIT $5",
@@ -331,10 +331,15 @@ async fn grouped(
     .fetch_all(&mut *transaction)
     .await
     .map_err(timed_out)?;
-    // An hour's overflow is counted, not listed: its subjects are left out.
+    // An hour's overflow and worker/broker-dropped refusals are counted, not
+    // listed: their subjects/reports are left out.
     let overflowed: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COALESCE(sum((detail->>'subjects')::bigint), 0)::bigint FROM ({}) e \
-         WHERE action = 'overflow'",
+        "SELECT COALESCE(sum( \
+           CASE WHEN action = 'overflow' THEN (detail->>'subjects')::bigint \
+                WHEN action = 'dropped' THEN count \
+                ELSE 0 END \
+         ), 0)::bigint FROM ({}) e \
+         WHERE action IN ('overflow', 'dropped')",
         both_tables()
     )))
     .bind(environment_id)

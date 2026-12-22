@@ -575,10 +575,17 @@ impl<P: Pair, S: LeafSigner> Session<'_, P, S> {
                     );
                 }
             }
-            if labelled.records.is_empty() {
+            if labelled.records.is_empty() && broker_rows == 0 {
                 return Ok(());
             }
-            if self.events.send(PodEvent::Records(labelled.records)).await {
+            if self
+                .events
+                .send(PodEvent::Records {
+                    records: labelled.records,
+                    dropped: broker_rows,
+                })
+                .await
+            {
                 Ok(())
             } else {
                 Err(End::ReporterGone)

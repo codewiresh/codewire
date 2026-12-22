@@ -121,6 +121,27 @@ pub(super) fn refused(
     })
 }
 
+/// The event `dropped` adds to the log for refusal reports the egress worker
+/// or broker dropped before they reached orchestration; `None` when `dropped`
+/// is 0.
+pub(super) fn refused_dropped(
+    org_id: &str,
+    environment_id: &str,
+    dropped: u64,
+    at: DateTime<Utc>,
+) -> Option<Event> {
+    (dropped > 0).then(|| Event {
+        org_id: org_id.to_owned(),
+        environment_id: environment_id.to_owned(),
+        actor: Actor::Sandbox,
+        client_ip: None,
+        first: at,
+        last: at,
+        count: dropped,
+        what: What::RefusedDropped,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use codewire_egress_policy::lease::RefusalReason;
@@ -230,5 +251,42 @@ mod tests {
         for unnamed in [&format!("local:id:{ID}"), "platform:id:not-a-uuid", ""] {
             assert_eq!(named(unnamed), Named::Unnamed, "{unnamed}");
         }
+    }
+
+    #[test]
+    fn dropped_refusals_emit_a_sandbox_refused_dropped_event_when_nonzero() {
+        use buffa::Message as _;
+        use codewire_proto::codewire::internal::v1::ReportRecordsRequest;
+
+        let at = Utc::now();
+        let unset = ReportRecordsRequest {
+            pod_uid: "pod-uid".into(),
+            pod_name: "workspace".into(),
+            ..Default::default()
+        };
+        let decoded_unset =
+            ReportRecordsRequest::decode_from_slice(&unset.encode_to_vec()).unwrap();
+        assert_eq!(decoded_unset.dropped, 0);
+        assert!(refused_dropped("org", "env", decoded_unset.dropped, at).is_none());
+
+        let with_dropped = ReportRecordsRequest {
+            pod_uid: "pod-uid".into(),
+            pod_name: "workspace".into(),
+            dropped: 42,
+            ..Default::default()
+        };
+        let decoded =
+            ReportRecordsRequest::decode_from_slice(&with_dropped.encode_to_vec()).unwrap();
+        assert_eq!(decoded.dropped, 42);
+
+        let event = refused_dropped("org", "env", decoded.dropped, at).unwrap();
+        assert_eq!(event.org_id, "org");
+        assert_eq!(event.environment_id, "env");
+        assert_eq!(event.actor, Actor::Sandbox);
+        assert_eq!(event.client_ip, None);
+        assert_eq!(event.count, 42);
+        assert_eq!(event.first, at);
+        assert_eq!(event.last, at);
+        assert_eq!(event.what, What::RefusedDropped);
     }
 }

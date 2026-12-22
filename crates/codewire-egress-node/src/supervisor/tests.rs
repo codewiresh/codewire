@@ -1028,9 +1028,9 @@ fn refused(name: &str, policy: &CompiledPolicy, count: u64) -> RefusedRow {
     }
 }
 
-fn records(event: PodEvent) -> Vec<EgressRecord> {
+fn records(event: PodEvent) -> (Vec<EgressRecord>, u64) {
     match event {
-        PodEvent::Records(records) => records,
+        PodEvent::Records { records, dropped } => (records, dropped),
         other => panic!("expected records, got {other:?}"),
     }
 }
@@ -1065,7 +1065,8 @@ async fn a_brokers_refusals_are_reported_under_the_policy_it_was_sent() {
             dropped: 3,
         },
     );
-    let records = records(pod.next().await);
+    let (records, dropped) = records(pod.next().await);
+    assert_eq!(dropped, 3);
     let labels: Vec<_> = records
         .iter()
         .map(|record| {
@@ -1130,12 +1131,30 @@ async fn an_unbound_members_refusals_are_not_reported_and_a_bound_ones_are() {
             dropped: 0,
         },
     );
-    let records = records(pod.next().await);
+    let (records, dropped) = records(pod.next().await);
+    assert_eq!(dropped, 0);
     assert_eq!(records.len(), 1);
     assert_eq!(
         records[0].destination,
         Destination::Name("b.example.com".into())
     );
+}
+
+#[tokio::test]
+async fn a_batch_with_only_dropped_refusals_still_reports_its_dropped_count() {
+    let harness = Harness::new().await;
+    let mut pod = harness.enforcing(POD, bound("env", 1, locked())).await;
+    harness.fake.report(
+        POD,
+        RefusalBatch {
+            rows: Vec::new(),
+            dropped: 17,
+        },
+    );
+    let (records, dropped) = records(pod.next().await);
+    assert!(records.is_empty());
+    assert_eq!(dropped, 17);
+    assert!(pod.has_none().await);
 }
 
 #[tokio::test]

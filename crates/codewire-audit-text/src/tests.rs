@@ -585,6 +585,34 @@ fn an_hours_overflow_is_counted_and_never_offered_a_step() {
 }
 
 #[test]
+fn dropped_refusals_are_counted_as_not_recorded_with_no_step() {
+    let line = render(&event(
+        AuditEventKind::AUDIT_EVENT_KIND_REFUSED,
+        at(0, 15, 0),
+        Some(at(0, 15, 12)),
+        42,
+        sandbox(),
+        codewire_proto::codewire::v1::AuditRefusalDropped::default().into(),
+    ));
+    assert_eq!(line.kind, "refused");
+    assert_eq!(
+        line.plain(clock),
+        "Refused 42 requests not recorded · 15:00–15:12"
+    );
+    assert_eq!(line.step(Some(("walk-docs", 2))), None);
+
+    let single = render(&event(
+        AuditEventKind::AUDIT_EVENT_KIND_REFUSED,
+        at(0, 15, 0),
+        Some(at(0, 15, 0)),
+        1,
+        sandbox(),
+        codewire_proto::codewire::v1::AuditRefusalDropped::default().into(),
+    ));
+    assert_eq!(single.plain(clock), "Refused 1 request not recorded");
+}
+
+#[test]
 fn an_open_session_says_so_and_an_unknown_event_still_reads() {
     let open = event(
         AuditEventKind::AUDIT_EVENT_KIND_ACCESS,

@@ -144,7 +144,7 @@ class AuditPolicyRevision(_message.Message):
     def __init__(self, name: _Optional[str] = ..., revision: _Optional[int] = ...) -> None: ...
 
 class AuditEvent(_message.Message):
-    __slots__ = ("id", "kind", "first", "last", "count", "actor", "access", "lifecycle", "policy", "refused", "credentials", "refused_overflow")
+    __slots__ = ("id", "kind", "first", "last", "count", "actor", "access", "lifecycle", "policy", "refused", "credentials", "refused_overflow", "refused_dropped")
     ID_FIELD_NUMBER: _ClassVar[int]
     KIND_FIELD_NUMBER: _ClassVar[int]
     FIRST_FIELD_NUMBER: _ClassVar[int]
@@ -157,6 +157,7 @@ class AuditEvent(_message.Message):
     REFUSED_FIELD_NUMBER: _ClassVar[int]
     CREDENTIALS_FIELD_NUMBER: _ClassVar[int]
     REFUSED_OVERFLOW_FIELD_NUMBER: _ClassVar[int]
+    REFUSED_DROPPED_FIELD_NUMBER: _ClassVar[int]
     id: str
     kind: AuditEventKind
     first: _timestamp_pb2.Timestamp
@@ -169,7 +170,8 @@ class AuditEvent(_message.Message):
     refused: AuditRefusal
     credentials: AuditCredentials
     refused_overflow: AuditRefusalOverflow
-    def __init__(self, id: _Optional[str] = ..., kind: _Optional[_Union[AuditEventKind, str]] = ..., first: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., last: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., count: _Optional[int] = ..., actor: _Optional[_Union[AuditActor, _Mapping]] = ..., access: _Optional[_Union[AuditAccess, _Mapping]] = ..., lifecycle: _Optional[_Union[AuditLifecycle, _Mapping]] = ..., policy: _Optional[_Union[AuditPolicyChange, _Mapping]] = ..., refused: _Optional[_Union[AuditRefusal, _Mapping]] = ..., credentials: _Optional[_Union[AuditCredentials, _Mapping]] = ..., refused_overflow: _Optional[_Union[AuditRefusalOverflow, _Mapping]] = ...) -> None: ...
+    refused_dropped: AuditRefusalDropped
+    def __init__(self, id: _Optional[str] = ..., kind: _Optional[_Union[AuditEventKind, str]] = ..., first: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., last: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., count: _Optional[int] = ..., actor: _Optional[_Union[AuditActor, _Mapping]] = ..., access: _Optional[_Union[AuditAccess, _Mapping]] = ..., lifecycle: _Optional[_Union[AuditLifecycle, _Mapping]] = ..., policy: _Optional[_Union[AuditPolicyChange, _Mapping]] = ..., refused: _Optional[_Union[AuditRefusal, _Mapping]] = ..., credentials: _Optional[_Union[AuditCredentials, _Mapping]] = ..., refused_overflow: _Optional[_Union[AuditRefusalOverflow, _Mapping]] = ..., refused_dropped: _Optional[_Union[AuditRefusalDropped, _Mapping]] = ...) -> None: ...
 
 class AuditActor(_message.Message):
     __slots__ = ("user", "api_key", "platform", "sandbox")
@@ -338,6 +340,10 @@ class AuditRefusalOverflow(_message.Message):
     subjects: int
     at_least: bool
     def __init__(self, subjects: _Optional[int] = ..., at_least: bool = ...) -> None: ...
+
+class AuditRefusalDropped(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
 
 class AuditCredentials(_message.Message):
     __slots__ = ("action", "provider", "name", "host", "withheld")

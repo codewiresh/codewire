@@ -10,7 +10,7 @@ use crate::admitted::FailureCode;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Call {
     Enforcement(String, Enforcement),
-    Records(String, usize),
+    Records(String, usize, u64),
 }
 
 #[derive(Default)]
@@ -41,11 +41,12 @@ impl Reports for Recorded {
         pod_uid: &str,
         _pod_name: &str,
         records: Vec<WireRecord>,
+        dropped: u64,
     ) -> impl Future<Output = Result<(), CallError>> + Send {
         self.0
             .lock()
             .unwrap()
-            .push(Call::Records(pod_uid.to_owned(), records.len()));
+            .push(Call::Records(pod_uid.to_owned(), records.len(), dropped));
         std::future::ready(Ok(()))
     }
 }
@@ -188,7 +189,10 @@ async fn records_go_in_batches_orchestration_takes_at_the_flush() {
     settle().await;
     assert!(
         events
-            .send(PodEvent::Records(records(RECORDS_PER_CALL + 44)))
+            .send(PodEvent::Records {
+                records: records(RECORDS_PER_CALL + 44),
+                dropped: 12,
+            })
             .await
     );
     settle().await;
@@ -198,8 +202,37 @@ async fn records_go_in_batches_orchestration_takes_at_the_flush() {
     assert_eq!(
         sink.calls(),
         [
-            Call::Records(POD.to_string(), RECORDS_PER_CALL),
-            Call::Records(POD.to_string(), 44),
+            Call::Records(POD.to_string(), RECORDS_PER_CALL, 12),
+            Call::Records(POD.to_string(), 44, 0),
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_refusals_accumulate_and_flush_even_with_no_rows() {
+    let sink = Arc::new(Recorded::default());
+    let (reporter, _task) = Reporter::start(Arc::clone(&sink));
+    let events = reporter.admit(POD, "workspace".into());
+    settle().await;
+    assert!(
+        events
+            .send(PodEvent::Records {
+                records: Vec::new(),
+                dropped: 5,
+            })
+            .await
+    );
+    assert!(
+        events
+            .send(PodEvent::Records {
+                records: Vec::new(),
+                dropped: 9,
+            })
+            .await
+    );
+    settle().await;
+    assert!(sink.calls().is_empty());
+    tokio::time::advance(FLUSH).await;
+    settle().await;
+    assert_eq!(sink.calls(), [Call::Records(POD.to_string(), 0, 14)]);
 }

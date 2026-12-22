@@ -65,6 +65,8 @@ export async function runAuditTests(): Promise<void> {
             credentials: { action: "ACTION_USED", provider: "github", name: "work", host: "api.github.com", withheld: true } },
           { id: "event-overflow", kind: "AUDIT_EVENT_KIND_REFUSED", count: "4200", actor: sandbox,
             refusedOverflow: { subjects: "1000", atLeast: true } },
+          { id: "event-dropped", kind: "AUDIT_EVENT_KIND_REFUSED", count: "42", actor: sandbox,
+            refusedDropped: {} },
           { id: "event-future", kind: 99, actor: {} },
         ],
       });
@@ -107,6 +109,8 @@ export async function runAuditTests(): Promise<void> {
       credentials: { action: "used", provider: "github", name: "work", host: "api.github.com", withheld: true } },
     { id: "event-overflow", kind: "refused", ...none, count: 4200, actor: sandbox,
       refused_overflow: { subjects: 1000, at_least: true } },
+    { id: "event-dropped", kind: "refused", ...none, count: 42, actor: sandbox,
+      refused_dropped: {} },
     // A kind or actor this SDK does not know yet never fails the read.
     { id: "event-future", kind: "unknown", ...none, count: 0, actor: {} },
   ]);

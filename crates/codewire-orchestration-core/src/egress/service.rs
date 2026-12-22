@@ -1491,6 +1491,7 @@ impl EgressService for EgressConnectService {
             otel.name = "egress_service.report_records",
             pod_uid = tracing::field::Empty,
             record_count = request.records.len(),
+            dropped = request.dropped,
         );
         async move {
             let node = self.state.caller_node(&ctx, CallerUse::HeldStream).await?;
@@ -1528,7 +1529,9 @@ impl EgressService for EgressConnectService {
                     "egress records dropped: a refusal reason this orchestration doesn't know"
                 );
             }
-            match reports::record_records(&self.state.pool, &guest.uid, &records).await {
+            match reports::record_records(&self.state.pool, &guest.uid, &records, request.dropped)
+                .await
+            {
                 // An unbound warm member has no log; its records are dropped.
                 Ok(_) => connectrpc::Response::ok(ReportRecordsResponse::default()),
                 Err(reports::ReportError::Store(error)) => {

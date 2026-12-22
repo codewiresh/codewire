@@ -16,6 +16,7 @@ import {
   AuditPolicyChange_Action,
   AuditPolicyRevisionSchema,
   AuditProtocol,
+  AuditRefusalDroppedSchema,
   AuditRefusalOverflowSchema,
   AuditRefusalSchema,
   AuditRole,
@@ -169,9 +170,11 @@ export interface AuditCredentials {
   withheld: boolean;
 }
 
+export interface AuditRefusalDropped {}
+
 /** One event: exactly one of `access`, `lifecycle`, `policy`, `refused`,
- * `refused_overflow` or `credentials` is set, and `kind` names it
- * ("refused" for both refusal fields). */
+ * `refused_overflow`, `refused_dropped` or `credentials` is set, and `kind`
+ * names it ("refused" for the refusal fields). */
 export interface AuditEvent {
   id: string;
   kind: string;
@@ -187,6 +190,7 @@ export interface AuditEvent {
   refused?: AuditRefusal;
   credentials?: AuditCredentials;
   refused_overflow?: AuditRefusalOverflow;
+  refused_dropped?: AuditRefusalDropped;
 }
 
 export interface AuditEventPage {
@@ -315,6 +319,9 @@ export function fromAuditEvent(event: ProtoAuditEvent): AuditEvent {
     case "refusedOverflow":
       result.refused_overflow = { subjects: Number(detail.value.subjects), at_least: detail.value.atLeast };
       break;
+    case "refusedDropped":
+      result.refused_dropped = {};
+      break;
     case "credentials": {
       const value = detail.value;
       result.credentials = {
@@ -355,7 +362,7 @@ function assertDescriptorCoverage(
 /** Throws when a future audit proto field or message lacks an SDK mapping.
  * ListAuditEventsRequest is the one message it never converts. */
 export function assertAuditConverterCoverage(): void {
-  const converted = 16;
+  const converted = 17;
   if (file_codewire_v1_audit.messages.length - 1 !== converted) {
     throw new Error(`codewire: audit converter covers ${converted} messages, audit.proto has ${file_codewire_v1_audit.messages.length - 1} besides the request`);
   }
@@ -366,7 +373,7 @@ export function assertAuditConverterCoverage(): void {
   assertDescriptorCoverage("policy revision", AuditPolicyRevisionSchema.fields, ["name", "revision"]);
   assertDescriptorCoverage("event", AuditEventSchema.fields, [
     "id", "kind", "first", "last", "count", "actor", "access", "lifecycle", "policy", "refused", "credentials",
-    "refused_overflow",
+    "refused_overflow", "refused_dropped",
   ]);
   assertDescriptorCoverage("actor", AuditActorSchema.fields, ["user", "api_key", "platform", "sandbox"]);
   assertDescriptorCoverage("user", AuditUserSchema.fields, ["id", "email", "role"]);
@@ -386,6 +393,7 @@ export function assertAuditConverterCoverage(): void {
     "allowed_since_revision",
   ]);
   assertDescriptorCoverage("refusal overflow", AuditRefusalOverflowSchema.fields, ["subjects", "at_least"]);
+  assertDescriptorCoverage("refusal dropped", AuditRefusalDroppedSchema.fields, []);
   assertDescriptorCoverage("credentials", AuditCredentialsSchema.fields, ["action", "provider", "name", "host", "withheld"]);
 }
 

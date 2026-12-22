@@ -57,8 +57,11 @@ def _events():
     overflow = pb.AuditEvent(
         id="event-overflow", kind=pb.AUDIT_EVENT_KIND_REFUSED, count=4200, actor=sandbox,
         refused_overflow=pb.AuditRefusalOverflow(subjects=1000, at_least=True))
+    dropped = pb.AuditEvent(
+        id="event-dropped", kind=pb.AUDIT_EVENT_KIND_REFUSED, count=42, actor=sandbox,
+        refused_dropped=pb.AuditRefusalDropped())
     future = pb.AuditEvent(id="event-future", kind=99, actor=pb.AuditActor())
-    return [access, lifecycle, policy, refused, dns, credentials, overflow, future]
+    return [access, lifecycle, policy, refused, dns, credentials, overflow, dropped, future]
 
 
 class AuditFixture:
@@ -80,7 +83,7 @@ class AuditFixture:
 
 def _detail(**value):
     base = {"access": None, "lifecycle": None, "policy": None, "refused": None, "credentials": None,
-            "refused_overflow": None}
+            "refused_overflow": None, "refused_dropped": None}
     base.update(value)
     return base
 
@@ -149,6 +152,8 @@ class AuditTestCase(unittest.TestCase):
                                     "host": "api.github.com", "withheld": True})},
             {"id": "event-overflow", "kind": "refused", "first": None, "last": None, "count": 4200,
              "actor": sandbox, **_detail(refused_overflow={"subjects": 1000, "at_least": True})},
+            {"id": "event-dropped", "kind": "refused", "first": None, "last": None, "count": 42,
+             "actor": sandbox, **_detail(refused_dropped={})},
             # A kind or actor this SDK does not know yet never fails the read.
             {"id": "event-future", "kind": "unknown", "first": None, "last": None, "count": 0,
              "actor": {}, **_detail()},
@@ -182,7 +187,8 @@ class AuditTestCase(unittest.TestCase):
             "AuditEnvironment": ["id", "name", "deleted"],
             "AuditPolicyRevision": ["name", "revision"],
             "AuditEvent": ["id", "kind", "first", "last", "count", "actor",
-                           "access", "lifecycle", "policy", "refused", "credentials", "refused_overflow"],
+                           "access", "lifecycle", "policy", "refused", "credentials",
+                           "refused_overflow", "refused_dropped"],
             "AuditActor": ["user", "api_key", "platform", "sandbox"],
             "AuditUser": ["id", "email", "role"],
             "AuditApiKey": ["id", "name"],
@@ -197,9 +203,10 @@ class AuditTestCase(unittest.TestCase):
             "AuditRefusal": ["destination", "withheld", "address", "port", "protocol", "reason",
                              "source", "policy", "revision", "allowed_since_revision"],
             "AuditRefusalOverflow": ["subjects", "at_least"],
+            "AuditRefusalDropped": [],
             "AuditCredentials": ["action", "provider", "name", "host", "withheld"],
         }
-        self.assertEqual(len(expected), 16)
+        self.assertEqual(len(expected), 17)
         self.assertEqual(set(pb.DESCRIPTOR.message_types_by_name) - {"ListAuditEventsRequest"}, set(expected))
         for name, fields in expected.items():
             self.assertEqual([field.name for field in getattr(pb, name).DESCRIPTOR.fields], fields, name)
@@ -208,6 +215,7 @@ class AuditTestCase(unittest.TestCase):
                                    (audit.AuditPolicyChange, pb.AuditPolicyChange),
                                    (audit.AuditRefusal, pb.AuditRefusal),
                                    (audit.AuditRefusalOverflow, pb.AuditRefusalOverflow),
+                                   (audit.AuditRefusalDropped, pb.AuditRefusalDropped),
                                    (audit.AuditCredentials, pb.AuditCredentials)):
             self.assertEqual(list(converted.__annotations__), [f.name for f in message.DESCRIPTOR.fields])
         for enum, prefix in ((pb.AuditEventKind, "AUDIT_EVENT_KIND_"), (pb.AuditRole, "AUDIT_ROLE_"),
