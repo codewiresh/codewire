@@ -120,6 +120,10 @@ impl MetalSleepControl {
         self.hibernate_control.is_armed()
     }
 
+    pub(super) async fn wait_for_hibernate_arm(&self) {
+        self.hibernate_control.wait_for_arm().await;
+    }
+
     pub(super) async fn write_state_when_due(&self) {
         self.suspender.write_state_when_due().await;
     }

@@ -377,6 +377,10 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                     }
                 }
             }
+            _ = vm.wait_for_hibernate_arm(), if !armed_notified => {
+                armed_notified = true;
+                let _ = write_supervisor_reply(&HostedSupervisorReply::HibernateArmed);
+            }
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
             _ = tick.tick() => {
@@ -2929,15 +2933,24 @@ impl VmmBackend for HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
         if let Some(active) = active {
-            let timeout = if active.live.is_hibernate_armed() {
+            let hibernate_armed = active.live.is_hibernate_armed();
+            let timeout = if hibernate_armed {
                 SUPERVISOR_HIBERNATE_STOP_TIMEOUT
             } else {
                 SUPERVISOR_STOP_TIMEOUT
             };
+            let started = std::time::Instant::now();
             // Preserve `<state_root>/r/<slot>` so a subsequent `start_vm`
             // resumes with the VM's persisted workspace state disk intact.
             stop_supervisor_child_with_timeout(active.child, timeout).await;
             active.live.finish_reader().await;
+            tracing::info!(
+                vm_id = %vm_id,
+                hibernate_armed,
+                timeout_secs = timeout.as_secs(),
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "stopped hosted guest supervisor"
+            );
         }
         Ok(())
     }

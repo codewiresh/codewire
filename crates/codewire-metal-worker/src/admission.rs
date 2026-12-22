@@ -288,12 +288,20 @@ pub struct VmAdmissionPolicy {
 
 impl VmAdmissionPolicy {
     pub fn from_worker_config(config: &WorkerConfig, require_existing_paths: bool) -> Self {
+        Self::from_worker_config_with_uid_capacity(config, config.max_vms, require_existing_paths)
+    }
+
+    pub fn from_worker_config_with_uid_capacity(
+        config: &WorkerConfig,
+        uid_pool_capacity: u32,
+        require_existing_paths: bool,
+    ) -> Self {
         Self {
             pinned_kernel_path: config.kernel_path.clone(),
             trusted_state_root: config.state_root.clone(),
             trusted_snapshot_root: config.snapshot_root.clone(),
             uid_range_start: config.uid_base,
-            uid_range_end: config.uid_base.saturating_add(config.max_vms),
+            uid_range_end: config.uid_base.saturating_add(uid_pool_capacity),
             require_existing_paths,
         }
     }

@@ -329,6 +329,13 @@ impl MetalVmManager {
             self.config.max_vms.clamp(4_096, 10_000)
         };
         self.uid_pool = UidPool::new_with_cooldown(self.config.uid_base, pool_capacity, cooldown)?;
+        self.admission = Arc::new(VmAdmissionGate::new(
+            VmAdmissionPolicy::from_worker_config_with_uid_capacity(
+                &self.config,
+                pool_capacity,
+                self.vmm.requires_existing_artifact_paths(),
+            ),
+        )?);
         Ok(self)
     }
 
@@ -946,7 +953,7 @@ impl MetalVmManager {
     }
 
     pub async fn start_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
-        let (launch_spec, organization_id, cgroup) = {
+        let (launch_spec, organization_id, cgroup, previous_claim_uid) = {
             let shard = self
                 .shard_for(vm_id)
                 .lock()
@@ -997,6 +1004,7 @@ impl MetalVmManager {
                 },
                 vm.record.organization_id.clone(),
                 vm.cgroup.clone(),
+                vm.record.claim_uid.clone(),
             )
         };
 
@@ -1009,15 +1017,30 @@ impl MetalVmManager {
         );
         self.admission.admit(&admission_req)?;
 
-        let uffd_session = self
+        // Rotate `claim_uid` on every `stop_vm -> start_vm` boot so
+        // orchestration binds a fresh incarnation instead of hitting
+        // `released binding` for the pre-stop UID (#8109).
+        let next_claim_uid = uuid::Uuid::new_v4().to_string();
+        let claim_uid_path = launch_spec.vm_state_dir.join("claim.uid");
+        let _ = fs::write(&claim_uid_path, next_claim_uid.as_bytes());
+
+        let uffd_session = match self
             .prepare_uffd_session(&organization_id, &launch_spec.launch_mode)
-            .await?;
+            .await
+        {
+            Ok(session) => session,
+            Err(err) => {
+                let _ = fs::write(&claim_uid_path, previous_claim_uid.as_bytes());
+                return Err(err);
+            }
+        };
         let handle = match self.vmm.launch(&launch_spec).await {
             Ok(handle) => handle,
             Err(err) => {
                 if let Some(session) = &uffd_session {
                     session.cancel_and_abort();
                 }
+                let _ = fs::write(&claim_uid_path, previous_claim_uid.as_bytes());
                 return Err(err);
             }
         };
@@ -1055,6 +1078,7 @@ impl MetalVmManager {
         }
         vm.uffd_session = uffd_session;
         vm.vmm = Some(handle);
+        vm.record.claim_uid = next_claim_uid;
         vm.record.phase = VmPhase::Running;
         vm.record.stopped_at = None;
         Ok(vm.record.clone())
@@ -1442,9 +1466,13 @@ impl MetalVmManager {
                 "VM {vm_id} is staged for migration and cannot accept tunnel connections"
             )));
         }
-        if vm.record.phase != VmPhase::Running {
+        if vm.record.phase != VmPhase::Running || vm.vmm.is_none() {
             return Err(WorkerError::InvalidStateTransition {
-                from: vm.record.phase.as_str(),
+                from: if vm.vmm.is_none() && vm.record.phase == VmPhase::Running {
+                    "stopping"
+                } else {
+                    vm.record.phase.as_str()
+                },
                 action: "connect",
             });
         }
@@ -2442,5 +2470,200 @@ mod tests {
         assert!(!rec_fallback.inline_bound);
         assert!(rec_fallback.host_public_key_openssh.is_none());
         assert_eq!(*vmm.seen_inline.lock().unwrap(), vec![true, false]);
+    }
+
+    #[tokio::test]
+    async fn uid_cooldown_updates_admission_range_for_bursts_past_max_vms() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-cooldown-test".into(),
+                state_root: dir.path().join("state"),
+                snapshot_root: dir.path().join("snaps"),
+                kernel_path: dir.path().join("vmlinux"),
+                total_vcpus: 16,
+                total_memory_mib: 32768,
+                max_vms: 2,
+                uid_base: 200_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(crate::vmm::InProcessVmmBackend::default()),
+        )
+        .unwrap()
+        .with_uid_reuse_cooldown(std::time::Duration::from_secs(60))
+        .unwrap();
+
+        // Create and destroy 5 VMs sequentially while max_vms = 2 and UID
+        // cooldown = 60s. UIDs advance past uid_base + max_vms (200002..200004)
+        // and must still pass VM admission.
+        for i in 0..5u32 {
+            let vm_id = format!("sandbox-cooldown-{i}");
+            let rec = manager
+                .create_vm(CreateVmRequest {
+                    vm_id: vm_id.clone(),
+                    environment_id: format!("env-cooldown-{i}"),
+                    organization_id: "org-1".into(),
+                    claim_uid: format!("00000000-0000-4000-8000-{i:012}"),
+                    operation_generation: 1,
+                    resources: VmResources {
+                        vcpus: 1,
+                        memory_mib: 1024,
+                        disk_gib: 20,
+                    },
+                    launch_mode: LaunchMode::ColdBoot,
+                    daemon_token: format!("cwmv2.daemon.{vm_id}.secret"),
+                    egress_token: format!("cwmv2.egress.{vm_id}.secret"),
+                    image_digest: None,
+                    image_ref: None,
+                    virtual_ip: None,
+                    tenant_vni: None,
+                    migration_epoch: None,
+                    dedicated_cpu: false,
+                    inline_binding: None,
+                })
+                .await
+                .expect("cooldown UID past max_vms must pass admission");
+            assert_eq!(rec.uid, 200_000 + i);
+            manager.destroy_vm(&vm_id).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn start_vm_rotates_claim_uid_and_updates_claim_uid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-start-uid-test".into(),
+                state_root: state_root.clone(),
+                snapshot_root: dir.path().join("snaps"),
+                kernel_path: dir.path().join("vmlinux"),
+                total_vcpus: 8,
+                total_memory_mib: 16384,
+                max_vms: 4,
+                uid_base: 200_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(crate::vmm::InProcessVmmBackend::default()),
+        )
+        .unwrap();
+
+        let initial_claim_uid = "11111111-1111-4111-8111-111111111111";
+        let created = manager
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-rotate-1".into(),
+                environment_id: "env-rotate-1".into(),
+                organization_id: "org-1".into(),
+                claim_uid: initial_claim_uid.into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "cwmv2.daemon.sandbox-rotate-1.secret".into(),
+                egress_token: "cwmv2.egress.sandbox-rotate-1.secret".into(),
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.claim_uid, initial_claim_uid);
+
+        manager.stop_vm("sandbox-rotate-1").await.unwrap();
+        let started = manager.start_vm("sandbox-rotate-1").await.unwrap();
+        assert_ne!(
+            started.claim_uid, initial_claim_uid,
+            "start_vm must mint a fresh claim_uid so orchestration never hits released binding"
+        );
+        assert!(
+            uuid::Uuid::parse_str(&started.claim_uid).is_ok(),
+            "rotated claim_uid must be a valid UUID"
+        );
+        let on_disk = fs::read_to_string(state_root.join("vms/sandbox-rotate-1/claim.uid"))
+            .expect("claim.uid on disk");
+        assert_eq!(on_disk.trim(), started.claim_uid);
+    }
+
+    #[tokio::test]
+    async fn vm_vsock_target_rejects_stopping_vm_without_vmm_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-vsock-stopping-test".into(),
+                state_root: dir.path().join("state"),
+                snapshot_root: dir.path().join("snaps"),
+                kernel_path: dir.path().join("vmlinux"),
+                total_vcpus: 8,
+                total_memory_mib: 16384,
+                max_vms: 4,
+                uid_base: 200_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(crate::vmm::InProcessVmmBackend::default()),
+        )
+        .unwrap();
+
+        manager
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-stopping-1".into(),
+                environment_id: "env-stopping-1".into(),
+                organization_id: "org-1".into(),
+                claim_uid: "22222222-2222-4222-8222-222222222222".into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "cwmv2.daemon.sandbox-stopping-1.secret".into(),
+                egress_token: "cwmv2.egress.sandbox-stopping-1.secret".into(),
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: None,
+            })
+            .await
+            .unwrap();
+
+        // Simulate stop_vm in flight: phase is still Running while vmm handle
+        // has been taken.
+        {
+            let mut shard = manager
+                .shard_for("sandbox-stopping-1")
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(ShardSlot::Ready(vm)) = shard.get_mut("sandbox-stopping-1") else {
+                panic!("expected ready vm");
+            };
+            vm.vmm.take();
+        }
+
+        let err = manager
+            .vm_vsock_target("sandbox-stopping-1")
+            .expect_err("stopping VM must reject tunnel connects cleanly");
+        assert!(
+            matches!(
+                err,
+                WorkerError::InvalidStateTransition {
+                    from: "stopping",
+                    action: "connect"
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

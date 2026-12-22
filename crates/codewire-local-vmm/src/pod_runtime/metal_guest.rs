@@ -304,6 +304,11 @@ impl MetalHostedVm {
         self.sleep.is_hibernate_armed()
     }
 
+    /// Resolves immediately once the guest daemon arms hibernate-on-stop.
+    pub async fn wait_for_hibernate_arm(&self) {
+        self.sleep.wait_for_hibernate_arm().await;
+    }
+
     /// Emits a periodic `vm-pause-state` line when due.
     pub async fn write_state_when_due(&self) {
         self.sleep.write_state_when_due().await;

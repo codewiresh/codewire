@@ -724,6 +724,7 @@ const HIBERNATE_ARM_TTL: Duration = Duration::from_secs(120);
 /// loop.
 pub(super) struct HibernateControl {
     armed_at: Mutex<Option<Instant>>,
+    arm_notify: Notify,
     rebind: Mutex<RebindState>,
     rebind_notify: Notify,
 }
@@ -733,6 +734,7 @@ impl HibernateControl {
     pub(super) fn normal() -> Self {
         Self {
             armed_at: Mutex::new(None),
+            arm_notify: Notify::new(),
             rebind: Mutex::new(RebindState::Normal),
             rebind_notify: Notify::new(),
         }
@@ -743,6 +745,7 @@ impl HibernateControl {
     pub(super) fn awaiting_rebind() -> Self {
         Self {
             armed_at: Mutex::new(None),
+            arm_notify: Notify::new(),
             rebind: Mutex::new(RebindState::AwaitingRebind),
             rebind_notify: Notify::new(),
         }
@@ -772,12 +775,25 @@ impl HibernateControl {
             return false;
         }
         *armed_at = Some(now);
+        drop(armed_at);
+        self.arm_notify.notify_waiters();
         eprintln!("standard runtime: hibernate armed for next SIGTERM");
         true
     }
 
     pub(super) fn is_armed(&self) -> bool {
         self.is_armed_at(Instant::now())
+    }
+
+    /// Resolves as soon as hibernate has been armed.
+    pub(super) async fn wait_for_arm(&self) {
+        loop {
+            let notified = self.arm_notify.notified();
+            if self.is_armed() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn is_armed_at(&self, now: Instant) -> bool {
