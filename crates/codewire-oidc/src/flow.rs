@@ -11,8 +11,8 @@
 
 use std::fmt;
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::Provider;
 use crate::error::OAuthError;
@@ -540,7 +540,7 @@ impl Provider {
         auth_time: Option<i64>,
         sign_in: String,
     ) -> Result<PreparedTokens, OAuthError> {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         // Per-client clock-skew tolerance, applied to the id_token's validity
         // window so RPs with a slightly-off clock still accept a fresh token
         // (matches the reference provider: iat = now − skew, exp = now + skew

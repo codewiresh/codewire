@@ -158,7 +158,7 @@ async fn generate_dek(
     Json(req): Json<GenerateDekRequest>,
 ) -> Result<Json<GeneratedDekResult>, StatusCode> {
     let token = extract_bearer(&headers)?;
-    let now = chrono::Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     state
         .jwt_verifier
         .verify(token, AuthScope::DekGenerate, now)
@@ -221,7 +221,7 @@ async fn peer_upgrade_handoff(
         .consume(&req.join.challenge_id)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
     let tmwk = state.current_tmwk()?;
-    let now = chrono::Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let transfer = authorize_signed_upgrade_handoff(
         &state.local_measurement_hex,
         &tmwk,
@@ -287,7 +287,10 @@ mod tests {
 
         // 1. Generate DEK with valid short-lived scoped JWT.
         let token = signer
-            .mint(AuthScope::DekGenerate, chrono::Utc::now().timestamp())
+            .mint(
+                AuthScope::DekGenerate,
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+            )
             .unwrap();
         let req = Request::builder()
             .method("POST")

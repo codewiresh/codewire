@@ -10,8 +10,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post, put};
 use base64::engine::general_purpose::STANDARD;
-use chrono::Utc;
 use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::sync::Mutex;
 
 use super::*;
@@ -582,7 +583,9 @@ async fn pod_identity_credentials_and_ssrf_guard() {
             if auth != "eks-pod-identity-jwt-token" {
                 return (StatusCode::FORBIDDEN, axum::Json(json!({})));
             }
-            let exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+            let exp = (OffsetDateTime::now_utc() + TimeDuration::hours(1))
+                .format(&Rfc3339)
+                .unwrap();
             (
                 StatusCode::OK,
                 axum::Json(json!({
@@ -640,7 +643,9 @@ async fn irsa_web_identity_supports_json_and_xml_sts_responses() {
                 {
                     return (StatusCode::BAD_REQUEST, String::new());
                 }
-                let exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+                let exp = (OffsetDateTime::now_utc() + TimeDuration::hours(1))
+                    .format(&Rfc3339)
+                    .unwrap();
                 if return_xml.load(Ordering::SeqCst) {
                     let xml = format!(
                         "<AssumeRoleWithWebIdentityResponse>\
@@ -750,7 +755,9 @@ async fn imds_v2_enforces_session_token_and_never_falls_back_to_v1() {
                 {
                     return (StatusCode::UNAUTHORIZED, String::new());
                 }
-                let exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+                let exp = (OffsetDateTime::now_utc() + TimeDuration::hours(1))
+                    .format(&Rfc3339)
+                    .unwrap();
                 (
                     StatusCode::OK,
                     json!({

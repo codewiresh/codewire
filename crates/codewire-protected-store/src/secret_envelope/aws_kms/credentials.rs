@@ -9,9 +9,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
-use chrono::DateTime;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde::Deserialize;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -878,7 +879,7 @@ fn parse_aws_expiration(
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    let parsed = DateTime::parse_from_rfc3339(raw)
+    let parsed = OffsetDateTime::parse(raw, &Rfc3339)
         .map_err(|_| SecretEnvelopeError::provider(class, KekProviderKind::AwsKms, None, None))?;
     let target: SystemTime = parsed.into();
     let remaining = target
@@ -917,4 +918,52 @@ fn join_url_path(base: &Url, segments: &[&str]) -> Result<Url, SecretEnvelopeErr
     path.pop_if_empty().extend(segments);
     drop(path);
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::UtcOffset;
+
+    #[test]
+    fn parse_aws_expiration_handles_rfc3339_variants_and_rejects_invalid() {
+        assert!(
+            parse_aws_expiration(None, "test-invalid")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_aws_expiration(Some("   "), "test-invalid")
+                .unwrap()
+                .is_none()
+        );
+
+        let future_utc = OffsetDateTime::now_utc() + time::Duration::hours(2);
+        let z_str = future_utc.format(&Rfc3339).unwrap();
+        let parsed_z = parse_aws_expiration(Some(&z_str), "test-invalid")
+            .unwrap()
+            .expect("future UTC RFC3339 timestamp should produce an Instant");
+        let remaining_z = parsed_z.saturating_duration_since(Instant::now());
+        assert!(
+            remaining_z > Duration::from_secs(7000) && remaining_z <= Duration::from_secs(7205)
+        );
+
+        let offset = UtcOffset::from_hms(2, 0, 0).unwrap();
+        let offset_str = future_utc.to_offset(offset).format(&Rfc3339).unwrap();
+        let parsed_offset = parse_aws_expiration(Some(&offset_str), "test-invalid")
+            .unwrap()
+            .expect("future offset RFC3339 timestamp should produce an Instant");
+        let remaining_offset = parsed_offset.saturating_duration_since(Instant::now());
+        assert!(
+            remaining_offset > Duration::from_secs(7000)
+                && remaining_offset <= Duration::from_secs(7205)
+        );
+
+        let past = parse_aws_expiration(Some("2020-01-01T00:00:00Z"), "test-invalid")
+            .unwrap()
+            .expect("past RFC3339 timestamp should clamp to Instant::now()");
+        assert!(past.saturating_duration_since(Instant::now()) <= Duration::from_secs(1));
+
+        assert!(parse_aws_expiration(Some("not-a-timestamp"), "test-invalid").is_err());
+    }
 }

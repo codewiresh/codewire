@@ -20,7 +20,6 @@ platform = [
   "dep:aws-credential-types",
   "dep:aws-sigv4",
   "dep:aws-smithy-runtime-api",
-  "dep:chrono",
   "dep:futures-util",
   "dep:k8s-openapi",
   "dep:kube",
@@ -28,6 +27,7 @@ platform = [
   "dep:reqwest",
   "dep:serde",
   "dep:serde_json",
+  "dep:time",
   "dep:tokio",
   "dep:tracing",
   "dep:url",
@@ -43,7 +43,6 @@ aws-credential-types = { workspace = true, optional = true }
 aws-sigv4 = { workspace = true, optional = true }
 aws-smithy-runtime-api = { workspace = true, optional = true }
 base64 = { workspace = true }
-chrono = { workspace = true, optional = true }
 futures-util = { version = "0.3", optional = true }
 k8s-openapi = { workspace = true, optional = true }
 kube = { workspace = true, optional = true }
@@ -55,6 +54,7 @@ serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true }
 ssh-key = { workspace = true, features = ["encryption", "rsa"], optional = true }
 thiserror = { workspace = true }
+time = { workspace = true, features = ["parsing"], optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
@@ -71,6 +71,7 @@ rustix = { workspace = true }
 [dev-dependencies]
 axum = { workspace = true }
 tempfile = { workspace = true }
+time = { workspace = true, features = ["formatting"] }
 codewire-workspace-hack.workspace = true
 
 [lints]
