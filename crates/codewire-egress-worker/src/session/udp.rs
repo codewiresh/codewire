@@ -29,6 +29,13 @@ use super::drops::WorkerDropTotals;
 /// admission.
 pub(super) const MAX_UDP_REFUSALS_IN_FLIGHT: usize = 32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnqueueOutcome {
+    Enqueued,
+    Duplicate,
+    Full,
+}
+
 #[derive(Default)]
 struct PendingUdpRefusals {
     active: Option<SocketAddr>,
@@ -36,16 +43,16 @@ struct PendingUdpRefusals {
 }
 
 impl PendingUdpRefusals {
-    fn enqueue(&mut self, destination: SocketAddr) -> bool {
+    fn enqueue(&mut self, destination: SocketAddr) -> EnqueueOutcome {
+        if self.active == Some(destination) || self.queued.contains(&destination) {
+            return EnqueueOutcome::Duplicate;
+        }
         let total = self.queued.len() + usize::from(self.active.is_some());
-        if total >= MAX_UDP_REFUSALS_IN_FLIGHT
-            || self.active == Some(destination)
-            || self.queued.contains(&destination)
-        {
-            return false;
+        if total >= MAX_UDP_REFUSALS_IN_FLIGHT {
+            return EnqueueOutcome::Full;
         }
         self.queued.push_back(destination);
-        true
+        EnqueueOutcome::Enqueued
     }
 
     fn take_next(&mut self) -> Option<SocketAddr> {
@@ -60,10 +67,12 @@ impl PendingUdpRefusals {
 }
 
 /// The reports queued and in flight, one per destination, drained serially by
-/// a single task: a datagram to a destination already queued or in flight, or
-/// past the bound, is dropped unreported, as a retransmitted SYN is while its
-/// dial runs. The broker folds what does arrive into one row per destination
-/// and port, within its record limits.
+/// a single task: a datagram to a destination already queued or in flight is
+/// deduplicated (as a retransmitted SYN is while its dial runs), while a
+/// distinct destination past the bound is dropped unsent and counted via
+/// `EgressBroker::note_dropped_udp_refusal` so the refusal log surfaces it.
+/// The broker folds what does arrive into one row per destination and port,
+/// within its record limits.
 #[derive(Default)]
 pub(super) struct UdpRefusals {
     pending: Arc<Mutex<PendingUdpRefusals>>,
@@ -84,7 +93,8 @@ impl UdpRefusals {
     /// when it is a guest datagram from `guest` (or counts a spoofed source).
     ///
     /// Returns `true` when `packet` was a canonical IPv4 UDP datagram from
-    /// `guest` (even if its refusal report was deduplicated/bounded).
+    /// `guest` (even if its refusal report was deduplicated or counted as
+    /// dropped).
     pub(super) fn refuse<B: EgressBroker>(
         &mut self,
         packet: &[u8],
@@ -100,16 +110,21 @@ impl UdpRefusals {
             return false;
         }
         let destination = datagram.destination;
-        let enqueued = self
+        let outcome = self
             .pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .enqueue(destination);
-        if !enqueued {
-            return true;
+        match outcome {
+            EnqueueOutcome::Enqueued => {
+                self.ensure_reporter(broker);
+                self.wake.notify_one();
+            }
+            EnqueueOutcome::Duplicate => {}
+            EnqueueOutcome::Full => {
+                broker.note_dropped_udp_refusal();
+            }
         }
-        self.ensure_reporter(broker);
-        self.wake.notify_one();
         true
     }
 

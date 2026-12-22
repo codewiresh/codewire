@@ -126,6 +126,11 @@ pub trait EgressBroker: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Record one UDP refusal report dropped unsent in the worker before
+    /// reaching the broker (for example when the worker's bounded report queue
+    /// is full during a datagram flood).
+    fn note_dropped_udp_refusal(&self) {}
+
     /// Requests refused because the broker's answer missed its deadline, and
     /// how long it has refused, with a wake when that changes (#4965); `None`
     /// for a broker with no deadline of its own.

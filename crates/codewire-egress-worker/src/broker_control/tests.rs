@@ -440,7 +440,7 @@ mod end_to_end {
 
     #[async_trait]
     impl TcpConnector for UnusedConnector {
-        type Stream = ();
+        type Stream = std::net::TcpStream;
 
         async fn connect(
             &self,
@@ -783,5 +783,179 @@ mod end_to_end {
             }
             _ => panic!("expected ReplacePolicy frame"),
         }
+    }
+
+    /// End-to-end proof for #6253: flooding UDP refusal reports while the
+    /// broker's admission IPC session is held busy increments the worker's
+    /// per-run counter and propagates over the existing broker IPC channel
+    /// into the local refusal log's `dropped` count.
+    #[tokio::test]
+    async fn udp_refusal_flood_against_busy_admission_session_reaches_refusal_log_dropped() {
+        use codewire_egress_broker::ipc::{
+            BROKER_IPC_SESSIONS, BrokerIpcBinding, BrokerIpcClient, BrokerIpcError, BrokerIpcKey,
+            serve_broker_ipc,
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::sync::Notify;
+
+        let initial = policy("example.com");
+        let fold = Arc::new(RefusalFold::new());
+        let broker = Arc::new(
+            PolicyEgressBroker::new(
+                initial.clone(),
+                RouteClass::General,
+                Arc::new(FixedResolver),
+                Arc::new(UnusedConnector),
+                Arc::new(FixedClock),
+            )
+            .with_refusal_fold(Arc::clone(&fold)),
+        );
+        // Resolve example.com so authorize_tcp(EXAMPLE_COM_IP:443) succeeds.
+        assert!(
+            broker
+                .resolve_dns("example.com", DnsRecordFamily::Ipv4)
+                .await
+                .is_ok()
+        );
+
+        let (runner_stream, broker_control_stream) = tokio::net::UnixStream::pair().unwrap();
+        let (_address_updates, addresses) = mpsc::channel(1);
+        let (requests, request_receiver) = mpsc::channel(8);
+        let log = Arc::new(RunnerRefusalLog::new(1_000));
+        log.label(initial.digest(), "walk-log".to_owned(), 1);
+
+        let control_task = tokio::spawn({
+            let broker = Arc::clone(&broker);
+            let fold = Arc::clone(&fold);
+            async move {
+                let (reader, writer) = broker_control_stream.into_split();
+                crate::broker::serve_control_io(reader, writer, &*broker, Some(fold)).await;
+            }
+        });
+        let runner_task = tokio::spawn(serve_runner_control(
+            runner_stream,
+            addresses,
+            request_receiver,
+            POLICY_ACK_TIMEOUT,
+            Arc::clone(&log),
+        ));
+
+        // Relay session 0 (the single admission session) through a gate so a
+        // real in-flight `authorize_tcp` holds the admission session busy
+        // while we flood `refuse_udp` reports against it.
+        let (client_adm, relay_client_adm) = tokio::net::UnixStream::pair().unwrap();
+        let (relay_server_adm, server_adm) = tokio::net::UnixStream::pair().unwrap();
+        let saw_admission_request = Arc::new(Notify::new());
+        let release_admission = Arc::new(Notify::new());
+        let relay_task = tokio::spawn({
+            let saw_admission_request = Arc::clone(&saw_admission_request);
+            let release_admission = Arc::clone(&release_admission);
+            async move {
+                let (mut c_rd, mut c_wr) = relay_client_adm.into_split();
+                let (mut s_rd, mut s_wr) = relay_server_adm.into_split();
+                let c_to_s = tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let mut held_once = false;
+                    while let Ok(n) = c_rd.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if !held_once {
+                            held_once = true;
+                            saw_admission_request.notify_one();
+                            release_admission.notified().await;
+                        }
+                        if s_wr.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let s_to_c = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut s_rd, &mut c_wr).await;
+                });
+                let _ = tokio::join!(c_to_s, s_to_c);
+            }
+        });
+
+        let mut client_streams = Vec::with_capacity(BROKER_IPC_SESSIONS);
+        let mut server_streams = Vec::with_capacity(BROKER_IPC_SESSIONS);
+        client_streams.push(client_adm);
+        server_streams.push(server_adm);
+        for _ in 1..BROKER_IPC_SESSIONS {
+            let (c, s) = tokio::net::UnixStream::pair().unwrap();
+            client_streams.push(c);
+            server_streams.push(s);
+        }
+
+        let binding =
+            BrokerIpcBinding::new(uuid::Uuid::from_u128(0x6253), 1, initial.digest()).unwrap();
+        let server_key = BrokerIpcKey::from_bytes([0x5a; 32]).unwrap();
+        let client_key = BrokerIpcKey::from_bytes([0x5a; 32]).unwrap();
+        let ipc_server = tokio::spawn(serve_broker_ipc(
+            server_streams,
+            binding,
+            server_key,
+            Arc::clone(&broker),
+        ));
+        let client = Arc::new(BrokerIpcClient::new(client_streams, binding, client_key).unwrap());
+
+        // Hold the admission session busy with a real TCP admission request.
+        let held_admission = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move {
+                client
+                    .authorize_tcp(SocketAddr::new(EXAMPLE_COM_IP, 443))
+                    .await
+            }
+        });
+        saw_admission_request.notified().await;
+
+        // Flood 25 UDP refusal reports while the admission session is busy,
+        // plus 4 worker queue-overflow drops.
+        for port in 0..25_u16 {
+            assert_eq!(
+                client
+                    .refuse_udp(SocketAddr::new(EXAMPLE_COM_IP, 20_000 + port))
+                    .await,
+                Err(BrokerIpcError::SessionBusy)
+            );
+        }
+        for _ in 0..4 {
+            client.note_dropped_udp_refusal();
+        }
+        assert_eq!(client.dropped_udp_refusals(), 29);
+
+        // Release the held admission and let it complete.
+        release_admission.notify_one();
+        assert_eq!(held_admission.await.unwrap(), Ok(()));
+
+        // The next request over the existing IPC channel carries the 29
+        // dropped reports into the broker's fold and on to the refusal log.
+        client
+            .refuse_udp(SocketAddr::new(EXAMPLE_COM_IP, 3478))
+            .await
+            .unwrap();
+        flush(&requests).await;
+        let snapshot = log.snapshot();
+        assert_eq!(snapshot.dropped, 29);
+        assert_eq!(snapshot.refused, 1);
+        assert_eq!(snapshot.records.len(), 1);
+        assert_eq!(snapshot.records[0].transport, Transport::Udp { port: 3478 });
+
+        // Quiet traffic afterwards does not double-count.
+        assert_eq!(
+            client
+                .authorize_tcp(SocketAddr::new(EXAMPLE_COM_IP, 443))
+                .await,
+            Ok(())
+        );
+        flush(&requests).await;
+        assert_eq!(log.snapshot().dropped, 29);
+
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), ipc_server).await;
+        relay_task.abort();
+        control_task.abort();
+        runner_task.abort();
     }
 }

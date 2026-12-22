@@ -432,13 +432,16 @@ impl BrokerIpcClient {
         })
     }
 
-    /// How many UDP refusal reports this client has dropped unsent while the
-    /// admission session was busy during this run.
+    /// How many UDP refusal reports this client has dropped unsent during this
+    /// run (either while the admission session was busy or when the worker's
+    /// bounded refusal queue was full).
     pub fn dropped_udp_refusals(&self) -> u64 {
         self.dropped_udp_refusals_total.load(Ordering::Relaxed)
     }
 
-    pub(super) fn note_dropped_udp_refusal(&self) {
+    /// Records one UDP refusal report dropped unsent in the worker so a later
+    /// broker IPC request carries the count into the refusal log.
+    pub fn note_dropped_udp_refusal(&self) {
         saturating_add_atomic(&self.dropped_udp_refusals_total, 1);
         saturating_add_atomic(&self.dropped_udp_refusals_pending, 1);
     }

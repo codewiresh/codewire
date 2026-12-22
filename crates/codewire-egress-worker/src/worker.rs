@@ -634,6 +634,10 @@ impl EgressBroker for IpcEgressBroker {
             .map_err(ipc_broker_error)
     }
 
+    fn note_dropped_udp_refusal(&self) {
+        self.client.note_dropped_udp_refusal();
+    }
+
     async fn resolve_dns(&self, question: &DnsQuestion) -> io::Result<BrokerDnsAnswer> {
         admit_guest_question(self.addresses, question)?;
         let family = match question.record_type {

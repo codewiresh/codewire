@@ -17,6 +17,7 @@ struct UdpBroker {
     started: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    dropped_reports: AtomicUsize,
     refused: Mutex<Vec<SocketAddr>>,
     held: Option<Semaphore>,
 }
@@ -35,6 +36,7 @@ impl UdpBroker {
             started: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
+            dropped_reports: AtomicUsize::new(0),
             refused: Mutex::new(Vec::new()),
             held,
         })
@@ -87,6 +89,10 @@ impl EgressBroker for UdpBroker {
         self.refused.lock().unwrap().push(destination);
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
         Ok(())
+    }
+
+    fn note_dropped_udp_refusal(&self) {
+        self.dropped_reports.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -212,7 +218,8 @@ async fn a_burst_of_datagrams_is_reported_within_its_bound() {
     let (mut guest, mut session) = ready_session(Arc::clone(&broker)).await;
     let query = dns_query_packet(WORKER_IP, 53, TEST_DNS_NAME);
 
-    // While one destination's report waits, more datagrams to it add none.
+    // While one destination's report waits, more datagrams to it add none and
+    // are deduplicated rather than counted as dropped reports.
     for _ in 0..200 {
         write_guest_packet(&mut guest, &mut session, &datagram(STUN))
             .await
@@ -220,17 +227,30 @@ async fn a_burst_of_datagrams_is_reported_within_its_bound() {
     }
     exchange(&mut guest, &mut session, &query).await;
     assert_eq!(broker.started.load(Ordering::Acquire), 1);
+    assert_eq!(broker.dropped_reports.load(Ordering::Acquire), 0);
 
     // Distinct destinations: queued up to the bound, drained serially so at
     // most one report uses the broker's single admission session at a time.
+    // Distinct destinations past the bound are dropped unsent and counted.
     for index in 0..200 {
         let destination = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 10_000 + index);
         write_guest_packet(&mut guest, &mut session, &datagram(destination))
             .await
             .unwrap();
     }
+    // A duplicate of an already-queued destination while the queue is full is
+    // still deduplicated and does not inflate the dropped count.
+    let queued_duplicate = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 10_000);
+    write_guest_packet(&mut guest, &mut session, &datagram(queued_duplicate))
+        .await
+        .unwrap();
     exchange(&mut guest, &mut session, &query).await;
     assert_eq!(broker.started.load(Ordering::Acquire), 1);
+    let expected_dropped = 200 - (MAX_UDP_REFUSALS_IN_FLIGHT - 1);
+    assert_eq!(
+        broker.dropped_reports.load(Ordering::Acquire),
+        expected_dropped
+    );
 
     // Once permits are granted, every queued destination up to the bound is
     // reported without ever overlapping two `refuse_udp` calls.
