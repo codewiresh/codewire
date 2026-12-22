@@ -217,9 +217,7 @@ pub(crate) struct AuditPage {
 fn utc_time(seconds: i64) -> Fragment {
     let day = seconds.rem_euclid(86_400);
     Fragment::Time {
-        iso: chrono::DateTime::from_timestamp(seconds, 0)
-            .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-            .unwrap_or_default(),
+        iso: crate::time_display::format_rfc3339_secs_from_unix(seconds),
         text: format!("{:02}:{:02}", day / 3_600, day % 3_600 / 60),
     }
 }
@@ -237,11 +235,14 @@ fn fragments(pieces: &[Piece]) -> Vec<Fragment> {
 
 /// Today, Yesterday, then `Saturday 21 November`, by UTC day.
 fn day_heading(day: i64, today: i64) -> String {
+    const FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[weekday] [day padding:none] [month repr:long]");
     match today - day {
         0 => "Today".to_owned(),
         1 => "Yesterday".to_owned(),
-        _ => chrono::DateTime::from_timestamp(day * 86_400, 0)
-            .map(|time| time.format("%A %-d %B").to_string())
+        _ => time::OffsetDateTime::from_unix_timestamp(day * 86_400)
+            .ok()
+            .and_then(|time| time.format(FMT).ok())
             .unwrap_or_default(),
     }
 }
@@ -327,9 +328,12 @@ pub(crate) fn page(
             can_edit,
             failed_closed,
         );
+        const DATE_FMT: &[time::format_description::FormatItem<'_>] =
+            time::macros::format_description!("[year]-[month]-[day]");
         let day = first.div_euclid(86_400);
-        let date = chrono::DateTime::from_timestamp(day * 86_400, 0)
-            .map(|time| time.format("%Y-%m-%d").to_string())
+        let date = time::OffsetDateTime::from_unix_timestamp(day * 86_400)
+            .ok()
+            .and_then(|time| time.format(DATE_FMT).ok())
             .unwrap_or_default();
         match days.last_mut() {
             Some(last) if last.date == date => last.rows.push(row),

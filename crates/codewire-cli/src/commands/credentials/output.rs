@@ -795,13 +795,13 @@ fn now_unix() -> u64 {
 
 /// A recorded hard expiry as a UTC date and time.
 fn expiry_date(expiry: u64) -> String {
+    const FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute] UTC");
     i64::try_from(expiry)
         .ok()
-        .and_then(|expiry| chrono::DateTime::<chrono::Utc>::from_timestamp(expiry, 0))
-        .map_or_else(
-            || expiry.to_string(),
-            |at| at.format("%Y-%m-%d %H:%M UTC").to_string(),
-        )
+        .and_then(|expiry| time::OffsetDateTime::from_unix_timestamp(expiry).ok())
+        .and_then(|at| at.format(FMT).ok())
+        .unwrap_or_else(|| expiry.to_string())
 }
 
 /// The EXPIRES cell: how long a credential with a hard expiry has left.

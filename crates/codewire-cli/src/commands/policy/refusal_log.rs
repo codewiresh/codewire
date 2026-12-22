@@ -243,8 +243,8 @@ struct LogJson<'a> {
 }
 
 fn rfc3339(unix_ms: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(unix_ms)
-        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    crate::time_util::from_unix_timestamp_millis(unix_ms)
+        .map(crate::time_util::format_rfc3339_secs)
         .unwrap_or_default()
 }
 

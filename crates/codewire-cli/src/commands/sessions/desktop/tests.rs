@@ -77,7 +77,7 @@ fn each_state_is_read_and_a_running_desktop_keeps_its_password_out_of_debug() {
     };
     assert_eq!(desktop.password.reveal(), "a1b2c3d4");
     assert_eq!(
-        desktop.started_at.map(|at| at.timestamp()),
+        desktop.started_at.map(|at| at.unix_timestamp()),
         Some(1_795_000_000)
     );
     assert!(!format!("{desktop:?}").contains("a1b2c3d4"));

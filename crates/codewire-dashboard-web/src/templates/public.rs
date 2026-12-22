@@ -2,10 +2,9 @@ use crate::view::DashboardView;
 use crate::view::PersonalApiKeysPageView;
 use crate::view::PersonalSecretsPageView;
 use askama::Template;
-use chrono::Datelike as _;
 
 pub(crate) fn copyright_year() -> i32 {
-    chrono::Utc::now().year()
+    time::OffsetDateTime::now_utc().year()
 }
 
 macro_rules! impl_copyright_year {

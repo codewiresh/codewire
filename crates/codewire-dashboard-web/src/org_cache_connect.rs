@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use axum::http::HeaderValue;
 use buffa_types::Timestamp;
-use chrono::{DateTime, SecondsFormat};
 use codewire_proto::codewire::v1::{
     CacheOidcRule, CacheOrgConfig, CacheServiceClient, CacheUsageSummary,
     CreateCacheOidcRuleRequest, DeleteCacheOidcRuleRequest, GetCacheConfigRequest,
@@ -166,8 +165,8 @@ fn format_timestamp(ts: Option<Timestamp>) -> String {
         return String::new();
     };
     let nanos = u32::try_from(ts.nanos).unwrap_or(0);
-    DateTime::from_timestamp(ts.seconds, nanos)
-        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+    crate::time_display::from_unix_timestamp_checked(ts.seconds, nanos)
+        .map(crate::time_display::format_rfc3339_secs)
         .unwrap_or_default()
 }
 

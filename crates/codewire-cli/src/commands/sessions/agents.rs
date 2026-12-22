@@ -734,7 +734,7 @@ fn shutdown_control_line(driver_id: &str, operation_id: &str) -> anyhow::Result<
 // ---------------------------------------------------------------------------
 
 fn now() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+    crate::time_util::format_rfc3339_micros(time::OffsetDateTime::now_utc())
 }
 
 fn euid() -> u32 {

@@ -466,7 +466,7 @@ pub(crate) async fn create_host_environment(args: &EnvCreateArgs) -> anyhow::Res
         id: uuid::Uuid::new_v4().to_string(),
         name: name.into(),
         path,
-        created_at: Utc::now().to_rfc3339(),
+        created_at: crate::time_util::format_rfc3339_secs(time::OffsetDateTime::now_utc()),
         state: "running".into(),
         network: canonical_network,
         network_access: args.network_access.map(|access| access.as_str().to_owned()),

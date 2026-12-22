@@ -2,13 +2,13 @@
 //! its wrapping at 80 columns, its day headings, its range and empty lines,
 //! `--since` and the JSON's shape.
 
-use chrono::{Local, NaiveDate, TimeDelta, TimeZone as _};
 use codewire_audit_text::{Line, Piece};
 use codewire_proto::codewire::v1::__buffa::oneof::{audit_actor, audit_event::Detail};
 use codewire_proto::codewire::v1::{
     AuditActor, AuditEnvironment, AuditEvent, AuditEventKind, AuditPolicyRevision, AuditProtocol,
     AuditRefusal, AuditSandbox, ListAuditEventsResponse,
 };
+use time::{Date, Duration, Month, PrimitiveDateTime, Time};
 
 use super::*;
 
@@ -97,12 +97,13 @@ fn lines_wrap_after_a_dot_where_they_can_and_never_start_with_one() {
 
 #[test]
 fn events_go_under_their_day_with_time_kind_and_words() {
-    let today = NaiveDate::from_ymd_opt(2026, 11, 23).expect("a date");
-    let at = |day: u32, hour: u32, minute: u32| {
-        Local
-            .with_ymd_and_hms(2026, 11, day, hour, minute, 0)
-            .single()
-            .expect("a local time")
+    let today = Date::from_calendar_date(2026, Month::November, 23).expect("a date");
+    let at = |day: u8, hour: u8, minute: u8| {
+        let naive = PrimitiveDateTime::new(
+            Date::from_calendar_date(2026, Month::November, day).expect("a date"),
+            Time::from_hms(hour, minute, 0).expect("a time"),
+        );
+        crate::time_util::local_from_primitive(naive).expect("a local time")
     };
     let line = |kind: &'static str, words: &str| Line {
         kind,
@@ -142,7 +143,7 @@ fn events_go_under_their_day_with_time_kind_and_words() {
 
 #[test]
 fn the_range_and_the_empty_answer_read_as_the_preview() {
-    let week = Range::Last(TimeDelta::days(7));
+    let week = Range::Last(Duration::days(7));
     assert_eq!(text::showing(&[], &week), "Showing the last 7 days.");
     assert_eq!(
         text::showing(&[KindArg::Refused], &week),
@@ -156,7 +157,7 @@ fn the_range_and_the_empty_answer_read_as_the_preview() {
         text::nothing(
             "walk-docs",
             &[KindArg::Credentials],
-            &Range::Last(TimeDelta::hours(1))
+            &Range::Last(Duration::hours(1))
         ),
         "No credential events for walk-docs in the last hour."
     );
@@ -169,7 +170,7 @@ fn the_range_and_the_empty_answer_read_as_the_preview() {
         assert!(PREVIEW.contains(line), "the preview prints {line:?}");
     }
     assert_eq!(
-        what_was_read("walk-docs", "refusals", &Range::Last(TimeDelta::days(90))),
+        what_was_read("walk-docs", "refusals", &Range::Last(Duration::days(90))),
         "90 days of walk-docs's refusals"
     );
 }
@@ -178,15 +179,15 @@ fn the_range_and_the_empty_answer_read_as_the_preview() {
 fn since_takes_a_duration_or_a_time_and_nothing_else() {
     assert_eq!(
         parse_when("24h").ok(),
-        Some(Range::Last(TimeDelta::hours(24)))
+        Some(Range::Last(Duration::hours(24)))
     );
     assert_eq!(
         parse_when("90d").ok(),
-        Some(Range::Last(TimeDelta::days(90)))
+        Some(Range::Last(Duration::days(90)))
     );
     assert_eq!(
         parse_when("30m").ok(),
-        Some(Range::Last(TimeDelta::minutes(30)))
+        Some(Range::Last(Duration::minutes(30)))
     );
     assert!(matches!(
         parse_when("2026-11-20T10:00:00Z"),

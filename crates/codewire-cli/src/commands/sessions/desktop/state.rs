@@ -7,9 +7,9 @@
 
 use std::fmt;
 
-use chrono::{DateTime, Utc};
 use codewire_daemon_proto::{DESKTOP_DISPLAY, DESKTOP_VNC_PORT, is_desktop_viewer_password};
 use codewire_proto::codewire::v1::{EnvironmentDesktop, EnvironmentDesktopState};
+use time::OffsetDateTime;
 
 /// A viewer password in the one shape the daemon makes: eight lowercase
 /// letters or digits.
@@ -34,7 +34,7 @@ impl fmt::Debug for ViewerPassword {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Running {
-    pub(super) started_at: Option<DateTime<Utc>>,
+    pub(super) started_at: Option<OffsetDateTime>,
     pub(super) password: ViewerPassword,
 }
 
@@ -69,7 +69,9 @@ impl Desktop {
                     Some(at) => Some(
                         u32::try_from(at.nanos)
                             .ok()
-                            .and_then(|nanos| DateTime::from_timestamp(at.seconds, nanos))
+                            .and_then(|nanos| {
+                                crate::time_util::from_unix_timestamp_checked(at.seconds, nanos)
+                            })
                             .ok_or(InvalidAnswer)?,
                     ),
                     None => None,

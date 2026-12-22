@@ -1249,7 +1249,7 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
         state,
         desired_state,
         &environment,
-        chrono::Utc::now().timestamp(),
+        time::OffsetDateTime::now_utc().unix_timestamp(),
     );
     let display_name = if environment.name.trim().is_empty() {
         environment.id.chars().take(8).collect()
@@ -1677,13 +1677,10 @@ struct DeletionDeadline {
 /// Only the source deadline is authoritative. Neither activity nor a passed
 /// deadline changes observed lifecycle state; backend cleanup can be pending.
 fn deletion_deadline(environment: &Environment) -> DeletionDeadline {
-    deletion_deadline_at(environment, chrono::Utc::now())
+    deletion_deadline_at(environment, time::OffsetDateTime::now_utc())
 }
 
-fn deletion_deadline_at(
-    environment: &Environment,
-    now: chrono::DateTime<chrono::Utc>,
-) -> DeletionDeadline {
+fn deletion_deadline_at(environment: &Environment, now: time::OffsetDateTime) -> DeletionDeadline {
     if environment.protected {
         return DeletionDeadline {
             state: "protected",
@@ -1711,7 +1708,10 @@ fn deletion_deadline_at(
             ttl_label: "—".into(),
         };
     }
-    let Some(date) = chrono::DateTime::from_timestamp(timestamp.seconds, timestamp.nanos as u32)
+    const LABEL_FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[day] [month repr:short] [year], [hour]:[minute] UTC");
+    let Some(date) =
+        crate::time_display::from_unix_timestamp_checked(timestamp.seconds, timestamp.nanos as u32)
     else {
         return DeletionDeadline {
             state: "unavailable",
@@ -1722,27 +1722,29 @@ fn deletion_deadline_at(
     };
     DeletionDeadline {
         state: "scheduled",
-        shutdown_at: Some(date.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)),
-        label: date.format("%d %b %Y, %H:%M UTC").to_string(),
+        shutdown_at: Some(crate::time_display::format_rfc3339_nanos(date)),
+        label: date.format(LABEL_FMT).unwrap_or_default(),
         ttl_label: compact_ttl_label(date, now),
     }
 }
 
-fn compact_ttl_label(
-    deadline: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> String {
-    use chrono::Datelike as _;
+fn compact_ttl_label(deadline: time::OffsetDateTime, now: time::OffsetDateTime) -> String {
+    const SHORT_FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[day padding:none] [month repr:short]");
+    const SHORT_YEAR_FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[day padding:none] [month repr:short] [year]");
 
-    let remaining = deadline.timestamp().saturating_sub(now.timestamp());
+    let remaining = deadline
+        .unix_timestamp()
+        .saturating_sub(now.unix_timestamp());
     match remaining {
         ..=0 => "Due".to_owned(),
         1..=59 => "<1m".to_owned(),
         60..=3_599 => format!("{}m", remaining / 60),
         3_600..=86_399 => format!("{}h", remaining / 3_600),
         86_400..=2_591_999 => format!("{}d", remaining / 86_400),
-        _ if deadline.year() == now.year() => deadline.format("%-d %b").to_string(),
-        _ => deadline.format("%-d %b %Y").to_string(),
+        _ if deadline.year() == now.year() => deadline.format(SHORT_FMT).unwrap_or_default(),
+        _ => deadline.format(SHORT_YEAR_FMT).unwrap_or_default(),
     }
 }
 
@@ -1809,9 +1811,9 @@ mod tests {
     fn every_restart_cause_renders_its_own_dashboard_notice() {
         use codewire_proto::codewire::v1::EnvironmentState as S;
 
-        let restarted_at = chrono::DateTime::parse_from_rfc3339("2026-11-22T09:02:00Z")
+        let restarted_at = crate::time_display::parse_rfc3339_utc("2026-11-22T09:02:00Z")
             .unwrap()
-            .timestamp();
+            .unix_timestamp();
         for (cause, expected_after, expected_loss) in [
             (
                 "pod_failed",
@@ -2251,9 +2253,9 @@ mod tests {
 
     #[test]
     fn deletion_deadline_preserves_precision_and_never_infers_lifecycle() {
-        let seconds = chrono::DateTime::parse_from_rfc3339("2026-09-17T00:26:00Z")
+        let seconds = crate::time_display::parse_rfc3339_utc("2026-09-17T00:26:00Z")
             .unwrap()
-            .timestamp();
+            .unix_timestamp();
         let mut environment = with_deadline(seconds, 123_456_789);
         environment.state = EnvironmentState::Running.into();
         let row = environment_row(environment);
@@ -2325,9 +2327,7 @@ mod tests {
 
     #[test]
     fn compact_ttl_label_formats_relative_durations_and_short_dates() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = crate::time_display::parse_rfc3339_utc("2026-08-01T12:00:00Z").unwrap();
         for (delta_secs, expected) in [
             (-300, "Due"),
             (0, "Due"),
@@ -2345,7 +2345,7 @@ mod tests {
             (47 * 86_400, "17 Sep"),
             (200 * 86_400, "17 Feb 2027"),
         ] {
-            let deadline = now + chrono::TimeDelta::seconds(delta_secs);
+            let deadline = now + time::Duration::seconds(delta_secs);
             assert_eq!(
                 compact_ttl_label(deadline, now),
                 expected,

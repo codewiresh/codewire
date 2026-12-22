@@ -15,7 +15,6 @@ axum = { workspace = true }
 base64 = { workspace = true }
 buffa = { workspace = true }
 buffa-types = { workspace = true }
-chrono = { workspace = true }
 codewire-access = { workspace = true }
 codewire-admin-proto = { workspace = true, features = ["client"] }
 codewire-audit-text = { workspace = true }
@@ -40,6 +39,7 @@ qrcode = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 subtle = { workspace = true }
+time = { workspace = true, features = ["formatting", "macros", "parsing", "serde-well-known"] }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tracing = { workspace = true }

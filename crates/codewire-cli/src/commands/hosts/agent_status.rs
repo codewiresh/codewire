@@ -25,7 +25,7 @@ pub(super) fn write_agent_status(dir: &Path, state: &str, detail: impl Into<Stri
         std::process::id(),
         state,
         detail.into(),
-        chrono::Utc::now(),
+        time::OffsetDateTime::now_utc(),
     );
     // The status file is a convenience for `cw host status`; failing to
     // write it never stops the agent.
@@ -41,12 +41,12 @@ fn next_agent_status(
     pid: u32,
     state: &str,
     detail: String,
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
 ) -> AgentStatus {
     let since = previous
         .filter(|previous| previous.pid == pid && previous.state == state)
         .map(|previous| previous.since)
-        .unwrap_or_else(|| now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        .unwrap_or_else(|| crate::time_util::format_rfc3339_secs(now));
     AgentStatus {
         pid,
         state: state.into(),
@@ -65,7 +65,7 @@ mod tests {
 
     #[test]
     fn an_agent_status_keeps_since_while_its_state_holds() {
-        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc();
+        let at = |s: &str| crate::time_util::parse_rfc3339_utc(s).unwrap();
         let waiting = next_agent_status(
             None,
             478,

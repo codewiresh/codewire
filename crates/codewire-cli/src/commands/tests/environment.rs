@@ -3073,8 +3073,10 @@ fn a_failed_create_is_kept_only_for_a_caller_that_asks() {
     failed.error_code = Some("container_start_failed".into());
     failed.error_reason = Some("The sandbox could not start: ErrImagePull".into());
     failed.started_at = None;
-    let now = chrono::Utc::now();
-    failed.destroyed_at = Some((now - chrono::Duration::minutes(10)).to_rfc3339());
+    let now = time::OffsetDateTime::now_utc();
+    failed.destroyed_at = Some(crate::time_util::format_rfc3339_secs(
+        now - time::Duration::minutes(10),
+    ));
     assert!(failed.failed_create());
     assert!(!removed.failed_create() && !running.failed_create());
     assert_eq!(env_state_label(&failed), "failed");
@@ -3095,11 +3097,13 @@ fn a_failed_create_is_kept_only_for_a_caller_that_asks() {
     stopped.stopped_at = Some("2026-11-13T10:00:00Z".into());
     assert!(!stopped.failed_create(), "one that stopped had run");
     let mut old = failed.clone();
-    old.destroyed_at = Some((now - chrono::Duration::days(5)).to_rfc3339());
+    old.destroyed_at = Some(crate::time_util::format_rfc3339_secs(
+        now - time::Duration::days(5),
+    ));
     assert!(!old.failed_create());
     assert_eq!(env_state_label(&old), "destroyed");
     assert_eq!(FailedCreate::of(&old), None);
-    assert!(old.failed_create_at(now - chrono::Duration::days(5)));
+    assert!(old.failed_create_at(now - time::Duration::days(5)));
     let mut erroring = failed.clone();
     erroring.state = "error".into();
     assert!(
@@ -3411,16 +3415,14 @@ fn format_env_info_text_shows_a_replacement_or_restart_as_a_notice() {
 #[test]
 fn format_env_info_text_says_when_and_why_a_sandbox_restarted_on_its_own() {
     use crate::commands::environment::info::format_env_info_text_at;
-    let now = chrono::DateTime::parse_from_rfc3339("2026-11-22T14:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let now = crate::time_util::parse_rfc3339_utc("2026-11-22T14:00:00Z").unwrap();
     let mut environment = test_environment(
         "12345678-abcd-4000-9000-000000000001",
         Some("app"),
         "running",
     );
     environment.started_at = Some("2026-11-22T09:00:00Z".to_string());
-    let quiet = format_env_info_text_at(&environment, now, &chrono::Utc);
+    let quiet = format_env_info_text_at(&environment, now, time::UtcOffset::UTC);
     assert!(!quiet.contains("Restarted:"), "{quiet}");
     let json = serde_json::to_value(&environment).unwrap();
     assert!(json.get("restarted_at").is_none(), "{json}");
@@ -3433,7 +3435,7 @@ fn format_env_info_text_says_when_and_why_a_sandbox_restarted_on_its_own() {
     );
     environment.restarted_at = Some("2026-11-22T12:00:00Z".to_string());
     environment.restart_cause = Some("runtime_replaced".to_string());
-    let text = format_env_info_text_at(&environment, now, &chrono::Utc);
+    let text = format_env_info_text_at(&environment, now, time::UtcOffset::UTC);
     assert!(
         text.contains(concat!(
             "StartedAt:     2026-11-22T09:00:00Z\n",
@@ -3448,9 +3450,9 @@ fn format_env_info_text_says_when_and_why_a_sandbox_restarted_on_its_own() {
         "{text}"
     );
     // The time is local: here two hours east of UTC.
-    let east = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+    let east = time::UtcOffset::from_whole_seconds(2 * 3600).unwrap();
     assert!(
-        format_env_info_text_at(&environment, now, &east)
+        format_env_info_text_at(&environment, now, east)
             .contains("Restarted:     22 Nov 14:00 (2 h ago) on its own")
     );
 
@@ -3507,7 +3509,7 @@ fn format_env_info_text_says_when_and_why_a_sandbox_restarted_on_its_own() {
     ] {
         environment.restarted_at = Some(at.to_string());
         environment.restart_cause = Some(cause.to_string());
-        let text = format_env_info_text_at(&environment, now, &chrono::Utc);
+        let text = format_env_info_text_at(&environment, now, time::UtcOffset::UTC);
         assert!(
             text.contains(&format!("Restarted:     {value} {loss}\n")),
             "{cause}: {text}"

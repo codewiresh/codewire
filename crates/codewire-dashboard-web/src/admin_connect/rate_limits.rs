@@ -340,10 +340,10 @@ fn format_optional_timestamp(value: Option<Timestamp>) -> (String, String) {
         return (String::new(), "—".to_owned());
     };
     let nanos = u32::try_from(ts.nanos).unwrap_or(0).min(999_999_999);
-    let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(ts.seconds, nanos) else {
+    let Some(dt) = crate::time_display::from_unix_timestamp_checked(ts.seconds, nanos) else {
         return (String::new(), "—".to_owned());
     };
-    let iso = dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let iso = crate::time_display::format_rfc3339_secs(dt);
     let display = calendar_datetime(ts.seconds);
     (iso, display)
 }

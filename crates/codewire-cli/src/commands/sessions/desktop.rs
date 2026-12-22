@@ -414,7 +414,10 @@ fn running_since(running: &Running, separator: &str) -> String {
     match running.started_at {
         Some(at) => format!(
             "running{separator}started {}",
-            time_ago_at(&at.to_rfc3339(), chrono::Utc::now())
+            time_ago_at(
+                &crate::time_util::format_rfc3339_secs(at),
+                time::OffsetDateTime::now_utc()
+            )
         ),
         None => "running".to_owned(),
     }

@@ -398,7 +398,7 @@ fn format_relative_time(secs: i64) -> String {
     if secs <= 0 {
         return String::new();
     }
-    let now = chrono::Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let delta = now.saturating_sub(secs);
     if delta < 60 {
         "now".to_owned()

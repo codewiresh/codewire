@@ -18,7 +18,6 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use chrono::{SecondsFormat, Utc};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -578,7 +577,7 @@ fn canonical_uuid_strict(raw: &str) -> Result<String, MailboxError> {
 }
 
 fn now_rfc3339_millis() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    crate::time_util::format_rfc3339_millis(time::OffsetDateTime::now_utc())
 }
 
 /// Host-side owner-private mailbox root for a Local VM environment.

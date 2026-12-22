@@ -4,7 +4,6 @@
 //! open), `count` and `actor`, and the fields of its kind beside them.
 
 use buffa_types::Timestamp;
-use chrono::DateTime;
 use codewire_proto::codewire::v1::__buffa::oneof::{audit_actor, audit_event::Detail};
 use codewire_proto::codewire::v1::{
     AuditEvent, AuditPlatformReason, AuditRole, AuditSize, AuditSurface, ListAuditEventsResponse,
@@ -31,9 +30,9 @@ pub(super) fn answer(answer: &ListAuditEventsResponse) -> Value {
 
 fn time(timestamp: Option<&Timestamp>) -> Value {
     timestamp
-        .and_then(|timestamp| DateTime::from_timestamp(timestamp.seconds, 0))
+        .and_then(|timestamp| time::OffsetDateTime::from_unix_timestamp(timestamp.seconds).ok())
         .map_or(Value::Null, |time| {
-            Value::String(time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            Value::String(crate::time_util::format_rfc3339_secs(time))
         })
 }
 

@@ -98,7 +98,7 @@ fn server_error(code: ErrorCode, message: &str, reason: &str) -> anyhow::Error {
 
 #[test]
 fn default_checkpoint_name_is_valid_token_and_bounded() {
-    let now = DateTime::<Utc>::from_timestamp(1_792_897_200, 0).expect("timestamp");
+    let now = OffsetDateTime::from_unix_timestamp(1_792_897_200).expect("timestamp");
     assert_eq!(default_checkpoint_name("app", now), "app-20261025T030000Z");
     assert_eq!(
         default_checkpoint_name("my app/1", now),
@@ -378,7 +378,7 @@ fn target_selection_handles_ambiguity_and_deleting_filter() {
 
 #[test]
 fn text_and_json_renderers_cover_ready_cold_only_and_failed_states() {
-    let now = DateTime::<Utc>::from_timestamp(1_765_000_120, 0).expect("now");
+    let now = OffsetDateTime::from_unix_timestamp(1_765_000_120).expect("now");
     let plain = Style::new(false, crate::output::Charset::Unicode);
 
     assert!(list_text(&[], None, now).contains("cw --cloud checkpoint save ENV"));

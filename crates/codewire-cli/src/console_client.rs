@@ -1,4 +1,3 @@
-use chrono::{DateTime, SecondsFormat, Utc};
 use codewire_client::{self as rpc, CodewireClient};
 use serde::{Deserialize, Serialize};
 
@@ -195,8 +194,8 @@ fn legacy_usage_summary(value: rpc::UsageSummary) -> UsageSummary {
 }
 
 fn timestamp_to_rfc3339(timestamp: rpc::Timestamp) -> String {
-    DateTime::<Utc>::from_timestamp(timestamp.seconds, timestamp.nanos as u32)
-        .map(|timestamp| timestamp.to_rfc3339_opts(SecondsFormat::Secs, true))
+    crate::time_util::from_unix_timestamp_checked(timestamp.seconds, timestamp.nanos as u32)
+        .map(crate::time_util::format_rfc3339_secs)
         .unwrap_or_default()
 }
 

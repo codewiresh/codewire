@@ -3455,7 +3455,7 @@ pub(crate) fn format_env_bulk_targets_text(
     } else {
         String::from("ID\tNAME\tSTATE\n")
     };
-    let now = Utc::now();
+    let now = time::OffsetDateTime::now_utc();
 
     for environment in environments {
         if include_age {

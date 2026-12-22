@@ -123,7 +123,10 @@ pub(crate) async fn handle_snapshot_command(
         if create.name.is_none() {
             create.name = Some(super::guided::text(
                 "Snapshot name",
-                Some(&default_snapshot_name(entry.name(), chrono::Utc::now())),
+                Some(&default_snapshot_name(
+                    entry.name(),
+                    time::OffsetDateTime::now_utc(),
+                )),
                 super::guided::required,
             )?);
         }
@@ -216,7 +219,7 @@ async fn handle_local_snapshot_command(
                 .context("environment is required")?;
             let name = match args.name.as_deref().and_then(trimmed_str) {
                 Some(name) => name.to_owned(),
-                None => default_snapshot_name(environment, chrono::Utc::now()),
+                None => default_snapshot_name(environment, time::OffsetDateTime::now_utc()),
             };
             let account = native_signed_in_account(globals);
             let snapshot = client
@@ -298,8 +301,14 @@ fn print_warnings(snapshot: &v1::Snapshot) {
 }
 
 /// `ENV-YYYYMMDD-HHMMSS`, in UTC.
-fn default_snapshot_name(environment: &str, now: chrono::DateTime<chrono::Utc>) -> String {
-    format!("{environment}-{}", now.format("%Y%m%d-%H%M%S"))
+fn default_snapshot_name(environment: &str, now: time::OffsetDateTime) -> String {
+    const FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year][month][day]-[hour][minute][second]");
+    let suffix = now
+        .to_offset(time::UtcOffset::UTC)
+        .format(FMT)
+        .unwrap_or_default();
+    format!("{environment}-{suffix}")
 }
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -310,8 +319,8 @@ pub(super) fn gib(bytes: u64) -> String {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn created_at(unix_ms: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(unix_ms)
-        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    crate::time_util::from_unix_timestamp_millis(unix_ms)
+        .map(crate::time_util::format_rfc3339_secs)
         .unwrap_or_else(|| unix_ms.to_string())
 }
 
@@ -600,7 +609,7 @@ mod tests {
 
     #[test]
     fn a_default_name_is_the_environment_and_the_utc_time() {
-        let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_792_897_200, 0).unwrap();
+        let now = time::OffsetDateTime::from_unix_timestamp(1_792_897_200).unwrap();
         assert_eq!(default_snapshot_name("app", now), "app-20261025-030000");
     }
 

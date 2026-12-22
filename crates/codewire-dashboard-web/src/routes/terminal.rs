@@ -145,11 +145,9 @@ impl TerminalQuery {
 }
 
 fn retry_since(asked_at: &str, environment: &crate::view::EnvironmentRow) -> String {
-    match chrono::DateTime::parse_from_rfc3339(asked_at) {
-        Ok(asked_at) if environment.state == "running" && !environment.deletion_started() => {
-            asked_at
-                .with_timezone(&chrono::Utc)
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    match crate::time_display::parse_rfc3339_utc(asked_at) {
+        Some(asked_at) if environment.state == "running" && !environment.deletion_started() => {
+            crate::time_display::format_rfc3339_millis(asked_at)
         }
         _ => String::new(),
     }

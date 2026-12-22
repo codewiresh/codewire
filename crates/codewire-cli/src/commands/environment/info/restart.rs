@@ -1,7 +1,7 @@
 //! An unplanned restart in `cw info` and `cw ls` (#5997): when a running
 //! Sandbox was running again without anyone asking, and why.
 
-use chrono::{DateTime, TimeZone, Utc};
+use time::{OffsetDateTime, UtcOffset};
 
 use crate::presentation::Environment;
 
@@ -42,7 +42,7 @@ impl UnplannedRestart {
     /// that were running stopped.` For `node_lost`, it states plainly that
     /// the workspace disk and running programs were lost (#6106). `None` when
     /// the server did not say when.
-    pub(crate) fn list_note(&self, name: &str, now: DateTime<Utc>) -> Option<String> {
+    pub(crate) fn list_note(&self, name: &str, now: OffsetDateTime) -> Option<String> {
         let at = self.restarted_at.as_deref()?;
         let ago = parse(at)
             .map(|at| format!(" {}", ago(at, now)))
@@ -60,20 +60,19 @@ impl UnplannedRestart {
 /// `22 Nov 12:00 (2 h ago) on its own: its runtime was replaced. Files are
 /// safe; programs that were running stopped.` For `node_lost`, it states
 /// plainly that the workspace disk and running programs were lost (#6106).
-pub(crate) fn info_value<Tz: TimeZone>(
+pub(crate) fn info_value(
     environment: &Environment,
-    now: DateTime<Utc>,
-    zone: &Tz,
-) -> Option<String>
-where
-    Tz::Offset: std::fmt::Display,
-{
+    now: OffsetDateTime,
+    zone: UtcOffset,
+) -> Option<String> {
+    const FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[day padding:none] [month repr:short] [hour]:[minute]");
     let at = environment.restarted_at.as_deref()?;
     let when = parse(at)
         .map(|at| {
             format!(
                 "{} ({}) ",
-                at.with_timezone(zone).format("%-d %b %H:%M"),
+                at.to_offset(zone).format(FMT).unwrap_or_default(),
                 ago(at, now)
             )
         })
@@ -116,15 +115,13 @@ fn cause_clause(cause: Option<&str>) -> String {
     format!(": {words}")
 }
 
-fn parse(at: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(at.trim())
-        .ok()
-        .map(|at| at.with_timezone(&Utc))
+fn parse(at: &str) -> Option<OffsetDateTime> {
+    crate::time_util::parse_rfc3339_utc(at.trim())
 }
 
 /// `just now`, `5 min ago`, `2 h ago` or `3 d ago`.
-fn ago(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let seconds = now.signed_duration_since(at).num_seconds();
+fn ago(at: OffsetDateTime, now: OffsetDateTime) -> String {
+    let seconds = (now - at).whole_seconds();
     if seconds < 60 {
         "just now".to_owned()
     } else if seconds < 60 * 60 {

@@ -588,8 +588,8 @@ fn vmm_name(version: &str) -> &'static str {
 }
 
 fn created_at(unix_ms: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(unix_ms)
-        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    crate::time_util::from_unix_timestamp_millis(unix_ms)
+        .map(crate::time_util::format_rfc3339_secs)
         .unwrap_or_else(|| unix_ms.to_string())
 }
 

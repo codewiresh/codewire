@@ -677,7 +677,7 @@ mod tests {
                 ..Default::default()
             };
             let mut ts = env.suspended_at.into_option().unwrap_or_default();
-            ts.seconds = chrono::Utc::now().timestamp() - 60;
+            ts.seconds = time::OffsetDateTime::now_utc().unix_timestamp() - 60;
             env.suspended_at = Some(ts).into();
             environment_connect::environment_row(env)
         };

@@ -190,10 +190,13 @@ pub(super) fn connected_result(
     who: &str,
     expires_at_unix: Option<u64>,
 ) -> String {
+    const EXPIRES_FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[day padding:none] [month repr:short] [year]");
     let expires = expires_at_unix
         .and_then(|at| i64::try_from(at).ok())
-        .and_then(|at| chrono::DateTime::<chrono::Utc>::from_timestamp(at, 0))
-        .map(|at| format!(" · expires {}", at.format("%-d %b %Y")))
+        .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
+        .and_then(|at| at.format(EXPIRES_FMT).ok())
+        .map(|at| format!(" · expires {at}"))
         .unwrap_or_default();
     format!("{} connected as {who}{expires}", sign_in.provider)
 }

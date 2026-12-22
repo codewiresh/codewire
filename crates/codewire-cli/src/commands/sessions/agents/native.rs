@@ -620,7 +620,7 @@ pub(super) fn validate_launch(config: &AgentConfig) -> anyhow::Result<()> {
     if let Some(id) = &config.initial_message_id {
         canonical_uuid(id)?;
     }
-    chrono::DateTime::parse_from_rfc3339(&config.created_at)
+    crate::time_util::parse_rfc3339_utc(&config.created_at)
         .context("created_at must be an RFC 3339 timestamp")?;
     if let Some(parent) = &config.parent {
         canonical_uuid(&parent.driver_id)?;

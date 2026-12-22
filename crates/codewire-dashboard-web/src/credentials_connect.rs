@@ -345,10 +345,12 @@ fn valid_codex_challenge(challenge: &codewire_proto::codewire::v1::CodexDeviceCh
 }
 
 fn challenge_expiry(expires_at_unix: u64) -> String {
-    chrono::DateTime::from_timestamp(expires_at_unix as i64, 0)
+    const FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute] UTC");
+    time::OffsetDateTime::from_unix_timestamp(expires_at_unix as i64)
         .expect("validated enrollment challenge timestamp")
-        .format("%Y-%m-%d %H:%M UTC")
-        .to_string()
+        .format(FMT)
+        .expect("format enrollment challenge timestamp")
 }
 
 pub(crate) async fn add_api_key(

@@ -4,10 +4,10 @@
 
 use std::io::IsTerminal as _;
 
-use chrono::{DateTime, Local, TimeDelta, Utc};
 use clap::{Args, ValueEnum};
 use codewire_proto::codewire::v1::__buffa::oneof::list_audit_events_request::Environment;
 use codewire_proto::codewire::v1::{AuditEventKind, ListAuditEventsRequest};
+use time::{Date, Duration, OffsetDateTime, PrimitiveDateTime, UtcOffset};
 
 use super::OutputFormat;
 use crate::Globals;
@@ -18,9 +18,9 @@ mod text;
 pub(crate) use text::range_words;
 
 /// The range a read shows unless told otherwise.
-const DEFAULT_RANGE: TimeDelta = TimeDelta::days(7);
+const DEFAULT_RANGE: Duration = Duration::days(7);
 /// How far back the log goes.
-const RETENTION: TimeDelta = TimeDelta::days(90);
+const RETENTION: Duration = Duration::days(90);
 
 #[derive(Debug, Args)]
 pub(crate) struct AuditArgs {
@@ -97,23 +97,23 @@ impl KindArg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Range {
     /// The last so long, up to now.
-    Last(TimeDelta),
-    Since(DateTime<Utc>),
+    Last(Duration),
+    Since(OffsetDateTime),
 }
 
 impl Range {
-    pub(crate) fn since(self, now: DateTime<Utc>) -> DateTime<Utc> {
+    pub(crate) fn since(self, now: OffsetDateTime) -> OffsetDateTime {
         match self {
             Self::Last(duration) => now
-                .checked_sub_signed(duration)
-                .unwrap_or(DateTime::<Utc>::MIN_UTC),
+                .checked_sub(duration)
+                .unwrap_or(OffsetDateTime::UNIX_EPOCH),
             Self::Since(time) => time,
         }
     }
 
     /// Whether a read of this range reaches as far back as the log goes.
-    fn reaches_retention(self, now: DateTime<Utc>) -> bool {
-        self.since(now) <= now - RETENTION + TimeDelta::minutes(1)
+    fn reaches_retention(self, now: OffsetDateTime) -> bool {
+        self.since(now) <= now - RETENTION + Duration::minutes(1)
     }
 }
 
@@ -169,33 +169,37 @@ pub(crate) fn parse_when(value: &str) -> anyhow::Result<Range> {
         && amount > 0
     {
         let duration = match unit {
-            'm' => TimeDelta::try_minutes(amount),
-            'h' => TimeDelta::try_hours(amount),
-            'd' => TimeDelta::try_days(amount),
+            'm' => amount.checked_mul(60).map(Duration::seconds),
+            'h' => amount.checked_mul(3_600).map(Duration::seconds),
+            'd' => amount.checked_mul(86_400).map(Duration::seconds),
             _ => None,
         };
         if let Some(duration) = duration
-            && Utc::now().checked_sub_signed(duration).is_some()
+            && OffsetDateTime::now_utc().checked_sub(duration).is_some()
         {
             return Ok(Range::Last(duration));
         }
     }
-    if let Ok(time) = DateTime::parse_from_rfc3339(value) {
-        return Ok(Range::Since(time.with_timezone(&Utc)));
+    if let Some(time) = crate::time_util::parse_rfc3339_utc(value) {
+        return Ok(Range::Since(time));
     }
-    for format in ["%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"] {
-        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(value, format)
-            && let Some(local) = naive.and_local_timezone(Local).single()
+    const LOCAL_SPACE: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]");
+    const LOCAL_T: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]");
+    const LOCAL_DATE: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day]");
+    for format in [LOCAL_SPACE, LOCAL_T] {
+        if let Ok(naive) = PrimitiveDateTime::parse(value, format)
+            && let Some(local) = crate::time_util::local_from_primitive(naive)
         {
-            return Ok(Range::Since(local.with_timezone(&Utc)));
+            return Ok(Range::Since(local.to_offset(UtcOffset::UTC)));
         }
     }
-    if let Ok(date) = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        && let Some(local) = date
-            .and_hms_opt(0, 0, 0)
-            .and_then(|naive| naive.and_local_timezone(Local).single())
+    if let Ok(date) = Date::parse(value, LOCAL_DATE)
+        && let Some(local) = crate::time_util::local_from_primitive(date.midnight())
     {
-        return Ok(Range::Since(local.with_timezone(&Utc)));
+        return Ok(Range::Since(local.to_offset(UtcOffset::UTC)));
     }
     anyhow::bail!("the value {value:?} is not a duration such as 24h or 90d, nor a time")
 }
@@ -236,7 +240,7 @@ pub(crate) async fn handle(globals: &Globals, args: AuditArgs) -> anyhow::Result
     };
     let (org_id, _, _) = super::core::resolve_platform_context(globals).await?;
     let client = super::guided_credentials::platform_client(globals)?;
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let request = ListAuditEventsRequest {
         org_id: org_id.clone(),
         environment: Some(Environment::EnvironmentId(environment_id.clone())),
@@ -286,12 +290,13 @@ pub(crate) async fn handle(globals: &Globals, args: AuditArgs) -> anyhow::Result
         .iter()
         .zip(&lines)
         .map(|(event, line)| text::Printed {
-            first: event
-                .first
-                .as_option()
-                .and_then(|first| DateTime::from_timestamp(first.seconds, 0))
-                .unwrap_or(now)
-                .with_timezone(&Local),
+            first: crate::time_util::to_local(
+                event
+                    .first
+                    .as_option()
+                    .and_then(|first| OffsetDateTime::from_unix_timestamp(first.seconds).ok())
+                    .unwrap_or(now),
+            ),
             line,
         })
         .collect();
@@ -302,7 +307,12 @@ pub(crate) async fn handle(globals: &Globals, args: AuditArgs) -> anyhow::Result
     };
     print!(
         "{}",
-        text::events(&printed, Local::now().date_naive(), columns, style)
+        text::events(
+            &printed,
+            crate::time_util::to_local(OffsetDateTime::now_utc()).date(),
+            columns,
+            style
+        )
     );
     println!("\n{}", text::showing(&args.kinds, &range));
     if !answer.next_cursor.is_empty() {
@@ -347,14 +357,14 @@ async fn older_exist(
     org_id: &str,
     environment_id: &str,
     kinds: &[KindArg],
-    before: DateTime<Utc>,
+    before: OffsetDateTime,
 ) -> bool {
     client
         .list_audit_events(ListAuditEventsRequest {
             org_id: org_id.to_owned(),
             environment: Some(Environment::EnvironmentId(environment_id.to_owned())),
             kinds: kinds.iter().map(|kind| kind.proto().into()).collect(),
-            since: Some(timestamp(Utc::now() - RETENTION)).into(),
+            since: Some(timestamp(OffsetDateTime::now_utc() - RETENTION)).into(),
             until: Some(timestamp(before)).into(),
             limit: 1,
             ..Default::default()
@@ -363,10 +373,10 @@ async fn older_exist(
         .is_ok_and(|answer| !answer.events.is_empty())
 }
 
-fn timestamp(time: DateTime<Utc>) -> buffa_types::Timestamp {
+fn timestamp(time: OffsetDateTime) -> buffa_types::Timestamp {
     buffa_types::Timestamp::from_unix(
-        time.timestamp(),
-        i32::try_from(time.timestamp_subsec_nanos()).unwrap_or(0),
+        time.unix_timestamp(),
+        i32::try_from(time.nanosecond()).unwrap_or(0),
     )
 }
 

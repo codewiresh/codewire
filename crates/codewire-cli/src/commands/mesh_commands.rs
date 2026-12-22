@@ -441,7 +441,7 @@ pub(crate) async fn handle_network_command(
                         &MeshContext::new(&mesh, Some(org_id)),
                         network_id.as_deref(),
                         &nodes,
-                        chrono::Utc::now(),
+                        time::OffsetDateTime::now_utc(),
                     )
                 ),
             }

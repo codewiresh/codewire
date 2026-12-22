@@ -369,7 +369,7 @@ async fn show_groups(
                     environment,
                     &groups.groups,
                     &groups.grants,
-                    chrono::Utc::now().timestamp(),
+                    time::OffsetDateTime::now_utc().unix_timestamp(),
                     stdout_style()
                 )
             );
@@ -379,11 +379,11 @@ async fn show_groups(
 }
 
 fn timestamp_rfc3339(ts: &codewire_client::Timestamp) -> Option<String> {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(
+    crate::time_util::from_unix_timestamp_checked(
         ts.seconds,
         u32::try_from(ts.nanos).unwrap_or_default(),
     )
-    .map(|dt| dt.to_rfc3339())
+    .map(crate::time_util::format_rfc3339_auto_si)
 }
 
 fn grant_json(grant: &EnvironmentIdentityGroupGrant) -> serde_json::Value {
@@ -422,8 +422,11 @@ fn format_remaining(seconds: i64) -> String {
 }
 
 fn format_local_or_utc(ts_seconds: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(ts_seconds, 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+    const FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute] UTC");
+    time::OffsetDateTime::from_unix_timestamp(ts_seconds)
+        .ok()
+        .and_then(|dt| dt.format(FMT).ok())
         .unwrap_or_else(|| "unknown time".to_owned())
 }
 

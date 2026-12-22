@@ -2242,8 +2242,7 @@ pub(crate) fn native_state_label(state: i32) -> &'static str {
 }
 
 fn format_unix_ms_rfc3339(unix_ms: i64) -> Option<String> {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(unix_ms)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    crate::time_util::from_unix_timestamp_millis(unix_ms).map(crate::time_util::format_rfc3339_secs)
 }
 
 fn format_binary_mib(memory_mib: u32) -> String {

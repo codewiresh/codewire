@@ -116,7 +116,7 @@ pub(super) async fn restore(
     if !valid_authority(&headers, &state.public_origin, &form.csrf) {
         return unavailable(StatusCode::FORBIDDEN);
     }
-    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let now = crate::time_display::now_unix_millis();
     let draft = match SelectionDraft::parse(form.metadata.as_bytes(), now) {
         Ok(draft) => draft,
         Err(()) => return unavailable(StatusCode::UNPROCESSABLE_ENTITY),
@@ -485,7 +485,7 @@ mod tests {
             headers.insert(header::ORIGIN, "https://foreign.invalid".parse().unwrap());
         }
         let mut draft = metadata();
-        draft["saved_at"] = serde_json::json!(chrono::Utc::now().timestamp_millis() as u64);
+        draft["saved_at"] = serde_json::json!(crate::time_display::now_unix_millis());
         draft["selections"]["secret_project"] = serde_json::json!(PROJECT);
         draft["selections"]["ports"] = serde_json::json!([{ "port": "3000", "access": "creator" }]);
         if mode == "wrong actor" {

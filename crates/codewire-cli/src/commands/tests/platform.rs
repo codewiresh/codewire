@@ -530,7 +530,7 @@ fn at(seconds: i64) -> buffa::MessageField<buffa_types::Timestamp, buffa::Inline
 
 #[test]
 fn api_key_list_shows_permissions_expiry_and_last_use() {
-    let now = DateTime::from_timestamp(1_783_209_600, 0).unwrap();
+    let now = time::OffsetDateTime::from_unix_timestamp(1_783_209_600).unwrap();
     let mut automation = test_api_key(
         "abcd1234",
         "automation",
@@ -560,7 +560,7 @@ fn api_key_list_shows_permissions_expiry_and_last_use() {
 #[test]
 fn an_empty_api_key_list_says_how_to_make_one() {
     assert_eq!(
-        format_api_key_list_text(&[], Utc::now()),
+        format_api_key_list_text(&[], time::OffsetDateTime::now_utc()),
         "No API keys yet. Make one with `cw api-keys create NAME`.\n",
     );
 }

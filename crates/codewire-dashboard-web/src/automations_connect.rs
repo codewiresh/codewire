@@ -357,8 +357,12 @@ fn weekday_name(weekday: Option<i32>) -> &'static str {
 }
 
 fn format_timestamp_utc(seconds: i64) -> String {
-    chrono::DateTime::from_timestamp(seconds, 0)
-        .map(|dt| dt.format("%b %-d, %Y %H:%M UTC").to_string())
+    const FMT: &[time::format_description::FormatItem<'_>] = time::macros::format_description!(
+        "[month repr:short] [day padding:none], [year] [hour]:[minute] UTC"
+    );
+    time::OffsetDateTime::from_unix_timestamp(seconds)
+        .ok()
+        .and_then(|dt| dt.format(FMT).ok())
         .unwrap_or_default()
 }
 

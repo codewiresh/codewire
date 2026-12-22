@@ -363,7 +363,7 @@ pub(super) async fn handle_platform_snapshot_command(
             let environment_id = resolve_environment_id(&client, &org_id, environment).await?;
             let name = match args.name.as_deref().and_then(trimmed_str) {
                 Some(name) => name.to_owned(),
-                None => default_snapshot_name(environment, chrono::Utc::now()),
+                None => default_snapshot_name(environment, time::OffsetDateTime::now_utc()),
             };
             let created = client
                 .create_snapshot(&org_id, &environment_id, &name)

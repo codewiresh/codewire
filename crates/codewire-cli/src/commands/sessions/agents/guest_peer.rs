@@ -1128,7 +1128,7 @@ fn validate_names(environment_id: &str, driver_id: &str, session_id: &str) -> an
 }
 
 fn validate_timestamp(value: &str) -> anyhow::Result<()> {
-    if value.len() > MAX_TIMESTAMP_BYTES || DateTime::parse_from_rfc3339(value).is_err() {
+    if value.len() > MAX_TIMESTAMP_BYTES || crate::time_util::parse_rfc3339_utc(value).is_none() {
         anyhow::bail!("guest peer timestamps must be RFC 3339");
     }
     Ok(())

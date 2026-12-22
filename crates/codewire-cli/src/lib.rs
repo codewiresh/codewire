@@ -74,6 +74,7 @@ mod secret_client;
 mod snapshot_clear;
 mod tailnet_ssh;
 mod terminal_attach;
+pub(crate) mod time_util;
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "macos")),
     path = "update_windows.rs"
@@ -103,7 +104,6 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use chrono::{DateTime, SecondsFormat, Utc};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use codewire_client::{
     ApiKey, AuthUser as PlatformUser, CreateApiKeyRequest, OAuthClient, OAuthCredentials,

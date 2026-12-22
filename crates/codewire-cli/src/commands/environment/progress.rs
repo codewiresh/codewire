@@ -56,13 +56,13 @@ use std::future::Future;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
 use codewire_client::environment_setup::{
     self as setup, EnvironmentFacts, FollowError, Interruption, LogStreamError, PlatformEnd,
     ServerStep, SetupEnd, SetupObserver, SetupStop, SetupWaitError, SetupWaitObserver,
     metadata_count, reported_duration_ms, repository_scope, stage_key,
 };
 use serde_json::Value;
+use time::OffsetDateTime;
 
 use std::sync::{Arc, Mutex};
 
@@ -137,7 +137,7 @@ struct OpenStage {
     label: String,
     /// Indent depth: 0 for a phase, 1 for a per-repository stage.
     depth: usize,
-    started_at: Option<DateTime<Utc>>,
+    started_at: Option<OffsetDateTime>,
     /// Local instant the stage was first seen; the live row ticks from it so
     /// a skewed local clock cannot distort it.
     anchor: Instant,
@@ -1227,7 +1227,7 @@ fn stage_elapsed(event: &EnvironmentLog, stage: Option<&OpenStage>) -> Option<St
     }
     let started = stage?.started_at?;
     let ended = parse_log_time(&event.created_at)?;
-    let seconds = (ended - started).num_seconds().max(0);
+    let seconds = (ended - started).whole_seconds().max(0);
     Some(format_duration(
         Duration::from_secs(seconds.unsigned_abs()),
         false,
@@ -1257,10 +1257,8 @@ pub(crate) fn format_duration(duration: Duration, precise: bool) -> String {
     }
 }
 
-fn parse_log_time(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|value| value.with_timezone(&Utc))
+fn parse_log_time(value: &str) -> Option<OffsetDateTime> {
+    crate::time_util::parse_rfc3339_utc(value)
 }
 
 fn humanize_phase(phase: &str) -> String {

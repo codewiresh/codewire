@@ -97,12 +97,12 @@ fn sandbox_for_mode(mode: &str) -> Environment {
     };
     if mode == "suspended" {
         let mut ts = env.suspended_at.into_option().unwrap_or_default();
-        ts.seconds = chrono::Utc::now().timestamp() - 120;
+        ts.seconds = time::OffsetDateTime::now_utc().unix_timestamp() - 120;
         env.suspended_at = Some(ts).into();
     }
     if mode == "hibernated" {
         let mut ts = env.hibernated_at.into_option().unwrap_or_default();
-        ts.seconds = chrono::Utc::now().timestamp() - 300;
+        ts.seconds = time::OffsetDateTime::now_utc().unix_timestamp() - 300;
         env.hibernated_at = Some(ts).into();
         env.hibernate_reason = "user".into();
     }
@@ -114,7 +114,7 @@ fn sample_checkpoint(id: &str, name: &str, restorable_live: bool) -> Checkpoint 
         .created_at
         .into_option()
         .unwrap_or_default();
-    ts.seconds = chrono::Utc::now().timestamp() - 300;
+    ts.seconds = time::OffsetDateTime::now_utc().unix_timestamp() - 300;
     Checkpoint {
         id: id.into(),
         org_id: ORG.into(),

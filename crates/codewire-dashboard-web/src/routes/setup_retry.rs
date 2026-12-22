@@ -11,10 +11,10 @@ use axum::{
     http::HeaderMap,
     response::Response,
 };
-use chrono::{DateTime, SecondsFormat, Utc};
 use codewire_proto::codewire::v1::RetryEnvironmentSetupRequest;
 use connectrpc::{ConnectError, ErrorCode};
 use serde::Deserialize;
+use time::OffsetDateTime;
 
 use crate::{
     environment_connect::environment_client,
@@ -53,8 +53,8 @@ fn confirm_path(detail: &str) -> String {
 
 /// Where a started retry returns: the Sandbox page, with when it was asked
 /// for (`TerminalQuery::setup_retry_since` reads it).
-pub(super) fn retried_path(detail: &str, asked_at: DateTime<Utc>) -> String {
-    let asked_at = asked_at.to_rfc3339_opts(SecondsFormat::Millis, true);
+pub(super) fn retried_path(detail: &str, asked_at: OffsetDateTime) -> String {
+    let asked_at = crate::time_display::format_rfc3339_millis(asked_at);
     format!("{detail}{}setup_retry={asked_at}", separator(detail))
 }
 
@@ -85,7 +85,7 @@ pub(super) async fn retry_setup(
         };
     // Before the request, so the failed run ended before it and the retry's
     // run after.
-    let asked_at = Utc::now();
+    let asked_at = OffsetDateTime::now_utc();
     let request = RetryEnvironmentSetupRequest {
         org_id: organization.id,
         environment_id: submission.environment_id,
@@ -152,9 +152,7 @@ mod tests {
     #[test]
     fn a_started_retry_returns_with_when_it_was_asked_for() {
         let id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
-        let asked_at = DateTime::parse_from_rfc3339("2026-10-06T10:00:00.25Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let asked_at = crate::time_display::parse_rfc3339_utc("2026-10-06T10:00:00.25Z").unwrap();
         assert_eq!(
             retried_path(&format!("/org/{id}/"), asked_at),
             format!("/org/{id}/?setup_retry=2026-10-06T10:00:00.250Z")

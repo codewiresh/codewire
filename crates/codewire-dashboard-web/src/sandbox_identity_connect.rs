@@ -2,13 +2,13 @@
 
 use axum::http::HeaderValue;
 use buffa_types::Duration as ProtoDuration;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::{
     EnvironmentIdentityGroupGrant, GetEnvironmentIdentityGroupsRequest,
     GrantEnvironmentIdentityGroupRequest, IdentityAuditLogEntry, ListIdentityAuditLogsRequest,
     RevokeEnvironmentIdentityGroupRequest, SandboxIdentityServiceClient,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
+use time::OffsetDateTime;
 
 use crate::{state::AppState, transport::BrowserTransport};
 
@@ -53,8 +53,10 @@ fn client(state: &AppState, cookie: HeaderValue) -> SandboxIdentityServiceClient
 }
 
 fn format_timestamp(ts: Option<&buffa_types::Timestamp>) -> String {
-    ts.and_then(|value| DateTime::<Utc>::from_timestamp(value.seconds, 0))
-        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+    const FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute] UTC");
+    ts.and_then(|value| OffsetDateTime::from_unix_timestamp(value.seconds).ok())
+        .and_then(|dt| dt.format(FMT).ok())
         .unwrap_or_default()
 }
 

@@ -282,10 +282,9 @@ impl PaymentCardView {
     /// expired only once a later month has started (UTC).
     pub(crate) fn new(
         card: &codewire_proto::codewire::console::v1::PaymentCard,
-        today: chrono::NaiveDate,
+        today: time::Date,
     ) -> Self {
-        use chrono::Datelike as _;
-        let now = (today.year(), today.month() as i32);
+        let now = (today.year(), u8::from(today.month()) as i32);
         Self {
             brand: card_brand_name(&card.brand),
             last4: card.last4.clone(),
@@ -314,7 +313,7 @@ impl SavedCardView {
         saved: &SavedPaymentMethod,
         default_id: &str,
         index: usize,
-        today: chrono::NaiveDate,
+        today: time::Date,
     ) -> Option<Self> {
         let card = PaymentCardView::new(saved.card.as_option()?, today);
         Some(Self {
@@ -652,7 +651,7 @@ pub(crate) async fn billing_page(
             runway_text(&facts, &loads)
         })
         .unwrap_or_default();
-    let today = chrono::Utc::now().date_naive();
+    let today = time::OffsetDateTime::now_utc().date();
     let cards_available = cards.is_some();
     let card_key = cards
         .as_ref()
@@ -2171,7 +2170,7 @@ mod tests {
                 exp_year,
                 ..Default::default()
             },
-            chrono::NaiveDate::from_ymd_opt(2026, 11, 11).unwrap(),
+            time::Date::from_calendar_date(2026, time::Month::November, 11).unwrap(),
         )
     }
 
@@ -2219,7 +2218,7 @@ mod tests {
             },
             if default { id } else { "" },
             index,
-            chrono::NaiveDate::from_ymd_opt(2026, 11, 11).unwrap(),
+            time::Date::from_calendar_date(2026, time::Month::November, 11).unwrap(),
         )
         .unwrap()
     }

@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 
 use anyhow::Context as _;
-use chrono::Utc;
 use serde::Serialize;
 
 use super::placement_flag;
@@ -384,7 +383,7 @@ pub(crate) fn print_project_env_effective_list(
             println!("No secrets in {project_name}{sep}{env_name}.");
         }
         OutputFormat::Text => {
-            let now = Utc::now();
+            let now = time::OffsetDateTime::now_utc();
             let key_width = effective
                 .keys()
                 .map(|k| terminal_text(k).len())

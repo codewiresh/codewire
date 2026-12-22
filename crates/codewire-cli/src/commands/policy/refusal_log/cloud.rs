@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::io::IsTerminal as _;
 
-use chrono::{TimeDelta, Utc};
 use codewire_egress_policy::lease::RefusalReason;
 use codewire_proto::codewire::v1::__buffa::oneof::{
     audit_event::Detail, list_audit_events_request::Environment,
@@ -14,6 +13,7 @@ use codewire_proto::codewire::v1::__buffa::oneof::{
 use codewire_proto::codewire::v1::{
     AuditEvent, AuditEventKind, AuditProtocol, ListAuditEventsRequest,
 };
+use time::{Duration, OffsetDateTime};
 
 use super::{LogCounts, PolicyLogArgs, Protocol, Reason, Row, json, next_step_for, table};
 use crate::Globals;
@@ -21,7 +21,7 @@ use crate::commands::OutputFormat;
 use crate::commands::audit::{Range, parse_when, read_error, what_was_read};
 use crate::output::{Capabilities, OutputMode, Status};
 
-const DEFAULT_RANGE: TimeDelta = TimeDelta::days(7);
+const DEFAULT_RANGE: Duration = Duration::days(7);
 
 impl Row {
     /// A `refused` event as a row, or `None` for any other event or one this
@@ -154,7 +154,7 @@ pub(in crate::commands::policy) async fn handle(
     };
     let (org_id, _, _) = crate::commands::core::resolve_platform_context(globals).await?;
     let client = crate::commands::guided_credentials::platform_client(globals)?;
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let since = range.since(now);
     let requested = crate::commands::environment::progress::terminal_text(&args.env);
     let answer = client
@@ -162,7 +162,7 @@ pub(in crate::commands::policy) async fn handle(
             org_id,
             environment: Some(Environment::EnvironmentId(environment_id.clone())),
             kinds: vec![AuditEventKind::AUDIT_EVENT_KIND_REFUSED.into()],
-            since: Some(buffa_types::Timestamp::from_unix(since.timestamp(), 0)).into(),
+            since: Some(buffa_types::Timestamp::from_unix(since.unix_timestamp(), 0)).into(),
             group_by_subject: true,
             ..Default::default()
         })
@@ -208,7 +208,12 @@ pub(in crate::commands::policy) async fn handle(
     };
     print!(
         "{}",
-        text(&found, now.timestamp_millis(), columns, caps.stdout_style())
+        text(
+            &found,
+            (now.unix_timestamp_nanos() / 1_000_000) as i64,
+            columns,
+            caps.stdout_style(),
+        )
     );
     Ok(())
 }
@@ -227,14 +232,14 @@ pub(crate) async fn info_line(
     name: &str,
 ) -> Option<String> {
     let client = crate::commands::guided_credentials::platform_client(globals).ok()?;
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let answer = client
         .list_audit_events(ListAuditEventsRequest {
             org_id: org_id.to_owned(),
             environment: Some(Environment::EnvironmentId(environment_id.to_owned())),
             kinds: vec![AuditEventKind::AUDIT_EVENT_KIND_REFUSED.into()],
             since: Some(buffa_types::Timestamp::from_unix(
-                (now - DEFAULT_RANGE).timestamp(),
+                (now - DEFAULT_RANGE).unix_timestamp(),
                 0,
             ))
             .into(),
@@ -246,7 +251,14 @@ pub(crate) async fn info_line(
     let rows: Vec<Row> = answer.events.iter().filter_map(Row::from_audit).collect();
     let refused: u64 = rows.iter().map(|row| row.count).sum();
     let last = rows.iter().map(|row| row.last_unix_ms).max()?;
-    (refused > 0).then(|| info_text(refused, last, now.timestamp_millis(), name))
+    (refused > 0).then(|| {
+        info_text(
+            refused,
+            last,
+            (now.unix_timestamp_nanos() / 1_000_000) as i64,
+            name,
+        )
+    })
 }
 
 fn info_text(refused: u64, last_unix_ms: i64, now_unix_ms: i64, name: &str) -> String {

@@ -177,7 +177,10 @@ pub(crate) async fn handle_api_keys_command(
                     serde_json::to_string_pretty(&api_key_list_json(&keys.api_keys))?
                 ),
                 OutputFormat::Text => {
-                    print!("{}", format_api_key_list_text(&keys.api_keys, Utc::now()));
+                    print!(
+                        "{}",
+                        format_api_key_list_text(&keys.api_keys, time::OffsetDateTime::now_utc())
+                    );
                 }
             }
         }
@@ -212,12 +215,12 @@ pub(crate) fn format_created_api_key(permissions: &str, expires: KeyExpiry) -> S
     )
 }
 
-fn timestamp(value: Option<&buffa_types::Timestamp>) -> Option<DateTime<Utc>> {
-    value.and_then(|timestamp| DateTime::from_timestamp(timestamp.seconds, 0))
+fn timestamp(value: Option<&buffa_types::Timestamp>) -> Option<time::OffsetDateTime> {
+    value.and_then(|timestamp| time::OffsetDateTime::from_unix_timestamp(timestamp.seconds).ok())
 }
 
 fn rfc3339(value: Option<&buffa_types::Timestamp>) -> Option<String> {
-    timestamp(value).map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true))
+    timestamp(value).map(crate::time_util::format_rfc3339_secs)
 }
 
 /// One key in `cw api-keys list --output json`.
@@ -256,27 +259,27 @@ fn days_and_hours(seconds: i64) -> String {
     }
 }
 
-fn expiry_text(key: &ApiKey, now: DateTime<Utc>) -> String {
+fn expiry_text(key: &ApiKey, now: time::OffsetDateTime) -> String {
     if key.disabled_at.as_option().is_some() {
         return "disabled".to_owned();
     }
     match timestamp(key.expires_at.as_option()) {
         None => "never".to_owned(),
         Some(at) if at <= now => "expired".to_owned(),
-        Some(at) => format!("in {}", days_and_hours((at - now).num_seconds())),
+        Some(at) => format!("in {}", days_and_hours((at - now).whole_seconds())),
     }
 }
 
-fn last_used_text(key: &ApiKey, now: DateTime<Utc>) -> String {
+fn last_used_text(key: &ApiKey, now: time::OffsetDateTime) -> String {
     match timestamp(key.last_used_at.as_option()) {
         None => "never".to_owned(),
-        Some(at) => format!("{} ago", days_and_hours((now - at).num_seconds().max(0))),
+        Some(at) => format!("{} ago", days_and_hours((now - at).whole_seconds().max(0))),
     }
 }
 
 /// `cw api-keys list` as text: one row a key, widths from the content, with
 /// the permissions last so a long list never pushes a column out of line.
-pub(crate) fn format_api_key_list_text(keys: &[ApiKey], now: DateTime<Utc>) -> String {
+pub(crate) fn format_api_key_list_text(keys: &[ApiKey], now: time::OffsetDateTime) -> String {
     if keys.is_empty() {
         return "No API keys yet. Make one with `cw api-keys create NAME`.\n".to_owned();
     }

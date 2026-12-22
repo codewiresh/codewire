@@ -1,5 +1,4 @@
 use anyhow::Context;
-use chrono::{SecondsFormat, Utc};
 use codewire_client as rpc;
 use serde::Serialize;
 
@@ -276,9 +275,9 @@ fn timestamp(value: Option<rpc::Timestamp>) -> String {
     value
         .and_then(|value| {
             let nanos = u32::try_from(value.nanos).ok()?;
-            chrono::DateTime::<Utc>::from_timestamp(value.seconds, nanos)
+            crate::time_util::from_unix_timestamp_checked(value.seconds, nanos)
         })
-        .map(|value| value.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+        .map(crate::time_util::format_rfc3339_auto_si)
         .unwrap_or_default()
 }
 

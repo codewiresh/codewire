@@ -296,12 +296,12 @@ impl Environment {
     /// container that could not start. The platform destroyed it at once, and
     /// the row stays listed for a day so that its user can see why (#4482).
     pub fn failed_create(&self) -> bool {
-        self.failed_create_at(chrono::Utc::now())
+        self.failed_create_at(time::OffsetDateTime::now_utc())
     }
 
     /// [`Self::failed_create`] at a given time. The rule is the server's: an
     /// older one, or one that ever ran, is an ordinary destroyed environment.
-    pub fn failed_create_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub fn failed_create_at(&self, now: time::OffsetDateTime) -> bool {
         self.state == "destroyed"
             && self.started_at.is_none()
             && self.stopped_at.is_none()
@@ -317,9 +317,8 @@ impl Environment {
                         | "too_many_bound_hosts"
                 )
             )
-            && chrono::DateTime::parse_from_rfc3339(self.failed_create_time()).is_ok_and(|at| {
-                now.signed_duration_since(at).num_hours() < FAILED_CREATE_LISTED_HOURS
-            })
+            && crate::time_util::parse_rfc3339_utc(self.failed_create_time())
+                .is_some_and(|at| (now - at).whole_hours() < FAILED_CREATE_LISTED_HOURS)
     }
 
     /// When the platform removed a failed create.

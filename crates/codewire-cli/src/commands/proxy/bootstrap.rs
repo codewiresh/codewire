@@ -362,9 +362,10 @@ pub(super) fn prepare_codex_home(
         }
     }
 
-    let last_refresh = chrono::DateTime::from_timestamp(login.refreshed_at_unix() as i64, 0)
-        .unwrap_or_else(chrono::Utc::now)
-        .to_rfc3339();
+    let last_refresh = crate::time_util::format_rfc3339_secs(
+        time::OffsetDateTime::from_unix_timestamp(login.refreshed_at_unix() as i64)
+            .unwrap_or_else(|_| time::OffsetDateTime::now_utc()),
+    );
     let root = serde_json::json!({
         "auth_mode": "chatgpt",
         "OPENAI_API_KEY": serde_json::Value::Null,

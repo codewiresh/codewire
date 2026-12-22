@@ -60,7 +60,9 @@ pub(crate) fn valid_id(value: &str) -> bool {
 }
 
 pub(crate) fn valid_time(value: &str) -> bool {
-    value.len() <= 40 && value.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(value).is_ok()
+    value.len() <= 40
+        && value.ends_with('Z')
+        && crate::time_display::parse_rfc3339_utc(value).is_some()
 }
 
 pub(crate) fn cookie_authority_is_unique(headers: &HeaderMap) -> bool {

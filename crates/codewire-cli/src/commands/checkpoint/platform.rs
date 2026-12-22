@@ -8,7 +8,6 @@
 use std::time::{Duration, Instant};
 
 use buffa_types::Timestamp;
-use chrono::{DateTime, Local, SecondsFormat, Utc};
 use codewire_client::ClientError;
 use codewire_proto::codewire::v1::{
     Checkpoint, CheckpointRestoreOperation, CheckpointRestoreState, CheckpointState,
@@ -16,6 +15,7 @@ use codewire_proto::codewire::v1::{
 };
 use futures::stream::{self, StreamExt as _};
 use serde::Serialize;
+use time::{OffsetDateTime, UtcOffset};
 
 use super::super::*;
 use super::{
@@ -252,25 +252,26 @@ fn unavailable_reason_text(reason: &str) -> String {
     }
 }
 
-fn timestamp_utc(ts: &Timestamp) -> Option<DateTime<Utc>> {
+fn timestamp_utc(ts: &Timestamp) -> Option<OffsetDateTime> {
     let nanos = u32::try_from(ts.nanos).ok()?;
-    DateTime::<Utc>::from_timestamp(ts.seconds, nanos)
+    crate::time_util::from_unix_timestamp_checked(ts.seconds, nanos)
 }
 
 fn timestamp_rfc3339(ts: &Timestamp) -> Option<String> {
-    timestamp_utc(ts).map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+    timestamp_utc(ts).map(crate::time_util::format_rfc3339_secs)
 }
 
-fn format_created_display(ts: Option<&Timestamp>, now: DateTime<Utc>) -> String {
+fn format_created_display(ts: Option<&Timestamp>, now: OffsetDateTime) -> String {
+    const LOCAL_FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]");
     let Some(created) = ts.and_then(timestamp_utc) else {
         return "-".to_owned();
     };
-    let elapsed = now.signed_duration_since(created).num_seconds();
+    let elapsed = (now - created).whole_seconds();
     if elapsed < 0 {
-        return created
-            .with_timezone(&Local)
-            .format("%Y-%m-%d %H:%M")
-            .to_string();
+        return crate::time_util::to_local(created)
+            .format(LOCAL_FMT)
+            .unwrap_or_default();
     }
     if elapsed < 60 {
         format!("{elapsed}s ago")
@@ -281,17 +282,21 @@ fn format_created_display(ts: Option<&Timestamp>, now: DateTime<Utc>) -> String 
     } else if elapsed < 7 * 86_400 {
         format!("{}d ago", elapsed / 86_400)
     } else {
-        created
-            .with_timezone(&Local)
-            .format("%Y-%m-%d %H:%M")
-            .to_string()
+        crate::time_util::to_local(created)
+            .format(LOCAL_FMT)
+            .unwrap_or_default()
     }
 }
 
 /// Default name `ENV-YYYYMMDDTHHMMSSZ`, sanitized to satisfy the server's
 /// `valid_snapshot_name` token rule (starts with ASCII alphanumeric, <= 128 chars).
-pub(super) fn default_checkpoint_name(environment: &str, now: DateTime<Utc>) -> String {
-    let suffix = now.format("%Y%m%dT%H%M%SZ").to_string();
+pub(super) fn default_checkpoint_name(environment: &str, now: OffsetDateTime) -> String {
+    const SUFFIX_FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year][month][day]T[hour][minute][second]Z");
+    let suffix = now
+        .to_offset(UtcOffset::UTC)
+        .format(SUFFIX_FMT)
+        .unwrap_or_default();
     let mut prefix: String = environment
         .chars()
         .map(|ch| {
@@ -783,7 +788,7 @@ fn display_state(checkpoint: &Checkpoint) -> &'static str {
     base
 }
 
-fn list_text(entries: &[CheckpointEntry], env_filter: Option<&str>, now: DateTime<Utc>) -> String {
+fn list_text(entries: &[CheckpointEntry], env_filter: Option<&str>, now: OffsetDateTime) -> String {
     if entries.is_empty() {
         return match env_filter {
             Some(env) => {
@@ -856,7 +861,7 @@ fn list_text(entries: &[CheckpointEntry], env_filter: Option<&str>, now: DateTim
 fn inspect_text(
     checkpoint: &Checkpoint,
     env_name: &str,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
     style: Style,
 ) -> String {
     let mut lines = vec![
@@ -935,7 +940,7 @@ async fn handle_create(
     let env = resolve_env(client, org_id, &args.environment).await?;
     let name = match args.name.as_deref().and_then(trimmed_str) {
         Some(name) => name.to_owned(),
-        None => default_checkpoint_name(&env.name, Utc::now()),
+        None => default_checkpoint_name(&env.name, OffsetDateTime::now_utc()),
     };
     let created = client
         .create_checkpoint(org_id, &env.id, &name)
@@ -985,7 +990,10 @@ async fn handle_ls(
                 .as_ref()
                 .map(|e| e.name.as_str())
                 .or(args.env.as_deref());
-            println!("{}", list_text(&entries, filter_name, Utc::now()));
+            println!(
+                "{}",
+                list_text(&entries, filter_name, OffsetDateTime::now_utc())
+            );
             Ok(())
         }
     }
@@ -1014,7 +1022,12 @@ async fn handle_inspect(
             let style = Capabilities::from_process(OutputMode::Text).stdout_style();
             println!(
                 "{}",
-                inspect_text(&fresh, &target.environment_name, Utc::now(), style)
+                inspect_text(
+                    &fresh,
+                    &target.environment_name,
+                    OffsetDateTime::now_utc(),
+                    style
+                )
             );
             Ok(())
         }

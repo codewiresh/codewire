@@ -16,9 +16,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
-use chrono::{DateTime, Utc};
 use codewire_server_core::ad_click::{AdClick, AdClickKind};
 use serde::{Deserialize, Serialize};
+use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::Mutex;
 
 pub(crate) const LOG_TARGET: (&str, tracing::Level) = (module_path!(), tracing::Level::INFO);
@@ -278,7 +278,7 @@ impl DashboardGoogleAdsClient {
         &self,
         action_id: &str,
         click: &AdClick,
-        at: DateTime<Utc>,
+        at: OffsetDateTime,
         order_id: Option<&str>,
     ) -> anyhow::Result<()> {
         let token = self.access_token().await?;
@@ -297,7 +297,12 @@ impl DashboardGoogleAdsClient {
                     "customers/{}/conversionActions/{}",
                     cfg.customer_id, action_id
                 ),
-                conversion_date_time: at.format("%Y-%m-%d %H:%M:%S+00:00").to_string(),
+                conversion_date_time: at
+                    .to_offset(UtcOffset::UTC)
+                    .format(time::macros::format_description!(
+                        "[year]-[month]-[day] [hour]:[minute]:[second]+00:00"
+                    ))
+                    .unwrap_or_default(),
                 order_id: order_id.filter(|o| !o.is_empty()),
             }],
             partial_failure: true,
@@ -344,7 +349,7 @@ impl DashboardGoogleAdsClient {
             return;
         };
         let client = self.clone();
-        let at = Utc::now();
+        let at = OffsetDateTime::now_utc();
         tokio::spawn(async move {
             match client
                 .upload_click_conversion(&action_id, &click, at, order_id.as_deref())

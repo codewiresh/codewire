@@ -474,7 +474,7 @@ pub(crate) async fn up(paths: &ResolvePaths, args: MeshUpArgs) -> anyhow::Result
             listen_addr: spec.listen_addr.clone(),
             binary: executable.display().to_string(),
             log_path: spec.log_path.display().to_string(),
-            started_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            started_at: crate::time_util::format_rfc3339_secs(time::OffsetDateTime::now_utc()),
             derp: spec
                 .derp
                 .as_ref()

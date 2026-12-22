@@ -141,11 +141,16 @@ fn restart_cause_notice(environment: &Environment) -> Option<String> {
     } else {
         "Running processes were lost."
     };
+    const TIME_FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[hour]:[minute]");
     let at = environment
         .restarted_at
         .as_option()
-        .and_then(|ts| chrono::DateTime::from_timestamp(ts.seconds, ts.nanos.max(0) as u32))
-        .map(|dt| format!(" at {} UTC", dt.format("%H:%M")))
+        .and_then(|ts| {
+            crate::time_display::from_unix_timestamp_checked(ts.seconds, ts.nanos.max(0) as u32)
+        })
+        .and_then(|dt| dt.format(TIME_FMT).ok())
+        .map(|time| format!(" at {time} UTC"))
         .unwrap_or_default();
     Some(format!("Restarted{at} after {after}. {loss}"))
 }
@@ -312,7 +317,7 @@ pub(crate) fn sandbox_notice(row: &EnvironmentRow) -> SandboxNotice {
         ("running", _) if row.idle_stop_at.is_some() => SandboxNotice::banner(
             idle_stop_warning_text(
                 row.idle_stop_at.unwrap_or(0),
-                chrono::Utc::now().timestamp(),
+                time::OffsetDateTime::now_utc().unix_timestamp(),
             ),
             "warning",
         ),
@@ -501,7 +506,7 @@ mod tests {
             .hibernated_at
             .into_option()
             .unwrap_or_default();
-        ts.seconds = chrono::Utc::now().timestamp() - 600;
+        ts.seconds = time::OffsetDateTime::now_utc().unix_timestamp() - 600;
         hibernated_env.hibernated_at = Some(ts).into();
         let hibernated = environment_row(hibernated_env);
         assert!(hibernated.hibernated);
@@ -605,7 +610,7 @@ mod tests {
             ..Default::default()
         };
         let mut ts = suspended_env.suspended_at.into_option().unwrap_or_default();
-        ts.seconds = chrono::Utc::now().timestamp() - 120;
+        ts.seconds = time::OffsetDateTime::now_utc().unix_timestamp() - 120;
         suspended_env.suspended_at = Some(ts).into();
 
         let suspended = environment_row(suspended_env);
@@ -639,7 +644,7 @@ mod tests {
 
     #[test]
     fn node_maintenance_notice_uses_accurate_message_and_stale_transient_notices_expire() {
-        let now = chrono::Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let ts = |seconds: i64| {
             let mut t = Environment::default()
                 .state_changed_at
@@ -836,7 +841,7 @@ mod tests {
 
     #[test]
     fn an_idle_stop_pre_warning_renders_a_warning_banner_while_running() {
-        let now = chrono::Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         assert!(
             idle_stop_warning_text(now - 5, now).contains("is about to stop due to inactivity")
         );

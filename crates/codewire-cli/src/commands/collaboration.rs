@@ -155,13 +155,11 @@ pub(crate) fn format_whoami_text(
     output
 }
 
-pub(crate) fn time_ago_at(raw: &str, now: DateTime<Utc>) -> String {
-    let Ok(parsed) = DateTime::parse_from_rfc3339(raw.trim()) else {
+pub(crate) fn time_ago_at(raw: &str, now: time::OffsetDateTime) -> String {
+    let Some(parsed) = crate::time_util::parse_rfc3339_utc(raw.trim()) else {
         return raw.to_string();
     };
-    let seconds = now
-        .signed_duration_since(parsed.with_timezone(&Utc))
-        .num_seconds();
+    let seconds = (now - parsed).whole_seconds();
     if seconds < 60 {
         format!("{seconds}s ago")
     } else if seconds < 60 * 60 {

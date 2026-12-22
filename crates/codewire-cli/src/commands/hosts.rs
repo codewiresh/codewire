@@ -355,8 +355,8 @@ fn platform_name(platform: HostPlatform) -> &'static str {
 
 fn timestamp(value: Option<&buffa_types::Timestamp>) -> Option<String> {
     let value = value?;
-    chrono::DateTime::from_timestamp(value.seconds, value.nanos.max(0) as u32)
-        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    crate::time_util::from_unix_timestamp_checked(value.seconds, value.nanos.max(0) as u32)
+        .map(crate::time_util::format_rfc3339_secs)
 }
 
 /// Whether the host offers VMs now. A revoked host offers none, whatever its

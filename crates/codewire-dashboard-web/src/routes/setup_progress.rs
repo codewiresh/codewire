@@ -41,10 +41,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, SecondsFormat, Utc};
 use codewire_proto::codewire::v1::{StreamLogsResponse, stream_logs_response::Event};
 use connectrpc::{ConnectError, ErrorCode};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 
@@ -95,10 +95,15 @@ fn item(response: StreamLogsResponse) -> Option<Item> {
             created_at: log
                 .created_at
                 .into_option()
-                .and_then(|time| DateTime::<Utc>::from_timestamp(time.seconds, time.nanos as u32))
+                .and_then(|time| {
+                    crate::time_display::from_unix_timestamp_checked(
+                        time.seconds,
+                        time.nanos as u32,
+                    )
+                })
                 // To the millisecond, as a page's `since` is: a run that ends
                 // in the same second as a Retry, but after it, is the Retry's.
-                .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true))
+                .map(crate::time_display::format_rfc3339_millis)
                 .unwrap_or_default(),
         })),
         Event::Heartbeat(_) => Some(Item::Heartbeat),
@@ -228,12 +233,8 @@ pub(super) fn stage_event(row: &LogRow) -> Option<StageEvent> {
             .and_then(|metadata| metadata.get("cold_reason"))
             .and_then(serde_json::Value::as_str)
             .and_then(closed_cold_reason),
-        created_at: DateTime::parse_from_rfc3339(&row.created_at)
-            .ok()
-            .map(|time| {
-                time.with_timezone(&Utc)
-                    .to_rfc3339_opts(SecondsFormat::Secs, true)
-            }),
+        created_at: crate::time_display::parse_rfc3339_utc(&row.created_at)
+            .map(crate::time_display::format_rfc3339_secs),
     })
 }
 
@@ -244,10 +245,10 @@ pub(super) enum Run {
     Current,
     /// A starting Sandbox's run: a run that ended before `since` (the page's
     /// render time) is an earlier start's. Without `since`, any ended run is.
-    Next { since: Option<DateTime<Utc>> },
+    Next { since: Option<OffsetDateTime> },
     /// A Retry's page: the run that ended last before `since`, and nothing
     /// after it.
-    Before { since: DateTime<Utc> },
+    Before { since: OffsetDateTime },
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -264,8 +265,7 @@ impl EventsQuery {
         let since = || {
             self.since
                 .as_deref()
-                .and_then(|since| DateTime::parse_from_rfc3339(since).ok())
-                .map(|since| since.with_timezone(&Utc))
+                .and_then(crate::time_display::parse_rfc3339_utc)
         };
         match self.run.as_deref() {
             Some("next") => Run::Next { since: since() },
@@ -286,9 +286,8 @@ impl Run {
     }
 }
 
-fn ended_before(row: &LogRow, since: DateTime<Utc>) -> bool {
-    DateTime::parse_from_rfc3339(&row.created_at)
-        .map_or(true, |ended| ended.with_timezone(&Utc) < since)
+fn ended_before(row: &LogRow, since: OffsetDateTime) -> bool {
+    crate::time_display::parse_rfc3339_utc(&row.created_at).is_none_or(|ended| ended < since)
 }
 
 /// Where the history's last run stands: its last row, or a terminal row that

@@ -48,9 +48,7 @@ fn a_running_sandbox_in_setup_is_not_marked_starting() {
 #[test]
 fn a_page_returning_from_a_retry_follows_it_from_when_it_was_asked_for() {
     let organization = test_organization();
-    let asked_at = chrono::DateTime::parse_from_rfc3339("2026-10-06T10:00:00.25Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let asked_at = crate::time_display::parse_rfc3339_utc("2026-10-06T10:00:00.25Z").unwrap();
     let location = crate::routes::setup_retry::retried_path(
         &format!("/{}/{STARTING}/?list_state=running", organization.slug),
         asked_at,

@@ -888,7 +888,7 @@ pub(crate) fn picker_rows(
         let cells = vec![
             entry.name().to_owned(),
             entry.location.label().to_owned(),
-            state_cell(&entry.list, chrono::Utc::now()),
+            state_cell(&entry.list, time::OffsetDateTime::now_utc()),
             cpu.unwrap_or_else(|| dash.to_owned()),
             memory.unwrap_or_else(|| dash.to_owned()),
             disk.unwrap_or_else(|| dash.to_owned()),
@@ -1121,7 +1121,13 @@ fn format_environment_inventory(
     not_configured: &[(Location, &str)],
     style: Style,
 ) -> String {
-    format_environment_inventory_at(rows, placement, not_configured, style, chrono::Utc::now())
+    format_environment_inventory_at(
+        rows,
+        placement,
+        not_configured,
+        style,
+        time::OffsetDateTime::now_utc(),
+    )
 }
 
 /// The table of `cw ls`: a header row, then one row per environment with
@@ -1199,7 +1205,7 @@ fn format_environment_inventory_at(
     placement: Option<EnvironmentPlacement>,
     not_configured: &[(Location, &str)],
     style: Style,
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
 ) -> String {
     let dim = |text: &str| style.paint(crate::output::Role::Dim, text);
     let next = style.status(Status::Next);
@@ -1369,7 +1375,7 @@ fn format_environment_inventory_at(
 ///
 /// A create the platform ended says when, because a new environment may
 /// already carry its name (#4482).
-fn state_cell(entry: &UnifiedEnvironmentListEntry, now: chrono::DateTime<chrono::Utc>) -> String {
+fn state_cell(entry: &UnifiedEnvironmentListEntry, now: time::OffsetDateTime) -> String {
     if let Some(failed) = &entry.failed {
         format!(
             "{} {}",
@@ -1439,11 +1445,7 @@ fn failed_create_notes(rows: &[InventoryRow], style: Style) -> String {
 
 /// One line under the table for each Sandbox that restarted on its own,
 /// then the command that shows the first one (#5997).
-fn restart_notes(
-    rows: &[InventoryRow],
-    style: Style,
-    now: chrono::DateTime<chrono::Utc>,
-) -> String {
+fn restart_notes(rows: &[InventoryRow], style: Style, now: time::OffsetDateTime) -> String {
     let mut notes = String::new();
     let mut first = None;
     for row in rows {
@@ -2105,13 +2107,16 @@ mod tests {
     #[test]
     fn a_restarted_sandbox_says_so_in_the_state_cell_and_json() {
         let mut restarted = list("app", "platform", "sandbox", "running");
-        assert_eq!(state_cell(&restarted, chrono::Utc::now()), "running");
+        assert_eq!(
+            state_cell(&restarted, time::OffsetDateTime::now_utc()),
+            "running"
+        );
         let quiet = serde_json::to_value(&restarted).unwrap();
         assert!(quiet.get("restarted").is_none(), "{quiet}");
 
         restarted.restart.restarted = true;
         assert_eq!(
-            state_cell(&restarted, chrono::Utc::now()),
+            state_cell(&restarted, time::OffsetDateTime::now_utc()),
             "running (restarted)"
         );
         let json = serde_json::to_value(&restarted).unwrap();
@@ -2131,13 +2136,19 @@ mod tests {
             ..Environment::default()
         };
         let awake = cloud_entry(&environment, "", "org-1", None, None);
-        assert_eq!(state_cell(&awake.list, chrono::Utc::now()), "running");
+        assert_eq!(
+            state_cell(&awake.list, time::OffsetDateTime::now_utc()),
+            "running"
+        );
         let json = serde_json::to_value(&awake.list).unwrap();
         assert!(json.get("suspended").is_none(), "{json}");
 
         environment.suspended_at = Some("2026-11-25T10:00:00Z".into());
         let suspended = cloud_entry(&environment, "", "org-1", None, None);
-        assert_eq!(state_cell(&suspended.list, chrono::Utc::now()), "suspended");
+        assert_eq!(
+            state_cell(&suspended.list, time::OffsetDateTime::now_utc()),
+            "suspended"
+        );
         let json = serde_json::to_value(&suspended.list).unwrap();
         assert_eq!(json["state"], "running");
         assert_eq!(json["suspended"], true);
@@ -2145,7 +2156,10 @@ mod tests {
         // A mark left on a sandbox that moved to error isn't a suspend.
         environment.state = "error".into();
         let failed = cloud_entry(&environment, "", "org-1", None, None);
-        assert_eq!(state_cell(&failed.list, chrono::Utc::now()), "error");
+        assert_eq!(
+            state_cell(&failed.list, time::OffsetDateTime::now_utc()),
+            "error"
+        );
         let json = serde_json::to_value(&failed.list).unwrap();
         assert!(json.get("suspended").is_none(), "{json}");
     }
@@ -2160,13 +2174,19 @@ mod tests {
             ..Default::default()
         };
         let awake = local_entry(&environment, None);
-        assert_eq!(state_cell(&awake.list, chrono::Utc::now()), "running");
+        assert_eq!(
+            state_cell(&awake.list, time::OffsetDateTime::now_utc()),
+            "running"
+        );
         assert!(!awake.list.suspended);
 
         environment.suspended_at_unix_ms = 1_764_300_000_000;
         environment.suspend_reason = "user".into();
         let suspended = local_entry(&environment, None);
-        assert_eq!(state_cell(&suspended.list, chrono::Utc::now()), "suspended");
+        assert_eq!(
+            state_cell(&suspended.list, time::OffsetDateTime::now_utc()),
+            "suspended"
+        );
         assert!(suspended.list.suspended);
         let json = serde_json::to_value(&suspended.list).unwrap();
         assert_eq!(json["state"], "running");
@@ -2185,7 +2205,7 @@ mod tests {
         };
         let plain_stopped = cloud_entry(&environment, "", "org-1", None, None);
         assert_eq!(
-            state_cell(&plain_stopped.list, chrono::Utc::now()),
+            state_cell(&plain_stopped.list, time::OffsetDateTime::now_utc()),
             "stopped"
         );
         let json = serde_json::to_value(&plain_stopped.list).unwrap();
@@ -2194,7 +2214,10 @@ mod tests {
         environment.hibernated_at = Some("2026-11-27T12:00:00Z".into());
         environment.hibernate_reason = Some("user".into());
         let manual = cloud_entry(&environment, "", "org-1", None, None);
-        assert_eq!(state_cell(&manual.list, chrono::Utc::now()), "hibernated");
+        assert_eq!(
+            state_cell(&manual.list, time::OffsetDateTime::now_utc()),
+            "hibernated"
+        );
         let json = serde_json::to_value(&manual.list).unwrap();
         assert_eq!(json["state"], "stopped");
         assert_eq!(json["hibernated"], true);
@@ -2203,14 +2226,17 @@ mod tests {
         environment.hibernate_reason = Some("idle".into());
         let idle = cloud_entry(&environment, "", "org-1", None, None);
         assert_eq!(
-            state_cell(&idle.list, chrono::Utc::now()),
+            state_cell(&idle.list, time::OffsetDateTime::now_utc()),
             "hibernated (idle)"
         );
 
         // A mark left on a non-stopped sandbox is not hibernated.
         environment.state = "running".into();
         let running = cloud_entry(&environment, "", "org-1", None, None);
-        assert_eq!(state_cell(&running.list, chrono::Utc::now()), "running");
+        assert_eq!(
+            state_cell(&running.list, time::OffsetDateTime::now_utc()),
+            "running"
+        );
         let json = serde_json::to_value(&running.list).unwrap();
         assert!(json.get("hibernated").is_none(), "{json}");
     }
@@ -2257,11 +2283,14 @@ mod tests {
     fn a_platform_stop_says_why_in_the_state_cell_and_json() {
         let mut stopped = list("app", "platform", "sandbox", "stopped");
         stopped.stop_reason = Some("user".into());
-        assert_eq!(state_cell(&stopped, chrono::Utc::now()), "stopped");
+        assert_eq!(
+            state_cell(&stopped, time::OffsetDateTime::now_utc()),
+            "stopped"
+        );
         for reason in ["idle", "credit", "suspended"] {
             stopped.stop_reason = Some(reason.into());
             assert_eq!(
-                state_cell(&stopped, chrono::Utc::now()),
+                state_cell(&stopped, time::OffsetDateTime::now_utc()),
                 format!("stopped ({reason})")
             );
             let json = serde_json::to_value(&stopped).unwrap();
@@ -2333,9 +2362,7 @@ mod tests {
     /// reason, apart from a live environment of the same name (#4482).
     #[test]
     fn ls_marks_a_failed_create_with_its_age_and_says_why() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-13T14:29:05Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = crate::time_util::parse_rfc3339_utc("2026-11-13T14:29:05Z").unwrap();
         let live = entry("web", Location::Cloud, "running");
         let mut failed = entry("web", Location::Cloud, "failed");
         failed.list.id = "failed-id".into();
@@ -2390,9 +2417,7 @@ mod tests {
     /// the list saying when and why and the command that says more (#5997).
     #[test]
     fn ls_notes_a_restart_nobody_asked_for_under_the_list() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-22T14:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = crate::time_util::parse_rfc3339_utc("2026-11-22T14:00:00Z").unwrap();
         let restarted = |name: &str, at: &str, cause: &str| {
             let mut sandbox = entry(name, Location::Cloud, "running");
             sandbox.list.restart = super::super::environment::info::UnplannedRestart {
@@ -2709,7 +2734,7 @@ mod tests {
         assert!(entry.list.hibernated);
         assert_eq!(entry.list.hibernate_reason.as_deref(), Some("idle"));
         assert_eq!(
-            state_cell(&entry.list, chrono::Utc::now()),
+            state_cell(&entry.list, time::OffsetDateTime::now_utc()),
             "hibernated (idle)"
         );
         let json = serde_json::to_value(&entry.list).unwrap();

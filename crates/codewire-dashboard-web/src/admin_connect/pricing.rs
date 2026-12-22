@@ -162,9 +162,7 @@ impl CardVersion {
 
     /// RFC 3339, for a `<time>` element.
     pub(crate) fn datetime(self) -> String {
-        chrono::DateTime::from_timestamp(self.seconds, 0)
-            .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-            .unwrap_or_default()
+        crate::time_display::format_rfc3339_secs_from_unix(self.seconds)
     }
 }
 

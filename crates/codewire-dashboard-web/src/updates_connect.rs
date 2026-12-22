@@ -6,8 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use time::{OffsetDateTime, UtcOffset};
 use tracing::Instrument as _;
 
 use crate::state::AppState;
@@ -121,7 +121,8 @@ struct ApiPost {
     title: String,
     slug: String,
     html: String,
-    published_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    published_at: Option<OffsetDateTime>,
 }
 
 /// The posts to show, newest first, read at most once per `POSTS_TTL`. When
@@ -258,9 +259,11 @@ async fn read_posts(updates: &Updates) -> Result<Vec<UpdatePost>, ReadFailure> {
 }
 
 fn update_posts(posts: Vec<ApiPost>, media_origin: Option<&str>) -> Vec<UpdatePost> {
-    let mut posts: Vec<(DateTime<Utc>, ApiPost)> = posts
+    const DATE_FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day]");
+    let mut posts: Vec<(OffsetDateTime, ApiPost)> = posts
         .into_iter()
-        .filter_map(|post| Some((post.published_at?, post)))
+        .filter_map(|post| Some((post.published_at?.to_offset(UtcOffset::UTC), post)))
         .collect();
     posts.sort_by_key(|(published_at, _)| std::cmp::Reverse(*published_at));
     posts
@@ -269,8 +272,8 @@ fn update_posts(posts: Vec<ApiPost>, media_origin: Option<&str>) -> Vec<UpdatePo
         .map(|(published_at, post)| UpdatePost {
             title: post.title,
             slug: post.slug,
-            date: published_at.format("%Y-%m-%d").to_string(),
-            date_label: crate::time_display::calendar_date(published_at.timestamp()),
+            date: published_at.format(DATE_FMT).unwrap_or_default(),
+            date_label: crate::time_display::calendar_date(published_at.unix_timestamp()),
             html: clean_html(&post.html, media_origin),
         })
         .collect()
@@ -332,7 +335,8 @@ mod tests {
             title: format!("Post {slug}"),
             slug: slug.to_owned(),
             html: "<p>Body</p>".to_owned(),
-            published_at: published_at.map(|value| value.parse().unwrap()),
+            published_at: published_at
+                .map(|value| crate::time_display::parse_rfc3339_utc(value).unwrap()),
         }
     }
 

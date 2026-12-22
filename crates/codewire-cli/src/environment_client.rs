@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use codewire_client::environment_setup::{self as setup, LogStreamError, log_row_from_stream};
 use codewire_client::{self as rpc, ClientError, CodewireClient, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -1813,14 +1812,14 @@ fn empty_to_none(value: String) -> Option<String> {
 }
 
 fn timestamp_to_rfc3339(timestamp: rpc::Timestamp) -> String {
-    DateTime::<Utc>::from_timestamp(timestamp.seconds, timestamp.nanos as u32)
-        .map(|timestamp| timestamp.to_rfc3339_opts(SecondsFormat::Secs, true))
+    crate::time_util::from_unix_timestamp_checked(timestamp.seconds, timestamp.nanos as u32)
+        .map(crate::time_util::format_rfc3339_secs)
         .unwrap_or_default()
 }
 
 fn timestamp_to_postgres_text(timestamp: rpc::Timestamp) -> String {
-    DateTime::<Utc>::from_timestamp(timestamp.seconds, timestamp.nanos as u32)
-        .map(|timestamp| timestamp.format("%Y-%m-%d %H:%M:%S%.f+00").to_string())
+    crate::time_util::from_unix_timestamp_checked(timestamp.seconds, timestamp.nanos as u32)
+        .map(crate::time_util::format_postgres_text)
         .unwrap_or_default()
 }
 

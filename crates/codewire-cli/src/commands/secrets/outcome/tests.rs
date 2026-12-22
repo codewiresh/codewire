@@ -1,8 +1,8 @@
 //! The design's outputs (`private-docs: designs/2026-11-22-host-bound-credentials.md`,
 //! "The CLI"), exactly, with the `!` line as decided for #4003.
 
-use chrono::TimeZone as _;
 use codewire_access::BINDING_PRESETS;
+use time::{Date, Duration, Month, PrimitiveDateTime, Time};
 
 use super::*;
 
@@ -158,8 +158,12 @@ fn row(key: &str, binding: Option<StoredBinding>, updated: &str) -> SecretMetada
     }
 }
 
-fn now() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 11, 24, 12, 0, 0).unwrap()
+fn now() -> OffsetDateTime {
+    PrimitiveDateTime::new(
+        Date::from_calendar_date(2026, Month::November, 24).unwrap(),
+        Time::from_hms(12, 0, 0).unwrap(),
+    )
+    .assume_utc()
 }
 
 fn design_rows() -> Vec<SecretMetadata> {
@@ -228,7 +232,8 @@ fn verbose_adds_the_header_scheme_prefix_created_and_every_host() {
 
 #[test]
 fn times_read_as_the_design_words_them() {
-    let at = |seconds: i64| (now() - chrono::Duration::seconds(seconds)).to_rfc3339();
+    let at =
+        |seconds: i64| crate::time_util::format_rfc3339_secs(now() - Duration::seconds(seconds));
     assert_eq!(ago(&at(30), now()), "just now");
     assert_eq!(ago(&at(60), now()), "1 min ago");
     assert_eq!(ago(&at(5 * 60), now()), "5 min ago");

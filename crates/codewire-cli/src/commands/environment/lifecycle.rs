@@ -860,7 +860,7 @@ mod tests {
             let mut environment = (*failed.environment).clone();
             environment.error_code = "container_start_failed".into();
             environment.destroyed_at = Some(codewire_client::Timestamp {
-                seconds: chrono::Utc::now().timestamp() - 600,
+                seconds: time::OffsetDateTime::now_utc().unix_timestamp() - 600,
                 ..Default::default()
             })
             .into();

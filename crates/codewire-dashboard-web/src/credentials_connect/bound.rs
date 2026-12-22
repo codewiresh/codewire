@@ -2,12 +2,12 @@
 //! RPC adapter and display formatting for Settings → Credentials (#5043).
 
 use axum::http::HeaderValue;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::{
     AddBoundCredentialRequest, BoundCredentialBinding, CredentialAuthenticationKind,
     UpdateBoundCredentialRequest,
 };
 use connectrpc::ConnectError;
+use time::OffsetDateTime;
 
 use super::{
     invalid_metadata, mutation_client, validate_created_ack, validate_credential_metadata,
@@ -125,10 +125,12 @@ pub(super) fn edit_view(
     expires_at_unix: Option<u64>,
 ) -> BoundCredentialEditView {
     let is_basic = binding.presentation == "basic";
+    const FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]");
     let expiration_utc = expires_at_unix
         .and_then(|secs| i64::try_from(secs).ok())
-        .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0))
-        .map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string())
+        .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
+        .and_then(|dt| dt.format(FMT).ok())
         .unwrap_or_default();
     BoundCredentialEditView {
         presentation: if is_basic {

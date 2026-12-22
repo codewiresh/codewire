@@ -888,7 +888,7 @@ pub(crate) fn print_key_list(
                 outcome::key_list(
                     secrets,
                     args.verbose,
-                    chrono::Utc::now(),
+                    time::OffsetDateTime::now_utc(),
                     caps.stdout_style()
                 )
             );
@@ -954,8 +954,8 @@ fn print_local_secret_projects(
 fn format_unix_millis(value: u64) -> String {
     i64::try_from(value)
         .ok()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|timestamp| timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .and_then(crate::time_util::from_unix_timestamp_millis)
+        .map(crate::time_util::format_rfc3339_millis)
         .unwrap_or_default()
 }
 

@@ -627,8 +627,8 @@ fn session_status_str(session: &BrowserSession) -> &'static str {
 
 fn format_timestamp(value: Option<&codewire_client::Timestamp>) -> Option<String> {
     let ts = value?;
-    chrono::DateTime::from_timestamp(ts.seconds, u32::try_from(ts.nanos).unwrap_or(0))
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    crate::time_util::from_unix_timestamp_checked(ts.seconds, u32::try_from(ts.nanos).unwrap_or(0))
+        .map(crate::time_util::format_rfc3339_secs)
 }
 
 fn browser_json(browser: &EnvironmentBrowser) -> serde_json::Value {

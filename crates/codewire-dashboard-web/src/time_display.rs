@@ -1,3 +1,66 @@
+use time::format_description::FormatItem;
+use time::format_description::well_known::Rfc3339;
+use time::macros::format_description;
+use time::{Date, OffsetDateTime, PrimitiveDateTime, UtcOffset};
+
+const RFC3339_SECS: &[FormatItem<'_>] =
+    format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
+const RFC3339_MILLIS: &[FormatItem<'_>] =
+    format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
+const RFC3339_NANOS: &[FormatItem<'_>] =
+    format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z");
+const NAIVE_ISO_DATETIME: &[FormatItem<'_>] =
+    format_description!("[year]-[month]-[day]T[hour]:[minute]:[second][optional [.[subsecond]]]");
+const NAIVE_SPACE_DATETIME: &[FormatItem<'_>] =
+    format_description!("[year]-[month]-[day] [hour]:[minute]:[second][optional [.[subsecond]]]");
+const ISO_DATE: &[FormatItem<'_>] = format_description!("[year]-[month]-[day]");
+
+pub(crate) fn from_unix_timestamp_checked(seconds: i64, nanos: u32) -> Option<OffsetDateTime> {
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    let total_nanos = i128::from(seconds)
+        .checked_mul(1_000_000_000)?
+        .checked_add(i128::from(nanos))?;
+    OffsetDateTime::from_unix_timestamp_nanos(total_nanos).ok()
+}
+
+pub(crate) fn parse_rfc3339_utc(value: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(value, &Rfc3339)
+        .ok()
+        .map(|dt| dt.to_offset(UtcOffset::UTC))
+}
+
+pub(crate) fn format_rfc3339_secs(dt: OffsetDateTime) -> String {
+    dt.to_offset(UtcOffset::UTC)
+        .format(RFC3339_SECS)
+        .unwrap_or_default()
+}
+
+pub(crate) fn format_rfc3339_secs_from_unix(seconds: i64) -> String {
+    OffsetDateTime::from_unix_timestamp(seconds)
+        .ok()
+        .map(format_rfc3339_secs)
+        .unwrap_or_default()
+}
+
+pub(crate) fn format_rfc3339_millis(dt: OffsetDateTime) -> String {
+    dt.to_offset(UtcOffset::UTC)
+        .format(RFC3339_MILLIS)
+        .unwrap_or_default()
+}
+
+pub(crate) fn format_rfc3339_nanos(dt: OffsetDateTime) -> String {
+    dt.to_offset(UtcOffset::UTC)
+        .format(RFC3339_NANOS)
+        .unwrap_or_default()
+}
+
+pub(crate) fn now_unix_millis() -> u64 {
+    let millis = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    u64::try_from(millis).unwrap_or(0)
+}
+
 /// Format a Unix timestamp as the stable English date used by the legacy
 /// dashboard without adding a browser/runtime locale dependency.
 pub(crate) fn calendar_date(seconds: i64) -> String {
@@ -10,18 +73,16 @@ pub(crate) fn calendar_date_from_iso(value: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return calendar_date(parsed.timestamp());
+    if let Ok(parsed) = OffsetDateTime::parse(trimmed, &Rfc3339) {
+        return calendar_date(parsed.unix_timestamp());
     }
-    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
-        if let Ok(parsed) = chrono::NaiveDateTime::parse_from_str(trimmed, format) {
-            return calendar_date(parsed.and_utc().timestamp());
+    for format in [NAIVE_ISO_DATETIME, NAIVE_SPACE_DATETIME] {
+        if let Ok(parsed) = PrimitiveDateTime::parse(trimmed, format) {
+            return calendar_date(parsed.assume_utc().unix_timestamp());
         }
     }
-    if let Ok(parsed) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
-        && let Some(midnight) = parsed.and_hms_opt(0, 0, 0)
-    {
-        return calendar_date(midnight.and_utc().timestamp());
+    if let Ok(parsed) = Date::parse(trimmed, ISO_DATE) {
+        return calendar_date(parsed.midnight().assume_utc().unix_timestamp());
     }
     trimmed.to_owned()
 }
@@ -96,5 +157,22 @@ mod tests {
         assert_eq!(calendar_date_from_iso("2026-11-14"), "Nov 14, 2026");
         assert_eq!(calendar_date_from_iso(""), "");
         assert_eq!(calendar_date_from_iso("not-a-date"), "not-a-date");
+    }
+
+    #[test]
+    fn rfc3339_formatting_and_parsing_preserve_precision_and_bounds() {
+        let dt = from_unix_timestamp_checked(1_781_870_400, 123_456_789).unwrap();
+        assert_eq!(format_rfc3339_secs(dt), "2026-06-19T12:00:00Z");
+        assert_eq!(format_rfc3339_millis(dt), "2026-06-19T12:00:00.123Z");
+        assert_eq!(format_rfc3339_nanos(dt), "2026-06-19T12:00:00.123456789Z");
+
+        let parsed = parse_rfc3339_utc("2026-10-06T12:00:00.25+02:00").unwrap();
+        assert_eq!(parsed.offset(), UtcOffset::UTC);
+        assert_eq!(format_rfc3339_millis(parsed), "2026-10-06T10:00:00.250Z");
+        assert_eq!(format_rfc3339_secs(parsed), "2026-10-06T10:00:00Z");
+
+        assert!(from_unix_timestamp_checked(1_781_870_400, 1_000_000_000).is_none());
+        assert!(from_unix_timestamp_checked(i64::MAX, 0).is_none());
+        assert!(parse_rfc3339_utc("not-a-timestamp").is_none());
     }
 }

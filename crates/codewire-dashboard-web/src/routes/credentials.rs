@@ -7,10 +7,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::Response,
 };
-use chrono::{NaiveDateTime, Utc};
 use codewire_access::AccessProfileName;
 use connectrpc::ErrorCode;
 use serde::Deserialize;
+use time::{OffsetDateTime, PrimitiveDateTime};
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 use url::Url;
 
@@ -1513,11 +1513,13 @@ fn parse_expiration_utc(value: &str) -> Result<Option<u64>, ()> {
     if value.is_empty() {
         return Ok(None);
     }
-    let timestamp = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M")
+    const FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]");
+    let timestamp = PrimitiveDateTime::parse(value, FMT)
         .map_err(|_| ())?
-        .and_utc()
-        .timestamp();
-    if timestamp <= Utc::now().timestamp() {
+        .assume_utc()
+        .unix_timestamp();
+    if timestamp <= OffsetDateTime::now_utc().unix_timestamp() {
         return Err(());
     }
     u64::try_from(timestamp).map(Some).map_err(|_| ())

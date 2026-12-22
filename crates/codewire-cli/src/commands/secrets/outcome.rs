@@ -5,9 +5,9 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
 use codewire_access::{BindingPreset, StoredBinding, StoredPresentation};
 use serde::Serialize;
+use time::OffsetDateTime;
 
 use super::progress::terminal_text;
 use crate::output::{Charset, Status, Style};
@@ -180,7 +180,7 @@ pub(super) fn delivery_cell(
     delivery(binding, every_host, sep)
 }
 
-pub(super) fn updated_cell(secret: &SecretMetadata, now: DateTime<Utc>) -> String {
+pub(super) fn updated_cell(secret: &SecretMetadata, now: OffsetDateTime) -> String {
     ago(&secret.updated_at, now)
 }
 
@@ -251,7 +251,7 @@ fn header_and_scheme(binding: Option<&SecretBindingView>) -> (String, String) {
 pub(crate) fn key_list(
     secrets: &[SecretMetadata],
     verbose: bool,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
     style: Style,
 ) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
@@ -317,13 +317,11 @@ fn table(rows: &[Vec<String>]) -> String {
 
 /// `just now`, `5 min ago`, `2 h ago` or `3 d ago`, the words `cw info`
 /// uses; `-` for a time the store didn't give.
-pub(crate) fn ago(at: &str, now: DateTime<Utc>) -> String {
-    let Ok(at) = DateTime::parse_from_rfc3339(at.trim()) else {
+pub(crate) fn ago(at: &str, now: OffsetDateTime) -> String {
+    let Some(at) = crate::time_util::parse_rfc3339_utc(at.trim()) else {
         return "-".to_owned();
     };
-    let seconds = now
-        .signed_duration_since(at.with_timezone(&Utc))
-        .num_seconds();
+    let seconds = (now - at).whole_seconds();
     match seconds {
         ..60 => "just now".to_owned(),
         60..3_600 => format!("{} min ago", seconds / 60),

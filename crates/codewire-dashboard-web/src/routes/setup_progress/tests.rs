@@ -35,10 +35,10 @@ fn response(row: &LogRow) -> StreamLogsResponse {
     if let Some(metadata) = &row.metadata {
         log.metadata = Some(serde_json::from_value(metadata.clone()).unwrap()).into();
     }
-    if let Ok(time) = DateTime::parse_from_rfc3339(&row.created_at) {
+    if let Some(time) = crate::time_display::parse_rfc3339_utc(&row.created_at) {
         let stamp = log.created_at.get_or_insert_default();
-        stamp.seconds = time.timestamp();
-        stamp.nanos = time.timestamp_subsec_nanos() as i32;
+        stamp.seconds = time.unix_timestamp();
+        stamp.nanos = time.nanosecond() as i32;
     }
     StreamLogsResponse {
         event: Some(Event::Log(Box::new(log))),
@@ -407,10 +407,8 @@ async fn a_starting_page_skips_an_ended_run_and_follows_the_next() {
     assert!(frames.last().unwrap().contains("\"outcome\":\"complete\""));
 }
 
-fn at(time: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(time)
-        .unwrap()
-        .with_timezone(&Utc)
+fn at(time: &str) -> OffsetDateTime {
+    crate::time_display::parse_rfc3339_utc(time).unwrap()
 }
 
 fn row_at(n: u32, phase: &str, status: &str, time: &str) -> LogRow {

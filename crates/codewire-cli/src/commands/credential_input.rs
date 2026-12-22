@@ -764,10 +764,11 @@ pub(super) fn expiry_arg(value: &str) -> Result<u64, String> {
     if let Ok(seconds) = value.parse::<u64>() {
         return Ok(seconds);
     }
-    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+    const DATE_FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[year]-[month]-[day]");
+    time::Date::parse(value, DATE_FMT)
         .ok()
-        .and_then(|date| date.and_hms_opt(0, 0, 0))
-        .and_then(|at| u64::try_from(at.and_utc().timestamp()).ok())
+        .and_then(|date| u64::try_from(date.midnight().assume_utc().unix_timestamp()).ok())
         .ok_or_else(|| format!("{value:?} isn't a date; use YYYY-MM-DD, such as 2027-11-15"))
 }
 

@@ -20,19 +20,21 @@ fn type_lines(environment: &Environment) -> String {
 }
 
 pub(crate) fn format_env_info_text(environment: &Environment) -> String {
-    format_env_info_text_at(environment, chrono::Utc::now(), &chrono::Local)
+    let now = time::OffsetDateTime::now_utc();
+    format_env_info_text_at(
+        environment,
+        now,
+        crate::time_util::local_offset_at(now.unix_timestamp()),
+    )
 }
 
 /// [`format_env_info_text`] with the time an unplanned restart's age is
-/// measured from, and the zone its time is shown in.
-pub(crate) fn format_env_info_text_at<Tz: chrono::TimeZone>(
+/// measured from, and the offset its time is shown in.
+pub(crate) fn format_env_info_text_at(
     environment: &Environment,
-    now: chrono::DateTime<chrono::Utc>,
-    zone: &Tz,
-) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
+    now: time::OffsetDateTime,
+    zone: time::UtcOffset,
+) -> String {
     let mut output = String::new();
     output.push_str(&format!("{:<14} {}\n", "ID:", environment.id));
     output.push_str(&format!(

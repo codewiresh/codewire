@@ -169,10 +169,13 @@ pub(crate) fn logout_result(outcome: LogoutOutcome) -> anyhow::Result<()> {
             reason,
             access_token_expires_at_unix,
         } => {
+            const EXPIRY_FMT: &[time::format_description::FormatItem<'_>] =
+                time::macros::format_description!("[year]-[month]-[day] [hour]:[minute] UTC");
             let until = access_token_expires_at_unix
                 .and_then(|seconds| i64::try_from(seconds).ok())
-                .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-                .map(|expiry| format!(" until {}", expiry.format("%Y-%m-%d %H:%M UTC")))
+                .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
+                .and_then(|expiry| expiry.format(EXPIRY_FMT).ok())
+                .map(|expiry| format!(" until {expiry}"))
                 .unwrap_or_default();
             anyhow::bail!(
                 "Removed the sign-in from this machine, but the server did not confirm it ended: {reason}. \

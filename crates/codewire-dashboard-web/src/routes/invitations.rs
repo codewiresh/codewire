@@ -120,7 +120,7 @@ pub(super) async fn open(
     };
     let lifetime = invitation
         .expires_at
-        .saturating_sub(chrono::Utc::now().timestamp())
+        .saturating_sub(time::OffsetDateTime::now_utc().unix_timestamp())
         .clamp(0, MAX_INVITATION_SECONDS);
     let Some(cookie) = scoped_secret_cookie(
         &state.public_origin,

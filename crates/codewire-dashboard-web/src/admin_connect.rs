@@ -650,8 +650,7 @@ fn feedback_row(entry: FeedbackEntry) -> FeedbackRow {
             .map(|value| calendar_datetime(value.seconds))
             .unwrap_or_else(|| "Unknown time".to_owned()),
         received_at: created_at
-            .and_then(|value| chrono::DateTime::from_timestamp(value.seconds, 0))
-            .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .map(|value| crate::time_display::format_rfc3339_secs_from_unix(value.seconds))
             .unwrap_or_default(),
         sender,
         message: bounded(entry.message, 10_240),

@@ -75,7 +75,7 @@ fn the_step_names_the_cloud_store_and_skips_a_refusal_already_allowed() {
         audit_target: "walk-docs",
         rows: &rows,
         left_out: 0,
-        range: &Range::Last(TimeDelta::days(7)),
+        range: &Range::Last(Duration::days(7)),
         selected: &selected,
     };
     let printed = text(&found, 1_795_442_980_000 + 60_000, usize::MAX, style());
@@ -107,7 +107,7 @@ fn nothing_refused_and_destinations_left_out_say_so() {
         audit_target: "walk-docs",
         rows: &[],
         left_out: 0,
-        range: &Range::Last(TimeDelta::days(7)),
+        range: &Range::Last(Duration::days(7)),
         selected: &selected,
     };
     let printed = text(&empty, 0, usize::MAX, style());

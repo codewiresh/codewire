@@ -501,18 +501,12 @@ impl HostMeshPeerBackend for HostDaemonMeshBackend {
                                 ReportStatus::Progress => proto::MeshReportStatus::Progress,
                                 ReportStatus::Failed => proto::MeshReportStatus::Failed,
                             };
-                            let created_at =
-                                chrono::DateTime::parse_from_rfc3339(&entry.created_at)
-                                    .ok()
-                                    .map(|dt| {
-                                        let utc = dt.with_timezone(&chrono::Utc);
-                                        buffa_types::Timestamp {
-                                            seconds: utc.timestamp(),
-                                            nanos: i32::try_from(utc.timestamp_subsec_nanos())
-                                                .unwrap_or(0),
-                                            ..Default::default()
-                                        }
-                                    });
+                            let created_at = crate::time_util::parse_rfc3339_utc(&entry.created_at)
+                                .map(|utc| buffa_types::Timestamp {
+                                    seconds: utc.unix_timestamp(),
+                                    nanos: i32::try_from(utc.nanosecond()).unwrap_or(0),
+                                    ..Default::default()
+                                });
                             proto::MeshInboxEntry {
                                 message_id: entry.id,
                                 action: "report".to_owned(),

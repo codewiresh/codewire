@@ -671,8 +671,8 @@ fn private(mut response: Response) -> Response {
 pub(super) fn display_time(value: Option<&str>) -> String {
     value
         .filter(|time| account_sessions::valid_time(time))
-        .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
-        .map(|time| crate::time_display::calendar_datetime(time.timestamp()))
+        .and_then(crate::time_display::parse_rfc3339_utc)
+        .map(|time| crate::time_display::calendar_datetime(time.unix_timestamp()))
         .unwrap_or_else(|| "Unavailable".into())
 }
 

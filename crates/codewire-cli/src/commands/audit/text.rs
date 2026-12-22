@@ -3,8 +3,8 @@
 //! day, each line its local time, its kind and its words, wrapped under the
 //! words after a `·` where it can, else at a word.
 
-use chrono::{DateTime, Local, NaiveDate, TimeZone as _};
 use codewire_audit_text::Line;
+use time::{Date, OffsetDateTime};
 
 use crate::output::{Role, Style};
 
@@ -17,40 +17,40 @@ const MIN_WORDS: usize = 24;
 
 /// One event to print: when it began, and its words.
 pub(super) struct Printed<'a> {
-    pub(super) first: DateTime<Local>,
+    pub(super) first: OffsetDateTime,
     pub(super) line: &'a Line,
 }
 
 /// `Today`, `Yesterday`, or the weekday and date.
-fn day_heading(day: NaiveDate, today: NaiveDate) -> String {
+fn day_heading(day: Date, today: Date) -> String {
+    const HEADING_FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[weekday] [day padding:none] [month repr:long]");
     if day == today {
         "Today".to_owned()
-    } else if today.pred_opt() == Some(day) {
+    } else if today.previous_day() == Some(day) {
         "Yesterday".to_owned()
     } else {
-        day.format("%A %-d %B").to_string()
+        day.format(HEADING_FMT).unwrap_or_default()
     }
 }
 
 /// The events, newest first, under their day headings, for a terminal
 /// `columns` wide.
-pub(super) fn events(
-    printed: &[Printed<'_>],
-    today: NaiveDate,
-    columns: usize,
-    style: Style,
-) -> String {
+pub(super) fn events(printed: &[Printed<'_>], today: Date, columns: usize, style: Style) -> String {
+    const TIME_FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[hour]:[minute]");
     let local_time = |seconds: i64| {
-        Local
-            .timestamp_opt(seconds, 0)
-            .single()
-            .map_or_else(String::new, |time| time.format("%H:%M").to_string())
+        OffsetDateTime::from_unix_timestamp(seconds)
+            .ok()
+            .map(crate::time_util::to_local)
+            .and_then(|time| time.format(TIME_FMT).ok())
+            .unwrap_or_default()
     };
     let width = columns.saturating_sub(WORDS_COLUMN).max(MIN_WORDS);
     let mut output = String::new();
     let mut day = None;
     for event in printed {
-        let this_day = event.first.date_naive();
+        let this_day = event.first.date();
         if day != Some(this_day) {
             if day.is_some() {
                 output.push('\n');
@@ -64,7 +64,7 @@ pub(super) fn events(
             if index == 0 {
                 output.push_str(&format!(
                     "  {}  {:<KIND_WIDTH$}  {text}\n",
-                    style.paint(Role::Dim, &event.first.format("%H:%M").to_string()),
+                    style.paint(Role::Dim, &event.first.format(TIME_FMT).unwrap_or_default()),
                     event.line.kind,
                 ));
             } else {
@@ -158,8 +158,8 @@ pub(super) fn wrap(parts: &[String], width: usize) -> Vec<String> {
 pub(crate) fn range_words(range: &super::Range) -> String {
     match range {
         super::Range::Last(duration) => {
-            let hours = duration.num_hours();
-            let minutes = duration.num_minutes();
+            let hours = duration.whole_hours();
+            let minutes = duration.whole_minutes();
             if hours >= 24 && hours % 24 == 0 {
                 match hours / 24 {
                     1 => "the last day".to_owned(),
@@ -175,9 +175,13 @@ pub(crate) fn range_words(range: &super::Range) -> String {
             }
         }
         super::Range::Since(time) => {
+            const SINCE_FMT: &[time::format_description::FormatItem<'_>] =
+                time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]");
             format!(
                 "since {}",
-                time.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+                crate::time_util::to_local(*time)
+                    .format(SINCE_FMT)
+                    .unwrap_or_default()
             )
         }
     }

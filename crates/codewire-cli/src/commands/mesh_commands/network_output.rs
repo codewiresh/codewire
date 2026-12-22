@@ -225,7 +225,7 @@ pub(crate) fn format_nodes(
     context: &MeshContext,
     network: Option<&str>,
     nodes: &[Node],
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
 ) -> String {
     let title = network
         .map(terminal_text)
@@ -600,9 +600,7 @@ mod tests {
     fn nodes_separate_enrollment_report_and_connectivity() {
         let cloud = mesh(Some(MeshKind::Cloud), "https://mesh.codewire.sh");
         let context = MeshContext::new(&cloud, Some("org-demo"));
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-01T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = crate::time_util::parse_rfc3339_utc("2026-11-01T12:00:00Z").unwrap();
         let nodes = [
             Node {
                 network_id: "work".into(),

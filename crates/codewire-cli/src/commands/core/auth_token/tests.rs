@@ -39,7 +39,7 @@ fn home(server: &MockServer, signed_in: bool, extra: &[(&str, &str)]) -> Home {
             "codewire-cli",
             SAVED_ACCESS,
             "synthetic-saved-refresh-5688",
-            u64::try_from(chrono::Utc::now().timestamp()).unwrap() + 3600,
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap() + 3600,
             "openid codewire.api",
         )
         .unwrap();

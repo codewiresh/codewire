@@ -440,7 +440,7 @@ async fn create_options_avoids_fan_out_while_draft_restore_and_create_validate_s
     );
 
     // 2. create-draft restores the single selected project's environment cleanly.
-    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let now = crate::time_display::now_unix_millis();
     let draft_json = serde_json::json!({
         "version": 1,
         "actor": ACTOR,

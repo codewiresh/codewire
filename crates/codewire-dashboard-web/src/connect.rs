@@ -98,9 +98,11 @@ pub(crate) async fn organizations(
 
 /// "Nov 13, 2026" for the account page (#4519); empty when unknown.
 fn joined_date(seconds: Option<i64>) -> String {
+    const FMT: &[time::format_description::FormatItem<'_>] =
+        time::macros::format_description!("[month repr:short] [day padding:none], [year]");
     seconds
-        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-        .map(|at| at.format("%b %-d, %Y").to_string())
+        .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
+        .and_then(|at| at.format(FMT).ok())
         .unwrap_or_default()
 }
 

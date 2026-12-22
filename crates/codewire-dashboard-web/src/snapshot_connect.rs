@@ -215,8 +215,7 @@ pub(crate) fn snapshot_row(snapshot: Snapshot) -> SnapshotRow {
         .map(past_time)
         .unwrap_or_else(|| "—".to_owned());
     let created_iso = created_seconds
-        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
-        .map(|dt| dt.to_rfc3339())
+        .map(crate::time_display::format_rfc3339_secs_from_unix)
         .unwrap_or_default();
     let has_been_used = matches!(
         (created_seconds, last_used_seconds),
