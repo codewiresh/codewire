@@ -58,6 +58,8 @@ pub(crate) struct EnvironmentCreateOptions {
     pub(crate) cloud_activation_pending: bool,
     /// Active plan resource limits for the organization, when metered.
     pub(crate) plan_limits: Option<crate::billing_connect::PlanResourceLimits>,
+    /// Whether the organization's plan or rate card allows Reserved CPU.
+    pub(crate) reserved_cpu_allowed: bool,
     /// Cached gVisor compute discount percentage (`0..=100`).
     pub(crate) gvisor_discount_percent: Option<u32>,
     /// Raw billing overview from the single `GetBillingOverview` call so
@@ -564,16 +566,22 @@ pub(crate) async fn create_options(
         })
         .collect::<Result<Vec<_>, ConnectError>>()?;
 
-    let (credit_refusal, cloud_activation_pending, plan_limits, billing_overview) =
-        match billing_context {
-            Some(ctx) => (
-                ctx.credit.create_refusal(),
-                ctx.credit.cloud_activation_pending,
-                ctx.plan_limits,
-                Some(ctx.overview),
-            ),
-            None => (None, false, None, None),
-        };
+    let (
+        credit_refusal,
+        cloud_activation_pending,
+        plan_limits,
+        billing_overview,
+        reserved_cpu_allowed,
+    ) = match billing_context {
+        Some(ctx) => (
+            ctx.credit.create_refusal(),
+            ctx.credit.cloud_activation_pending,
+            ctx.plan_limits,
+            Some(ctx.overview),
+            ctx.reserved_cpu_allowed,
+        ),
+        None => (None, false, None, None, true),
+    };
     Ok(EnvironmentCreateOptions {
         presets,
         snapshots,
@@ -597,6 +605,7 @@ pub(crate) async fn create_options(
         credit_refusal,
         cloud_activation_pending,
         plan_limits,
+        reserved_cpu_allowed,
         gvisor_discount_percent: Some(gvisor_discount_percent),
         billing_overview,
     })

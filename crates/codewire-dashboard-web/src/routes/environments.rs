@@ -465,6 +465,7 @@ impl EnvironmentSubmission {
             account_locked: false,
             plan_gate: None,
             plan_limits: None,
+            reserved_cpu_allowed: true,
             gvisor_discount_percent: None,
         }
     }
@@ -2762,6 +2763,7 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         account_locked: false,
         plan_gate: None,
         plan_limits: None,
+        reserved_cpu_allowed: true,
         gvisor_discount_percent: None,
     }
 }
@@ -2804,6 +2806,10 @@ pub(super) fn hydrate_options(
     form.credit_refusal = options.credit_refusal;
     form.account_locked |= options.cloud_activation_pending;
     form.plan_limits = options.plan_limits;
+    form.reserved_cpu_allowed = options.reserved_cpu_allowed;
+    if !form.reserved_cpu_allowed {
+        form.dedicated_cpu = false;
+    }
     form.gvisor_discount_percent = options.gvisor_discount_percent;
     let mut sources = options.sources;
     let fresh_selection = form.sources.selection.is_none() && form.draft_restore_allowed;
@@ -2904,6 +2910,9 @@ fn create_error_message(error: &ConnectError) -> Cow<'static, str> {
             RefusalReason::CreditExhausted => Cow::Borrowed(page_error("credit")),
             RefusalReason::OrgNotActivated => Cow::Borrowed(page_error("activation-pending")),
             RefusalReason::PlanRequired => Cow::Borrowed(page_error("plan-required")),
+            RefusalReason::ReservedCpuPlanRequired => {
+                Cow::Borrowed(page_error("reserved-cpu-plan-required"))
+            }
             RefusalReason::PlanVmSizeExceeded => match safe_server_sentence(error) {
                 Some(message) => Cow::Owned(message),
                 None => Cow::Borrowed(page_error("plan-vm-size")),
@@ -3057,6 +3066,7 @@ pub(super) fn mutation_error(error: &ConnectError) -> &'static str {
             RefusalReason::CreditExhausted => "credit",
             RefusalReason::OrgNotActivated => "activation-pending",
             RefusalReason::PlanRequired => "plan-required",
+            RefusalReason::ReservedCpuPlanRequired => "reserved-cpu-plan-required",
             RefusalReason::PlanVmSizeExceeded => "plan-vm-size",
             RefusalReason::PlanSandboxLimitReached => "plan-sandbox-limit",
             RefusalReason::QuotaExceeded | RefusalReason::ResourceLimitExceeded => "quota",
@@ -3210,6 +3220,7 @@ pub(super) fn page_error(value: &str) -> &'static str {
         "plan-required" => {
             "This organization does not have an active plan. Choose a plan on Billing, or create a free local Sandbox with cw create --local."
         }
+        "reserved-cpu-plan-required" => "Reserved CPU requires a Pro, Max, or Ultra plan.",
         "plan-vm-size" => {
             "This Sandbox size exceeds your current plan's limits. Choose a smaller size or upgrade your plan on Billing."
         }
@@ -3419,6 +3430,7 @@ mod tests {
                     credit_refusal: None,
                     cloud_activation_pending: false,
                     plan_limits: None,
+                    reserved_cpu_allowed: true,
                     gvisor_discount_percent: None,
                     billing_overview: None,
                 },
@@ -5632,6 +5644,7 @@ mod tests {
             credit_refusal: None,
             cloud_activation_pending: false,
             plan_limits: None,
+            reserved_cpu_allowed: true,
             gvisor_discount_percent: None,
             billing_overview: None,
             sources: crate::view::EnvironmentSourceFieldsView {
@@ -5692,6 +5705,7 @@ mod tests {
             credit_refusal: None,
             cloud_activation_pending: false,
             plan_limits: None,
+            reserved_cpu_allowed: true,
             gvisor_discount_percent: None,
             billing_overview: None,
             sources: crate::view::EnvironmentSourceFieldsView {
@@ -5780,6 +5794,7 @@ mod tests {
             credit_refusal: None,
             cloud_activation_pending: false,
             plan_limits: None,
+            reserved_cpu_allowed: true,
             gvisor_discount_percent: None,
             billing_overview: None,
             sources: crate::view::EnvironmentSourceFieldsView {
@@ -6025,6 +6040,7 @@ mod tests {
             credit_refusal: None,
             cloud_activation_pending: false,
             plan_limits: None,
+            reserved_cpu_allowed: true,
             gvisor_discount_percent: None,
             billing_overview: None,
             snapshots: vec![],
@@ -7286,6 +7302,7 @@ mod tests {
                     max_memory_gib: 16,
                     max_disk_gib: 120,
                 }),
+                reserved_cpu_allowed: false,
                 gvisor_discount_percent: Some(50),
                 billing_overview: None,
             },
@@ -7310,6 +7327,24 @@ mod tests {
                 .contains("<option value=\"200\" disabled>200 GiB (Requires upgrade)</option>")
         );
         assert!(payg_html.contains("gVisor (50% off compute)"));
+        assert!(
+            payg_html
+                .contains(r#"name="dedicated_cpu" value="1" disabled data-plan-disallowed="true""#)
+        );
+        assert!(payg_html.contains("data-reserved-cpu-plan-help"));
+        assert!(payg_html.contains("Available on Pro, Max, and Ultra plans."));
+        assert!(payg_html.contains(&format!(r#"href="{}""#, organization.billing_url)));
+
+        let mut member_org = test_organization();
+        member_org.can_admin = false;
+        let member_payg_html = EnvironmentCreateFormTemplate {
+            organization: &member_org,
+            form: &payg_form,
+        }
+        .render()
+        .unwrap();
+        assert!(member_payg_html.contains("Available on Pro, Max, and Ultra plans."));
+        assert!(!member_payg_html.contains("Upgrade on Billing"));
 
         // Higher plans expose extended vCPU/RAM tiers up to their cap, and 0% discount shows plain gVisor.
         let mut max_form = default_create_form("csrf-max".into(), true);
@@ -7335,6 +7370,7 @@ mod tests {
                     max_memory_gib: 32,
                     max_disk_gib: 200,
                 }),
+                reserved_cpu_allowed: true,
                 gvisor_discount_percent: Some(0),
                 billing_overview: None,
             },
@@ -7351,6 +7387,9 @@ mod tests {
         assert!(!max_html.contains("(Requires upgrade)"));
         assert!(max_html.contains("<option value=\"gvisor\">gVisor</option>"));
         assert!(!max_html.contains("off compute"));
+        assert!(max_html.contains(r#"name="dedicated_cpu" value="1">"#));
+        assert!(!max_html.contains("data-plan-disallowed"));
+        assert!(!max_html.contains("data-reserved-cpu-plan-help"));
     }
 
     #[test]

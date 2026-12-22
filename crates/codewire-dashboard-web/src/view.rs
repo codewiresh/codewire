@@ -2921,6 +2921,8 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) plan_gate: Option<PlanGateView>,
     /// Active plan resource limits for the organization, when metered.
     pub(crate) plan_limits: Option<crate::billing_connect::PlanResourceLimits>,
+    /// Whether the organization's plan or rate card allows Reserved CPU.
+    pub(crate) reserved_cpu_allowed: bool,
     /// Cached gVisor compute discount percentage (`0..=100`), defaulting to
     /// `50%` when unset.
     pub(crate) gvisor_discount_percent: Option<u32>,

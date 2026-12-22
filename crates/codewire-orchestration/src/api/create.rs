@@ -563,6 +563,7 @@ fn validate_dedicated_cpu(
     dedicated_cpu: bool,
     has_placement_host: bool,
     isolation_tier: &str,
+    reserved_cpu_plan_allowed: bool,
 ) -> AppResult<()> {
     if !dedicated_cpu {
         return Ok(());
@@ -579,6 +580,14 @@ fn validate_dedicated_cpu(
             StatusCode::BAD_REQUEST,
             "invalid_dedicated_cpu",
             "reserved CPU is only configurable with standard isolation",
+        ));
+    }
+    if !reserved_cpu_plan_allowed {
+        return Err(coded(
+            StatusCode::PRECONDITION_FAILED,
+            codewire_server_core::connect_error::RefusalReason::ReservedCpuPlanRequired
+                .as_coded_str(),
+            "Reserved CPU requires a Pro, Max, or Ultra plan",
         ));
     }
     Ok(())
@@ -2033,6 +2042,7 @@ pub(crate) async fn create_environment_core(
         body.dedicated_cpu,
         body.placement_host.is_some(),
         isolation_tier,
+        org_admission.dedicated_cpu_allowed,
     )?;
     if let Some(ref scope) = body.cache_scope {
         codewire_project::validate_opt_in_cache_scope(scope).map_err(|error| {
@@ -5395,14 +5405,101 @@ credentials: {profile: user/work}
     }
 
     #[test]
-    fn dedicated_cpu_refused_outside_standard_cloud_vms() {
-        assert!(validate_dedicated_cpu(false, false, "standard").is_ok());
-        assert!(validate_dedicated_cpu(false, false, "gvisor").is_ok());
-        assert!(validate_dedicated_cpu(false, false, "confidential").is_ok());
-        assert!(validate_dedicated_cpu(false, true, "standard").is_ok());
-        assert!(validate_dedicated_cpu(true, false, "standard").is_ok());
-        assert!(validate_dedicated_cpu(true, true, "standard").is_err());
-        assert!(validate_dedicated_cpu(true, false, "gvisor").is_err());
-        assert!(validate_dedicated_cpu(true, false, "confidential").is_err());
+    fn dedicated_cpu_refused_outside_standard_cloud_vms_and_paid_plans() {
+        assert!(validate_dedicated_cpu(false, false, "standard", false).is_ok());
+        assert!(validate_dedicated_cpu(false, false, "gvisor", false).is_ok());
+        assert!(validate_dedicated_cpu(false, false, "confidential", false).is_ok());
+        assert!(validate_dedicated_cpu(false, true, "standard", false).is_ok());
+        assert!(validate_dedicated_cpu(true, false, "standard", true).is_ok());
+        assert!(validate_dedicated_cpu(true, true, "standard", true).is_err());
+        assert!(validate_dedicated_cpu(true, false, "gvisor", true).is_err());
+        assert!(validate_dedicated_cpu(true, false, "confidential", true).is_err());
+
+        let err = validate_dedicated_cpu(true, false, "standard", false)
+            .expect_err("PAYG and non-paid plans must be refused dedicated_cpu");
+        match err {
+            AppError::Coded {
+                status,
+                code,
+                detail,
+            } => {
+                assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+                assert_eq!(
+                    code,
+                    codewire_server_core::connect_error::RefusalReason::ReservedCpuPlanRequired
+                        .as_coded_str()
+                );
+                assert!(detail.contains("Pro, Max, or Ultra"));
+            }
+            other => panic!("expected Coded error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dedicated_cpu_plan_eligibility_gates_payg_and_allows_paid_or_unlimited() {
+        use rate_limits::{DedicatedCpuPlanFacts, dedicated_cpu_allowed_for_plan};
+
+        let base = DedicatedCpuPlanFacts {
+            sub_plan: None,
+            sub_status: None,
+            billing_plan: "none",
+            billing_status: "none",
+            billing_exempt: false,
+            rate_card: "standard",
+        };
+
+        assert!(!dedicated_cpu_allowed_for_plan(base));
+        assert!(!dedicated_cpu_allowed_for_plan(DedicatedCpuPlanFacts {
+            sub_plan: Some("payg"),
+            sub_status: Some("active"),
+            ..base
+        }));
+        assert!(!dedicated_cpu_allowed_for_plan(DedicatedCpuPlanFacts {
+            billing_plan: "payg",
+            billing_status: "active",
+            ..base
+        }));
+        assert!(!dedicated_cpu_allowed_for_plan(DedicatedCpuPlanFacts {
+            sub_plan: Some("pro"),
+            sub_status: Some("canceled"),
+            ..base
+        }));
+        assert!(!dedicated_cpu_allowed_for_plan(DedicatedCpuPlanFacts {
+            sub_plan: Some("payg"),
+            sub_status: Some("active"),
+            billing_plan: "pro",
+            billing_status: "active",
+            ..base
+        }));
+
+        for plan in ["pro", "max", "ultra"] {
+            for status in ["active", "trialing", "past_due"] {
+                assert!(
+                    dedicated_cpu_allowed_for_plan(DedicatedCpuPlanFacts {
+                        sub_plan: Some(plan),
+                        sub_status: Some(status),
+                        ..base
+                    }),
+                    "{plan}/{status} subscription must allow dedicated_cpu"
+                );
+                assert!(
+                    dedicated_cpu_allowed_for_plan(DedicatedCpuPlanFacts {
+                        billing_plan: plan,
+                        billing_status: status,
+                        ..base
+                    }),
+                    "{plan}/{status} billing_plan must allow dedicated_cpu"
+                );
+            }
+        }
+
+        assert!(dedicated_cpu_allowed_for_plan(DedicatedCpuPlanFacts {
+            rate_card: "unlimited",
+            ..base
+        }));
+        assert!(dedicated_cpu_allowed_for_plan(DedicatedCpuPlanFacts {
+            billing_exempt: true,
+            ..base
+        }));
     }
 }

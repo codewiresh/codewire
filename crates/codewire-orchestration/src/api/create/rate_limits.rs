@@ -232,7 +232,34 @@ struct CreateOrgAdmissionRow {
 pub(super) struct CreateOrgAdmissionContext {
     pub(super) org_active: bool,
     pub(super) rate_limits: SandboxRatePolicy,
+    pub(super) dedicated_cpu_allowed: bool,
     pub(super) quota_row: crate::quota::OrgQuotaRow,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DedicatedCpuPlanFacts<'a> {
+    pub(super) sub_plan: Option<&'a str>,
+    pub(super) sub_status: Option<&'a str>,
+    pub(super) billing_plan: &'a str,
+    pub(super) billing_status: &'a str,
+    pub(super) billing_exempt: bool,
+    pub(super) rate_card: &'a str,
+}
+
+/// Whether an organization's active plan or rate card allows Reserved CPU
+/// (`dedicated_cpu = true`). Paid subscription plans (`pro`, `max`, `ultra`)
+/// and unmetered organizations (`rate_card = 'unlimited'` or `billing_exempt`)
+/// are eligible; Pay as You Go and inactive/missing plans are not.
+pub(super) fn dedicated_cpu_allowed_for_plan(facts: DedicatedCpuPlanFacts<'_>) -> bool {
+    if facts.rate_card.trim() == crate::quota::UNLIMITED_RATE_CARD || facts.billing_exempt {
+        return true;
+    }
+    let (active_plan, active_status) = match (facts.sub_plan, facts.sub_status) {
+        (Some(plan), Some(status)) => (plan.trim(), status.trim()),
+        _ => (facts.billing_plan.trim(), facts.billing_status.trim()),
+    };
+    matches!(active_plan, "pro" | "max" | "ultra")
+        && matches!(active_status, "active" | "trialing" | "past_due")
 }
 
 /// Loads live organization membership, plan rate-limit policy, and quota rows
@@ -318,9 +345,18 @@ pub(super) async fn load_create_org_admission_context(
     } else {
         SandboxRatePolicy::FREE
     };
+    let dedicated_cpu_allowed = dedicated_cpu_allowed_for_plan(DedicatedCpuPlanFacts {
+        sub_plan: row.sub_plan.as_deref(),
+        sub_status: row.sub_status.as_deref(),
+        billing_plan: &row.billing_plan,
+        billing_status: &row.billing_status,
+        billing_exempt: row.billing_exempt,
+        rate_card: &row.rate_card,
+    });
     Ok(CreateOrgAdmissionContext {
         org_active: row.org_active,
         rate_limits,
+        dedicated_cpu_allowed,
         quota_row: crate::quota::OrgQuotaRow {
             rate_card: row.rate_card,
             max_concurrent_environments: row.max_concurrent_environments,

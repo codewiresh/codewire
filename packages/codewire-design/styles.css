@@ -1616,6 +1616,10 @@ fieldset.cw-field > legend {
 
 .cw-choice > :is(.cw-checkbox, .cw-radio) { margin-top: var(--space-0-5); }
 .cw-choice > :not(.cw-checkbox, .cw-radio) { grid-column: 2; }
+.cw-choice:has(> :is(.cw-checkbox, .cw-radio):disabled) {
+  color: var(--fg-tertiary);
+  cursor: not-allowed;
+}
 
 /* A checkbox or radio presented as a selectable chip; the input stays
    focusable and announced, the chip shows its state. Checkbox chips choose

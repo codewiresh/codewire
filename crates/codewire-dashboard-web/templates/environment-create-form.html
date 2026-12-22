@@ -175,10 +175,11 @@
         </div>
         <div class="cw-field" data-create-reserved-cpu data-cpu-rate="0.010" data-reserved-cpu-rate="0.035" data-gvisor-cpu-rate="0.005" data-confidential-cpu-rate="0.055" data-memory-rate="0.005" data-disk-rate="0.0001">
           <label class="cw-choice">
-            <input class="cw-checkbox" type="checkbox" name="dedicated_cpu" value="1"{% if form.dedicated_cpu %} checked{% endif %}>
+            <input class="cw-checkbox" type="checkbox" name="dedicated_cpu" value="1"{% if form.dedicated_cpu && form.reserved_cpu_allowed %} checked{% endif %}{% if !form.reserved_cpu_allowed %} disabled data-plan-disallowed="true" aria-describedby="environment-reserved-cpu-plan-help"{% endif %}>
             <span>Reserved CPU (1:1 physical cores)</span>
             <span class="cw-muted" data-create-hourly-price></span>
           </label>
+          {% if !form.reserved_cpu_allowed %}<p class="cw-field-help" id="environment-reserved-cpu-plan-help" data-reserved-cpu-plan-help>Available on Pro, Max, and Ultra plans.{% if organization.can_admin %} <a href="{{ organization.billing_url }}">Upgrade on Billing</a>{% endif %}</p>{% endif %}
         </div>
         {% if let Some(plan_note) = form.plan_limits_note() %}<p class="cw-field-help" data-plan-limits-help>{{ plan_note }} <a href="{{ organization.billing_url }}">Manage plan</a></p>{% endif %}
         <p class="cw-field-help" data-snapshot-disk-help{% if form.selected_snapshot_min_disk_gib() == 0 %} hidden{% endif %}>Minimum {{ form.selected_snapshot_min_disk_gib() }} GiB required for the selected snapshot.</p>

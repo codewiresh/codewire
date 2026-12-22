@@ -122,6 +122,7 @@ pub(crate) struct CreateBillingContext {
     pub(crate) credit: CreditFacts,
     pub(crate) plan_limits: Option<PlanResourceLimits>,
     pub(crate) overview: GetBillingOverviewResponse,
+    pub(crate) reserved_cpu_allowed: bool,
 }
 
 /// The organization's credit and active plan limits, as Create Sandbox reads
@@ -142,11 +143,23 @@ pub(crate) async fn create_billing_context(
     let overview = overview.into_owned();
     let plan_limits = plan_limits_of(&overview);
     let credit = facts_of(&overview);
+    let reserved_cpu_allowed = reserved_cpu_allowed_of(&overview);
     Some(CreateBillingContext {
         credit,
         plan_limits,
         overview,
+        reserved_cpu_allowed,
     })
+}
+
+fn reserved_cpu_allowed_of(overview: &GetBillingOverviewResponse) -> bool {
+    if !overview.billing_enabled || overview.unmetered {
+        return true;
+    }
+    let key = overview.plan.trim().to_ascii_lowercase();
+    let status = overview.status.trim().to_ascii_lowercase();
+    matches!(key.as_str(), "pro" | "max" | "ultra")
+        && matches!(status.as_str(), "active" | "trialing" | "past_due")
 }
 
 fn plan_limits_of(overview: &GetBillingOverviewResponse) -> Option<PlanResourceLimits> {
@@ -2488,5 +2501,40 @@ mod tests {
 
         // (c) Saved card + 0 credit -> ready to create a cloud sandbox.
         assert!(sandbox_start_from_overview(&overview(true, 0)).has_card);
+    }
+
+    #[test]
+    fn reserved_cpu_allowed_gates_payg_and_allows_paid_or_unmetered_plans() {
+        let overview = |plan: &str, status: &str, unmetered: bool| GetBillingOverviewResponse {
+            billing_enabled: true,
+            unmetered,
+            plan: plan.to_owned(),
+            status: status.to_owned(),
+            ..Default::default()
+        };
+
+        assert!(!reserved_cpu_allowed_of(&overview("payg", "active", false)));
+        assert!(!reserved_cpu_allowed_of(&overview("none", "none", false)));
+        assert!(!reserved_cpu_allowed_of(&overview("", "", false)));
+        assert!(!reserved_cpu_allowed_of(&overview(
+            "pro", "canceled", false
+        )));
+
+        for plan in ["pro", "max", "ultra"] {
+            for status in ["active", "trialing", "past_due"] {
+                assert!(
+                    reserved_cpu_allowed_of(&overview(plan, status, false)),
+                    "{plan}/{status} should allow Reserved CPU"
+                );
+            }
+        }
+
+        assert!(reserved_cpu_allowed_of(&overview("none", "none", true)));
+        assert!(reserved_cpu_allowed_of(&GetBillingOverviewResponse {
+            billing_enabled: false,
+            plan: "payg".to_owned(),
+            status: "active".to_owned(),
+            ..Default::default()
+        }));
     }
 }

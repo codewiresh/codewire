@@ -408,7 +408,8 @@
       const reservedCpuBox = field("dedicated_cpu");
       if (reservedCpuBox instanceof HTMLInputElement) {
         const isHostPlacement = Boolean(field("placement")?.value?.startsWith("host:"));
-        const disallowReserved = isHostPlacement || (tier instanceof HTMLSelectElement && tier.value !== "standard");
+        const planDisallowed = reservedCpuBox.dataset.planDisallowed === "true";
+        const disallowReserved = planDisallowed || isHostPlacement || (tier instanceof HTMLSelectElement && tier.value !== "standard");
         reservedCpuBox.disabled = disallowReserved;
         if (disallowReserved) reservedCpuBox.checked = false;
       }
@@ -604,7 +605,9 @@
       }
       const reservedCpu = form.elements.namedItem("dedicated_cpu");
       if (reservedCpu instanceof HTMLInputElement) {
-        const disallowReserved = isHost
+        const planDisallowed = reservedCpu.dataset.planDisallowed === "true";
+        const disallowReserved = planDisallowed
+          || isHost
           || (isolationSelect instanceof HTMLSelectElement && isolationSelect.value !== "standard");
         reservedCpu.disabled = disallowReserved;
         if (disallowReserved) reservedCpu.checked = false;

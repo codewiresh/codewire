@@ -225,6 +225,7 @@ pub enum RefusalReason {
     PlanVmSizeExceeded,
     PlanSandboxLimitReached,
     PlanRequired,
+    ReservedCpuPlanRequired,
     QuotaExceeded,
     ResourceLimitExceeded,
     OrganizationSuspended,
@@ -250,6 +251,7 @@ impl RefusalReason {
         Self::PlanVmSizeExceeded,
         Self::PlanSandboxLimitReached,
         Self::PlanRequired,
+        Self::ReservedCpuPlanRequired,
         Self::QuotaExceeded,
         Self::ResourceLimitExceeded,
         Self::OrganizationSuspended,
@@ -275,6 +277,7 @@ impl RefusalReason {
             Self::PlanVmSizeExceeded => "plan_vm_size_exceeded",
             Self::PlanSandboxLimitReached => "plan_sandbox_limit_reached",
             Self::PlanRequired => "plan_required",
+            Self::ReservedCpuPlanRequired => "reserved_cpu_plan_required",
             Self::QuotaExceeded => "quota_exceeded",
             Self::ResourceLimitExceeded => "resource_limit_exceeded",
             Self::OrganizationSuspended => "organization_suspended",
@@ -301,6 +304,7 @@ impl RefusalReason {
             Self::PlanVmSizeExceeded => "PLAN_VM_SIZE_EXCEEDED",
             Self::PlanSandboxLimitReached => "PLAN_SANDBOX_LIMIT_REACHED",
             Self::PlanRequired => "PLAN_REQUIRED",
+            Self::ReservedCpuPlanRequired => "RESERVED_CPU_PLAN_REQUIRED",
             Self::QuotaExceeded => "QUOTA_EXCEEDED",
             Self::ResourceLimitExceeded => "RESOURCE_LIMIT_EXCEEDED",
             Self::OrganizationSuspended => "ORGANIZATION_SUSPENDED",
@@ -327,6 +331,7 @@ impl RefusalReason {
             "PLAN_VM_SIZE_EXCEEDED" => Some(Self::PlanVmSizeExceeded),
             "PLAN_SANDBOX_LIMIT_REACHED" => Some(Self::PlanSandboxLimitReached),
             "PLAN_REQUIRED" => Some(Self::PlanRequired),
+            "RESERVED_CPU_PLAN_REQUIRED" => Some(Self::ReservedCpuPlanRequired),
             "QUOTA_EXCEEDED" => Some(Self::QuotaExceeded),
             "RESOURCE_LIMIT_EXCEEDED" => Some(Self::ResourceLimitExceeded),
             "ORGANIZATION_SUSPENDED" => Some(Self::OrganizationSuspended),
@@ -360,9 +365,10 @@ impl RefusalReason {
             Self::QuotaExceeded | Self::ResourceLimitExceeded => {
                 Some(ConnectCode::ResourceExhausted)
             }
-            Self::CreditExhausted | Self::PlanRequired | Self::OrgNotActivated => {
-                Some(ConnectCode::FailedPrecondition)
-            }
+            Self::CreditExhausted
+            | Self::PlanRequired
+            | Self::ReservedCpuPlanRequired
+            | Self::OrgNotActivated => Some(ConnectCode::FailedPrecondition),
             Self::PlanVmSizeExceeded
             | Self::PlanSandboxLimitReached
             | Self::OrganizationSuspended
