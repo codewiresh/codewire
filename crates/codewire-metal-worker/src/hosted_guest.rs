@@ -869,7 +869,7 @@ pub struct HostedGuestVmmBackend {
     vms: Mutex<HashMapEntry>,
     /// Tracks each VM's short `<state_root>/r/<slot>` directory across
     /// `stop` -> `start` cycles so `destroy` always cleans it up with 0 leaks.
-    engine_roots: Mutex<HashMap<String, PathBuf>>,
+    engine_roots: Mutex<HashMap<String, (PathBuf, u32)>>,
     runtime_logs: Arc<RuntimeLogStore>,
     warm_pool: Option<WarmPoolState>,
     golden_snapshots: Option<GoldenSnapshotState>,
@@ -1875,7 +1875,7 @@ impl HostedGuestVmmBackend {
         self.engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(spec.vm_id.clone(), engine_root);
+            .insert(spec.vm_id.clone(), (engine_root, spec.uid_slot.uid));
         self.vms
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2455,24 +2455,29 @@ impl HostedGuestVmmBackend {
     /// Resolve whether `launch` is resuming a stopped VM that already has a
     /// persistent `engine_root` / `state.raw` (`stop_vm -> start_vm`).
     ///
-    /// Returns `(engine_root, allow_fresh_fast_paths)`: when an existing
-    /// `engine_root` is tracked for `vm_id` or `state.raw` already exists on
-    /// disk, warm-standby and golden-snapshot fast paths are disabled and the
-    /// exact existing `engine_root` is reused so persistent workspace data is
-    /// never overwritten or deleted.
-    fn resolve_cold_boot_target(&self, vm_id: &str, slot_index: u32) -> (PathBuf, bool) {
-        if let Some(existing) = self
+    /// Returns `(engine_root, owner_uid, owner_gid, allow_fresh_fast_paths)`:
+    /// when an existing `(engine_root, owner_uid)` is tracked for `vm_id` or
+    /// `state.raw` already exists on disk, warm-standby and golden-snapshot
+    /// fast paths are disabled and the exact existing `engine_root` + original
+    /// `owner_uid` are reused so `local-vmm`'s immutable `state.raw` UID
+    /// identity check succeeds and persistent workspace data is preserved.
+    fn resolve_cold_boot_target(
+        &self,
+        vm_id: &str,
+        uid_slot: &crate::uid_pool::UidSlot,
+    ) -> (PathBuf, u32, u32, bool) {
+        if let Some((existing_root, existing_uid)) = self
             .engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(vm_id)
             .cloned()
         {
-            return (existing, false);
+            return (existing_root, existing_uid, existing_uid, false);
         }
-        let slot_root = self.engine_root_for_slot(slot_index);
+        let slot_root = self.engine_root_for_slot(uid_slot.slot_index);
         let allow_fast_paths = !metal_hosted_state_disk_exists(&slot_root);
-        (slot_root, allow_fast_paths)
+        (slot_root, uid_slot.uid, uid_slot.gid, allow_fast_paths)
     }
 }
 
@@ -2538,8 +2543,8 @@ impl VmmBackend for HostedGuestVmmBackend {
                 .trim()
                 .to_owned();
 
-        let (cold_boot_engine_root, allow_fresh_fast_paths) =
-            self.resolve_cold_boot_target(&spec.vm_id, spec.uid_slot.slot_index);
+        let (cold_boot_engine_root, cold_boot_uid, cold_boot_gid, allow_fresh_fast_paths) =
+            self.resolve_cold_boot_target(&spec.vm_id, &spec.uid_slot);
 
         let cached_oci = match spec.image_ref.as_deref() {
             Some(raw_ref) if !raw_ref.trim().is_empty() => Some(
@@ -2637,7 +2642,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                         self.engine_roots
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .insert(spec.vm_id.clone(), engine_root);
+                            .insert(spec.vm_id.clone(), (engine_root, owner_uid));
                         self.vms
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -2713,8 +2718,8 @@ impl VmmBackend for HostedGuestVmmBackend {
         let engine_root = cold_boot_engine_root;
         self.prepare_engine_root(
             &engine_root,
-            spec.uid_slot.uid,
-            spec.uid_slot.gid,
+            cold_boot_uid,
+            cold_boot_gid,
             spec.resources.disk_gib,
         )?;
         let custom_image = match &cached_oci {
@@ -2722,8 +2727,8 @@ impl VmmBackend for HostedGuestVmmBackend {
                 let staged_dir = stage_cached_oci_image_into_engine_root(
                     &cached.cache_dir,
                     &engine_root,
-                    spec.uid_slot.uid,
-                    spec.uid_slot.gid,
+                    cold_boot_uid,
+                    cold_boot_gid,
                 )?;
                 Some(MetalCustomOciImage {
                     image_ref: cached.image_ref.clone(),
@@ -2753,7 +2758,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         .map_err(|err| WorkerError::Vmm(format!("encode hosted supervisor request: {err}")))?;
         req_line.push('\n');
 
-        let mut child = self.spawn_unprivileged_supervisor(spec.uid_slot.uid, spec.uid_slot.gid)?;
+        let mut child = self.spawn_unprivileged_supervisor(cold_boot_uid, cold_boot_gid)?;
         let mut stdin = child
             .stdin
             .take()
@@ -2818,7 +2823,7 @@ impl VmmBackend for HostedGuestVmmBackend {
 
         let (api_socket, vsock_socket, vsock_root) = match validate_supervisor_ready(
             &engine_root,
-            spec.uid_slot.uid,
+            cold_boot_uid,
             pid,
             &api_socket,
             &vsock_socket,
@@ -2840,7 +2845,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         self.engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(spec.vm_id.clone(), engine_root);
+            .insert(spec.vm_id.clone(), (engine_root, cold_boot_uid));
         let mut guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
         guard.insert(
             spec.vm_id.clone(),
@@ -2848,7 +2853,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 child,
                 vsock_root,
                 vsock_socket,
-                owner_uid: spec.uid_slot.uid,
+                owner_uid: cold_boot_uid,
                 live,
             },
         );
@@ -2953,7 +2958,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             active.live.finish_reader().await;
         }
         self.runtime_logs.remove(vm_id);
-        if let Some(engine_root) = tracked_root {
+        if let Some((engine_root, _owner_uid)) = tracked_root {
             let _ = fs::remove_dir_all(&engine_root);
         }
         Ok(())
@@ -3283,22 +3288,36 @@ mod tests {
         };
 
         // Fresh VM on empty slot allows warm/golden fast paths.
-        let (fresh_root, allow_fresh) = backend.resolve_cold_boot_target("vm-fresh", 0);
+        let fresh_slot = crate::uid_pool::UidSlot {
+            slot_index: 0,
+            uid: 200_000,
+            gid: 200_000,
+        };
+        let (fresh_root, fresh_uid, fresh_gid, allow_fresh) =
+            backend.resolve_cold_boot_target("vm-fresh", &fresh_slot);
         assert!(allow_fresh);
         assert_eq!(fresh_root, state_root.join("r/0"));
+        assert_eq!((fresh_uid, fresh_gid), (200_000, 200_000));
 
         // Stopped VM with tracked warm-pool engine_root (`r/w7`) disables fast
-        // paths and reuses its exact existing engine_root.
+        // paths and reuses its exact existing engine_root AND original standby
+        // owner_uid so `state.raw`'s FileIdentity UID never changes.
         let warm_root = state_root.join("r/w7");
         backend
             .engine_roots
             .lock()
             .unwrap()
-            .insert("vm-stopped-warm".to_owned(), warm_root.clone());
-        let (resumed_root, allow_warm_resume) =
-            backend.resolve_cold_boot_target("vm-stopped-warm", 3);
+            .insert("vm-stopped-warm".to_owned(), (warm_root.clone(), 210_007));
+        let resume_slot = crate::uid_pool::UidSlot {
+            slot_index: 3,
+            uid: 200_003,
+            gid: 200_003,
+        };
+        let (resumed_root, resumed_uid, resumed_gid, allow_warm_resume) =
+            backend.resolve_cold_boot_target("vm-stopped-warm", &resume_slot);
         assert!(!allow_warm_resume);
         assert_eq!(resumed_root, warm_root);
+        assert_eq!((resumed_uid, resumed_gid), (210_007, 210_007));
 
         // Slot with an existing persisted `state.raw` disables fast paths and
         // `try_restore_golden_snapshot` refuses to overwrite or delete it.
@@ -3309,8 +3328,13 @@ mod tests {
         let sentinel = b"persisted-tenant-state";
         fs::write(&state_disk, sentinel).unwrap();
 
-        let (slot_resumed_root, allow_slot_resume) =
-            backend.resolve_cold_boot_target("vm-stopped-slot", 2);
+        let slot2 = crate::uid_pool::UidSlot {
+            slot_index: 2,
+            uid: 200_002,
+            gid: 200_002,
+        };
+        let (slot_resumed_root, _, _, allow_slot_resume) =
+            backend.resolve_cold_boot_target("vm-stopped-slot", &slot2);
         assert!(!allow_slot_resume);
         assert_eq!(slot_resumed_root, slot_root);
 

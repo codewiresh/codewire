@@ -313,12 +313,22 @@ impl MetalVmManager {
 
     /// Configure the per-VM UID/GID reuse cooldown (replaces the default
     /// zero-cooldown test pool before any VMs are created).
+    ///
+    /// When a non-zero cooldown is enabled, size the UID pool to at least
+    /// `4_096` slots (capped at `10_000`, staying strictly disjoint from
+    /// `WARM_POOL_UID_OFFSET = 10_000`) so rapid create/destroy bursts do not
+    /// exhaust UIDs during the 60s security cooldown while `config.max_vms`
+    /// still enforces the concurrent VM limit (#8109).
     pub fn with_uid_reuse_cooldown(
         mut self,
         cooldown: std::time::Duration,
     ) -> Result<Self, WorkerError> {
-        self.uid_pool =
-            UidPool::new_with_cooldown(self.config.uid_base, self.config.max_vms, cooldown)?;
+        let pool_capacity = if cooldown.is_zero() {
+            self.config.max_vms
+        } else {
+            self.config.max_vms.clamp(4_096, 10_000)
+        };
+        self.uid_pool = UidPool::new_with_cooldown(self.config.uid_base, pool_capacity, cooldown)?;
         Ok(self)
     }
 
