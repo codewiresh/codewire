@@ -178,6 +178,8 @@ const DOCKER_ROOT_BINARY_PATH: &str = "/usr/local/bin/dockerd";
 /// so no platform socket or mount may ever be put here.
 const CONTAINER_DOCKER_RUNTIME_PATH: &str = "/run/codewire-docker";
 const CONTAINER_DOCKER_SOCKET_PATH: &str = "/run/codewire-docker/docker.sock";
+const CONTAINER_DOCKER_ENABLED_PATH: &str = "/run/codewire-docker/.enabled";
+const DOCKER_ENABLED_PATH: &str = "/run/codewire/docker/.enabled";
 const CONTAINER_DEFAULT_DOCKER_SOCKET_PATH: &str = "/run/docker.sock";
 const DOCKERD_PATH: &str = "/generation/merged/usr/local/bin/dockerd";
 const DOCKER_START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -567,8 +569,8 @@ pub fn run_init() -> Result<()> {
         return Err(error);
     }
     checkpoint::set_network_rekey_target(network.pid()?)?;
-    let docker = if docker_active {
-        Some(spawn_docker_daemon(&plan.identity)?)
+    let mut docker = if docker_active {
+        Some(start_docker_daemon()?)
     } else {
         None
     };
@@ -603,6 +605,9 @@ pub fn run_init() -> Result<()> {
         hosted::wait_until_ready(&plan.identity, &mut workspace)?;
     } else if systemd_init::active() {
         systemd_init::wait_for_local_user_manager(plan.identity.uid, &mut workspace)?;
+    }
+    if let Some(docker) = docker.as_mut() {
+        wait_for_docker_ready(docker, plan.identity.gid)?;
     }
     record_boot_stage("daemon-started")?;
     let daemon = daemon.0.take().expect("daemon start child is present");
@@ -915,8 +920,8 @@ fn finish_confidential_hosted_boot(
         return Err(error);
     }
     record_boot_stage("persistent-layout-ready")?;
-    let docker = if docker_active {
-        Some(spawn_docker_daemon(&plan.identity)?)
+    let mut docker = if docker_active {
+        Some(start_docker_daemon()?)
     } else {
         None
     };
@@ -931,6 +936,9 @@ fn finish_confidential_hosted_boot(
     record_boot_stage("workspace-running")?;
     let network = network.into_child()?;
     hosted::wait_until_ready(&plan.identity, &mut workspace)?;
+    if let Some(docker) = docker.as_mut() {
+        wait_for_docker_ready(docker, plan.identity.gid)?;
+    }
     record_boot_stage("daemon-started")?;
     let daemon = daemon.0.take().expect("daemon start child is present");
     supervise_guest(daemon, workspace, network, docker, poweroff, None)
@@ -1917,6 +1925,29 @@ pub fn run_docker_fixture(arguments: Vec<OsString>) -> Result<()> {
 
 fn prepare_container_docker_socket(identity: &WorkspaceIdentity) -> Result<()> {
     let source = Path::new(CONTAINER_DOCKER_SOCKET_PATH);
+    let enabled = fs::symlink_metadata(CONTAINER_DOCKER_ENABLED_PATH)
+        .is_ok_and(|meta| meta.is_file() && meta.uid() == 0);
+    if enabled {
+        if let Ok(metadata) = fs::symlink_metadata(source) {
+            ensure!(
+                metadata.file_type().is_socket() && metadata.uid() == 0,
+                "guest-local Docker socket metadata is invalid"
+            );
+        }
+        std::os::unix::fs::symlink(
+            CONTAINER_DOCKER_SOCKET_PATH,
+            CONTAINER_DEFAULT_DOCKER_SOCKET_PATH,
+        )
+        .context("publish standard guest-local Docker socket")?;
+        ensure!(
+            fs::read_link(CONTAINER_DEFAULT_DOCKER_SOCKET_PATH)
+                .ok()
+                .as_deref()
+                == Some(source),
+            "standard guest-local Docker socket target changed"
+        );
+        return Ok(());
+    }
     match fs::symlink_metadata(source) {
         Ok(metadata) => {
             ensure!(
@@ -5403,7 +5434,7 @@ fn spawn_daemon() -> Result<std::process::Child> {
         .context("spawn environment-free guest daemon")
 }
 
-fn spawn_docker_daemon(identity: &WorkspaceIdentity) -> Result<std::process::Child> {
+fn start_docker_daemon() -> Result<std::process::Child> {
     let metadata = fs::symlink_metadata(DOCKERD_PATH).context("inspect sealed dockerd binary")?;
     ensure!(
         metadata.file_type().is_file()
@@ -5498,9 +5529,15 @@ fn spawn_docker_daemon(identity: &WorkspaceIdentity) -> Result<std::process::Chi
             Ok(())
         });
     }
-    let mut child = command.spawn().context("start guest-local Docker daemon")?;
+    write_durable(Path::new(DOCKER_ENABLED_PATH), b"", 0o444)
+        .context("publish guest-local Docker enabled marker")?;
+    let child = command.spawn().context("start guest-local Docker daemon")?;
     drop(namespace);
     drop(cgroup);
+    Ok(child)
+}
+
+fn wait_for_docker_ready(child: &mut std::process::Child, gid: u32) -> Result<()> {
     let deadline = Instant::now() + DOCKER_START_TIMEOUT;
     loop {
         if let Some(status) = child.try_wait().context("observe Docker startup")? {
@@ -5509,24 +5546,24 @@ fn spawn_docker_daemon(identity: &WorkspaceIdentity) -> Result<std::process::Chi
         if docker_socket_ready()? {
             fs::set_permissions(DOCKER_SOCKET_PATH, fs::Permissions::from_mode(0o660))
                 .context("set guest-local Docker socket mode")?;
-            lchown(Path::new(DOCKER_SOCKET_PATH), 0, identity.gid)?;
+            lchown(Path::new(DOCKER_SOCKET_PATH), 0, gid)?;
             let metadata = fs::symlink_metadata(DOCKER_SOCKET_PATH)
                 .context("inspect admitted guest-local Docker socket")?;
             ensure!(
                 metadata.file_type().is_socket()
                     && metadata.uid() == 0
-                    && metadata.gid() == identity.gid
+                    && metadata.gid() == gid
                     && metadata.permissions().mode() & 0o777 == 0o660,
                 "guest-local Docker socket admission failed"
             );
-            return Ok(child);
+            return Ok(());
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             bail!("guest-local Docker daemon readiness timed out");
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -5589,13 +5626,25 @@ fn supervise_guest(
         if POWEROFF_REQUESTED.load(Ordering::Acquire) || container_poweroff_requested(&poweroff)? {
             // The workload, sessions included, gets SIGTERM and its grace
             // before the daemon stops: a session's processes end with it.
-            terminate_workspace_workload(&mut workspace);
-            stop_daemon(&mut daemon);
-            kill_workspace_container(&mut workspace);
-            if let Some(docker) = docker.as_mut() {
-                stop_docker_daemon(docker);
-            }
-            stop_network_agent(&mut network);
+            // Stop guest-local dockerd concurrently with the workspace
+            // container, then tear down daemon, network, and runc state in
+            // parallel.
+            thread::scope(|scope| {
+                let docker_stop = docker
+                    .as_mut()
+                    .map(|docker| scope.spawn(move || stop_docker_daemon(docker)));
+                terminate_workspace_workload(&mut workspace);
+                if let Some(handle) = docker_stop {
+                    let _ = handle.join();
+                }
+            });
+            thread::scope(|scope| {
+                let daemon_stop = scope.spawn(|| stop_daemon(&mut daemon));
+                let network_stop = scope.spawn(|| stop_network_agent(&mut network));
+                kill_workspace_container(&mut workspace);
+                let _ = daemon_stop.join();
+                let _ = network_stop.join();
+            });
             return power_off();
         }
         if daemon.try_wait().context("observe guest daemon")?.is_some() {
@@ -5747,6 +5796,10 @@ fn stop_workspace_container(workspace: &mut std::process::Child) {
 /// Kill the workspace container and wait for it, with no grace: the caller
 /// already gave one, or the container must stop now.
 fn kill_workspace_container(workspace: &mut std::process::Child) {
+    if workspace.try_wait().ok().flatten().is_some() {
+        let _ = force_delete_workspace_container();
+        return;
+    }
     let kill_completed = run_runc_control(&[
         "--root",
         RUNC_STATE_PATH,

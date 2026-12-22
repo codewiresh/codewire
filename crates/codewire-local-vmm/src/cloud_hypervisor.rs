@@ -421,10 +421,11 @@ impl CloudHypervisorConfig {
 
     /// Whether this VM attaches the fixed `virtio-balloon` free-page reporting
     /// device (`--balloon size=0,deflate_on_oom=on,free_page_reporting=on`).
-    /// Enabled only for hosted non-confidential `standard` VMs (#8073); local
-    /// and confidential SEV-SNP VMs never attach a balloon device.
+    /// Enabled for non-confidential standard VMs (both hosted and local,
+    /// #8073, #8403); confidential SEV-SNP and single-purpose build/pull VMs
+    /// never attach a balloon device.
     pub fn uses_free_page_reporting(&self) -> bool {
-        self.hosted_egress.is_some()
+        true
     }
 
     pub fn with_hosted_workspace_init(
@@ -1433,7 +1434,7 @@ mod tests {
     fn hosted_standard_vm_enables_shared_memory_and_fixed_free_page_reporting_balloon() {
         let local = config();
         assert!(!local.uses_shared_memory());
-        assert!(!local.uses_free_page_reporting());
+        assert!(local.uses_free_page_reporting());
         let local_args = local
             .command()
             .unwrap()
@@ -1446,7 +1447,11 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "size=512M,shared=off,mergeable=off")
         );
-        assert!(!local_args.iter().any(|arg| arg == "--balloon"));
+        let local_balloon_idx = local_args
+            .iter()
+            .position(|arg| arg == "--balloon")
+            .expect("local standard VM must pass --balloon");
+        assert_eq!(local_args[local_balloon_idx + 1], STANDARD_BALLOON_VALUE);
 
         for mode in [HostedEgressMode::Broker, HostedEgressMode::GuestCarried] {
             let mut hosted = config().with_hosted_egress(Some(mode));
@@ -1473,7 +1478,7 @@ mod tests {
 
     #[test]
     fn balloon_allowlist_enforces_narrow_fixed_value_and_forbids_ksm() {
-        // Local VMs refuse `--balloon` even with the exact standard value.
+        // Duplicate `--balloon` flags are refused even with the exact standard value.
         let mut local_cmd = config().command().unwrap();
         local_cmd.arguments.push(OsString::from("--balloon"));
         local_cmd
@@ -1481,7 +1486,11 @@ mod tests {
             .push(OsString::from(STANDARD_BALLOON_VALUE));
         assert!(matches!(
             local_cmd.validate_allowlist(),
-            Err(CloudHypervisorConfigError::ForbiddenDevice(ref flag)) if flag == "--balloon"
+            Err(CloudHypervisorConfigError::FlagCount {
+                flag: "--balloon",
+                expected: 1,
+                actual: 2,
+            })
         ));
 
         // Hosted standard VMs refuse any `--balloon` value other than STANDARD_BALLOON_VALUE.
