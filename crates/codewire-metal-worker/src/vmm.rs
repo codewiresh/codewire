@@ -340,9 +340,24 @@ pub struct MigrationTransferStats {
 
 /// Abstract VMM supervisor backend (real Cloud Hypervisor on Linux KVM or
 /// in-process backend for unit/integration tests and control-plane benchmarks).
+/// Callback invoked by a [`VmmBackend`] once a pre-booted standby's fresh
+/// `claim_uid` is adopted (strictly before tenant tokens enter the guest).
+pub type ClaimUidSelectedCallback = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
 #[async_trait]
 pub trait VmmBackend: Send + Sync {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError>;
+
+    /// Like [`Self::launch`], allowing a pre-booted warm standby backend to
+    /// adopt its fresh standby `claim_uid` atomically before releasing tenant
+    /// tokens into the guest (#8109).
+    async fn launch_with_claim_uid(
+        &self,
+        spec: &VmmLaunchSpec,
+        _on_claim_uid_selected: Option<ClaimUidSelectedCallback>,
+    ) -> Result<(VmmHandle, Option<String>), WorkerError> {
+        Ok((self.launch(spec).await?, None))
+    }
     async fn pause(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     async fn resume(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     async fn snapshot(

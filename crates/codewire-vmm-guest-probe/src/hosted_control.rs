@@ -724,6 +724,10 @@ pub struct RestoreSettingsFile {
     pub environment: BTreeMap<String, String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// The hosted daemon's settings, read afresh from the Pod at every boot.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -735,6 +739,11 @@ pub struct HostedSettings {
     pub binding_tls_roots: BTreeMap<String, String>,
     /// On local clusters only, the coordinator's extra roots.
     pub coordinator_extra_roots: BTreeMap<String, String>,
+    /// Allow `systemd` and unbound zero-secret `cw-daemon` to pre-boot in a
+    /// `metal-v2` warm standby before `HostedMessage::Tokens` arrives on claim
+    /// (#8109). Forbidden in confidential SEV-SNP mode.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preboot_without_tokens: bool,
 }
 
 /// The tokens that cross into a standard guest, each Pod-bound and each
@@ -1001,6 +1010,7 @@ mod tests {
             .into_iter()
             .collect(),
             coordinator_extra_roots: BTreeMap::new(),
+            preboot_without_tokens: false,
         }
     }
 

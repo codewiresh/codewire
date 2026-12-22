@@ -201,7 +201,7 @@ pub struct MetalVmManager {
     pub(crate) vmm: Arc<dyn VmmBackend>,
     admission: Arc<VmAdmissionGate>,
     pub(crate) tap_ebpf: Arc<TapIsolationEnforcer>,
-    shards: Vec<Mutex<HashMap<String, ShardSlot>>>,
+    shards: Vec<Arc<Mutex<HashMap<String, ShardSlot>>>>,
     /// Per-VM highest locally fenced epoch so a fenced source VM can never be
     /// resumed, attested, or replayed at a stale epoch on this node.
     pub(crate) fenced_epochs: Mutex<HashMap<String, u64>>,
@@ -263,7 +263,7 @@ impl MetalVmManager {
         let uffd_available = vmm.verify_uffd().unwrap_or(false);
         let mut shards = Vec::with_capacity(NUM_SHARDS);
         for _ in 0..NUM_SHARDS {
-            shards.push(Mutex::new(HashMap::new()));
+            shards.push(Arc::new(Mutex::new(HashMap::new())));
         }
         let overlay = epoch_verifier.as_ref().map(|v| {
             Arc::new(InMemoryOverlayDataplane::new(v.clone())) as Arc<dyn OverlayDataplane>
@@ -478,7 +478,7 @@ impl MetalVmManager {
         }
     }
 
-    pub(crate) fn shard_for(&self, vm_id: &str) -> &Mutex<HashMap<String, ShardSlot>> {
+    pub(crate) fn shard_for(&self, vm_id: &str) -> &Arc<Mutex<HashMap<String, ShardSlot>>> {
         let mut hasher = DefaultHasher::new();
         vm_id.hash(&mut hasher);
         let idx = usize::try_from(hasher.finish() % (NUM_SHARDS as u64)).unwrap_or(0);
@@ -760,7 +760,23 @@ impl MetalVmManager {
             );
         }
 
-        let vmm_handle = self.vmm.launch(&launch_spec).await?;
+        let shard_for_cb = Arc::clone(self.shard_for(&req.vm_id));
+        let vm_id_for_cb = req.vm_id.clone();
+        let on_claim_uid_selected: crate::vmm::ClaimUidSelectedCallback =
+            Arc::new(move |selected_uid: &str| {
+                let mut shard = shard_for_cb.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(ShardSlot::Launching(vm)) = shard.get_mut(&vm_id_for_cb) {
+                    vm.record.claim_uid = selected_uid.to_owned();
+                }
+            });
+        let (vmm_handle, claim_uid_override) = self
+            .vmm
+            .launch_with_claim_uid(&launch_spec, Some(on_claim_uid_selected))
+            .await?;
+        if let Some(selected_uid) = claim_uid_override {
+            record.claim_uid = selected_uid;
+            let _ = fs::write(vm_state_dir.join("claim.uid"), record.claim_uid.as_bytes());
+        }
 
         #[cfg(target_os = "linux")]
         if crate::fs_guard::is_effective_root() && self.vmm.requires_existing_artifact_paths() {
@@ -2015,5 +2031,138 @@ mod tests {
             .await
             .expect("recreate after cancelled launch must succeed");
         assert_eq!(recreated.phase, VmPhase::Running);
+    }
+
+    #[tokio::test]
+    async fn create_vm_adopts_standby_claim_uid_override_atomically() {
+        struct StandbyOverrideVmm {
+            override_uid: String,
+        }
+
+        #[async_trait::async_trait]
+        impl VmmBackend for StandbyOverrideVmm {
+            async fn launch(&self, _spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+                unreachable!("create_vm must call launch_with_claim_uid")
+            }
+
+            async fn launch_with_claim_uid(
+                &self,
+                spec: &VmmLaunchSpec,
+                on_claim_uid_selected: Option<crate::vmm::ClaimUidSelectedCallback>,
+            ) -> Result<(VmmHandle, Option<String>), WorkerError> {
+                if let Some(cb) = on_claim_uid_selected {
+                    cb(&self.override_uid);
+                }
+                Ok((
+                    VmmHandle {
+                        pid: 4242,
+                        api_socket: spec.vm_state_dir.join("ch-api.sock"),
+                    },
+                    Some(self.override_uid.clone()),
+                ))
+            }
+
+            async fn pause(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn resume(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn snapshot(&self, _: &str, _: &VmmHandle, _: &Path) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn destroy(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn stop(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn receive_migration(
+                &self,
+                _: &str,
+                _: &VmmHandle,
+                _: &crate::ch_api::MigrationTransportUrl,
+            ) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn send_migration(
+                &self,
+                _: &str,
+                _: &VmmHandle,
+                _: &crate::ch_api::MigrationTransportUrl,
+            ) -> Result<crate::vmm::MigrationTransferStats, WorkerError> {
+                Ok(crate::vmm::MigrationTransferStats {
+                    bytes_transferred: 0,
+                    transfer_duration_ms: 0,
+                    sparse_pagemap_enabled: true,
+                })
+            }
+            fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+                Ok(true)
+            }
+            fn requires_existing_artifact_paths(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let standby_uid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned();
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-standby-0".into(),
+                state_root: dir.path().join("state"),
+                kernel_path: dir.path().join("vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 8,
+                total_memory_mib: 8192,
+                max_vms: 4,
+                uid_base: 210_000,
+            },
+            Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+            Arc::new(crate::netns::InMemoryNetnsManager::default()),
+            Arc::new(StandbyOverrideVmm {
+                override_uid: standby_uid.clone(),
+            }),
+        )
+        .unwrap();
+
+        let rec = manager
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-standby-uid-1".into(),
+                environment_id: "env-standby-uid-1".into(),
+                organization_id: "org-standby-uid-1".into(),
+                claim_uid: "11111111-2222-3333-4444-555555555555".into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 120,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "daemon-tok-standby".into(),
+                egress_token: "egress-tok-standby".into(),
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+            })
+            .await
+            .expect("create_vm must succeed");
+
+        assert_eq!(rec.claim_uid, standby_uid);
+        let persisted =
+            std::fs::read_to_string(dir.path().join("state/vms/sandbox-standby-uid-1/claim.uid"))
+                .unwrap();
+        assert_eq!(persisted, standby_uid);
+        let attested = manager
+            .attest_vm(&AttestRequest {
+                vm_id: "sandbox-standby-uid-1".into(),
+                daemon_token: "daemon-tok-standby".into(),
+                token_kind: AttestTokenKind::Daemon,
+            })
+            .expect("attest_vm must return adopted standby claim_uid");
+        assert_eq!(attested.record.claim_uid, standby_uid);
     }
 }

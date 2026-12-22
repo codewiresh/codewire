@@ -189,7 +189,9 @@ impl HostedState {
     pub(super) fn wait_for_first(&self) -> HostedSettings {
         let mut received = self.lock();
         loop {
-            if let (Some(settings), Some(_)) = (&received.settings, &received.tokens) {
+            if let Some(settings) = &received.settings
+                && (received.tokens.is_some() || settings.preboot_without_tokens)
+            {
                 return settings.clone();
             }
             received = self
@@ -218,6 +220,23 @@ impl HostedState {
                 uid,
                 gid,
             )?;
+        } else {
+            // Pre-booted standby (#8109): materialize empty 0700 token mount
+            // directories with zero token files on disk so the workspace
+            // container's bind mounts exist and receive atomic token writes
+            // when `HostedMessage::Tokens` arrives on tenant claim.
+            for directory in [
+                &self.layout.binding_token_dir,
+                &self.layout.credential_token_dir,
+                &self.layout.egress_token_dir,
+            ] {
+                if directory == &self.layout.egress_token_dir && !self.broker_mode {
+                    continue;
+                }
+                create_owned_dir(directory, uid, gid)?;
+                remove_if_present(&directory.join(TOKEN_NAME))
+                    .context("clear preboot hosted token")?;
+            }
         }
         // Root-owned read-only directory bind-mounted into the workspace
         // container for post-restore settings (#6647).
@@ -323,6 +342,10 @@ impl HostedState {
                 ensure!(
                     received.settings.is_none(),
                     "this boot's hosted settings already arrived"
+                );
+                ensure!(
+                    !(settings.preboot_without_tokens && self.confidential_init_data.is_some()),
+                    "preboot without tokens is forbidden in confidential SEV-SNP mode"
                 );
                 if let Some(init_data) = &self.confidential_init_data {
                     crate::guest::confidential::apply_measured_overrides(&mut settings, init_data);
@@ -1390,6 +1413,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             coordinator_extra_roots: BTreeMap::new(),
+            preboot_without_tokens: false,
         }
     }
 
@@ -1993,6 +2017,7 @@ mod tests {
                 environment: BTreeMap::from([("KEY".to_owned(), "VAL".to_owned())]),
                 binding_tls_roots: BTreeMap::new(),
                 coordinator_extra_roots: BTreeMap::new(),
+                preboot_without_tokens: false,
             });
             state.changed.notify_all();
         }
@@ -2014,5 +2039,83 @@ mod tests {
             settings.environment.get("KEY").map(String::as_str),
             Some("VAL")
         );
+    }
+
+    #[test]
+    fn preboot_without_tokens_unblocks_wait_for_first_with_zero_tokens_until_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = test_layout(dir.path());
+        let state = Arc::new(HostedState::new(layout.clone(), true, None, None, None));
+
+        let mut settings = test_settings("11111111-2222-3333-4444-555555555555", "ca.crt", "PEM");
+        settings.preboot_without_tokens = true;
+        state.accept(HostedMessage::Settings(settings)).unwrap();
+
+        let received = state.wait_for_first();
+        assert!(received.preboot_without_tokens);
+
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        state.publish(uid, gid).unwrap();
+
+        // Empty token mount directories exist, with zero token files on disk.
+        assert!(layout.binding_token_dir.is_dir());
+        assert!(layout.credential_token_dir.is_dir());
+        assert!(layout.egress_token_dir.is_dir());
+        assert!(!layout.binding_token_dir.join(TOKEN_NAME).exists());
+        assert!(!layout.credential_token_dir.join(TOKEN_NAME).exists());
+        assert!(!layout.egress_token_dir.join(TOKEN_NAME).exists());
+
+        // On tenant claim, HostedMessage::Tokens atomically populates all three.
+        state
+            .accept(HostedMessage::Tokens(HostedTokens {
+                binding: "tenant-binding-tok".to_owned(),
+                credential: Some("tenant-cred-tok".to_owned()),
+                egress: Some("tenant-egress-tok".to_owned()),
+            }))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(layout.binding_token_dir.join(TOKEN_NAME)).unwrap(),
+            "tenant-binding-tok"
+        );
+        assert_eq!(
+            fs::read_to_string(layout.credential_token_dir.join(TOKEN_NAME)).unwrap(),
+            "tenant-cred-tok"
+        );
+        assert_eq!(
+            fs::read_to_string(layout.egress_token_dir.join(TOKEN_NAME)).unwrap(),
+            "tenant-egress-tok"
+        );
+    }
+
+    #[test]
+    fn preboot_without_tokens_is_refused_in_confidential_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = test_layout(dir.path());
+        let raw_init_data = format!(
+            concat!(
+                "algorithm = \"sha256\"\n",
+                "version = \"0.1.0\"\n",
+                "[data]\n",
+                "codewire_kbs_url = \"https://kbs.internal:8080\"\n",
+                "codewire_kbs_ca_pem = \"-----BEGIN CERTIFICATE-----\\nKBS\\n-----END CERTIFICATE-----\\n\"\n",
+                "codewire_workspace_storage_key_id = \"550e8400-e29b-41d4-a716-446655440000\"\n",
+                "codewire_workspace_storage_manifest_tag = \"sha256-{manifest}\"\n",
+                "codewire_workspace_binding_url = \"https://measured.binding.internal:8087\"\n",
+                "codewire_measured_binding_roots = \"-----BEGIN CERTIFICATE-----\\nMEASURED\\n-----END CERTIFICATE-----\\n\"\n",
+            ),
+            manifest = "a".repeat(64),
+        );
+        let init_data = crate::confidential::init_data::ConfidentialInitData::parse_raw(
+            raw_init_data.as_bytes(),
+        )
+        .unwrap();
+        let state = HostedState::new(layout, true, Some(init_data), None, None);
+        let mut settings = test_settings("11111111-2222-3333-4444-555555555555", "ca.crt", "PEM");
+        settings.preboot_without_tokens = true;
+        let err = state
+            .accept(HostedMessage::Settings(settings))
+            .expect_err("confidential SEV-SNP must refuse preboot_without_tokens");
+        assert!(err.to_string().contains("confidential"));
     }
 }

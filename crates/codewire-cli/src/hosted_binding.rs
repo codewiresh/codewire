@@ -964,9 +964,16 @@ fn transport_failure(error: &ConnectError) -> String {
     "none".to_owned()
 }
 
+/// Poll interval while a pre-booted warm standby waits for its claiming
+/// tenant's projected binding token file to appear (#8109).
+const PREBOOT_TOKEN_POLL: Duration = Duration::from_millis(10);
+
 /// Call until an accepted binding arrives. `not_found` is called again at
-/// once (paced to `minimum_attempt`); every other outcome backs off
-/// exponentially with jitter. This never returns an error and never exits.
+/// once (paced to `minimum_attempt`); a missing token file in a pre-booted
+/// warm standby waits locally without entering exponential backoff so claim
+/// binds immediately once `HostedMessage::Tokens` writes the token; every
+/// other outcome backs off exponentially with jitter. This never returns an
+/// error and never exits.
 pub(crate) async fn bind_until_accepted(
     client: &BindingClient,
     config: &WorkspaceBindingConfig,
@@ -974,6 +981,7 @@ pub(crate) async fn bind_until_accepted(
     let timing = client.timing;
     let mut backoff = timing.initial_backoff;
     let mut attempts = 0_u64;
+    let mut logged_waiting_for_token = false;
     loop {
         attempts = attempts.saturating_add(1);
         let started = tokio::time::Instant::now();
@@ -995,6 +1003,19 @@ pub(crate) async fn bind_until_accepted(
                 "workspace binding not recorded yet; calling again"
             );
             tokio::time::sleep_until(started + timing.minimum_attempt).await;
+            continue;
+        }
+        if error == AttemptError::IdentityUnavailable
+            && tokio::fs::try_exists(&client.token_path).await.ok() == Some(false)
+        {
+            if !logged_waiting_for_token {
+                logged_waiting_for_token = true;
+                tracing::info!(
+                    "workspace binding waiting for projected binding token (pre-booted standby)"
+                );
+            }
+            backoff = timing.initial_backoff;
+            tokio::time::sleep(PREBOOT_TOKEN_POLL).await;
             continue;
         }
         let pause = jittered(backoff);

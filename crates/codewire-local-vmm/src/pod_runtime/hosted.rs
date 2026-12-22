@@ -99,6 +99,7 @@ pub(super) fn read_settings(
         environment,
         binding_tls_roots: read_roots(&paths.binding_tls_roots)?,
         coordinator_extra_roots: read_roots(&paths.coordinator_extra_roots)?,
+        preboot_without_tokens: false,
     };
     settings
         .validate()
@@ -287,19 +288,17 @@ fn interface_addresses() -> io::Result<Vec<Ipv4Addr>> {
     Ok(addresses)
 }
 
-/// Sends the settings and first tokens, so the guest can start its
-/// workspace. The VM has only just started, so the first send retries until
-/// the guest's control listener answers or [`HAND_OVER_TIMEOUT`] passes.
-pub(super) async fn hand_over(
+/// Sends only the initial [`HostedSettings`] over vsock, retrying until the
+/// guest's control listener answers or [`HAND_OVER_TIMEOUT`] passes.
+pub(super) async fn send_settings_only(
     running: &RunningVm,
     settings: HostedSettings,
-    tokens: HostedTokens,
 ) -> Result<(), PodRuntimeError> {
     let settings = HostedMessage::Settings(settings);
     let deadline = tokio::time::Instant::now() + HAND_OVER_TIMEOUT;
     loop {
         match running.send_hosted(&settings).await {
-            Ok(()) => break,
+            Ok(()) => return Ok(()),
             Err(crate::runner::HostedSendError::Connect(_))
                 if tokio::time::Instant::now() < deadline =>
             {
@@ -308,8 +307,28 @@ pub(super) async fn hand_over(
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+/// Sends only [`HostedTokens`] over vsock (for activating a pre-booted warm
+/// standby whose [`HostedSettings`] were already delivered at standby boot).
+pub(super) async fn send_tokens_only(
+    running: &RunningVm,
+    tokens: HostedTokens,
+) -> Result<(), PodRuntimeError> {
     running.send_hosted(&HostedMessage::Tokens(tokens)).await?;
     Ok(())
+}
+
+/// Sends the settings and first tokens, so the guest can start its
+/// workspace. The VM has only just started, so the first send retries until
+/// the guest's control listener answers or [`HAND_OVER_TIMEOUT`] passes.
+pub(super) async fn hand_over(
+    running: &RunningVm,
+    settings: HostedSettings,
+    tokens: HostedTokens,
+) -> Result<(), PodRuntimeError> {
+    send_settings_only(running, settings).await?;
+    send_tokens_only(running, tokens).await
 }
 
 /// Guest-to-host control channels: vsock `7784` (suspend, hibernate,

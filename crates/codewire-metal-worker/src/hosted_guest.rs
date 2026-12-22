@@ -375,6 +375,7 @@ struct StandbySupervisor {
     stdout: BufReader<ChildStdout>,
     engine_root: PathBuf,
     uid: u32,
+    claim_uid: String,
 }
 
 struct WarmPoolState {
@@ -1108,6 +1109,7 @@ impl HostedGuestVmmBackend {
                 memory_mib: shape.memory_mib,
                 disk_gib: shape.disk_gib,
                 custom_image,
+                standby_claim_uid: None,
             },
             output_dir: tmp_out.clone(),
             key: key.to_owned(),
@@ -1937,6 +1939,7 @@ impl HostedGuestVmmBackend {
             .take()
             .ok_or_else(|| WorkerError::Vmm("standby supervisor stdout missing".into()))?;
 
+        let standby_claim_uid = uuid::Uuid::new_v4().to_string();
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::Standby {
             config: self.config_for_supervisor().await,
             standby: MetalHostedStandbySpec {
@@ -1945,6 +1948,7 @@ impl HostedGuestVmmBackend {
                 memory_mib: shape.memory_mib,
                 disk_gib: shape.disk_gib,
                 custom_image: None,
+                standby_claim_uid: Some(standby_claim_uid.clone()),
             },
         })
         .map_err(|err| WorkerError::Vmm(format!("encode standby command: {err}")))?;
@@ -1988,13 +1992,14 @@ impl HostedGuestVmmBackend {
 
         match reply {
             HostedSupervisorReply::Standby { pid } => {
-                tracing::info!(pid, ?shape, engine_root = %engine_root.display(), "warm-pool standby VM ready");
+                tracing::info!(pid, ?shape, engine_root = %engine_root.display(), "warm-pool standby VM ready (pre-booted systemd + unbound cw-daemon)");
                 Ok(StandbySupervisor {
                     child,
                     stdin,
                     stdout: reader,
                     engine_root,
                     uid,
+                    claim_uid: standby_claim_uid,
                 })
             }
             HostedSupervisorReply::Error { message } => {
@@ -2208,6 +2213,16 @@ async fn stop_supervisor_child(mut child: Child) {
 #[async_trait]
 impl VmmBackend for HostedGuestVmmBackend {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+        self.launch_with_claim_uid(spec, None)
+            .await
+            .map(|(handle, _)| handle)
+    }
+
+    async fn launch_with_claim_uid(
+        &self,
+        spec: &VmmLaunchSpec,
+        on_claim_uid_selected: Option<crate::vmm::ClaimUidSelectedCallback>,
+    ) -> Result<(VmmHandle, Option<String>), WorkerError> {
         let creds_dir = spec.vm_state_dir.join("credentials");
         let daemon_token =
             crate::fs_guard::read_regular_to_string_no_follow(&creds_dir.join("daemon.token"))
@@ -2249,8 +2264,18 @@ impl VmmBackend for HostedGuestVmmBackend {
             if cached_oci.is_none()
                 && let Some(standby) = self.take_warm_standby(shape)
             {
+                let standby_claim_uid = standby.claim_uid.clone();
+                if let Some(cb) = &on_claim_uid_selected {
+                    cb(&standby_claim_uid);
+                }
                 match self
-                    .activate_standby(standby, spec, &claim_uid, &daemon_token, &egress_token)
+                    .activate_standby(
+                        standby,
+                        spec,
+                        &standby_claim_uid,
+                        &daemon_token,
+                        &egress_token,
+                    )
                     .await
                 {
                     Ok((child, engine_root, owner_uid, pid, api_socket, vsock_socket)) => {
@@ -2263,6 +2288,9 @@ impl VmmBackend for HostedGuestVmmBackend {
                         ) {
                             Ok(paths) => paths,
                             Err(err) => {
+                                if let Some(cb) = &on_claim_uid_selected {
+                                    cb(&claim_uid);
+                                }
                                 stop_supervisor_child(child).await;
                                 let _ = fs::remove_dir_all(&engine_root);
                                 return Err(err);
@@ -2285,10 +2313,18 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     owner_uid,
                                 },
                             );
-                        tracing::info!(vm_id = %spec.vm_id, ?shape, "claimed warm-pool standby VM");
-                        return Ok(handle);
+                        tracing::info!(
+                            vm_id = %spec.vm_id,
+                            claim_uid = %standby_claim_uid,
+                            ?shape,
+                            "claimed pre-booted warm-pool standby VM"
+                        );
+                        return Ok((handle, Some(standby_claim_uid)));
                     }
                     Err(err) => {
+                        if let Some(cb) = &on_claim_uid_selected {
+                            cb(&claim_uid);
+                        }
                         tracing::warn!(
                             vm_id = %spec.vm_id,
                             error = %err,
@@ -2312,7 +2348,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 .await
             {
                 match res {
-                    Ok(handle) => return Ok(handle),
+                    Ok(handle) => return Ok((handle, None)),
                     Err(err) => {
                         tracing::warn!(
                             vm_id = %spec.vm_id,
@@ -2464,7 +2500,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 owner_uid: spec.uid_slot.uid,
             },
         );
-        Ok(handle)
+        Ok((handle, None))
     }
 
     async fn pause(&self, _vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {

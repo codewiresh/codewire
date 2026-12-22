@@ -201,6 +201,11 @@ pub struct MetalHostedStandbySpec {
     /// `systemd` workspace image.
     #[serde(default)]
     pub custom_image: Option<MetalCustomOciImage>,
+    /// Optional fresh random claim UID used to pre-boot `systemd` + unbound
+    /// zero-secret `cw-daemon` inside a warm standby before tenant claim
+    /// (#8109). Must remain `None` for golden snapshot capture (pre-handover).
+    #[serde(default)]
+    pub standby_claim_uid: Option<String>,
 }
 
 /// Per-VM launch inputs passed by `cw-metal-worker` to boot one hosted guest.
@@ -228,6 +233,10 @@ pub struct MetalHostedVmSpec {
 pub struct MetalHostedStandbyVm {
     running: RunningVm,
     log_forwarder: guest_log::GuestLogForwarder,
+    /// When `Some`, `HostedSettings` with `preboot_without_tokens = true` and
+    /// `CODEWIRE_POD_UID = uid` were already delivered and `systemd` + unbound
+    /// `cw-daemon` booted to `DaemonStarted` with zero tokens on disk.
+    prebooted_claim_uid: Option<String>,
 }
 
 impl MetalHostedStandbyVm {
@@ -473,23 +482,67 @@ async fn boot_standby_with_runner(
         return Err(error.into());
     }
     let network_worker_ms = t_net.elapsed().as_millis();
-    eprintln!(
-        "metal-hosted-timing: phase=standby vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} start_ms={} network_worker_ms={} standby_total_ms={}",
-        spec.vcpus,
-        spec.memory_mib,
-        spec.disk_gib,
-        runner_init_ms,
-        prepare_ms,
-        start_ms,
-        network_worker_ms,
-        t_boot.elapsed().as_millis(),
-    );
+    let prebooted_claim_uid = if let Some(standby_uid) = spec.standby_claim_uid.as_deref() {
+        let t_preboot = Instant::now();
+        let standby_settings = build_hosted_settings_for_claim_uid(cfg, standby_uid, true)?;
+        if let Err(error) = hosted::send_settings_only(&running, standby_settings).await {
+            log_forwarder.abort();
+            let _ = running.stop().await;
+            return Err(error);
+        }
+        let stage = match running
+            .authenticated_guest_terminal_stage(BOOT_TIMEOUT)
+            .await
+        {
+            Ok(stage) => stage,
+            Err(error) => {
+                log_forwarder.abort();
+                let _ = running.stop().await;
+                return Err(error.into());
+            }
+        };
+        if stage.is_failure() {
+            log_forwarder.abort();
+            let _ = running.stop().await;
+            return Err(PodRuntimeError::GuestFailed(
+                hosted::guest_failure_stage_text(stage),
+            ));
+        }
+        let preboot_ms = t_preboot.elapsed().as_millis();
+        eprintln!(
+            "metal-hosted-timing: phase=standby-preboot vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} start_ms={} network_worker_ms={} preboot_ms={} standby_total_ms={}",
+            spec.vcpus,
+            spec.memory_mib,
+            spec.disk_gib,
+            runner_init_ms,
+            prepare_ms,
+            start_ms,
+            network_worker_ms,
+            preboot_ms,
+            t_boot.elapsed().as_millis(),
+        );
+        Some(standby_uid.to_owned())
+    } else {
+        eprintln!(
+            "metal-hosted-timing: phase=standby vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} start_ms={} network_worker_ms={} standby_total_ms={}",
+            spec.vcpus,
+            spec.memory_mib,
+            spec.disk_gib,
+            runner_init_ms,
+            prepare_ms,
+            start_ms,
+            network_worker_ms,
+            t_boot.elapsed().as_millis(),
+        );
+        None
+    };
 
     Ok((
         runner,
         MetalHostedStandbyVm {
             running,
             log_forwarder,
+            prebooted_claim_uid,
         },
     ))
 }
@@ -519,10 +572,25 @@ pub async fn activate_metal_hosted_standby(
     let MetalHostedStandbyVm {
         mut running,
         log_forwarder,
+        prebooted_claim_uid,
     } = standby;
 
     let t_hand_over = Instant::now();
-    if let Err(error) = hosted::hand_over(&running, hosted_settings, tokens).await {
+    let prebooted = prebooted_claim_uid.is_some();
+    if let Some(expected_uid) = prebooted_claim_uid {
+        if spec.claim_uid != expected_uid {
+            log_forwarder.abort();
+            let _ = running.stop().await;
+            return Err(PodRuntimeError::Setting(
+                "prebooted standby claim_uid mismatch",
+            ));
+        }
+        if let Err(error) = hosted::send_tokens_only(&running, tokens).await {
+            log_forwarder.abort();
+            let _ = running.stop().await;
+            return Err(error);
+        }
+    } else if let Err(error) = hosted::hand_over(&running, hosted_settings, tokens).await {
         log_forwarder.abort();
         let _ = running.stop().await;
         return Err(error);
@@ -530,8 +598,9 @@ pub async fn activate_metal_hosted_standby(
     let hand_over_ms = t_hand_over.elapsed().as_millis();
 
     eprintln!(
-        "metal-hosted-timing: phase=activate vm_id={} hand_over_ms={} activate_total_ms={}",
+        "metal-hosted-timing: phase=activate vm_id={} prebooted={} hand_over_ms={} activate_total_ms={}",
         spec.vm_id,
+        prebooted,
         hand_over_ms,
         t_activate.elapsed().as_millis(),
     );
@@ -568,6 +637,7 @@ pub async fn boot_metal_hosted_vm(
             memory_mib: spec.memory_mib,
             disk_gib: spec.disk_gib,
             custom_image: spec.custom_image.clone(),
+            standby_claim_uid: None,
         },
     )
     .await?;
@@ -656,12 +726,20 @@ fn build_hosted_settings(
     cfg: &MetalHostedGuestConfig,
     spec: &MetalHostedVmSpec,
 ) -> Result<HostedSettings, PodRuntimeError> {
+    build_hosted_settings_for_claim_uid(cfg, &spec.claim_uid, false)
+}
+
+fn build_hosted_settings_for_claim_uid(
+    cfg: &MetalHostedGuestConfig,
+    claim_uid: &str,
+    preboot_without_tokens: bool,
+) -> Result<HostedSettings, PodRuntimeError> {
     let mut env_map = cfg.hosted_env.clone();
     env_map.insert(
         "CODEWIRE_WORKSPACE_SHIM_ADDR".to_owned(),
         format!("127.0.0.1:{HOSTED_DAEMON_GUEST_PORT}"),
     );
-    env_map.insert("CODEWIRE_POD_UID".to_owned(), spec.claim_uid.clone());
+    env_map.insert("CODEWIRE_POD_UID".to_owned(), claim_uid.to_owned());
     env_map
         .entry("HOME".to_owned())
         .or_insert_with(|| "/home/codewire".to_owned());
@@ -673,6 +751,7 @@ fn build_hosted_settings(
         environment: env_map,
         binding_tls_roots: read_optional_roots(&cfg.binding_tls_roots_dir)?,
         coordinator_extra_roots: BTreeMap::new(),
+        preboot_without_tokens,
     };
     hosted_settings
         .validate()
@@ -1251,6 +1330,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
         MetalHostedStandbyVm {
             running,
             log_forwarder,
+            prebooted_claim_uid: None,
         },
         cfg,
         spec,
