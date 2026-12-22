@@ -1816,20 +1816,7 @@ impl HostedGuestVmmBackend {
                 engine_root.display()
             ))
         })?;
-        fs::set_permissions(engine_root, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            WorkerError::Vmm(format!(
-                "chmod hosted engine root {}: {err}",
-                engine_root.display()
-            ))
-        })?;
-        crate::fs_guard::chown_no_follow_if_root(engine_root, uid, gid).map_err(|err| {
-            WorkerError::Vmm(format!(
-                "fchown hosted engine root {} to {}:{}: {err}",
-                engine_root.display(),
-                uid,
-                gid
-            ))
-        })?;
+        ensure_engine_root_dir_permissions(engine_root, uid, gid)?;
         Ok(())
     }
 
@@ -2611,6 +2598,66 @@ impl VmmBackend for HostedGuestVmmBackend {
     }
 }
 
+/// Ensures `engine_root` is a non-symlink directory with mode `0o700` owned by
+/// `uid:gid` without requiring `CAP_FOWNER` on `stop_vm -> start_vm` resume.
+///
+/// `cw-metal-worker` holds `CAP_CHOWN` but drops `CAP_FOWNER`, so calling
+/// `chmod(2)` on an existing `engine_root` already owned by the tenant's
+/// `uid:gid` fails with `EPERM`. Skip `chmod` when the mode is already `0o700`,
+/// and temporarily `chown` back to `0:0` before `chmod` if permissions drifted.
+fn ensure_engine_root_dir_permissions(
+    engine_root: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<(), WorkerError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::symlink_metadata(engine_root).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "stat hosted engine root {}: {err}",
+            engine_root.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(WorkerError::Vmm(format!(
+            "hosted engine root {} is not a real directory",
+            engine_root.display()
+        )));
+    }
+    let current_mode = meta.mode() & 0o7777;
+    let mut current_uid = meta.uid();
+    let mut current_gid = meta.gid();
+    if current_mode != 0o700 {
+        let euid = crate::fs_guard::current_euid();
+        if euid == 0 && current_uid != 0 {
+            crate::fs_guard::chown_no_follow_if_root(engine_root, 0, 0).map_err(|err| {
+                WorkerError::Vmm(format!(
+                    "fchown hosted engine root {} to 0:0 before chmod: {err}",
+                    engine_root.display()
+                ))
+            })?;
+            current_uid = 0;
+            current_gid = 0;
+        }
+        fs::set_permissions(engine_root, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "chmod hosted engine root {}: {err}",
+                engine_root.display()
+            ))
+        })?;
+    }
+    if current_uid != uid || current_gid != gid {
+        crate::fs_guard::chown_no_follow_if_root(engine_root, uid, gid).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "fchown hosted engine root {} to {}:{}: {err}",
+                engine_root.display(),
+                uid,
+                gid
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -3034,5 +3081,36 @@ mod tests {
         assert!(
             verify_supervisor_socket_path(&engine_root, &uid_socket_root, uid, &outside).is_err()
         );
+    }
+
+    #[test]
+    fn ensure_engine_root_dir_permissions_is_idempotent_and_rejects_symlinks() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let engine_root = dir.path().join("r/14");
+        fs::create_dir_all(&engine_root).unwrap();
+        fs::set_permissions(&engine_root, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let uid = crate::fs_guard::current_euid();
+        let gid = fs::symlink_metadata(&engine_root).unwrap().gid();
+
+        // First call tightens 0755 -> 0700.
+        ensure_engine_root_dir_permissions(&engine_root, uid, gid).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&engine_root).unwrap().mode() & 0o7777,
+            0o700
+        );
+
+        // Repeat call (stop_vm -> start_vm resume) succeeds idempotently.
+        ensure_engine_root_dir_permissions(&engine_root, uid, gid).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&engine_root).unwrap().mode() & 0o7777,
+            0o700
+        );
+
+        // Symlink at engine_root is refused fail-closed.
+        let link = dir.path().join("r/link");
+        std::os::unix::fs::symlink(&engine_root, &link).unwrap();
+        assert!(ensure_engine_root_dir_permissions(&link, uid, gid).is_err());
     }
 }
