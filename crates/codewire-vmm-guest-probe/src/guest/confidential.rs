@@ -39,8 +39,8 @@ use super::{
     image_attach, initialize_live_cw_runtime_measured, mount_cw_runtime_catalog, mount_fs,
     mount_unified_docker_data, mount_unified_root_generation, mount_workspace_cgroups,
     read_seed_file, record_boot_stage, root_lower_path, spawn_guest_network_agent,
-    start_boot_progress, systemd_init, validate_block_device, validate_cw_runtime_catalog,
-    wait_for_disk_by_serial, write_durable,
+    start_boot_progress, systemd_init, validate_block_device, wait_for_disk_by_serial,
+    write_durable,
 };
 use crate::confidential::dm_ioctl::DmControl;
 use crate::confidential::init_data::{
@@ -356,8 +356,11 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     validate_block_device(&cw_device)?;
 
     let seed = read_seed_file(&seed_device)?;
-    mount_cw_runtime_catalog(&cw_device, expected_catalog_sha)?;
-    let cw_binary = resolve_measured_cw_binary(expected_catalog_sha)?;
+    let cw_catalog = mount_cw_runtime_catalog(&cw_device, expected_catalog_sha, true)?;
+    let active_cw = cw_catalog.active().map_err(anyhow::Error::msg)?;
+    let cw_binary = Path::new(CW_RUNTIME_SOURCE)
+        .join(&active_cw.payload.sha256)
+        .join("cw");
 
     create_dir(Path::new("/run/codewire"), 0o700)?;
     start_boot_progress(&seed, GuestBootStage::ConfidentialInitVerified)?;
@@ -514,7 +517,9 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     }
     record_boot_stage("root-mounted")?;
     create_state_layout()?;
-    if let Some(cache) = initialize_live_cw_runtime_measured(&seed, expected_catalog_sha)? {
+    if let Some(cache) =
+        initialize_live_cw_runtime_measured(&seed, expected_catalog_sha, &cw_catalog)?
+    {
         drop(cache);
     }
 
@@ -635,15 +640,6 @@ fn read_init_data_device(device: &Path) -> Result<ConfidentialInitData> {
         .context("read CWINITDT block device")?;
     let raw_toml = decode_init_data_disk(&buf).context("decode CWINITD1 disk framing")?;
     ConfidentialInitData::parse_raw(raw_toml).context("parse measured confidential init_data TOML")
-}
-
-fn resolve_measured_cw_binary(expected_catalog_sha: Sha256Value) -> Result<PathBuf> {
-    let catalog = validate_cw_runtime_catalog(Some(expected_catalog_sha))?
-        .context("sealed cw-runtime catalog is missing")?;
-    let active = catalog.active().map_err(anyhow::Error::msg)?;
-    Ok(Path::new(CW_RUNTIME_SOURCE)
-        .join(&active.payload.sha256)
-        .join("cw"))
 }
 
 fn block_device_size_bytes(file: &File) -> Result<u64> {

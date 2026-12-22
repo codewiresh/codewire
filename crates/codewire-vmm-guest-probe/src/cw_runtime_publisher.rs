@@ -168,9 +168,6 @@ impl RuntimeCache {
                     0o555,
                     CW_RUNTIME_MAX_BYTES,
                 )?;
-                member
-                    .validate_payload(&binary)
-                    .map_err(anyhow::Error::msg)?;
                 cache.publish_member(member, &binary)?;
             }
             let selection = RuntimeSelection {
@@ -197,10 +194,14 @@ impl RuntimeCache {
         let Some(digest) = enable_verity(cw)? else {
             return Ok(());
         };
-        let binary = read_sealed(cw, self.uid, 0o555, CW_RUNTIME_MAX_BYTES)?;
-        provenance
-            .validate_payload(&binary)
-            .map_err(anyhow::Error::msg)?;
+        verify_sealed_sha256(
+            cw,
+            self.uid,
+            0o555,
+            CW_RUNTIME_MAX_BYTES,
+            provenance.payload.size,
+            &provenance.payload.sha256,
+        )?;
         let file = File::open(cw)?;
         record_verity(&file, &digest)?;
         file.sync_all()?;
@@ -947,7 +948,7 @@ fn read_sealed_until(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     let (file, before) = open_sealed(path, uid, mode, limit)?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
     let mut reader = (&file).take(limit as u64 + 1);
     let mut chunk = [0; 64 * 1024];
     loop {
@@ -964,6 +965,42 @@ fn read_sealed_until(
     );
     ensure_sealed_unchanged(path, &file, &before)?;
     Ok(bytes)
+}
+
+/// Stream-verifies a sealed file's exact size and SHA-256 without buffering the
+/// full payload in memory.
+fn verify_sealed_sha256(
+    path: &Path,
+    uid: u32,
+    mode: u32,
+    limit: usize,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<()> {
+    let (file, before) = open_sealed(path, uid, mode, limit)?;
+    ensure!(
+        before.len() == expected_size,
+        "sealed runtime file size changed"
+    );
+    let mut hasher = Sha256::new();
+    let mut reader = (&file).take(limit as u64 + 1);
+    let mut chunk = [0; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let count = reader.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&chunk[..count]);
+        total += count as u64;
+    }
+    ensure!(total == before.len(), "sealed runtime file changed");
+    ensure!(
+        format!("{:x}", hasher.finalize()) == expected_sha256,
+        "sealed runtime file digest changed"
+    );
+    ensure_sealed_unchanged(path, &file, &before)?;
+    Ok(())
 }
 
 /// Whether `path` is sealed with the fs-verity digest recorded for it. A

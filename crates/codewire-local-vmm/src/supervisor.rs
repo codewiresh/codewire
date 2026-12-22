@@ -4419,10 +4419,8 @@ impl Supervisor {
                 Ok(_) => {}
             }
             let engine = PrivateRoot::open(&engine_root)?;
-            let store = CwRuntimeStore::create(&engine)?;
-            let asset = store.admit_source(&source)?;
-            store
-                .prepare_catalog_for_admitted(&asset)
+            CwRuntimeStore::create(&engine)?
+                .admit_source_and_prepare_catalog(&source)
                 .map(|disk| Some(disk.generation))
         })
         .await

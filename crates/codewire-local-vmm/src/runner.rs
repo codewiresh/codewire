@@ -1968,10 +1968,25 @@ impl RunningVm {
 
     async fn stop_with(&mut self, discard_guest_state: bool) -> Result<ExitClass, RunnerError> {
         let vmm = self.stop_vmm(discard_guest_state).await;
-        let worker = self.stop_network_worker().await;
-        let worker = worker.and(self.stop_front_door().await);
-        let shares = self.stop_direct_shares().await;
-        vmm.and_then(|exit| worker.and(shares).map(|()| exit))
+        let network_worker = self.network_worker.take();
+        let front_door = self.front_door.take();
+        #[cfg(target_os = "linux")]
+        let direct_shares = std::mem::take(&mut self.direct_shares);
+        let (worker, front_door, shares) = tokio::join!(
+            stop_taken_network_worker(network_worker),
+            Self::stop_front_door(front_door),
+            async {
+                #[cfg(target_os = "linux")]
+                {
+                    stop_taken_direct_shares(direct_shares).await
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    Ok::<(), RunnerError>(())
+                }
+            }
+        );
+        vmm.and_then(|exit| worker.and(front_door).and(shares).map(|()| exit))
     }
 
     async fn stop_vmm(&mut self, discard_guest_state: bool) -> Result<ExitClass, RunnerError> {
@@ -2011,18 +2026,7 @@ impl RunningVm {
     }
 
     async fn stop_network_worker(&mut self) -> Result<(), RunnerError> {
-        let Some(mut worker) = self.network_worker.take() else {
-            return Ok(());
-        };
-        let worker_result = stop_network_worker_process(&mut worker).await;
-        let broker_result = match worker.broker.as_mut() {
-            Some(broker) => stop_egress_broker_process(broker).await,
-            None => Ok(()),
-        };
-        match (worker_result, broker_result) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-        }
+        stop_taken_network_worker(self.network_worker.take()).await
     }
 
     /// Direct shares (virtiofsd) are Linux-only; Darwin never starts one.
@@ -2033,19 +2037,7 @@ impl RunningVm {
 
     #[cfg(target_os = "linux")]
     async fn stop_direct_shares(&mut self) -> Result<(), RunnerError> {
-        let mut shares = std::mem::take(&mut self.direct_shares);
-        let mut first_error = None;
-        for share in &mut shares {
-            if let Err(error) = stop_direct_share_process(share).await
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        stop_taken_direct_shares(std::mem::take(&mut self.direct_shares)).await
     }
 
     async fn request_guest_poweroff(&self) -> Result<(), RunnerError> {
@@ -2401,6 +2393,42 @@ async fn reap_failed_egress_broker_startup(
         .map_err(|_| RunnerError::EgressBrokerKillTimeout)?
         .map_err(|_| RunnerError::EgressBrokerWait)?;
     Ok(())
+}
+
+async fn stop_taken_network_worker(
+    worker: Option<NetworkWorkerProcess>,
+) -> Result<(), RunnerError> {
+    let Some(mut worker) = worker else {
+        return Ok(());
+    };
+    let mut broker = worker.broker.take();
+    let (worker_result, broker_result) =
+        tokio::join!(stop_network_worker_process(&mut worker), async {
+            match broker.as_mut() {
+                Some(broker) => stop_egress_broker_process(broker).await,
+                None => Ok(()),
+            }
+        });
+    match (worker_result, broker_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn stop_taken_direct_shares(mut shares: Vec<DirectShareProcess>) -> Result<(), RunnerError> {
+    let mut first_error = None;
+    for share in &mut shares {
+        if let Err(error) = stop_direct_share_process(share).await
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 async fn stop_network_worker_process(worker: &mut NetworkWorkerProcess) -> Result<(), RunnerError> {

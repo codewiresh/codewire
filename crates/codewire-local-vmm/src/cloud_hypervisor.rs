@@ -574,11 +574,19 @@ impl CloudHypervisorConfig {
         } else {
             "off"
         };
+        // Multi-tenant hosted VMs rate-limit guest-writable disks so one
+        // noisy sandbox cannot saturate shared NVMe/dm-thin I/O (#7979).
+        // Local single-user VMs omit the throttle.
+        let disk_rate_limit = if self.hosted_egress.is_some() {
+            format!(",{DEFAULT_DISK_RATE_LIMITER_ARGS}")
+        } else {
+            String::new()
+        };
         push_option(
             &mut arguments,
             "--disk",
             format!(
-                "path={},readonly=off,direct={state_direct},id=cw-state,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full,{DEFAULT_DISK_RATE_LIMITER_ARGS}",
+                "path={},readonly=off,direct={state_direct},id=cw-state,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
                 display(&self.state_disk)?,
                 STATE_DISK_SERIAL,
             ),
@@ -588,7 +596,7 @@ impl CloudHypervisorConfig {
                 &mut arguments,
                 "--disk",
                 format!(
-                    "path={},readonly=off,direct=off,id=cw-docker,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full,{DEFAULT_DISK_RATE_LIMITER_ARGS}",
+                    "path={},readonly=off,direct=off,id=cw-docker,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
                     display(docker_disk)?,
                     DOCKER_DISK_SERIAL,
                 ),
@@ -599,7 +607,7 @@ impl CloudHypervisorConfig {
                 &mut arguments,
                 "--disk",
                 format!(
-                    "path={},readonly=off,direct=off,id=cw-root,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full,{DEFAULT_DISK_RATE_LIMITER_ARGS}",
+                    "path={},readonly=off,direct=off,id=cw-root,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
                     display(root_disk)?,
                     ROOT_DISK_SERIAL,
                 ),
@@ -1735,6 +1743,20 @@ mod tests {
             DEFAULT_MEMORY_MIB,
         )
         .unwrap();
+        let local_command = legacy.command().unwrap();
+        local_command.validate_allowlist().unwrap();
+        let local_disks = local_command
+            .arguments()
+            .windows(2)
+            .filter(|pair| pair[0] == "--disk")
+            .map(|pair| pair[1].to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            local_disks
+                .iter()
+                .all(|disk| !disk.contains(DEFAULT_DISK_RATE_LIMITER_ARGS)),
+            "local VMs must not apply the hosted multi-tenant disk rate limiter: {local_disks:?}"
+        );
         assert!(matches!(
             legacy.with_state_disk_is_block(true),
             Err(CloudHypervisorConfigError::InvalidDiskLayout)

@@ -352,14 +352,12 @@ impl CwRuntimeStore {
         self.admit_source_inner(source, Some((image, payload)))
     }
 
-    fn admit_source_inner(
+    fn prepare_source_slot(
         &self,
         source: &Path,
         expected: Option<(&str, &str)>,
-    ) -> Result<AdmittedCwRuntimeAsset, CwRuntimeError> {
-        let deadline = Instant::now() + PREPARATION_TIMEOUT;
-        let _publication = self.acquire_publication_until(deadline)?;
-        self.recover_abandoned(deadline)?;
+        deadline: Instant,
+    ) -> Result<(AdmittedCwRuntimeAsset, String, bool), CwRuntimeError> {
         let asset = AdmittedCwRuntimeAsset::read_source(source)?;
         if expected.is_some_and(|(image, payload)| {
             asset.provenance.image_index_sha256 != image
@@ -379,6 +377,39 @@ impl CwRuntimeStore {
             return Err(CwRuntimeError::RetentionLimit);
         }
         check_deadline(deadline)?;
+        Ok((asset, name, present))
+    }
+
+    fn verify_stored_pack(
+        &self,
+        name: &str,
+        asset: &AdmittedCwRuntimeAsset,
+        deadline: Instant,
+    ) -> Result<(), CwRuntimeError> {
+        // Matching exact size and SHA-256 proves byte-for-byte identity
+        // without allocating or decoding the 200+ MB pack a second time.
+        let expected_size =
+            u64::try_from(asset.bytes.len()).map_err(|_| CwRuntimeError::InvalidAsset)?;
+        let opened = self
+            .assets
+            .open_regular(Path::new(name), false, None, false, Some(0o400))?;
+        if opened.identity().size != expected_size
+            || hash_file(opened.into_file(), expected_size, deadline)? != asset.pack_sha256
+        {
+            return Err(CwRuntimeError::AssetCollision);
+        }
+        Ok(())
+    }
+
+    fn admit_source_inner(
+        &self,
+        source: &Path,
+        expected: Option<(&str, &str)>,
+    ) -> Result<AdmittedCwRuntimeAsset, CwRuntimeError> {
+        let deadline = Instant::now() + PREPARATION_TIMEOUT;
+        let _publication = self.acquire_publication_until(deadline)?;
+        self.recover_abandoned(deadline)?;
+        let (asset, name, present) = self.prepare_source_slot(source, expected, deadline)?;
         if !present {
             publish_exact(&self.assets, Path::new(&name), &asset.bytes)?;
             let stored = self.read_asset(&asset.provenance.payload.sha256)?;
@@ -387,19 +418,7 @@ impl CwRuntimeStore {
             }
             return Ok(stored);
         }
-        // The source pack was already decoded and verified above; matching the
-        // stored file's exact size and SHA-256 proves byte-for-byte identity
-        // without allocating or decoding the 200+ MB pack a second time.
-        let expected_size =
-            u64::try_from(asset.bytes.len()).map_err(|_| CwRuntimeError::InvalidAsset)?;
-        let opened = self
-            .assets
-            .open_regular(Path::new(&name), false, None, false, Some(0o400))?;
-        if opened.identity().size != expected_size
-            || hash_file(opened.into_file(), expected_size, deadline)? != asset.pack_sha256
-        {
-            return Err(CwRuntimeError::AssetCollision);
-        }
+        self.verify_stored_pack(&name, &asset, deadline)?;
         Ok(asset)
     }
 
@@ -424,29 +443,49 @@ impl CwRuntimeStore {
         Ok(asset)
     }
 
-    /// Fast path when the caller just admitted `active` with no retained
-    /// history: checks whether its catalog disk already exists before falling
-    /// back to [`Self::prepare_catalog`], avoiding a redundant read of the
-    /// stored pack.
-    pub fn prepare_catalog_for_admitted(
+    /// Fast path for `admit_source` + `prepare_catalog` with no retained
+    /// history: when the source pack is already stored in `assets`, verifies
+    /// the stored `.pack` and the existing catalog disk in parallel across two
+    /// threads before falling back to [`Self::prepare_catalog`] on a miss.
+    pub fn admit_source_and_prepare_catalog(
         &self,
-        active: &AdmittedCwRuntimeAsset,
+        source: &Path,
     ) -> Result<AdmittedCwRuntimeDisk, CwRuntimeError> {
         let deadline = Instant::now() + PREPARATION_TIMEOUT;
         let _publication = self.acquire_publication_until(deadline)?;
         self.recover_abandoned(deadline)?;
+        let (asset, name, present) = self.prepare_source_slot(source, None, deadline)?;
         let catalog = CwRuntimeCatalog {
             schema_version: 1,
-            active_sha256: active.provenance.payload.sha256.clone(),
-            runtimes: vec![active.provenance.clone()],
+            active_sha256: asset.provenance.payload.sha256.clone(),
+            runtimes: vec![asset.provenance.clone()],
         };
         let catalog_bytes = catalog.encode().map_err(CwRuntimeError::InvalidCatalog)?;
         let generation = sha(&catalog_bytes);
-        match self.open_catalog_until(&generation, deadline) {
+        if !present {
+            publish_exact(&self.assets, Path::new(&name), &asset.bytes)?;
+            let stored = self.read_asset(&asset.provenance.payload.sha256)?;
+            if stored.pack_sha256 != asset.pack_sha256 || stored.provenance != asset.provenance {
+                return Err(CwRuntimeError::AssetCollision);
+            }
+            drop(_publication);
+            return self.prepare_catalog(&stored.provenance, &BTreeMap::new());
+        }
+        let (pack_result, catalog_result) = std::thread::scope(|scope| {
+            let pack_task = scope.spawn(|| self.verify_stored_pack(&name, &asset, deadline));
+            let catalog_task = scope.spawn(|| self.open_catalog_until(&generation, deadline));
+            let pack_result = pack_task.join().map_err(|_| CwRuntimeError::InvalidAsset)?;
+            let catalog_result = catalog_task
+                .join()
+                .map_err(|_| CwRuntimeError::InvalidCatalog("worker panicked"))?;
+            Ok::<_, CwRuntimeError>((pack_result, catalog_result))
+        })?;
+        pack_result?;
+        match catalog_result {
             Ok(disk) => Ok(disk),
             Err(error) if error.is_not_found() => {
                 drop(_publication);
-                self.prepare_catalog(&active.provenance, &BTreeMap::new())
+                self.prepare_catalog(&asset.provenance, &BTreeMap::new())
             }
             Err(error) => Err(error),
         }

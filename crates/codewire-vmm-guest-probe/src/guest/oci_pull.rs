@@ -16,7 +16,7 @@
 
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,8 @@ use super::{
     CONTROL_PATH, CW_RUNTIME_DISK_SERIAL, CW_RUNTIME_SOURCE, DEV_PATH, DISK_DISCOVERY_TIMEOUT,
     NETWORK_GATEWAY_ADDRESS, NETWORK_NAMESPACE_PATH, STATE_MOUNT_PATH, SYS_BLOCK_PATH, create_dir,
     hosted, image_build, mount_cw_runtime_catalog, mount_fs, power_off, record_boot_stage,
-    spawn_guest_network_agent, start_boot_progress, validate_block_device,
-    validate_cw_runtime_catalog, wait_for_disk_by_serial, write_durable,
+    spawn_guest_network_agent, start_boot_progress, validate_block_device, wait_for_disk_by_serial,
+    write_durable,
 };
 use crate::hosted_control::{
     HOSTED_CONTROL_VSOCK_PORT, HOSTED_HELLO_LEN, HOSTED_REQUEST_HEADER_LEN, HostedControlKey,
@@ -125,8 +125,11 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
         "errors=remount-ro",
     )
     .context("mount the OCI pull scratch disk")?;
-    mount_cw_runtime_catalog(&cw_device, catalog_sha)?;
-    let cw_binary = active_cw_binary(catalog_sha)?;
+    let cw_catalog = mount_cw_runtime_catalog(&cw_device, catalog_sha, true)?;
+    let active_cw = cw_catalog.active().map_err(anyhow::Error::msg)?;
+    let cw_binary = Path::new(CW_RUNTIME_SOURCE)
+        .join(&active_cw.payload.sha256)
+        .join("cw");
 
     start_boot_progress(seed, GuestBootStage::RootMounted)?;
 
@@ -166,15 +169,6 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
     record_boot_stage("root-layers-ready")?;
     image_build::wait_until_ready_served();
     power_off()
-}
-
-fn active_cw_binary(expected_catalog_sha: crate::Sha256Value) -> Result<PathBuf> {
-    let catalog = validate_cw_runtime_catalog(Some(expected_catalog_sha))?
-        .context("cw runtime catalog is missing")?;
-    let active = catalog.active().map_err(anyhow::Error::msg)?;
-    Ok(Path::new(CW_RUNTIME_SOURCE)
-        .join(&active.payload.sha256)
-        .join("cw"))
 }
 
 fn receive_pull_request(seed: &Seed) -> Result<HostedOciPull> {

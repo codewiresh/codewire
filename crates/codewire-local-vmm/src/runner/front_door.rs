@@ -314,9 +314,11 @@ impl super::RunningVm {
         front_door.hand_off(handoff, reports)
     }
 
-    /// Stop and reap the generation's front door, when it has one.
-    pub(super) async fn stop_front_door(&mut self) -> Result<(), RunnerError> {
-        match self.front_door.as_mut() {
+    /// Stop and reap a taken front door, when present.
+    pub(super) async fn stop_front_door(
+        mut front_door: Option<RunningFrontDoor>,
+    ) -> Result<(), RunnerError> {
+        match front_door.as_mut() {
             Some(front_door) => front_door.stop().await,
             None => Ok(()),
         }

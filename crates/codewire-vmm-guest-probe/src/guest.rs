@@ -287,7 +287,7 @@ fn admit_disks(
     seed_device: &Path,
     state_device: &Path,
     disk_layout: &crate::hosted_control::HostedDiskLayout,
-) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+) -> Result<(Option<PathBuf>, Option<PathBuf>, Option<CwRuntimeCatalog>)> {
     let (root_device, docker_device) = match disk_layout {
         crate::hosted_control::HostedDiskLayout::Legacy => {
             let root_device = wait_for_disk_by_serial(
@@ -349,7 +349,7 @@ fn admit_disks(
             (None, None)
         }
     };
-    if let Some(expected) = seed.cw_runtime_catalog_sha256() {
+    let cw_runtime_catalog = if let Some(expected) = seed.cw_runtime_catalog_sha256() {
         let device = wait_for_disk_by_serial(
             Path::new(SYS_BLOCK_PATH),
             Path::new(DEV_PATH),
@@ -364,20 +364,21 @@ fn admit_disks(
             "cw runtime disk must be distinct from every existing guest disk"
         );
         validate_block_device(&device)?;
-        mount_cw_runtime_catalog(&device, expected)?;
+        Some(mount_cw_runtime_catalog(&device, expected, false)?)
     } else {
         ensure!(
             !Path::new(CW_RUNTIME_SOURCE).try_exists()?,
             "cw runtime source is not bound to this boot"
         );
-    }
+        None
+    };
     if seed.image_disk() {
         let mut others = vec![state_device, seed_device];
         others.extend(root_device.as_deref());
         others.extend(docker_device.as_deref());
         image_attach::mount(&others)?;
     }
-    Ok((root_device, docker_device))
+    Ok((root_device, docker_device, cw_runtime_catalog))
 }
 
 pub fn run_init() -> Result<()> {
@@ -438,7 +439,7 @@ pub fn run_init() -> Result<()> {
     let cmdline = fs::read_to_string("/proc/cmdline").context("read guest kernel command line")?;
     let disk_layout = crate::hosted_control::HostedDiskLayout::from_command_line(&cmdline)
         .context("parse guest disk layout from kernel command line")?;
-    let (root_device, docker_device) =
+    let (root_device, docker_device, cw_runtime_catalog) =
         admit_disks(&seed, &seed_device, &state_device, &disk_layout)?;
     record_boot_stage("disks-admitted")?;
     match &disk_layout {
@@ -462,7 +463,7 @@ pub fn run_init() -> Result<()> {
     create_state_layout()?;
     // The bootstrap remains an immutable disk. The publisher copies its
     // verified members into the root-owned persistent readonly workload view.
-    if let Some(cache) = initialize_live_cw_runtime(&seed)? {
+    if let Some(cache) = initialize_live_cw_runtime(&seed, cw_runtime_catalog.as_ref())? {
         drop(cache);
     }
 
@@ -512,7 +513,11 @@ pub fn run_init() -> Result<()> {
             return Err(error);
         }
     };
-    prepare_workspace_generation(&plan, seed.docker_data_disk() || systemd_init::active())?;
+    prepare_workspace_generation(
+        &plan,
+        seed.docker_data_disk() || systemd_init::active(),
+        cw_runtime_catalog.is_some(),
+    )?;
     if hosted.is_some() {
         hosted_oci::ensure_hosted_passwd_group(Path::new(ROOT_MERGED_PATH), &plan.identity)?;
     }
@@ -642,7 +647,7 @@ pub async fn run_daemon() -> Result<()> {
             })
             .unwrap_or_default(),
     );
-    let publisher = initialize_live_cw_runtime(&seed)?;
+    let publisher = initialize_live_cw_runtime(&seed, None)?;
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, seed.daemon_vsock_port()))
         .with_context(|| {
             format!(
@@ -847,9 +852,8 @@ async fn rekey_daemon(
 fn initialize_live_cw_runtime_measured(
     seed: &Seed,
     expected: Sha256Value,
+    catalog: &CwRuntimeCatalog,
 ) -> Result<Option<crate::cw_runtime_publisher::RuntimeCache>> {
-    let catalog =
-        validate_cw_runtime_catalog(Some(expected))?.context("missing bound cw bootstrap")?;
     let binding = crate::cw_runtime_live::RuntimeBinding {
         environment_id: seed.vm_id(),
         generation: seed.generation(),
@@ -857,7 +861,7 @@ fn initialize_live_cw_runtime_measured(
     };
     crate::cw_runtime_publisher::RuntimeCache::initialize_hosted(
         binding,
-        &catalog,
+        catalog,
         Path::new(CW_RUNTIME_SOURCE),
         Path::new(INIT_PATH),
         None,
@@ -888,7 +892,11 @@ fn finish_confidential_hosted_boot(
     prepare_gh_projection(&plan.identity, seed)?;
     prepare_docker_runtime(seed, &plan.identity)?;
     record_boot_stage("container-control-ready")?;
-    prepare_workspace_generation(&plan, seed.docker_data_disk() || systemd_init::active())?;
+    prepare_workspace_generation(
+        &plan,
+        seed.docker_data_disk() || systemd_init::active(),
+        true,
+    )?;
     hosted_oci::ensure_hosted_passwd_group(Path::new(ROOT_MERGED_PATH), &plan.identity)?;
     egress_trust::publish(seed, Path::new(ROOT_MERGED_PATH))?;
     let docker_active = if seed.docker_data_disk() {
@@ -930,12 +938,20 @@ fn finish_confidential_hosted_boot(
 
 fn initialize_live_cw_runtime(
     seed: &Seed,
+    validated_catalog: Option<&CwRuntimeCatalog>,
 ) -> Result<Option<crate::cw_runtime_publisher::RuntimeCache>> {
     let Some(expected) = seed.cw_runtime_catalog_sha256() else {
         return Ok(None);
     };
-    let catalog =
-        validate_cw_runtime_catalog(Some(expected))?.context("missing bound cw bootstrap")?;
+    let owned_catalog;
+    let catalog = match validated_catalog {
+        Some(catalog) => catalog,
+        None => {
+            owned_catalog = validate_cw_runtime_catalog(Some(expected), false)?
+                .context("missing bound cw bootstrap")?;
+            &owned_catalog
+        }
+    };
     let binding = crate::cw_runtime_live::RuntimeBinding {
         environment_id: seed.vm_id(),
         generation: seed.generation(),
@@ -947,7 +963,7 @@ fn initialize_live_cw_runtime(
     if seed.hosted() {
         crate::cw_runtime_publisher::RuntimeCache::initialize_hosted(
             binding,
-            &catalog,
+            catalog,
             Path::new(CW_RUNTIME_SOURCE),
             Path::new(INIT_PATH),
             moved_from.as_deref(),
@@ -955,7 +971,7 @@ fn initialize_live_cw_runtime(
     } else {
         crate::cw_runtime_publisher::RuntimeCache::initialize(
             binding,
-            &catalog,
+            catalog,
             Path::new(CW_RUNTIME_SOURCE),
             Path::new(INIT_PATH),
             moved_from.as_deref(),
@@ -4433,6 +4449,7 @@ fn wait_for_network_agent_message(
 fn prepare_workspace_generation(
     plan: &WorkspacePlan,
     workload_may_become_root: bool,
+    has_cw_runtime: bool,
 ) -> Result<()> {
     for (path, mode) in [
         (ROOT_UPPER_PATH, 0o700),
@@ -4460,8 +4477,7 @@ fn prepare_workspace_generation(
         "completed OCI lower directory is invalid"
     );
 
-    let runtime = validate_cw_runtime_catalog(None)?;
-    let config = workspace_oci_config_with_cw(plan, runtime.is_some(), workload_may_become_root)?;
+    let config = workspace_oci_config_with_cw(plan, has_cw_runtime, workload_may_become_root)?;
     ensure_exact_bytes(Path::new(RUNC_CONFIG_PATH), &config, 0o400)?;
     inherit_root_directory_metadata(Path::new(root_lower_path()), Path::new(ROOT_UPPER_PATH))?;
 
@@ -4530,7 +4546,11 @@ fn ensure_exact_bytes(path: &Path, expected: &[u8], mode: u32) -> Result<()> {
     }
 }
 
-fn mount_cw_runtime_catalog(device: &Path, expected: Sha256Value) -> Result<()> {
+fn mount_cw_runtime_catalog(
+    device: &Path,
+    expected: Sha256Value,
+    verify_payloads: bool,
+) -> Result<CwRuntimeCatalog> {
     create_dir(Path::new(CW_RUNTIME_SOURCE), 0o555)?;
     let device = device.to_str().context("cw runtime device path")?;
     mount_fs(
@@ -4541,14 +4561,14 @@ fn mount_cw_runtime_catalog(device: &Path, expected: Sha256Value) -> Result<()> 
         "noload",
     )
     .context("mount independent readonly cw runtime disk")?;
-    ensure!(
-        validate_cw_runtime_catalog(Some(expected))?.is_some(),
-        "cw runtime catalog is missing"
-    );
-    Ok(())
+    validate_cw_runtime_catalog(Some(expected), verify_payloads)?
+        .context("cw runtime catalog is missing")
 }
 
-fn validate_cw_runtime_catalog(expected: Option<Sha256Value>) -> Result<Option<CwRuntimeCatalog>> {
+fn validate_cw_runtime_catalog(
+    expected: Option<Sha256Value>,
+    verify_payloads: bool,
+) -> Result<Option<CwRuntimeCatalog>> {
     match fs::symlink_metadata(CW_RUNTIME_SOURCE) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("inspect cw runtime catalog"),
@@ -4659,8 +4679,23 @@ fn validate_cw_runtime_catalog(expected: Option<Sha256Value>) -> Result<Option<C
                 == *identity,
             "retained cw provenance changed"
         );
-        let cw = read(&selected.join("cw"), CW_RUNTIME_MAX_BYTES, 0o555)?;
-        identity.validate_payload(&cw).map_err(anyhow::Error::msg)?;
+        if verify_payloads {
+            let cw = read(&selected.join("cw"), CW_RUNTIME_MAX_BYTES, 0o555)?;
+            identity.validate_payload(&cw).map_err(anyhow::Error::msg)?;
+        } else {
+            let cw_meta = fs::symlink_metadata(selected.join("cw"))?;
+            ensure!(
+                cw_meta.is_file()
+                    && !cw_meta.file_type().is_symlink()
+                    && cw_meta.uid() == 0
+                    && cw_meta.gid() == 0
+                    && cw_meta.nlink() == 1
+                    && cw_meta.mode() & 0o7777 == 0o555
+                    && cw_meta.len() == identity.payload.size
+                    && cw_meta.len() <= CW_RUNTIME_MAX_BYTES as u64,
+                "invalid cw runtime payload metadata"
+            );
+        }
     }
     Ok(Some(catalog))
 }
