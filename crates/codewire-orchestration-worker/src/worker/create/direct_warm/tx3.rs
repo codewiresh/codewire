@@ -396,6 +396,27 @@ impl DirectCreateCommitEntries {
     }
 }
 
+pub(in super::super) struct SinglePassCreateTarget {
+    pub namespace: String,
+    pub claim_name: String,
+    pub claim_uid: String,
+    pub pod_name: String,
+    pub pod_uid: String,
+    pub pod_ip: String,
+}
+
+pub(in super::super) struct SinglePassCreateTx3Input {
+    pub target: SinglePassCreateTarget,
+    pub proven_pod_uid: String,
+    pub gateway_meta: Option<serde_json::Value>,
+    pub daemon_ready: bool,
+    pub defaults_generation: Option<i64>,
+    pub daemon_msg_meta: Option<(String, serde_json::Value)>,
+    pub accepted: Option<Duration>,
+    pub org_mutation_lease_id: Option<String>,
+    pub created_audit_event: Option<crate::audit::Event>,
+}
+
 pub(in super::super) struct DirectCreateTx3Input {
     pub slot: WarmPoolSlotRow,
     pub proven_pod_uid: String,
@@ -439,9 +460,45 @@ pub(in super::super) async fn commit_direct_create_tx3(
     authority: &ActivityAuthority,
     input: DirectCreateTx3Input,
 ) -> anyhow::Result<DirectCreateTx3Outcome> {
+    let claim_name = direct_claim_name(authority.environment_id());
+    let target = SinglePassCreateTarget {
+        namespace: input.slot.namespace,
+        claim_name,
+        claim_uid: input.slot.pod_uid.clone(),
+        pod_name: input.slot.pod_name,
+        pod_uid: input.slot.pod_uid,
+        pod_ip: input.slot.pod_ip,
+    };
+    commit_single_pass_create_tx3(
+        authority,
+        SinglePassCreateTx3Input {
+            target,
+            proven_pod_uid: input.proven_pod_uid,
+            gateway_meta: input.gateway_meta,
+            daemon_ready: input.daemon_ready,
+            defaults_generation: input.defaults_generation,
+            daemon_msg_meta: input.daemon_msg_meta,
+            accepted: input.accepted,
+            org_mutation_lease_id: input.org_mutation_lease_id,
+            created_audit_event: input.created_audit_event,
+        },
+    )
+    .await
+}
+
+pub(in super::super) async fn commit_single_pass_create_tx3(
+    authority: &ActivityAuthority,
+    input: SinglePassCreateTx3Input,
+) -> anyhow::Result<DirectCreateTx3Outcome> {
     let env_id = authority.environment_id();
-    let claim_name = direct_claim_name(env_id);
-    let claim_uid = input.slot.pod_uid.clone();
+    let SinglePassCreateTarget {
+        namespace,
+        claim_name,
+        claim_uid,
+        pod_name,
+        pod_uid,
+        pod_ip,
+    } = input.target;
 
     let mut conn = authority.pool().acquire().await?;
     let mut tx = conn.begin().await?;
@@ -450,7 +507,7 @@ pub(in super::super) async fn commit_direct_create_tx3(
         .await?;
     let eligible_noop_setup = can_fast_path_noop_setup(
         &final_env,
-        &input.slot.pod_uid,
+        &pod_uid,
         &input.proven_pod_uid,
         input.daemon_ready,
         input.defaults_generation,
@@ -630,12 +687,12 @@ pub(in super::super) async fn commit_direct_create_tx3(
              LEFT JOIN sandbox_egress_enforcement se
                     ON se.pod_uid = $6 AND se.environment_id = u.id"#,
     )
-    .bind(&input.slot.pod_ip)
-    .bind(&input.slot.pod_name)
+    .bind(&pod_ip)
+    .bind(&pod_name)
     .bind(env_id)
-    .bind(&input.slot.namespace)
+    .bind(&namespace)
     .bind(&claim_uid)
-    .bind(&input.slot.pod_uid)
+    .bind(&pod_uid)
     .bind(eligible_noop_setup)
     .bind(input.defaults_generation)
     .bind(&entries.log_ids)
@@ -716,12 +773,12 @@ pub(in super::super) async fn commit_direct_create_tx3(
     final_env.never_ran = false;
     let reconciled = ReconciledRuntime {
         environment: final_env,
-        namespace: input.slot.namespace,
+        namespace,
         claim_name,
         claim_uid,
-        pod_name: input.slot.pod_name,
-        pod_uid: input.slot.pod_uid,
-        pod_ip: input.slot.pod_ip,
+        pod_name,
+        pod_uid,
+        pod_ip,
     };
 
     Ok(DirectCreateTx3Outcome {

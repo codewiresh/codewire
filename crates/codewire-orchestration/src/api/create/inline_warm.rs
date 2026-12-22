@@ -36,10 +36,11 @@ use crate::worker::create::direct_warm::{
     try_claim_and_lease_direct_slot_in_tx_with_preload, try_direct_warm_create,
     try_direct_warm_create_preleased,
 };
+use crate::worker::create::metal_inline::{MetalInlineCreateContext, try_metal_v2_inline_create};
 use crate::worker::create::{
     CreateHandover, DirectCreateApiSnapshot, environment_rendering_intent,
-    handle_environment_create_before_setup, load_environment_template_config_for_runtime,
-    pool_route, resolve_environment_template_config_in_memory,
+    load_environment_template_config_for_runtime, pool_route,
+    resolve_environment_template_config_in_memory,
 };
 use crate::worker::env_data::{
     EnvironmentRow, PlainInlineEnvironmentInput, load_environment_for_candidate_generation,
@@ -401,7 +402,14 @@ pub(crate) async fn try_inline_warm_create(
         return InlineWarmOutcome::NotCandidate;
     };
     if is_inline_metal_v2_candidate(wctx, env, runtime_profile) {
-        return try_inline_metal_create_boxed(wctx, env).await;
+        return try_inline_metal_create_boxed(
+            wctx,
+            env,
+            prefetch,
+            org_mutation_lease,
+            pending_audit,
+        )
+        .await;
     }
     if !is_inline_warm_eligible_environment(env)
         || !wctx.sandbox_cfg.has_warm_pools_configured()
@@ -416,8 +424,17 @@ pub(crate) async fn try_inline_warm_create(
 fn try_inline_metal_create_boxed<'a>(
     wctx: &'a WorkerContext,
     env: &'a Environment,
+    prefetch: Option<Box<InlineWarmPrefetch>>,
+    org_mutation_lease: Option<&'a OrganizationMutationLeaseHandle>,
+    pending_audit: Option<PendingCreatedAudit>,
 ) -> Pin<Box<dyn Future<Output = InlineWarmOutcome> + Send + 'a>> {
-    Box::pin(try_inline_metal_create_inner(wctx, env))
+    Box::pin(try_inline_metal_create_inner(
+        wctx,
+        env,
+        prefetch,
+        org_mutation_lease,
+        pending_audit,
+    ))
 }
 
 #[inline(never)]
@@ -425,16 +442,28 @@ fn start_metal_inline_create<'a>(
     wctx: &'a WorkerContext,
     payload: &'a JobPayload,
     authority: &'a ActivityAuthority,
+    inline: MetalInlineCreateContext<'a>,
 ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<CreateHandover>>> + Send + 'a>> {
-    Box::pin(handle_environment_create_before_setup(
-        wctx, payload, authority,
-    ))
+    Box::pin(try_metal_v2_inline_create(wctx, payload, authority, inline))
 }
 
 async fn try_inline_metal_create_inner(
     wctx: &WorkerContext,
     env: &Environment,
+    prefetch: Option<Box<InlineWarmPrefetch>>,
+    org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
+    pending_audit: Option<PendingCreatedAudit>,
 ) -> InlineWarmOutcome {
+    let accepted_at = std::time::Instant::now();
+    let (prefetched_row, prefetched_template_config) = match prefetch.map(|b| *b) {
+        Some(InlineWarmPrefetch::Standard {
+            row,
+            preset_template_config,
+        }) => (row.map(|r| *r), preset_template_config),
+        _ => (None, None),
+    };
+    let created_audit = pending_audit.and_then(|pending| pending.into_inline(env));
+
     let run_id = inline_create_active_run_id(&env.id);
     // Use timestamp 1 so slight clock skew between the API pod and Temporal
     // never causes `claim_taking_over`'s `scheduled_at_unix_nanos < $4` check
@@ -460,9 +489,17 @@ async fn try_inline_metal_create_inner(
         ..Default::default()
     };
 
+    let inline = MetalInlineCreateContext {
+        prefetched_row,
+        prefetched_template_config,
+        org_mutation_lease,
+        created_audit,
+        accepted_at,
+    };
+
     let result = tokio::time::timeout(
         METAL_INLINE_CREATE_TIMEOUT,
-        start_metal_inline_create(wctx, &create_payload, &authority),
+        start_metal_inline_create(wctx, &create_payload, &authority, inline),
     )
     .await;
 

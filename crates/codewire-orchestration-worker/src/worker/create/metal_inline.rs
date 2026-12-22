@@ -1,0 +1,500 @@
+//! Single-pass inline `metal-v2` create fast path (#8109).
+//!
+//! Plain non-confidential `metal-v2` creates (both default `systemd` workspace
+//! images and arbitrary OCI images) skip the 5-iteration `run_environment_create`
+//! state machine, its ~25 sequential Postgres queries, its 5 redundant worker
+//! `GET /v1/vms/{vm_id}` probes, `start_inline_setup`, and the post-create
+//! 11-table `Environment` reload:
+//!
+//! 1. Pre-claim in-memory resolution from the prefetched `EnvironmentRow` +
+//!    preset template config (0 Postgres RTTs on the common path).
+//! 2. `runtime.claim_with_details` (`POST /v1/vms`) outside any DB transaction.
+//! 3. TX1: re-fence authority, record `(sandbox_claim_name, sandbox_claim_uid)`,
+//!    insert the Pod-scoped `sandbox_workspace_bindings` row + `pg_notify`, and
+//!    wake any parked in-process `BindWorkspace` RPC immediately.
+//! 4. In parallel: fetch the VM's virtual IP (`observe_member`) and read
+//!    `cw-daemon` readiness + `defaults_generation` over the metal daemon tunnel.
+//! 5. TX3 (`commit_single_pass_create_tx3`): atomically update backend
+//!    `pod_ip`/`pod_name`, transition `creating -> running`, fold no-op setup
+//!    completion (`setup_phase = 2`, `setup_complete = true`), mark the inline
+//!    claim done, release the org mutation lease, record the `Created` audit
+//!    event, and return `DirectCreateApiSnapshot`.
+
+use std::time::{Duration, Instant};
+
+use codewire_server_core::org_deletion::OrganizationMutationLeaseHandle;
+
+use super::super::activity_authority::{ActivityAuthority, await_external_mutation};
+use super::super::env_data::{EnvironmentRow, load_environment};
+use super::super::environment_auth::WorkspaceCredentialScope;
+use super::super::setup::DaemonReadiness;
+use super::super::start_timing::{
+    duration_ms, record_create_milestone, start_profile, with_since_accepted,
+};
+use super::super::workspace_binding::{
+    BindingRecord, fast_bind::FoldedBindLog, pod_scope_capture,
+    write_binding_with_plain_interception_and_log,
+};
+use super::direct_warm::{
+    InlineCreatedAudit, SinglePassCreateTarget, SinglePassCreateTx3Input,
+    commit_single_pass_create_tx3,
+};
+use super::{
+    CREATE_MUTATION_STATES, CreateHandover, create_command_cancelled, environment_claim_opts,
+    environment_rendering_intent, handle_environment_create_before_setup,
+    load_environment_template_config_for_runtime, observe_create_stage,
+    ready_timeout_for_environment, resolve_environment_template_config_in_memory,
+};
+use crate::runtime::Placement;
+use crate::sandbox::host_keys::RecordedHostKeys;
+use crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
+use crate::start_metrics::{CreateMilestone, StartPath, StartStage};
+use crate::worker::{JobPayload, WorkerContext};
+
+/// Total budget for the post-bind `cw-daemon` readiness probe on `metal-v2`.
+const METAL_DAEMON_STATUS_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// Retry window while `cw-daemon` finishes `BindWorkspace` and flips
+/// `Starting -> Ready` with `WORKSPACE_DEFAULTS_DIAGNOSTIC`.
+const METAL_DAEMON_RETRY_WINDOW: Duration = Duration::from_millis(1_500);
+const METAL_DAEMON_RETRY_POLL: Duration = Duration::from_millis(10);
+
+/// In-memory context carried from `POST /environments` into the single-pass
+/// `metal-v2` inline create fast path.
+pub struct MetalInlineCreateContext<'a> {
+    pub prefetched_row: Option<EnvironmentRow>,
+    pub prefetched_template_config: Option<(String, String)>,
+    pub org_mutation_lease: Option<&'a OrganizationMutationLeaseHandle>,
+    pub created_audit: Option<InlineCreatedAudit>,
+    pub accepted_at: Instant,
+}
+
+/// Pure eligibility gate for the single-pass `metal-v2` inline create path.
+///
+/// Snapshot restores, forks, confidential sandboxes, and sandboxes carrying
+/// credentials or bound secrets (which require front-door refusal watching)
+/// fall back cleanly to [`handle_environment_create_before_setup`].
+pub(crate) fn can_single_pass_metal_inline_create(env: &EnvironmentRow) -> bool {
+    env.runtime_profile == RUNTIME_PROFILE_METAL_V2
+        && env.env_type == "sandbox"
+        && env.isolation_tier != "confidential"
+        && env.source_snapshot_id.is_none()
+        && env.project_spec.secrets.is_empty()
+        && env.project_spec.credentials.is_none()
+        && !create_command_cancelled(&env.state, &env.desired_state)
+}
+
+/// Executes a single-pass `metal-v2` inline create after
+/// `ActivityAuthority::claim_inline_creating` has already claimed generation 1,
+/// transitioned `pending -> creating`, and inserted the `metal-v2` backend row.
+#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %payload.environment_id))]
+pub async fn try_metal_v2_inline_create(
+    ctx: &WorkerContext,
+    payload: &JobPayload,
+    authority: &ActivityAuthority,
+    inline: MetalInlineCreateContext<'_>,
+) -> anyhow::Result<Option<CreateHandover>> {
+    let env_id = payload.environment_id.as_str();
+    let runtime = ctx.require_runtime()?;
+
+    let mut row = match inline.prefetched_row {
+        Some(mut row) => {
+            if row.state == "pending" {
+                row.state = "creating".to_owned();
+            }
+            row.operation_generation = authority.operation_generation();
+            row
+        }
+        None => load_environment(&ctx.pool, env_id).await?,
+    };
+    if !can_single_pass_metal_inline_create(&row) || pod_scope_capture(&row).is_none() {
+        return handle_environment_create_before_setup(ctx, payload, authority).await;
+    }
+
+    let (image_ref, template_base) = match resolve_environment_template_config_in_memory(
+        ctx.sandbox_cfg.standard_runtime.as_ref(),
+        &row,
+        inline.prefetched_template_config.as_ref(),
+    ) {
+        Some(cfg) => cfg,
+        None => {
+            load_environment_template_config_for_runtime(
+                &ctx.pool,
+                ctx.sandbox_cfg.standard_runtime.as_ref(),
+                &row,
+            )
+            .await?
+        }
+    };
+    let intent = environment_rendering_intent(
+        &image_ref,
+        &template_base,
+        &row,
+        authority.operation_generation(),
+    )?;
+    runtime.check_rendering(&intent)?;
+    if let Err(err) = runtime.check_runtime_profile(&intent) {
+        anyhow::bail!("runtime profile: {err}");
+    }
+    let claim_opts = environment_claim_opts(
+        &image_ref,
+        &template_base,
+        &row,
+        authority.operation_generation(),
+    );
+
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let profile = start_profile(&ctx.sandbox_cfg, &row);
+    let claim_started = Instant::now();
+
+    // Launch the VM on `cw-metal-worker` outside any Postgres transaction so
+    // DB connections are never held across VM boot/restore latency.
+    let created =
+        await_external_mutation(runtime.claim_with_details(&placement, &claim_opts)).await?;
+    let claim_elapsed = claim_started.elapsed();
+    let vm_id = created.claim.name;
+    let claim_uid = created.claim.uid;
+    observe_create_stage(
+        StartStage::CreateClaim,
+        StartPath::Cold,
+        profile,
+        claim_elapsed,
+    );
+
+    // TX1: Re-fence authority, store `(sandbox_claim_name, sandbox_claim_uid)`,
+    // and commit the Pod-scoped workspace binding + `pg_notify` in one commit.
+    let bind_started = Instant::now();
+    let mut tx = authority.pool().begin().await?;
+    let locked_env = authority
+        .lock_transaction_for_states_with_env(&mut tx, CREATE_MUTATION_STATES)
+        .await?;
+    row = locked_env;
+    let Some(captured) = pod_scope_capture(&row) else {
+        tx.rollback().await?;
+        anyhow::bail!("metal-v2 inline create: workspace bootstrap capture missing");
+    };
+    let updated = sqlx::query(
+        "UPDATE sandbox_environment_backend
+            SET sandbox_claim_name = $1, sandbox_claim_uid = $2
+          WHERE environment_id = $3
+            AND namespace = $4",
+    )
+    .bind(&vm_id)
+    .bind(&claim_uid)
+    .bind(env_id)
+    .bind(RUNTIME_PROFILE_METAL_V2)
+    .execute(&mut *tx)
+    .await?;
+    anyhow::ensure!(
+        updated.rows_affected() == 1,
+        "sandbox backend row missing during metal-v2 claim bookkeeping"
+    );
+
+    let bind_record = BindingRecord {
+        environment_id: env_id.to_owned(),
+        organization_id: row.org_id.clone(),
+        pod_uid: claim_uid.clone(),
+        namespace: RUNTIME_PROFILE_METAL_V2.to_owned(),
+        pod_name: vm_id.clone(),
+        claim_uid: claim_uid.clone(),
+        sandbox_uid: claim_uid.clone(),
+        workspace_pvc_uid: None,
+        operation_generation: captured.operation_generation,
+        projection_selection_sha256: captured.projection_selection_sha256,
+        managed_credential_clients: captured.managed_credential_clients,
+        credential_scope: WorkspaceCredentialScope::Pod,
+    };
+    let folded_bind_log = FoldedBindLog {
+        log_id: uuid::Uuid::new_v4().simple().to_string(),
+        base_meta: serde_json::json!({
+            "duration_ms": duration_ms(bind_started.elapsed()),
+            "namespace": RUNTIME_PROFILE_METAL_V2,
+            "pod_uid": claim_uid,
+        }),
+        record_since_accepted: true,
+    };
+    write_binding_with_plain_interception_and_log(
+        &mut tx,
+        &bind_record,
+        false,
+        Some(&folded_bind_log),
+    )
+    .await?;
+    tx.commit().await?;
+
+    // Wake any `BindWorkspace` long-poll parked on this replica immediately.
+    if let Some(notifications) = &ctx.binding_notifications {
+        notifications.notify(&claim_uid);
+    }
+    observe_create_stage(
+        StartStage::WorkspaceBind,
+        StartPath::Cold,
+        profile,
+        bind_started.elapsed(),
+    );
+
+    // Overlap member IP observation / readiness proof with the `cw-daemon`
+    // readiness read over the metal daemon tunnel.
+    let gateway_started = Instant::now();
+    let ready_timeout = ready_timeout_for_environment(&ctx.sandbox_cfg, &row);
+    let host_keys = RecordedHostKeys(&ctx.pool);
+    let ((proven_pod_uid, pod_ip), daemon) = authority
+        .run_while_authoritative_for_states_after_commit(CREATE_MUTATION_STATES, async {
+            let prove_ip_fut = async {
+                let member = runtime.observe_member(&placement, &vm_id).await?;
+                if let Some(member) = member
+                    && member.phase.as_deref() == Some("Running")
+                    && member.uid.as_deref() == Some(claim_uid.as_str())
+                    && !member.ip.is_empty()
+                {
+                    return Ok::<_, anyhow::Error>((claim_uid.clone(), member.ip));
+                }
+                let proven = runtime
+                    .prove_access_fast(
+                        &placement,
+                        env_id,
+                        ready_timeout,
+                        &host_keys,
+                        ctx.host_key_notifications.clone(),
+                        None,
+                    )
+                    .await?;
+                let ip = runtime
+                    .observe_member(&placement, &vm_id)
+                    .await?
+                    .map(|m| m.ip)
+                    .unwrap_or_default();
+                anyhow::ensure!(!ip.is_empty(), "metal VM {vm_id} reported empty virtual IP");
+                Ok((proven, ip))
+            };
+            let daemon_fut = read_metal_daemon_readiness(ctx, env_id);
+            let (prove_res, daemon) = tokio::join!(prove_ip_fut, daemon_fut);
+            Ok((prove_res?, daemon))
+        })
+        .await?;
+    let gateway_elapsed = gateway_started.elapsed();
+    let accepted = Some(inline.accepted_at.elapsed());
+
+    observe_create_stage(
+        StartStage::AccessReady,
+        StartPath::Cold,
+        profile,
+        gateway_elapsed,
+    );
+    if let Some(since) = accepted {
+        record_create_milestone(
+            env_id,
+            CreateMilestone::AccessReady,
+            StartPath::Cold,
+            profile,
+            since,
+        );
+    }
+
+    let gateway_meta = with_since_accepted(
+        Some(serde_json::json!({
+            "duration_ms": duration_ms(gateway_elapsed),
+            "namespace": RUNTIME_PROFILE_METAL_V2,
+        })),
+        accepted,
+    );
+    let (daemon_ready, defaults_generation, daemon_msg_meta) = match daemon {
+        Some(d) => (
+            d.state == "ready",
+            d.defaults_generation,
+            Some(super::super::setup::daemon_ready_log(&d)),
+        ),
+        None => (false, None, None),
+    };
+    let (created_audit_event, created_audit_done) = inline
+        .created_audit
+        .map(InlineCreatedAudit::into_parts)
+        .unzip();
+
+    // TX3: Atomically store `pod_ip`/`pod_name`, transition `creating -> running`,
+    // fold no-op setup completion, mark inline claim done, release org mutation
+    // lease, record the `Created` audit event, and return `DirectCreateApiSnapshot`.
+    let committed = commit_single_pass_create_tx3(
+        authority,
+        SinglePassCreateTx3Input {
+            target: SinglePassCreateTarget {
+                namespace: RUNTIME_PROFILE_METAL_V2.to_owned(),
+                claim_name: vm_id.clone(),
+                claim_uid: claim_uid.clone(),
+                pod_name: vm_id,
+                pod_uid: claim_uid,
+                pod_ip,
+            },
+            proven_pod_uid,
+            gateway_meta,
+            daemon_ready,
+            defaults_generation,
+            daemon_msg_meta,
+            accepted,
+            org_mutation_lease_id: inline
+                .org_mutation_lease
+                .map(|handle| handle.lease_id().to_owned()),
+            created_audit_event,
+        },
+    )
+    .await?;
+
+    if committed.org_mutation_lease_released
+        && let Some(lease_handle) = inline.org_mutation_lease
+    {
+        lease_handle.mark_released_atomically();
+    }
+    if committed.created_audit_recorded
+        && let Some(done) = created_audit_done
+    {
+        done.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    let handover = committed.handover;
+    if handover.setup_completed() {
+        if let Some(since) = accepted {
+            record_create_milestone(
+                env_id,
+                CreateMilestone::SetupComplete,
+                StartPath::Cold,
+                profile,
+                since,
+            );
+        }
+        tracing::info!(
+            environment_id = env_id,
+            "environment.setup completed inline in single-pass metal-v2 create"
+        );
+    }
+    Ok(Some(handover))
+}
+
+/// Queries `cw-daemon` over the `metal-v2` tunnel, retrying briefly while
+/// `cw-daemon` finishes `BindWorkspace` and reports `Ready` with its
+/// `WORKSPACE_DEFAULTS_DIAGNOSTIC` generation so TX3 can fold no-op setup in
+/// one pass.
+async fn read_metal_daemon_readiness(ctx: &WorkerContext, env_id: &str) -> Option<DaemonReadiness> {
+    let runtime = ctx.runtime.as_deref()?;
+    let deadline = tokio::time::Instant::now() + METAL_DAEMON_STATUS_TIMEOUT;
+    let retry_deadline = tokio::time::Instant::now() + METAL_DAEMON_RETRY_WINDOW;
+    let mut last_readiness: Option<DaemonReadiness> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return last_readiness;
+        }
+        let status = tokio::time::timeout(
+            remaining,
+            crate::daemon_rpc::environment_daemon_status_for_worker_at_pod_ip(
+                &ctx.pool,
+                Some(runtime),
+                &ctx.sandbox_cfg.session_secret,
+                RUNTIME_PROFILE_METAL_V2,
+                env_id,
+                None,
+            ),
+        )
+        .await;
+        match status {
+            Ok(Ok(status)) => {
+                let state = crate::daemon_rpc::daemon_state_token(status.state);
+                let defaults_generation = status
+                    .diagnostics
+                    .iter()
+                    .find(|d| {
+                        d.healthy && d.name == codewire_daemon_proto::WORKSPACE_DEFAULTS_DIAGNOSTIC
+                    })
+                    .and_then(|d| codewire_daemon_proto::workspace_defaults_generation(&d.message));
+                let readiness = DaemonReadiness {
+                    state,
+                    defaults_generation,
+                    message: status.message,
+                };
+                let ready_with_defaults =
+                    readiness.state == "ready" && readiness.defaults_generation.is_some();
+                let terminal_non_ready = matches!(
+                    readiness.state,
+                    "unhealthy" | "upgrade_required" | "unsupported"
+                );
+                if ready_with_defaults
+                    || terminal_non_ready
+                    || tokio::time::Instant::now() >= retry_deadline
+                {
+                    return Some(readiness);
+                }
+                last_readiness = Some(readiness);
+                tokio::time::sleep(METAL_DAEMON_RETRY_POLL).await;
+            }
+            Ok(Err(codewire_server_core::AppError::Upstream(_)))
+                if tokio::time::Instant::now() < retry_deadline =>
+            {
+                tokio::time::sleep(METAL_DAEMON_RETRY_POLL).await;
+            }
+            _ => return last_readiness,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::template::StandardStorageLayout;
+    use codewire_project::ProjectSpec;
+
+    fn sample_metal_row() -> EnvironmentRow {
+        EnvironmentRow {
+            id: "env-metal-1".to_owned(),
+            org_id: "org-metal-1".to_owned(),
+            preset_id: None,
+            env_type: "sandbox".to_owned(),
+            state: "creating".to_owned(),
+            desired_state: "started".to_owned(),
+            external_cleanup_completed_at: None,
+            cpu_millicores: 1000,
+            memory_mb: 1024,
+            disk_gb: 120,
+            source_snapshot_id: None,
+            isolation_tier: "standard".to_owned(),
+            dedicated_cpu: false,
+            systemd_workspace: true,
+            runtime_profile: RUNTIME_PROFILE_METAL_V2.to_owned(),
+            storage_layout: StandardStorageLayout::Filesystem,
+            systemd_environments_enabled: true,
+            never_ran: true,
+            ttl_seconds: Some(3600),
+            project_spec: ProjectSpec::default(),
+            operation_generation: 1,
+            projection_selection: Ok(None),
+            managed_credential_clients: Ok(Default::default()),
+        }
+    }
+
+    #[test]
+    fn single_pass_metal_inline_eligibility_gates_profile_snapshot_credentials_and_cancel() {
+        let row = sample_metal_row();
+        assert!(can_single_pass_metal_inline_create(&row));
+
+        let mut oci = sample_metal_row();
+        oci.project_spec.image = "ubuntu:24.04".to_owned();
+        assert!(can_single_pass_metal_inline_create(&oci));
+
+        let mut non_metal = sample_metal_row();
+        non_metal.runtime_profile = "standard".to_owned();
+        assert!(!can_single_pass_metal_inline_create(&non_metal));
+
+        let mut confidential = sample_metal_row();
+        confidential.isolation_tier = "confidential".to_owned();
+        assert!(!can_single_pass_metal_inline_create(&confidential));
+
+        let mut from_snapshot = sample_metal_row();
+        from_snapshot.source_snapshot_id = Some("snap-1".to_owned());
+        assert!(!can_single_pass_metal_inline_create(&from_snapshot));
+
+        let mut with_secrets = sample_metal_row();
+        with_secrets.project_spec.secrets.project = "proj-1".to_owned();
+        assert!(!can_single_pass_metal_inline_create(&with_secrets));
+
+        let mut cancelled = sample_metal_row();
+        cancelled.desired_state = "destroyed".to_owned();
+        assert!(!can_single_pass_metal_inline_create(&cancelled));
+    }
+}

@@ -109,7 +109,10 @@ pub use atomic_lease::{
 };
 #[cfg(test)]
 use tx3::{DirectCreateCommitEntries, can_fast_path_noop_setup};
-pub(super) use tx3::{DirectCreateTx3Input, commit_direct_create_tx3};
+pub(super) use tx3::{
+    DirectCreateTx3Input, SinglePassCreateTarget, SinglePassCreateTx3Input,
+    commit_direct_create_tx3, commit_single_pass_create_tx3,
+};
 use tx3::{DirectDaemonRead, prove_direct_warm_access};
 
 use codewire_server_core::org_deletion::OrganizationMutationLeaseHandle;

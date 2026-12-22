@@ -32,7 +32,7 @@ impl InlineCreatedAudit {
         Self { event, recorded }
     }
 
-    pub(super) fn into_parts(self) -> (crate::audit::Event, Arc<AtomicBool>) {
+    pub(in super::super) fn into_parts(self) -> (crate::audit::Event, Arc<AtomicBool>) {
         (self.event, self.recorded)
     }
 }
