@@ -24,7 +24,11 @@ fn key(byte: u8) -> NodePublic {
 fn node(key: NodePublic, addresses: &[IpAddr]) -> Node {
     Node {
         id: Uuid::new_v4(),
-        as_of: "2026-07-11T12:00:00Z".parse().unwrap(),
+        as_of: time::OffsetDateTime::parse(
+            "2026-07-11T12:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap(),
         key,
         disco_key: DiscoPublic::default(),
         preferred_derp: 1,

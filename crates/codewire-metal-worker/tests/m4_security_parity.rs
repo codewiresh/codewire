@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::Utc;
 use codewire_metal_worker::cgroup::{
     CgroupManager, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX, InMemoryCgroupManager,
     LinuxCgroupV2Manager, VMM_MEMORY_OVERHEAD_MIB, validate_cgroup_v2_limits,
@@ -53,6 +52,7 @@ use codewire_metal_worker::vmm::{
     MAX_DISK_MAX_IOPS, MAX_DISK_REFILL_TIME_MS, MIN_DISK_MAX_BW_BYTES_PER_SEC, MIN_DISK_MAX_IOPS,
     MIN_DISK_REFILL_TIME_MS, VmmLaunchSpec,
 };
+use time::OffsetDateTime;
 use tower::ServiceExt as _;
 
 const CHUNK_SIZE: u32 = 16 * 1024;
@@ -490,7 +490,7 @@ async fn m4_epoch_fencing_rejects_split_brain_and_stale_replayed_rpcs() {
     let vip = Ipv4Addr::new(100, 96, 4, 20);
     let vm_id = "sandbox-m4-mig";
     let mig_id = "mig-m4-001";
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
 
     // (a) MigrationStateMachine split-brain transition guards.
     assert!(
@@ -556,7 +556,7 @@ async fn m4_epoch_fencing_rejects_split_brain_and_stale_replayed_rpcs() {
         source_node: "node-a".into(),
         fenced_epoch: 1,
         state_digest_sha256: "a".repeat(64),
-        fenced_at: Utc::now(),
+        fenced_at: OffsetDateTime::now_utc(),
     };
     sm.record_source_fenced(fence_receipt)
         .expect("source fenced");
@@ -1575,7 +1575,7 @@ async fn m4_auth_middleware_fails_closed_across_all_protected_routes_and_credent
             owner_node: "node-b".into(),
             previous_owner_node: Some("node-a".into()),
             migration_id: "m1".into(),
-            now_unix_secs: Utc::now().timestamp(),
+            now_unix_secs: OffsetDateTime::now_utc().unix_timestamp(),
             ttl_secs: 60,
         })
         .expect("cert");
@@ -1598,7 +1598,7 @@ async fn m4_auth_middleware_fails_closed_across_all_protected_routes_and_credent
             source_node: "node-a".into(),
             fenced_epoch: 1,
             state_digest_sha256: "0".repeat(64),
-            fenced_at: Utc::now(),
+            fenced_at: OffsetDateTime::now_utc(),
         },
     })
     .expect("json");

@@ -680,7 +680,11 @@ fn node(byte: u8) -> codewire_tailnet::node::Node {
     let id = uuid::Uuid::new_v4();
     codewire_tailnet::node::Node {
         id,
-        as_of: "2026-10-24T12:00:00Z".parse().unwrap(),
+        as_of: time::OffsetDateTime::parse(
+            "2026-10-24T12:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap(),
         key: codewire_tailnet::node::NodePublic::from_raw([byte; 32]),
         disco_key: codewire_tailnet::node::DiscoPublic::from_raw([byte + 1; 32]),
         preferred_derp: 1,

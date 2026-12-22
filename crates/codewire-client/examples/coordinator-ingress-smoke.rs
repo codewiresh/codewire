@@ -36,7 +36,11 @@ fn smoke_error(message: impl Into<String>) -> Box<dyn Error> {
 fn sample_node(id: Uuid, marker: u8) -> Node {
     Node {
         id,
-        as_of: "2026-07-12T12:00:00Z".parse().expect("fixed timestamp"),
+        as_of: time::OffsetDateTime::parse(
+            "2026-07-12T12:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .expect("fixed timestamp"),
         key: NodePublic::from_raw([marker; 32]),
         disco_key: DiscoPublic::from_raw([marker.wrapping_add(1); 32]),
         preferred_derp: i32::from(marker),

@@ -87,7 +87,7 @@ async fn main() -> anyhow::Result<()> {
     session
         .update_node(&Node {
             id: node_id,
-            as_of: chrono::Utc::now(),
+            as_of: time::OffsetDateTime::now_utc(),
             key: NodePublic::from_raw(key),
             disco_key: DiscoPublic::from_raw(disco),
             preferred_derp: derp_region,

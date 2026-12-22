@@ -3,7 +3,7 @@
 use std::fs;
 use std::sync::{Arc, PoisonError};
 
-use chrono::Utc;
+use time::OffsetDateTime;
 
 use crate::ch_api::{DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::error::WorkerError;
@@ -390,7 +390,7 @@ impl MetalVmManager {
             source_node: self.config.node_name.clone(),
             fenced_epoch: req.expected_epoch,
             state_digest_sha256,
-            fenced_at: Utc::now(),
+            fenced_at: OffsetDateTime::now_utc(),
         })
     }
 
@@ -407,7 +407,8 @@ impl MetalVmManager {
                     .into(),
             )
         })?;
-        verifier.verify_certificate(&req.certificate, Utc::now().timestamp())?;
+        verifier
+            .verify_certificate(&req.certificate, OffsetDateTime::now_utc().unix_timestamp())?;
 
         let (handle, receive_task) = {
             let mut shard = self

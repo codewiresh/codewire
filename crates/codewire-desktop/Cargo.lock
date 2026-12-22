@@ -1278,7 +1278,6 @@ dependencies = [
  "buffa",
  "buffa-types",
  "bytes",
- "chrono",
  "codewire",
  "codewire-proto",
  "codewire-tailnet",
@@ -1297,6 +1296,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.18",
+ "time",
  "tiny_http",
  "tokio",
  "tokio-rustls",
@@ -1369,7 +1369,6 @@ version = "0.1.0"
 dependencies = [
  "blake2",
  "boringtun",
- "chrono",
  "codewire-netstack",
  "crc32fast",
  "crypto_box",
@@ -1380,6 +1379,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -1965,6 +1965,9 @@ name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "derive_more"

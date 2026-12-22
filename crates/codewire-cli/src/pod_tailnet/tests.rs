@@ -309,7 +309,7 @@ fn conn_options(
 fn peer_node(key: NodePublic, disco: DiscoPublic, endpoint: SocketAddr, ip: Ipv6Addr) -> Node {
     Node {
         id: Uuid::new_v4(),
-        as_of: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        as_of: time::OffsetDateTime::UNIX_EPOCH,
         key,
         disco_key: disco,
         preferred_derp: 1,

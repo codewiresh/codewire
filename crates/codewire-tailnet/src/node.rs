@@ -26,9 +26,29 @@
 
 use std::net::SocketAddr;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use time::OffsetDateTime;
 use uuid::Uuid;
+
+mod utc_rfc3339 {
+    use serde::{Deserializer, Serializer};
+    use time::{OffsetDateTime, UtcOffset};
+
+    pub fn serialize<S: Serializer>(
+        value: &OffsetDateTime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let utc = value.to_offset(UtcOffset::UTC);
+        time::serde::rfc3339::serialize(&utc, serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OffsetDateTime, D::Error> {
+        let dt = time::serde::rfc3339::deserialize(deserializer)?;
+        Ok(dt.to_offset(UtcOffset::UTC))
+    }
+}
 
 /// Length of a raw Curve25519 public key on the wire.
 pub const KEY_LEN: usize = 32;
@@ -316,7 +336,8 @@ pub struct Node {
     /// UUID for a client).
     pub id: Uuid,
     /// Timestamp this record was produced.
-    pub as_of: DateTime<Utc>,
+    #[serde(with = "utc_rfc3339")]
+    pub as_of: OffsetDateTime,
     /// WireGuard node public key.
     pub key: NodePublic,
     /// Disco public key (used for direct-path discovery).
@@ -434,7 +455,11 @@ mod tests {
         // No derp_latency → key must be absent, matching Go omitempty.
         let n = Node {
             id: Uuid::nil(),
-            as_of: "2026-06-19T12:00:00Z".parse().unwrap(),
+            as_of: OffsetDateTime::parse(
+                "2026-06-19T12:00:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap(),
             key: NodePublic::default(),
             disco_key: DiscoPublic::default(),
             preferred_derp: 1,
@@ -489,5 +514,18 @@ mod tests {
         let r: Result<NodePublic, _> =
             serde_json::from_str(&format!("\"discokey:{}\"", "00".repeat(KEY_LEN)));
         assert!(r.is_err(), "nodekey parser must reject discokey prefix");
+    }
+
+    #[test]
+    fn node_as_of_rfc3339_normalizes_utc_and_preserves_subsecs() {
+        let with_offset = r#"{"id":"12345678-1234-5678-1234-567812345678","as_of":"2026-06-19T14:00:00.123456789+02:00","key":"nodekey:0000000000000000000000000000000000000000000000000000000000000001","disco_key":"discokey:0000000000000000000000000000000000000000000000000000000000000002","preferred_derp":3,"endpoints":[],"addresses":[]}"#;
+        let n: Node = serde_json::from_str(with_offset).unwrap();
+        assert_eq!(n.as_of.offset(), time::UtcOffset::UTC);
+        assert_eq!(n.as_of.nanosecond(), 123_456_789);
+        let serialized = serde_json::to_string(&n).unwrap();
+        assert!(
+            serialized.contains(r#""as_of":"2026-06-19T12:00:00.123456789Z""#),
+            "expected UTC RFC3339Nano, got {serialized}"
+        );
     }
 }

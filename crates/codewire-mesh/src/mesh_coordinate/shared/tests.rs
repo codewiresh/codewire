@@ -105,7 +105,11 @@ async fn without_nats_at_startup_mesh_serves_its_own_sessions_and_stays_ready() 
     let (session_id, _close) = crate::mesh_coordinate::register(&state, &peer, tx).unwrap();
     let node = codewire_tailnet::node::Node {
         id: peer.peer_id,
-        as_of: "2026-11-13T12:00:00Z".parse().unwrap(),
+        as_of: time::OffsetDateTime::parse(
+            "2026-11-13T12:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap(),
         key: codewire_tailnet::node::NodePublic::from_raw([0x44; 32]),
         disco_key: codewire_tailnet::node::DiscoPublic::from_raw([0x45; 32]),
         preferred_derp: 1,
@@ -289,7 +293,11 @@ mod nats_tests {
     fn node(peer: &AuthorizedPeer, key: u8) -> Node {
         Node {
             id: peer.peer_id,
-            as_of: "2026-11-13T12:00:00Z".parse().unwrap(),
+            as_of: time::OffsetDateTime::parse(
+                "2026-11-13T12:00:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap(),
             key: NodePublic::from_raw([key; 32]),
             disco_key: DiscoPublic::from_raw([key.wrapping_add(1); 32]),
             preferred_derp: 1,

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use chrono::Utc;
+use time::OffsetDateTime;
 
 use crate::admission::{VmAdmissionGate, VmAdmissionPolicy, VmAdmissionRequest};
 use crate::cgroup::{CgroupHandle, CgroupManager};
@@ -443,7 +443,7 @@ impl MetalVmManager {
             &req.certificate,
             req.owner_node_ip,
             req.geneve_port,
-            Utc::now().timestamp(),
+            OffsetDateTime::now_utc().unix_timestamp(),
         )?;
         Ok(update.entry)
     }
@@ -457,7 +457,7 @@ impl MetalVmManager {
                 "worker has no EpochVerifier configured; refusing overlay route removal".into(),
             )
         })?;
-        overlay.remove_route(&req.certificate, Utc::now().timestamp())
+        overlay.remove_route(&req.certificate, OffsetDateTime::now_utc().unix_timestamp())
     }
 
     /// Return all active routes in this worker's local overlay dataplane.
@@ -742,7 +742,7 @@ impl MetalVmManager {
             pagemap_verified: self.pagemap_verified,
             image_digest: req.image_digest,
             image_ref: req.image_ref,
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             stopped_at: None,
         };
 
@@ -876,7 +876,7 @@ impl MetalVmManager {
             _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
         };
         vm.record.phase = VmPhase::Stopped;
-        vm.record.stopped_at = Some(Utc::now());
+        vm.record.stopped_at = Some(OffsetDateTime::now_utc());
         Ok(vm.record.clone())
     }
 

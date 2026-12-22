@@ -27,12 +27,12 @@ rustls-pki-types = "1"
 webpki-roots = "1"
 
 # Node wire types (#48). The Node JSON preserves the Tailscale-compatible
-# shape, so serde drives the byte-for-byte parity; uuid/chrono mirror Go's
+# shape, so serde drives the byte-for-byte parity; uuid/time mirror Go's
 # uuid.UUID / time.Time.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
-chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
+time = { workspace = true, features = ["formatting", "parsing", "serde-well-known"] }
 thiserror = "2"
 crc32fast = { workspace = true }
 tracing = { workspace = true }

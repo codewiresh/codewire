@@ -358,7 +358,7 @@ pub(crate) async fn record_warm_exec_access(
     let disco_private = DiscoPrivate::generate(&mut OsRng);
     let initial_node = Node {
         id: client_id,
-        as_of: chrono::Utc::now(),
+        as_of: time::OffsetDateTime::now_utc(),
         key: local_node_key,
         disco_key: disco_private.public(),
         preferred_derp: 1,
@@ -401,7 +401,7 @@ async fn connect_tailnet_session(
     let disco_private = DiscoPrivate::generate(&mut OsRng);
     let initial_node = Node {
         id: client_id,
-        as_of: chrono::Utc::now(),
+        as_of: time::OffsetDateTime::now_utc(),
         key: local_node_key,
         disco_key: disco_private.public(),
         preferred_derp: 1,
@@ -1978,7 +1978,7 @@ mod tests {
     fn environment_node(id: Uuid) -> Node {
         Node {
             id,
-            as_of: chrono::Utc::now(),
+            as_of: time::OffsetDateTime::now_utc(),
             key: NodePublic::from_raw([1; 32]),
             disco_key: DiscoPrivate::generate(&mut rand::rngs::OsRng).public(),
             preferred_derp: 1,
@@ -2223,7 +2223,7 @@ mod tests {
         let id = uuid::Uuid::new_v4();
         let node = Node {
             id,
-            as_of: chrono::Utc::now(),
+            as_of: time::OffsetDateTime::now_utc(),
             key: NodePublic::from_raw([1; 32]),
             disco_key: DiscoPrivate::generate(&mut rand::rngs::OsRng).public(),
             preferred_derp: 1,

@@ -1272,7 +1272,11 @@ mod tests {
     fn sample_node(id: Uuid, derp: i32) -> Node {
         Node {
             id,
-            as_of: "2026-06-19T12:00:00Z".parse().unwrap(),
+            as_of: time::OffsetDateTime::parse(
+                "2026-06-19T12:00:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap(),
             key: NodePublic::from_raw([0x11; 32]),
             disco_key: DiscoPublic::from_raw([0x22; 32]),
             preferred_derp: derp,

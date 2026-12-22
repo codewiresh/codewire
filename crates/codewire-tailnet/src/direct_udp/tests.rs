@@ -342,7 +342,7 @@ fn node_with_endpoints(
 ) -> Node {
     Node {
         id: Uuid::new_v4(),
-        as_of: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        as_of: time::OffsetDateTime::UNIX_EPOCH,
         key: node_key,
         disco_key,
         preferred_derp: 1,

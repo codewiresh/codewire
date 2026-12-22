@@ -14,11 +14,11 @@
 
 use std::net::Ipv4Addr;
 
-use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use time::OffsetDateTime;
 use zeroize::Zeroize as _;
 
 use crate::error::WorkerError;
@@ -727,7 +727,8 @@ pub struct SourceFenceReceipt {
     pub source_node: String,
     pub fenced_epoch: u64,
     pub state_digest_sha256: String,
-    pub fenced_at: DateTime<Utc>,
+    #[serde(with = "crate::types::utc_rfc3339")]
+    pub fenced_at: OffsetDateTime,
 }
 
 /// Request sent to target `cw-metal-worker` (`POST /v1/vms/{vm_id}/migrate/commit`)

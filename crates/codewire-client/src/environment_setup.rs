@@ -27,9 +27,10 @@ mod follow;
 mod retry;
 mod wait;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use crate::{
     ClientError, CodewireClient, EnvironmentLog, ErrorCode, StreamLogsRequest, StreamLogsResponse,
@@ -105,8 +106,9 @@ pub fn log_row_from_stream(
 fn timestamp_to_rfc3339(timestamp: Timestamp) -> String {
     u32::try_from(timestamp.nanos)
         .ok()
-        .and_then(|nanos| DateTime::<Utc>::from_timestamp(timestamp.seconds, nanos))
-        .map(|timestamp| timestamp.to_rfc3339_opts(SecondsFormat::Secs, true))
+        .filter(|&nanos| nanos < 1_000_000_000)
+        .and_then(|_| OffsetDateTime::from_unix_timestamp(timestamp.seconds).ok())
+        .and_then(|dt| dt.format(&Rfc3339).ok())
         .unwrap_or_default()
 }
 
@@ -344,4 +346,53 @@ pub fn reported_duration_ms(metadata: Option<&Value>) -> Option<u64> {
     metadata
         .and_then(|metadata| metadata.get("duration_ms"))
         .and_then(metadata_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_to_rfc3339_formats_whole_seconds_and_rejects_out_of_range() {
+        assert_eq!(
+            timestamp_to_rfc3339(Timestamp {
+                seconds: 1_781_870_400,
+                nanos: 987_654_321,
+                ..Default::default()
+            }),
+            "2026-06-19T12:00:00Z"
+        );
+        assert_eq!(
+            timestamp_to_rfc3339(Timestamp {
+                seconds: 0,
+                nanos: 0,
+                ..Default::default()
+            }),
+            "1970-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            timestamp_to_rfc3339(Timestamp {
+                seconds: 1_781_870_400,
+                nanos: -1,
+                ..Default::default()
+            }),
+            ""
+        );
+        assert_eq!(
+            timestamp_to_rfc3339(Timestamp {
+                seconds: 1_781_870_400,
+                nanos: 1_000_000_000,
+                ..Default::default()
+            }),
+            ""
+        );
+        assert_eq!(
+            timestamp_to_rfc3339(Timestamp {
+                seconds: i64::MAX,
+                nanos: 0,
+                ..Default::default()
+            }),
+            ""
+        );
+    }
 }

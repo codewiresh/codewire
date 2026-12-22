@@ -30,7 +30,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 
 use super::{Conn, Options, PeerPath, PeerTransport, Transport, WgDatagram};
 use crate::derp::NodePublic as DerpPublic;
@@ -45,7 +45,7 @@ const B_IP: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x000b)
 fn peer_node(pubkey: &PublicKey, ip: Ipv6Addr) -> Node {
     Node {
         id: Uuid::new_v4(),
-        as_of: DateTime::<Utc>::UNIX_EPOCH,
+        as_of: OffsetDateTime::UNIX_EPOCH,
         key: NodePublic::from_raw(pubkey.to_bytes()),
         disco_key: DiscoPublic::default(),
         preferred_derp: 1,

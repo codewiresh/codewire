@@ -228,7 +228,7 @@ mod tests {
             virtual_ip: Ipv4Addr::new(100, 96, 0, 10),
             tenant_vni: 100,
             migration_epoch: 1,
-            created_at: chrono::Utc::now(),
+            created_at: time::OffsetDateTime::now_utc(),
             stopped_at: None,
         }
     }

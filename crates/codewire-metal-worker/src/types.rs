@@ -2,8 +2,57 @@
 
 use std::net::Ipv4Addr;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+/// UTC-normalized RFC 3339 serde and formatting helpers for worker timestamps.
+pub(crate) mod utc_rfc3339 {
+    use serde::{Deserializer, Serializer};
+    use time::format_description::well_known::Rfc3339;
+    use time::{OffsetDateTime, UtcOffset};
+
+    pub fn format(value: OffsetDateTime) -> String {
+        value
+            .to_offset(UtcOffset::UTC)
+            .format(&Rfc3339)
+            .unwrap_or_default()
+    }
+
+    pub fn serialize<S: Serializer>(
+        value: &OffsetDateTime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let utc = value.to_offset(UtcOffset::UTC);
+        time::serde::rfc3339::serialize(&utc, serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OffsetDateTime, D::Error> {
+        let dt = time::serde::rfc3339::deserialize(deserializer)?;
+        Ok(dt.to_offset(UtcOffset::UTC))
+    }
+
+    pub mod option {
+        use serde::{Deserializer, Serializer};
+        use time::{OffsetDateTime, UtcOffset};
+
+        pub fn serialize<S: Serializer>(
+            value: &Option<OffsetDateTime>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let utc = value.map(|dt| dt.to_offset(UtcOffset::UTC));
+            time::serde::rfc3339::option::serialize(&utc, serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<OffsetDateTime>, D::Error> {
+            let dt = time::serde::rfc3339::option::deserialize(deserializer)?;
+            Ok(dt.map(|dt| dt.to_offset(UtcOffset::UTC)))
+        }
+    }
+}
 
 use crate::migration::INITIAL_MIGRATION_EPOCH;
 use crate::uffd_r2::R2WakeSource;
@@ -189,8 +238,10 @@ pub struct VmRecord {
     /// the node's baked default `systemd` workspace image).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_ref: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub stopped_at: Option<DateTime<Utc>>,
+    #[serde(with = "utc_rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(default, with = "utc_rfc3339::option")]
+    pub stopped_at: Option<OffsetDateTime>,
 }
 
 fn default_migration_epoch() -> u64 {
@@ -341,5 +392,41 @@ mod tests {
         let attest_dbg = format!("{attest:?}");
         assert!(!attest_dbg.contains("super-secret-attest-token"));
         assert!(attest_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn utc_rfc3339_serde_preserves_wire_parity() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Sample {
+            #[serde(with = "utc_rfc3339")]
+            required: OffsetDateTime,
+            #[serde(default, with = "utc_rfc3339::option")]
+            optional: Option<OffsetDateTime>,
+        }
+
+        let from_missing: Sample =
+            serde_json::from_str(r#"{"required":"2026-06-19T14:00:00.5+02:00"}"#).unwrap();
+        assert_eq!(from_missing.optional, None);
+        assert_eq!(
+            utc_rfc3339::format(from_missing.required),
+            "2026-06-19T12:00:00.5Z"
+        );
+        assert_eq!(
+            serde_json::to_string(&from_missing).unwrap(),
+            r#"{"required":"2026-06-19T12:00:00.5Z","optional":null}"#
+        );
+
+        let from_null: Sample =
+            serde_json::from_str(r#"{"required":"2026-06-19T12:00:00Z","optional":null}"#).unwrap();
+        assert_eq!(from_null.optional, None);
+
+        let from_some: Sample = serde_json::from_str(
+            r#"{"required":"2026-06-19T12:00:00Z","optional":"2026-06-19T12:30:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&from_some).unwrap(),
+            r#"{"required":"2026-06-19T12:00:00Z","optional":"2026-06-19T12:30:00Z"}"#
+        );
     }
 }

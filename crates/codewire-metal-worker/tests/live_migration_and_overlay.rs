@@ -8,7 +8,6 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::Utc;
 use codewire_metal_worker::cgroup::InMemoryCgroupManager;
 use codewire_metal_worker::error::WorkerError;
 use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
@@ -30,6 +29,7 @@ use codewire_metal_worker::types::{
 };
 use codewire_metal_worker::uid_pool::DEFAULT_UID_BASE;
 use codewire_metal_worker::vmm::InProcessVmmBackend;
+use time::OffsetDateTime;
 
 fn test_worker(
     node_name: &str,
@@ -137,7 +137,7 @@ fn state_machine_forbids_target_unpause_before_source_fence_and_overlay_cutover(
     let verifier = authority.verifier();
     let vni = derive_tenant_vni("org-alpha");
     let vip = Ipv4Addr::new(100, 96, 2, 5);
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
 
     let mut sm = MigrationStateMachine::start(MigrationStartParams {
         migration_id: "mig-42".into(),
@@ -196,7 +196,7 @@ fn state_machine_forbids_target_unpause_before_source_fence_and_overlay_cutover(
         source_node: "node-a".into(),
         fenced_epoch: 1,
         state_digest_sha256: "abc123".into(),
-        fenced_at: Utc::now(),
+        fenced_at: OffsetDateTime::now_utc(),
     };
     sm.record_source_fenced(receipt)
         .expect("record source fenced");
@@ -233,7 +233,7 @@ fn overlay_dataplane_enforces_monotonic_epoch_fencing_tenant_isolation_and_bpf_e
     let vip = allocator.allocate(vni_alpha).expect("allocate VIP");
     assert_eq!(vip.octets()[0], 100);
     assert!((96..=111).contains(&vip.octets()[1]));
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
 
     // Epoch 1 installed on node-a.
     let cert_e1 = authority
@@ -447,7 +447,7 @@ async fn worker_blocks_unverified_target_unpause_and_permanently_fences_source_e
     ));
 
     // Target must refuse a forged certificate from a rogue keypair and remain Paused.
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     let forged_cert = rogue
         .issue_certificate(EpochIssueParams {
             vm_id: "sandbox-mig-1".into(),
@@ -708,7 +708,7 @@ fn worker_overlay_sync_verifies_ed25519_and_rejects_stale_epoch_replays() {
 
     let vni = derive_tenant_vni("org-overlay");
     let vip = Ipv4Addr::new(100, 96, 20, 1);
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
 
     let cert_e2 = authority
         .issue_certificate(EpochIssueParams {
@@ -798,7 +798,7 @@ fn session_registry_preserves_ssh_and_egress_sessions_across_handoff_and_fences_
 
     let vni = derive_tenant_vni("org-sessions");
     let vip = Ipv4Addr::new(100, 96, 30, 5);
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
 
     let cert_e1 = authority
         .issue_certificate(EpochIssueParams {
@@ -974,7 +974,7 @@ async fn commit_migration_refuses_unpause_when_local_overlay_lags_behind_target_
 
     let vni = derive_tenant_vni("org-lag");
     let vip = Ipv4Addr::new(100, 96, 40, 9);
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
 
     let created = source
         .create_vm(CreateVmRequest {
@@ -1448,7 +1448,7 @@ async fn encrypted_cross_node_stream_migration_end_to_end_and_nonblocking_prepar
         .await
         .expect("fence source");
 
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     let cert = authority
         .issue_certificate(EpochIssueParams {
             vm_id: "sandbox-stream-1".into(),

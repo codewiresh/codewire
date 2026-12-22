@@ -814,7 +814,7 @@ mod app_ports {
         .unwrap();
         let node = |key: [u8; 32], ip| Node {
             id: Uuid::new_v4(),
-            as_of: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            as_of: time::OffsetDateTime::UNIX_EPOCH,
             key: NodePublic::from_raw(key),
             disco_key: DiscoPublic::default(),
             preferred_derp: 1,
@@ -1122,7 +1122,7 @@ fn client_node(id: u128) -> Node {
     let secret = StaticSecret::random_from_rng(OsRng);
     Node {
         id: Uuid::from_u128(id),
-        as_of: chrono::Utc::now(),
+        as_of: time::OffsetDateTime::now_utc(),
         key: NodePublic::from_raw(PublicKey::from(&secret).to_bytes()),
         disco_key: DiscoPrivate::generate(&mut OsRng).public(),
         preferred_derp: 1,

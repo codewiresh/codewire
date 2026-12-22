@@ -26,7 +26,11 @@ fn assert_invalid_node_detail(error: &ConnectError, protocol: Protocol) {
 fn node_with_zero_preferred_derp(id: Uuid) -> ProtoNode {
     let valid = codewire_tailnet::node::Node {
         id,
-        as_of: "2026-11-18T15:00:00Z".parse().unwrap(),
+        as_of: time::OffsetDateTime::parse(
+            "2026-11-18T15:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap(),
         key: NodePublic::from_raw([0x11; 32]),
         disco_key: DiscoPublic::from_raw([0x22; 32]),
         preferred_derp: 1,

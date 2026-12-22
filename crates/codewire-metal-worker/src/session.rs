@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, PoisonError};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::error::WorkerError;
 use crate::migration::{EpochCertificate, EpochVerifier};
@@ -77,8 +77,10 @@ pub struct ActiveSession {
     pub bound_owner_node_ip: Ipv4Addr,
     pub bound_epoch: u64,
     pub handoff_count: u64,
-    pub established_at: DateTime<Utc>,
-    pub last_handoff_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::types::utc_rfc3339")]
+    pub established_at: OffsetDateTime,
+    #[serde(default, with = "crate::types::utc_rfc3339::option")]
+    pub last_handoff_at: Option<OffsetDateTime>,
 }
 
 impl ActiveSession {
@@ -205,7 +207,7 @@ impl SessionRegistry {
             bound_owner_node_ip: route.owner_node_ip,
             bound_epoch: route.active_epoch,
             handoff_count: 0,
-            established_at: Utc::now(),
+            established_at: OffsetDateTime::now_utc(),
             last_handoff_at: None,
         };
         state
@@ -282,7 +284,7 @@ impl SessionRegistry {
             }
         }
 
-        let now_dt = Utc::now();
+        let now_dt = OffsetDateTime::now_utc();
         let mut previous_epoch: Option<u64> = None;
         let mut handed_off_sessions = 0usize;
         let mut preserved_ssh_host_keys = 0usize;

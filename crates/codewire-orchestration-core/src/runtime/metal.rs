@@ -406,7 +406,12 @@ impl MetalDriver {
             snapshot_clearing: false,
             phase,
             phase_reason: rec.phase.as_str().to_owned(),
-            stopped_at: rec.stopped_at,
+            stopped_at: rec.stopped_at.and_then(|ts| {
+                chrono::DateTime::<chrono::Utc>::from_timestamp(
+                    ts.unix_timestamp(),
+                    ts.nanosecond(),
+                )
+            }),
             declared: declared.clone(),
             workspace: declared,
         }

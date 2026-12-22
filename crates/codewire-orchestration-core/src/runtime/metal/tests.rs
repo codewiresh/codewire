@@ -1289,7 +1289,7 @@ fn record_to_member_facts_creating_oci_pull_passes_egress_image_pull_admission()
         pagemap_verified: true,
         image_digest: None,
         image_ref: Some("ubuntu:24.04".to_owned()),
-        created_at: chrono::Utc::now(),
+        created_at: time::OffsetDateTime::now_utc(),
         stopped_at: None,
     };
 

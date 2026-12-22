@@ -66,7 +66,7 @@ use std::sync::{Arc, Mutex};
 
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -311,7 +311,7 @@ impl NodeState {
         };
         Node {
             id: self.id,
-            as_of: now_utc(),
+            as_of: OffsetDateTime::now_utc(),
             key: self.node_key,
             disco_key: self.disco_key,
             preferred_derp: derp,
@@ -714,16 +714,6 @@ async fn apply_local_endpoint_updates(
         };
         emit_node_callback(&node_state, &node);
     }
-}
-
-/// Current wall-clock time as a UTC [`DateTime`], for the `Node.as_of` stamp
-/// (Go's `time.Now()`). `chrono` is built without its `clock` feature here, so
-/// we read the clock via `std::time::SystemTime` and convert.
-fn now_utc() -> DateTime<Utc> {
-    let dur = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    DateTime::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos()).unwrap_or_default()
 }
 
 /// Parse the port out of a Go-style `host:port` listen/dial string.

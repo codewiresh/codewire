@@ -15,9 +15,9 @@ use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use chrono::{DateTime, Utc};
 use prometheus::{Encoder as _, IntCounterVec, IntGauge, Opts, Registry, TextEncoder};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::error::WorkerError;
 use bytecode::{CompiledTapProgram, TC_ACT_OK, compile_tap_ingress_program, eval_tap_bytecode};
@@ -339,7 +339,8 @@ pub struct TapAuditEvent {
     pub dst_port: u16,
     pub proto: u8,
     pub kernel_timestamp_ns: u64,
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "crate::types::utc_rfc3339")]
+    pub timestamp: OffsetDateTime,
 }
 
 /// Sink for structured TAP eBPF drop audit events.
@@ -371,7 +372,7 @@ impl TapAuditSink for TracingTapAuditSink {
             dst_port = event.dst_port,
             proto = event.proto,
             kernel_timestamp_ns = event.kernel_timestamp_ns,
-            timestamp = %event.timestamp.to_rfc3339(),
+            timestamp = %crate::types::utc_rfc3339::format(event.timestamp),
             "tap ebpf packet dropped"
         );
     }
@@ -840,7 +841,7 @@ impl TapIsolationEnforcer {
             dst_port: event.dst_port(),
             proto: event.proto,
             kernel_timestamp_ns: event.timestamp_ns,
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
         };
         self.audit_sink.record(&audit);
         Ok(reason)

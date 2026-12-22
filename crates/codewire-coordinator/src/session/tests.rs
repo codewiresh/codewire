@@ -421,7 +421,11 @@ async fn next_output(rx: &mut mpsc::UnboundedReceiver<SessionOutput>) -> Session
 fn sample_node(id: Uuid, derp: i32) -> Node {
     Node {
         id,
-        as_of: "2026-07-11T12:00:00Z".parse().unwrap(),
+        as_of: time::OffsetDateTime::parse(
+            "2026-07-11T12:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap(),
         key: node_key(id),
         disco_key: disco_key(id),
         preferred_derp: derp,

@@ -22,9 +22,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use chrono::{DateTime, Utc};
 use prometheus::{Encoder as _, IntCounterVec, Opts, Registry, TextEncoder};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::cgroup::{
     CgroupHandle, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX, VMM_MEMORY_OVERHEAD_MIB,
@@ -130,7 +130,8 @@ pub struct AdmissionAuditEvent {
     pub vcpus: u32,
     pub memory_mib: u32,
     pub disk_gib: u32,
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "crate::types::utc_rfc3339")]
+    pub timestamp: OffsetDateTime,
 }
 
 /// Sink for structured admission audit events.
@@ -164,7 +165,7 @@ impl AdmissionAuditSink for TracingAuditSink {
                     vcpus = event.vcpus,
                     memory_mib = event.memory_mib,
                     disk_gib = event.disk_gib,
-                    timestamp = %event.timestamp.to_rfc3339(),
+                    timestamp = %crate::types::utc_rfc3339::format(event.timestamp),
                     "vm admission allowed"
                 );
             }
@@ -186,7 +187,7 @@ impl AdmissionAuditSink for TracingAuditSink {
                     vcpus = event.vcpus,
                     memory_mib = event.memory_mib,
                     disk_gib = event.disk_gib,
-                    timestamp = %event.timestamp.to_rfc3339(),
+                    timestamp = %crate::types::utc_rfc3339::format(event.timestamp),
                     "vm admission denied"
                 );
             }
@@ -1010,6 +1011,6 @@ fn build_audit_event(
         vcpus: req.resources.vcpus,
         memory_mib: req.resources.memory_mib,
         disk_gib: req.resources.disk_gib,
-        timestamp: Utc::now(),
+        timestamp: OffsetDateTime::now_utc(),
     }
 }

@@ -1570,7 +1570,11 @@ mod tests {
         let id = Uuid::new_v4();
         let node = codewire_tailnet::node::Node {
             id,
-            as_of: "2026-07-11T12:00:00Z".parse().unwrap(),
+            as_of: time::OffsetDateTime::parse(
+                "2026-07-11T12:00:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap(),
             key: NodePublic::from_raw([0x11; 32]),
             disco_key: DiscoPublic::from_raw([0x22; 32]),
             preferred_derp: 7,
@@ -1682,7 +1686,11 @@ mod tests {
 
             let sidecar_node = codewire_tailnet::node::Node {
                 id: environment_id,
-                as_of: "2026-07-11T12:00:00Z".parse().unwrap(),
+                as_of: time::OffsetDateTime::parse(
+                    "2026-07-11T12:00:00Z",
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .unwrap(),
                 key: NodePublic::from_raw([0x11; 32]),
                 disco_key: DiscoPublic::from_raw([0x22; 32]),
                 preferred_derp: 7,
@@ -1773,7 +1781,11 @@ mod tests {
 
         let sidecar_node = codewire_tailnet::node::Node {
             id: environment_id,
-            as_of: "2026-07-11T12:00:00Z".parse().unwrap(),
+            as_of: time::OffsetDateTime::parse(
+                "2026-07-11T12:00:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap(),
             key: sidecar_key,
             disco_key: DiscoPublic::from_raw([0x32; 32]),
             preferred_derp: 11,
@@ -1804,7 +1816,11 @@ mod tests {
         let proposed_client_id = Uuid::new_v4();
         let client_node = codewire_tailnet::node::Node {
             id: proposed_client_id,
-            as_of: "2026-07-11T12:00:00Z".parse().unwrap(),
+            as_of: time::OffsetDateTime::parse(
+                "2026-07-11T12:00:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap(),
             key: client_key,
             disco_key: DiscoPublic::from_raw([0x42; 32]),
             preferred_derp: 7,

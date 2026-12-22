@@ -47,6 +47,7 @@ codewire-derp = { workspace = true }
 codewire-tls = { workspace = true, features = ["test-support"] }
 codewire-client = { workspace = true }
 reqwest = { workspace = true }
+time = { workspace = true, features = ["parsing"] }
 tower = { workspace = true }
 codewire-workspace-hack.workspace = true
 

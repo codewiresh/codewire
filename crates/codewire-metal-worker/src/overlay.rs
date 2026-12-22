@@ -19,9 +19,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, PoisonError};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use time::OffsetDateTime;
 
 use crate::error::WorkerError;
 use crate::migration::{EpochCertificate, EpochVerifier};
@@ -114,7 +114,8 @@ pub struct OverlayRouteEntry {
     pub geneve_port: u16,
     pub active_epoch: u64,
     pub flags: u16,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "crate::types::utc_rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 impl OverlayRouteEntry {
@@ -321,7 +322,7 @@ impl OverlayDataplane for InMemoryOverlayDataplane {
             geneve_port,
             active_epoch: cert.epoch,
             flags: OVERLAY_FLAG_ACTIVE | OVERLAY_FLAG_EPOCH_FENCED,
-            updated_at: Utc::now(),
+            updated_at: OffsetDateTime::now_utc(),
         };
 
         state.routes.insert(key, entry.clone());
