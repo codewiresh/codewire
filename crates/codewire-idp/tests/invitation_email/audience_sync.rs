@@ -4,11 +4,11 @@
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeZone, Utc};
 use codewire_idp::audience_sync::{
     AudienceSyncError, LiminalSyncClient, SyncSubscriber, SyncUpsertResult, UnsubscribeEvent,
     UnsubscribePage, UnsubscribeReason, run_outbox_pass, run_reconcile_pass,
 };
+use time::OffsetDateTime;
 
 use super::TestDatabase;
 
@@ -56,7 +56,7 @@ impl LiminalSyncClient for RecordingLiminal {
 
     async fn fetch_unsubscribes(
         &self,
-        _since: Option<DateTime<Utc>>,
+        _since: Option<OffsetDateTime>,
         _cursor: Option<&str>,
     ) -> Result<UnsubscribePage, AudienceSyncError> {
         let mut pages = self.unsubscribe_pages.lock().unwrap();
@@ -92,7 +92,10 @@ async fn outbox_worker_and_reconciler_enforce_opt_out_preservation() {
         events: vec![UnsubscribeEvent {
             email: "remote-unsub@example.test".to_owned(),
             reason: UnsubscribeReason::Unsubscribe,
-            occurred_at: Utc.with_ymd_and_hms(2026, 12, 19, 15, 0, 0).unwrap(),
+            occurred_at: OffsetDateTime::new_utc(
+                time::Date::from_calendar_date(2026, time::Month::December, 19).unwrap(),
+                time::Time::from_hms(15, 0, 0).unwrap(),
+            ),
         }],
         next_cursor: None,
     }]);
@@ -130,7 +133,7 @@ async fn outbox_worker_and_reconciler_enforce_opt_out_preservation() {
         "reverse-synced unsubscribe must not enqueue a redundant remove"
     );
 
-    let (opt_in, unsub_at): (bool, Option<DateTime<Utc>>) = sqlx::query_as(
+    let (opt_in, unsub_at): (bool, Option<OffsetDateTime>) = sqlx::query_as(
         "SELECT marketing_opt_in, marketing_unsubscribed_at FROM users WHERE id = 'u-unsub-remote'",
     )
     .fetch_one(pool)

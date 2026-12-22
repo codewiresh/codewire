@@ -71,7 +71,7 @@ async fn idle_stop_upgrade_defaults_off_is_checked_and_rolls_back() -> anyhow::R
         let previous = fingerprint(&pool).await?;
 
         through(41).run(&pool).await?;
-        let row: (Option<String>, i32, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+        let row: (Option<String>, i32, Option<time::OffsetDateTime>) = sqlx::query_as(
             "SELECT stop_reason, idle_stop_seconds, last_activity_at FROM environments \
              WHERE id = 'idle-env'",
         )

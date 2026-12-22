@@ -143,7 +143,7 @@ where
                 };
                 let front_door = open.front_door;
                 admitted = Some(open);
-                let expiry = u64::try_from(oauth.expires_at().timestamp())
+                let expiry = u64::try_from(oauth.expires_at().unix_timestamp())
                     .map_err(|_| PlatformBridgeAuthenticationError::Denied)?;
                 let authority = Box::pin(OwnerLocalRuntimeAuthority::new(
                     self.pool.clone(),

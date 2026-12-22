@@ -151,7 +151,8 @@ where
             .ok_or(Refusal::Denied)?;
         let user = OwnerId::parse(oauth.user_id()).map_err(|_| Refusal::Denied)?;
         let selection = selection(open, oauth.user_id())?;
-        let expiry = u64::try_from(oauth.expires_at().timestamp()).map_err(|_| Refusal::Denied)?;
+        let expiry =
+            u64::try_from(oauth.expires_at().unix_timestamp()).map_err(|_| Refusal::Denied)?;
         // Every check a delegation's admission of this boot makes, before any
         // key is read.
         let admitted = OwnerLocalRuntimeAuthority::new(

@@ -12,10 +12,11 @@ use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use reqwest::header;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -204,7 +205,8 @@ fn validate_newsletter_id(raw: &str) -> Result<String, AudienceSyncError> {
 pub struct SyncSubscriber {
     pub email: String,
     pub external_id: String,
-    pub confirmed_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub confirmed_at: OffsetDateTime,
     pub consent_version: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -232,7 +234,8 @@ pub enum UnsubscribeReason {
 pub struct UnsubscribeEvent {
     pub email: String,
     pub reason: UnsubscribeReason,
-    pub occurred_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub occurred_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -264,7 +267,7 @@ pub trait LiminalSyncClient: Send + Sync {
 
     async fn fetch_unsubscribes(
         &self,
-        since: Option<DateTime<Utc>>,
+        since: Option<OffsetDateTime>,
         cursor: Option<&str>,
     ) -> Result<UnsubscribePage, AudienceSyncError>;
 }
@@ -294,7 +297,7 @@ impl HttpLiminalSyncClient {
 
     fn unsubscribes_url(
         &self,
-        since: Option<DateTime<Utc>>,
+        since: Option<OffsetDateTime>,
         cursor: Option<&str>,
     ) -> Result<Url, AudienceSyncError> {
         let base = format!(
@@ -306,7 +309,10 @@ impl HttpLiminalSyncClient {
         {
             let mut pairs = url.query_pairs_mut();
             if let Some(since) = since {
-                pairs.append_pair("since", &since.to_rfc3339());
+                let formatted = since
+                    .format(&Rfc3339)
+                    .map_err(|error| AudienceSyncError::Config(error.to_string()))?;
+                pairs.append_pair("since", &formatted);
             }
             if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
                 pairs.append_pair("cursor", cursor);
@@ -389,7 +395,7 @@ impl LiminalSyncClient for HttpLiminalSyncClient {
 
     async fn fetch_unsubscribes(
         &self,
-        since: Option<DateTime<Utc>>,
+        since: Option<OffsetDateTime>,
         cursor: Option<&str>,
     ) -> Result<UnsubscribePage, AudienceSyncError> {
         let auth = self.config.bearer_header()?;

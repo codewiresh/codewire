@@ -19,7 +19,7 @@ struct OutboxRow {
 struct UserMarketingRow {
     marketing_opt_in: bool,
     marketing_consent_version: String,
-    marketing_unsubscribed_at: Option<chrono::DateTime<chrono::Utc>>,
+    marketing_unsubscribed_at: Option<time::OffsetDateTime>,
 }
 
 async fn fingerprint(pool: &PgPool) -> anyhow::Result<String> {

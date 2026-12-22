@@ -59,7 +59,7 @@ async fn billing_top_up_claim_lease_upgrade_and_rollback() -> anyhow::Result<()>
         through(142).run(&pool).await?;
         anyhow::ensure!(fingerprint(&pool).await? != previous);
 
-        let existing: (Option<String>, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+        let existing: (Option<String>, Option<time::OffsetDateTime>) = sqlx::query_as(
             "SELECT claim_token, claim_expires_at FROM billing_top_ups WHERE id = 'top-up-pre-0142'",
         )
         .fetch_one(&pool)

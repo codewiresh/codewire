@@ -5,7 +5,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{Duration, NaiveDateTime, Utc};
 use codewire_email::EmailClient;
 use codewire_server_core::account_deletion::DELETED_USER_ID;
 use codewire_server_core::auth::{AuthState, AuthUser, require_session_auth};
@@ -14,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
+use time::{Duration, PrimitiveDateTime};
 
 use crate::auth_session::{hex_id, request_info};
 use crate::email_password::{
@@ -48,7 +48,8 @@ struct AccountAccessRow {
     /// Its deletion is running (#5769), so the list offers no Delete.
     deleting: bool,
     access_reason: Option<String>,
-    created_at: NaiveDateTime,
+    #[serde(serialize_with = "crate::time_util::serialize_primitive_iso")]
+    created_at: PrimitiveDateTime,
     /// Who vouched for the address on a server with no mail (#4121):
     /// `invitation`, `bootstrap` or `admin`.
     vouched_by: Option<String>,
@@ -96,7 +97,8 @@ struct JoinedViaRow {
     organization: Option<String>,
     inviter_name: Option<String>,
     inviter_email: Option<String>,
-    joined_at: NaiveDateTime,
+    #[serde(serialize_with = "crate::time_util::serialize_primitive_iso")]
+    joined_at: PrimitiveDateTime,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -109,7 +111,8 @@ struct LinkedIdentityRow {
     subject: String,
     /// The provider account it was linked as, when the audit log names it.
     account: Option<String>,
-    linked_at: NaiveDateTime,
+    #[serde(serialize_with = "crate::time_util::serialize_primitive_iso")]
+    linked_at: PrimitiveDateTime,
 }
 
 #[derive(Debug, Serialize)]
@@ -584,7 +587,8 @@ async fn resend_account_verification(
     // timestamp without time zone that create_verification writes from
     // Utc::now(), so it compares exactly with this UTC value; a row written
     // with the column's DEFAULT now() would match only in a UTC session.
-    let since = Utc::now().naive_utc() - Duration::seconds(RESEND_VERIFICATION_INTERVAL_SECS);
+    let since =
+        crate::time_util::utc_naive_now() - Duration::seconds(RESEND_VERIFICATION_INTERVAL_SECS);
     let recent: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM verifications WHERE identifier = $1 AND purpose = $2 AND created_at > $3)",
     )

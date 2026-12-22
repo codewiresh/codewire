@@ -168,7 +168,7 @@ fn answer(fake: &mut Fake, method: Method, uri: &Uri, body: &Bytes) -> (StatusCo
             let id = format!("seti_fake{:020}", fake.intents.len() + 1);
             let intent = Intent {
                 metadata: form_metadata(&form),
-                created: chrono::Utc::now().timestamp(),
+                created: time::OffsetDateTime::now_utc().unix_timestamp(),
             };
             fake.intents.insert(id.clone(), intent);
             ok(setup_intent(fake, &id))
@@ -614,7 +614,7 @@ async fn db_another_organizations_setup_and_a_member_are_refused() {
             ("auto_top_up", "true"),
             ("auto_top_up_cents", "2000"),
         ],
-        chrono::Utc::now().timestamp(),
+        time::OffsetDateTime::now_utc().unix_timestamp(),
     );
     let refused = finish_card_setup(state, &owner.user(), &owner.organization_id, &theirs).await;
     assert!(matches!(refused, Err(AppError::NotFound(_))), "{refused:?}");
@@ -814,7 +814,7 @@ async fn db_a_crafted_return_buys_nothing_and_changes_no_setting() {
     crate::overview::update_auto_top_up(&pool, &user, org, false, 5000)
         .await
         .unwrap();
-    let now = chrono::Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
 
     // Succeeded SetupIntents of this organization that a link could name:
     // one with no choices from a Begin, one with choices Begin would
@@ -1305,13 +1305,13 @@ async fn db_waiting_pro_onboarding_reserve_plan_and_activation_do_not_charge_top
 
     // 4. Once Pro is active with its $100 monthly allowance, settling returns Funded
     //    with zero top-up charge.
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     crate::plan_subscriptions::grant_cycle_allowance(
         &pool,
         org,
         "pro",
-        now - chrono::Duration::hours(1),
-        now + chrono::Duration::days(29),
+        now - time::Duration::hours(1),
+        now + time::Duration::days(29),
         100_000_000_000,
         &format!("in_pro_cycle_{org}"),
     )

@@ -77,7 +77,7 @@ async fn standard_hibernate_upgrade_defaults_off_is_checked_and_rolls_back() -> 
 
         type EnvHibernateRow = (
             i32,
-            Option<chrono::DateTime<chrono::Utc>>,
+            Option<time::OffsetDateTime>,
             Option<String>,
             Option<serde_json::Value>,
             Option<String>,

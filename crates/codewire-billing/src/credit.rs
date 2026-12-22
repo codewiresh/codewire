@@ -16,9 +16,9 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use codewire_server_core::credit_enforcement::CreditEnforcement;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 /// How often the leader draws usage.
 pub const CREDIT_METERING_INTERVAL: Duration = Duration::from_secs(60);
@@ -221,7 +221,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         return Ok(0);
     };
     clear_exhausted_if_funded(&mut transaction, organization_id).await?;
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+    let now: OffsetDateTime = sqlx::query_scalar("SELECT now()")
         .fetch_one(&mut *transaction)
         .await?;
     type Row = (
@@ -229,8 +229,8 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         i32,
         i32,
         i32,
-        DateTime<Utc>,
-        DateTime<Utc>,
+        OffsetDateTime,
+        OffsetDateTime,
         bool,
         String,
     );
@@ -267,7 +267,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
                 cpu_millicores: *cpu,
                 memory_mib: *memory,
                 disk_gib: *disk,
-                microseconds: (*to - *from).num_microseconds().unwrap_or(i64::MAX),
+                microseconds: i64::try_from((*to - *from).whole_microseconds()).unwrap_or(i64::MAX),
                 paused: *paused,
                 compute_multiplier_bps: BASIS_POINTS_FULL,
                 runtime_tier: RuntimeTier::parse(runtime_tier),
@@ -294,10 +294,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     if amount > 0 {
         let started = due.iter().map(|row| row.4).min().unwrap_or(now);
         let ended = due.iter().map(|row| row.5).max().unwrap_or(now);
-        let idempotency_key = format!(
-            "usage:{}",
-            now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-        );
+        let idempotency_key = format!("usage:{}", crate::time_util::format_rfc3339_micros(now));
         record_usage_draw(
             &mut transaction,
             organization_id,
@@ -310,7 +307,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         .await?;
     }
     let ids: Vec<String> = due.iter().map(|row| row.0.clone()).collect();
-    let through: Vec<DateTime<Utc>> = due.iter().map(|row| row.5).collect();
+    let through: Vec<OffsetDateTime> = due.iter().map(|row| row.5).collect();
     sqlx::query(
         r#"UPDATE sandbox_running_sessions s
            SET credit_drawn_through = d.through
@@ -329,8 +326,8 @@ pub(crate) async fn record_usage_draw(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     organization_id: &str,
     rate_card: &str,
-    now: DateTime<Utc>,
-    (started, ended): (DateTime<Utc>, DateTime<Utc>),
+    now: OffsetDateTime,
+    (started, ended): (OffsetDateTime, OffsetDateTime),
     amount: i64,
     idempotency_key: &str,
 ) -> anyhow::Result<()> {
@@ -419,13 +416,13 @@ async fn clear_exhausted_if_funded(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LedgerStep {
     amount_nano_eur: i64,
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
 }
 
 #[derive(Debug, sqlx::FromRow)]
 struct LedgerStepWithBalance {
     amount_nano_eur: i64,
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
     current_balance: i64,
 }
 
@@ -438,15 +435,15 @@ struct LedgerStepWithBalance {
 /// after `marked_at` through the latest row, ordered newest (`id DESC`) first,
 /// with `current_balance` equal to the balance after all of them.
 fn re_exhausted_at_since(
-    marked_at: DateTime<Utc>,
+    marked_at: OffsetDateTime,
     current_balance: i64,
     steps_newest_first: &[LedgerStep],
-) -> Option<DateTime<Utc>> {
+) -> Option<OffsetDateTime> {
     if current_balance > 0 {
         return None;
     }
     let mut balance_after = i128::from(current_balance);
-    let mut spell_started_at: Option<DateTime<Utc>> = None;
+    let mut spell_started_at: Option<OffsetDateTime> = None;
     for step in steps_newest_first {
         if balance_after > 0 && step.created_at > marked_at {
             // Never return a timestamp earlier than the credit that ended the
@@ -468,8 +465,8 @@ fn re_exhausted_at_since(
 pub(crate) async fn re_exhausted_at_for_org(
     pool: &PgPool,
     organization_id: &str,
-    marked_at: DateTime<Utc>,
-) -> anyhow::Result<Option<DateTime<Utc>>> {
+    marked_at: OffsetDateTime,
+) -> anyhow::Result<Option<OffsetDateTime>> {
     let rows: Vec<LedgerStepWithBalance> = sqlx::query_as(
         r#"WITH latest_balance AS (
                SELECT COALESCE(
@@ -528,7 +525,7 @@ async fn mark_exhausted(pool: &PgPool, organization_id: &str) -> anyhow::Result<
 async fn reset_exhausted_at(
     pool: &PgPool,
     organization_id: &str,
-    exhausted_at: DateTime<Utc>,
+    exhausted_at: OffsetDateTime,
 ) -> anyhow::Result<()> {
     sqlx::query(
         r#"UPDATE organizations o
@@ -556,7 +553,7 @@ async fn reset_exhausted_at(
 async fn clear_stale_exhausted_at(
     pool: &PgPool,
     organization_id: &str,
-    stale_marked_at: DateTime<Utc>,
+    stale_marked_at: OffsetDateTime,
 ) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE organizations SET credit_exhausted_at = NULL \
@@ -788,7 +785,7 @@ pub async fn fail_top_up(
     .fetch_optional(pool)
     .await?;
     if let Some(organization_id) = organization_id {
-        let marked_at: Option<DateTime<Utc>> =
+        let marked_at: Option<OffsetDateTime> =
             sqlx::query_scalar("SELECT credit_exhausted_at FROM organizations WHERE id = $1")
                 .bind(&organization_id)
                 .fetch_optional(pool)
@@ -1043,7 +1040,7 @@ struct OrganizationSettlementState {
     auto_top_up_enabled: bool,
     auto_top_up_cents: i32,
     stripe_customer_id: Option<String>,
-    credit_exhausted_at: Option<DateTime<Utc>>,
+    credit_exhausted_at: Option<OffsetDateTime>,
     cloud_activation_pending: bool,
     pending_plan: Option<String>,
     billing_plan: String,
@@ -1918,10 +1915,12 @@ mod tests {
 
     #[test]
     fn re_exhausted_at_tracks_return_above_zero_and_second_exhaustion_within_one_tick() {
-        let base = DateTime::parse_from_rfc3339("2026-11-25T14:21:13Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+        let base = OffsetDateTime::parse(
+            "2026-11-25T14:21:13Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let at = |secs: i64| base + time::Duration::seconds(secs);
         let eur = |n: i64| n * NANO_EUR_PER_EURO;
         let step = |amount_nano_eur, secs| LedgerStep {
             amount_nano_eur,
@@ -2203,7 +2202,7 @@ mod tests {
         let (cpu, memory, disk) = crate::metering::aggregate_monthly_usage(
             &pool,
             &fixture.organization_id,
-            Utc::now() - chrono::Duration::days(1),
+            OffsetDateTime::now_utc() - time::Duration::days(1),
             "standard",
         )
         .await
@@ -2256,7 +2255,7 @@ mod tests {
         let (cpu, memory, disk) = crate::metering::aggregate_monthly_usage(
             &pool,
             &fixture.organization_id,
-            Utc::now() - chrono::Duration::days(1),
+            OffsetDateTime::now_utc() - time::Duration::days(1),
             "standard",
         )
         .await
@@ -3156,13 +3155,13 @@ mod tests {
 
         // 4. Active Pro org with remaining $100 allowance: excluded from due and
         //    low-credit notices even if prepaid credit is $2 (< $5).
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         crate::plan_subscriptions::grant_cycle_allowance(
             &pool,
             &org,
             "pro",
-            now - chrono::Duration::hours(1),
-            now + chrono::Duration::days(29),
+            now - time::Duration::hours(1),
+            now + time::Duration::days(29),
             100_000_000_000,
             &format!("in_due_test_{org}"),
         )
@@ -3237,7 +3236,7 @@ mod tests {
         let adjust = |key: &'static str, amount: i64| {
             let (pool, org) = (pool.clone(), org.clone());
             async move {
-                sqlx::query_scalar::<_, DateTime<Utc>>(
+                sqlx::query_scalar::<_, OffsetDateTime>(
                     "INSERT INTO billing_credit_ledger \
                      (organization_id, entry_kind, amount_nano_eur, idempotency_key, \
                       actor_user_id, reason) \
@@ -3255,7 +3254,7 @@ mod tests {
         let exhausted_at = || {
             let (pool, org) = (pool.clone(), org.clone());
             async move {
-                sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                sqlx::query_scalar::<_, Option<OffsetDateTime>>(
                     "SELECT credit_exhausted_at FROM organizations WHERE id = $1",
                 )
                 .bind(&org)

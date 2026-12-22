@@ -14,7 +14,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine;
-use chrono::{NaiveDateTime, Utc};
 use codewire_server_core::auth::hash_session_token;
 use codewire_server_core::auth::{AuthState, AuthUser, require_session_auth, session_cookie};
 use codewire_server_core::{AppError, ValidatedJson};
@@ -23,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
+use time::PrimitiveDateTime;
 use totp_rs::{Algorithm, Secret, TOTP};
 
 use crate::auth_session::{
@@ -612,7 +612,7 @@ async fn validate(
     // Take the account lock before the token-row lock in `claim_token`. A
     // disablement takes this same account lock then deletes challenges, so
     // either operation wins cleanly instead of forming a lock cycle.
-    let user: Option<(String, Option<NaiveDateTime>, bool)> = sqlx::query_as(
+    let user: Option<(String, Option<PrimitiveDateTime>, bool)> = sqlx::query_as(
         r#"
         SELECT email, locked_until, enabled
         FROM users
@@ -655,7 +655,7 @@ async fn validate(
         tx.commit().await?;
         return Err(AppError::BadRequest("2FA not enabled".into()));
     };
-    if locked_until.is_some_and(|locked| locked > Utc::now().naive_utc()) {
+    if locked_until.is_some_and(|locked| locked > crate::time_util::utc_naive_now()) {
         tx.commit().await?;
         return Err(too_many_requests(
             "Account is temporarily locked. Please try again later.",

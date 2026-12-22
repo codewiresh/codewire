@@ -8,7 +8,6 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::Utc;
 use codewire_oidc::registration::{
     MAX_CIMD_DOCUMENT_BYTES, RegisteredClient, ValidatedClientRegistration, parse_cimd_document,
     validate_cimd_client_id_url,
@@ -18,6 +17,7 @@ use codewire_oidc::{
 };
 use rand::RngCore;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::PgClientStore;
 
@@ -328,7 +328,7 @@ impl ClientRegistrar for McpClientStore {
             redirect_uris: registration.redirect_uris,
             grant_types: registration.grant_types,
             response_types: registration.response_types,
-            client_id_issued_at: Utc::now().timestamp(),
+            client_id_issued_at: OffsetDateTime::now_utc().unix_timestamp(),
         })
     }
 }

@@ -184,7 +184,7 @@ async fn original_authority_uses_restricted_login_and_separate_connect_extension
         let test = async {
             let authority = capture(&reader, &raw).await?;
             ensure!(authority.user_id() == user);
-            let expected_expiry: chrono::DateTime<chrono::Utc> =
+            let expected_expiry: time::OffsetDateTime =
                 sqlx::query_scalar("SELECT expires_at FROM oidc_access_tokens WHERE token_hash=$1")
                     .bind(hash_oauth_token(&raw))
                     .fetch_one(&reader)
@@ -432,7 +432,7 @@ async fn original_authority_deadline_and_database_clock_fence_expiry_during_lock
             let (pid_tx, pid_rx) = oneshot::channel();
             let helper = tokio::spawn(async move {
                 let mut tx = pool.begin().await?;
-                let (pid, began): (i32, chrono::DateTime<chrono::Utc>) =
+                let (pid, began): (i32, time::OffsetDateTime) =
                     sqlx::query_as("SELECT pg_backend_pid(),now()")
                         .fetch_one(&mut *tx).await?;
                 ensure!(began < expiry);

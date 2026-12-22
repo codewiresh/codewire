@@ -11,10 +11,10 @@
 //! after the sign-up has committed, so a failed send, a full limit or a
 //! database error is only logged.
 
-use chrono::{DateTime, Utc};
 use codewire_email::{Email, EmailClient};
 use codewire_server_core::rate_limit;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::oauth::Provider;
 
@@ -47,7 +47,7 @@ pub(crate) struct SignUp {
     /// An access request that waits for an admin, rather than an account
     /// that can sign in now.
     pub waiting: bool,
-    pub at: DateTime<Utc>,
+    pub at: OffsetDateTime,
 }
 
 /// Sends the operator's notice of `sign_up` in its own task, when the server
@@ -147,7 +147,7 @@ pub(crate) fn sign_up_notice(sign_up: &SignUp, accounts_url: &str) -> Email {
             ),
             (
                 "When".to_owned(),
-                format!("{} UTC", sign_up.at.format("%Y-%m-%d %H:%M:%S")),
+                format!("{} UTC", crate::time_util::format_utc_ymdhms(sign_up.at)),
             ),
         ])
         .paragraph(next)
@@ -158,7 +158,7 @@ pub(crate) fn sign_up_notice(sign_up: &SignUp, accounts_url: &str) -> Email {
 /// The one notice past the hour's count.
 pub(crate) fn more_waiting_notice(
     waiting: i64,
-    resumes_at: DateTime<Utc>,
+    resumes_at: OffsetDateTime,
     accounts_url: &str,
 ) -> Email {
     let waiting = match waiting {
@@ -171,7 +171,7 @@ pub(crate) fn more_waiting_notice(
     )
     .paragraph(format!(
         "{waiting} for review now. Notices stop until {} UTC; Manage account access lists everyone.",
-        resumes_at.format("%H:%M")
+        crate::time_util::format_utc_hm(resumes_at)
     ))
     .button("Manage account access", accounts_url)
     .reason(REASON)
@@ -181,10 +181,12 @@ pub(crate) fn more_waiting_notice(
 mod tests {
     use super::*;
 
-    fn at() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-11-18T17:05:09Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn at() -> OffsetDateTime {
+        OffsetDateTime::parse(
+            "2026-11-18T17:05:09Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
     }
 
     #[test]

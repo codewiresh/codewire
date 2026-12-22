@@ -9,11 +9,11 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, put};
 use axum::{Json, Router};
-use chrono::{TimeZone, Utc};
 use codewire_idp::audience_sync::{
     AudienceSyncConfig, HttpLiminalSyncClient, LiminalSyncClient, SyncSubscriber, UnsubscribeReason,
 };
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 
 type RecordedCall = (String, String, Option<String>, Value);
 
@@ -111,7 +111,10 @@ async fn http_client_matches_liminal_wire_contract() {
     .unwrap();
     let client = HttpLiminalSyncClient::new(cfg).unwrap();
 
-    let confirmed_at = Utc.with_ymd_and_hms(2026, 12, 19, 10, 0, 0).unwrap();
+    let confirmed_at = OffsetDateTime::new_utc(
+        time::Date::from_calendar_date(2026, time::Month::December, 19).unwrap(),
+        time::Time::from_hms(10, 0, 0).unwrap(),
+    );
     let upsert_res = client
         .upsert_subscribers(&[SyncSubscriber {
             email: "alice@example.test".to_owned(),

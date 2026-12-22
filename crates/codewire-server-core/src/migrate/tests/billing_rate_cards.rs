@@ -288,7 +288,7 @@ async fn billing_rate_cards_upgrade_keeps_uncharged_organizations_free_and_the_l
             .await?;
 
         // Automatic top-up is on at EUR 20 by default; its amount is bounded.
-        let top_up: (bool, i32, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+        let top_up: (bool, i32, Option<time::OffsetDateTime>) = sqlx::query_as(
             "SELECT auto_top_up_enabled, auto_top_up_cents, credit_exhausted_at \
              FROM organizations WHERE id = 'rate-new'",
         )

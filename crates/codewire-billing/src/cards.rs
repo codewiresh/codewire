@@ -356,8 +356,12 @@ pub async fn finish_card_setup(
     let payment_method = setup_intent_card(&intent, &customer_id, org_id)?;
     // Everything is checked before any change: a refused finish must not
     // surface after the card is the default and charged.
-    let now = chrono::Utc::now();
-    let choices = finishable_choices(intent.metadata.as_ref(), intent.created, now.timestamp())?;
+    let now = time::OffsetDateTime::now_utc();
+    let choices = finishable_choices(
+        intent.metadata.as_ref(),
+        intent.created,
+        now.unix_timestamp(),
+    )?;
     if let Some(amount_cents) = choices.credit_cents {
         crate::credit_purchase::check_purchase(
             amount_cents,
@@ -462,7 +466,12 @@ pub async fn finish_card_setup(
     // Marked last, so a finish that failed part-way can be retried.
     if let Err(error) = state
         .stripe
-        .add_setup_intent_metadata(setup_intent_id, FINISHED_AT, &now.to_rfc3339())
+        .add_setup_intent_metadata(
+            setup_intent_id,
+            FINISHED_AT,
+            &now.format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_else(|_| crate::time_util::format_rfc3339_secs(now)),
+        )
         .await
     {
         tracing::warn!(

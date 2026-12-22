@@ -256,7 +256,10 @@ impl PgKeyStore {
         let signer = Ed25519SigningKey::from_bytes(&seed);
         let secret = signer.to_bytes().to_vec();
         let public = signer.verifying_key().to_bytes().to_vec();
-        let kid = format!("codewire-{}", chrono::Utc::now().timestamp());
+        let kid = format!(
+            "codewire-{}",
+            time::OffsetDateTime::now_utc().unix_timestamp()
+        );
         let public_json = jwk::encode_public_key(&kid, &public)
             .map_err(|_| row_failure("jwk-encoding", &kid, None, None))?;
         let envelope = self

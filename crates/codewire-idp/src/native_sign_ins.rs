@@ -10,10 +10,10 @@
 //! (`credential_revocations`), ending admitted streams within seconds without
 //! touching the account's other sign-ins or browser sessions.
 
-use chrono::{DateTime, Utc};
 use codewire_server_core::AppError;
 use serde::{Serialize, Serializer};
 use sqlx::{Postgres, Transaction};
+use time::OffsetDateTime;
 
 use crate::auth_session::{database_unavailable, unavailable, valid_id};
 
@@ -27,11 +27,11 @@ pub(crate) struct NativeSignInMetadata {
     pub(crate) client_id: String,
     pub(crate) client_name: Option<String>,
     #[serde(serialize_with = "utc_time")]
-    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) created_at: OffsetDateTime,
     #[serde(serialize_with = "utc_time")]
-    pub(crate) last_used_at: DateTime<Utc>,
+    pub(crate) last_used_at: OffsetDateTime,
     #[serde(serialize_with = "optional_utc_time")]
-    pub(crate) expires_at: Option<DateTime<Utc>>,
+    pub(crate) expires_at: Option<OffsetDateTime>,
     pub(crate) active_user_tokens: i64,
 }
 
@@ -45,14 +45,14 @@ pub(crate) struct RevokedNativeSignIn {
 }
 
 pub(crate) fn utc_time<S: Serializer>(
-    time: &DateTime<Utc>,
+    time: &OffsetDateTime,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&time.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    serializer.serialize_str(&crate::time_util::format_rfc3339_secs(*time))
 }
 
 pub(crate) fn optional_utc_time<S: Serializer>(
-    time: &Option<DateTime<Utc>>,
+    time: &Option<OffsetDateTime>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match time {
@@ -243,15 +243,21 @@ mod tests {
 
     #[test]
     fn metadata_serializes_without_capabilities_or_client_metadata() {
-        let created = DateTime::parse_from_rfc3339("2026-12-18T01:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let last_used = DateTime::parse_from_rfc3339("2026-12-18T02:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let expires = DateTime::parse_from_rfc3339("2027-03-18T02:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let created = OffsetDateTime::parse(
+            "2026-12-18T01:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let last_used = OffsetDateTime::parse(
+            "2026-12-18T02:30:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let expires = OffsetDateTime::parse(
+            "2027-03-18T02:30:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
         let value = serde_json::to_value(NativeSignInMetadata {
             id: "0123456789abcdef0123456789abcdef".into(),
             client_id: "codewire-cli".into(),

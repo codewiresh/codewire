@@ -90,7 +90,7 @@ pub async fn reserve_plan(
             crate::operator_notice::PendingPlanReservation {
                 organization_id: org_id.to_owned(),
                 plan_key: plan.to_owned(),
-                at: chrono::Utc::now(),
+                at: time::OffsetDateTime::now_utc(),
             },
         );
     }

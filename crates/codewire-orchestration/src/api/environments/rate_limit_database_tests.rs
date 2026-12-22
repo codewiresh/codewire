@@ -4,15 +4,15 @@
 
 use super::*;
 use crate::test_database_support::TestDatabase;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 
 const SECOND: i64 = 1000;
 const WINDOW_SECS: i64 = 60;
 const MAX: i32 = 10;
 const START: i64 = 1_793_712_000_000;
 
-fn at(ms: i64) -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp_millis(ms).unwrap()
+fn at(ms: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).unwrap()
 }
 
 async fn in_force(pool: &PgPool, user: Option<&str>) -> anyhow::Result<i32> {

@@ -9,7 +9,7 @@ use super::*;
 struct WebhookLeaseRow {
     status: String,
     claim_token: Option<String>,
-    claim_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    claim_expires_at: Option<time::OffsetDateTime>,
 }
 
 async fn fingerprint(pool: &PgPool) -> anyhow::Result<String> {

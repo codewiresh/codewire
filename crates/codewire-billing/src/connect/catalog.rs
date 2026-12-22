@@ -845,22 +845,26 @@ fn proto_migration_run(value: MigrationRunResponse) -> AppResult<ProtoMigrationR
 }
 
 fn timestamp(value: &str) -> AppResult<Timestamp> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(value)
+    let parsed = time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
         .map_err(|error| AppError::Internal(anyhow::Error::new(error)))?;
     Ok(Timestamp::from_unix(
-        parsed.timestamp(),
-        parsed.timestamp_subsec_nanos() as i32,
+        parsed.unix_timestamp(),
+        parsed.nanosecond() as i32,
     ))
 }
 
 /// A required request time, refused as invalid when absent or out of range.
-fn date_time(
-    value: Option<&Timestamp>,
-    path: &'static str,
-) -> AppResult<chrono::DateTime<chrono::Utc>> {
+fn date_time(value: Option<&Timestamp>, path: &'static str) -> AppResult<time::OffsetDateTime> {
     value
         .and_then(|value| {
-            chrono::DateTime::from_timestamp(value.seconds, u32::try_from(value.nanos).ok()?)
+            let nanos = u32::try_from(value.nanos).ok()?;
+            if nanos >= 1_000_000_000 {
+                return None;
+            }
+            let total_nanos = i128::from(value.seconds)
+                .checked_mul(1_000_000_000)?
+                .checked_add(i128::from(nanos))?;
+            time::OffsetDateTime::from_unix_timestamp_nanos(total_nanos).ok()
         })
         .ok_or_else(|| AppError::Validation {
             errors: vec![ValidationIssue {
@@ -883,8 +887,8 @@ fn proto_rate_card(card: catalog_admin::RateCard) -> ProtoRateCard {
         parked_storage_nano_eur_per_gib_hour: card.rates.parked_storage_nano_eur_per_gib_hour,
         gvisor_compute_multiplier_bps: card.rates.gvisor_compute_multiplier_bps,
         updated_at: Some(Timestamp::from_unix(
-            card.updated_at.timestamp(),
-            card.updated_at.timestamp_subsec_nanos() as i32,
+            card.updated_at.unix_timestamp(),
+            card.updated_at.nanosecond() as i32,
         ))
         .into(),
         ..Default::default()
@@ -906,8 +910,8 @@ fn proto_plan_definition(plan: catalog_admin::AdminPlanDefinition) -> ProtoPlanD
         max_creates_per_hour: plan.max_creates_per_hour,
         max_starts_per_minute: plan.max_starts_per_minute,
         updated_at: Some(Timestamp::from_unix(
-            plan.updated_at.timestamp(),
-            plan.updated_at.timestamp_subsec_nanos() as i32,
+            plan.updated_at.unix_timestamp(),
+            plan.updated_at.nanosecond() as i32,
         ))
         .into(),
         ..Default::default()

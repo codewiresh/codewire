@@ -11,10 +11,10 @@
 //! a full limit or a database error is only logged, never retried, and never
 //! fails the delivery.
 
-use chrono::{DateTime, Utc};
 use codewire_email::Email;
 use codewire_server_core::rate_limit;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::checkout_sessions::FrontendOrigin;
 use crate::email::EmailClient;
@@ -49,7 +49,7 @@ pub(crate) struct CreditPurchase {
     pub amount_cents: i64,
     pub currency: String,
     pub kind: PurchaseKind,
-    pub at: DateTime<Utc>,
+    pub at: OffsetDateTime,
 }
 
 /// How a paid invoice bought credit, from its metadata, or `None` for an
@@ -184,7 +184,7 @@ pub(crate) fn purchase_notice(
         ("How".to_owned(), purchase.kind.label().to_owned()),
         (
             "When".to_owned(),
-            format!("{} UTC", purchase.at.format("%Y-%m-%d %H:%M:%S")),
+            format!("{} UTC", crate::time_util::format_utc_ymdhms(purchase.at)),
         ),
     ])
     .button("Open the organization", organization_url)
@@ -196,7 +196,7 @@ pub(crate) fn purchase_notice(
 pub(crate) struct PendingPlanReservation {
     pub organization_id: String,
     pub plan_key: String,
-    pub at: DateTime<Utc>,
+    pub at: OffsetDateTime,
 }
 
 /// Sends the operator's notice of a waiting organization's paid-plan
@@ -297,7 +297,10 @@ pub(crate) fn pending_plan_notice(
         ("Reserved plan".to_owned(), plan.to_owned()),
         (
             "When".to_owned(),
-            format!("{} UTC", reservation.at.format("%Y-%m-%d %H:%M:%S")),
+            format!(
+                "{} UTC",
+                crate::time_util::format_utc_ymdhms(reservation.at)
+            ),
         ),
     ])
     .paragraph(
@@ -310,7 +313,7 @@ pub(crate) fn pending_plan_notice(
 /// The one notice past the hour's count.
 pub(crate) fn more_purchases_notice(
     paid: i32,
-    resumes_at: DateTime<Utc>,
+    resumes_at: OffsetDateTime,
     organizations_url: &str,
 ) -> Email {
     Email::new(
@@ -319,7 +322,7 @@ pub(crate) fn more_purchases_notice(
     )
     .paragraph(format!(
         "{paid} credit purchases were paid this hour. Notices stop until {} UTC; Admin → Organizations lists every organization.",
-        resumes_at.format("%H:%M")
+        crate::time_util::format_utc_hm(resumes_at)
     ))
     .button("Open Organizations", organizations_url)
     .reason(REASON)
@@ -331,10 +334,12 @@ mod tests {
 
     use super::*;
 
-    fn at() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-11-21T16:47:55Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn at() -> OffsetDateTime {
+        OffsetDateTime::parse(
+            "2026-11-21T16:47:55Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
     }
 
     fn purchase(kind: PurchaseKind) -> CreditPurchase {

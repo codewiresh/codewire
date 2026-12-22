@@ -29,10 +29,10 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use chrono::NaiveDateTime;
 use prometheus::{IntCounter, IntGauge, register_int_counter, register_int_gauge};
 use serde::Serialize;
 use sqlx::PgPool;
+use time::PrimitiveDateTime;
 
 use crate::stripe_client::StripeHandle;
 use crate::stripe_endpoint_check::DELIVERY_SENTINEL_EVENT;
@@ -257,7 +257,7 @@ fn publish(report: &Report) {
 /// sentinel's.
 pub async fn customer_updates_since(
     pool: &PgPool,
-    since: NaiveDateTime,
+    since: PrimitiveDateTime,
 ) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar(
         "SELECT id FROM stripe_webhook_events \
@@ -285,7 +285,7 @@ pub fn is_this_touch(
 /// Posts one event signed with a wrong secret to `webhook_url`; `Ok` with
 /// the status code. Billing must answer 400 without recording it.
 pub async fn post_forged_event(webhook_url: &str) -> Result<u16, reqwest::Error> {
-    let timestamp = chrono::Utc::now().timestamp();
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp();
     let armed = arm_forged_probe_nonce();
     let response = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -349,7 +349,7 @@ async fn check(stripe: &StripeHandle, pool: &PgPool, webhook_url: &str) -> Repor
             );
         }
     };
-    let since: NaiveDateTime = match sqlx::query_scalar("SELECT now()::timestamp")
+    let since: PrimitiveDateTime = match sqlx::query_scalar("SELECT now()::timestamp")
         .fetch_one(pool)
         .await
     {

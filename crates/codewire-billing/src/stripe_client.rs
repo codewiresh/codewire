@@ -531,7 +531,7 @@ impl StripeHandle {
         org_id: &str,
     ) -> Result<String, AppError> {
         let client = self.client()?;
-        let window = setup_window(chrono::Utc::now());
+        let window = setup_window(time::OffsetDateTime::now_utc());
         let request = setup_session_request(customer_id, success_url, cancel_url, org_id, &window);
         let idempotency_key = parameter_key("setup", &request)?;
         let session = request
@@ -804,11 +804,11 @@ fn portal_session_request(customer_id: &str, return_url: &str) -> CreateBillingP
 const SETUP_SESSION_WINDOW_SECS: i64 = 300;
 
 /// The window `now` falls in, as the RFC 3339 time it starts.
-fn setup_window(now: chrono::DateTime<chrono::Utc>) -> String {
-    let start = now.timestamp() - now.timestamp().rem_euclid(SETUP_SESSION_WINDOW_SECS);
-    chrono::DateTime::<chrono::Utc>::from_timestamp(start, 0)
-        .unwrap_or(now)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn setup_window(now: time::OffsetDateTime) -> String {
+    let ts = now.unix_timestamp();
+    let start = ts - ts.rem_euclid(SETUP_SESSION_WINDOW_SECS);
+    let started = time::OffsetDateTime::from_unix_timestamp(start).unwrap_or(now);
+    crate::time_util::format_rfc3339_secs(started)
 }
 
 /// The card setup session `create_setup_session` sends.
@@ -1687,9 +1687,11 @@ mod idempotency_key_tests {
     #[test]
     fn a_setup_session_is_reused_within_its_window_and_fresh_after_it() {
         let at = |hms: &str| {
-            chrono::DateTime::parse_from_rfc3339(&format!("2026-11-11T{hms}Z"))
-                .unwrap()
-                .with_timezone(&chrono::Utc)
+            time::OffsetDateTime::parse(
+                &format!("2026-11-11T{hms}Z"),
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap()
         };
         let session = |hms| {
             let window = setup_window(at(hms));

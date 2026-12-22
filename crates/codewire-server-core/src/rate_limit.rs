@@ -9,8 +9,8 @@
 //! code. A database error is an error: callers refuse, never let a request
 //! through (#3256).
 
-use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
+use time::{OffsetDateTime, UtcOffset};
 
 mod batch;
 pub use batch::{
@@ -392,18 +392,21 @@ pub struct Decision {
     /// The count in force.
     pub max: i32,
     /// When the current window ends and the count starts again.
-    pub resets_at: DateTime<Utc>,
+    pub resets_at: OffsetDateTime,
 }
 
 impl Decision {
     /// The refusal a person reads, naming the limit and when it resets:
     /// "at most 10 sandbox creates a minute; try again after 14:05:30 UTC".
     pub fn refusal(&self, what: &str, limit: &Limit) -> String {
+        let utc = self.resets_at.to_offset(UtcOffset::UTC);
         format!(
-            "at most {} {what} {}; try again after {} UTC",
+            "at most {} {what} {}; try again after {:02}:{:02}:{:02} UTC",
             self.max,
             window_phrase(limit.window_secs),
-            self.resets_at.format("%H:%M:%S")
+            utc.hour(),
+            utc.minute(),
+            utc.second(),
         )
     }
 }
@@ -412,8 +415,8 @@ impl Decision {
     /// Whole seconds from `now` until the window resets, for `Retry-After` and
     /// the IETF `RateLimit` `t` parameter: at least 1, so a client never
     /// retries at once.
-    pub fn retry_after_secs(&self, now: DateTime<Utc>) -> u64 {
-        u64::try_from((self.resets_at - now).num_seconds())
+    pub fn retry_after_secs(&self, now: OffsetDateTime) -> u64 {
+        u64::try_from((self.resets_at - now).whole_seconds())
             .unwrap_or(0)
             .max(1)
     }
@@ -436,7 +439,7 @@ impl Decision {
 
     /// Formats the IETF `RateLimit` structured field value
     /// (`"<name>";r=<remaining>;t=<reset-seconds>`).
-    pub fn ietf_ratelimit_header(&self, limit: &Limit, now: DateTime<Utc>) -> String {
+    pub fn ietf_ratelimit_header(&self, limit: &Limit, now: OffsetDateTime) -> String {
         format!(
             "\"{}\";r={};t={}",
             limit.name,
@@ -451,7 +454,7 @@ impl Decision {
         &self,
         headers: &mut http::HeaderMap,
         limit: &Limit,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) {
         if let Ok(policy) = http::HeaderValue::from_str(&self.ietf_policy_header(limit)) {
             headers.insert(RATELIMIT_POLICY_HEADER, policy);
@@ -506,9 +509,9 @@ pub async fn consume(
     key: &str,
     window_secs: i64,
     max: i32,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<Decision, sqlx::Error> {
-    let now_ms = now.timestamp_millis();
+    let now_ms = i64::try_from(now.unix_timestamp_nanos().div_euclid(1_000_000)).unwrap_or(0);
     let window_ms = window_secs.saturating_mul(1_000);
     let (count, window_start): (i32, i64) = sqlx::query_as(
         r#"INSERT INTO rate_limit (id, key, count, last_request)
@@ -526,8 +529,8 @@ pub async fn consume(
     .bind(now_ms - window_ms)
     .fetch_one(connection)
     .await?;
-    let resets_at = DateTime::<Utc>::from_timestamp_millis(window_start.saturating_add(window_ms))
-        .unwrap_or(now);
+    let resets_at =
+        from_unix_timestamp_millis(window_start.saturating_add(window_ms)).unwrap_or(now);
     Ok(Decision {
         allowed: count <= max,
         count,
@@ -692,7 +695,11 @@ fn counted(
     decision
 }
 
-async fn database_now(connection: &mut PgConnection) -> Result<DateTime<Utc>, sqlx::Error> {
+pub(crate) fn from_unix_timestamp_millis(ms: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
+}
+
+async fn database_now(connection: &mut PgConnection) -> Result<OffsetDateTime, sqlx::Error> {
     sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(connection)
         .await
@@ -727,7 +734,7 @@ mod tests {
             allowed,
             count: 1,
             max: 1,
-            resets_at: Utc::now(),
+            resets_at: OffsetDateTime::now_utc(),
         };
         let before = (refusals(), unavailable());
         assert!(counted(&COUNTED, Ok(decision(true))).is_ok_and(|d| d.allowed));
@@ -742,15 +749,20 @@ mod tests {
         assert_eq!((refusals(), unavailable()), (before.0 + 1, before.1 + 1));
     }
 
+    fn utc_hms(hour: u8, minute: u8, second: u8) -> OffsetDateTime {
+        OffsetDateTime::new_utc(
+            time::Date::from_calendar_date(2026, time::Month::November, 13).unwrap(),
+            time::Time::from_hms(hour, minute, second).unwrap(),
+        )
+    }
+
     #[test]
     fn a_refusal_names_the_limit_and_when_it_resets() {
         let decision = Decision {
             allowed: false,
             count: 11,
             max: 10,
-            resets_at: DateTime::parse_from_rfc3339("2026-11-13T14:05:30Z")
-                .unwrap()
-                .to_utc(),
+            resets_at: utc_hms(14, 5, 30),
         };
         assert_eq!(
             decision.refusal("sandbox creates", &SANDBOX_CREATE),
@@ -806,21 +818,20 @@ mod tests {
 
     #[test]
     fn a_sign_up_refusal_says_an_hour_and_retry_after_counts_down_to_the_reset() {
-        let at = |time: &str| DateTime::parse_from_rfc3339(time).unwrap().to_utc();
         let decision = Decision {
             allowed: false,
             count: 101,
             max: 100,
-            resets_at: at("2026-11-13T15:00:00Z"),
+            resets_at: utc_hms(15, 0, 0),
         };
         assert_eq!(
             decision.refusal("sign-ups", &SIGNUP),
             "at most 100 sign-ups an hour; try again after 15:00:00 UTC"
         );
-        assert_eq!(decision.retry_after_secs(at("2026-11-13T14:59:30Z")), 30);
+        assert_eq!(decision.retry_after_secs(utc_hms(14, 59, 30)), 30);
         // At or past the reset a client still waits a second, never zero.
-        assert_eq!(decision.retry_after_secs(at("2026-11-13T15:00:00Z")), 1);
-        assert_eq!(decision.retry_after_secs(at("2026-11-13T15:10:00Z")), 1);
+        assert_eq!(decision.retry_after_secs(utc_hms(15, 0, 0)), 1);
+        assert_eq!(decision.retry_after_secs(utc_hms(15, 10, 0)), 1);
     }
 
     #[test]
@@ -862,15 +873,14 @@ mod tests {
 
     #[test]
     fn ietf_ratelimit_headers_format_policy_remaining_and_retry_after() {
-        let at = |time: &str| DateTime::parse_from_rfc3339(time).unwrap().to_utc();
         let allowed = Decision {
             allowed: true,
             count: 3,
             max: 10,
-            resets_at: at("2026-11-13T15:01:00Z"),
+            resets_at: utc_hms(15, 1, 0),
         };
         let mut headers = http::HeaderMap::new();
-        allowed.apply_ietf_headers(&mut headers, &SANDBOX_CREATE, at("2026-11-13T15:00:15Z"));
+        allowed.apply_ietf_headers(&mut headers, &SANDBOX_CREATE, utc_hms(15, 0, 15));
         assert_eq!(
             headers[RATELIMIT_POLICY_HEADER],
             "\"sandbox_create\";q=10;w=60"
@@ -882,14 +892,10 @@ mod tests {
             allowed: false,
             count: 11,
             max: 10,
-            resets_at: at("2026-11-13T15:01:00Z"),
+            resets_at: utc_hms(15, 1, 0),
         };
         let mut refused_headers = http::HeaderMap::new();
-        refused.apply_ietf_headers(
-            &mut refused_headers,
-            &SANDBOX_CREATE,
-            at("2026-11-13T15:00:40Z"),
-        );
+        refused.apply_ietf_headers(&mut refused_headers, &SANDBOX_CREATE, utc_hms(15, 0, 40));
         assert_eq!(
             refused_headers[RATELIMIT_POLICY_HEADER],
             "\"sandbox_create\";q=10;w=60"

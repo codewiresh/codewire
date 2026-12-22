@@ -17,8 +17,8 @@ mod tests;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
+use time::OffsetDateTime;
 
 pub use client::{
     AudienceSyncConfig, AudienceSyncError, HttpLiminalSyncClient, LiminalSyncClient,
@@ -73,7 +73,7 @@ struct ClaimedOutboxRow {
     user_id: String,
     email: String,
     action: String,
-    confirmed_at: Option<DateTime<Utc>>,
+    confirmed_at: Option<OffsetDateTime>,
     consent_version: Option<String>,
     tags: Vec<String>,
     attempts: i32,
@@ -83,14 +83,14 @@ struct ClaimedOutboxRow {
 struct EligibleUserRow {
     id: String,
     email: String,
-    marketing_opt_in_at: DateTime<Utc>,
+    marketing_opt_in_at: OffsetDateTime,
     marketing_consent_version: String,
 }
 
 #[derive(Debug, Clone, FromRow)]
 struct ReconcileStateRow {
-    last_unsubscribe_sync_at: Option<DateTime<Utc>>,
-    last_reconcile_at: Option<DateTime<Utc>>,
+    last_unsubscribe_sync_at: Option<OffsetDateTime>,
+    last_reconcile_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -180,7 +180,7 @@ pub async fn run_outbox_pass(
                 let subscriber = SyncSubscriber {
                     email: row.email.clone(),
                     external_id: row.user_id.clone(),
-                    confirmed_at: row.confirmed_at.unwrap_or_else(Utc::now),
+                    confirmed_at: row.confirmed_at.unwrap_or_else(OffsetDateTime::now_utc),
                     consent_version: row
                         .consent_version
                         .clone()
@@ -277,8 +277,8 @@ pub async fn run_reconcile_if_due(
         let due = match state.last_reconcile_at {
             None => true,
             Some(last) => {
-                let elapsed = Utc::now().signed_duration_since(last);
-                elapsed.to_std().is_ok_and(|d| d >= reconcile_interval)
+                let elapsed = OffsetDateTime::now_utc() - last;
+                Duration::try_from(elapsed).is_ok_and(|d| d >= reconcile_interval)
             }
         };
         if !due {
@@ -310,7 +310,7 @@ pub async fn run_reconcile_pass(
 
     // 1. Reverse-sync unsubscribes and suppressions from Liminal before pushing.
     let mut cursor: Option<String> = None;
-    let mut max_occurred_at: Option<DateTime<Utc>> = state.last_unsubscribe_sync_at;
+    let mut max_occurred_at: Option<OffsetDateTime> = state.last_unsubscribe_sync_at;
     for _ in 0..MAX_UNSUBSCRIBE_PAGES {
         let page = client
             .fetch_unsubscribes(state.last_unsubscribe_sync_at, cursor.as_deref())
@@ -356,7 +356,7 @@ pub async fn run_reconcile_pass(
         }
     }
 
-    let unsubscribe_watermark = max_occurred_at.unwrap_or_else(Utc::now);
+    let unsubscribe_watermark = max_occurred_at.unwrap_or_else(OffsetDateTime::now_utc);
     sqlx::query(
         "INSERT INTO public.audience_sync_state (id, last_unsubscribe_sync_at, updated_at) \
          VALUES ($1, $2, NOW()) \

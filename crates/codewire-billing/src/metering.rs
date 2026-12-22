@@ -369,7 +369,7 @@ pub async fn report_environment_usage(pool: &PgPool) -> anyhow::Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("query running environments: {e}"))?;
 
-    let now = chrono::Utc::now().naive_utc();
+    let now = crate::time_util::utc_naive_now();
     let mut metered = 0;
 
     for row in rows {
@@ -380,8 +380,8 @@ pub async fn report_environment_usage(pool: &PgPool) -> anyhow::Result<()> {
         let mem: i32 = row.try_get("memory_mb")?;
         let disk: i32 = row.try_get("disk_gb")?;
         // timestamp WITHOUT time zone columns.
-        let started_at: Option<chrono::NaiveDateTime> = row.try_get("started_at")?;
-        let last_billing: Option<chrono::NaiveDateTime> = row.try_get("last_billing_event_at")?;
+        let started_at: Option<time::PrimitiveDateTime> = row.try_get("started_at")?;
+        let last_billing: Option<time::PrimitiveDateTime> = row.try_get("last_billing_event_at")?;
 
         let Some(ref_time) = last_billing.or(started_at) else {
             tracing::warn!(
@@ -390,7 +390,7 @@ pub async fn report_environment_usage(pool: &PgPool) -> anyhow::Result<()> {
             );
             continue;
         };
-        let elapsed_secs = (now - ref_time).num_seconds();
+        let elapsed_secs = (now - ref_time).whole_seconds();
         if elapsed_secs <= 0 {
             continue;
         }
@@ -439,7 +439,7 @@ pub async fn report_environment_usage(pool: &PgPool) -> anyhow::Result<()> {
 pub(crate) async fn aggregate_monthly_usage(
     pool: &PgPool,
     org_id: &str,
-    month_start: chrono::DateTime<chrono::Utc>,
+    month_start: time::OffsetDateTime,
     runtime_tier: &str,
 ) -> anyhow::Result<(f64, f64, f64)> {
     let row: (f64, f64, f64) = sqlx::query_as(

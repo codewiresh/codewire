@@ -262,8 +262,8 @@ async fn account_boundary_rejects_org_scoped_api_keys() {
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
 struct SessionRowVersion {
     xmin: String,
-    expires_at: chrono::NaiveDateTime,
-    updated_at: Option<chrono::NaiveDateTime>,
+    expires_at: time::PrimitiveDateTime,
+    updated_at: Option<time::PrimitiveDateTime>,
 }
 
 async fn session_row_version(pool: &sqlx::PgPool, session_id: &str) -> SessionRowVersion {
@@ -384,7 +384,7 @@ async fn session_cookie_auth_throttles_sliding_expiry_writes() {
         "first request past throttle window must update sessions"
     );
     assert!(
-        after_first.expires_at > stale_before.expires_at + chrono::Duration::minutes(40),
+        after_first.expires_at > stale_before.expires_at + time::Duration::minutes(40),
         "first request past throttle window must slide expires_at forward: before={}, after={}",
         stale_before.expires_at,
         after_first.expires_at

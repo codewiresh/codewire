@@ -664,7 +664,7 @@ async fn google_identity(
         &claims,
         &credentials.client_id,
         nonce,
-        chrono::Utc::now().timestamp(),
+        time::OffsetDateTime::now_utc().unix_timestamp(),
     )?;
     let email = valid_email(claims.email.ok_or(IdentityError::UnverifiedEmail)?)?;
     let subject = claims.sub;

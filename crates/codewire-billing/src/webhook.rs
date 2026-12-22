@@ -27,13 +27,13 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
 use codewire_server_core::org_deletion::{
     OrganizationBillingMutationError, run_organization_billing_mutation,
 };
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use stripe_webhook::{Event, EventObject, Webhook, WebhookError};
+use time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::email::ReceiptData;
 use crate::receipts::ReceiptSender;
@@ -635,7 +635,7 @@ async fn handle_subscription_event(
         );
         return Ok(());
     }
-    let created_at = DateTime::<Utc>::from_timestamp(event_created, 0);
+    let created_at = OffsetDateTime::from_unix_timestamp(event_created).ok();
     let synced = crate::plan_subscriptions::sync_subscription_state(
         pool,
         &org_id,
@@ -918,8 +918,8 @@ async fn handle_invoice_paid(
             && def.included_compute_nano_usd > 0
         {
             let period = line_period.or_else(|| {
-                let start = DateTime::<Utc>::from_timestamp(inv.period_start, 0)?;
-                let end = DateTime::<Utc>::from_timestamp(inv.period_end, 0)?;
+                let start = OffsetDateTime::from_unix_timestamp(inv.period_start).ok()?;
+                let end = OffsetDateTime::from_unix_timestamp(inv.period_end).ok()?;
                 (end > start).then_some((start, end))
             });
             if let Some((period_start, period_end)) = period {
@@ -1007,7 +1007,7 @@ async fn handle_invoice_paid(
                 organization_id: org_id.clone(),
                 amount_cents: inv.amount_paid,
                 currency: inv.currency.to_string(),
-                at: chrono::Utc::now(),
+                at: OffsetDateTime::now_utc(),
             },
         );
         crate::umami::notify(
@@ -1035,7 +1035,7 @@ async fn handle_invoice_paid(
                 amount_cents: inv.amount_paid,
                 currency: inv.currency.to_string(),
                 kind,
-                at: chrono::Utc::now(),
+                at: OffsetDateTime::now_utc(),
             },
         );
     }
@@ -1112,7 +1112,11 @@ async fn upsert_invoice(pool: &PgPool, inv: &stripe_shared::Invoice) -> anyhow::
         return Ok(()); // Can't link invoice to org.
     }
 
-    let to_naive = |ts: i64| DateTime::<Utc>::from_timestamp(ts, 0).map(|t| t.naive_utc());
+    let to_naive = |ts: i64| {
+        OffsetDateTime::from_unix_timestamp(ts)
+            .ok()
+            .map(|t| PrimitiveDateTime::new(t.date(), t.time()))
+    };
     let period_start = (inv.period_start > 0)
         .then(|| to_naive(inv.period_start))
         .flatten();
@@ -1317,7 +1321,7 @@ async fn resolve_invoice_plan(
 ) -> anyhow::Result<
     Option<(
         crate::plan_subscriptions::PlanDefinition,
-        Option<(DateTime<Utc>, DateTime<Utc>)>,
+        Option<(OffsetDateTime, OffsetDateTime)>,
     )>,
 > {
     for line in &inv.lines.data {
@@ -1332,8 +1336,8 @@ async fn resolve_invoice_plan(
         if let Some(def) =
             crate::plan_subscriptions::lookup_plan_by_stripe_price(pool, &price_id).await?
         {
-            let start = DateTime::<Utc>::from_timestamp(line.period.start, 0);
-            let end = DateTime::<Utc>::from_timestamp(line.period.end, 0);
+            let start = OffsetDateTime::from_unix_timestamp(line.period.start).ok();
+            let end = OffsetDateTime::from_unix_timestamp(line.period.end).ok();
             let period = match (start, end) {
                 (Some(s), Some(e)) if e > s => Some((s, e)),
                 _ => None,
@@ -1403,15 +1407,10 @@ fn fallback_line_description(line: &stripe_shared::InvoiceLineItem, credits: boo
 /// Go time formats: `January 2, 2006` ("long") and `Jan 2, 2006`
 /// ("short") — note the non-zero-padded day.
 fn format_go_date(ts: i64, style: &str) -> String {
-    let Some(t) = DateTime::<Utc>::from_timestamp(ts, 0) else {
+    let Ok(t) = OffsetDateTime::from_unix_timestamp(ts) else {
         return String::new();
     };
-    let fmt = if style == "long" {
-        "%B %-d, %Y"
-    } else {
-        "%b %-d, %Y"
-    };
-    t.format(fmt).to_string()
+    crate::time_util::format_go_date_utc(t, style == "long")
 }
 
 #[cfg(test)]
@@ -1583,7 +1582,7 @@ mod tests {
         };
 
         let _guard = PROBE_COUNTER_TEST_LOCK.lock().await;
-        let body = forged_event_body(chrono::Utc::now().timestamp());
+        let body = forged_event_body(OffsetDateTime::now_utc().unix_timestamp());
 
         // Arm a real per-run nonce so we also prove bogus attempts do not
         // consume or disturb it.
@@ -1705,7 +1704,7 @@ mod tests {
             Webhook::generate_test_header(
                 &payload,
                 "whsec_test",
-                Some(chrono::Utc::now().timestamp() - 301),
+                Some(OffsetDateTime::now_utc().unix_timestamp() - 301),
             ),
         ] {
             assert!(!matches!(
@@ -1832,7 +1831,7 @@ mod tests {
         .await
         .unwrap();
 
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let start = now - 3600;
         let end = now + 86400 * 29;
         let make_inv = |inv_id: &str,
@@ -2030,7 +2029,7 @@ mod tests {
         .await
         .unwrap();
 
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let start = now - 3600;
         let end = now + 86400 * 29;
         let make_sub = |sid: &str, pm: Option<&str>, inv_id: &str| {
@@ -2244,7 +2243,7 @@ mod tests {
         .await
         .unwrap();
 
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let start = now - 3600;
         let end = now + 86400 * 29;
         let current_default = std::sync::Arc::new(std::sync::Mutex::new(Option::<String>::None));
@@ -2393,7 +2392,7 @@ mod tests {
         let sub_id = format!("sub_wh_lease_{suffix}");
         let pro_price = format!("price_wh_lease_pro_{suffix}");
         let event_id = format!("evt_wh_lease_{suffix}");
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let start = now - 3600;
         let end = now + 86400 * 29;
 

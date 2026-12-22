@@ -71,7 +71,7 @@ async fn idle_suspend_upgrade_defaults_off_is_checked_and_rolls_back() -> anyhow
         let previous = fingerprint(&pool).await?;
 
         through(59).run(&pool).await?;
-        let row: (i32, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+        let row: (i32, Option<time::OffsetDateTime>) = sqlx::query_as(
             "SELECT idle_suspend_seconds, suspended_at FROM environments \
              WHERE id = 'suspend-env'",
         )

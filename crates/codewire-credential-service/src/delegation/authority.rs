@@ -242,7 +242,7 @@ impl OwnerLocalRuntimeAuthority {
         let captured_monotonic = Instant::now();
         let now_wall = unix_time()?;
         let now = now_wall.as_secs();
-        let oauth_expires_at = u64::try_from(oauth.expires_at().timestamp())
+        let oauth_expires_at = u64::try_from(oauth.expires_at().unix_timestamp())
             .ok()
             .filter(|expires| *expires > now)
             .ok_or(Error::Denied)?;

@@ -25,12 +25,12 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use axum::{Json, Router};
-use chrono::NaiveDateTime;
 use codewire_server_core::AppError;
 use codewire_server_core::auth::hash_session_token;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
+use time::PrimitiveDateTime;
 
 use super::{
     OAuthState, Provider, ProviderIdentity, STATE_COOKIE, STATE_COOKIE_PATH, STATE_TTL_SECS,
@@ -182,7 +182,7 @@ struct IdentityRow {
     /// when an audit row still names it.
     account: Option<String>,
     #[serde(serialize_with = "utc_time")]
-    linked_at: NaiveDateTime,
+    linked_at: PrimitiveDateTime,
 }
 
 #[derive(Serialize)]
@@ -193,7 +193,10 @@ struct MethodsBody {
     identities: Vec<IdentityRow>,
 }
 
-fn utc_time<S: serde::Serializer>(time: &NaiveDateTime, serializer: S) -> Result<S::Ok, S::Error> {
+fn utc_time<S: serde::Serializer>(
+    time: &PrimitiveDateTime,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&format_time(*time))
 }
 

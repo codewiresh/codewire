@@ -441,7 +441,7 @@ async fn oauth_only_restricted_identity_login_preserves_shared_policy() -> Resul
             ] {
                 denied(&reader, sql).await?;
             }
-            let session_before: (chrono::NaiveDateTime, Option<chrono::NaiveDateTime>) =
+            let session_before: (time::PrimitiveDateTime, Option<time::PrimitiveDateTime>) =
                 sqlx::query_as(
                     "SELECT expires_at,updated_at FROM sessions WHERE id='synthetic-session'",
                 )
@@ -475,7 +475,7 @@ async fn oauth_only_restricted_identity_login_preserves_shared_policy() -> Resul
             )
             .await?;
             ensure!(status == StatusCode::OK && body["message"] == "oauth-owner");
-            let session_after: (chrono::NaiveDateTime, Option<chrono::NaiveDateTime>) =
+            let session_after: (time::PrimitiveDateTime, Option<time::PrimitiveDateTime>) =
                 sqlx::query_as(
                     "SELECT expires_at,updated_at FROM sessions WHERE id='synthetic-session'",
                 )

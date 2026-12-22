@@ -17,8 +17,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::credit::UNLIMITED_RATE_CARD;
 
@@ -78,11 +78,14 @@ pub fn cache_egress_nano_eur(_egress_bytes: i64) -> i64 {
 }
 
 /// Deterministic ledger idempotency key for a cache storage overage interval.
-pub fn cache_storage_usage_idempotency_key(started: DateTime<Utc>, ended: DateTime<Utc>) -> String {
+pub fn cache_storage_usage_idempotency_key(
+    started: OffsetDateTime,
+    ended: OffsetDateTime,
+) -> String {
     format!(
         "cache_storage_usage:{}:{}",
-        started.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-        ended.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        crate::time_util::format_rfc3339_micros(started),
+        crate::time_util::format_rfc3339_micros(ended),
     )
 }
 
@@ -111,14 +114,14 @@ struct OrgCacheBillingPolicy {
 
 #[derive(Debug, sqlx::FromRow)]
 struct CacheStorageWatermarkRow {
-    last_sampled_at: DateTime<Utc>,
+    last_sampled_at: OffsetDateTime,
 }
 
 /// Sample active (non-expired) stored cache bytes per organization from
 /// `codewire-cache-db`.
 pub async fn sample_active_cache_bytes(
     cache_pool: &PgPool,
-    as_of: DateTime<Utc>,
+    as_of: OffsetDateTime,
 ) -> anyhow::Result<Vec<OrgActiveCacheBytes>> {
     sqlx::query_as::<_, OrgActiveCacheBytes>(
         r#"SELECT org_id, COALESCE(SUM(size_bytes), 0)::bigint AS active_bytes
@@ -139,7 +142,7 @@ pub async fn draw_organization_cache_storage(
     pool: &PgPool,
     organization_id: &str,
     active_bytes: i64,
-    sampled_at: DateTime<Utc>,
+    sampled_at: OffsetDateTime,
 ) -> anyhow::Result<i64> {
     let mut transaction = pool.begin().await?;
     let policy: Option<OrgCacheBillingPolicy> = sqlx::query_as(
@@ -213,8 +216,7 @@ pub async fn draw_organization_cache_storage(
         return Ok(0);
     }
 
-    let elapsed_micros = (sampled_at - prior.last_sampled_at)
-        .num_microseconds()
+    let elapsed_micros = i64::try_from((sampled_at - prior.last_sampled_at).whole_microseconds())
         .unwrap_or(i64::MAX);
     let amount = if policy.rate_card == UNLIMITED_RATE_CARD {
         0
@@ -268,7 +270,7 @@ pub async fn sample_and_draw_cache_storage(
     billing_pool: &PgPool,
     cache_pool: &PgPool,
 ) -> anyhow::Result<CacheStorageMeteringSummary> {
-    let sampled_at: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+    let sampled_at: OffsetDateTime = sqlx::query_scalar("SELECT now()")
         .fetch_one(billing_pool)
         .await
         .map_err(|error| anyhow::anyhow!("read billing database clock: {error}"))?;

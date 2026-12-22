@@ -38,7 +38,6 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{Duration, NaiveDateTime, Utc};
 use codewire_email::EmailClient;
 use codewire_server_core::auth::{
     SESSION_DURATION, api_key_prefix, hash_api_key, hash_session_token,
@@ -51,6 +50,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 use std::fmt;
+use time::{Duration, PrimitiveDateTime};
 
 use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
@@ -85,7 +85,7 @@ pub use signup_email_domain::{DisposableEmailPolicy, SignupEmailDomainPolicy};
 use signup_policy::SignInRefusal;
 pub use signup_policy::{SignupInvitePolicy, SignupMode};
 
-pub(crate) const SESSION_DURATION_SECS: i64 = SESSION_DURATION.num_seconds();
+pub(crate) const SESSION_DURATION_SECS: i64 = SESSION_DURATION.whole_seconds();
 /// Account lockout window after 5 failed sign-ins: 15 minutes.
 pub(crate) const LOCKOUT_DURATION_SECS: i64 = 15 * 60;
 /// 2FA challenge-token lifetime: 10 minutes.
@@ -303,8 +303,8 @@ pub(crate) struct UserAuthRow {
     #[sqlx(default)]
     pub(crate) marketing_opt_in: Option<bool>,
     pub(crate) enabled: bool,
-    pub(crate) locked_until: Option<NaiveDateTime>,
-    pub(crate) created_at: Option<NaiveDateTime>,
+    pub(crate) locked_until: Option<PrimitiveDateTime>,
+    pub(crate) created_at: Option<PrimitiveDateTime>,
     /// Someone vouched for the address (`email_vouched_by`); only password
     /// sign-in selects it.
     #[sqlx(default)]
@@ -326,7 +326,7 @@ struct PendingAccessSignupRow {
     two_factor_enabled: bool,
     enabled: bool,
     access_reason: Option<String>,
-    created_at: NaiveDateTime,
+    created_at: PrimitiveDateTime,
 }
 
 #[derive(sqlx::FromRow)]
@@ -347,8 +347,8 @@ struct ApiKeySessionRow {
     #[sqlx(default)]
     marketing_opt_in: Option<bool>,
     enabled: bool,
-    locked_until: Option<NaiveDateTime>,
-    created_at: Option<NaiveDateTime>,
+    locked_until: Option<PrimitiveDateTime>,
+    created_at: Option<PrimitiveDateTime>,
 }
 
 // --- RNG / hashing helpers (mirror auth.GenerateID / GenerateToken /
@@ -382,8 +382,8 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
 
 /// Go's `time.RFC3339` over a `timestamp without time zone` (UTC,
 /// seconds precision) — `2006-01-02T15:04:05Z`.
-pub(crate) fn format_time(t: NaiveDateTime) -> String {
-    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+pub(crate) fn format_time(t: PrimitiveDateTime) -> String {
+    crate::time_util::format_primitive_utc_rfc3339_secs(t)
 }
 
 /// Best-effort request metadata for the audit/IP columns (matches the
@@ -729,7 +729,7 @@ where
     let id = hex_id();
     let token = hex_token();
     let token_hash = hash_session_token(&token);
-    let expires_at: NaiveDateTime = sqlx::query_scalar(
+    let expires_at: PrimitiveDateTime = sqlx::query_scalar(
         r#"
         INSERT INTO sessions
             (id, user_id, token_hash, expires_at, ip_address, user_agent, created_at, updated_at)
@@ -1044,7 +1044,7 @@ async fn sign_in_checked(
 
     // locked_until > now → 429.
     if let Some(locked) = user.locked_until
-        && locked > Utc::now().naive_utc()
+        && locked > crate::time_util::utc_naive_now()
     {
         return Err(too_many_requests(
             "Account is temporarily locked. Please try again later.",
@@ -1931,8 +1931,10 @@ mod tests {
             two_factor_enabled: false,
             enabled: false,
             access_reason: Some("Evaluate Codewire".into()),
-            created_at: NaiveDateTime::parse_from_str("2026-09-09 17:00:00", "%Y-%m-%d %H:%M:%S")
-                .expect("parse fixed timestamp"),
+            created_at: PrimitiveDateTime::new(
+                time::Date::from_calendar_date(2026, time::Month::September, 9).unwrap(),
+                time::Time::from_hms(17, 0, 0).unwrap(),
+            ),
         };
 
         let response = pending_access_user_response(&row);

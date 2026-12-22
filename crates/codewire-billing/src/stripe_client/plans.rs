@@ -193,7 +193,7 @@ impl StripeHandle {
         checkout: &PlanCheckout<'_>,
     ) -> Result<String, AppError> {
         let client = self.client()?;
-        let window = setup_window(chrono::Utc::now());
+        let window = setup_window(time::OffsetDateTime::now_utc());
         let request = plan_checkout_request(checkout, &window);
         let idempotency_key = parameter_key("plan-checkout", &request)?;
         let session = request

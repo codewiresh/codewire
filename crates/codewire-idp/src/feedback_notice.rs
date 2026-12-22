@@ -29,10 +29,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use codewire_email::EmailClient;
 use codewire_server_core::rate_limit;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::invitation_email::reason;
 use crate::operator_notice::parse_operator_email;
@@ -116,7 +116,7 @@ pub struct Claimed {
 #[derive(Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Feedback {
     pub id: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
     pub message: String,
     pub cli_version: String,
     pub os: String,
@@ -271,7 +271,7 @@ pub fn feedback_notice(feedback: &Feedback, feedback_url: &str) -> Notice {
     }
     text.push_str(&format!(
         "When: {} UTC\n\n{reply}\n\nMessage:\n\n{}\n\n--\nAll feedback: {feedback_url}\n{REASON}\n",
-        feedback.created_at.format("%Y-%m-%d %H:%M:%S"),
+        crate::time_util::format_utc_ymdhms(feedback.created_at),
         shown_message(&feedback.message)
     ));
     Notice {
@@ -582,9 +582,11 @@ mod tests {
     fn feedback(overrides: impl FnOnce(&mut Feedback)) -> Feedback {
         let mut feedback = Feedback {
             id: "feedback-synthetic".into(),
-            created_at: chrono::DateTime::parse_from_rfc3339("2026-11-19T11:05:15Z")
-                .unwrap()
-                .with_timezone(&Utc),
+            created_at: OffsetDateTime::parse(
+                "2026-11-19T11:05:15Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap(),
             message: "The CLI is great.\nBut start is slow.".into(),
             cli_version: "0.4.24".into(),
             os: "linux".into(),

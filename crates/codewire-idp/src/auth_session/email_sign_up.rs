@@ -311,7 +311,7 @@ async fn create_account(
     let cloud_activated = admission.cloud_activated();
     let stored_access_reason = (!enabled && !reason.is_empty()).then_some(reason);
 
-    let created_at: NaiveDateTime = sqlx::query_scalar(
+    let created_at: time::PrimitiveDateTime = sqlx::query_scalar(
         r#"
         INSERT INTO users
             (id, email, email_verified, name, enabled, cloud_activated_at, access_reason,

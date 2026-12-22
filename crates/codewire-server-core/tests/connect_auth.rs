@@ -562,7 +562,7 @@ async fn locked_api_key_usage_row_does_not_block_authentication() {
     // remains successful even though this usage sample cannot be recorded.
     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
     locker.rollback().await.expect("release API-key row lock");
-    let last_used: Option<chrono::NaiveDateTime> =
+    let last_used: Option<time::PrimitiveDateTime> =
         sqlx::query_scalar("SELECT last_used_at FROM api_keys WHERE id = $1")
             .bind(&key_id)
             .fetch_one(&pool)

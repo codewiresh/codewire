@@ -12,9 +12,9 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::credit::{
     BASIS_POINTS_FULL, Rates, RuntimeTier, SessionWindow, UNLIMITED_RATE_CARD, usage_nano_eur,
@@ -39,7 +39,7 @@ pub struct SandboxCost {
 /// One hour of the organization's usage.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HourCost {
-    pub hour: DateTime<Utc>,
+    pub hour: OffsetDateTime,
     pub cpu_hours: f64,
     pub mem_gb_hours: f64,
     pub cost_nano_eur: i64,
@@ -103,7 +103,7 @@ pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
 pub async fn month_usage_nano_eur(
     pool: &PgPool,
     org_id: &str,
-    month_start: DateTime<Utc>,
+    month_start: OffsetDateTime,
 ) -> AppResult<i64> {
     Ok(sqlx::query_scalar(
         r#"SELECT COALESCE(-SUM(amount_nano_eur), 0)::int8 FROM billing_credit_ledger
@@ -120,8 +120,8 @@ pub async fn sandbox_costs(
     pool: &PgPool,
     org_id: &str,
     rates: Rates,
-    month_start: DateTime<Utc>,
-    now: DateTime<Utc>,
+    month_start: OffsetDateTime,
+    now: OffsetDateTime,
 ) -> AppResult<Vec<SandboxCost>> {
     type Row = (String, String, i32, i32, i32, i64, bool, String);
     let rows: Vec<Row> = sqlx::query_as(
@@ -222,10 +222,10 @@ pub async fn hourly_costs(
     pool: &PgPool,
     org_id: &str,
     rates: Rates,
-    since: DateTime<Utc>,
-    now: DateTime<Utc>,
+    since: OffsetDateTime,
+    now: OffsetDateTime,
 ) -> AppResult<Vec<HourCost>> {
-    type Row = (DateTime<Utc>, i32, i32, i32, i64, bool, String);
+    type Row = (OffsetDateTime, i32, i32, i32, i64, bool, String);
     let rows: Vec<Row> = sqlx::query_as(
         r#"WITH hours AS (
                SELECT generate_series(date_trunc('hour', $2::timestamptz),
@@ -258,7 +258,7 @@ pub async fn hourly_costs(
     .fetch_all(pool)
     .await?;
 
-    let mut hours: Vec<(DateTime<Utc>, Vec<SessionWindow>)> = Vec::new();
+    let mut hours: Vec<(OffsetDateTime, Vec<SessionWindow>)> = Vec::new();
     for (hour, cpu_millicores, memory_mib, disk_gib, microseconds, paused, runtime_tier) in rows {
         let window = SessionWindow {
             cpu_millicores,

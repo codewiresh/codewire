@@ -68,7 +68,7 @@ pub const SESSION_COOKIE_NAME: &str = "codewire.session_token";
 pub const PRODUCT_API_SCOPE: &str = "codewire.api";
 
 /// Sliding browser-session duration.
-pub const SESSION_DURATION: chrono::Duration = chrono::Duration::hours(8);
+pub const SESSION_DURATION: time::Duration = time::Duration::hours(8);
 
 /// Best-effort usage bookkeeping must never extend credential resolution.
 /// A short background bound also prevents a locked key row from accumulating
@@ -496,9 +496,9 @@ pub(crate) async fn resolve_credential_mutation_authentication(
             return Err(AppError::Forbidden);
         }
         let captured_monotonic = std::time::Instant::now();
-        let captured_wall = chrono::Utc::now();
+        let captured_wall = time::OffsetDateTime::now_utc();
         let digest = hash_session_token(token);
-        let row: Option<(String, String, bool, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        let row: Option<(String, String, bool, time::OffsetDateTime)> = sqlx::query_as(
             "SELECT session_id,user_id,is_admin,expires_at FROM public.codewire_authenticate_credential_session($1::text)",
         )
         .bind(&digest)
@@ -936,13 +936,7 @@ async fn authenticate_user_token(
     }))
 }
 
-type OidcAccessTokenRow = (
-    String,
-    bool,
-    String,
-    Vec<String>,
-    chrono::DateTime<chrono::Utc>,
-);
+type OidcAccessTokenRow = (String, bool, String, Vec<String>, time::OffsetDateTime);
 
 /// Validates an opaque OIDC access token (auth-policy flavor 2) by direct
 /// lookup against the idp's token store: hash the presented token, join
@@ -957,7 +951,7 @@ async fn authenticate_oidc_access_token(
     // Pin both clocks before awaiting identity lookup. A wall-clock rewind
     // during lookup or a later publication cannot renew elapsed authority.
     let captured_monotonic = std::time::Instant::now();
-    let captured_wall = chrono::Utc::now();
+    let captured_wall = time::OffsetDateTime::now_utc();
     let digest = hash_oauth_token(token);
     let row: Option<OidcAccessTokenRow> = sqlx::query_as(
         r#"

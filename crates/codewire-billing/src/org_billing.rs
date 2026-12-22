@@ -20,11 +20,11 @@
 //!
 //! The Connect contract pins the corrected behavior.
 
-use chrono::{DateTime, NaiveDateTime, Utc};
 use codewire_server_core::AppResult;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org::require_org_member;
 use sqlx::PgPool;
+use time::{OffsetDateTime, PrimitiveDateTime};
 
 /// Mirrors `billing.go::InvoiceResponse` (all fields, same JSON names).
 #[derive(Debug)]
@@ -53,16 +53,15 @@ struct InvoiceRow {
     hosted_invoice_url: Option<String>,
     invoice_pdf: Option<String>,
     // `timestamp without time zone` in the schema; stored values are UTC.
-    period_start: Option<NaiveDateTime>,
-    period_end: Option<NaiveDateTime>,
-    created_at: Option<NaiveDateTime>,
+    period_start: Option<PrimitiveDateTime>,
+    period_end: Option<PrimitiveDateTime>,
+    created_at: Option<PrimitiveDateTime>,
 }
 
 /// RFC3339 with UTC `Z`, matching the Go side's
 /// `t.UTC().Format(time.RFC3339)` (`organizations.go::formatTime`).
-fn fmt_naive_utc(t: NaiveDateTime) -> String {
-    DateTime::<Utc>::from_naive_utc_and_offset(t, Utc)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn fmt_naive_utc(t: PrimitiveDateTime) -> String {
+    crate::time_util::format_primitive_utc_rfc3339_secs(t)
 }
 
 /// Shared invoice-list operation used by the Connect adapter.
@@ -130,7 +129,7 @@ struct BillingEventRow {
     stripe_item_id: Option<String>,
     metadata: Option<serde_json::Value>,
     // `timestamp with time zone` in the schema.
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
 }
 
 /// Shared billing-event list operation used by the Connect adapter.
@@ -166,9 +165,7 @@ pub async fn list_events_core(
             currency: r.currency,
             stripe_item_id: r.stripe_item_id,
             metadata: r.metadata,
-            created_at: r
-                .created_at
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            created_at: crate::time_util::format_rfc3339_secs(r.created_at),
         })
         .collect();
 
@@ -182,7 +179,10 @@ mod tests {
     #[test]
     fn rfc3339_formatting_matches_go_formattime() {
         // Go: t.UTC().Format(time.RFC3339) → "2026-06-02T10:30:00Z".
-        let t = NaiveDateTime::parse_from_str("2026-06-02 10:30:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let t = PrimitiveDateTime::new(
+            time::Date::from_calendar_date(2026, time::Month::June, 2).unwrap(),
+            time::Time::from_hms(10, 30, 0).unwrap(),
+        );
         assert_eq!(fmt_naive_utc(t), "2026-06-02T10:30:00Z");
     }
 }

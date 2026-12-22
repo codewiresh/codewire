@@ -1,5 +1,5 @@
-use chrono::{Duration, TimeZone, Utc};
 use sqlx::postgres::PgPoolOptions;
+use time::{Date, Duration, Month, OffsetDateTime, Time};
 
 use super::*;
 
@@ -72,8 +72,14 @@ fn cache_egress_is_always_zero() {
 
 #[test]
 fn idempotency_key_is_distinct_from_sandbox_usage_prefix() {
-    let start = Utc.with_ymd_and_hms(2026, 12, 21, 10, 0, 0).unwrap();
-    let end = Utc.with_ymd_and_hms(2026, 12, 21, 10, 5, 0).unwrap();
+    let start = OffsetDateTime::new_utc(
+        Date::from_calendar_date(2026, Month::December, 21).unwrap(),
+        Time::from_hms(10, 0, 0).unwrap(),
+    );
+    let end = OffsetDateTime::new_utc(
+        Date::from_calendar_date(2026, Month::December, 21).unwrap(),
+        Time::from_hms(10, 5, 0).unwrap(),
+    );
     let key = cache_storage_usage_idempotency_key(start, end);
     assert!(key.starts_with("cache_storage_usage:"));
     assert!(!key.starts_with("usage:"));
@@ -196,7 +202,7 @@ async fn db_cache_storage_within_plan_quota_draws_nothing() {
         return;
     };
     let (org_id, user_id) = seed_org(&pool, "regular", "pro").await; // 25 GiB included
-    let t0 = Utc::now() - Duration::hours(1);
+    let t0 = OffsetDateTime::now_utc() - Duration::hours(1);
     let t1 = t0 + Duration::hours(1);
 
     let first = draw_organization_cache_storage(&pool, &org_id, 20 * BYTES_PER_GIB, t0)
@@ -227,7 +233,7 @@ async fn db_cache_storage_overage_draws_from_allowance_then_credit() {
         return;
     };
     let (org_id, user_id) = seed_org(&pool, "regular", "payg").await; // 10 GiB included, 100_000/GiB-hr
-    let t0 = Utc::now() - Duration::hours(1);
+    let t0 = OffsetDateTime::now_utc() - Duration::hours(1);
     let t1 = t0 + Duration::hours(1);
 
     // Grant a 200_000 nano-USD active plan allowance so 500_000 nano-EUR
@@ -290,7 +296,7 @@ async fn db_cache_storage_unlimited_card_draws_nothing_and_advances_watermark() 
         return;
     };
     let (org_id, user_id) = seed_org(&pool, "unlimited", "payg").await;
-    let t0 = Utc::now() - Duration::hours(2);
+    let t0 = OffsetDateTime::now_utc() - Duration::hours(2);
     let t1 = t0 + Duration::hours(1);
     let t2 = t1 + Duration::hours(1);
 

@@ -544,7 +544,7 @@ impl Scope {
         let expires_at_unix = captured_wall
             .checked_add(lifetime.as_secs())
             .ok_or(Error::Unavailable)?
-            .min(authority.expires_at().timestamp().max(0) as u64);
+            .min(authority.expires_at().unix_timestamp().max(0) as u64);
         Ok(Self {
             authority,
             owner,

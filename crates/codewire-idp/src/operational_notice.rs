@@ -16,7 +16,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
 use codewire_email::{Email, EmailClient, Suppression};
 use codewire_server_core::account_deletion::DELETED_USER_ID;
 use codewire_server_core::auth::{AuthState, AuthUser, require_session_auth};
@@ -25,6 +24,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::auth_session::{hex_id, request_info};
 
@@ -157,8 +157,10 @@ pub struct OperationalNoticeSummary {
     pub subject: String,
     pub recipient_count: i32,
     pub status: String,
-    pub created_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub completed_at: Option<OffsetDateTime>,
     pub pending_count: i64,
     pub sent_count: i64,
     pub skipped_suppressed_count: i64,

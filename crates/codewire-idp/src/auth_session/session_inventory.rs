@@ -7,12 +7,12 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::NaiveDateTime;
 use codewire_server_core::AppError;
 use codewire_server_core::auth::{SESSION_COOKIE_NAME, hash_session_token};
 use serde::{Deserialize, Serialize, Serializer};
 use sqlx::{Postgres, Transaction};
 use std::time::Duration;
+use time::PrimitiveDateTime;
 
 use super::{SessionAuthState, clear_cookie_string, format_time};
 
@@ -60,16 +60,16 @@ struct RevokeRequest {
 pub(crate) struct CurrentSession {
     pub(crate) id: String,
     #[serde(serialize_with = "utc_time")]
-    expires_at: NaiveDateTime,
+    expires_at: PrimitiveDateTime,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
 struct SessionMetadata {
     id: String,
     #[serde(serialize_with = "optional_utc_time")]
-    created_at: Option<NaiveDateTime>,
+    created_at: Option<PrimitiveDateTime>,
     #[serde(serialize_with = "utc_time")]
-    expires_at: NaiveDateTime,
+    expires_at: PrimitiveDateTime,
 }
 
 #[derive(Serialize)]
@@ -351,7 +351,7 @@ pub(crate) async fn actor(
         "SELECT id,expires_at,two_factor_setup_skipped_at IS NOT NULL FROM sessions \
          WHERE token_hash=$1 AND user_id=$2 FOR SHARE"
     };
-    let (id, expires_at, setup_skipped): (String, NaiveDateTime, bool) = sqlx::query_as(query)
+    let (id, expires_at, setup_skipped): (String, PrimitiveDateTime, bool) = sqlx::query_as(query)
         .bind(digest)
         .bind(&account_id)
         .fetch_optional(&mut **tx)
@@ -370,12 +370,12 @@ pub(crate) async fn actor(
     Ok((account_id, CurrentSession { id, expires_at }))
 }
 
-fn utc_time<S: Serializer>(time: &NaiveDateTime, serializer: S) -> Result<S::Ok, S::Error> {
+fn utc_time<S: Serializer>(time: &PrimitiveDateTime, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&format_time(*time))
 }
 
 fn optional_utc_time<S: Serializer>(
-    time: &Option<NaiveDateTime>,
+    time: &Option<PrimitiveDateTime>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match time {
@@ -562,8 +562,10 @@ mod tests {
         assert!(valid_id("legacy_session-01"));
         assert!(!valid_id(""));
         assert!(!valid_id("../session"));
-        let date =
-            NaiveDateTime::parse_from_str("2026-09-16 19:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let date = PrimitiveDateTime::new(
+            time::Date::from_calendar_date(2026, time::Month::September, 16).unwrap(),
+            time::Time::from_hms(19, 0, 0).unwrap(),
+        );
         let value = serde_json::to_value(SessionMetadata {
             id: "id".into(),
             created_at: None,

@@ -1049,7 +1049,7 @@ async fn oidc_access_token_authenticates_product_api(pool: PgPool) {
 
     // 5. Fixed expiry, no sliding window: presenting the bearer leaves
     // `sessions` untouched (same row count, same expiry, same updated_at).
-    let before: (chrono::NaiveDateTime, Option<chrono::NaiveDateTime>) =
+    let before: (time::PrimitiveDateTime, Option<time::PrimitiveDateTime>) =
         sqlx::query_as("SELECT expires_at, updated_at FROM sessions WHERE id = $1")
             .bind(session_id)
             .fetch_one(&pool)
@@ -1057,7 +1057,7 @@ async fn oidc_access_token_authenticates_product_api(pool: PgPool) {
             .unwrap();
     let (st, _b, _) = sess_req_bearer(&app, "GET", "/whoami", &access, "").await;
     assert_eq!(st, 200);
-    let after: (chrono::NaiveDateTime, Option<chrono::NaiveDateTime>) =
+    let after: (time::PrimitiveDateTime, Option<time::PrimitiveDateTime>) =
         sqlx::query_as("SELECT expires_at, updated_at FROM sessions WHERE id = $1")
             .bind(session_id)
             .fetch_one(&pool)
@@ -2190,7 +2190,7 @@ async fn standard_cli_device_grant_uses_browser_approval(pool: PgPool) {
     .unwrap();
     assert_eq!(pending_rows, 0, "device code is single-use");
     // The redemption recorded the account's first CLI sign-in.
-    let marked: Option<chrono::DateTime<chrono::Utc>> =
+    let marked: Option<time::OffsetDateTime> =
         sqlx::query_scalar("SELECT cli_signed_in_at FROM users WHERE id = $1")
             .bind(&user)
             .fetch_one(&pool)
@@ -4674,8 +4674,8 @@ async fn get_session_accepts_codewire_api_key(pool: PgPool) {
     // Repeating the same API-key get-session schedules another; a key whose
     // usage is never recorded still fails within the deadline.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let last_used: Option<chrono::NaiveDateTime> = loop {
-        let last_used: Option<chrono::NaiveDateTime> =
+    let last_used: Option<time::PrimitiveDateTime> = loop {
+        let last_used: Option<time::PrimitiveDateTime> =
             sqlx::query_scalar("SELECT last_used_at FROM api_keys WHERE id=$1")
                 .bind(key_id)
                 .fetch_one(&pool)
@@ -6212,7 +6212,7 @@ async fn two_factor_attempts_lock_account(pool: PgPool) {
                 .await
                 .unwrap();
         assert_eq!(remaining, 0, "failed attempt consumes challenge");
-        let (failed, locked): (i32, Option<chrono::NaiveDateTime>) =
+        let (failed, locked): (i32, Option<time::PrimitiveDateTime>) =
             sqlx::query_as("SELECT failed_login_attempts, locked_until FROM users WHERE id=$1")
                 .bind(&user)
                 .fetch_one(&pool)
@@ -6276,7 +6276,7 @@ async fn two_factor_attempts_lock_account(pool: PgPool) {
     assert_eq!(st, 200, "full 2FA success: {body}");
     assert!(cookie.is_some());
     assert!(body["session"].get("token").is_none());
-    let (failed, locked): (i32, Option<chrono::NaiveDateTime>) =
+    let (failed, locked): (i32, Option<time::PrimitiveDateTime>) =
         sqlx::query_as("SELECT failed_login_attempts, locked_until FROM users WHERE id=$1")
             .bind(&user)
             .fetch_one(&pool)

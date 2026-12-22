@@ -90,7 +90,7 @@ impl UserAuthenticator for PgUserAuthenticator {
 
         // Resolve a live session -> (user_id, login time).
         let token_hash = hash_session_token(&token);
-        let row: Option<(String, chrono::NaiveDateTime)> = sqlx::query_as(
+        let row: Option<(String, time::PrimitiveDateTime)> = sqlx::query_as(
             r#"
             SELECT s.user_id, s.created_at
             FROM sessions s
@@ -136,7 +136,7 @@ impl UserAuthenticator for PgUserAuthenticator {
 
         Ok(AuthOutcome::Authenticated {
             subject: Subject(user_id),
-            auth_time: Some(created_at.and_utc().timestamp()),
+            auth_time: Some(created_at.assume_utc().unix_timestamp()),
         })
     }
 }

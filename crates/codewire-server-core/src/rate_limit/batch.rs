@@ -11,11 +11,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
+use time::OffsetDateTime;
 use tokio::sync::oneshot;
 
-use super::{Decision, DefaultTier, Limit, counted};
+use super::{Decision, DefaultTier, Limit, counted, from_unix_timestamp_millis};
 
 /// Upper bound on a single coalesced SQL increment so `i32` conversion never
 /// overflows and one huge burst cannot starve fairness indefinitely.
@@ -123,10 +123,9 @@ fn decision_from_row(
     default_max: i32,
 ) -> Decision {
     let max = row.configured_max.unwrap_or(default_max);
-    let now = DateTime::<Utc>::from_timestamp_millis(row.now_ms).unwrap_or_else(Utc::now);
+    let now = from_unix_timestamp_millis(row.now_ms).unwrap_or_else(OffsetDateTime::now_utc);
     let resets_at =
-        DateTime::<Utc>::from_timestamp_millis(row.last_request.saturating_add(window_ms))
-            .unwrap_or(now);
+        from_unix_timestamp_millis(row.last_request.saturating_add(window_ms)).unwrap_or(now);
     Decision {
         allowed: count <= max,
         count,

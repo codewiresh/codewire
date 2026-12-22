@@ -20,9 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use codewire_email::{Email, EmailClient};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::invitation_email::reason;
 use crate::sandbox_restart_email::{
@@ -82,7 +82,7 @@ pub struct ClaimedNotice {
     pub id: String,
     pub org_id: String,
     pub environment_id: String,
-    pub stopped_at: DateTime<Utc>,
+    pub stopped_at: OffsetDateTime,
     pub attempts: i32,
 }
 
@@ -98,7 +98,7 @@ pub struct ClaimedBatch {
 pub struct SuspensionEvent {
     pub environment_id: String,
     pub environment_name: Option<String>,
-    pub stopped_at: DateTime<Utc>,
+    pub stopped_at: OffsetDateTime,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -161,7 +161,7 @@ struct GroupedSandbox {
     environment_id: String,
     display_name: String,
     detail_name: String,
-    stopped_at: DateTime<Utc>,
+    stopped_at: OffsetDateTime,
 }
 
 fn group_events(events: &[SuspensionEvent]) -> Vec<GroupedSandbox> {
@@ -228,7 +228,7 @@ pub fn suspension_email(
 
     if grouped.len() == 1 {
         let sandbox = &grouped[0];
-        let when = format!("{} UTC", sandbox.stopped_at.format("%-d %b %Y, %H:%M:%S"));
+        let when = crate::time_util::format_human_utc(sandbox.stopped_at);
         let subject = format!("{} was stopped (account suspension)", sandbox.display_name);
         let heading = format!("{} was stopped", sandbox.display_name);
         let intro = match org_name.as_deref() {
@@ -276,7 +276,7 @@ pub fn suspension_email(
     };
 
     let items = grouped.iter().take(MAX_LISTED_SANDBOXES).map(|sandbox| {
-        let when = format!("{} UTC", sandbox.stopped_at.format("%-d %b %Y, %H:%M:%S"));
+        let when = crate::time_util::format_human_utc(sandbox.stopped_at);
         format!("{} — stopped {when}", sandbox.detail_name)
     });
 
@@ -662,7 +662,6 @@ pub fn spawn(pool: PgPool, mailer: Arc<dyn SuspensionNoticeMailer>, frontend_url
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn renders_single_and_batched_suspension_emails_without_internal_notes() {
@@ -670,8 +669,14 @@ mod tests {
             name: "Acme Labs".into(),
             slug: "acme".into(),
         };
-        let t1 = Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
-        let t2 = Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 5).unwrap();
+        let t1 = OffsetDateTime::new_utc(
+            time::Date::from_calendar_date(2026, time::Month::December, 16).unwrap(),
+            time::Time::from_hms(12, 0, 0).unwrap(),
+        );
+        let t2 = OffsetDateTime::new_utc(
+            time::Date::from_calendar_date(2026, time::Month::December, 16).unwrap(),
+            time::Time::from_hms(12, 0, 5).unwrap(),
+        );
 
         let single_org = suspension_email(
             &org,

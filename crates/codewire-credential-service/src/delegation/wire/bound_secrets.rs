@@ -123,7 +123,8 @@ where
         }
         let selection = selection(open, oauth.user_id()).map_err(Refusal::from)?;
         let boot = selection.sealed_boot();
-        let expiry = u64::try_from(oauth.expires_at().timestamp()).map_err(|_| Refusal::Denied)?;
+        let expiry =
+            u64::try_from(oauth.expires_at().unix_timestamp()).map_err(|_| Refusal::Denied)?;
         // Every check a delegation's admission of this boot makes, before
         // any source is read.
         let admitted = OwnerLocalRuntimeAuthority::new(

@@ -65,15 +65,13 @@ async fn account_suspension_upgrade_suspends_nothing_and_rolls_back() -> anyhow:
             fingerprint(&pool).await? != previous,
             "0027 changes the schema"
         );
-        let (user, organization): (
-            Option<chrono::DateTime<chrono::Utc>>,
-            Option<chrono::DateTime<chrono::Utc>>,
-        ) = sqlx::query_as(
-            "SELECT (SELECT suspended_at FROM users WHERE id = 'existing'), \
+        let (user, organization): (Option<time::OffsetDateTime>, Option<time::OffsetDateTime>) =
+            sqlx::query_as(
+                "SELECT (SELECT suspended_at FROM users WHERE id = 'existing'), \
                         (SELECT suspended_at FROM organizations WHERE id = 'existing-org')",
-        )
-        .fetch_one(&pool)
-        .await?;
+            )
+            .fetch_one(&pool)
+            .await?;
         anyhow::ensure!(
             user.is_none() && organization.is_none(),
             "the upgrade suspends nothing"

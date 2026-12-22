@@ -75,7 +75,7 @@ impl UserTokenStore for PgUserTokenStore {
             .await
             .map_err(StoreError::new)?;
         let id = token_id();
-        let expires_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        let expires_at: Option<time::OffsetDateTime> = sqlx::query_scalar(
             r#"
             INSERT INTO oidc_user_tokens
                 (id, token_hash, client_id, user_id, sign_in_id, scopes, expires_at)
@@ -105,7 +105,9 @@ impl UserTokenStore for PgUserTokenStore {
             "user_token_id": id,
             "sign_in_id": grant.sign_in,
             "client_id": grant.client_id,
-            "expires_at": expires_at,
+            "expires_at": expires_at.and_then(|t| {
+                t.format(&time::format_description::well_known::Rfc3339).ok()
+            }),
         }))
         .execute(&mut *tx)
         .await

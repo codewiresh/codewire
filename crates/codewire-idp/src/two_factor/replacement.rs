@@ -32,13 +32,13 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::{DateTime, SecondsFormat, Utc};
 use codewire_email::{Email, EmailClient};
 use codewire_server_core::AppError;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
+use time::OffsetDateTime;
 use totp_rs::Secret;
 
 use super::code::{
@@ -245,8 +245,8 @@ pub(crate) fn validate_proof_request(request: &ProofRequest) -> Result<(), AppEr
     Ok(())
 }
 
-fn rfc3339(time: DateTime<Utc>) -> String {
-    time.to_rfc3339_opts(SecondsFormat::Secs, true)
+fn rfc3339(time: OffsetDateTime) -> String {
+    crate::time_util::format_rfc3339_secs(time)
 }
 
 pub(crate) struct ProvenAccount {
@@ -451,7 +451,7 @@ async fn prepare_start(
             .await
             .map_err(|_| unavailable())?;
     let id = hex_id();
-    let expires_at: DateTime<Utc> = sqlx::query_scalar(
+    let expires_at: OffsetDateTime = sqlx::query_scalar(
         "INSERT INTO two_factor_replacements (id, user_id, session_id, secret, created_at, expires_at) \
          SELECT $1, $2, $3, $4, now.at, now.at + ($5::bigint * interval '1 second') \
          FROM (SELECT clock_timestamp() AS at) AS now \

@@ -1,8 +1,8 @@
 //! Original OAuth authority retained without retaining or replaying its bearer.
 
-use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
 use std::time::{Duration, Instant};
+use time::OffsetDateTime;
 
 const PUBLICATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -16,7 +16,7 @@ pub struct OAuthBearerAuthority {
     digest: String,
     user_id: String,
     client_id: String,
-    expires_at: DateTime<Utc>,
+    expires_at: OffsetDateTime,
     monotonic_expires_at: Instant,
     publication_lock_timeout: Duration,
 }
@@ -41,11 +41,11 @@ impl OAuthBearerAuthority {
         digest: String,
         user_id: String,
         client_id: String,
-        expires_at: DateTime<Utc>,
+        expires_at: OffsetDateTime,
         captured_monotonic: Instant,
-        captured_wall: DateTime<Utc>,
+        captured_wall: OffsetDateTime,
     ) -> Option<Self> {
-        let lifetime = (expires_at - captured_wall).to_std().ok()?;
+        let lifetime = Duration::try_from(expires_at - captured_wall).ok()?;
         let authority = Self {
             digest,
             user_id,
@@ -54,7 +54,9 @@ impl OAuthBearerAuthority {
             monotonic_expires_at: captured_monotonic.checked_add(lifetime)?,
             publication_lock_timeout: PUBLICATION_LOCK_TIMEOUT,
         };
-        authority.remaining_at(Instant::now(), Utc::now()).ok()?;
+        authority
+            .remaining_at(Instant::now(), OffsetDateTime::now_utc())
+            .ok()?;
         Some(authority)
     }
 
@@ -70,7 +72,7 @@ impl OAuthBearerAuthority {
     /// Immutable original token deadline. A stream must additionally retain its
     /// own original duration limit; receiving a challenge never extends either.
     /// This is not the stored provider credential's hard owner deadline.
-    pub fn expires_at(&self) -> DateTime<Utc> {
+    pub fn expires_at(&self) -> OffsetDateTime {
         self.expires_at
     }
 
@@ -96,19 +98,18 @@ impl OAuthBearerAuthority {
     /// does not reauthenticate, renew the token or replace the publication row
     /// locks; it only checks the exact authority captured by authentication.
     pub fn remaining_lifetime(&self) -> Result<Duration, OAuthBearerAuthorityError> {
-        self.remaining_at(Instant::now(), Utc::now())
+        self.remaining_at(Instant::now(), OffsetDateTime::now_utc())
     }
 
     fn remaining_at(
         &self,
         monotonic: Instant,
-        wall: DateTime<Utc>,
+        wall: OffsetDateTime,
     ) -> Result<Duration, OAuthBearerAuthorityError> {
         let elapsed_remaining = self
             .monotonic_expires_at
             .saturating_duration_since(monotonic);
-        let wall_remaining = (self.expires_at - wall)
-            .to_std()
+        let wall_remaining = Duration::try_from(self.expires_at - wall)
             .map_err(|_| OAuthBearerAuthorityError::Denied)?;
         let remaining = elapsed_remaining.min(wall_remaining);
         if remaining.is_zero() {
@@ -144,7 +145,7 @@ impl OAuthBearerAuthority {
         tx: &mut Transaction<'_, Postgres>,
     ) -> Result<(), OAuthBearerAuthorityError> {
         let started = Instant::now();
-        let remaining = self.remaining_at(started, Utc::now())?;
+        let remaining = self.remaining_at(started, OffsetDateTime::now_utc())?;
         let bound = self.publication_lock_timeout;
         let deadline = started + remaining.min(bound);
         let outcome = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
@@ -167,7 +168,7 @@ impl OAuthBearerAuthority {
             if settings.len() != 2 {
                 return Err(OAuthBearerAuthorityError::Unavailable);
             }
-            self.remaining_at(Instant::now(), Utc::now())?;
+            self.remaining_at(Instant::now(), OffsetDateTime::now_utc())?;
             let accepted: bool = sqlx::query_scalar(
                 "SELECT public.codewire_lock_oauth_bearer_authority($1::text,$2::text,$3::text,$4::timestamptz)",
             )
@@ -186,7 +187,7 @@ impl OAuthBearerAuthority {
         }).await;
         // Neither the original wall nor monotonic deadline is refreshed from
         // new rows, repeated calls, or a wall-clock rewind.
-        self.remaining_at(Instant::now(), Utc::now())?;
+        self.remaining_at(Instant::now(), OffsetDateTime::now_utc())?;
         match outcome {
             Ok(result) => result,
             Err(_) if remaining <= bound => Err(OAuthBearerAuthorityError::Denied),
@@ -216,8 +217,8 @@ mod tests {
     #[test]
     fn authority_redacts_all_coordinates_and_preserves_original_expiry() {
         let monotonic = Instant::now();
-        let wall = Utc::now();
-        let expiry = wall + chrono::Duration::minutes(1);
+        let wall = OffsetDateTime::now_utc();
+        let expiry = wall + time::Duration::minutes(1);
         let authority = OAuthBearerAuthority::new(
             "synthetic-digest".into(),
             "synthetic-user".into(),
@@ -238,12 +239,12 @@ mod tests {
     #[test]
     fn original_monotonic_deadline_survives_lookup_delay_rewind_and_repeated_checks() {
         let monotonic = Instant::now();
-        let wall = Utc::now();
+        let wall = OffsetDateTime::now_utc();
         let authority = OAuthBearerAuthority::new(
             "synthetic-digest".into(),
             "synthetic-user".into(),
             "synthetic-client".into(),
-            wall + chrono::Duration::seconds(60),
+            wall + time::Duration::seconds(60),
             monotonic,
             wall,
         )
@@ -254,7 +255,7 @@ mod tests {
                 authority
                     .remaining_at(
                         monotonic + Duration::from_secs(elapsed),
-                        wall - chrono::Duration::hours(1)
+                        wall - time::Duration::hours(1)
                     )
                     .unwrap(),
                 Duration::from_secs(60 - elapsed),
@@ -263,13 +264,13 @@ mod tests {
         assert_eq!(
             authority.remaining_at(
                 monotonic + Duration::from_secs(60),
-                wall - chrono::Duration::hours(1)
+                wall - time::Duration::hours(1)
             ),
             Err(OAuthBearerAuthorityError::Denied)
         );
         // A forward wall-clock jump can revoke sooner, never extend the pin.
         assert_eq!(
-            authority.remaining_at(monotonic, wall + chrono::Duration::seconds(60)),
+            authority.remaining_at(monotonic, wall + time::Duration::seconds(60)),
             Err(OAuthBearerAuthorityError::Denied)
         );
     }
@@ -297,12 +298,12 @@ mod tests {
 
     #[test]
     fn production_publication_lock_bound_is_five_seconds_unless_replaced() {
-        let wall = Utc::now();
+        let wall = OffsetDateTime::now_utc();
         let authority = OAuthBearerAuthority::new(
             "synthetic-digest".into(),
             "synthetic-user".into(),
             "synthetic-client".into(),
-            wall + chrono::Duration::minutes(1),
+            wall + time::Duration::minutes(1),
             Instant::now(),
             wall,
         )

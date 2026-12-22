@@ -10,10 +10,10 @@ use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use chrono::NaiveDateTime;
 use futures::FutureExt;
 use serde::Serialize;
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use time::PrimitiveDateTime;
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -121,13 +121,13 @@ pub struct OrganizationMutationLease {
     pub organization_id: String,
     pub mutation_class: String,
     pub state: String,
-    pub admitted_at: NaiveDateTime,
-    pub deadline_at: NaiveDateTime,
-    pub released_at: Option<NaiveDateTime>,
-    pub resolution_required_at: Option<NaiveDateTime>,
-    pub resolved_at: Option<NaiveDateTime>,
+    pub admitted_at: PrimitiveDateTime,
+    pub deadline_at: PrimitiveDateTime,
+    pub released_at: Option<PrimitiveDateTime>,
+    pub resolution_required_at: Option<PrimitiveDateTime>,
+    pub resolved_at: Option<PrimitiveDateTime>,
     pub recovery_code: Option<String>,
-    pub updated_at: NaiveDateTime,
+    pub updated_at: PrimitiveDateTime,
     /// The environment an environment-scoped runtime dispatch targets. `None`
     /// is organization-wide: every other class, environment creation, and
     /// every lease admitted before leases recorded their environment.
@@ -145,11 +145,11 @@ pub struct OrganizationDeletionOperation {
     pub phase: String,
     pub failure_code: Option<String>,
     pub start_attempts: i32,
-    pub last_start_attempt_at: Option<NaiveDateTime>,
-    pub started_at: Option<NaiveDateTime>,
-    pub completed_at: Option<NaiveDateTime>,
-    pub created_at: NaiveDateTime,
-    pub updated_at: NaiveDateTime,
+    pub last_start_attempt_at: Option<PrimitiveDateTime>,
+    pub started_at: Option<PrimitiveDateTime>,
+    pub completed_at: Option<PrimitiveDateTime>,
+    pub created_at: PrimitiveDateTime,
+    pub updated_at: PrimitiveDateTime,
 }
 
 #[derive(Debug, FromRow)]

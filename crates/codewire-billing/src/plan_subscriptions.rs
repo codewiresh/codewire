@@ -2,13 +2,13 @@
 //! provisioning, synchronous Checkout reconciliation, plan switching, and
 //! per-cycle compute allowance grants (#6659).
 
-use chrono::{DateTime, NaiveDateTime, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org_deletion::{
     OrganizationBillingMutationError, run_organization_billing_mutation,
 };
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
+use time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::checkout_sessions::{
     billing_idempotency_key, org_identity, require_billing_admin, require_org_billing_admin,
@@ -43,7 +43,7 @@ pub struct PlanDefinition {
 pub struct ActivePlanAllowance {
     pub granted_nano_usd: i64,
     pub drawn_nano_usd: i64,
-    pub period_end: Option<DateTime<Utc>>,
+    pub period_end: Option<OffsetDateTime>,
 }
 
 impl ActivePlanAllowance {
@@ -57,7 +57,7 @@ impl ActivePlanAllowance {
 pub struct ReconciledPlan {
     pub plan: String,
     pub status: String,
-    pub current_period_end: Option<DateTime<Utc>>,
+    pub current_period_end: Option<OffsetDateTime>,
     pub allowance_granted_nano_usd: i64,
 }
 
@@ -76,7 +76,7 @@ struct CurrentOrgSubRow {
     status: String,
     stripe_subscription_id: Option<String>,
     cancel_at_period_end: bool,
-    updated_at: NaiveDateTime,
+    updated_at: PrimitiveDateTime,
 }
 
 pub async fn lookup_plan_definition(
@@ -114,7 +114,7 @@ pub async fn lookup_plan_by_stripe_price(
 
 /// Returns the current cycle's active allowance (or zeros when none is active).
 pub async fn active_allowance(pool: &PgPool, org_id: &str) -> AppResult<ActivePlanAllowance> {
-    let row: Option<(i64, i64, DateTime<Utc>)> = sqlx::query_as(
+    let row: Option<(i64, i64, OffsetDateTime)> = sqlx::query_as(
         r#"SELECT granted_nano_usd, drawn_nano_usd, period_end
            FROM billing_plan_allowances
            WHERE organization_id = $1
@@ -579,7 +579,8 @@ pub async fn switch_organization_plan(
                 row.plan,
                 row.status,
                 row.cancel_at_period_end,
-                row.updated_at.and_utc().timestamp_micros(),
+                i64::try_from(row.updated_at.assume_utc().unix_timestamp_nanos() / 1_000)
+                    .unwrap_or(0),
             )
         })
         .unwrap_or_else(|| "none".to_owned());
@@ -783,7 +784,7 @@ pub async fn switch_organization_plan(
 pub struct SyncedSubscription {
     pub plan: String,
     pub status: String,
-    pub current_period_end: Option<DateTime<Utc>>,
+    pub current_period_end: Option<OffsetDateTime>,
     /// `true` when this call wrote the incoming snapshot; `false` when a
     /// stale-event or anti-overwrite guard preserved the existing row.
     pub applied: bool,
@@ -845,10 +846,10 @@ enum SubscriptionSyncDecision {
 fn decide_subscription_sync(
     existing_status: Option<SubscriptionLifecycleStatus>,
     existing_sub_id: Option<&str>,
-    existing_event_ts: Option<NaiveDateTime>,
+    existing_event_ts: Option<PrimitiveDateTime>,
     incoming_status: Option<SubscriptionLifecycleStatus>,
     incoming_sub_id: &str,
-    incoming_event_ts: Option<NaiveDateTime>,
+    incoming_event_ts: Option<PrimitiveDateTime>,
 ) -> SubscriptionSyncDecision {
     if let (Some(event_ts), Some(recorded)) = (incoming_event_ts, existing_event_ts)
         && event_ts < recorded
@@ -898,18 +899,18 @@ struct ExistingSyncSubRow {
     plan: String,
     status: String,
     stripe_subscription_id: Option<String>,
-    current_period_end: Option<NaiveDateTime>,
-    stripe_event_created_at: Option<NaiveDateTime>,
+    current_period_end: Option<PrimitiveDateTime>,
+    stripe_event_created_at: Option<PrimitiveDateTime>,
 }
 
 /// Extracts `(period_start, period_end)` from a Stripe Subscription's first
 /// item (Stripe API `2025-03-31.basil`+ moved period timestamps to items).
 pub fn subscription_period(
     sub: &stripe_shared::Subscription,
-) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+) -> Option<(OffsetDateTime, OffsetDateTime)> {
     let item = sub.items.data.first()?;
-    let start = DateTime::<Utc>::from_timestamp(item.current_period_start, 0)?;
-    let end = DateTime::<Utc>::from_timestamp(item.current_period_end, 0)?;
+    let start = OffsetDateTime::from_unix_timestamp(item.current_period_start).ok()?;
+    let end = OffsetDateTime::from_unix_timestamp(item.current_period_end).ok()?;
     (end > start).then_some((start, end))
 }
 
@@ -941,7 +942,7 @@ pub async fn sync_subscription_state(
     org_id: &str,
     sub: &stripe_shared::Subscription,
     event_id: Option<&str>,
-    event_created_at: Option<DateTime<Utc>>,
+    event_created_at: Option<OffsetDateTime>,
 ) -> AppResult<Option<SyncedSubscription>> {
     let Some(plan) = resolve_subscription_plan_key(pool, sub).await? else {
         tracing::warn!(
@@ -955,9 +956,13 @@ pub async fn sync_subscription_state(
     let incoming_status = SubscriptionLifecycleStatus::parse(&status);
     let sub_id = sub.id.as_str();
     let period = subscription_period(sub);
-    let period_start_naive = period.map(|(s, _)| s.naive_utc());
-    let period_end_naive = period.map(|(_, e)| e.naive_utc());
-    let event_created_naive = event_created_at.map(|t| t.naive_utc());
+    let to_primitive = |t: OffsetDateTime| {
+        let utc = t.to_offset(time::UtcOffset::UTC);
+        PrimitiveDateTime::new(utc.date(), utc.time())
+    };
+    let period_start_naive = period.map(|(s, _)| to_primitive(s));
+    let period_end_naive = period.map(|(_, e)| to_primitive(e));
+    let event_created_naive = event_created_at.map(to_primitive);
 
     let mut tx = pool.begin().await?;
     let existing: Option<ExistingSyncSubRow> = sqlx::query_as(
@@ -993,7 +998,9 @@ pub async fn sync_subscription_state(
             return Ok(Some(SyncedSubscription {
                 plan: existing.plan,
                 status: existing.status,
-                current_period_end: existing.current_period_end.map(|dt| dt.and_utc()),
+                current_period_end: existing
+                    .current_period_end
+                    .map(PrimitiveDateTime::assume_utc),
                 applied: false,
             }));
         }
@@ -1062,8 +1069,8 @@ pub async fn grant_cycle_allowance(
     pool: &PgPool,
     org_id: &str,
     plan_key: &str,
-    period_start: DateTime<Utc>,
-    period_end: DateTime<Utc>,
+    period_start: OffsetDateTime,
+    period_end: OffsetDateTime,
     granted_nano_usd: i64,
     stripe_invoice_id: &str,
 ) -> AppResult<bool> {
@@ -1138,10 +1145,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::{Router, routing::post};
-    use chrono::Duration;
     use codewire_server_core::credit_enforcement::CreditEnforcement;
     use serde_json::json;
     use sqlx::postgres::PgPoolOptions;
+    use time::Duration;
 
     use super::*;
 
@@ -1205,7 +1212,7 @@ mod tests {
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let (user_id, org_id) = seed_org(&pool, &suffix).await;
 
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         // Grant $1.00 allowance for the active billing cycle, idempotently.
         let inv_id = format!("in_allowance_{suffix}");
         assert!(
@@ -1524,7 +1531,7 @@ mod tests {
         .await
         .unwrap();
 
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         // Downgraded to Pro price, but metadata still carries stale "max".
         let sub_json = synthetic_subscription_json(
             "sub_stale_meta",
@@ -1578,7 +1585,7 @@ mod tests {
         };
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let (_, org_id) = seed_org(&pool, &suffix).await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let start = now - Duration::hours(1);
         let end = now + Duration::days(29);
 
@@ -1618,7 +1625,7 @@ mod tests {
             .await
             .unwrap()
         );
-        let exhausted: Option<DateTime<Utc>> =
+        let exhausted: Option<OffsetDateTime> =
             sqlx::query_scalar("SELECT credit_exhausted_at FROM organizations WHERE id = $1")
                 .bind(&org_id)
                 .fetch_one(&pool)
@@ -1713,9 +1720,9 @@ mod tests {
         .await
         .unwrap();
 
-        let now = Utc::now();
-        let start_ts = (now - Duration::hours(1)).timestamp();
-        let end_ts = (now + Duration::days(29)).timestamp();
+        let now = OffsetDateTime::now_utc();
+        let start_ts = (now - Duration::hours(1)).unix_timestamp();
+        let end_ts = (now + Duration::days(29)).unix_timestamp();
 
         // Shared mutable fake Stripe subscription state.
         #[derive(Clone)]
@@ -1929,7 +1936,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscription_payment_method_id_prefers_sub_default_and_falls_back_to_invoice() {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let invoice_calls = Arc::new(Mutex::new(0usize));
         let seen = invoice_calls.clone();
         let app = Router::new()
@@ -2030,7 +2037,7 @@ mod tests {
         .await
         .unwrap();
 
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let period = (now - 3600, now + 86400 * 29);
 
         #[derive(Default)]
@@ -2267,10 +2274,10 @@ mod tests {
         let pro_price = format!("price_act_pro_{suffix}");
         let sub_id = format!("sub_act_pro_{suffix}");
         let inv_id = format!("in_act_pro_{suffix}");
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let period = (
-            (now - Duration::hours(1)).timestamp(),
-            (now + Duration::days(30)).timestamp(),
+            (now - Duration::hours(1)).unix_timestamp(),
+            (now + Duration::days(30)).unix_timestamp(),
         );
 
         sqlx::query(
@@ -2486,15 +2493,13 @@ mod tests {
 
     #[test]
     fn decide_subscription_sync_guards_active_subscriptions_from_regressions() {
-        let t0 = DateTime::<Utc>::from_timestamp(1_760_000_000, 0)
-            .unwrap()
-            .naive_utc();
-        let t_earlier = DateTime::<Utc>::from_timestamp(1_759_999_990, 0)
-            .unwrap()
-            .naive_utc();
-        let t_23h_later = DateTime::<Utc>::from_timestamp(1_760_000_000 + 23 * 3600, 0)
-            .unwrap()
-            .naive_utc();
+        let to_primitive = |ts: i64| {
+            let dt = OffsetDateTime::from_unix_timestamp(ts).unwrap();
+            PrimitiveDateTime::new(dt.date(), dt.time())
+        };
+        let t0 = to_primitive(1_760_000_000);
+        let t_earlier = to_primitive(1_759_999_990);
+        let t_23h_later = to_primitive(1_760_000_000 + 23 * 3600);
 
         // Older webhook timestamp is always rejected.
         assert_eq!(
@@ -2664,10 +2669,10 @@ mod tests {
         let pro_price = format!("price_sync_guard_pro_{suffix}");
         let sub_active_id = format!("sub_sync_active_{suffix}");
         let sub_old_id = format!("sub_sync_old_{suffix}");
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let period = (
-            (now - Duration::hours(1)).timestamp(),
-            (now + Duration::days(30)).timestamp(),
+            (now - Duration::hours(1)).unix_timestamp(),
+            (now + Duration::days(30)).unix_timestamp(),
         );
 
         sqlx::query(
@@ -2707,14 +2712,14 @@ mod tests {
         assert!(synced.applied);
         assert_eq!(synced.status, "active");
 
-        let recorded_ts: NaiveDateTime = sqlx::query_scalar(
+        let recorded_ts: PrimitiveDateTime = sqlx::query_scalar(
             "SELECT stripe_event_created_at FROM org_subscriptions WHERE org_id = $1",
         )
         .bind(&org_id)
         .fetch_one(&pool)
         .await
         .unwrap();
-        let recorded_utc = recorded_ts.and_utc();
+        let recorded_utc = recorded_ts.assume_utc();
 
         // 2. Delayed webhook from an earlier second must be rejected even for the same sub.
         let past_due_sub = make_sub(&sub_active_id, "past_due");

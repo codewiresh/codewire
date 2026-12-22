@@ -31,9 +31,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::NaiveDateTime;
 use codewire_email::{Email, EmailClient};
 use sqlx::PgPool;
+use time::PrimitiveDateTime;
 
 /// How often each replica looks for due invitation emails. A new invitation
 /// is sent within about this long, which the CLI waits for.
@@ -94,7 +94,7 @@ pub struct ClaimedEmail {
     pub org_slug: String,
     pub inviter: String,
     pub role: String,
-    pub expires_at: NaiveDateTime,
+    pub expires_at: PrimitiveDateTime,
     pub attempts: i32,
 }
 
@@ -116,7 +116,7 @@ pub fn invitation_email(
     let org = &email.org_name;
     let recipient = &email.recipient;
     let role = role_phrase(&email.role);
-    let expires = email.expires_at.format("%B %-d, %Y");
+    let expires = crate::time_util::format_month_day_year(email.expires_at);
     let message = Email::new(SUBJECT, format!("Join {org} on Codewire"))
         .paragraph(format!(
             "{inviter} invited you to join {org} on Codewire as {role}."
@@ -429,10 +429,10 @@ mod tests {
             org_slug: "acme".into(),
             inviter: "Ada".into(),
             role: "admin".into(),
-            expires_at: chrono::NaiveDate::from_ymd_opt(2026, 11, 19)
-                .unwrap()
-                .and_hms_opt(10, 0, 0)
-                .unwrap(),
+            expires_at: PrimitiveDateTime::new(
+                time::Date::from_calendar_date(2026, time::Month::November, 19).unwrap(),
+                time::Time::from_hms(10, 0, 0).unwrap(),
+            ),
             attempts: 1,
         };
         overrides(&mut email);

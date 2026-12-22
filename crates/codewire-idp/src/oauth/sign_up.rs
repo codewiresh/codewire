@@ -8,13 +8,13 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::NaiveDateTime;
 use codewire_server_core::auth::hash_session_token;
 use codewire_server_core::{AppError, ValidatedJson};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
+use time::PrimitiveDateTime;
 
 use super::{OAuthState, Provider, valid_handle};
 use crate::auth_session::{
@@ -247,7 +247,7 @@ async fn complete_signup(
     let stored_access_reason = (!enabled).then_some(access_reason);
     // The provider verified the email, so the account starts verified and
     // has no password; `enabled` and `cloud_activated_at` follow the sign-up mode.
-    let created_at: NaiveDateTime = sqlx::query_scalar(
+    let created_at: PrimitiveDateTime = sqlx::query_scalar(
         r#"
         INSERT INTO users
             (id, email, email_verified, name, enabled, cloud_activated_at, access_reason,
@@ -317,7 +317,7 @@ async fn complete_signup(
             address: identity.email.clone(),
             method: crate::operator_notice::Method::Provider(provider),
             waiting: !enabled,
-            at: created_at.and_utc(),
+            at: created_at.assume_utc(),
         },
     );
 

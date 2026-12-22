@@ -595,7 +595,7 @@ async fn start(
         verifier,
         nonce,
         target,
-        chrono::Utc::now().timestamp() + STATE_TTL_SECS,
+        time::OffsetDateTime::now_utc().unix_timestamp() + STATE_TTL_SECS,
     );
     let sealed = match state_cookie::seal(&state.state_key, provider, &start) {
         Ok(sealed) => sealed,
@@ -832,7 +832,7 @@ async fn claim_round_trip(
         return Err(refuse(Refusal::Expired));
     };
     if !valid_handle(browser_state) {
-        let now = chrono::Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let start = state_cookie::open(&state.state_key, provider, browser_state, raw_state, now)
             .map_err(|error| {
             tracing::debug!(%error, provider = provider.as_str(), "OAuth state cookie refused");
@@ -1167,7 +1167,7 @@ async fn sign_in_gates(
 
     if user
         .locked_until
-        .is_some_and(|locked| locked > chrono::Utc::now().naive_utc())
+        .is_some_and(|locked| locked > crate::time_util::utc_naive_now())
     {
         return Err(Refusal::Locked);
     }

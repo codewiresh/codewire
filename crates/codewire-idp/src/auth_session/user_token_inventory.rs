@@ -12,9 +12,9 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
 use codewire_server_core::AppError;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use super::SessionAuthState;
 use super::session_inventory::{
@@ -42,12 +42,12 @@ struct RevokeRequest {
 struct UserTokenMetadata {
     id: String,
     #[serde(serialize_with = "utc_time")]
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
     /// Absent for a token that never expires.
     #[serde(serialize_with = "optional_utc_time")]
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<OffsetDateTime>,
     #[serde(serialize_with = "optional_utc_time")]
-    last_used_at: Option<DateTime<Utc>>,
+    last_used_at: Option<OffsetDateTime>,
 }
 
 #[derive(Serialize)]
@@ -69,12 +69,12 @@ pub(super) fn router() -> Router<SessionAuthState> {
         .layer(DefaultBodyLimit::max(2_048))
 }
 
-fn utc_time<S: serde::Serializer>(time: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&time.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+fn utc_time<S: serde::Serializer>(time: &OffsetDateTime, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&crate::time_util::format_rfc3339_secs(*time))
 }
 
 fn optional_utc_time<S: serde::Serializer>(
-    time: &Option<DateTime<Utc>>,
+    time: &Option<OffsetDateTime>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match time {

@@ -632,9 +632,11 @@ mod tests {
                         amount_cents: 2000,
                         currency: "eur".into(),
                         kind: crate::operator_notice::PurchaseKind::AutomaticTopUp,
-                        at: chrono::DateTime::parse_from_rfc3339("2026-11-21T16:47:55Z")
-                            .unwrap()
-                            .to_utc(),
+                        at: time::OffsetDateTime::parse(
+                            "2026-11-21T16:47:55Z",
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .unwrap(),
                     },
                     "Acme",
                     "acme",
@@ -645,9 +647,11 @@ mod tests {
                 "billing-operator-more-purchases",
                 crate::operator_notice::more_purchases_notice(
                     11,
-                    chrono::DateTime::parse_from_rfc3339("2026-11-21T17:00:00Z")
-                        .unwrap()
-                        .to_utc(),
+                    time::OffsetDateTime::parse(
+                        "2026-11-21T17:00:00Z",
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .unwrap(),
                     "https://codewire.sh/admin/organizations/",
                 ),
             ),

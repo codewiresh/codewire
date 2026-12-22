@@ -25,9 +25,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use codewire_email::{Email, EmailClient};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::invitation_email::reason;
 
@@ -135,7 +135,7 @@ pub struct ClaimedNotice {
     pub org_id: String,
     pub environment_id: String,
     pub cause: String,
-    pub restarted_at: DateTime<Utc>,
+    pub restarted_at: OffsetDateTime,
     pub attempts: i32,
 }
 
@@ -159,7 +159,7 @@ pub struct RestartEvent {
     pub environment_id: String,
     pub environment_name: Option<String>,
     pub cause: RestartCause,
-    pub restarted_at: DateTime<Utc>,
+    pub restarted_at: OffsetDateTime,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -281,7 +281,7 @@ struct GroupedSandbox {
     display_name: String,
     detail_name: String,
     count: usize,
-    latest_at: DateTime<Utc>,
+    latest_at: OffsetDateTime,
     latest_cause: RestartCause,
 }
 
@@ -375,7 +375,7 @@ pub fn restart_email(org: &OrganizationInfo, events: &[RestartEvent], frontend_u
     };
 
     let items = grouped.iter().take(MAX_LISTED_SANDBOXES).map(|sandbox| {
-        let when = format!("{} UTC", sandbox.latest_at.format("%-d %b %Y, %H:%M:%S"));
+        let when = crate::time_util::format_human_utc(sandbox.latest_at);
         let disk_note = if sandbox.latest_cause == RestartCause::NodeLost {
             " (workspace disk lost)"
         } else {
@@ -420,9 +420,9 @@ fn single_sandbox_email(
     footer_reason: String,
 ) -> Email {
     let title = format!("{} restarted on its own", sandbox.display_name);
-    let hhmm = sandbox.latest_at.format("%H:%M");
-    let day_month = sandbox.latest_at.format("%-d %B");
-    let detailed_time = format!("{} UTC", sandbox.latest_at.format("%-d %b %Y, %H:%M:%S"));
+    let hhmm = crate::time_util::format_utc_hm(sandbox.latest_at);
+    let day_month = crate::time_util::format_day_month_full(sandbox.latest_at);
+    let detailed_time = crate::time_util::format_human_utc(sandbox.latest_at);
     let cause = sandbox.latest_cause.phrase();
     let org_clause = match org_name {
         Some(name) => format!(" in {name}"),

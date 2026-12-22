@@ -16,11 +16,11 @@
 //! no `STRIPE_SECRET_KEY` configured the service reports
 //! `billing_enabled:false, has_payment_method:false`.
 
-use chrono::{DateTime, Datelike, Duration, NaiveDateTime, TimeZone, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org::require_org_member;
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
+use time::{Duration, OffsetDateTime, PrimitiveDateTime};
 
 use crate::routes::BillingState;
 use crate::stripe_client::CardSummary;
@@ -202,8 +202,8 @@ struct EffectiveOrgBilling {
     plan: String,
     plan_display_name: String,
     status: String,
-    trial_end: Option<NaiveDateTime>,
-    current_period_end: Option<NaiveDateTime>,
+    trial_end: Option<PrimitiveDateTime>,
+    current_period_end: Option<PrimitiveDateTime>,
     seat_count: i32,
     cancel_at_period_end: bool,
     pending_plan: Option<String>,
@@ -214,7 +214,7 @@ struct EffectiveOrgBilling {
 struct OrgBillingColumnsRow {
     billing_plan: String,
     billing_status: String,
-    trial_ends_at: Option<NaiveDateTime>,
+    trial_ends_at: Option<PrimitiveDateTime>,
     pending_plan: Option<String>,
     cloud_activation_pending: bool,
 }
@@ -246,7 +246,7 @@ async fn load_effective_org_billing(pool: &PgPool, org_id: &str) -> AppResult<Ef
     }
 
     if let Some((seats, period_end, cancel_at_period_end)) =
-        sqlx::query_as::<_, (i32, Option<NaiveDateTime>, bool)>(
+        sqlx::query_as::<_, (i32, Option<PrimitiveDateTime>, bool)>(
             r#"SELECT seat_count, current_period_end, cancel_at_period_end
                FROM org_subscriptions WHERE org_id = $1"#,
         )
@@ -266,7 +266,7 @@ async fn load_effective_org_billing(pool: &PgPool, org_id: &str) -> AppResult<Ef
     }
 
     // ResolveEffectiveOrgEnvironmentPlan: env subscription first…
-    let effective: Option<(String, String, Option<NaiveDateTime>)> = sqlx::query_as(
+    let effective: Option<(String, String, Option<PrimitiveDateTime>)> = sqlx::query_as(
         r#"SELECT plan, status, trial_end
            FROM environment_subscriptions
            WHERE org_id = $1 AND status IN ('active', 'trialing', 'past_due')
@@ -289,7 +289,7 @@ async fn load_effective_org_billing(pool: &PgPool, org_id: &str) -> AppResult<Ef
         .bind(org_id)
         .fetch_optional(pool)
         .await?
-        .filter(|e: &(String, String, Option<NaiveDateTime>)| !e.0.is_empty()),
+        .filter(|e: &(String, String, Option<PrimitiveDateTime>)| !e.0.is_empty()),
     };
 
     // …then the denormalized org columns.
@@ -305,7 +305,7 @@ async fn load_effective_org_billing(pool: &PgPool, org_id: &str) -> AppResult<Ef
         .bind(org_id)
         .fetch_optional(pool)
         .await?
-        .filter(|e: &(String, String, Option<NaiveDateTime>)| !e.0.is_empty()),
+        .filter(|e: &(String, String, Option<PrimitiveDateTime>)| !e.0.is_empty()),
     };
 
     if let Some((plan, status, trial_end)) = effective {
@@ -321,11 +321,8 @@ async fn load_effective_org_billing(pool: &PgPool, org_id: &str) -> AppResult<Ef
     Ok(state)
 }
 
-fn fmt_naive_utc_opt(t: Option<NaiveDateTime>) -> Option<String> {
-    t.map(|t| {
-        DateTime::<Utc>::from_naive_utc_and_offset(t, Utc)
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    })
+fn fmt_naive_utc_opt(t: Option<PrimitiveDateTime>) -> Option<String> {
+    t.map(crate::time_util::format_primitive_utc_rfc3339_secs)
 }
 
 fn coalesce_plan_display_name(values: &[&str]) -> String {
@@ -340,7 +337,7 @@ fn coalesce_plan_display_name(values: &[&str]) -> String {
 async fn credit_overview(
     pool: &PgPool,
     org_id: &str,
-    month_start: DateTime<Utc>,
+    month_start: OffsetDateTime,
     enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
     allowance_remaining_nano_usd: i64,
     settlement_deferred: bool,
@@ -358,7 +355,7 @@ async fn credit_overview(
         i64,
         bool,
         i32,
-        Option<DateTime<Utc>>,
+        Option<OffsetDateTime>,
         bool,
     );
     let row: Row = sqlx::query_as(
@@ -439,9 +436,9 @@ async fn credit_overview(
                 unmetered,
                 effective_balance,
                 effective_exhausted_at,
-                Utc::now(),
+                OffsetDateTime::now_utc(),
             )
-            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .map(crate::time_util::format_rfc3339_secs)
         },
         top_up_charging_cents: if !settlement_deferred
             && !(subscription_inactive && balance == 0)
@@ -472,9 +469,9 @@ fn out_of_credit_since(
     enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
     unmetered: bool,
     balance_nano_eur: i64,
-    marked_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+    marked_at: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
     (enforcement.is_on() && !unmetered && balance_nano_eur <= 0).then(|| marked_at.unwrap_or(now))
 }
 
@@ -491,7 +488,7 @@ fn top_up_charging(
     balance_nano_eur: i64,
     auto_top_up_enabled: bool,
     has_customer: bool,
-    marked_at: Option<DateTime<Utc>>,
+    marked_at: Option<OffsetDateTime>,
 ) -> bool {
     enforcement.is_on()
         && !unmetered
@@ -606,11 +603,8 @@ pub async fn billing_overview(
         (0, 0)
     };
 
-    let now = Utc::now();
-    let month_start = Utc
-        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
-        .single()
-        .expect("first of month is always valid");
+    let now = OffsetDateTime::now_utc();
+    let month_start = crate::time_util::month_start_utc(now);
     let usage = usage_sums(pool, org_id, month_start).await?;
     let awaiting_plan_allowance = matches!(effective.plan.as_str(), "pro" | "max" | "ultra")
         && allowance.granted_nano_usd == 0;
@@ -705,7 +699,7 @@ pub async fn billing_overview(
         allowance_drawn_nano_usd: allowance.drawn_nano_usd,
         allowance_period_end: allowance
             .period_end
-            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            .map(crate::time_util::format_rfc3339_secs),
         cancel_at_period_end: effective.cancel_at_period_end,
         max_vcpu,
         max_memory_gib,
@@ -734,7 +728,7 @@ fn session_ledger_canonical() -> bool {
     )
 }
 
-async fn usage_sums(pool: &PgPool, org_id: &str, since: DateTime<Utc>) -> AppResult<UsageSums> {
+async fn usage_sums(pool: &PgPool, org_id: &str, since: OffsetDateTime) -> AppResult<UsageSums> {
     if session_ledger_canonical() {
         return session_usage_sums(pool, org_id, since).await;
     }
@@ -744,7 +738,7 @@ async fn usage_sums(pool: &PgPool, org_id: &str, since: DateTime<Utc>) -> AppRes
 async fn legacy_event_usage_sums(
     pool: &PgPool,
     org_id: &str,
-    since: DateTime<Utc>,
+    since: OffsetDateTime,
 ) -> AppResult<UsageSums> {
     let (cpu_hours, mem_gb_hours, disk_gb_hours): (f64, f64, f64) = sqlx::query_as(
         r#"
@@ -770,7 +764,7 @@ async fn legacy_event_usage_sums(
 async fn session_usage_sums(
     pool: &PgPool,
     org_id: &str,
-    month_start: DateTime<Utc>,
+    month_start: OffsetDateTime,
 ) -> AppResult<UsageSums> {
     let (cpu_hours, mem_gb_hours, disk_gb_hours): (f64, f64, f64) = sqlx::query_as(
         r#"WITH period AS (
@@ -861,11 +855,8 @@ pub async fn environment_usage(
     let pool = &state.pool;
     require_org_member(pool, user, org_id).await?;
 
-    let now = Utc::now();
-    let month_start = Utc
-        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
-        .single()
-        .expect("first of month is always valid");
+    let now = OffsetDateTime::now_utc();
+    let month_start = crate::time_util::month_start_utc(now);
     let usage = usage_sums(pool, org_id, month_start).await?;
 
     let plan_name = load_effective_org_billing(pool, org_id).await?.plan;
@@ -883,7 +874,7 @@ pub async fn environment_usage(
             .await?
             .into_iter()
             .map(|hour| EnvironmentUsageHour {
-                hour: hour.hour.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                hour: crate::time_util::format_rfc3339_secs(hour.hour),
                 cpu_hours: hour.cpu_hours,
                 mem_gb_hours: hour.mem_gb_hours,
                 cost_nano_eur: hour.cost_nano_eur,
@@ -940,9 +931,9 @@ pub async fn environment_usage(
 async fn legacy_hourly_usage(
     pool: &PgPool,
     org_id: &str,
-    since: DateTime<Utc>,
+    since: OffsetDateTime,
 ) -> AppResult<Vec<EnvironmentUsageHour>> {
-    let rows: Vec<(DateTime<Utc>, f64, f64)> = sqlx::query_as(
+    let rows: Vec<(OffsetDateTime, f64, f64)> = sqlx::query_as(
         r#"
         SELECT date_trunc('hour', created_at) AS hour,
           COALESCE(SUM((metadata->>'elapsed_seconds')::float / 3600.0 * (metadata->>'cpu_millicores')::float / 1000.0), 0),
@@ -961,7 +952,7 @@ async fn legacy_hourly_usage(
         .map(|(hour, cpu_hours, mem_gb_hours)| {
             let cents = ((cpu_hours * 5.04 + mem_gb_hours * 1.62) + 0.5) as i64;
             EnvironmentUsageHour {
-                hour: hour.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                hour: crate::time_util::format_rfc3339_secs(hour),
                 cpu_hours,
                 mem_gb_hours,
                 cost_nano_eur: cents * crate::credit::NANO_EUR_PER_CENT,
@@ -1023,10 +1014,12 @@ mod tests {
     #[test]
     fn out_of_credit_follows_the_live_balance_not_the_minute_mark() {
         use codewire_server_core::credit_enforcement::CreditEnforcement::{Off, On};
-        let now = DateTime::parse_from_rfc3339("2026-11-14T20:17:30Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let marked = now - chrono::Duration::seconds(40);
+        let now = OffsetDateTime::parse(
+            "2026-11-14T20:17:30Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let marked = now - Duration::seconds(40);
         // Credit came back, the mark not yet cleared (Dev, 2026-11-14:
         // +€2 at 20:17:25, cleared at 20:17:58): not out of credit.
         assert_eq!(
@@ -1052,7 +1045,7 @@ mod tests {
     #[test]
     fn top_up_is_charging_only_until_settlement_marks_the_organization() {
         use codewire_server_core::credit_enforcement::CreditEnforcement::{Off, On};
-        let marked = Some(Utc::now());
+        let marked = Some(OffsetDateTime::now_utc());
         assert!(top_up_charging(On, false, 0, true, true, None));
         assert!(top_up_charging(On, false, -1_140_000_000, true, true, None));
         // A declined charge, or no card, marks it: no longer charging.

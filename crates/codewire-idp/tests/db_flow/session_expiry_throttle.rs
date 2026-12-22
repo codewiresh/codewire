@@ -8,8 +8,8 @@ use sqlx::PgPool;
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
 struct SessionRowVersion {
     xmin: String,
-    expires_at: chrono::NaiveDateTime,
-    updated_at: Option<chrono::NaiveDateTime>,
+    expires_at: time::PrimitiveDateTime,
+    updated_at: Option<time::PrimitiveDateTime>,
 }
 
 async fn session_row_version(pool: &PgPool, session_id: &str) -> SessionRowVersion {
@@ -105,7 +105,7 @@ async fn get_session_throttles_sliding_expiry_writes(pool: PgPool) {
         "first get-session past throttle window must update sessions"
     );
     assert!(
-        after_first.expires_at > stale_before.expires_at + chrono::Duration::minutes(40),
+        after_first.expires_at > stale_before.expires_at + time::Duration::minutes(40),
         "first get-session past throttle window must slide expires_at forward: before={}, after={}",
         stale_before.expires_at,
         after_first.expires_at
@@ -116,10 +116,15 @@ async fn get_session_throttles_sliding_expiry_writes(pool: PgPool) {
     );
     assert_eq!(
         body["session"]["expires_at"],
-        after_first
-            .expires_at
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string(),
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            after_first.expires_at.year(),
+            u8::from(after_first.expires_at.month()),
+            after_first.expires_at.day(),
+            after_first.expires_at.hour(),
+            after_first.expires_at.minute(),
+            after_first.expires_at.second(),
+        ),
         "get-session response must report the newly extended expiry"
     );
 

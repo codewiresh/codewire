@@ -181,7 +181,7 @@ async fn assert_invoice_paid_idempotency(
 }
 
 fn stripe_signature(secret: &str, payload: &str) -> String {
-    let timestamp = chrono::Utc::now().timestamp();
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp();
     let signed = format!("{timestamp}.{payload}");
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("Stripe HMAC key");
     mac.update(signed.as_bytes());
@@ -204,7 +204,7 @@ fn invoice_paid_event(
         "id": event_id,
         "object": "event",
         "api_version": "2025-03-31.basil",
-        "created": chrono::Utc::now().timestamp(),
+        "created": time::OffsetDateTime::now_utc().unix_timestamp(),
         "livemode": false,
         "pending_webhooks": 1,
         "request": null,

@@ -6,7 +6,6 @@
 
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use codewire_server_core::AppError;
 use codewire_server_core::org_deletion::{
     OrganizationDeletionPhase, advance_organization_deletion_phase,
@@ -453,7 +452,8 @@ async fn wait_for_active_deadlines(pool: &PgPool, organization_id: &str) -> Resu
         if active.is_empty() {
             return Ok(());
         }
-        let now = Utc::now().naive_utc();
+        let now_utc = time::OffsetDateTime::now_utc();
+        let now = time::PrimitiveDateTime::new(now_utc.date(), now_utc.time());
         let remaining = active
             .iter()
             .filter_map(|lease| (lease.deadline_at > now).then_some(lease.deadline_at - now))
@@ -461,8 +461,7 @@ async fn wait_for_active_deadlines(pool: &PgPool, organization_id: &str) -> Resu
         let Some(remaining) = remaining else {
             return Ok(());
         };
-        let sleep = remaining
-            .to_std()
+        let sleep = Duration::try_from(remaining)
             .unwrap_or(Duration::from_millis(50))
             .min(Duration::from_secs(2));
         tokio::time::sleep(sleep.max(Duration::from_millis(50))).await;

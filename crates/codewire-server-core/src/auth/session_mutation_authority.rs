@@ -1,8 +1,8 @@
 //! Exact browser-session authority retained for credential mutation publication.
 
-use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
 use std::time::{Duration, Instant};
+use time::OffsetDateTime;
 
 use super::{OAuthBearerAuthority, OAuthBearerAuthorityError};
 
@@ -33,7 +33,7 @@ pub(super) struct SessionCredentialMutationAuthority {
     session_id: String,
     digest: String,
     user_id: String,
-    expires_at: DateTime<Utc>,
+    expires_at: OffsetDateTime,
     monotonic_expires_at: Instant,
 }
 
@@ -56,11 +56,11 @@ impl SessionCredentialMutationAuthority {
         session_id: String,
         digest: String,
         user_id: String,
-        expires_at: DateTime<Utc>,
+        expires_at: OffsetDateTime,
         captured_monotonic: Instant,
-        captured_wall: DateTime<Utc>,
+        captured_wall: OffsetDateTime,
     ) -> Option<Self> {
-        let lifetime = (expires_at - captured_wall).to_std().ok()?;
+        let lifetime = Duration::try_from(expires_at - captured_wall).ok()?;
         let authority = Self {
             session_id,
             digest,
@@ -73,19 +73,18 @@ impl SessionCredentialMutationAuthority {
     }
 
     fn remaining_lifetime(&self) -> Result<Duration, CredentialMutationAuthorityError> {
-        self.remaining_at(Instant::now(), Utc::now())
+        self.remaining_at(Instant::now(), OffsetDateTime::now_utc())
     }
 
     fn remaining_at(
         &self,
         monotonic: Instant,
-        wall: DateTime<Utc>,
+        wall: OffsetDateTime,
     ) -> Result<Duration, CredentialMutationAuthorityError> {
         let elapsed = self
             .monotonic_expires_at
             .saturating_duration_since(monotonic);
-        let wall = (self.expires_at - wall)
-            .to_std()
+        let wall = Duration::try_from(self.expires_at - wall)
             .map_err(|_| CredentialMutationAuthorityError::Denied)?;
         let remaining = elapsed.min(wall);
         if remaining.is_zero() {
@@ -163,7 +162,7 @@ impl CredentialMutationAuthority {
         }
     }
 
-    pub fn expires_at(&self) -> DateTime<Utc> {
+    pub fn expires_at(&self) -> OffsetDateTime {
         match &self.0 {
             CredentialMutationAuthorityKind::Session(authority) => authority.expires_at,
             CredentialMutationAuthorityKind::OAuth(authority) => authority.expires_at(),
@@ -216,12 +215,12 @@ mod tests {
     #[test]
     fn session_authority_is_redacted_and_has_a_fixed_deadline() {
         let monotonic = Instant::now();
-        let wall = Utc::now();
+        let wall = OffsetDateTime::now_utc();
         let authority = SessionCredentialMutationAuthority::new(
             "session-id-canary".into(),
             "digest-canary".into(),
             "user-canary".into(),
-            wall + chrono::Duration::minutes(1),
+            wall + time::Duration::minutes(1),
             monotonic,
             wall,
         )
@@ -238,7 +237,7 @@ mod tests {
             authority
                 .remaining_at(
                     monotonic + Duration::from_secs(30),
-                    wall + chrono::Duration::seconds(20)
+                    wall + time::Duration::seconds(20)
                 )
                 .unwrap(),
             Duration::from_secs(30)
@@ -248,7 +247,7 @@ mod tests {
             Err(CredentialMutationAuthorityError::Denied)
         );
         assert_eq!(
-            authority.remaining_at(monotonic, wall + chrono::Duration::seconds(60)),
+            authority.remaining_at(monotonic, wall + time::Duration::seconds(60)),
             Err(CredentialMutationAuthorityError::Denied)
         );
         assert!(CredentialMutationAuthority::from_session(authority).is_browser_session());

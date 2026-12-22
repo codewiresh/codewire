@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
-use chrono::{DateTime, Utc};
 use codewire_server_core::ad_click::{AdClick, AdClickKind};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
 const DEFAULT_API_ORIGIN: &str = "https://googleads.googleapis.com";
@@ -89,7 +89,7 @@ pub(crate) struct PurchaseConversion {
     pub organization_id: String,
     pub amount_cents: i64,
     pub currency: String,
-    pub at: DateTime<Utc>,
+    pub at: OffsetDateTime,
 }
 
 #[derive(Deserialize)]
@@ -406,8 +406,8 @@ async fn record_and_upload(
     }
 }
 
-fn format_google_ads_datetime(at: DateTime<Utc>) -> String {
-    at.format("%Y-%m-%d %H:%M:%S+00:00").to_string()
+fn format_google_ads_datetime(at: OffsetDateTime) -> String {
+    format!("{}+00:00", crate::time_util::format_utc_ymdhms(at))
 }
 
 fn optional_env(name: &str) -> anyhow::Result<Option<String>> {
@@ -570,9 +570,11 @@ mod tests {
             organization_id: "org_1".into(),
             amount_cents: 2550,
             currency: "eur".into(),
-            at: DateTime::parse_from_rfc3339("2026-12-10T16:35:27Z")
-                .unwrap()
-                .with_timezone(&Utc),
+            at: OffsetDateTime::parse(
+                "2026-12-10T16:35:27Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap(),
         };
         let click = AdClick {
             kind: AdClickKind::Gclid,
@@ -657,7 +659,7 @@ mod tests {
                     organization_id: "org_1".into(),
                     amount_cents: 1000,
                     currency: "eur".into(),
-                    at: Utc::now(),
+                    at: OffsetDateTime::now_utc(),
                 },
             )
             .await

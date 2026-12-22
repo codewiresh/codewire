@@ -103,7 +103,11 @@ impl IntoResponse for Refusal {
                     detail: decision.refusal(counted(limit), limit).into(),
                 }
                 .into_response();
-                decision.apply_ietf_headers(response.headers_mut(), limit, chrono::Utc::now());
+                decision.apply_ietf_headers(
+                    response.headers_mut(),
+                    limit,
+                    time::OffsetDateTime::now_utc(),
+                );
                 response
             }
             Refusal::Unavailable => AppError::Coded {

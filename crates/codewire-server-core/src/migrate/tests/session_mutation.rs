@@ -33,14 +33,14 @@ async fn session_mutation_helpers_are_private_exact_and_logout_fenced() -> anyho
             .bind("a".repeat(64))
             .execute(&pool)
             .await?;
-        let first: (String, String, bool, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        let first: (String, String, bool, time::OffsetDateTime) = sqlx::query_as(
             "SELECT session_id,user_id,is_admin,expires_at FROM public.codewire_authenticate_credential_session($1)",
         )
         .bind("a".repeat(64))
         .fetch_one(&pool)
         .await?;
         anyhow::ensure!(first.0 == "session-mutation-id" && first.1 == "session-mutation-user");
-        let slid_expiry: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        let slid_expiry: time::OffsetDateTime = sqlx::query_scalar(
             "SELECT expires_at FROM public.codewire_authenticate_credential_session($1)",
         )
         .bind("a".repeat(64))
@@ -81,7 +81,7 @@ async fn session_mutation_helpers_are_private_exact_and_logout_fenced() -> anyho
             .bind("b".repeat(64))
             .execute(&pool)
             .await?;
-        let disabled: (String, String, bool, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        let disabled: (String, String, bool, time::OffsetDateTime) = sqlx::query_as(
             "SELECT session_id,user_id,is_admin,expires_at FROM public.codewire_authenticate_credential_session($1)",
         )
         .bind("b".repeat(64))

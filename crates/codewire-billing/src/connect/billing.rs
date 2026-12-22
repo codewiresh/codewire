@@ -272,7 +272,7 @@ impl BillingService for BillingConnectService {
         .map_err(|error| rpc_app_error(&error, &ctx))?;
         let current_period_end = reconciled
             .current_period_end
-            .map(|dt| Timestamp::from_unix(dt.timestamp(), dt.timestamp_subsec_nanos() as i32));
+            .map(|dt| Timestamp::from_unix(dt.unix_timestamp(), dt.nanosecond() as i32));
         connectrpc::Response::ok(ReconcilePlanCheckoutSessionResponse {
             plan: reconciled.plan,
             status: reconciled.status,
@@ -858,11 +858,11 @@ fn optional_timestamp(value: Option<&str>) -> AppResult<Option<Timestamp>> {
 }
 
 fn timestamp(value: &str) -> AppResult<Timestamp> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(value)
+    let parsed = time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
         .map_err(|error| AppError::Internal(anyhow::Error::new(error)))?;
     Ok(Timestamp::from_unix(
-        parsed.timestamp(),
-        parsed.timestamp_subsec_nanos() as i32,
+        parsed.unix_timestamp(),
+        parsed.nanosecond() as i32,
     ))
 }
 

@@ -6,8 +6,8 @@
 //! keeping steady-state authenticated traffic free of per-request row locks and
 //! WAL flushes while preserving sliding expiry within the throttle window.
 
-use chrono::{Duration, NaiveDateTime};
 use sqlx::PgPool;
+use time::{Duration, PrimitiveDateTime};
 
 use super::SESSION_DURATION;
 
@@ -21,7 +21,7 @@ pub const SESSION_EXPIRY_SLIDE_THROTTLE: Duration = Duration::minutes(48);
 
 /// Remaining lifetime at or below which a live session slides its expiry.
 pub const SESSION_EXPIRY_REFRESH_CUTOFF_SECS: i64 =
-    SESSION_DURATION.num_seconds() - SESSION_EXPIRY_SLIDE_THROTTLE.num_seconds();
+    SESSION_DURATION.whole_seconds() - SESSION_EXPIRY_SLIDE_THROTTLE.whole_seconds();
 
 /// A live browser session resolved for product authentication.
 ///
@@ -32,7 +32,7 @@ pub struct ResolvedBrowserSession {
     pub session_id: String,
     pub user_id: String,
     pub is_admin: bool,
-    pub expires_at: NaiveDateTime,
+    pub expires_at: PrimitiveDateTime,
 }
 
 /// A live browser session resolved for the IdP's `/api/auth/get-session`
@@ -41,7 +41,7 @@ pub struct ResolvedBrowserSession {
 pub struct ResolvedIdpBrowserSession {
     pub session_id: String,
     pub user_id: String,
-    pub expires_at: NaiveDateTime,
+    pub expires_at: PrimitiveDateTime,
     pub two_factor_setup_skipped: bool,
 }
 
@@ -50,17 +50,17 @@ struct SessionLookupRow {
     session_id: String,
     user_id: String,
     is_admin: bool,
-    expires_at: NaiveDateTime,
-    current_time: NaiveDateTime,
+    expires_at: PrimitiveDateTime,
+    current_time: PrimitiveDateTime,
 }
 
 #[derive(sqlx::FromRow)]
 struct IdpSessionLookupRow {
     session_id: String,
     user_id: String,
-    expires_at: NaiveDateTime,
+    expires_at: PrimitiveDateTime,
     two_factor_setup_skipped: bool,
-    current_time: NaiveDateTime,
+    current_time: PrimitiveDateTime,
 }
 
 /// Reports whether a live session whose stored expiry is `expires_at` at `now`
@@ -69,8 +69,8 @@ struct IdpSessionLookupRow {
 /// Expired sessions (`expires_at <= now`) and sessions whose expiry is already
 /// within `throttle` of `now + duration` (or beyond it) return `false`.
 pub fn should_slide_session_expiry(
-    expires_at: NaiveDateTime,
-    now: NaiveDateTime,
+    expires_at: PrimitiveDateTime,
+    now: PrimitiveDateTime,
     duration: Duration,
     throttle: Duration,
 ) -> bool {
@@ -84,9 +84,9 @@ pub fn should_slide_session_expiry(
 async fn slide_session_expiry_if_needed(
     pool: &PgPool,
     session_id: &str,
-    expires_at: NaiveDateTime,
-    current_time: NaiveDateTime,
-) -> Result<NaiveDateTime, sqlx::Error> {
+    expires_at: PrimitiveDateTime,
+    current_time: PrimitiveDateTime,
+) -> Result<PrimitiveDateTime, sqlx::Error> {
     if !should_slide_session_expiry(
         expires_at,
         current_time,
@@ -98,7 +98,7 @@ async fn slide_session_expiry_if_needed(
 
     // Re-check the cutoff predicate in SQL so concurrent requests arriving
     // together at the boundary coalesce to a single row update.
-    let refreshed: Option<NaiveDateTime> = sqlx::query_scalar(
+    let refreshed: Option<PrimitiveDateTime> = sqlx::query_scalar(
         r#"
         UPDATE sessions AS session
            SET expires_at = GREATEST(
@@ -116,7 +116,7 @@ async fn slide_session_expiry_if_needed(
         "#,
     )
     .bind(session_id)
-    .bind(SESSION_DURATION.num_seconds())
+    .bind(SESSION_DURATION.whole_seconds())
     .bind(SESSION_EXPIRY_REFRESH_CUTOFF_SECS)
     .fetch_optional(pool)
     .await?;
@@ -210,10 +210,10 @@ pub async fn resolve_idp_browser_session(
 mod tests {
     use super::*;
 
-    fn ts(secs_from_epoch: i64) -> NaiveDateTime {
-        chrono::DateTime::from_timestamp(secs_from_epoch, 0)
-            .expect("valid test timestamp")
-            .naive_utc()
+    fn ts(secs_from_epoch: i64) -> PrimitiveDateTime {
+        let dt = time::OffsetDateTime::from_unix_timestamp(secs_from_epoch)
+            .expect("valid test timestamp");
+        PrimitiveDateTime::new(dt.date(), dt.time())
     }
 
     #[test]
@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(SESSION_EXPIRY_SLIDE_THROTTLE * 10, SESSION_DURATION);
         assert_eq!(
             SESSION_EXPIRY_REFRESH_CUTOFF_SECS,
-            (SESSION_DURATION - SESSION_EXPIRY_SLIDE_THROTTLE).num_seconds()
+            (SESSION_DURATION - SESSION_EXPIRY_SLIDE_THROTTLE).whole_seconds()
         );
     }
 
@@ -232,7 +232,7 @@ mod tests {
 
         // Fresh session and every point strictly before the 48-minute mark skip.
         for elapsed in [
-            Duration::zero(),
+            Duration::ZERO,
             Duration::seconds(1),
             Duration::minutes(15),
             SESSION_EXPIRY_SLIDE_THROTTLE - Duration::seconds(1),
@@ -293,7 +293,11 @@ mod tests {
 
     #[test]
     fn burst_writes_once_past_window_and_skips_until_next_window() {
-        fn handle_request(expires_at: &mut NaiveDateTime, writes: &mut usize, now: NaiveDateTime) {
+        fn handle_request(
+            expires_at: &mut PrimitiveDateTime,
+            writes: &mut usize,
+            now: PrimitiveDateTime,
+        ) {
             if should_slide_session_expiry(
                 *expires_at,
                 now,

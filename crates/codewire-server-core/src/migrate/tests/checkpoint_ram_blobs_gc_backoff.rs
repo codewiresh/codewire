@@ -55,7 +55,7 @@ async fn checkpoint_ram_blobs_gc_backoff_upgrade_and_rollback() -> anyhow::Resul
         through(147).run(&pool).await?;
         anyhow::ensure!(fingerprint(&pool).await? != previous);
 
-        let (attempts, next_attempt): (i32, Option<chrono::DateTime<chrono::Utc>>) =
+        let (attempts, next_attempt): (i32, Option<time::OffsetDateTime>) =
             sqlx::query_as(
                 "SELECT gc_attempts, gc_next_attempt_at FROM checkpoint_ram_blobs \
                  WHERE checkpoint_id = '20000000-0000-4000-8000-000000000001'",

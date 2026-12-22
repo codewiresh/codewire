@@ -30,7 +30,6 @@
 
 use crate::refresh_metrics::{RefreshOutcome, refresh_grant};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use codewire_oidc::{
     AccessGrant, AuthCodeGrant, RefreshGrant, RefreshRotation, Scopes, StoreError, StoreResult,
     Subject, TokenStore,
@@ -39,6 +38,7 @@ use codewire_server_core::auth::hash_oauth_token;
 use rand::RngCore;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
+use time::OffsetDateTime;
 
 /// How long a consumed refresh token that never expires is remembered: the
 /// native clients' refresh lifetime.
@@ -94,7 +94,7 @@ impl PgTokenStore {
             String,
             String,
             Vec<String>,
-            Option<DateTime<Utc>>,
+            Option<OffsetDateTime>,
             Option<String>,
         )> = sqlx::query_as(
             r#"
@@ -231,8 +231,8 @@ fn hex_id() -> String {
     s
 }
 
-fn epoch(t: DateTime<Utc>) -> i64 {
-    t.timestamp()
+fn epoch(t: OffsetDateTime) -> i64 {
+    t.unix_timestamp()
 }
 
 #[async_trait]
@@ -245,7 +245,7 @@ impl TokenStore for PgTokenStore {
     ) -> StoreResult<()> {
         let auth_time = grant
             .auth_time
-            .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0));
+            .and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok());
         let code_hash = hash_oauth_token(code);
         let id = hex_id();
         sqlx::query(
@@ -283,7 +283,7 @@ impl TokenStore for PgTokenStore {
             Vec<String>,
             Option<String>,
             Option<String>,
-            Option<DateTime<Utc>>,
+            Option<OffsetDateTime>,
         )> = sqlx::query_as(
             r#"
                 DELETE FROM oidc_auth_requests AS request

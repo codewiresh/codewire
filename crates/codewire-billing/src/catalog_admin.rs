@@ -494,7 +494,7 @@ pub struct RateCard {
     pub display_name: String,
     #[sqlx(flatten)]
     pub rates: RateCardRates,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: time::OffsetDateTime,
 }
 
 /// Every rate card, by key.
@@ -586,7 +586,7 @@ pub async fn update_rate_card_core(
     actor_user_id: &str,
     rate_card: &str,
     update: impl Into<RateCardUpdate>,
-    expected_updated_at: chrono::DateTime<chrono::Utc>,
+    expected_updated_at: time::OffsetDateTime,
 ) -> AppResult<RateCard> {
     let update = update.into();
     let probe = RateCardRates {
@@ -753,7 +753,7 @@ pub struct AdminPlanDefinition {
     pub max_creates_per_hour: i32,
     pub max_starts_per_minute: i32,
     pub included_cache_storage_gib: i32,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: time::OffsetDateTime,
 }
 
 /// Editable entitlement limits for [`update_plan_definition_core`].
@@ -892,7 +892,7 @@ pub async fn update_plan_definition_core(
     actor_user_id: &str,
     plan_key: &str,
     limits: PlanDefinitionLimits,
-    expected_updated_at: chrono::DateTime<chrono::Utc>,
+    expected_updated_at: time::OffsetDateTime,
 ) -> AppResult<AdminPlanDefinition> {
     let errors = plan_definition_limit_issues(limits);
     if !errors.is_empty() {
@@ -1262,7 +1262,7 @@ pub async fn run_migration_core(
         skipped_count: result.skipped_count,
         failed_count: result.failed_count,
         created_by: email,
-        created_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        created_at: crate::time_util::format_rfc3339_secs(time::OffsetDateTime::now_utc()),
         metadata: Some(serde_json::json!({ "failures": result.failures })),
     })
 }
@@ -1302,7 +1302,7 @@ pub async fn list_migrations_core(
             skipped_count: r.skipped_count,
             failed_count: r.failed_count,
             created_by: r.created_by,
-            created_at: r.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            created_at: crate::time_util::format_primitive_utc_rfc3339_secs(r.created_at),
             // Go: only set when the row's metadata is valid JSON; the
             // COALESCE guarantees a value, and '{}' parses fine, so this
             // is always Some — matching Go's `omitempty`-but-present
@@ -1329,7 +1329,7 @@ struct MigrationRunRow {
     metadata: serde_json::Value,
     // `timestamp without time zone`, stored UTC; formatted with a literal
     // Z to match Go's `createdAt.UTC().Format(time.RFC3339)`.
-    created_at: chrono::NaiveDateTime,
+    created_at: time::PrimitiveDateTime,
 }
 
 /// Mirrors `auth.LogAuditEvent`: best-effort insert, errors logged not

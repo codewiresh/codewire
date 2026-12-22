@@ -1,4 +1,4 @@
-use chrono::Duration;
+use time::Duration;
 
 use super::*;
 use crate::credit::{GVISOR_COMPUTE_MULTIPLIER_BPS, compute_multiplier_bps, draw_organization};
@@ -242,7 +242,7 @@ async fn db_each_sandbox_and_each_hour_add_up_to_what_credit_drew() {
     let drawn = draw_organization(&pool, &org).await.unwrap();
     assert!(drawn > 0);
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let month_start = now - Duration::days(1);
     let rates = charged_rates(&pool, &org).await.unwrap();
     assert_eq!(rates, REGULAR);
@@ -288,7 +288,7 @@ async fn db_discounted_shows_its_card_and_unlimited_shows_time_but_no_cost() {
     let Some(pool) = test_pool().await else {
         return;
     };
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let month_start = now - Duration::days(1);
 
     let discounted = seed_usage(&pool, "discounted").await;
@@ -337,7 +337,7 @@ async fn db_usage_before_the_month_is_not_this_months() {
     };
     let fixture = seed_usage(&pool, "regular").await;
     let org = fixture.organization_id.clone();
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     // The month started two hours ago: "done" ran one hour of it.
     let sandboxes = sandbox_costs(&pool, &org, REGULAR, now - Duration::hours(2), now)
         .await
@@ -403,7 +403,7 @@ async fn db_gvisor_multiplier_on_rate_card_controls_gvisor_metering_only() {
 
     let drawn = draw_organization(&pool, &org).await.unwrap();
     let rates = charged_rates(&pool, &org).await.unwrap();
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let sandboxes = sandbox_costs(&pool, &org, rates, now - Duration::days(1), now)
         .await
         .unwrap();

@@ -511,7 +511,7 @@ fn google(started: &Started, sub: &GoogleSub, email: &str) -> Value {
     json!({
         "iss": "https://accounts.google.com",
         "aud": GOOGLE_CLIENT,
-        "exp": chrono::Utc::now().timestamp() + 300,
+        "exp": time::OffsetDateTime::now_utc().unix_timestamp() + 300,
         "nonce": started.params["nonce"],
         "sub": sub.0,
         "email": email,
@@ -2058,7 +2058,10 @@ async fn a_google_nonce_or_audience_mismatch_is_refused() {
         ("nonce", json!("a-nonce-from-another-round-trip")),
         ("aud", json!("another-client")),
         ("iss", json!("https://issuer.example")),
-        ("exp", json!(chrono::Utc::now().timestamp() - 600)),
+        (
+            "exp",
+            json!(time::OffsetDateTime::now_utc().unix_timestamp() - 600),
+        ),
     ] {
         let started = h.start("google", "").await;
         let mut claims = google(&started, &google_sub, email);

@@ -8,7 +8,6 @@
 
 use std::collections::BTreeSet;
 
-use chrono::Datelike;
 use codewire_server_core::AppError;
 use codewire_server_core::account_deletion::{self, AccountDeletionPhase};
 use codewire_server_core::org_deletion::{
@@ -354,13 +353,8 @@ async fn finalize_usage(
         ));
     }
 
-    let now = chrono::Utc::now();
-    let period_start =
-        chrono::NaiveDate::from_ymd_opt(now.date_naive().year(), now.date_naive().month(), 1)
-            .expect("valid month start")
-            .and_hms_opt(0, 0, 0)
-            .expect("valid midnight")
-            .and_utc();
+    let now = time::OffsetDateTime::now_utc();
+    let period_start = crate::time_util::month_start_utc(now);
     let mut usage_by_tier = Vec::with_capacity(2);
     for runtime_tier in ["standard", "confidential"] {
         usage_by_tier.push((

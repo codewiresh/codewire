@@ -1,8 +1,8 @@
 //! Admitting one organization mutation lease: the organization must be active,
 //! and a runtime dispatch records this process as its owner (#4523).
 
-use chrono::NaiveDateTime;
 use sqlx::{Executor, FromRow, Postgres, Transaction};
+use time::PrimitiveDateTime;
 use uuid::Uuid;
 
 use super::{OrganizationMutationClass, OrganizationMutationLease, state_conflict};
@@ -15,13 +15,13 @@ struct AdmittedLeaseRow {
     organization_id: Option<String>,
     mutation_class: Option<String>,
     state: Option<String>,
-    admitted_at: Option<NaiveDateTime>,
-    deadline_at: Option<NaiveDateTime>,
-    released_at: Option<NaiveDateTime>,
-    resolution_required_at: Option<NaiveDateTime>,
-    resolved_at: Option<NaiveDateTime>,
+    admitted_at: Option<PrimitiveDateTime>,
+    deadline_at: Option<PrimitiveDateTime>,
+    released_at: Option<PrimitiveDateTime>,
+    resolution_required_at: Option<PrimitiveDateTime>,
+    resolved_at: Option<PrimitiveDateTime>,
     recovery_code: Option<String>,
-    updated_at: Option<NaiveDateTime>,
+    updated_at: Option<PrimitiveDateTime>,
     environment_id: Option<String>,
 }
 
@@ -164,13 +164,13 @@ struct AdmittedEnvLeaseRow {
     organization_id: Option<String>,
     mutation_class: Option<String>,
     state: Option<String>,
-    admitted_at: Option<NaiveDateTime>,
-    deadline_at: Option<NaiveDateTime>,
-    released_at: Option<NaiveDateTime>,
-    resolution_required_at: Option<NaiveDateTime>,
-    resolved_at: Option<NaiveDateTime>,
+    admitted_at: Option<PrimitiveDateTime>,
+    deadline_at: Option<PrimitiveDateTime>,
+    released_at: Option<PrimitiveDateTime>,
+    resolution_required_at: Option<PrimitiveDateTime>,
+    resolved_at: Option<PrimitiveDateTime>,
     recovery_code: Option<String>,
-    updated_at: Option<NaiveDateTime>,
+    updated_at: Option<PrimitiveDateTime>,
     environment_id: Option<String>,
 }
 

@@ -177,7 +177,7 @@ async fn a_start_writes_nothing_and_seals_its_round_trip() {
     );
 
     let key = StateCookieKey::derive(STATE_SECRET).unwrap();
-    let now = chrono::Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let opened = state_cookie::open(&key, Provider::Google, sealed, &query["state"], now).unwrap();
     assert_eq!(pkce_challenge(&opened.verifier), query["code_challenge"]);
     assert_eq!(opened.nonce.as_deref(), Some(query["nonce"].as_str()));
@@ -197,7 +197,7 @@ async fn a_refused_state_cookie_never_reaches_the_provider() {
     let upstream = Arc::new(NoProvider::default());
     let app = stateless_router(upstream.clone());
     let key = StateCookieKey::derive(STATE_SECRET).unwrap();
-    let now = chrono::Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let sealed = |provider, target, expires_at| {
         let start = SignInStart::new(
             "raw-state",

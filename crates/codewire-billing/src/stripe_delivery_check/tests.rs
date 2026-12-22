@@ -109,7 +109,7 @@ async fn record(pool: &PgPool, id: &str, event_type: &str, ago_seconds: f64) {
 
 /// `customer_updates_since`, narrowed to this test's rows: other tests may
 /// record customer events too.
-async fn seen(pool: &PgPool, since: NaiveDateTime, prefix: &str) -> Vec<String> {
+async fn seen(pool: &PgPool, since: PrimitiveDateTime, prefix: &str) -> Vec<String> {
     customer_updates_since(pool, since)
         .await
         .unwrap()
@@ -140,7 +140,7 @@ async fn db_only_customer_events_recorded_after_the_touch_are_read_back() {
     )
     .await;
     record(&pool, &format!("{prefix}_other"), "invoice.paid", 0.0).await;
-    let since: NaiveDateTime =
+    let since: PrimitiveDateTime =
         sqlx::query_scalar("SELECT now()::timestamp - interval '60 seconds'")
             .fetch_one(&pool)
             .await

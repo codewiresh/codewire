@@ -4,11 +4,11 @@
 //! admin. With mail the admin verifies the address before signing in, like any
 //! account (#4481); without mail, setup itself vouches for it (`bootstrap`).
 
-use chrono::Duration;
 use codewire_email::EmailClient;
 use codewire_server_core::account_deletion::DELETED_USER_ID;
 use serde_json::json;
 use sqlx::PgPool;
+use time::Duration;
 
 use crate::auth_session::{hash_password, hex_id, validate_password};
 use crate::email_password::{

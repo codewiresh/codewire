@@ -8,10 +8,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{Duration, NaiveDateTime, Utc};
 use codewire_email::{Email, EmailClient};
 use codewire_server_core::auth::{AuthState, AuthUser, require_session_auth};
 use codewire_server_core::{AppError, ValidatedJson};
+use time::{Duration, OffsetDateTime, PrimitiveDateTime};
 
 use crate::mail_limit::{self, Mail};
 use schemars::JsonSchema;
@@ -89,7 +89,7 @@ pub(crate) struct SendVerificationResponse {
 #[derive(sqlx::FromRow)]
 struct VerificationRow {
     identifier: String,
-    expires_at: NaiveDateTime,
+    expires_at: PrimitiveDateTime,
 }
 
 #[derive(Clone, Copy)]
@@ -139,7 +139,7 @@ async fn create_verification(
     let id = hex_id();
     let token = hex_token();
     let token_hash = verification_token_hash(purpose, &token);
-    let now = Utc::now().naive_utc();
+    let now = crate::time_util::utc_naive_now();
     let expires_at = now + expires_in;
 
     sqlx::query(
@@ -172,7 +172,7 @@ pub(crate) async fn create_verification_in_transaction(
     let id = hex_id();
     let token = hex_token();
     let token_hash = verification_token_hash(purpose, &token);
-    let now = Utc::now().naive_utc();
+    let now = crate::time_util::utc_naive_now();
     let expires_at = now + expires_in;
 
     sqlx::query(
@@ -577,7 +577,7 @@ async fn verify_email(
     })?
     .ok_or_else(|| bad_request("Invalid or expired verification token"))?;
 
-    if Utc::now().naive_utc() > row.expires_at {
+    if crate::time_util::utc_naive_now() > row.expires_at {
         tx.commit().await?;
         return Err(bad_request("Verification token has expired"));
     }
@@ -635,7 +635,7 @@ async fn verify_email(
                 address: row.identifier.clone(),
                 method: crate::operator_notice::Method::Email,
                 waiting: access_pending || outcome.waiting_activation,
-                at: Utc::now(),
+                at: OffsetDateTime::now_utc(),
             },
         );
     }
@@ -747,7 +747,7 @@ async fn reset_password(
         })?
         .ok_or_else(|| bad_request("Invalid or expired reset token"))?;
 
-    if Utc::now().naive_utc() > row.expires_at {
+    if crate::time_util::utc_naive_now() > row.expires_at {
         tx.commit().await?;
         return Err(bad_request("Reset token has expired"));
     }
@@ -849,7 +849,7 @@ async fn resend_verification(
     let claim = claim_verification(&mut tx, VerificationPurpose::ResendVerification, &req.token)
         .await
         .map_err(failed)?
-        .filter(|row| Utc::now().naive_utc() <= row.expires_at)
+        .filter(|row| crate::time_util::utc_naive_now() <= row.expires_at)
         .ok_or_else(|| bad_request("Invalid or expired resend token"))?;
     let user = sqlx::query_as::<_, (String, bool)>(
         "SELECT email, COALESCE(email_verified, false) FROM users WHERE id = $1 FOR UPDATE",
@@ -893,7 +893,8 @@ async fn resend_verification(
             Json(ResendVerificationResponse { sent: false }),
         ));
     }
-    let since = Utc::now().naive_utc() - Duration::seconds(RESEND_VERIFICATION_INTERVAL_SECS);
+    let since =
+        crate::time_util::utc_naive_now() - Duration::seconds(RESEND_VERIFICATION_INTERVAL_SECS);
     let recent: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM verifications WHERE identifier = $1 AND purpose = $2 AND created_at > $3)",
     )
@@ -1113,10 +1114,10 @@ mod tests {
             org_slug: "acme".into(),
             inviter: "Ada".into(),
             role: "member".into(),
-            expires_at: chrono::NaiveDate::from_ymd_opt(2026, 11, 20)
-                .unwrap()
-                .and_hms_opt(12, 0, 0)
-                .unwrap(),
+            expires_at: PrimitiveDateTime::new(
+                time::Date::from_calendar_date(2026, time::Month::November, 20).unwrap(),
+                time::Time::from_hms(12, 0, 0).unwrap(),
+            ),
             attempts: 1,
         };
         let mut emails = vec![
@@ -1179,9 +1180,11 @@ mod tests {
                         environment_id: "env-example-1".into(),
                         environment_name: Some("app".into()),
                         cause: crate::sandbox_restart_email::RestartCause::RuntimeReplaced,
-                        restarted_at: chrono::DateTime::parse_from_rfc3339("2026-11-22T11:00:51Z")
-                            .unwrap()
-                            .to_utc(),
+                        restarted_at: OffsetDateTime::parse(
+                            "2026-11-22T11:00:51Z",
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .unwrap(),
                     }],
                     "https://codewire.sh",
                 ),
@@ -1198,31 +1201,31 @@ mod tests {
                             environment_id: "env-example-1".into(),
                             environment_name: Some("app".into()),
                             cause: crate::sandbox_restart_email::RestartCause::RuntimeReplaced,
-                            restarted_at: chrono::DateTime::parse_from_rfc3339(
+                            restarted_at: OffsetDateTime::parse(
                                 "2026-11-22T11:00:51Z",
+                                &time::format_description::well_known::Rfc3339,
                             )
-                            .unwrap()
-                            .to_utc(),
+                            .unwrap(),
                         },
                         crate::sandbox_restart_email::RestartEvent {
                             environment_id: "env-example-2".into(),
                             environment_name: Some("api".into()),
                             cause: crate::sandbox_restart_email::RestartCause::PodFailed,
-                            restarted_at: chrono::DateTime::parse_from_rfc3339(
+                            restarted_at: OffsetDateTime::parse(
                                 "2026-11-22T11:03:12Z",
+                                &time::format_description::well_known::Rfc3339,
                             )
-                            .unwrap()
-                            .to_utc(),
+                            .unwrap(),
                         },
                         crate::sandbox_restart_email::RestartEvent {
                             environment_id: "env-example-3".into(),
                             environment_name: Some("worker".into()),
                             cause: crate::sandbox_restart_email::RestartCause::NodeLost,
-                            restarted_at: chrono::DateTime::parse_from_rfc3339(
+                            restarted_at: OffsetDateTime::parse(
                                 "2026-11-22T11:06:04Z",
+                                &time::format_description::well_known::Rfc3339,
                             )
-                            .unwrap()
-                            .to_utc(),
+                            .unwrap(),
                         },
                     ],
                     "https://codewire.sh",
@@ -1237,9 +1240,11 @@ mod tests {
             "https://codewire.sh/forgot-password",
         ));
         // The operator's notices (#5358), to the operator address only.
-        let at = chrono::DateTime::parse_from_rfc3339("2026-11-21T16:40:42Z")
-            .unwrap()
-            .to_utc();
+        let at = OffsetDateTime::parse(
+            "2026-11-21T16:40:42Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
         emails.push((
             "idp-operator-access-request",
             crate::operator_notice::sign_up_notice(
