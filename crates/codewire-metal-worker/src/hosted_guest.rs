@@ -657,9 +657,59 @@ impl GoldenSnapshotState {
 
 struct ActiveHostedVm {
     child: Child,
-    engine_root: PathBuf,
+    vsock_root: PathBuf,
     vsock_socket: PathBuf,
     owner_uid: u32,
+}
+
+fn verify_supervisor_socket_path(
+    engine_root: &Path,
+    uid_socket_root: &Path,
+    expected_uid: u32,
+    candidate: &Path,
+) -> Result<(PathBuf, PathBuf), WorkerError> {
+    if candidate.starts_with(engine_root) {
+        let checked = crate::fs_guard::verify_path_within_root_no_symlinks(engine_root, candidate)?;
+        return Ok((engine_root.to_path_buf(), checked));
+    }
+    if candidate.starts_with(uid_socket_root) {
+        let root_meta = fs::symlink_metadata(uid_socket_root).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "stat per-UID socket root {}: {err}",
+                uid_socket_root.display()
+            ))
+        })?;
+        if !root_meta.file_type().is_dir() {
+            return Err(WorkerError::Vmm(format!(
+                "per-UID socket root {} is not a real directory",
+                uid_socket_root.display()
+            )));
+        }
+        use std::os::unix::fs::MetadataExt as _;
+        if root_meta.uid() != expected_uid {
+            return Err(WorkerError::Vmm(format!(
+                "per-UID socket root {} owned by uid {}, expected {expected_uid}",
+                uid_socket_root.display(),
+                root_meta.uid()
+            )));
+        }
+        if root_meta.mode() & 0o077 != 0 {
+            return Err(WorkerError::Vmm(format!(
+                "per-UID socket root {} has non-private mode {:o}",
+                uid_socket_root.display(),
+                root_meta.mode() & 0o777
+            )));
+        }
+        let checked =
+            crate::fs_guard::verify_path_within_root_no_symlinks(uid_socket_root, candidate)?;
+        return Ok((uid_socket_root.to_path_buf(), checked));
+    }
+    Err(WorkerError::Vmm(format!(
+        "path {} escapes confined roots {} and {}",
+        candidate.display(),
+        engine_root.display(),
+        uid_socket_root.display()
+    )))
 }
 
 fn validate_supervisor_ready(
@@ -668,18 +718,19 @@ fn validate_supervisor_ready(
     pid: u32,
     api_socket: &Path,
     vsock_socket: &Path,
-) -> Result<(PathBuf, PathBuf), WorkerError> {
-    let checked_api =
-        crate::fs_guard::verify_path_within_root_no_symlinks(engine_root, api_socket)?;
-    let checked_vsock =
-        crate::fs_guard::verify_path_within_root_no_symlinks(engine_root, vsock_socket)?;
+) -> Result<(PathBuf, PathBuf, PathBuf), WorkerError> {
     let expected_uid = if crate::fs_guard::is_effective_root() {
         owner_uid
     } else {
         crate::fs_guard::current_euid()
     };
+    let uid_socket_root = std::env::temp_dir().join(format!("cw-{expected_uid}"));
+    let (_api_root, checked_api) =
+        verify_supervisor_socket_path(engine_root, &uid_socket_root, expected_uid, api_socket)?;
+    let (vsock_root, checked_vsock) =
+        verify_supervisor_socket_path(engine_root, &uid_socket_root, expected_uid, vsock_socket)?;
     crate::fs_guard::verify_pid_uid(pid, expected_uid)?;
-    Ok((checked_api, checked_vsock))
+    Ok((checked_api, checked_vsock, vsock_root))
 }
 
 /// [`VmmBackend`] booting full Codewire hosted guests (`cw-daemon` + `sshd` +
@@ -1655,7 +1706,7 @@ impl HostedGuestVmmBackend {
             }
         };
 
-        let (api_socket, vsock_socket) = match validate_supervisor_ready(
+        let (api_socket, vsock_socket, vsock_root) = match validate_supervisor_ready(
             &engine_root,
             spec.uid_slot.uid,
             pid,
@@ -1674,7 +1725,7 @@ impl HostedGuestVmmBackend {
         self.engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(spec.vm_id.clone(), engine_root.clone());
+            .insert(spec.vm_id.clone(), engine_root);
         self.vms
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1682,7 +1733,7 @@ impl HostedGuestVmmBackend {
                 spec.vm_id.clone(),
                 ActiveHostedVm {
                     child,
-                    engine_root,
+                    vsock_root,
                     vsock_socket,
                     owner_uid: spec.uid_slot.uid,
                 },
@@ -2203,7 +2254,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                     .await
                 {
                     Ok((child, engine_root, owner_uid, pid, api_socket, vsock_socket)) => {
-                        let (api_socket, vsock_socket) = match validate_supervisor_ready(
+                        let (api_socket, vsock_socket, vsock_root) = match validate_supervisor_ready(
                             &engine_root,
                             owner_uid,
                             pid,
@@ -2221,7 +2272,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                         self.engine_roots
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .insert(spec.vm_id.clone(), engine_root.clone());
+                            .insert(spec.vm_id.clone(), engine_root);
                         self.vms
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -2229,7 +2280,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                                 spec.vm_id.clone(),
                                 ActiveHostedVm {
                                     child,
-                                    engine_root,
+                                    vsock_root,
                                     vsock_socket,
                                     owner_uid,
                                 },
@@ -2384,7 +2435,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             }
         };
 
-        let (api_socket, vsock_socket) = match validate_supervisor_ready(
+        let (api_socket, vsock_socket, vsock_root) = match validate_supervisor_ready(
             &engine_root,
             spec.uid_slot.uid,
             pid,
@@ -2402,13 +2453,13 @@ impl VmmBackend for HostedGuestVmmBackend {
         self.engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(spec.vm_id.clone(), engine_root.clone());
+            .insert(spec.vm_id.clone(), engine_root);
         let mut guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
         guard.insert(
             spec.vm_id.clone(),
             ActiveHostedVm {
                 child,
-                engine_root,
+                vsock_root,
                 vsock_socket,
                 owner_uid: spec.uid_slot.uid,
             },
@@ -2516,7 +2567,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         let guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
         guard.get(vm_id).map(|active| {
             (
-                active.engine_root.clone(),
+                active.vsock_root.clone(),
                 active.vsock_socket.clone(),
                 active.owner_uid,
             )
@@ -2889,5 +2940,63 @@ mod tests {
         assert!(in_flight.lock().unwrap().is_empty());
         assert!(!engine_root.exists());
         assert!(!tmp_dir.exists());
+    }
+
+    #[test]
+    fn verify_supervisor_socket_path_allows_private_uid_socket_root_and_rejects_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_root = dir.path().join("r/0");
+        let uid = crate::fs_guard::current_euid();
+        let uid_socket_root = dir.path().join(format!("cw-{uid}"));
+        let sock_dir = uid_socket_root.join("abcd1234/vms/vm1/api");
+        fs::create_dir_all(&engine_root).unwrap();
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::set_permissions(&uid_socket_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = sock_dir.join("api.sock");
+        fs::write(&sock, b"").unwrap();
+
+        // Private per-UID socket root passes and returns `uid_socket_root` as
+        // the confined root so `server::open_hybrid_vsock` validates cleanly.
+        let (root, checked) =
+            verify_supervisor_socket_path(&engine_root, &uid_socket_root, uid, &sock).unwrap();
+        assert_eq!(root, uid_socket_root);
+        assert_eq!(checked, sock);
+        assert_eq!(
+            crate::fs_guard::verify_path_within_root_no_symlinks(&root, &checked).unwrap(),
+            sock
+        );
+
+        // Socket directly inside `engine_root` returns `engine_root`.
+        let engine_sock = engine_root.join("vsock.sock");
+        fs::write(&engine_sock, b"").unwrap();
+        let (eroot, echecked) =
+            verify_supervisor_socket_path(&engine_root, &uid_socket_root, uid, &engine_sock)
+                .unwrap();
+        assert_eq!(eroot, engine_root);
+        assert_eq!(echecked, engine_sock);
+
+        // Wrong expected UID fails closed.
+        assert!(
+            verify_supervisor_socket_path(
+                &engine_root,
+                &uid_socket_root,
+                uid.wrapping_add(1),
+                &sock
+            )
+            .is_err()
+        );
+
+        // World-writable / non-private per-UID socket root fails closed.
+        fs::set_permissions(&uid_socket_root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_supervisor_socket_path(&engine_root, &uid_socket_root, uid, &sock).is_err());
+        fs::set_permissions(&uid_socket_root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Unrelated path outside both roots fails closed.
+        let outside = dir.path().join("other/api.sock");
+        fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        fs::write(&outside, b"").unwrap();
+        assert!(
+            verify_supervisor_socket_path(&engine_root, &uid_socket_root, uid, &outside).is_err()
+        );
     }
 }

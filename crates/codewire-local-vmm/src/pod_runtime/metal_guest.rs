@@ -1088,8 +1088,22 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
     manifest: &GoldenSnapshotManifest,
 ) -> Result<MetalHostedVm, PodRuntimeError> {
     let t_boot = Instant::now();
-    let expected_key =
-        compute_golden_snapshot_key(cfg, spec.vcpus, spec.memory_mib, spec.disk_gib)?;
+    let admitted_custom = match &spec.custom_image {
+        Some(custom) => Some((
+            custom.image_ref.as_str(),
+            admit_custom(&custom.image_disk_dir, None)?,
+        )),
+        None => None,
+    };
+    let expected_key = compute_golden_snapshot_key_for_image(
+        cfg,
+        spec.vcpus,
+        spec.memory_mib,
+        spec.disk_gib,
+        admitted_custom
+            .as_ref()
+            .map(|(image_ref, disk)| (*image_ref, disk.record.build_id.as_str())),
+    )?;
     if manifest.key != expected_key {
         return Err(PodRuntimeError::Setting(
             "golden snapshot key does not match current runtime/image/shape",
@@ -1164,11 +1178,8 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
         migration_peer_cert_sha256: None,
     };
 
-    let image = match &spec.custom_image {
-        Some(custom) => {
-            let disk = admit_custom(&custom.image_disk_dir, None)?;
-            oci_pull::admit_custom_image(&settings, disk)?
-        }
+    let image = match admitted_custom {
+        Some((_, disk)) => oci_pull::admit_custom_image(&settings, disk)?,
         None => admit_published_image(
             &settings,
             &paths,
