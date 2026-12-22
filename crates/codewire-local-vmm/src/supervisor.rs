@@ -5950,6 +5950,7 @@ impl Supervisor {
         let engine_root = self.config.engine_root();
         let mut operation = operation.clone();
         let mut cleanup_pending = false;
+        let mut ran_cleanup_trash = false;
         while let Some(effect) = supervisor_effect(operation.kind, operation.checkpoint)? {
             match effect {
                 LifecycleEffect::PrepareDelete => {
@@ -6026,10 +6027,16 @@ impl Supervisor {
                     })?;
                 }
                 LifecycleEffect::CleanupTrash => {
-                    let trash_pending =
-                        cleanup_trashed_vm(&engine_root, environment_id, operation.operation_id)
-                            .is_err();
-                    let collection_pending = self.collect_if_idle().await.is_err();
+                    let trash_root = engine_root.clone();
+                    let op_id = operation.operation_id;
+                    let (trash_res, collection_res) = tokio::join!(
+                        tokio::task::spawn_blocking(move || {
+                            cleanup_trashed_vm(&trash_root, environment_id, op_id)
+                        }),
+                        self.collect_if_idle(),
+                    );
+                    let trash_pending = !matches!(trash_res, Ok(Ok(())));
+                    let collection_pending = collection_res.is_err();
                     if trash_pending || collection_pending {
                         // Deletion is already durable. Any object that cannot
                         // pass the exact allowlist remains quarantined for
@@ -6037,6 +6044,7 @@ impl Supervisor {
                         // silently adopted.
                         cleanup_pending = true;
                     }
+                    ran_cleanup_trash = true;
                     operation = self.core().checkpoint_operation(&operation)?;
                 }
                 _ => return Err(SupervisorError::InvalidState),
@@ -6046,10 +6054,11 @@ impl Supervisor {
             deletion_tree_location(&engine_root, environment_id, operation.operation_id)?,
             DeletionTreeLocation::Trash(_)
         );
-        // Re-derive shared-CAS cleanup state after the final checkpoint. This
-        // preserves an honest cleanup_pending result if the supervisor died
-        // after applying CleanupTrash but before completing the operation.
-        cleanup_pending |= self.collect_if_idle().await.is_err();
+        // Re-derive shared-CAS cleanup state when CleanupTrash was skipped on
+        // crash recovery after applying its checkpoint.
+        if !ran_cleanup_trash {
+            cleanup_pending |= self.collect_if_idle().await.is_err();
+        }
         if revoke_access {
             cleanup_pending |= self
                 .environment_access_cleanup_pending(environment_id)

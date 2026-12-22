@@ -41,6 +41,30 @@ pub struct RuntimeCache {
 }
 
 impl RuntimeCache {
+    /// Prepares `/state/cw-runtime/view` and its sealed `cw` launcher binary
+    /// so the workspace container can bind-mount them while Gen 1 member
+    /// publication and `fs-verity` sealing complete in the background.
+    pub fn prepare_view_launcher(launcher: &Path) -> Result<()> {
+        ensure!(
+            unsafe { libc::geteuid() } == 0,
+            "runtime publisher must be guest root"
+        );
+        let root = Path::new(LIVE_RUNTIME_CACHE);
+        ensure_directory(root.parent().context("runtime cache parent")?, 0, None)?;
+        create_directory(root, 0, 0o700)?;
+        let view = root.join("view");
+        create_directory(&view, 0, 0o555)?;
+        let target = view.join("cw");
+        if !exists_nofollow(&target)? {
+            let binary = read_sealed(launcher, 0, 0o755, CW_RUNTIME_MAX_BYTES)?;
+            let stage = root.join(format!("launcher-{}", Uuid::new_v4()));
+            write_new(&stage, &binary, 0o555)?;
+            no_replace(&stage, &target)?;
+            File::open(&view)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     /// `moved_from` is the bootstrap catalog a move takes this environment
     /// off, named by the seed of the boot that completes the move.
     pub fn initialize(
@@ -1209,6 +1233,122 @@ pub async fn read_frame<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).context("invalid runtime frame")
 }
 
+pub async fn serve_deferred<F, Fut>(
+    binding: RuntimeBinding,
+    bootstrap_catalog: Option<CwRuntimeCatalog>,
+    cell: Arc<tokio::sync::OnceCell<Arc<Mutex<RuntimeCache>>>>,
+    init: F,
+) -> Result<()>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Arc<Mutex<RuntimeCache>>>> + Send + 'static,
+{
+    let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, LIVE_RUNTIME_VSOCK_PORT))?;
+    let init = Arc::new(init);
+    let defer_background_seal = bootstrap_catalog.is_some();
+    {
+        let cell = cell.clone();
+        let init = init.clone();
+        tokio::spawn(async move {
+            if defer_background_seal {
+                // Let systemd, dockerd, and the first exec use both guest
+                // vCPUs uncontended before starting the ~187 MiB Gen 1
+                // copy + fs-verity seal in the background.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            if let Err(error) = cell.get_or_try_init(|| (init)()).await {
+                eprintln!("codewire guest: background runtime publisher init failed: {error:#}");
+            }
+        });
+    }
+    let transfer = Arc::new(tokio::sync::Semaphore::new(1));
+    let connections = Arc::new(tokio::sync::Semaphore::new(8));
+    let binding = Arc::new(binding);
+    let bootstrap_catalog = Arc::new(bootstrap_catalog);
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        if peer.cid() != VMADDR_CID_HOST {
+            continue;
+        }
+        let Ok(connection) = connections.clone().try_acquire_owned() else {
+            continue;
+        };
+        let cell = cell.clone();
+        let init = init.clone();
+        let binding = binding.clone();
+        let bootstrap_catalog = bootstrap_catalog.clone();
+        let transfer = transfer.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(LIVE_RUNTIME_TIMEOUT_SECONDS),
+                handle_deferred(
+                    stream,
+                    cell,
+                    init,
+                    binding,
+                    bootstrap_catalog,
+                    transfer,
+                    Some(Arc::new(connection)),
+                ),
+            )
+            .await;
+        });
+    }
+}
+
+async fn handle_deferred<F, Fut>(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    cell: Arc<tokio::sync::OnceCell<Arc<Mutex<RuntimeCache>>>>,
+    init: Arc<F>,
+    binding: Arc<RuntimeBinding>,
+    bootstrap_catalog: Arc<Option<CwRuntimeCatalog>>,
+    transfer: Arc<tokio::sync::Semaphore>,
+    connection: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+) -> Result<()>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Arc<Mutex<RuntimeCache>>>> + Send + 'static,
+{
+    if let Some(cache) = cell.get() {
+        return handle(stream, cache.clone(), transfer, connection).await;
+    }
+    let request: RuntimeRequest = read_frame(&mut stream).await?;
+    request.validate().map_err(anyhow::Error::msg)?;
+    if let Some(catalog) = bootstrap_catalog.as_ref()
+        && matches!(
+            request.action,
+            RuntimeAction::Info | RuntimeAction::Observe { .. }
+        )
+        && request.binding == *binding
+    {
+        let reply = RuntimeReply {
+            protocol_version: LIVE_RUNTIME_PROTOCOL,
+            binding: (*binding).clone(),
+            selection: RuntimeSelection {
+                schema_version: LIVE_RUNTIME_PROTOCOL,
+                environment_id: binding.environment_id,
+                bootstrap_catalog_sha256: binding.bootstrap_catalog_sha256.clone(),
+                revision: 1,
+                previous_sha256: None,
+                catalog: catalog.clone(),
+                operations: Vec::new(),
+            },
+            observed: None,
+        };
+        let response = RuntimeResponse {
+            reply: Some(reply),
+            refusal: None,
+        };
+        stream
+            .write_all(&encode_frame(&response).map_err(anyhow::Error::msg)?)
+            .await?;
+        stream.shutdown().await?;
+        return Ok(());
+    }
+    let cache = cell.get_or_try_init(|| (init)()).await?.clone();
+    handle_admitted_request(stream, request, cache, transfer, connection).await
+}
+
 pub async fn serve(cache: Arc<Mutex<RuntimeCache>>) -> Result<()> {
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, LIVE_RUNTIME_VSOCK_PORT))?;
     let transfer = Arc::new(tokio::sync::Semaphore::new(1));
@@ -1241,6 +1381,16 @@ async fn handle(
 ) -> Result<()> {
     let request: RuntimeRequest = read_frame(&mut stream).await?;
     request.validate().map_err(anyhow::Error::msg)?;
+    handle_admitted_request(stream, request, cache, transfer, connection).await
+}
+
+async fn handle_admitted_request(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    request: RuntimeRequest,
+    cache: Arc<Mutex<RuntimeCache>>,
+    transfer: Arc<tokio::sync::Semaphore>,
+    connection: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+) -> Result<()> {
     // Admission happens before reading/allocating incoming pack bytes. Its
     // filesystem mutex never blocks an async daemon runtime thread.
     let admission_cache = cache.clone();
@@ -1311,7 +1461,20 @@ pub fn launch_default(arguments: Vec<std::ffi::OsString>) -> Result<()> {
     use std::os::unix::process::CommandExt as _;
     let root = Path::new(CW_RUNTIME_ROOT);
     ensure_directory(root, 0, Some(0o555))?;
-    let bytes = read_sealed(&root.join(SELECTOR), 0, 0o444, LIVE_RUNTIME_MAX_FRAME)?;
+    let selector_path = root.join(SELECTOR);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let bytes = loop {
+        match read_sealed(&selector_path, 0, 0o444, LIVE_RUNTIME_MAX_FRAME) {
+            Ok(bytes) => break bytes,
+            Err(_)
+                if !exists_nofollow(&selector_path).unwrap_or(true)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let selector: RuntimeSelection = serde_json::from_slice(&bytes)?;
     selector.validate().map_err(anyhow::Error::msg)?;
     let member = selector

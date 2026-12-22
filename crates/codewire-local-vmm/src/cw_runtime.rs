@@ -454,6 +454,9 @@ impl CwRuntimeStore {
         let deadline = Instant::now() + PREPARATION_TIMEOUT;
         let _publication = self.acquire_publication_until(deadline)?;
         self.recover_abandoned(deadline)?;
+        if let Some(disk) = self.try_cached_source_catalog(source, deadline)? {
+            return Ok(disk);
+        }
         let (asset, name, present) = self.prepare_source_slot(source, None, deadline)?;
         let catalog = CwRuntimeCatalog {
             schema_version: 1,
@@ -469,7 +472,9 @@ impl CwRuntimeStore {
                 return Err(CwRuntimeError::AssetCollision);
             }
             drop(_publication);
-            return self.prepare_catalog(&stored.provenance, &BTreeMap::new());
+            let disk = self.prepare_catalog(&stored.provenance, &BTreeMap::new())?;
+            record_verified_source_catalog(source, &asset, &name, &generation);
+            return Ok(disk);
         }
         let (pack_result, catalog_result) = std::thread::scope(|scope| {
             let pack_task = scope.spawn(|| self.verify_stored_pack(&name, &asset, deadline));
@@ -482,12 +487,53 @@ impl CwRuntimeStore {
         })?;
         pack_result?;
         match catalog_result {
-            Ok(disk) => Ok(disk),
+            Ok(disk) => {
+                record_verified_source_catalog(source, &asset, &name, &generation);
+                Ok(disk)
+            }
             Err(error) if error.is_not_found() => {
                 drop(_publication);
-                self.prepare_catalog(&asset.provenance, &BTreeMap::new())
+                let disk = self.prepare_catalog(&asset.provenance, &BTreeMap::new())?;
+                record_verified_source_catalog(source, &asset, &name, &generation);
+                Ok(disk)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    fn try_cached_source_catalog(
+        &self,
+        source: &Path,
+        deadline: Instant,
+    ) -> Result<Option<AdmittedCwRuntimeDisk>, CwRuntimeError> {
+        let Some(stamp) = source_files_stamp(source) else {
+            return Ok(None);
+        };
+        let cached = {
+            let cache = verified_source_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.get(&stamp).cloned()
+        };
+        let Some(entry) = cached else {
+            return Ok(None);
+        };
+        let Ok(opened) =
+            self.assets
+                .open_regular(Path::new(&entry.pack_name), false, None, false, Some(0o400))
+        else {
+            return Ok(None);
+        };
+        let mut file = opened.into_file();
+        let Ok(hashed) = hash_file_with_stamp(&mut file, entry.pack_size, deadline) else {
+            return Ok(None);
+        };
+        if hashed.sha256 != entry.pack_sha256 {
+            return Ok(None);
+        }
+        match self.open_catalog_until(&entry.generation, deadline) {
+            Ok(disk) => Ok(Some(disk)),
+            Err(_) => Ok(None),
         }
     }
 
@@ -1059,6 +1105,7 @@ fn check_deadline(deadline: Instant) -> Result<(), CwRuntimeError> {
     }
 }
 
+#[derive(Clone)]
 struct HashedFileStamp {
     sha256: String,
     ctime: (i64, i64),
@@ -1073,6 +1120,97 @@ fn hash_file(
     hash_file_with_stamp(&mut file, expected_size, deadline).map(|hashed| hashed.sha256)
 }
 
+type FileIdentityKey = (u64, u64, u64, u32, u32, u64);
+
+fn file_identity_key(id: &FileIdentity) -> FileIdentityKey {
+    (id.device, id.inode, id.size, id.uid, id.mode, id.links)
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SourceFilesStamp {
+    lock_identity: FileIdentityKey,
+    lock_ctime: (i64, i64),
+    lock_mtime: (i64, i64),
+    pack_identity: FileIdentityKey,
+    pack_ctime: (i64, i64),
+    pack_mtime: (i64, i64),
+}
+
+#[derive(Clone)]
+struct CachedSourceCatalog {
+    pack_name: String,
+    pack_size: u64,
+    pack_sha256: String,
+    generation: String,
+}
+
+fn verified_file_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<FileIdentityKey, HashedFileStamp>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<FileIdentityKey, HashedFileStamp>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn verified_source_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<SourceFilesStamp, CachedSourceCatalog>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<SourceFilesStamp, CachedSourceCatalog>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn source_files_stamp(lock_path: &Path) -> Option<SourceFilesStamp> {
+    let parent = lock_path.parent()?;
+    let name = lock_path.file_name()?;
+    let root = PrivateRoot::open(parent).ok()?;
+    let lock_opened = root
+        .open_regular(Path::new(name), false, None, false, Some(0o400))
+        .ok()?;
+    let lock_meta = lock_opened.into_file().metadata().ok()?;
+    let pack_opened = root
+        .open_regular(Path::new("runtime.pack"), false, None, false, Some(0o400))
+        .ok()?;
+    let pack_meta = pack_opened.into_file().metadata().ok()?;
+    Some(SourceFilesStamp {
+        lock_identity: file_identity_key(&FileIdentity::from_metadata(&lock_meta)),
+        lock_ctime: (lock_meta.ctime(), lock_meta.ctime_nsec()),
+        lock_mtime: (lock_meta.mtime(), lock_meta.mtime_nsec()),
+        pack_identity: file_identity_key(&FileIdentity::from_metadata(&pack_meta)),
+        pack_ctime: (pack_meta.ctime(), pack_meta.ctime_nsec()),
+        pack_mtime: (pack_meta.mtime(), pack_meta.mtime_nsec()),
+    })
+}
+
+fn record_verified_source_catalog(
+    source: &Path,
+    asset: &AdmittedCwRuntimeAsset,
+    pack_name: &str,
+    generation: &str,
+) {
+    let Some(stamp) = source_files_stamp(source) else {
+        return;
+    };
+    let Ok(pack_size) = u64::try_from(asset.bytes.len()) else {
+        return;
+    };
+    let mut cache = verified_source_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= 16 {
+        cache.clear();
+    }
+    cache.insert(
+        stamp,
+        CachedSourceCatalog {
+            pack_name: pack_name.to_owned(),
+            pack_size,
+            pack_sha256: asset.pack_sha256.clone(),
+            generation: generation.to_owned(),
+        },
+    );
+}
+
 fn hash_file_with_stamp(
     file: &mut File,
     expected_size: u64,
@@ -1081,6 +1219,22 @@ fn hash_file_with_stamp(
     let before = file.metadata()?;
     if expected_size > MAXIMUM_RUNTIME_DISK_BYTES || before.len() != expected_size {
         return Err(CwRuntimeError::DiskChanged);
+    }
+    let before_identity = FileIdentity::from_metadata(&before);
+    let before_key = file_identity_key(&before_identity);
+    let before_ctime = (before.ctime(), before.ctime_nsec());
+    let before_mtime = (before.mtime(), before.mtime_nsec());
+    let is_readonly_sealed = before_identity.mode == 0o100400 && before_identity.links == 1;
+    if is_readonly_sealed {
+        let cache = verified_file_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cache.get(&before_key)
+            && cached.ctime == before_ctime
+            && cached.mtime == before_mtime
+        {
+            return Ok(cached.clone());
+        }
     }
     let mut digest = Sha256::new();
     let mut bytes = [0_u8; 64 * 1024];
@@ -1100,19 +1254,27 @@ fn hash_file_with_stamp(
     }
     let after = file.metadata()?;
     if total != expected_size
-        || FileIdentity::from_metadata(&before) != FileIdentity::from_metadata(&after)
-        || before.mtime() != after.mtime()
-        || before.mtime_nsec() != after.mtime_nsec()
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
+        || before_identity != FileIdentity::from_metadata(&after)
+        || before_mtime != (after.mtime(), after.mtime_nsec())
+        || before_ctime != (after.ctime(), after.ctime_nsec())
     {
         return Err(CwRuntimeError::DiskChanged);
     }
-    Ok(HashedFileStamp {
+    let stamp = HashedFileStamp {
         sha256: format!("{:x}", digest.finalize()),
         ctime: (after.ctime(), after.ctime_nsec()),
         mtime: (after.mtime(), after.mtime_nsec()),
-    })
+    };
+    if is_readonly_sealed {
+        let mut cache = verified_file_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(before_key, stamp.clone());
+    }
+    Ok(stamp)
 }
 
 fn write_private(root: &PrivateRoot, path: &Path, bytes: &[u8]) -> Result<(), CwRuntimeError> {

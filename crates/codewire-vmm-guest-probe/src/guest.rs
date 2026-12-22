@@ -463,10 +463,22 @@ pub fn run_init() -> Result<()> {
     }
     record_boot_stage("root-mounted")?;
     create_state_layout()?;
-    // The bootstrap remains an immutable disk. The publisher copies its
-    // verified members into the root-owned persistent readonly workload view.
-    if let Some(cache) = initialize_live_cw_runtime(&seed, cw_runtime_catalog.as_ref())? {
-        drop(cache);
+    // The bootstrap remains an immutable disk. On Gen 2+ (`selection.json`
+    // already sealed with fs-verity) initialization completes in < 2 ms; on
+    // Gen 1, prepare the view + launcher synchronously (~25 ms) so `runc`
+    // bind-mounts succeed immediately while `run_daemon` publishes and
+    // fs-verity-seals the ~187 MiB member in the background after binding
+    // AF_VSOCK (single publisher owner, zero lock contention).
+    if let Some(catalog) = cw_runtime_catalog.as_ref() {
+        let selector_path =
+            Path::new(crate::cw_runtime_live::LIVE_RUNTIME_VIEW).join("selection.json");
+        if selector_path.symlink_metadata().is_ok() {
+            if let Some(cache) = initialize_live_cw_runtime(&seed, Some(catalog))? {
+                drop(cache);
+            }
+        } else {
+            crate::cw_runtime_publisher::RuntimeCache::prepare_view_launcher(Path::new(INIT_PATH))?;
+        }
     }
 
     // Validate the complete seed before starting anything that accepts guest
@@ -652,7 +664,7 @@ pub async fn run_daemon() -> Result<()> {
             })
             .unwrap_or_default(),
     );
-    let publisher = initialize_live_cw_runtime(&seed, None)?;
+    let has_cw_runtime = seed.cw_runtime_catalog_sha256().is_some();
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, seed.daemon_vsock_port()))
         .with_context(|| {
             format!(
@@ -676,7 +688,7 @@ pub async fn run_daemon() -> Result<()> {
         process_execution: workload_execution::workload_execution(
             &seed,
             &plan,
-            publisher.is_some(),
+            has_cw_runtime,
             systemd_init::local_marker_present(),
         ),
         host: None,
@@ -754,7 +766,9 @@ pub async fn run_daemon() -> Result<()> {
             codewire_daemon::shared_repositories::trust_shared_repositories(&config).await;
         });
     }
-    let publisher = publisher.map(|cache| Arc::new(std::sync::Mutex::new(cache)));
+    let publisher_cell: Arc<
+        tokio::sync::OnceCell<Arc<std::sync::Mutex<crate::cw_runtime_publisher::RuntimeCache>>>,
+    > = Arc::new(tokio::sync::OnceCell::new());
     // PID 1 signals a resume from a VM checkpoint once it has reseeded and
     // the runner has written the restored boot's seed.
     let (rotation, rotations) = codewire_daemon::auth_rotation::rotation_channel();
@@ -762,9 +776,26 @@ pub async fn run_daemon() -> Result<()> {
         signal(SignalKind::user_defined1()).context("listen for checkpoint resume signals")?;
     let rekeys = {
         let codex_home = codex_home.clone();
-        let publisher = publisher.clone();
+        let publisher_cell = publisher_cell.clone();
+        let seed_for_rekey = seed.clone();
         async move {
             while resumes.recv().await.is_some() {
+                let publisher = if has_cw_runtime {
+                    match publisher_cell
+                        .get_or_try_init(|| init_daemon_runtime_publisher(seed_for_rekey.clone()))
+                        .await
+                    {
+                        Ok(cache) => Some(cache.clone()),
+                        Err(error) => {
+                            eprintln!(
+                                "codewire guest: daemon runtime publisher init failed: {error:#}"
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 if let Err(error) = rekey_daemon(
                     &rotation,
                     &codex_home,
@@ -801,10 +832,31 @@ pub async fn run_daemon() -> Result<()> {
             () = rekeys => bail!("checkpoint resume signals stopped"),
         }
     };
-    if let Some(cache) = publisher {
+    if let Some(expected_catalog) = seed.cw_runtime_catalog_sha256() {
+        let binding = crate::cw_runtime_live::RuntimeBinding {
+            environment_id: seed.vm_id(),
+            generation: seed.generation(),
+            bootstrap_catalog_sha256: expected_catalog.to_string(),
+        };
+        let bootstrap_catalog = if Path::new(crate::cw_runtime_live::LIVE_RUNTIME_VIEW)
+            .join("selection.json")
+            .symlink_metadata()
+            .is_ok()
+        {
+            None
+        } else {
+            validate_cw_runtime_catalog(Some(expected_catalog), false)?
+        };
+        let seed_for_init = seed.clone();
+        let serve_publisher = crate::cw_runtime_publisher::serve_deferred(
+            binding,
+            bootstrap_catalog,
+            publisher_cell,
+            move || init_daemon_runtime_publisher(seed_for_init.clone()),
+        );
         tokio::select! {
             result = daemon => result.context("serve authenticated guest daemon over AF_VSOCK"),
-            result = crate::cw_runtime_publisher::serve(cache) => {
+            result = serve_publisher => {
                 result.context("serve trusted runtime publisher")?;
                 bail!("trusted runtime publisher exited")
             }
@@ -814,6 +866,31 @@ pub async fn run_daemon() -> Result<()> {
             .await
             .context("serve authenticated guest daemon over AF_VSOCK")
     }
+}
+
+async fn init_daemon_runtime_publisher(
+    seed: Seed,
+) -> Result<Arc<std::sync::Mutex<crate::cw_runtime_publisher::RuntimeCache>>> {
+    tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match initialize_live_cw_runtime(&seed, None) {
+                Ok(Some(cache)) => return Ok(Arc::new(std::sync::Mutex::new(cache))),
+                Ok(None) => bail!("missing bound cw runtime publisher"),
+                Err(error)
+                    if error
+                        .to_string()
+                        .contains("runtime publisher is already active")
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await
+    .context("join runtime publisher initialization task")?
 }
 
 /// Moves the daemon to the restored boot's identity in the seed: its token
