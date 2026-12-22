@@ -50,7 +50,7 @@ the first Production release after codewire/deploy#245.
 | `billing-banner` | not yet observed | not yet observed |
 | `billing-admin-prices` | observed 2026-12-07 at `ea9855ea7d` (#5782) | not yet observed |
 | `billing-operator-notice` | not yet observed (#5358) | not yet observed |
-| `billing-notice` | sent once observed 2026-11-13 (#4087); failure backoff not observed | not yet observed |
+| `billing-notice` | sent once observed 2026-11-13 (#4087), credit-stop observed 2026-12-16 (#6108), multi-org low + exhausted SES delivery observed 2026-12-22 at `688c23031d` (#5298; real inbox is Owner: email arrived); failure backoff not observed | not yet observed |
 | `billing-stripe-delivery` | observed 2026-10-24 (#3263) and 2026-12-08 (`c45393c1f1`/`77066b9dfb`, #6659: `codewire_billing_stripe_webhook_endpoint_healthy=1` + live `customer.subscription.{created,updated,deleted}` deliveries) | endpoint created 2026-10-24 (`codewire_billing_stripe_webhook_endpoint_healthy=1` observed 2026-12-08); live delivery not yet observed |
 | `billing-plan-subscribe` | observed 2026-12-08 (`c45393c1f1`/`77066b9dfb`, #6659, #6350) and 2026-12-12 (`732d48f0a1`, #7412 Ultra) | not yet observed |
 | `billing-plan-allowance-draw` | observed 2026-12-08 (`77066b9dfb`, #6659) and 2026-12-12 (`732d48f0a1`, #7412 Ultra) | not yet observed |
@@ -352,6 +352,21 @@ the first Production release after codewire/deploy#245.
     `"Stopped just now because compute credit ran out · Files saved"`), while
     `?fields=lifecycle` kept legacy `"stopped"`. Cleaned up all scratch
     objects by exact name/ID (`orgs=0`, `users=0`, `envs=0`).
+  - Dev, `688c23031d` (`codewire/deploy` `6ae67bac`, `services`
+    `sha256:e07c7d677e10`), 2026-12-22 (#5298): created a synthetic SES
+    simulator owner (`u_w5298_owner_20261222`) owning two `regular`-rate-card
+    organizations (`org_w5298_alpha_20261222` "Walk 5298 Alpha" with `€2.00`
+    credit and auto-top-up off; `org_w5298_beta_20261222` "Walk 5298 Beta"
+    with `€10.00` credit). Billing delivered `credit_low_notice` for Alpha at
+    `22:31:05Z` (`billing_events` id `1260`) with `0` send failures and `0`
+    notices for Beta; after draining Alpha to `-€0.50` with
+    `credit_exhausted_at` set, billing delivered `credit_exhausted_notice` for
+    Alpha at `22:31:21Z` (`billing_events` id `1261`) with `0` send failures,
+    `0` slug-lookup warnings in `codewire-billing` logs, and `0` notices for
+    Beta. Cleaned up all scratch rows by exact ID (`orgs=0`, `users=0`,
+    `members=0`, `events=0`, `balances=0`). Real-inbox inspection of the
+    rendered subject, heading, and first sentence remains "Owner: email
+    arrived" ([launch.md](launch.md)).
   - The failure backoff: not yet observed on any surface; no Dev address is
     rejected by its mail service.
   - Production: not yet observed.
