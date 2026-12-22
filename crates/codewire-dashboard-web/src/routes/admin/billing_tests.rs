@@ -184,3 +184,236 @@ async fn billing_catalog_formats_usd_prices_and_unlimited_limits_while_keeping_r
         assert!(!body.contains(forbidden), "unexpected {forbidden}\n{body}");
     }
 }
+
+#[tokio::test]
+async fn admin_organization_billing_plan_form_and_post_action() {
+    use std::sync::{Arc, Mutex};
+
+    use codewire_admin_proto::codewire::admin::v1::{
+        GetOrganizationOverviewResponse, Organization, OrganizationBilling,
+        SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse,
+    };
+
+    let recorded: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_in_handler = Arc::clone(&recorded);
+    let fail_precondition: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+    let fail_precondition_in_handler = Arc::clone(&fail_precondition);
+    let has_active_stripe: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+    let has_active_stripe_in_handler = Arc::clone(&has_active_stripe);
+
+    let router = Router::new().fallback(any(move |request: axum::extract::Request| {
+        let recorded = Arc::clone(&recorded_in_handler);
+        let fail_precondition = Arc::clone(&fail_precondition_in_handler);
+        let has_active_stripe = Arc::clone(&has_active_stripe_in_handler);
+        async move {
+            let path = request.uri().path().to_owned();
+            if path == "/api/auth/get-session" {
+                return Json(json!({"user": {
+                    "id": "synthetic-admin",
+                    "email": "admin@example.test",
+                    "is_admin": true,
+                    "two_factor_enabled": true
+                }}))
+                .into_response();
+            }
+            if path.ends_with("/ListOrganizations")
+                || path.ends_with("/ListConfidentialOrganizations")
+            {
+                return proto(Vec::new());
+            }
+            if path.ends_with("/GetOrganizationOverview") {
+                let active_stripe = *has_active_stripe.lock().unwrap();
+                return proto(
+                    GetOrganizationOverviewResponse {
+                        organization: Some(Organization {
+                            id: "org-1".into(),
+                            name: "Acme".into(),
+                            slug: "acme".into(),
+                            billing_plan: "none".into(),
+                            billing_status: "none".into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        billing: Some(OrganizationBilling {
+                            billing_plan: "none".into(),
+                            billing_status: "none".into(),
+                            effective_plan: String::new(),
+                            rate_card: "regular".into(),
+                            has_active_stripe_subscription: active_stripe,
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                );
+            }
+            if path.ends_with("/SetOrganizationBillingPlan") {
+                if *fail_precondition.lock().unwrap() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        serde_json::to_vec(&json!({
+                            "code": "failed_precondition",
+                            "message": "organization has an active Stripe subscription"
+                        }))
+                        .unwrap(),
+                    )
+                        .into_response();
+                }
+                let bytes = axum::body::to_bytes(request.into_body(), 1024 * 64)
+                    .await
+                    .unwrap();
+                let req = SetOrganizationBillingPlanRequest::decode_from_slice(&bytes).unwrap();
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((req.organization_id.clone(), req.plan.clone()));
+                return proto(
+                    SetOrganizationBillingPlanResponse {
+                        organization_id: req.organization_id,
+                        plan: req.plan,
+                        previous_plan: "none".into(),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                );
+            }
+            (StatusCode::NOT_FOUND, "unexpected").into_response()
+        }
+    }));
+    let services = serve(router).await;
+    let dashboard = serve(crate::app(config(&services.origin))).await;
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+        .build()
+        .unwrap();
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ORIGIN, ORIGIN.parse().unwrap());
+    headers.insert(
+        header::COOKIE,
+        format!("codewire.session_token=synthetic-session; codewire_ssr_csrf={CSRF}")
+            .parse()
+            .unwrap(),
+    );
+
+    // 1. GET renders the billing plan form with all four options enabled.
+    let get_resp = client
+        .get(format!("{}/admin/organizations/org-1/", dashboard.origin))
+        .headers(headers.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let body = get_resp.text().await.unwrap();
+    assert!(body.contains(r#"action="/admin/organizations/_actions/billing-plan/set""#));
+    assert!(body.contains(r#"<option value="payg" selected>Pay as you go</option>"#));
+    assert!(body.contains(r#"<option value="pro">Pro</option>"#));
+    assert!(body.contains(r#"<option value="max">Max</option>"#));
+    assert!(body.contains(r#"<option value="ultra">Ultra</option>"#));
+    assert!(!body.contains("data-active-stripe-subscription-note"));
+
+    // 2. Valid POST calls SetOrganizationBillingPlan and redirects with success flash.
+    let post_resp = client
+        .post(format!(
+            "{}/admin/organizations/_actions/billing-plan/set",
+            dashboard.origin
+        ))
+        .headers(headers.clone())
+        .form(&[
+            ("_csrf", CSRF),
+            ("organization_id", "org-1"),
+            ("plan", "pro"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        post_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/admin/organizations/org-1/?message=billing-plan-saved"
+    );
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![("org-1".to_owned(), "pro".to_owned())]
+    );
+
+    // 3. Invalid plan POST is rejected locally without calling the RPC.
+    let invalid_resp = client
+        .post(format!(
+            "{}/admin/organizations/_actions/billing-plan/set",
+            dashboard.origin
+        ))
+        .headers(headers.clone())
+        .form(&[
+            ("_csrf", CSRF),
+            ("organization_id", "org-1"),
+            ("plan", "enterprise"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        invalid_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/admin/organizations/org-1/?error=invalid-billing-plan"
+    );
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // 4. FailedPrecondition from RPC redirects with active-stripe-subscription error.
+    *fail_precondition.lock().unwrap() = true;
+    let blocked_resp = client
+        .post(format!(
+            "{}/admin/organizations/_actions/billing-plan/set",
+            dashboard.origin
+        ))
+        .headers(headers.clone())
+        .form(&[
+            ("_csrf", CSRF),
+            ("organization_id", "org-1"),
+            ("plan", "max"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        blocked_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/admin/organizations/org-1/?error=active-stripe-subscription"
+    );
+
+    // 5. GET with active Stripe subscription shows warning note and disables controls.
+    *has_active_stripe.lock().unwrap() = true;
+    let active_stripe_resp = client
+        .get(format!("{}/admin/organizations/org-1/", dashboard.origin))
+        .headers(headers)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(active_stripe_resp.status(), StatusCode::OK);
+    let active_body = active_stripe_resp.text().await.unwrap();
+    assert!(active_body.contains("data-active-stripe-subscription-note"));
+    assert!(active_body.contains(r#"<select class="cw-select" name="plan" disabled>"#));
+    assert!(
+        active_body
+            .contains(r#"<button class="cw-button" type="submit" disabled>Save plan</button>"#)
+    );
+}

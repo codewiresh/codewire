@@ -410,7 +410,7 @@ class OrganizationSubscription(_message.Message):
     def __init__(self, kind: _Optional[str] = ..., plan: _Optional[str] = ..., status: _Optional[str] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class OrganizationBilling(_message.Message):
-    __slots__ = ("billing_plan", "billing_status", "billing_exempt", "effective_plan", "subscriptions", "rate_card", "credit_balance_nano_eur", "recent_credit", "auto_top_up_enabled", "auto_top_up_cents")
+    __slots__ = ("billing_plan", "billing_status", "billing_exempt", "effective_plan", "subscriptions", "rate_card", "credit_balance_nano_eur", "recent_credit", "auto_top_up_enabled", "auto_top_up_cents", "has_active_stripe_subscription")
     BILLING_PLAN_FIELD_NUMBER: _ClassVar[int]
     BILLING_STATUS_FIELD_NUMBER: _ClassVar[int]
     BILLING_EXEMPT_FIELD_NUMBER: _ClassVar[int]
@@ -421,6 +421,7 @@ class OrganizationBilling(_message.Message):
     RECENT_CREDIT_FIELD_NUMBER: _ClassVar[int]
     AUTO_TOP_UP_ENABLED_FIELD_NUMBER: _ClassVar[int]
     AUTO_TOP_UP_CENTS_FIELD_NUMBER: _ClassVar[int]
+    HAS_ACTIVE_STRIPE_SUBSCRIPTION_FIELD_NUMBER: _ClassVar[int]
     billing_plan: str
     billing_status: str
     billing_exempt: bool
@@ -431,7 +432,8 @@ class OrganizationBilling(_message.Message):
     recent_credit: _containers.RepeatedCompositeFieldContainer[CreditLedgerEntry]
     auto_top_up_enabled: bool
     auto_top_up_cents: int
-    def __init__(self, billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., billing_exempt: bool = ..., effective_plan: _Optional[str] = ..., subscriptions: _Optional[_Iterable[_Union[OrganizationSubscription, _Mapping]]] = ..., rate_card: _Optional[str] = ..., credit_balance_nano_eur: _Optional[int] = ..., recent_credit: _Optional[_Iterable[_Union[CreditLedgerEntry, _Mapping]]] = ..., auto_top_up_enabled: bool = ..., auto_top_up_cents: _Optional[int] = ...) -> None: ...
+    has_active_stripe_subscription: bool
+    def __init__(self, billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., billing_exempt: bool = ..., effective_plan: _Optional[str] = ..., subscriptions: _Optional[_Iterable[_Union[OrganizationSubscription, _Mapping]]] = ..., rate_card: _Optional[str] = ..., credit_balance_nano_eur: _Optional[int] = ..., recent_credit: _Optional[_Iterable[_Union[CreditLedgerEntry, _Mapping]]] = ..., auto_top_up_enabled: bool = ..., auto_top_up_cents: _Optional[int] = ..., has_active_stripe_subscription: bool = ...) -> None: ...
 
 class CreditLedgerEntry(_message.Message):
     __slots__ = ("kind", "amount_nano_eur", "created_at", "reason", "actor_user_id")
@@ -530,6 +532,24 @@ class SetOrganizationRateCardResponse(_message.Message):
     rate_card: str
     previous_rate_card: str
     def __init__(self, organization_id: _Optional[str] = ..., rate_card: _Optional[str] = ..., previous_rate_card: _Optional[str] = ...) -> None: ...
+
+class SetOrganizationBillingPlanRequest(_message.Message):
+    __slots__ = ("organization_id", "plan")
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    PLAN_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    plan: str
+    def __init__(self, organization_id: _Optional[str] = ..., plan: _Optional[str] = ...) -> None: ...
+
+class SetOrganizationBillingPlanResponse(_message.Message):
+    __slots__ = ("organization_id", "plan", "previous_plan")
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    PLAN_FIELD_NUMBER: _ClassVar[int]
+    PREVIOUS_PLAN_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    plan: str
+    previous_plan: str
+    def __init__(self, organization_id: _Optional[str] = ..., plan: _Optional[str] = ..., previous_plan: _Optional[str] = ...) -> None: ...
 
 class GetClusterCapacityRequest(_message.Message):
     __slots__ = ()

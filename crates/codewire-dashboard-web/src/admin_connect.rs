@@ -13,12 +13,12 @@ use codewire_admin_proto::codewire::admin::v1::{
     RunSubscriptionMigrationRequest, SetDefaultEnvironmentQuotaRequest,
     SetOrganizationAgentChatRequest, SetOrganizationArtifactsRequest,
     SetOrganizationAssistantChannelsRequest, SetOrganizationAutomationsRequest,
-    SetOrganizationConfidentialEnvironmentsRequest, SetOrganizationDedicatedCpuRequest,
-    SetOrganizationEnvironmentQuotaRequest, SetOrganizationGvisorEnvironmentsRequest,
-    SetOrganizationMeshInboxRequest, SetOrganizationOtelExportRequest,
-    SetOrganizationRateCardRequest, SetOrganizationRexHubRequest, SetPlanArchivedRequest,
-    SetPriceArchivedRequest, SuspendAccountRequest, UnsuspendAccountRequest, UpdatePlanRequest,
-    UpdatePriceRequest, UpdateSettingRequest,
+    SetOrganizationBillingPlanRequest, SetOrganizationConfidentialEnvironmentsRequest,
+    SetOrganizationDedicatedCpuRequest, SetOrganizationEnvironmentQuotaRequest,
+    SetOrganizationGvisorEnvironmentsRequest, SetOrganizationMeshInboxRequest,
+    SetOrganizationOtelExportRequest, SetOrganizationRateCardRequest, SetOrganizationRexHubRequest,
+    SetPlanArchivedRequest, SetPriceArchivedRequest, SuspendAccountRequest,
+    UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest, UpdateSettingRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -406,6 +406,41 @@ pub(crate) const RATE_CARDS: [(&str, &str); 3] = [
     ("unlimited", "Unlimited"),
 ];
 
+/// One billing plan an administrator can manually assign.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BillingPlanOption {
+    pub(crate) value: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) selected: bool,
+}
+
+/// The manually assignable billing plans, in the order the page offers them.
+pub(crate) const BILLING_PLANS: [(&str, &str); 4] = [
+    ("payg", "Pay as you go"),
+    ("pro", "Pro"),
+    ("max", "Max"),
+    ("ultra", "Ultra"),
+];
+
+pub(crate) fn billing_plan_options(
+    effective_plan: &str,
+    billing_plan: &str,
+) -> Vec<BillingPlanOption> {
+    let current = [effective_plan, billing_plan]
+        .into_iter()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .find(|value| BILLING_PLANS.iter().any(|(key, _)| key == value))
+        .unwrap_or_else(|| "payg".to_owned());
+    BILLING_PLANS
+        .iter()
+        .map(|(value, label)| BillingPlanOption {
+            value,
+            label,
+            selected: *value == current,
+        })
+        .collect()
+}
+
 /// One credit ledger entry as the page shows it.
 #[derive(Debug)]
 pub(crate) struct AdminCreditRow {
@@ -426,7 +461,9 @@ pub(crate) struct AdminOrganizationView {
     pub(crate) billing_status: String,
     pub(crate) billing_exempt: bool,
     pub(crate) has_payment_method: bool,
+    pub(crate) has_active_stripe_subscription: bool,
     pub(crate) effective_plan: String,
+    pub(crate) billing_plans: Vec<BillingPlanOption>,
     pub(crate) subscriptions: Vec<AdminSubscriptionRow>,
     /// Agent chat tabs enabled in the Sandbox view (on by default; can be
     /// disabled per organization by a global admin).
@@ -1144,15 +1181,17 @@ pub(crate) async fn organization(
                 joined: timestamp_text(member.joined_at.into_option().map(|value| value.seconds)),
             })
             .collect(),
-        billing_plan: billing.billing_plan,
+        billing_plan: billing.billing_plan.clone(),
         billing_status: billing.billing_status,
         billing_exempt: billing.billing_exempt,
         has_payment_method: organization.has_payment_method,
+        has_active_stripe_subscription: billing.has_active_stripe_subscription,
         effective_plan: if billing.effective_plan.is_empty() {
             "None".to_owned()
         } else {
-            billing.effective_plan
+            billing.effective_plan.clone()
         },
+        billing_plans: billing_plan_options(&billing.effective_plan, &billing.billing_plan),
         rate_card: RATE_CARDS
             .iter()
             .find(|(value, _)| *value == billing.rate_card)
@@ -1236,6 +1275,22 @@ pub(crate) async fn set_organization_rate_card(
         .set_organization_rate_card(SetOrganizationRateCardRequest {
             organization_id: organization_id.to_owned(),
             rate_card: rate_card.to_owned(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn set_organization_billing_plan(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization_id: &str,
+    plan: &str,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .set_organization_billing_plan(SetOrganizationBillingPlanRequest {
+            organization_id: organization_id.to_owned(),
+            plan: plan.to_owned(),
             ..Default::default()
         })
         .await?;

@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest, MigrateEnvironmentResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse, SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
+from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest, MigrateEnvironmentResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse, SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -78,6 +78,9 @@ class AdminService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def set_organization_rate_card(self, request: SetOrganizationRateCardRequest, ctx: RequestContext[SetOrganizationRateCardRequest, SetOrganizationRateCardResponse]) -> SetOrganizationRateCardResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def set_organization_billing_plan(self, request: SetOrganizationBillingPlanRequest, ctx: RequestContext[SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse]) -> SetOrganizationBillingPlanResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def get_cluster_capacity(self, request: GetClusterCapacityRequest, ctx: RequestContext[GetClusterCapacityRequest, GetClusterCapacityResponse]) -> GetClusterCapacityResponse:
@@ -318,6 +321,16 @@ class AdminServiceASGIApplication(ConnectASGIApplication[AdminService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.set_organization_rate_card,
+                ),
+                "/codewire.admin.v1.AdminService/SetOrganizationBillingPlan": Endpoint.unary(
+                    method=MethodInfo(
+                        name="SetOrganizationBillingPlan",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=SetOrganizationBillingPlanRequest,
+                        output=SetOrganizationBillingPlanResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.set_organization_billing_plan,
                 ),
                 "/codewire.admin.v1.AdminService/GetClusterCapacity": Endpoint.unary(
                     method=MethodInfo(
@@ -929,6 +942,26 @@ class AdminServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def set_organization_billing_plan(
+        self,
+        request: SetOrganizationBillingPlanRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetOrganizationBillingPlanResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetOrganizationBillingPlan",
+                service_name="codewire.admin.v1.AdminService",
+                input=SetOrganizationBillingPlanRequest,
+                output=SetOrganizationBillingPlanResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def get_cluster_capacity(
         self,
         request: GetClusterCapacityRequest,
@@ -1481,6 +1514,9 @@ class AdminServiceSync(Protocol):
     def set_organization_rate_card(self, request: SetOrganizationRateCardRequest, ctx: RequestContext[SetOrganizationRateCardRequest, SetOrganizationRateCardResponse]) -> SetOrganizationRateCardResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def set_organization_billing_plan(self, request: SetOrganizationBillingPlanRequest, ctx: RequestContext[SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse]) -> SetOrganizationBillingPlanResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def get_cluster_capacity(self, request: GetClusterCapacityRequest, ctx: RequestContext[GetClusterCapacityRequest, GetClusterCapacityResponse]) -> GetClusterCapacityResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -1717,6 +1753,16 @@ class AdminServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.set_organization_rate_card,
+                ),
+                "/codewire.admin.v1.AdminService/SetOrganizationBillingPlan": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="SetOrganizationBillingPlan",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=SetOrganizationBillingPlanRequest,
+                        output=SetOrganizationBillingPlanResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.set_organization_billing_plan,
                 ),
                 "/codewire.admin.v1.AdminService/GetClusterCapacity": EndpointSync.unary(
                     method=MethodInfo(
@@ -2308,6 +2354,25 @@ class AdminServiceClientSync(ConnectClientSync):
                 service_name="codewire.admin.v1.AdminService",
                 input=SetOrganizationRateCardRequest,
                 output=SetOrganizationRateCardResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def set_organization_billing_plan(
+        self,
+        request: SetOrganizationBillingPlanRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetOrganizationBillingPlanResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetOrganizationBillingPlan",
+                service_name="codewire.admin.v1.AdminService",
+                input=SetOrganizationBillingPlanRequest,
+                output=SetOrganizationBillingPlanResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

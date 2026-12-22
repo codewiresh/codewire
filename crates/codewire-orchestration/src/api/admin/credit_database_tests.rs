@@ -5,7 +5,8 @@ use anyhow::{Result, ensure};
 use sqlx::PgPool;
 
 use super::credit::{
-    adjust_organization_credit_core, organization_credit, set_organization_rate_card_core,
+    adjust_organization_credit_core, organization_credit, set_organization_billing_plan_core,
+    set_organization_rate_card_core,
 };
 use super::*;
 
@@ -530,6 +531,221 @@ async fn db_admin_credit_grant_activates_payg_and_admin_orgs_list_returns_card_a
             .expect("listed org");
         ensure!(listed_after.has_payment_method);
         ensure!(listed_after.credit_balance_nano_eur == 25 * EURO);
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_billing_plan_override_activates_without_card_clears_pending_plan_and_is_audited()
+-> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        db.user(ADMIN).await?;
+        db.organization(ORGANIZATION).await?;
+        let pool = &db.pool;
+
+        sqlx::query(
+            "UPDATE organizations SET billing_plan = 'none', billing_status = 'none', \
+             pending_plan = 'pro', has_payment_method = false WHERE id = $1",
+        )
+        .bind(ORGANIZATION)
+        .execute(pool)
+        .await?;
+
+        let change = set_organization_billing_plan_core(pool, ADMIN, ORGANIZATION, "payg")
+            .await
+            .map_err(app_error)?;
+        ensure!(change.previous == "none" && change.plan == "payg");
+
+        let org_row: (String, String, Option<String>) = sqlx::query_as(
+            "SELECT billing_plan, billing_status, pending_plan FROM organizations WHERE id = $1",
+        )
+        .bind(ORGANIZATION)
+        .fetch_one(pool)
+        .await?;
+        ensure!(org_row == ("payg".to_owned(), "active".to_owned(), None));
+
+        let sub_row: (
+            String,
+            String,
+            Option<String>,
+            bool,
+            Option<time::PrimitiveDateTime>,
+        ) = sqlx::query_as(
+            "SELECT plan, status, stripe_subscription_id, cancel_at_period_end, \
+                 current_period_end FROM org_subscriptions WHERE org_id = $1",
+        )
+        .bind(ORGANIZATION)
+        .fetch_one(pool)
+        .await?;
+        ensure!(sub_row == ("payg".to_owned(), "active".to_owned(), None, false, None));
+
+        let overview = get_organization_overview_core(pool, ORGANIZATION)
+            .await
+            .map_err(app_error)?;
+        ensure!(overview.billing.billing_plan == "payg");
+        ensure!(overview.billing.billing_status == "active");
+        ensure!(overview.billing.effective_plan == "payg");
+        ensure!(!overview.billing.has_active_stripe_subscription);
+
+        // Repeating the same active non-Stripe plan is a no-op and writes no second audit entry.
+        set_organization_billing_plan_core(pool, ADMIN, ORGANIZATION, "payg")
+            .await
+            .map_err(app_error)?;
+        ensure!(
+            audit_entries(pool, "admin.organization.billing_plan")
+                .await?
+                .len()
+                == 1
+        );
+
+        // Switching through pro, max, ultra updates both tables and audits each change.
+        for (expected_prev, next_plan) in [("payg", "pro"), ("pro", "max"), ("max", "ultra")] {
+            let switched = set_organization_billing_plan_core(pool, ADMIN, ORGANIZATION, next_plan)
+                .await
+                .map_err(app_error)?;
+            ensure!(switched.previous == expected_prev && switched.plan == next_plan);
+            let overview = get_organization_overview_core(pool, ORGANIZATION)
+                .await
+                .map_err(app_error)?;
+            ensure!(overview.billing.effective_plan == next_plan);
+            ensure!(overview.billing.billing_plan == next_plan);
+            ensure!(overview.billing.billing_status == "active");
+        }
+
+        let entries = audit_entries(pool, "admin.organization.billing_plan").await?;
+        ensure!(entries.len() == 4, "{entries:?}");
+        ensure!(entries[0]["organization_id"] == ORGANIZATION);
+        ensure!(entries[0]["previous_plan"] == "none");
+        ensure!(entries[0]["plan"] == "payg");
+        ensure!(entries[3]["previous_plan"] == "max");
+        ensure!(entries[3]["plan"] == "ultra");
+
+        // Invalid plans and unknown organizations are rejected without changing state.
+        let invalid = set_organization_billing_plan_core(pool, ADMIN, ORGANIZATION, "gold").await;
+        ensure!(
+            matches!(invalid, Err(AppError::Validation { .. })),
+            "{invalid:?}"
+        );
+        let missing = set_organization_billing_plan_core(pool, ADMIN, "missing", "payg").await;
+        ensure!(matches!(missing, Err(AppError::NotFound(_))), "{missing:?}");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_billing_plan_override_refuses_active_stripe_subscription_and_allows_canceled_one()
+-> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        db.user(ADMIN).await?;
+        db.organization(ORGANIZATION).await?;
+        let pool = &db.pool;
+
+        for live_status in ["active", "trialing", "past_due"] {
+            sqlx::query(
+                r#"INSERT INTO org_subscriptions (
+                       org_id, plan, status, stripe_subscription_id, cancel_at_period_end,
+                       current_period_end, updated_at
+                   )
+                   VALUES ($1, 'pro', $2, 'sub_live_test_123', false, NOW() + interval '10 days', NOW())
+                   ON CONFLICT (org_id) DO UPDATE SET
+                       plan = 'pro',
+                       status = EXCLUDED.status,
+                       stripe_subscription_id = 'sub_live_test_123',
+                       cancel_at_period_end = false,
+                       current_period_end = NOW() + interval '10 days',
+                       updated_at = NOW()"#,
+            )
+            .bind(ORGANIZATION)
+            .bind(live_status)
+            .execute(pool)
+            .await?;
+
+            let overview = get_organization_overview_core(pool, ORGANIZATION)
+                .await
+                .map_err(app_error)?;
+            ensure!(
+                overview.billing.has_active_stripe_subscription,
+                "expected active Stripe subscription flag for status {live_status}"
+            );
+
+            let refused =
+                set_organization_billing_plan_core(pool, ADMIN, ORGANIZATION, "max").await;
+            match refused {
+                Err(AppError::Precondition(msg)) => {
+                    ensure!(
+                        msg.contains("organization has an active Stripe subscription"),
+                        "unexpected precondition message: {msg}"
+                    );
+                }
+                other => anyhow::bail!("expected Precondition for {live_status}, got {other:?}"),
+            }
+        }
+        ensure!(
+            audit_entries(pool, "admin.organization.billing_plan")
+                .await?
+                .is_empty()
+        );
+
+        // A canceled or incomplete_expired Stripe subscription may be overridden cleanly.
+        for terminal_status in ["canceled", "incomplete_expired"] {
+            sqlx::query(
+                r#"UPDATE org_subscriptions
+                   SET plan = 'pro',
+                       status = $2,
+                       stripe_subscription_id = 'sub_ended_test_456',
+                       cancel_at_period_end = true,
+                       current_period_end = NOW() + interval '5 days',
+                       updated_at = NOW()
+                   WHERE org_id = $1"#,
+            )
+            .bind(ORGANIZATION)
+            .bind(terminal_status)
+            .execute(pool)
+            .await?;
+
+            let overview = get_organization_overview_core(pool, ORGANIZATION)
+                .await
+                .map_err(app_error)?;
+            ensure!(
+                !overview.billing.has_active_stripe_subscription,
+                "terminal status {terminal_status} should not block manual override"
+            );
+
+            let target = if terminal_status == "canceled" {
+                "max"
+            } else {
+                "payg"
+            };
+            let change = set_organization_billing_plan_core(pool, ADMIN, ORGANIZATION, target)
+                .await
+                .map_err(app_error)?;
+            ensure!(change.plan == target);
+
+            let sub_row: (String, String, Option<String>, bool, Option<time::PrimitiveDateTime>) =
+                sqlx::query_as(
+                    "SELECT plan, status, stripe_subscription_id, cancel_at_period_end, \
+                     current_period_end FROM org_subscriptions WHERE org_id = $1",
+                )
+                .bind(ORGANIZATION)
+                .fetch_one(pool)
+                .await?;
+            ensure!(sub_row == (target.to_owned(), "active".to_owned(), None, false, None));
+        }
+
+        ensure!(
+            audit_entries(pool, "admin.organization.billing_plan")
+                .await?
+                .len()
+                == 2
+        );
         Ok(())
     }
     .await;

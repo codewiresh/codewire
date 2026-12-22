@@ -43,7 +43,8 @@ use codewire_admin_proto::codewire::admin::v1::{
     SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest,
     SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest,
     SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest,
-    SetOrganizationAutomationsResponse, SetOrganizationDedicatedCpuRequest,
+    SetOrganizationAutomationsResponse, SetOrganizationBillingPlanRequest,
+    SetOrganizationBillingPlanResponse, SetOrganizationDedicatedCpuRequest,
     SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest,
     SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest,
     SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest,
@@ -407,6 +408,34 @@ impl AdminService for AdminConnectService {
             organization_id: organization_id.to_owned(),
             rate_card: change.rate_card,
             previous_rate_card: change.previous,
+            ..Default::default()
+        })
+    }
+
+    async fn set_organization_billing_plan(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, SetOrganizationBillingPlanRequest>,
+    ) -> ServiceResult<SetOrganizationBillingPlanResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        if let Err(error) = actor.require_global_admin() {
+            return Err(rpc_app_error(&error, &ctx));
+        }
+        let request = request.view();
+        let organization_id = required_organization_id(request.organization_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let change = admin::credit::set_organization_billing_plan_core(
+            &self.state.pool,
+            &actor.user_id,
+            organization_id,
+            request.plan.trim(),
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(SetOrganizationBillingPlanResponse {
+            organization_id: organization_id.to_owned(),
+            plan: change.plan,
+            previous_plan: change.previous,
             ..Default::default()
         })
     }
@@ -1247,6 +1276,7 @@ fn proto_organization_overview(
             credit_balance_nano_eur: value.credit.balance_nano_eur,
             auto_top_up_enabled: value.credit.auto_top_up_enabled,
             auto_top_up_cents: value.credit.auto_top_up_cents,
+            has_active_stripe_subscription: value.billing.has_active_stripe_subscription,
             recent_credit: value
                 .credit
                 .recent
@@ -1533,6 +1563,7 @@ mod tests {
                     billing_exempt: false,
                     effective_plan: "none".into(),
                     subscriptions: Vec::new(),
+                    has_active_stripe_subscription: false,
                 },
                 credit: admin::credit::AdminOrganizationCredit {
                     rate_card: "regular".into(),

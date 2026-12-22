@@ -1156,7 +1156,9 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
         billing_status: "active".into(),
         billing_exempt: true,
         has_payment_method: false,
+        has_active_stripe_subscription: false,
         effective_plan: "unlimited".into(),
+        billing_plans: crate::admin_connect::billing_plan_options("unlimited", "<plan>"),
         subscriptions: vec![AdminSubscriptionRow {
             kind: "environment".into(),
             plan: "unlimited".into(),
@@ -1473,6 +1475,7 @@ fn admin_organization_shows_active_billing_plan_and_plan_derived_quota_note() {
         effective_plan: "max".into(),
         billing_plan: "max".into(),
         billing_status: "active".into(),
+        billing_plans: crate::admin_connect::billing_plan_options("max", "max"),
         rate_card: "Regular".into(),
         has_explicit_quota: false,
         quota_source: crate::admin_connect::quota_source_label("regular", false, "max"),
@@ -1496,6 +1499,31 @@ fn admin_organization_shows_active_billing_plan_and_plan_derived_quota_note() {
     .unwrap();
     assert!(max_html.contains("data-admin-org-plan"));
     assert!(max_html.contains("Plan: <strong>Max ($100/month)</strong>"));
+    assert!(max_html.contains(r#"action="/admin/organizations/_actions/billing-plan/set""#));
+    assert!(max_html.contains(r#"<option value="max" selected>Max</option>"#));
+    assert!(!max_html.contains("data-active-stripe-subscription-note"));
+
+    let stripe_org = AdminOrganizationView {
+        has_active_stripe_subscription: true,
+        ..max_org
+    };
+    let stripe_html = AdminOrganizationTemplate {
+        view: &view,
+        organization: &stripe_org,
+        csrf_token: "csrf-safe",
+        credit_key: "credit-key-1",
+        credit_confirmation: None,
+        message: "",
+        error: "",
+    }
+    .render()
+    .unwrap();
+    assert!(stripe_html.contains("data-active-stripe-subscription-note"));
+    assert!(stripe_html.contains(r#"<select class="cw-select" name="plan" disabled>"#));
+    assert!(
+        stripe_html
+            .contains(r#"<button class="cw-button" type="submit" disabled>Save plan</button>"#)
+    );
     assert!(
         max_html.contains(
             r#"<span class="cw-status cw-status--quiet" data-tone="success">Active</span>"#

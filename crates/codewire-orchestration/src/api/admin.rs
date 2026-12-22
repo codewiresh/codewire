@@ -1604,6 +1604,7 @@ pub struct AdminOrganizationBilling {
     pub billing_exempt: bool,
     pub effective_plan: String,
     pub subscriptions: Vec<AdminOrganizationSubscription>,
+    pub has_active_stripe_subscription: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1759,6 +1760,19 @@ pub(crate) async fn get_organization_overview_core(
         )
         .collect();
 
+    let has_active_stripe_subscription: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM org_subscriptions
+               WHERE org_id = $1
+                 AND COALESCE(stripe_subscription_id, '') <> ''
+                 AND status NOT IN ('canceled', 'incomplete_expired')
+           )"#,
+    )
+    .bind(organization_id)
+    .fetch_one(pool)
+    .await
+    .map_err(failure("read organization stripe subscription state"))?;
+
     let usage = count_active_environments(pool, organization_id)
         .await
         .map_err(failure("count active environments"))?;
@@ -1816,6 +1830,7 @@ pub(crate) async fn get_organization_overview_core(
             billing_exempt,
             effective_plan: resolve_effective_plan(pool, organization_id).await,
             subscriptions,
+            has_active_stripe_subscription,
         },
         credit: credit::organization_credit(pool, organization_id).await?,
         quota: get_organization_environment_quota_core(pool, organization_id).await?,

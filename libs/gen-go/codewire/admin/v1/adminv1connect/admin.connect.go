@@ -77,6 +77,9 @@ const (
 	// AdminServiceSetOrganizationRateCardProcedure is the fully-qualified name of the AdminService's
 	// SetOrganizationRateCard RPC.
 	AdminServiceSetOrganizationRateCardProcedure = "/codewire.admin.v1.AdminService/SetOrganizationRateCard"
+	// AdminServiceSetOrganizationBillingPlanProcedure is the fully-qualified name of the AdminService's
+	// SetOrganizationBillingPlan RPC.
+	AdminServiceSetOrganizationBillingPlanProcedure = "/codewire.admin.v1.AdminService/SetOrganizationBillingPlan"
 	// AdminServiceGetClusterCapacityProcedure is the fully-qualified name of the AdminService's
 	// GetClusterCapacity RPC.
 	AdminServiceGetClusterCapacityProcedure = "/codewire.admin.v1.AdminService/GetClusterCapacity"
@@ -206,6 +209,11 @@ type AdminServiceClient interface {
 	// discounted or unlimited. A change writes an audit entry; assigning the
 	// card it already has changes nothing.
 	SetOrganizationRateCard(context.Context, *connect.Request[v1.SetOrganizationRateCardRequest]) (*connect.Response[v1.SetOrganizationRateCardResponse], error)
+	// SetOrganizationBillingPlan manually assigns one organization's billing
+	// plan (payg, pro, max, or ultra) with active status and no card required,
+	// and writes an audit entry. Refuses with failed_precondition when an active
+	// Stripe recurring subscription is attached.
+	SetOrganizationBillingPlan(context.Context, *connect.Request[v1.SetOrganizationBillingPlanRequest]) (*connect.Response[v1.SetOrganizationBillingPlanResponse], error)
 	// GetClusterCapacity returns, per runtime node, what is reserved and used and
 	// how many more sandboxes of each shape fit. A number this deployment can't
 	// read now is absent, never zero: reservations and usage come from an optional
@@ -438,6 +446,12 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationRateCard")),
 			connect.WithClientOptions(opts...),
 		),
+		setOrganizationBillingPlan: connect.NewClient[v1.SetOrganizationBillingPlanRequest, v1.SetOrganizationBillingPlanResponse](
+			httpClient,
+			baseURL+AdminServiceSetOrganizationBillingPlanProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationBillingPlan")),
+			connect.WithClientOptions(opts...),
+		),
 		getClusterCapacity: connect.NewClient[v1.GetClusterCapacityRequest, v1.GetClusterCapacityResponse](
 			httpClient,
 			baseURL+AdminServiceGetClusterCapacityProcedure,
@@ -611,6 +625,7 @@ type adminServiceClient struct {
 	getDefaultEnvironmentQuota        *connect.Client[v1.GetDefaultEnvironmentQuotaRequest, v1.GetDefaultEnvironmentQuotaResponse]
 	setDefaultEnvironmentQuota        *connect.Client[v1.SetDefaultEnvironmentQuotaRequest, v1.SetDefaultEnvironmentQuotaResponse]
 	setOrganizationRateCard           *connect.Client[v1.SetOrganizationRateCardRequest, v1.SetOrganizationRateCardResponse]
+	setOrganizationBillingPlan        *connect.Client[v1.SetOrganizationBillingPlanRequest, v1.SetOrganizationBillingPlanResponse]
 	getClusterCapacity                *connect.Client[v1.GetClusterCapacityRequest, v1.GetClusterCapacityResponse]
 	setOrganizationDedicatedCpu       *connect.Client[v1.SetOrganizationDedicatedCpuRequest, v1.SetOrganizationDedicatedCpuResponse]
 	setOrganizationAgentChat          *connect.Client[v1.SetOrganizationAgentChatRequest, v1.SetOrganizationAgentChatResponse]
@@ -715,6 +730,11 @@ func (c *adminServiceClient) SetDefaultEnvironmentQuota(ctx context.Context, req
 // SetOrganizationRateCard calls codewire.admin.v1.AdminService.SetOrganizationRateCard.
 func (c *adminServiceClient) SetOrganizationRateCard(ctx context.Context, req *connect.Request[v1.SetOrganizationRateCardRequest]) (*connect.Response[v1.SetOrganizationRateCardResponse], error) {
 	return c.setOrganizationRateCard.CallUnary(ctx, req)
+}
+
+// SetOrganizationBillingPlan calls codewire.admin.v1.AdminService.SetOrganizationBillingPlan.
+func (c *adminServiceClient) SetOrganizationBillingPlan(ctx context.Context, req *connect.Request[v1.SetOrganizationBillingPlanRequest]) (*connect.Response[v1.SetOrganizationBillingPlanResponse], error) {
+	return c.setOrganizationBillingPlan.CallUnary(ctx, req)
 }
 
 // GetClusterCapacity calls codewire.admin.v1.AdminService.GetClusterCapacity.
@@ -902,6 +922,11 @@ type AdminServiceHandler interface {
 	// discounted or unlimited. A change writes an audit entry; assigning the
 	// card it already has changes nothing.
 	SetOrganizationRateCard(context.Context, *connect.Request[v1.SetOrganizationRateCardRequest]) (*connect.Response[v1.SetOrganizationRateCardResponse], error)
+	// SetOrganizationBillingPlan manually assigns one organization's billing
+	// plan (payg, pro, max, or ultra) with active status and no card required,
+	// and writes an audit entry. Refuses with failed_precondition when an active
+	// Stripe recurring subscription is attached.
+	SetOrganizationBillingPlan(context.Context, *connect.Request[v1.SetOrganizationBillingPlanRequest]) (*connect.Response[v1.SetOrganizationBillingPlanResponse], error)
 	// GetClusterCapacity returns, per runtime node, what is reserved and used and
 	// how many more sandboxes of each shape fit. A number this deployment can't
 	// read now is absent, never zero: reservations and usage come from an optional
@@ -1130,6 +1155,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationRateCard")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceSetOrganizationBillingPlanHandler := connect.NewUnaryHandler(
+		AdminServiceSetOrganizationBillingPlanProcedure,
+		svc.SetOrganizationBillingPlan,
+		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationBillingPlan")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServiceGetClusterCapacityHandler := connect.NewUnaryHandler(
 		AdminServiceGetClusterCapacityProcedure,
 		svc.GetClusterCapacity,
@@ -1315,6 +1346,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceSetDefaultEnvironmentQuotaHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationRateCardProcedure:
 			adminServiceSetOrganizationRateCardHandler.ServeHTTP(w, r)
+		case AdminServiceSetOrganizationBillingPlanProcedure:
+			adminServiceSetOrganizationBillingPlanHandler.ServeHTTP(w, r)
 		case AdminServiceGetClusterCapacityProcedure:
 			adminServiceGetClusterCapacityHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationDedicatedCpuProcedure:
@@ -1432,6 +1465,10 @@ func (UnimplementedAdminServiceHandler) SetDefaultEnvironmentQuota(context.Conte
 
 func (UnimplementedAdminServiceHandler) SetOrganizationRateCard(context.Context, *connect.Request[v1.SetOrganizationRateCardRequest]) (*connect.Response[v1.SetOrganizationRateCardResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationRateCard is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) SetOrganizationBillingPlan(context.Context, *connect.Request[v1.SetOrganizationBillingPlanRequest]) (*connect.Response[v1.SetOrganizationBillingPlanResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationBillingPlan is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) GetClusterCapacity(context.Context, *connect.Request[v1.GetClusterCapacityRequest]) (*connect.Response[v1.GetClusterCapacityResponse], error) {

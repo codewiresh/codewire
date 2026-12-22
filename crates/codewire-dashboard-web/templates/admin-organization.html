@@ -118,6 +118,16 @@
               <div class="cw-stat"><dt>Card on file</dt><dd>{% if organization.has_payment_method %}Yes{% else %}No{% endif %}</dd></div>
               <div class="cw-stat"><dt>Billing exempt</dt><dd>{% if organization.billing_exempt %}Yes{% else %}No{% endif %}</dd></div>
             </dl>
+            {% if organization.has_active_stripe_subscription %}
+            <p class="cw-alert cw-alert--warning" role="note" data-active-stripe-subscription-note>This organization has an active Stripe subscription. Manage or cancel it in Stripe before overriding the billing plan manually.</p>
+            {% endif %}
+            <form class="cw-catalog-form" method="post" action="/admin/organizations/_actions/billing-plan/set" aria-label="Set this organization's billing plan">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <input type="hidden" name="organization_id" value="{{ organization.id }}">
+              <label class="cw-field"><span>Billing plan</span><select class="cw-select" name="plan"{% if organization.has_active_stripe_subscription %} disabled{% endif %}>{% for plan in organization.billing_plans %}<option value="{{ plan.value }}"{% if plan.selected %} selected{% endif %}>{{ plan.label }}</option>{% endfor %}</select></label>
+              <p class="cw-muted">Manually activates the selected plan without requiring a card on file. Saving writes an audit entry.</p>
+              <div class="cw-form-action"><button class="cw-button" type="submit"{% if organization.has_active_stripe_subscription %} disabled{% endif %}>Save plan</button></div>
+            </form>
             {% if organization.subscriptions.is_empty() %}<p class="cw-muted">No active, trialing or past-due subscriptions.</p>{% else %}
             <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table"><caption class="cw-sr-only">Live subscriptions</caption><thead><tr><th scope="col">Subscription</th><th scope="col">Plan</th><th scope="col">Status</th><th scope="col">Updated</th></tr></thead><tbody>
               {% for subscription in organization.subscriptions %}<tr><th scope="row">{{ subscription.kind }}</th><td>{{ subscription.plan }}</td><td>{{ subscription.status }}</td><td>{{ subscription.updated }}</td></tr>{% endfor %}

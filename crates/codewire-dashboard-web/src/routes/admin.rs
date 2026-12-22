@@ -245,6 +245,14 @@ pub(super) struct RateCardSubmission {
 }
 
 #[derive(Debug, Deserialize)]
+pub(super) struct BillingPlanSubmission {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    organization_id: String,
+    plan: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub(super) struct QuotaClearSubmission {
     #[serde(rename = "_csrf")]
     csrf: String,
@@ -810,6 +818,46 @@ pub(super) async fn set_organization_rate_card(
     )
     .await;
     quota_response(result, &path, "rate-card-saved", &headers)
+}
+
+pub(super) async fn set_organization_billing_plan(
+    State(state): State<AppState>,
+    Query(query): Query<AdminQuery>,
+    headers: HeaderMap,
+    Form(submission): Form<BillingPlanSubmission>,
+) -> Response {
+    if !valid_organization_id(&submission.organization_id) {
+        return error_page(WebError::NotFound);
+    }
+    let path = organization_path(&submission.organization_id);
+    let cookie =
+        match admin_action_page_context_for(&state, &headers, &submission.csrf, &query.org, &path)
+            .await
+        {
+            Ok((_, cookie)) => cookie,
+            Err(response) => return response,
+        };
+    if !admin_connect::BILLING_PLANS
+        .iter()
+        .any(|(value, _)| *value == submission.plan)
+    {
+        return admin_redirect_to(&path, "", "invalid-billing-plan", &headers);
+    }
+    let result = admin_connect::set_organization_billing_plan(
+        &state,
+        cookie,
+        &submission.organization_id,
+        &submission.plan,
+    )
+    .await;
+    match result {
+        Ok(()) => admin_redirect_to(&path, "billing-plan-saved", "", &headers),
+        Err(error) if error.code == ErrorCode::Unauthenticated => login_redirect(&path, &headers),
+        Err(error) if error.code == ErrorCode::FailedPrecondition => {
+            admin_redirect_to(&path, "", "active-stripe-subscription", &headers)
+        }
+        Err(error) => admin_redirect_to(&path, "", mutation_error(&error), &headers),
+    }
 }
 
 pub(super) async fn clear_organization_quota(
@@ -1413,6 +1461,7 @@ fn quota_message(value: &str) -> &'static str {
         "features-saved" => "Organization settings saved.",
         "features-unchanged" => "No setting changed.",
         "rate-card-saved" => "Rate card saved.",
+        "billing-plan-saved" => "Billing plan saved.",
         "credit-adjusted" => "Credit adjusted.",
         _ => "",
     }
@@ -1430,6 +1479,10 @@ fn quota_error(value: &str) -> &'static str {
         "not-authorized" => "You do not have permission to change organizations.",
         "invalid" => "Each limit must be a positive number, or -1 for unlimited.",
         "invalid-rate-card" => "Choose Regular, Discounted or Unlimited.",
+        "invalid-billing-plan" => "Choose Pay as you go, Pro, Max, or Ultra.",
+        "active-stripe-subscription" => {
+            "This organization has an active Stripe subscription. Manage or cancel it in Stripe before overriding the plan manually."
+        }
         "invalid-credit" => {
             "Enter a non-zero amount in euros, with at most two decimals and at most 100,000 either way, and a reason."
         }

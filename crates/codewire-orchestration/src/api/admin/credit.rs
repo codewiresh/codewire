@@ -7,6 +7,9 @@ use codewire_server_core::{AppError, AppResult, ValidationIssue};
 /// The three rate cards, in the order the admin page offers them.
 pub const RATE_CARDS: [&str; 3] = ["regular", "discounted", "unlimited"];
 
+/// The billing plans an administrator can manually assign.
+pub const BILLING_PLANS: [&str; 4] = ["payg", "pro", "max", "ultra"];
+
 /// The most an administrator moves in one adjustment: EUR 100,000.
 pub const MAX_ADJUSTMENT_NANO_EUR: i64 = 100_000 * 1_000_000_000;
 
@@ -40,6 +43,13 @@ pub struct AdminOrganizationCredit {
 pub struct AdminRateCardChange {
     pub previous: String,
     pub rate_card: String,
+}
+
+/// The billing plan before and after a manual override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminBillingPlanChange {
+    pub previous: String,
+    pub plan: String,
 }
 
 /// The balance after an adjustment, and whether this request applied it (a
@@ -205,6 +215,145 @@ pub(crate) async fn set_organization_rate_card_core(
     Ok(AdminRateCardChange {
         previous,
         rate_card: rate_card.to_owned(),
+    })
+}
+
+/// Validates that `plan` is one of the manually assignable billing plans.
+pub(crate) fn validate_billing_plan(plan: &str) -> AppResult<()> {
+    if !BILLING_PLANS.contains(&plan) {
+        return Err(invalid("/plan", "must be payg, pro, max, or ultra"));
+    }
+    Ok(())
+}
+
+/// Manually assigns one organization's billing plan (`payg`, `pro`, `max`, or
+/// `ultra`) with `active` status and no card required, and audits the change in
+/// one transaction. Refuses with `FAILED_PRECONDITION` when an active
+/// non-canceled Stripe recurring subscription is attached so live Stripe
+/// subscriptions are never orphaned.
+pub(crate) async fn set_organization_billing_plan_core(
+    pool: &sqlx::PgPool,
+    actor_user_id: &str,
+    organization_id: &str,
+    plan: &str,
+) -> AppResult<AdminBillingPlanChange> {
+    validate_billing_plan(plan)?;
+    let mut transaction = pool
+        .begin()
+        .await
+        .map_err(failure("start billing plan change"))?;
+    let org_row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT billing_plan, billing_status, pending_plan \
+         FROM organizations WHERE id = $1 FOR UPDATE",
+    )
+    .bind(organization_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(failure("read organization"))?;
+    let Some((previous_plan, previous_status, previous_pending_plan)) = org_row else {
+        return Err(AppError::NotFound("organization not found".into()));
+    };
+
+    let plan_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM billing_plan_definitions WHERE plan_key = $1)",
+    )
+    .bind(plan)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(failure("read billing plan definition"))?;
+    if !plan_exists {
+        return Err(invalid("/plan", "unknown billing plan"));
+    }
+
+    let existing_sub: Option<(String, String, Option<String>)> = sqlx::query_as(
+        r#"SELECT plan, status, stripe_subscription_id
+           FROM org_subscriptions
+           WHERE org_id = $1
+           FOR UPDATE"#,
+    )
+    .bind(organization_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(failure("read organization subscription"))?;
+
+    if let Some((_, ref status, Some(ref stripe_sub_id))) = existing_sub
+        && !stripe_sub_id.is_empty()
+        && !matches!(status.as_str(), "canceled" | "incomplete_expired")
+    {
+        return Err(AppError::Precondition(
+            "organization has an active Stripe subscription; manage or cancel it in Stripe before overriding the plan manually"
+                .into(),
+        ));
+    }
+
+    let already_matching = previous_plan == plan
+        && previous_status == "active"
+        && previous_pending_plan.is_none()
+        && existing_sub
+            .as_ref()
+            .is_some_and(|(sub_plan, sub_status, sub_id)| {
+                sub_plan == plan
+                    && sub_status == "active"
+                    && sub_id.as_deref().is_none_or(str::is_empty)
+            });
+
+    if !already_matching {
+        sqlx::query(
+            r#"INSERT INTO org_subscriptions (
+                   org_id, plan, status, stripe_subscription_id,
+                   cancel_at_period_end, current_period_start, current_period_end, updated_at
+               )
+               VALUES ($1, $2, 'active', NULL, false, NULL, NULL, NOW())
+               ON CONFLICT (org_id) DO UPDATE SET
+                   plan = EXCLUDED.plan,
+                   status = 'active',
+                   stripe_subscription_id = NULL,
+                   cancel_at_period_end = false,
+                   current_period_start = NULL,
+                   current_period_end = NULL,
+                   updated_at = NOW()"#,
+        )
+        .bind(organization_id)
+        .bind(plan)
+        .execute(&mut *transaction)
+        .await
+        .map_err(failure("upsert organization subscription"))?;
+
+        sqlx::query(
+            r#"UPDATE organizations
+               SET billing_plan = $2,
+                   billing_status = 'active',
+                   pending_plan = NULL,
+                   updated_at = NOW()
+               WHERE id = $1"#,
+        )
+        .bind(organization_id)
+        .bind(plan)
+        .execute(&mut *transaction)
+        .await
+        .map_err(failure("update organization billing plan"))?;
+
+        audit(
+            &mut transaction,
+            "admin.organization.billing_plan",
+            actor_user_id,
+            serde_json::json!({
+                "organization_id": organization_id,
+                "previous_plan": previous_plan,
+                "previous_status": previous_status,
+                "plan": plan,
+            }),
+        )
+        .await?;
+    }
+
+    transaction
+        .commit()
+        .await
+        .map_err(failure("commit billing plan change"))?;
+    Ok(AdminBillingPlanChange {
+        previous: previous_plan,
+        plan: plan.to_owned(),
     })
 }
 
@@ -435,6 +584,22 @@ mod tests {
                     Err(AppError::Validation { .. })
                 ),
                 "{amount} {reason:?} {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn billing_plan_validation_allows_only_known_plans() {
+        for plan in ["payg", "pro", "max", "ultra"] {
+            assert!(validate_billing_plan(plan).is_ok(), "{plan}");
+        }
+        for invalid_plan in ["", "none", "free", "enterprise", "PRO", " payg "] {
+            assert!(
+                matches!(
+                    validate_billing_plan(invalid_plan),
+                    Err(AppError::Validation { .. })
+                ),
+                "{invalid_plan:?}"
             );
         }
     }
