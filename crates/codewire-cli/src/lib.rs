@@ -737,6 +737,11 @@ What to do next:
         long_about = "List an environment's published ports, or change one mapping:\n  cw ports ENV\n  cw ports ENV --publish 3000 [--host-port 3001]          (local: 127.0.0.1 on this host)\n  cw ports ENV --publish 3000 [--label web] [--access creator]   (cloud: a preview URL)\n  cw ports ENV --unpublish 3000\n\nListing never starts an environment; publishing needs a running one."
     )]
     Ports(PortsArgs),
+    #[command(
+        about = "Forward one or more environment ports to localhost",
+        long_about = "Forward TCP ports from a running local VM or cloud environment to 127.0.0.1 on this computer:\n  cw forward ENV 8788                (binds 127.0.0.1:8788 -> VM :8788)\n  cw forward ENV 8788 8799           (forwards multiple ports at once)\n  cw forward ENV 9000:8788           (explicit local:remote override)\n  cw forward 8788                    (in the selected environment)\n\nDefaults to matching local and remote ports so loopback-only servers (such as Pi Durable, Pi Roam, Vite, or Jupyter) work without Host-header mismatches. Ctrl-C closes the forward."
+    )]
+    Forward(ForwardArgs),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(
         name = "local-https",
@@ -1033,6 +1038,7 @@ where
         Command::Vscode(args) => handle_vscode_command(&globals, args).await,
         Command::T3(args) => handle_t3_command(&globals, args).await,
         Command::Desktop(args) => handle_desktop_command(&globals, args).await,
+        Command::Forward(args) => handle_forward_command(&globals, args).await,
         Command::Browser(args) => handle_browser_command(&globals, args).await,
         Command::Shell(args) => {
             let globals = globals.with_org(args.org.clone());

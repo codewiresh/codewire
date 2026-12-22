@@ -10,6 +10,7 @@ pub(crate) mod console;
 mod desktop;
 mod entry;
 pub(crate) mod exec;
+mod forward;
 mod logs_filter;
 mod navigation;
 mod picker_target;
@@ -43,6 +44,7 @@ pub(crate) use desktop::{DesktopArgs, handle_desktop_command};
 use entry::stopped_environment_sessions;
 pub(crate) use entry::{handle_environment_run_command, handle_environment_shell_command};
 pub(crate) use exec::handle_exec_command;
+pub(crate) use forward::{ForwardArgs, handle_forward_command};
 pub(crate) use navigation::AttachNavigationDecoder;
 #[cfg(test)]
 pub(super) use table::format_environment_sessions;

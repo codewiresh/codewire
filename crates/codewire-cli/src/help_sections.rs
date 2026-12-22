@@ -33,8 +33,8 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
     HelpSection::everyday(
         "Work and return",
         &[
-            "ui", "exec", "attach", "shell", "vscode", "t3", "desktop", "browser", "logs", "msg",
-            "report", "inbox", "ports",
+            "ui", "exec", "attach", "shell", "vscode", "t3", "desktop", "browser", "forward",
+            "logs", "msg", "report", "inbox", "ports",
         ],
     ),
     HelpSection::everyday(

@@ -93,7 +93,10 @@ fn completer_for(path: &[&str], argument: &Arg) -> Option<ArgValueCompleter> {
     if named("SERVER") || id == "server" {
         return Some(ArgValueCompleter::new(account_names::servers));
     }
-    if named("ENV") || matches!(id, "environment" | "in_environment") {
+    if named("ENV")
+        || matches!(id, "environment" | "in_environment")
+        || (path == ["forward"] && id == "targets")
+    {
         return Some(ArgValueCompleter::new(environments));
     }
     if id == "session" || (path == ["run"] && id == "parent") {

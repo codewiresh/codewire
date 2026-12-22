@@ -54,6 +54,7 @@ pub(crate) fn validate_placement_scope(
             | Command::Vscode(_)
             | Command::T3(_)
             | Command::Desktop(_)
+            | Command::Forward(_)
             | Command::Ls(_)
             | Command::Logs(_)
             | Command::Stop(_)
