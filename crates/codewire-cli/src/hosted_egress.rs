@@ -372,6 +372,11 @@ impl EgressHandle {
         let dns = settings.cluster_dns;
         let tun = Arc::clone(&self.tun);
         let join = tokio::spawn(async move {
+            // Pre-booted warm standbys materialize an empty egress-token
+            // directory until `HostedMessage::Tokens` arrives on tenant claim
+            // (#8109). Wait locally instead of entering exponential backoff on
+            // ENOENT so the egress stream + self-check start immediately.
+            wait_for_projected_egress_token(std::path::Path::new(EGRESS_TOKEN_PATH)).await;
             let routing_log = Mutex::new(RoundLog::default());
             run_with_local(
                 &config,
