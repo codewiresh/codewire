@@ -17,6 +17,9 @@ Written first for Slice 1 (#5935); every step is **not yet observed**.
 | `cache-forgejo-ci-split` | #5935 | not yet observed | not yet observed |
 | `cache-sandbox-cold-build` | #5935 | not yet observed | not yet observed |
 | `cache-security-boundaries` | #5935 | not yet observed | not yet observed |
+| `cache-turbo-v8` | #7879 | not yet observed | not yet observed |
+| `cache-gha-v2` | #7879 | not yet observed | not yet observed |
+| `cache-cli-helpers` | #7879 | not yet observed | not yet observed |
 | `cache-org-settings-ui` | #7880 | not yet observed | not yet observed |
 
 ## 1. `cache-oidc-rules`: configure and list organization CI OIDC rules
@@ -139,4 +142,90 @@ Written first for Slice 1 (#5935); every step is **not yet observed**.
      actionable error alert is shown without losing page context.
 - **Proof:** SSR/unit tests, design fixtures, and live observation on Dev.
 - **Gotchas:** all mutations require a valid `_csrf` token and org-admin role.
+- **Observed:** not yet observed.
+
+## 6. `cache-turbo-v8`: Turborepo Remote Cache v8 with `codewire-cache-db`
+
+- **Entry points:** `GET /v1/turbo/v8/artifacts/status`,
+  `POST /v1/turbo/v8/artifacts/events`, and
+  `HEAD`/`GET`/`PUT /v1/turbo/v8/artifacts/{hash}` with `TURBO_API` and
+  `TURBO_TEAM`.
+- **States to exercise:** `enabled` vs `readOnly` status for RW vs RO scopes,
+  artifact `PUT` with `x-artifact-tag` and `x-artifact-duration`, `HEAD`/`GET`
+  hit preserving both headers, `?teamId`/`?slug` mismatch refusal (`403`),
+  overwrite enqueuing the superseded blob in `cache_blob_deletions`, and
+  no-op `POST /v8/artifacts/events` returning `200`.
+- **Driving it:**
+  1. Exchange a RW cache token and call `GET /v1/turbo/v8/artifacts/status`;
+     confirm `{"status":"enabled"}`. Repeat with a RO token and confirm
+     `{"status":"readOnly"}`.
+  2. `PUT /v1/turbo/v8/artifacts/<hash>?teamId=<org_id>` with
+     `x-artifact-tag` and `x-artifact-duration` headers; confirm `200` and a
+     row in `codewire-cache-db` `cache_objects` pointing to an immutable
+     `orgs/<org_id>/blobs/<ulid>` key.
+  3. `HEAD` and `GET` the same hash; confirm `200`, matching bytes, and
+     preserved `x-artifact-tag` / `x-artifact-duration`.
+  4. Re-request with a mismatched `?teamId=<other_org>` and confirm `403`.
+  5. Overwrite the hash and confirm the old blob key is enqueued in
+     `cache_blob_deletions` and removed by the sweeper.
+  6. `POST /v1/turbo/v8/artifacts/events` with a sample event payload and
+     confirm `200`.
+- **Proof:** HTTP status codes, preserved headers, `cache_objects` /
+  `cache_blob_deletions` state on Dev, and a real `turbo` run hitting remote
+  cache.
+- **Gotchas:** requires `CACHE_INDEX_DATABASE_URL` connected to
+  `codewire-cache-db` on Dev.
+- **Observed:** not yet observed.
+
+## 7. `cache-gha-v2`: GitHub Actions Cache API v2 (GHA v4 / BuildKit)
+
+- **Entry points:** `ACTIONS_RESULTS_URL=<cache-origin>/v1/gha/` with
+  `ACTIONS_CACHE_SERVICE_V2=true` calling Twirp
+  `CreateCacheEntry`, `FinalizeCacheEntryUpload`, and
+  `GetCacheEntryDownloadURL`, plus signed `/v1/gha/blobs/upload/{session_id}`
+  (`comp=block`, `comp=blocklist`) and `/v1/gha/blobs/download`.
+- **States to exercise:** multi-block chunked upload backed by S3/R2 multipart,
+  finalize committing the `cache_objects` row, exact key hit, prefix
+  `restore_keys` fallback hit across `read_scopes`, RO token refusal on
+  `CreateCacheEntry`, and expired/tampered signed blob URL refusal.
+- **Driving it:**
+  1. Call `CreateCacheEntry` with a RW token; confirm `ok: true` and a
+     server-signed upload URL.
+  2. Upload two blocks with `?comp=block&blockid=...` and commit with
+     `?comp=blocklist` XML; confirm `201`.
+  3. Call `FinalizeCacheEntryUpload`; confirm `ok: true` and `entry_id`.
+  4. Call `GetCacheEntryDownloadURL` with exact key and again with a prefix
+     in `restore_keys` from a secondary scope; confirm `matched_key` and a
+     working signed download URL returning the reassembled bytes.
+  5. Verify a RO token receives `permission_denied` on `CreateCacheEntry`, and
+     a tampered signed URL signature returns `403`.
+- **Proof:** reassembled payload digest match, `restore_keys` prefix hit, and
+  GitHub Actions cache v4 or BuildKit `type=gha` run on Dev.
+- **Gotchas:** clean up test cache scopes with `cw cache purge` after the walk.
+- **Observed:** not yet observed.
+
+## 8. `cache-cli-helpers`: `cw cache status` and `cw cache env`
+
+- **Entry points:** `cw cache status [-o json]` and
+  `cw cache env [--shell sh|fish|powershell] [--protocol all|sccache|turbo|gha] [--read-only | --cache-scope <scope>]`.
+- **States to exercise:** disabled org guidance, enabled org with sampled
+  `stored_bytes` and active scopes, JSON output, workstation default RO `main`
+  + RW `user/<user_id>` exports, `--read-only` omission of write scope, and
+  opt-in `--cache-scope shared/<slug>` with refusal of protected scopes.
+- **Driving it:**
+  1. Run `cw cache status` and `cw cache status -o json` against Dev on an
+     enabled org with cached objects; confirm quota, sampled stored bytes,
+     OIDC rule count, and active scopes render accurately.
+  2. Run `cw cache env` on a workstation signed in via `cw login`; confirm
+     `CODEWIRE_CACHE_READ_SCOPES='user/<id>,main'`,
+     `CODEWIRE_CACHE_WRITE_SCOPE='user/<id>'`, `SCCACHE_WEBDAV_ENDPOINT`,
+     `TURBO_API`, `TURBO_TEAM`, `ACTIONS_RESULTS_URL`, and
+     `ACTIONS_CACHE_SERVICE_V2`.
+  3. Run `cw cache env --read-only --protocol turbo --shell fish` and confirm
+     only `main` read scope and `TURBO_*` variables are emitted in fish syntax.
+  4. Attempt `cw cache env --cache-scope main` and confirm the CLI refuses
+     with an actionable error.
+- **Proof:** CLI stdout/JSON output and exit codes on a built `cw` against Dev.
+- **Gotchas:** `Stored` reports `not available` until `codewire-billing` has
+  recorded its first usage sample from `codewire-cache-db`.
 - **Observed:** not yet observed.

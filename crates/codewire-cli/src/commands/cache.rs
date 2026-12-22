@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use codewire_client::{
-    CacheOidcRule, CacheOrgConfig, CreateCacheOidcRuleRequest, DeleteCacheOidcRuleRequest,
-    GetCacheConfigRequest, ListCacheOidcRulesRequest, PurgeCacheScopeRequest,
-    UpdateCacheConfigRequest,
+    CacheOidcRule, CacheOrgConfig, CacheUsageSummary, CreateCacheOidcRuleRequest,
+    DeleteCacheOidcRuleRequest, GetCacheConfigRequest, ListCacheOidcRulesRequest,
+    PurgeCacheScopeRequest, UpdateCacheConfigRequest,
 };
 use serde::Serialize;
 use url::Url;
@@ -215,6 +215,7 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
                 .config
                 .into_option()
                 .context("cache config missing from response")?;
+            let usage = cfg_resp.usage.into_option();
             let rules_resp = client
                 .list_cache_oidc_rules(ListCacheOidcRulesRequest {
                     org_id: org_id.clone(),
@@ -223,9 +224,10 @@ pub(crate) async fn handle_cache_command(globals: &Globals, args: CacheArgs) -> 
                 .await
                 .map_err(|e| anyhow::anyhow!("list cache OIDC rules: {e}"))?;
             let session_scope = detect_session_cache_scope();
-            let view = build_cache_status_view_with_session(
+            let view = build_cache_status_view_with_details(
                 &org_id,
                 &config,
+                usage.as_ref(),
                 &rules_resp.rules,
                 session_scope.as_ref(),
             );
@@ -502,6 +504,10 @@ pub(crate) struct CacheStatusView {
     pub(crate) enabled: bool,
     pub(crate) quota_bytes: u64,
     pub(crate) stored_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) included_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) overage_bytes: Option<u64>,
     pub(crate) hit_rate: Option<f64>,
     pub(crate) protected_reserve_pct: i32,
     pub(crate) default_ttl_days: i32,
@@ -549,12 +555,23 @@ pub(crate) fn build_cache_status_view(
     config: &CacheOrgConfig,
     rules: &[CacheOidcRule],
 ) -> CacheStatusView {
-    build_cache_status_view_with_session(org_id, config, rules, None)
+    build_cache_status_view_with_details(org_id, config, None, rules, None)
 }
 
+#[cfg(test)]
 pub(crate) fn build_cache_status_view_with_session(
     org_id: &str,
     config: &CacheOrgConfig,
+    rules: &[CacheOidcRule],
+    session_scope: Option<&SessionCacheScope>,
+) -> CacheStatusView {
+    build_cache_status_view_with_details(org_id, config, None, rules, session_scope)
+}
+
+pub(crate) fn build_cache_status_view_with_details(
+    org_id: &str,
+    config: &CacheOrgConfig,
+    usage: Option<&CacheUsageSummary>,
     rules: &[CacheOidcRule],
     session_scope: Option<&SessionCacheScope>,
 ) -> CacheStatusView {
@@ -587,11 +604,33 @@ pub(crate) fn build_cache_status_view_with_session(
         }
     }
 
+    let (stored_bytes, included_bytes, overage_bytes) = match usage {
+        Some(summary) => {
+            let included = if summary.included_bytes > 0 {
+                u64::try_from(summary.included_bytes).ok()
+            } else {
+                None
+            };
+            if summary.has_usage_sample {
+                (
+                    u64::try_from(summary.active_bytes).ok(),
+                    included,
+                    u64::try_from(summary.overage_bytes).ok(),
+                )
+            } else {
+                (None, included, None)
+            }
+        }
+        None => (None, None, None),
+    };
+
     CacheStatusView {
         org_id: org_id.to_owned(),
         enabled: config.enabled,
         quota_bytes: u64::try_from(config.quota_bytes).unwrap_or(0),
-        stored_bytes: None,
+        stored_bytes,
+        included_bytes,
+        overage_bytes,
         hit_rate: None,
         protected_reserve_pct: config.protected_reserve_pct,
         default_ttl_days: config.default_ttl_days,
@@ -608,10 +647,25 @@ pub(crate) fn render_cache_status_text(view: &CacheStatusView) -> String {
 
     let mut out = String::new();
     let state = if view.enabled { "enabled" } else { "disabled" };
-    let stored = view
-        .stored_bytes
-        .map(format_bytes)
-        .unwrap_or_else(|| "not available".to_owned());
+    let stored = match view.stored_bytes {
+        Some(bytes) => match (view.overage_bytes, view.included_bytes) {
+            (Some(overage), Some(included)) if overage > 0 => format!(
+                "{} ({} over {} included)",
+                format_bytes(bytes),
+                format_bytes(overage),
+                format_bytes(included)
+            ),
+            (_, Some(included)) => {
+                format!(
+                    "{} ({} included)",
+                    format_bytes(bytes),
+                    format_bytes(included)
+                )
+            }
+            _ => format_bytes(bytes),
+        },
+        None => "not available".to_owned(),
+    };
     let hit_rate = view
         .hit_rate
         .map(|r| format!("{:.1}%", r * 100.0))
@@ -887,6 +941,59 @@ mod tests {
         assert!(text.contains("25.0 GiB"));
         assert!(text.contains("main, pr/${pr}, release"));
         assert!(!text.contains("cw cache config --enabled true"));
+    }
+
+    #[test]
+    fn cache_status_populates_sampled_stored_and_overage_bytes() {
+        let cfg = CacheOrgConfig {
+            org_id: "org-1".to_owned(),
+            enabled: true,
+            quota_bytes: 25 * 1024 * 1024 * 1024,
+            protected_reserve_pct: 50,
+            default_ttl_days: 14,
+            policy_version: 4,
+            ..Default::default()
+        };
+        let within_quota = CacheUsageSummary {
+            active_bytes: 3 * 1024 * 1024 * 1024,
+            included_bytes: 10 * 1024 * 1024 * 1024,
+            overage_bytes: 0,
+            has_usage_sample: true,
+            ..Default::default()
+        };
+        let view =
+            build_cache_status_view_with_details("org-1", &cfg, Some(&within_quota), &[], None);
+        assert_eq!(view.stored_bytes, Some(3 * 1024 * 1024 * 1024));
+        assert_eq!(view.included_bytes, Some(10 * 1024 * 1024 * 1024));
+        assert_eq!(view.overage_bytes, Some(0));
+        let text = render_cache_status_text(&view);
+        assert!(text.contains("Stored:        3.0 GiB (10.0 GiB included)"));
+
+        let over_quota = CacheUsageSummary {
+            active_bytes: 12 * 1024 * 1024 * 1024,
+            included_bytes: 10 * 1024 * 1024 * 1024,
+            overage_bytes: 2 * 1024 * 1024 * 1024,
+            has_usage_sample: true,
+            ..Default::default()
+        };
+        let over_view =
+            build_cache_status_view_with_details("org-1", &cfg, Some(&over_quota), &[], None);
+        let over_text = render_cache_status_text(&over_view);
+        assert!(over_text.contains("Stored:        12.0 GiB (2.0 GiB over 10.0 GiB included)"));
+
+        let unsampled = CacheUsageSummary {
+            active_bytes: 0,
+            included_bytes: 10 * 1024 * 1024 * 1024,
+            overage_bytes: 0,
+            has_usage_sample: false,
+            ..Default::default()
+        };
+        let unsampled_view =
+            build_cache_status_view_with_details("org-1", &cfg, Some(&unsampled), &[], None);
+        assert_eq!(unsampled_view.stored_bytes, None);
+        assert_eq!(unsampled_view.overage_bytes, None);
+        assert_eq!(unsampled_view.included_bytes, Some(10 * 1024 * 1024 * 1024));
+        assert!(render_cache_status_text(&unsampled_view).contains("Stored:        not available"));
     }
 
     #[test]

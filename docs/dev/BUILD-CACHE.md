@@ -4,9 +4,11 @@ Codewire Cache is an organization-isolated, trust-scoped remote build cache
 shared across Codewire Cloud Sandboxes (`cw --cloud`), Local VMs (`cw --local`),
 and external CI pipelines (Forgejo Actions, GitHub Actions, GitLab CI).
 
-This document defines the Slice 1 contract (#5935): OIDC authentication,
-trust-scope isolation, HTTP WebDAV and CAS endpoints, the in-sandbox daemon
-loopback proxy, and storage layout.
+This document defines the Codewire Cache contract across Slice 1 (#5935) and
+Slice 2 (#7879): OIDC authentication, trust-scope isolation, HTTP WebDAV, CAS,
+Turborepo Remote Cache v8, and GitHub Actions Cache API v2 endpoints, the
+in-sandbox daemon loopback proxy, the dedicated `codewire-cache-db` object
+index, and CLI helpers.
 
 ## 1. Trust Scopes and Isolation
 
@@ -111,14 +113,22 @@ organization/sandbox kill switches and rate limits.
   rules, stopping sandbox identity, or changing sandbox groups increments
   `org_policy_version`, checked against a ≤ 5 s in-memory cache.
 
-## 3. Slice 1 Endpoints
+## 3. Endpoints
 
 | Endpoint | Methods | Purpose |
 | --- | --- | --- |
-| `/healthz`, `/readyz` | `GET` | Liveness and readiness probes |
+| `/healthz`, `/readyz`, `/metrics` | `GET` | Liveness, policy + index DB readiness, and Prometheus metrics |
 | `/v1/auth/oidc/exchange` | `POST` | Exchange Sandbox or CI OIDC JWT for a Cache Token |
 | `/v1/webdav/{*path}` | `HEAD`, `GET`, `PUT`, `MKCOL` | `sccache` and HTTP WebDAV cache (`MKCOL` returns `201`) |
 | `/v1/cas/{sha256}` | `HEAD`, `GET`, `PUT` | Content-addressed digest-verified blob cache (default 64 MiB max per object, configurable via `CACHE_MAX_OBJECT_BYTES`) |
+| `/v1/turbo/v8/artifacts/status` | `GET` | Turborepo Remote Cache v8 status (`enabled` or `readOnly` for RO tokens) |
+| `/v1/turbo/v8/artifacts/events` | `POST` | Turborepo Remote Cache v8 telemetry sink (bounded no-op `200`) |
+| `/v1/turbo/v8/artifacts/{hash}` | `HEAD`, `GET`, `PUT` | Turborepo Remote Cache v8 artifact read/write; validates `?teamId`/`?slug` against token `org_id` and preserves `x-artifact-tag` and `x-artifact-duration` |
+| `/v1/gha/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry` | `POST` | GHA Cache API v2 (`ACTIONS_RESULTS_URL` + `ACTIONS_CACHE_SERVICE_V2=true`) upload reservation returning a server-signed upload URL |
+| `/v1/gha/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload` | `POST` | Finalize a GHA v2 upload session and commit the `cache_objects` pointer |
+| `/v1/gha/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL` | `POST` | Exact and prefix (`restore_keys`) GHA v2 lookup across `read_scopes`, returning a server-signed download URL |
+| `/v1/gha/blobs/upload/{session_id}` | `PUT` | Server-signed Azure BlockBlob upload endpoint (`comp=block`, `comp=blocklist`, or single-shot) backed by S3/R2 multipart uploads |
+| `/v1/gha/blobs/download` | `GET`, `HEAD` | Server-signed GHA v2 artifact download endpoint |
 
 ## 4. In-Sandbox Daemon Loopback Proxy
 
@@ -131,11 +141,37 @@ Token, refreshes it transparently before expiry, and injects
 `RUSTC_WRAPPER=sccache`, `CARGO_INCREMENTAL=0`, and `CODEWIRE_CACHE_URL` into
 sessions. No bucket credentials ever enter the sandbox.
 
-## 5. Storage Layout (Slice 1)
-
-Slice 1 is stateless on the data plane:
+## 5. Storage Layout and Data-Plane Index (`codewire-cache-db`)
 
 - **Control plane (`codewire-db`):** `cache_org_configs` and `cache_oidc_rules`.
-- **Object storage (R2 / S3):** deterministic keys under
+- **Stateless fallback (when `CACHE_INDEX_DATABASE_URL` is unset):**
+  deterministic object keys under
   `orgs/<org_id>/scopes/<scope_hash>/<protocol>/<key_hash>` where
   `<scope_hash>` and `<key_hash>` are lowercase hex SHA-256 digests.
+- **Dedicated data-plane index (`codewire-cache-db`, when
+  `CACHE_INDEX_DATABASE_URL` is configured):** kept strictly separate from
+  `codewire-db`.
+  - `cache_objects`: `(org_id, scope, protocol, cache_key)` primary key mapping
+    to immutable blob keys `orgs/<org_id>/blobs/<ulid>`, `size_bytes`,
+    `artifact_tag`, `artifact_duration_ms`, `created_at`, `last_accessed_at`,
+    and `expires_at`, plus a `text_pattern_ops` prefix index for GHA
+    `restore_keys`.
+  - `cache_blob_deletions`: tombstone queue populated whenever an object is
+    overwritten, purged, expired, or LRU-evicted. Object pointers commit only
+    after the immutable blob upload succeeds, and a leader-elected sweeper
+    deletes queued blobs concurrently so object storage stays orphan-free.
+  - `gha_upload_sessions` and `gha_upload_blocks`: tracks open S3/R2 multipart
+    uploads and Azure BlockBlob `blockid` to S3 part-number mappings until
+    `FinalizeCacheEntryUpload` commits the object pointer.
+
+## 6. CLI Helpers
+
+- `cw cache status [-o json]`: displays organization cache enabled state,
+  configured quota cap, sampled stored bytes (with plan included quota and
+  overage when sampled), protected reserve percentage, default TTL, OIDC rule
+  count, active scopes, and active session scope when run inside a sandbox.
+- `cw cache env [--shell sh|fish|powershell] [--protocol all|sccache|turbo|gha] [--read-only | --cache-scope <scope>]`:
+  resolves the signed-in `cw login` user and prints shell exports for
+  `CODEWIRE_CACHE_*`, `SCCACHE_*`, `TURBO_*`, and `ACTIONS_*` variables
+  (defaulting to RO `main` + RW `user/<user_id>` on a workstation, or the
+  active sandbox scope when run inside a sandbox).

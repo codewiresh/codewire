@@ -56,9 +56,9 @@ pub use codewire_proto::codewire::console::v1::{
 pub use codewire_proto::codewire::v1::{
     AbortArtifactUploadRequest, AbortArtifactUploadResponse, AbortImportRequest,
     AbortImportResponse, AckSelfInboxRequest, AckSelfInboxResponse, BeginArtifactUploadRequest,
-    BeginArtifactUploadResponse, CacheOidcRule, CacheOrgConfig, CompleteArtifactUploadRequest,
-    CompleteArtifactUploadResponse, CompleteImportRequest, CompleteImportResponse,
-    CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse,
+    BeginArtifactUploadResponse, CacheOidcRule, CacheOrgConfig, CacheUsageSummary,
+    CompleteArtifactUploadRequest, CompleteArtifactUploadResponse, CompleteImportRequest,
+    CompleteImportResponse, CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse,
     CreateCacheOidcRuleRequest, CreateCacheOidcRuleResponse, DeleteCacheOidcRuleRequest,
     DeleteCacheOidcRuleResponse, DownloadArtifactVersionRequest, DownloadArtifactVersionResponse,
     EnvironmentBoundSecretsRequest, EnvironmentBoundSecretsResponse,
