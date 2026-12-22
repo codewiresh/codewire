@@ -75,9 +75,19 @@ pub const CW_METAL_WARM_POOL_SHAPES_ENV: &str = "CW_METAL_WARM_POOL_SHAPES";
 /// `memory_restore_mode=copyonwrite`) to eliminate the ~2.9s kernel+initrd
 /// cold boot with 0 idle RAM.
 pub const CW_METAL_AUTO_GOLDEN_SNAPSHOT_ENV: &str = "CW_METAL_AUTO_GOLDEN_SNAPSHOT";
+/// Maximum number of recently used custom OCI images that keep 1 pre-booted
+/// zero-secret warm standby (LRU-evicted, default `1`, max `4`, `0` disables).
+pub const CW_METAL_OCI_WARM_STANDBY_MAX_ENV: &str = "CW_METAL_OCI_WARM_STANDBY_MAX";
+/// Idle TTL in seconds before an unused OCI warm standby is automatically
+/// torn down back to 0 RAM (default `300`, max `3600`).
+pub const CW_METAL_OCI_WARM_STANDBY_TTL_SECS_ENV: &str = "CW_METAL_OCI_WARM_STANDBY_TTL_SECS";
 
 /// Maximum total standby VMs allowed per worker node.
 const MAX_WARM_POOL_TOTAL: usize = 16;
+const DEFAULT_OCI_WARM_STANDBY_MAX: usize = 1;
+const MAX_OCI_WARM_STANDBY_MAX: usize = 4;
+const DEFAULT_OCI_WARM_STANDBY_TTL_SECS: u64 = 300;
+const MAX_OCI_WARM_STANDBY_TTL_SECS: u64 = 3600;
 /// Disjoint UID offset above `CW_METAL_UID_BASE` reserved for warm-pool standby slots.
 const WARM_POOL_UID_OFFSET: u32 = 10_000;
 /// Disjoint UID offset above `CW_METAL_UID_BASE` reserved for golden snapshot capture.
@@ -369,6 +379,37 @@ pub fn parse_warm_pool_shapes(raw: &str) -> anyhow::Result<Vec<WarmPoolTarget>> 
     Ok(targets)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WarmPoolKey {
+    shape: WarmPoolShape,
+    /// `None` for the default workspace image; `Some(build_id)` for a sealed
+    /// cached custom OCI image.
+    oci_build_id: Option<String>,
+}
+
+impl WarmPoolKey {
+    fn default_image(shape: WarmPoolShape) -> Self {
+        Self {
+            shape,
+            oci_build_id: None,
+        }
+    }
+
+    fn oci(shape: WarmPoolShape, build_id: impl Into<String>) -> Self {
+        Self {
+            shape,
+            oci_build_id: Some(build_id.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OciWarmTarget {
+    shape: WarmPoolShape,
+    image: CachedOciImage,
+    last_used: Instant,
+}
+
 struct StandbySupervisor {
     child: Child,
     stdin: ChildStdin,
@@ -376,11 +417,17 @@ struct StandbySupervisor {
     engine_root: PathBuf,
     uid: u32,
     claim_uid: String,
+    custom_image: Option<MetalCustomOciImage>,
 }
 
 struct WarmPoolState {
     targets: Vec<WarmPoolTarget>,
-    ready: Mutex<HashMap<WarmPoolShape, VecDeque<StandbySupervisor>>>,
+    /// Lock ordering invariant: whenever both `oci_targets` and `ready` are
+    /// acquired together, ALWAYS lock `oci_targets` before `ready`.
+    ready: Mutex<HashMap<WarmPoolKey, VecDeque<StandbySupervisor>>>,
+    oci_lru_max: usize,
+    oci_lru_ttl: Duration,
+    oci_targets: Mutex<VecDeque<OciWarmTarget>>,
     refill_notify: Notify,
     uid_base: u32,
     next_seq: AtomicU64,
@@ -846,9 +893,22 @@ impl HostedGuestVmmBackend {
                 if targets.is_empty() {
                     None
                 } else {
+                    let oci_lru_max = std::env::var(CW_METAL_OCI_WARM_STANDBY_MAX_ENV)
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(DEFAULT_OCI_WARM_STANDBY_MAX)
+                        .min(MAX_OCI_WARM_STANDBY_MAX);
+                    let oci_lru_ttl_secs = std::env::var(CW_METAL_OCI_WARM_STANDBY_TTL_SECS_ENV)
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(DEFAULT_OCI_WARM_STANDBY_TTL_SECS)
+                        .clamp(10, MAX_OCI_WARM_STANDBY_TTL_SECS);
                     Some(WarmPoolState {
                         targets,
                         ready: Mutex::new(HashMap::new()),
+                        oci_lru_max,
+                        oci_lru_ttl: Duration::from_secs(oci_lru_ttl_secs),
+                        oci_targets: Mutex::new(VecDeque::new()),
                         refill_notify: Notify::new(),
                         uid_base: base_uid.saturating_add(WARM_POOL_UID_OFFSET),
                         next_seq: AtomicU64::new(0),
@@ -1751,35 +1811,161 @@ impl HostedGuestVmmBackend {
         Some(Ok(handle))
     }
 
+    fn record_oci_warm_target(&self, shape: WarmPoolShape, image: &CachedOciImage) {
+        let Some(pool) = &self.warm_pool else {
+            return;
+        };
+        if pool.oci_lru_max == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let evicted = {
+            let mut targets = pool
+                .oci_targets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let evicted_keys =
+                upsert_oci_warm_target(&mut targets, shape, image.clone(), now, pool.oci_lru_max);
+            let mut ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut to_stop = Vec::new();
+            for key in evicted_keys {
+                if let Some(queue) = ready.remove(&key) {
+                    to_stop.extend(queue);
+                }
+            }
+            to_stop
+        };
+        if !evicted.is_empty() {
+            tokio::spawn(async move {
+                for standby in evicted {
+                    stop_supervisor_child(standby.child).await;
+                    let _ = fs::remove_dir_all(&standby.engine_root);
+                }
+            });
+        }
+        pool.refill_notify.notify_one();
+    }
+
+    async fn reap_expired_oci_warm_targets(&self) {
+        let Some(pool) = &self.warm_pool else {
+            return;
+        };
+        let now = Instant::now();
+        let expired = {
+            let mut targets = pool
+                .oci_targets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let expired_keys = drain_expired_oci_warm_targets(&mut targets, now, pool.oci_lru_ttl);
+            if expired_keys.is_empty() {
+                Vec::new()
+            } else {
+                let mut ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut to_stop = Vec::new();
+                for key in expired_keys {
+                    if let Some(queue) = ready.remove(&key) {
+                        to_stop.extend(queue);
+                    }
+                }
+                to_stop
+            }
+        };
+        for standby in expired {
+            tracing::info!(
+                engine_root = %standby.engine_root.display(),
+                "evicted idle OCI warm-pool standby VM after TTL"
+            );
+            stop_supervisor_child(standby.child).await;
+            let _ = fs::remove_dir_all(&standby.engine_root);
+        }
+    }
+
     async fn warm_pool_refill_loop(self: Arc<Self>) {
         let Some(pool) = &self.warm_pool else {
             return;
         };
         loop {
-            let mut needed = None;
+            self.reap_expired_oci_warm_targets().await;
+            let mut needed: Option<(WarmPoolShape, Option<CachedOciImage>)> = None;
             {
+                // Lock ordering invariant: acquire `oci_targets` before `ready`
+                // (matching `record_oci_warm_target` and
+                // `reap_expired_oci_warm_targets`) to prevent AB-BA deadlock.
+                let oci_targets = pool
+                    .oci_targets
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
                 for target in &pool.targets {
-                    let current = guard.get(&target.shape).map_or(0, VecDeque::len);
+                    let key = WarmPoolKey::default_image(target.shape);
+                    let current = guard.get(&key).map_or(0, VecDeque::len);
                     if current < target.count {
-                        needed = Some(target.shape);
+                        needed = Some((target.shape, None));
                         break;
                     }
                 }
+                if needed.is_none() && pool.oci_lru_max > 0 {
+                    for target in oci_targets.iter().rev() {
+                        let key = WarmPoolKey::oci(target.shape, &target.image.build_id);
+                        let current = guard.get(&key).map_or(0, VecDeque::len);
+                        if current < 1 {
+                            needed = Some((target.shape, Some(target.image.clone())));
+                            break;
+                        }
+                    }
+                }
             }
-            let Some(shape) = needed else {
-                pool.refill_notify.notified().await;
+            let Some((shape, custom)) = needed else {
+                let next_ttl_wait = {
+                    let oci_targets = pool
+                        .oci_targets
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    oci_targets
+                        .iter()
+                        .map(|t| pool.oci_lru_ttl.saturating_sub(t.last_used.elapsed()))
+                        .min()
+                };
+                match next_ttl_wait {
+                    Some(wait) => {
+                        let _ = tokio::time::timeout(
+                            wait.max(Duration::from_secs(1)),
+                            pool.refill_notify.notified(),
+                        )
+                        .await;
+                    }
+                    None => pool.refill_notify.notified().await,
+                }
                 continue;
             };
-            match self.spawn_standby_supervisor(shape).await {
+            let key = match &custom {
+                Some(img) => WarmPoolKey::oci(shape, &img.build_id),
+                None => WarmPoolKey::default_image(shape),
+            };
+            match self.spawn_standby_supervisor(shape, custom.as_ref()).await {
                 Ok(standby) => {
-                    let mut guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-                    guard.entry(shape).or_default().push_back(standby);
+                    let keep = match &custom {
+                        Some(img) => pool
+                            .oci_targets
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .iter()
+                            .any(|t| t.shape == shape && t.image.build_id == img.build_id),
+                        None => true,
+                    };
+                    if keep {
+                        let mut guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.entry(key).or_default().push_back(standby);
+                    } else {
+                        stop_supervisor_child(standby.child).await;
+                        let _ = fs::remove_dir_all(&standby.engine_root);
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
                         ?shape,
+                        oci_image = custom.as_ref().map(|c| c.image_ref.as_str()),
                         "cw-metal-worker warm-pool standby boot failed; backing off"
                     );
                     tokio::time::sleep(WARM_POOL_RETRY_BACKOFF).await;
@@ -1904,6 +2090,7 @@ impl HostedGuestVmmBackend {
     async fn spawn_standby_supervisor(
         &self,
         shape: WarmPoolShape,
+        custom: Option<&CachedOciImage>,
     ) -> Result<StandbySupervisor, WorkerError> {
         let pool = self
             .warm_pool
@@ -1915,6 +2102,25 @@ impl HostedGuestVmmBackend {
         let gid = uid;
         let engine_root = self.state_root.join("r").join(format!("w{seq}"));
         self.prepare_engine_root(&engine_root, uid, gid, shape.disk_gib)?;
+
+        let custom_image = match custom {
+            Some(cached) => match stage_cached_oci_image_into_engine_root(
+                &cached.cache_dir,
+                &engine_root,
+                uid,
+                gid,
+            ) {
+                Ok(staged_dir) => Some(MetalCustomOciImage {
+                    image_ref: cached.image_ref.clone(),
+                    image_disk_dir: staged_dir,
+                }),
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&engine_root);
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
 
         let mut child = self.spawn_unprivileged_supervisor(uid, gid)?;
         let mut stdin = child
@@ -1934,7 +2140,7 @@ impl HostedGuestVmmBackend {
                 vcpus: shape.vcpus,
                 memory_mib: shape.memory_mib,
                 disk_gib: shape.disk_gib,
-                custom_image: None,
+                custom_image: custom_image.clone(),
                 standby_claim_uid: Some(standby_claim_uid.clone()),
             },
         })
@@ -1979,7 +2185,13 @@ impl HostedGuestVmmBackend {
 
         match reply {
             HostedSupervisorReply::Standby { pid } => {
-                tracing::info!(pid, ?shape, engine_root = %engine_root.display(), "warm-pool standby VM ready (pre-booted systemd + unbound cw-daemon)");
+                tracing::info!(
+                    pid,
+                    ?shape,
+                    oci_image = custom.as_ref().map(|c| c.image_ref.as_str()),
+                    engine_root = %engine_root.display(),
+                    "warm-pool standby VM ready (pre-booted + unbound cw-daemon)"
+                );
                 Ok(StandbySupervisor {
                     child,
                     stdin,
@@ -1987,6 +2199,7 @@ impl HostedGuestVmmBackend {
                     engine_root,
                     uid,
                     claim_uid: standby_claim_uid,
+                    custom_image,
                 })
             }
             HostedSupervisorReply::Error { message } => {
@@ -2006,14 +2219,14 @@ impl HostedGuestVmmBackend {
         }
     }
 
-    fn take_warm_standby(&self, shape: WarmPoolShape) -> Option<StandbySupervisor> {
+    fn take_warm_standby(&self, key: &WarmPoolKey) -> Option<StandbySupervisor> {
         let pool = self.warm_pool.as_ref()?;
         let mut popped_any = false;
         let mut live = None;
         loop {
             let next = {
                 let mut guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.get_mut(&shape).and_then(VecDeque::pop_front)
+                guard.get_mut(key).and_then(VecDeque::pop_front)
             };
             let Some(mut standby) = next else {
                 break;
@@ -2021,7 +2234,7 @@ impl HostedGuestVmmBackend {
             popped_any = true;
             if let Ok(Some(status)) = standby.child.try_wait() {
                 tracing::info!(
-                    ?shape,
+                    ?key,
                     ?status,
                     engine_root = %standby.engine_root.display(),
                     "discarded exited warm-pool standby VM before claim"
@@ -2055,7 +2268,7 @@ impl HostedGuestVmmBackend {
             disk_gib: spec.resources.disk_gib,
             daemon_token: daemon_token.to_owned(),
             egress_token: egress_token.to_owned(),
-            custom_image: None,
+            custom_image: standby.custom_image.clone(),
         };
         let mut line = serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec })
             .map_err(|err| WorkerError::Vmm(format!("encode activate command: {err}")))?;
@@ -2248,9 +2461,14 @@ impl VmmBackend for HostedGuestVmmBackend {
                 memory_mib: spec.resources.memory_mib,
                 disk_gib: spec.resources.disk_gib,
             };
-            if cached_oci.is_none()
-                && let Some(standby) = self.take_warm_standby(shape)
-            {
+            let warm_key = match cached_oci.as_ref() {
+                Some(oci) => {
+                    self.record_oci_warm_target(shape, oci);
+                    WarmPoolKey::oci(shape, &oci.build_id)
+                }
+                None => WarmPoolKey::default_image(shape),
+            };
+            if let Some(standby) = self.take_warm_standby(&warm_key) {
                 let standby_claim_uid = standby.claim_uid.clone();
                 if let Some(cb) = &on_claim_uid_selected {
                     cb(&standby_claim_uid);
@@ -2646,16 +2864,97 @@ fn ensure_engine_root_dir_permissions(
         })?;
     }
     if current_uid != uid || current_gid != gid {
-        crate::fs_guard::chown_no_follow_if_root(engine_root, uid, gid).map_err(|err| {
+        rechown_engine_root_tree(engine_root, uid, gid)?;
+    }
+    Ok(())
+}
+
+/// Recursively re-owns `engine_root` and its descendants (refusing symlinks
+/// fail-closed) when a stopped VM that originally claimed a warm-pool standby
+/// (`w<N>`, owned by the standby's UID) resumes under `spec.uid_slot.uid`.
+fn rechown_engine_root_tree(engine_root: &Path, uid: u32, gid: u32) -> Result<(), WorkerError> {
+    let mut stack = vec![engine_root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let meta = fs::symlink_metadata(&path).map_err(|err| {
+            WorkerError::Vmm(format!("stat hosted engine path {}: {err}", path.display()))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(WorkerError::Vmm(format!(
+                "refusing symlink inside hosted engine root {}",
+                path.display()
+            )));
+        }
+        crate::fs_guard::chown_no_follow_if_root(&path, uid, gid).map_err(|err| {
             WorkerError::Vmm(format!(
-                "fchown hosted engine root {} to {}:{}: {err}",
-                engine_root.display(),
+                "fchown hosted engine path {} to {}:{}: {err}",
+                path.display(),
                 uid,
                 gid
             ))
         })?;
+        if meta.file_type().is_dir() {
+            let entries = fs::read_dir(&path).map_err(|err| {
+                WorkerError::Vmm(format!("read hosted engine dir {}: {err}", path.display()))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|err| {
+                    WorkerError::Vmm(format!(
+                        "iterate hosted engine dir {}: {err}",
+                        path.display()
+                    ))
+                })?;
+                stack.push(entry.path());
+            }
+        }
     }
     Ok(())
+}
+
+fn upsert_oci_warm_target(
+    targets: &mut VecDeque<OciWarmTarget>,
+    shape: WarmPoolShape,
+    image: CachedOciImage,
+    now: Instant,
+    max: usize,
+) -> Vec<WarmPoolKey> {
+    if max == 0 {
+        return Vec::new();
+    }
+    if let Some(pos) = targets
+        .iter()
+        .position(|t| t.shape == shape && t.image.build_id == image.build_id)
+    {
+        targets.remove(pos);
+    }
+    targets.push_back(OciWarmTarget {
+        shape,
+        image,
+        last_used: now,
+    });
+    let mut evicted = Vec::new();
+    while targets.len() > max {
+        if let Some(old) = targets.pop_front() {
+            evicted.push(WarmPoolKey::oci(old.shape, old.image.build_id));
+        }
+    }
+    evicted
+}
+
+fn drain_expired_oci_warm_targets(
+    targets: &mut VecDeque<OciWarmTarget>,
+    now: Instant,
+    ttl: Duration,
+) -> Vec<WarmPoolKey> {
+    let mut expired = Vec::new();
+    targets.retain(|t| {
+        if now.saturating_duration_since(t.last_used) >= ttl {
+            expired.push(WarmPoolKey::oci(t.shape, t.image.build_id.clone()));
+            false
+        } else {
+            true
+        }
+    });
+    expired
 }
 
 #[cfg(test)]
@@ -3112,5 +3411,84 @@ mod tests {
         let link = dir.path().join("r/link");
         std::os::unix::fs::symlink(&engine_root, &link).unwrap();
         assert!(ensure_engine_root_dir_permissions(&link, uid, gid).is_err());
+    }
+
+    #[test]
+    fn rechown_engine_root_tree_traverses_nested_dirs_and_rejects_symlinks() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let engine_root = dir.path().join("r/w0");
+        let run_dir = engine_root.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("marker"), b"ok").unwrap();
+
+        let uid = crate::fs_guard::current_euid();
+        let gid = fs::symlink_metadata(&engine_root).unwrap().gid();
+        rechown_engine_root_tree(&engine_root, uid, gid).unwrap();
+
+        // Symlink nested inside engine_root fails closed.
+        std::os::unix::fs::symlink("/etc/passwd", run_dir.join("escape")).unwrap();
+        assert!(rechown_engine_root_tree(&engine_root, uid, gid).is_err());
+    }
+
+    #[test]
+    fn oci_warm_target_lru_evicts_oldest_and_expires_idle_targets() {
+        let shape = WarmPoolShape {
+            vcpus: 8,
+            memory_mib: 8192,
+            disk_gib: 120,
+        };
+        let img = |id: &str| CachedOciImage {
+            cache_dir: PathBuf::from(format!("/tmp/oci/{id}")),
+            image_ref: format!("docker.io/library/{id}:latest"),
+            build_id: id.to_owned(),
+        };
+        let mut targets = VecDeque::new();
+        let t0 = Instant::now();
+
+        assert!(upsert_oci_warm_target(&mut targets, shape, img("ubuntu"), t0, 1).is_empty());
+        assert_eq!(targets.len(), 1);
+
+        // Inserting a second image with max=1 evicts the first.
+        let evicted = upsert_oci_warm_target(
+            &mut targets,
+            shape,
+            img("alpine"),
+            t0 + Duration::from_secs(5),
+            1,
+        );
+        assert_eq!(evicted, vec![WarmPoolKey::oci(shape, "ubuntu")]);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].image.build_id, "alpine");
+
+        // Re-touching the same image refreshes last_used with zero eviction.
+        assert!(
+            upsert_oci_warm_target(
+                &mut targets,
+                shape,
+                img("alpine"),
+                t0 + Duration::from_secs(10),
+                1
+            )
+            .is_empty()
+        );
+        assert_eq!(targets.len(), 1);
+
+        // Expiring past TTL drains the target and returns its key.
+        assert!(
+            drain_expired_oci_warm_targets(
+                &mut targets,
+                t0 + Duration::from_secs(100),
+                Duration::from_secs(300)
+            )
+            .is_empty()
+        );
+        let expired = drain_expired_oci_warm_targets(
+            &mut targets,
+            t0 + Duration::from_secs(311),
+            Duration::from_secs(300),
+        );
+        assert_eq!(expired, vec![WarmPoolKey::oci(shape, "alpine")]);
+        assert!(targets.is_empty());
     }
 }
