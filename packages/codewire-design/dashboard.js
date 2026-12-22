@@ -529,7 +529,8 @@ function cwT(key) {
     && dialogRequestSequences.get(request.target) === request.sequence;
   const guardedControls = (dialog) => Array.from(dialog.querySelectorAll("form[data-dirty-guard] input, form[data-dirty-guard] textarea, form[data-dirty-guard] select"))
     .filter((control) => !control.disabled && !control.readOnly
-      && !["hidden", "submit", "button", "reset"].includes(control.type));
+      && !["hidden", "submit", "button", "reset"].includes(control.type)
+      && (!control.hasAttribute("form") || control.form?.matches("form[data-dirty-guard]")));
   // Reset only a detached select, never the owner's form or authority fields.
   // Native reset handles implicit first options, optgroups and single/multiple.
   const defaultSelect = (control) => {
@@ -791,6 +792,27 @@ function cwT(key) {
     else show();
   };
 
+  const closeOpenMenuInDialog = (dialog) => {
+    const openMenu = Array.from(dialog.querySelectorAll("details.cw-menu[open], details.cw-account-menu[open], .cw-menu-panel details[open]")).at(-1);
+    if (!openMenu) return false;
+    openMenu.removeAttribute("open");
+    openMenu.querySelector(":scope > summary")?.focus({ preventScroll: true });
+    return true;
+  };
+
+  // Any open modal <dialog> (with or without data-dialog) closes a nested open
+  // menu on Escape before the dialog's own cancel/close runs.
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    const topmost = Array.from(document.querySelectorAll("dialog:modal")).at(-1);
+    if (!(topmost instanceof HTMLDialogElement)) return;
+    if (topmost.querySelector(":popover-open")) return;
+    if (closeOpenMenuInDialog(topmost)) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
+
   const initializeDialogs = (root = document) => {
     const dialogs = Array.from(root.querySelectorAll?.("dialog[data-dialog]") || []);
     if (root instanceof HTMLDialogElement && root.matches("[data-dialog]")) dialogs.unshift(root);
@@ -809,7 +831,18 @@ function cwT(key) {
         if (backdropPress && outside(event)) closeDialog(dialog);
         backdropPress = false;
       });
-      dialog.addEventListener("cancel", (event) => { event.preventDefault(); closeDialog(dialog); });
+      dialog.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape" || event.defaultPrevented || dialog.querySelector(":popover-open")) return;
+        if (closeOpenMenuInDialog(dialog)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+      });
+      dialog.addEventListener("cancel", (event) => {
+        event.preventDefault();
+        if (closeOpenMenuInDialog(dialog)) return;
+        closeDialog(dialog);
+      });
       dialog.addEventListener("close", () => {
         if (dialog.open) return;
         if (pendingDiscard?.owner === dialog) cancelDiscard();
@@ -1559,10 +1592,11 @@ if (app) {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented) return;
     // Native modal dialogs own Escape, focus and keyboard interaction above a
     // drawer. Do not close the underlying Create Sandbox draft as well.
     if (document.querySelector("dialog:modal")) return;
-    if (event.key === "Escape" && document.querySelector(":is([data-field-help-popover], [data-sandbox-repository-picker], [data-rail-menu-popover], [data-rail-new-session-popover]):popover-open, :is([data-rail-menu-popover], [data-rail-new-session-popover])[data-popover-open='true']")) return;
+    if (event.key === "Escape" && document.querySelector(":popover-open, :is([data-rail-menu-popover], [data-rail-new-session-popover])[data-popover-open='true']")) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
     const isEditing = target?.matches("input, textarea, select, [contenteditable='true']");
     if (event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey && !isEditing) {
@@ -1570,16 +1604,30 @@ if (app) {
       openQuickSearch();
       return;
     }
-    const openDetails = target?.closest(menuSelector) || Array.from(document.querySelectorAll(menuSelector)).at(-1);
+    const drawer = currentDrawer();
+    const drawerOpen = drawer instanceof HTMLElement && !drawer.hidden;
+    const menuRoot = drawerOpen ? drawer : document;
+    const openDetails = (target && menuRoot.contains(target) && target.closest(menuSelector))
+      || Array.from(menuRoot.querySelectorAll(menuSelector)).filter((el) => !el.closest("[inert]")).at(-1);
     if (event.key === "Escape" && openDetails) {
       openDetails.removeAttribute("open");
       openDetails.querySelector(":scope > summary")?.focus({ preventScroll: true });
       event.preventDefault();
       return;
     }
-    if (event.key === "Escape" && closeDrawer()) {
-      event.preventDefault();
-      return;
+    if (event.key === "Escape" && drawerOpen) {
+      const subscreenBack = drawer.querySelector('[data-environment-form][data-sandbox-detail-active]:not([data-sandbox-detail-active=""])')
+        ? drawer.querySelector("[data-sandbox-back]:not([hidden])")
+        : null;
+      if (subscreenBack instanceof HTMLButtonElement) {
+        event.preventDefault();
+        subscreenBack.click();
+        return;
+      }
+      if (closeDrawer()) {
+        event.preventDefault();
+        return;
+      }
     }
     if (event.key === "Escape") {
       closeSidebar();
@@ -6317,6 +6365,7 @@ if (app) {
     const trigger = target?.closest('a[href*="create-sandbox-repository-picker.html"]');
     if (!(trigger instanceof HTMLAnchorElement)) return;
     if (window.location.pathname.endsWith("create-sandbox-repository-picker.html")) return;
+    if (document.querySelector('[data-drawer]:not([data-fixture-create-overlay="true"])')) return;
 
     event.preventDefault();
     event.stopImmediatePropagation();

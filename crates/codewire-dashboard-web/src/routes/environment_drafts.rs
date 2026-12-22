@@ -8,7 +8,7 @@ use axum::{
 };
 
 use crate::{
-    auth::{authenticated_identity, enforce_two_factor},
+    auth::enforce_two_factor,
     environment_drafts::{SelectionDraft, actor_id, canonical_id},
     error::WebError,
     security::{canonical_cookie, valid_csrf_token},
@@ -121,7 +121,10 @@ pub(super) async fn restore(
         Ok(draft) => draft,
         Err(()) => return unavailable(StatusCode::UNPROCESSABLE_ENTITY),
     };
-    let identity = match authenticated_identity(&state, &headers).await {
+    let cookie = canonical_cookie(&headers).expect("authority validated canonical cookie");
+    let (identity, organizations) =
+        super::dashboard::identity_and_organizations(&state, &headers, cookie.clone()).await;
+    let identity = match identity {
         Ok(identity) => identity,
         Err(WebError::Unauthorized) => return unavailable(StatusCode::UNAUTHORIZED),
         Err(_) => return unavailable(StatusCode::SERVICE_UNAVAILABLE),
@@ -129,8 +132,7 @@ pub(super) async fn restore(
     if enforce_two_factor(&identity).is_err() || !actor_id(&identity.id) {
         return unavailable(StatusCode::FORBIDDEN);
     }
-    let cookie = canonical_cookie(&headers).expect("authority validated canonical cookie");
-    let organizations = match crate::connect::organizations(&state, cookie.clone()).await {
+    let organizations = match organizations {
         Ok(organizations) => organizations,
         Err(_) => return unavailable(StatusCode::SERVICE_UNAVAILABLE),
     };
@@ -644,7 +646,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
-        assert_eq!(calls.lock().unwrap().len(), after_options.len() + 1);
+        let after_rejected = calls.lock().unwrap().clone();
+        // The paired session + caller-own organization check runs concurrently;
+        // mismatched actor fails closed before any Create-options RPCs run.
+        let rejected_calls = &after_rejected[after_options.len()..];
+        assert_eq!(rejected_calls.len(), 2, "{rejected_calls:?}");
+        assert!(
+            rejected_calls
+                .iter()
+                .all(|path| path == "/api/auth/get-session" || path.ends_with("/ListOrganizations")),
+            "mismatched actor must not invoke any downstream Create-options RPCs: {rejected_calls:?}"
+        );
 
         let mut missing_origin = headers.clone();
         missing_origin.remove(header::ORIGIN);

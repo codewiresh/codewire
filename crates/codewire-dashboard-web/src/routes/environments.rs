@@ -28,7 +28,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::{
-    auth::{authenticated_identity, enforce_two_factor},
+    auth::enforce_two_factor,
     environment_connect::{self, EnvironmentCreateOptions},
     error::WebError,
     response::{
@@ -1218,7 +1218,10 @@ pub(super) async fn create_options_fragment(
     if !super::environment_drafts::valid_authority(&headers, &state.public_origin, &request.csrf) {
         return create_options_error(StatusCode::FORBIDDEN);
     }
-    let identity = match authenticated_identity(&state, &headers).await {
+    let cookie = canonical_cookie(&headers).expect("options authority validated canonical cookie");
+    let (identity, organizations) =
+        super::dashboard::identity_and_organizations(&state, &headers, cookie.clone()).await;
+    let identity = match identity {
         Ok(identity) => identity,
         Err(WebError::Unauthorized) => return create_options_error(StatusCode::UNAUTHORIZED),
         Err(_) => return create_options_error(StatusCode::SERVICE_UNAVAILABLE),
@@ -1226,8 +1229,7 @@ pub(super) async fn create_options_fragment(
     if enforce_two_factor(&identity).is_err() || identity.id != request.actor {
         return create_options_error(StatusCode::FORBIDDEN);
     }
-    let cookie = canonical_cookie(&headers).expect("options authority validated canonical cookie");
-    let organizations = match crate::connect::organizations(&state, cookie.clone()).await {
+    let organizations = match organizations {
         Ok(organizations) => organizations,
         Err(_) => return create_options_error(StatusCode::SERVICE_UNAVAILABLE),
     };
@@ -1253,13 +1255,14 @@ pub(super) async fn create_options_fragment(
         super::credentials::github_app_installation_url(&state.github_app_slug);
     form.gvisor_available = organization.gvisor_environments;
     if !form.account_locked {
-        let options =
+        let mut options =
             match environment_connect::create_options(&state, cookie.clone(), &organization.id)
                 .await
             {
                 Ok(options) => options,
                 Err(_) => return create_options_error(StatusCode::SERVICE_UNAVAILABLE),
             };
+        let billing_overview = options.billing_overview.take();
         hydrate_options(&mut form, options);
         let candidate_return = if form.draft_return.requested() {
             format!("/{}/new/{}", organization.slug, form.draft_return.query())
@@ -1274,14 +1277,17 @@ pub(super) async fn create_options_fragment(
         let return_to =
             super::onboarding::safe_plan_return_to(&organization.slug, &candidate_return)
                 .unwrap_or_else(|| format!("/{}/new/", organization.slug));
-        form.plan_gate = crate::billing_connect::create_plan_gate(
-            &state,
-            cookie,
-            &organization.id,
-            organization.can_admin,
-            return_to,
-        )
-        .await;
+        if let Some(overview) = billing_overview.as_ref() {
+            form.plan_gate = crate::billing_connect::plan_gate_from_overview(
+                &state,
+                cookie,
+                &organization.id,
+                organization.can_admin,
+                return_to,
+                overview,
+            )
+            .await;
+        }
     }
     form.show_confidential_controls =
         state.confidential_storage_enabled || form.confidential_available;
@@ -3414,6 +3420,7 @@ mod tests {
                     cloud_activation_pending: false,
                     plan_limits: None,
                     gvisor_discount_percent: None,
+                    billing_overview: None,
                 },
             );
             let html = EnvironmentCreateFormTemplate {
@@ -5626,6 +5633,7 @@ mod tests {
             cloud_activation_pending: false,
             plan_limits: None,
             gvisor_discount_percent: None,
+            billing_overview: None,
             sources: crate::view::EnvironmentSourceFieldsView {
                 application_selection_enabled: true,
                 credential_selection_enabled: true,
@@ -5685,6 +5693,7 @@ mod tests {
             cloud_activation_pending: false,
             plan_limits: None,
             gvisor_discount_percent: None,
+            billing_overview: None,
             sources: crate::view::EnvironmentSourceFieldsView {
                 application_selection_enabled: true,
                 credential_selection_enabled: true,
@@ -5772,6 +5781,7 @@ mod tests {
             cloud_activation_pending: false,
             plan_limits: None,
             gvisor_discount_percent: None,
+            billing_overview: None,
             sources: crate::view::EnvironmentSourceFieldsView {
                 application_selection_enabled: true,
                 credential_selection_enabled: true,
@@ -6016,6 +6026,7 @@ mod tests {
             cloud_activation_pending: false,
             plan_limits: None,
             gvisor_discount_percent: None,
+            billing_overview: None,
             snapshots: vec![],
             presets: vec![crate::view::EnvironmentPresetOption {
                 id: "preset-id".to_owned(),
@@ -7276,6 +7287,7 @@ mod tests {
                     max_disk_gib: 120,
                 }),
                 gvisor_discount_percent: Some(50),
+                billing_overview: None,
             },
         );
         let payg_html = EnvironmentCreateFormTemplate {
@@ -7324,6 +7336,7 @@ mod tests {
                     max_disk_gib: 200,
                 }),
                 gvisor_discount_percent: Some(0),
+                billing_overview: None,
             },
         );
         let max_html = EnvironmentCreateFormTemplate {

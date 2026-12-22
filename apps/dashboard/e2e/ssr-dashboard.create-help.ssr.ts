@@ -384,3 +384,89 @@ test("field help ignores synthetic hover under a stationary click point", { tag:
     await expect(help).toBeHidden();
   }
 });
+
+test("Escape closes untouched Create Machine directly and unwinds nested popovers/menus/subscreens first", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+  await page.goto(`${origin}/reference/fixtures/create-sandbox-repository-picker.html`);
+
+  const drawer = page.locator("[data-drawer]");
+  await expect(drawer).toBeVisible();
+  // Display-only radios (start_from, profile_choice, etc.) must not mark an
+  // untouched Create Machine form dirty: Escape closes it without a discard prompt.
+  await page.keyboard.press("Escape");
+  await expect(page.locator("dialog.cw-discard-dialog[open]")).toHaveCount(0);
+  await expect(drawer).toBeHidden();
+
+  // Reopen Create Machine, drill into Credentials & secrets, open a nested
+  // help popover and nested cw-menu: Escape unwinds popover -> menu -> subscreen -> drawer.
+  await page.getByRole("link", { name: "Create Machine", exact: true }).click();
+  await expect(drawer).toBeVisible();
+  await drawer.locator('[data-sandbox-open="sources"]').click();
+  await expect(drawer.locator('[data-sandbox-detail="sources"]')).toBeVisible();
+
+  await drawer.getByRole("button", { name: "About application secrets" }).click();
+  const help = drawer.locator("#environment-create-secrets-help");
+  await expect(help).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+  await expect(drawer.locator('[data-sandbox-detail="sources"]')).toBeVisible();
+
+  // Mirror production's Manage secrets <details class="cw-menu"> inside Credentials & secrets.
+  await drawer.locator('[data-sandbox-detail="sources"]').evaluate((section) => {
+    const details = document.createElement("details");
+    details.className = "cw-menu";
+    details.setAttribute("open", "");
+    const summary = document.createElement("summary");
+    summary.textContent = "Manage secrets";
+    details.append(summary);
+    section.append(details);
+    summary.focus();
+  });
+  const manageSecrets = drawer.locator('[data-sandbox-detail="sources"] details.cw-menu');
+  await expect(manageSecrets).toHaveAttribute("open", "");
+
+  await page.keyboard.press("Escape");
+  await expect(manageSecrets).not.toHaveAttribute("open", "");
+  await expect(drawer.locator('[data-sandbox-detail="sources"]')).toBeVisible();
+  await expect(drawer).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(drawer.locator('[data-sandbox-detail="sources"]')).toBeHidden();
+  await expect(drawer).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(drawer).toBeHidden();
+});
+
+test("Escape closes nested menus inside native modal dialogs before closing the dialog", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+  await page.goto(`${origin}/reference/fixtures/edit-sandbox-sources-preview.html`);
+
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Edit Machine", exact: true });
+  await expect(dialog).toBeVisible();
+
+  await dialog.evaluate((el) => {
+    const details = document.createElement("details");
+    details.className = "cw-menu";
+    details.setAttribute("open", "");
+    const summary = document.createElement("summary");
+    summary.textContent = "Manage secrets";
+    details.append(summary);
+    el.append(details);
+    summary.focus();
+  });
+  const manageSecrets = dialog.locator("details.cw-menu");
+  await expect(manageSecrets).toHaveAttribute("open", "");
+
+  // 1st Escape: closes nested menu only; dialog stays open.
+  await page.keyboard.press("Escape");
+  await expect(manageSecrets).not.toHaveAttribute("open", "");
+  await expect(dialog).toBeVisible();
+
+  // 2nd Escape: closes the native modal dialog.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+});

@@ -218,7 +218,17 @@ pub(crate) async fn get_environment_create_options_core(
 ) -> AppResult<EnvironmentCreateOptionsBody> {
     require_org_member(&state.pool, user, org_id).await?;
 
-    let presets = list_presets(&state.pool, org_id).await.map_err(|e| {
+    let (presets, confidential_access) = tokio::join!(
+        list_presets(&state.pool, org_id),
+        crate::confidential_storage::require_confidential_access(
+            &state.pool,
+            state.confidential_storage_flags,
+            user,
+            org_id,
+            "confidential",
+        ),
+    );
+    let presets = presets.map_err(|e| {
         tracing::error!(error = %e, "list presets failed");
         coded(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -226,15 +236,7 @@ pub(crate) async fn get_environment_create_options_core(
             "failed to list presets",
         )
     })?;
-    let confidential_available = crate::confidential_storage::require_confidential_access(
-        &state.pool,
-        state.confidential_storage_flags,
-        user,
-        org_id,
-        "confidential",
-    )
-    .await
-    .is_ok();
+    let confidential_available = confidential_access.is_ok();
     Ok(EnvironmentCreateOptionsBody {
         presets,
         preview_base_domain: if preview_domain_is_valid(&state.preview_base_domain) {

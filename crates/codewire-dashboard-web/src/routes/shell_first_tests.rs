@@ -1087,3 +1087,79 @@ fn every_sidebar_template_loads_htmx_and_config() {
         "expected >=25 sidebar templates, saw {checked}"
     );
 }
+
+#[tokio::test]
+async fn create_options_and_secret_project_environments_overlap_session_and_org_reads() {
+    let csrf = crate::security::new_csrf_token();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ORIGIN, ORIGIN.parse().unwrap());
+    headers.insert(
+        header::COOKIE,
+        format!("codewire.session_token=synthetic-session; codewire_ssr_csrf={csrf}")
+            .parse()
+            .unwrap(),
+    );
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+        .build()
+        .unwrap();
+
+    // upstream() holds /api/auth/get-session and /ListOrganizations on a 2-party
+    // barrier; serial calls time out with 503 instead of reaching the downstream RPC.
+    let (up1, calls1) = upstream(Duration::from_secs(2)).await;
+    let dash1 = serve(crate::app(config(&up1.origin))).await;
+    let _ = client
+        .post(format!(
+            "{}/synthetic/_fragments/create-options",
+            dash1.origin
+        ))
+        .headers(headers.clone())
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("actor", "synthetic-account"),
+            ("organization", ORG),
+            ("draft_id", "00000000-0000-4000-8000-000000000003"),
+            ("draft_return", ""),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let recorded1 = calls1.lock().unwrap().clone();
+    assert_eq!(
+        count(&recorded1, "/api/auth/get-session"),
+        1,
+        "{recorded1:?}"
+    );
+    assert_eq!(count(&recorded1, "/ListOrganizations"), 1, "{recorded1:?}");
+    assert!(
+        count(&recorded1, "/GetEnvironmentCreateOptions") == 1,
+        "create-options must pass the concurrent session+org barrier: {recorded1:?}"
+    );
+
+    let (up2, calls2) = upstream(Duration::from_secs(2)).await;
+    let dash2 = serve(crate::app(config(&up2.origin))).await;
+    let resp2 = client
+        .post(format!(
+            "{}/synthetic/_fragments/secret-project-environments",
+            dash2.origin
+        ))
+        .headers(headers)
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("secret_project", ""),
+            ("selected_environment", ""),
+            ("source_fields_id", "environment-create"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let recorded2 = calls2.lock().unwrap().clone();
+    assert_eq!(
+        count(&recorded2, "/api/auth/get-session"),
+        1,
+        "{recorded2:?}"
+    );
+    assert_eq!(count(&recorded2, "/ListOrganizations"), 1, "{recorded2:?}");
+}

@@ -355,6 +355,11 @@ async fn create_choices_replace_create_with_billing_while_out_of_credit() {
     })
     .await;
     assert_eq!(status, StatusCode::OK, "{calls:?}");
+    assert_eq!(
+        count(&calls, "/GetBillingOverview"),
+        1,
+        "create-options must fetch GetBillingOverview at most once: {calls:?}"
+    );
     assert!(
         html.contains(r#"<div data-create-credit><p class="cw-alert cw-alert--info" role="status">Synthetic organization has no card yet, so it can't run cloud sandboxes. <a href="/synthetic/billing/" data-create-draft-setup>Add a card on its Billing page</a>; this draft is kept. Local sandboxes stay free: <code>cw create --local</code>.</p></div>"#),
         "{html}"
@@ -474,6 +479,11 @@ async fn create_says_it_waits_on_the_top_up_while_one_charges() {
     })
     .await;
     assert_eq!(status, StatusCode::OK, "{calls:?}");
+    assert_eq!(
+        count(&calls, "/GetBillingOverview"),
+        1,
+        "create-options must fetch GetBillingOverview at most once: {calls:?}"
+    );
     assert!(
         html.contains("Synthetic organization is out of credit until its automatic top-up charge comes through, usually within seconds; reload this page then. This draft is kept."),
         "{html}"

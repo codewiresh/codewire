@@ -121,6 +121,7 @@ pub(crate) struct PlanResourceLimits {
 pub(crate) struct CreateBillingContext {
     pub(crate) credit: CreditFacts,
     pub(crate) plan_limits: Option<PlanResourceLimits>,
+    pub(crate) overview: GetBillingOverviewResponse,
 }
 
 /// The organization's credit and active plan limits, as Create Sandbox reads
@@ -140,9 +141,11 @@ pub(crate) async fn create_billing_context(
     };
     let overview = overview.into_owned();
     let plan_limits = plan_limits_of(&overview);
+    let credit = facts_of(&overview);
     Some(CreateBillingContext {
-        credit: facts_of(&overview),
+        credit,
         plan_limits,
+        overview,
     })
 }
 
@@ -1315,6 +1318,57 @@ pub(crate) fn overview_plan_gate_state(
     }
 }
 
+/// Derives inline plan-gate facts from an already-fetched `GetBillingOverviewResponse`,
+/// avoiding a duplicate `GetBillingOverview` round trip when the caller already
+/// loaded billing context.
+pub(crate) async fn plan_gate_from_overview(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    can_admin: bool,
+    return_to: String,
+    overview: &GetBillingOverviewResponse,
+) -> Option<crate::view::PlanGateView> {
+    let gate_state = overview_plan_gate_state(overview)?;
+    let credit_balance = signup_credit_text(overview.credit_balance_nano_eur);
+    let (signup_credit, stripe_publishable_key) = if !overview.has_payment_method {
+        let billing = client(state, cookie);
+        let signup_credit_fut = async {
+            let amount = card_added_credit_nano_eur(state).await;
+            signup_credit_text(amount)
+        };
+        let key_fut = async {
+            if !can_admin {
+                return String::new();
+            }
+            match tokio::time::timeout(
+                START_TIMEOUT,
+                billing.list_payment_methods(ListPaymentMethodsRequest {
+                    org_id: org_id.to_owned(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            {
+                Ok(Ok(response)) => response.into_owned().publishable_key,
+                _ => String::new(),
+            }
+        };
+        tokio::join!(signup_credit_fut, key_fut)
+    } else {
+        (None, String::new())
+    };
+    Some(crate::view::PlanGateView {
+        state: gate_state.to_owned(),
+        credit_balance,
+        signup_credit,
+        has_payment_method: overview.has_payment_method,
+        stripe_publishable_key,
+        return_to,
+        error: String::new(),
+    })
+}
+
 /// Loads inline plan-gate facts for Create Sandbox (`/{slug}/new/` and
 /// `_fragments/create-options`). Returns `None` when the organization is
 /// eligible for Cloud compute or billing is unreachable (backend admission
@@ -1326,7 +1380,7 @@ pub(crate) async fn create_plan_gate(
     can_admin: bool,
     return_to: String,
 ) -> Option<crate::view::PlanGateView> {
-    let billing = client(state, cookie);
+    let billing = client(state, cookie.clone());
     let overview = match tokio::time::timeout(
         START_TIMEOUT,
         billing.get_billing_overview(GetBillingOverviewRequest {
@@ -1339,39 +1393,7 @@ pub(crate) async fn create_plan_gate(
         Ok(Ok(response)) => response.into_owned(),
         _ => return None,
     };
-    let gate_state = overview_plan_gate_state(&overview)?;
-    let credit_balance = signup_credit_text(overview.credit_balance_nano_eur);
-    let signup_credit = if !overview.has_payment_method {
-        let amount = card_added_credit_nano_eur(state).await;
-        signup_credit_text(amount)
-    } else {
-        None
-    };
-    let stripe_publishable_key = if can_admin && !overview.has_payment_method {
-        match tokio::time::timeout(
-            START_TIMEOUT,
-            billing.list_payment_methods(ListPaymentMethodsRequest {
-                org_id: org_id.to_owned(),
-                ..Default::default()
-            }),
-        )
-        .await
-        {
-            Ok(Ok(response)) => response.into_owned().publishable_key,
-            _ => String::new(),
-        }
-    } else {
-        String::new()
-    };
-    Some(crate::view::PlanGateView {
-        state: gate_state.to_owned(),
-        credit_balance,
-        signup_credit,
-        has_payment_method: overview.has_payment_method,
-        stripe_publishable_key,
-        return_to,
-        error: String::new(),
-    })
+    plan_gate_from_overview(state, cookie, org_id, can_admin, return_to, &overview).await
 }
 
 /// Whether `overview` shows the organization has already satisfied onboarding

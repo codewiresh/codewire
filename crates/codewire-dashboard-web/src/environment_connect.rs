@@ -60,6 +60,10 @@ pub(crate) struct EnvironmentCreateOptions {
     pub(crate) plan_limits: Option<crate::billing_connect::PlanResourceLimits>,
     /// Cached gVisor compute discount percentage (`0..=100`).
     pub(crate) gvisor_discount_percent: Option<u32>,
+    /// Raw billing overview from the single `GetBillingOverview` call so
+    /// callers can derive plan-gate state without a second RPC.
+    pub(crate) billing_overview:
+        Option<codewire_proto::codewire::console::v1::GetBillingOverviewResponse>,
 }
 
 fn transport(state: &AppState, cookie: HeaderValue) -> BrowserTransport {
@@ -560,14 +564,16 @@ pub(crate) async fn create_options(
         })
         .collect::<Result<Vec<_>, ConnectError>>()?;
 
-    let (credit_refusal, cloud_activation_pending, plan_limits) = match billing_context {
-        Some(ctx) => (
-            ctx.credit.create_refusal(),
-            ctx.credit.cloud_activation_pending,
-            ctx.plan_limits,
-        ),
-        None => (None, false, None),
-    };
+    let (credit_refusal, cloud_activation_pending, plan_limits, billing_overview) =
+        match billing_context {
+            Some(ctx) => (
+                ctx.credit.create_refusal(),
+                ctx.credit.cloud_activation_pending,
+                ctx.plan_limits,
+                Some(ctx.overview),
+            ),
+            None => (None, false, None, None),
+        };
     Ok(EnvironmentCreateOptions {
         presets,
         snapshots,
@@ -592,6 +598,7 @@ pub(crate) async fn create_options(
         cloud_activation_pending,
         plan_limits,
         gvisor_discount_percent: Some(gvisor_discount_percent),
+        billing_overview,
     })
 }
 

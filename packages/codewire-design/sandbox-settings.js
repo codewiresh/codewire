@@ -179,7 +179,7 @@
       const row = radio(name, option.value, copy);
       const input = row.querySelector("input");
       input.disabled = selectDisabled || option.disabled;
-      input.checked = option.selected;
+      input.defaultChecked = input.checked = option.selected;
       input.addEventListener("change", () => {
         select.value = option.value;
         select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -484,7 +484,7 @@
           setSpriteIcon(button.querySelector("use"), { standard: "icon-box", confidential: "icon-lock", gvisor: "icon-shield" }[tier.value]);
           for (const radio of form.querySelectorAll('[name="isolation_choice"]')) {
             const option = [...tier.options].find((item) => item.value === radio.value);
-            radio.checked = option?.selected || false;
+            radio.defaultChecked = radio.checked = option?.selected || false;
             radio.disabled = !option || option.disabled;
           }
         }
@@ -509,7 +509,7 @@
       const activeImage = !editingCustomImage && choices.find((choice) => choice.value === (image.value.trim() || image.placeholder));
       for (const choice of choices) {
         choice.disabled = snapshot;
-        choice.checked = activeImage ? choice === activeImage : !choice.value;
+        choice.defaultChecked = choice.checked = activeImage ? choice === activeImage : !choice.value;
       }
       const registryHint = form.querySelector("[data-custom-image-registry-hint]");
       if (registryHint) registryHint.hidden = snapshot || !custom;
@@ -553,7 +553,7 @@
       if ((isHost && source === "snapshot") || (preset?.value && source === "repositories")) source = "empty";
       start.hidden = Boolean(current || (fromPreset && !hasSnapshot));
       for (const input of start.querySelectorAll("input")) {
-        input.checked = source === input.value;
+        input.defaultChecked = input.checked = source === input.value;
         input.disabled = input.value === "snapshot" ? isHost || !snapshotSelect : input.value === "repositories" && Boolean(preset?.value);
       }
       if (repositories) {
@@ -768,7 +768,7 @@
     }
     back.addEventListener("click", goBack);
     panel.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape" || !current || panel.querySelector(":popover-open")) return;
+      if (event.key !== "Escape" || !current || panel.querySelector(":popover-open, details.cw-menu[open], .cw-menu-panel details[open]")) return;
       event.stopPropagation();
       event.preventDefault();
       goBack();
@@ -1093,7 +1093,7 @@
       dialogState.onOpen = applyPending;
       dialogState.onClose = () => { if (overview.isConnected) show("", { animate: false }); };
       dialogState.onEscape = (event) => {
-        if (!overview.isConnected || !current || dialog?.querySelector(":popover-open")) return;
+        if (!overview.isConnected || !current || dialog?.querySelector(":popover-open, details.cw-menu[open], .cw-menu-panel details[open]")) return;
         event.stopPropagation();
         event.preventDefault();
         goBack();

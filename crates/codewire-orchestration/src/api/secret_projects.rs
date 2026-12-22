@@ -166,27 +166,38 @@ pub(crate) async fn list_secret_projects_core(
         AppError::InternalMsg("failed to list secret projects".into())
     })?;
 
-    let mut projects: Vec<SecretProject> = Vec::with_capacity(rows.len());
+    let mut parsed_projects: Vec<SecretProject> = Vec::with_capacity(rows.len());
     for r in &rows {
-        let mut p = row_to_project(r)?;
-        let secrets = state
-            .secrets
-            .get_secret_metadata_at_path(&secret_project_path(org_id, &p.id))
-            .await
-            .map_err(|error| {
-                tracing::error!(
-                    error = %error,
-                    project_id = p.id,
-                    "secret-projects: count failed"
-                );
+        parsed_projects.push(row_to_project(r)?);
+    }
+
+    // Fetch per-project secret counts with bounded concurrency instead of N
+    // serial secret-store round trips, preserving SQL's ORDER BY p.name.
+    use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
+    const MAX_CONCURRENT_METADATA_READS: usize = 8;
+    let projects = stream::iter(parsed_projects)
+        .map(|mut p| async move {
+            let secrets = state
+                .secrets
+                .get_secret_metadata_at_path(&secret_project_path(org_id, &p.id))
+                .await
+                .map_err(|error| {
+                    tracing::error!(
+                        error = %error,
+                        project_id = p.id,
+                        "secret-projects: count failed"
+                    );
+                    AppError::InternalMsg("failed to list secret projects".into())
+                })?;
+            p.secret_count = i64::try_from(secrets.len()).map_err(|error| {
+                tracing::error!(error = %error, project_id = p.id, "secret-projects: count overflow");
                 AppError::InternalMsg("failed to list secret projects".into())
             })?;
-        p.secret_count = i64::try_from(secrets.len()).map_err(|error| {
-            tracing::error!(error = %error, project_id = p.id, "secret-projects: count overflow");
-            AppError::InternalMsg("failed to list secret projects".into())
-        })?;
-        projects.push(p);
-    }
+            Ok::<_, AppError>(p)
+        })
+        .buffered(MAX_CONCURRENT_METADATA_READS)
+        .try_collect::<Vec<_>>()
+        .await?;
     Ok(projects)
 }
 

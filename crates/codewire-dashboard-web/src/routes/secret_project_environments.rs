@@ -12,7 +12,7 @@ use codewire_project_proto::{SourceChoice, source_selection};
 use connectrpc::ErrorCode;
 
 use crate::{
-    auth::{authenticated_identity, enforce_two_factor},
+    auth::enforce_two_factor,
     environment_source_forms::exact_id,
     environment_sources,
     error::WebError,
@@ -119,7 +119,10 @@ pub(super) async fn fragment(
     {
         return error_response(StatusCode::FORBIDDEN);
     }
-    let identity = match authenticated_identity(&state, &headers).await {
+    let cookie = canonical_cookie(&headers).expect("authority validated canonical cookie");
+    let (identity, organizations) =
+        super::dashboard::identity_and_organizations(&state, &headers, cookie.clone()).await;
+    let identity = match identity {
         Ok(identity) => identity,
         Err(WebError::Unauthorized) => return error_response(StatusCode::UNAUTHORIZED),
         Err(_) => return error_response(StatusCode::SERVICE_UNAVAILABLE),
@@ -127,8 +130,7 @@ pub(super) async fn fragment(
     if enforce_two_factor(&identity).is_err() {
         return error_response(StatusCode::FORBIDDEN);
     }
-    let cookie = canonical_cookie(&headers).expect("authority validated canonical cookie");
-    let organizations = match crate::connect::organizations(&state, cookie.clone()).await {
+    let organizations = match organizations {
         Ok(organizations) => organizations,
         Err(_) => return error_response(StatusCode::SERVICE_UNAVAILABLE),
     };
