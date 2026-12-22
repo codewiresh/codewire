@@ -2123,3 +2123,348 @@ fn safe_plan_return_to_enforces_closed_same_org_allowlist() {
         );
     }
 }
+
+#[tokio::test]
+async fn default_payg_without_card_prompts_plan_picker_and_skip_advances_without_loop() {
+    let has_payment_method = Arc::new(AtomicBool::new(false));
+    let plan_is_pro = Arc::new(AtomicBool::new(false));
+    let two_factor_enabled = Arc::new(AtomicBool::new(false));
+    let has_github = Arc::new(AtomicBool::new(false));
+    let has_ai = Arc::new(AtomicBool::new(false));
+    let onboarding_completed = Arc::new(AtomicBool::new(false));
+
+    let mock_card = has_payment_method.clone();
+    let mock_pro = plan_is_pro.clone();
+    let mock_2fa = two_factor_enabled.clone();
+    let mock_gh = has_github.clone();
+    let mock_ai = has_ai.clone();
+    let mock_done = onboarding_completed.clone();
+
+    let router = Router::new().fallback(any(move |uri: Uri| {
+        let mock_card = mock_card.clone();
+        let mock_pro = mock_pro.clone();
+        let mock_2fa = mock_2fa.clone();
+        let mock_gh = mock_gh.clone();
+        let mock_ai = mock_ai.clone();
+        let mock_done = mock_done.clone();
+        async move {
+            let path = uri.path();
+            if path == "/api/auth/get-session" {
+                let body = serde_json::json!({
+                    "user": {
+                        "id": "user-1",
+                        "email": "test@example.test",
+                        "name": "Test User",
+                        "two_factor_enabled": mock_2fa.load(Ordering::SeqCst),
+                        "onboarding_completed": mock_done.load(Ordering::SeqCst),
+                        "cloud_activated": true,
+                    }
+                });
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body.to_string(),
+                )
+                    .into_response();
+            }
+            if path == "/api/auth/complete-onboarding" {
+                mock_done.store(true, Ordering::SeqCst);
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"completed":true}"#,
+                )
+                    .into_response();
+            }
+            if path.ends_with("/ListOrganizations") {
+                let bytes = ListOrganizationsResponse {
+                    organizations: vec![OrganizationMembership {
+                        organization: Some(Organization {
+                            id: "6bf8d155e84c4fc5b479b17022fe41dd".into(),
+                            name: "Example Org".into(),
+                            slug: "example-org".into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        role: OrgRole::Owner.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response();
+            }
+            if path.ends_with("/ListCredentials") {
+                let mut credentials = Vec::new();
+                if mock_gh.load(Ordering::SeqCst) {
+                    credentials.push(Credential {
+                        id: "cred-gh".into(),
+                        provider: "github".into(),
+                        authentication_kind: CredentialAuthenticationKind::Oauth.into(),
+                        status: CredentialStatus::Active.into(),
+                        ..Default::default()
+                    });
+                }
+                if mock_ai.load(Ordering::SeqCst) {
+                    credentials.push(Credential {
+                        id: "cred-ai".into(),
+                        provider: "claude".into(),
+                        authentication_kind: CredentialAuthenticationKind::ClaudeSignIn.into(),
+                        status: CredentialStatus::Active.into(),
+                        ..Default::default()
+                    });
+                }
+                let bytes = ListCredentialsResponse {
+                    credentials,
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response();
+            }
+            if path.ends_with("/GetBillingOverview") {
+                let is_pro = mock_pro.load(Ordering::SeqCst);
+                let bytes = GetBillingOverviewResponse {
+                    billing_enabled: true,
+                    unmetered: false,
+                    plan: if is_pro { "pro".into() } else { "payg".into() },
+                    status: "active".into(),
+                    has_payment_method: mock_card.load(Ordering::SeqCst),
+                    active_subscriptions: i32::from(is_pro),
+                    credit_balance_nano_eur: 3_000_000_000,
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response();
+            }
+            if path.ends_with("/GetSignupCredit") {
+                let bytes = codewire_proto::codewire::console::v1::GetSignupCreditResponse {
+                    amount_nano_eur: 3_000_000_000,
+                    card_added_credit_nano_eur: 20_000_000_000,
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response();
+            }
+            if path.ends_with("/ListPaymentMethods") {
+                let bytes = ListPaymentMethodsResponse {
+                    publishable_key: "pk_test_default_payg".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+    }));
+
+    let mock_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let mock_origin = format!("http://{}", mock_listener.local_addr().unwrap());
+    let mock = tokio::spawn(async move {
+        axum::serve(mock_listener, router).await.unwrap();
+    });
+
+    let app = crate::app(crate::Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        runtime_mode: crate::RuntimeMode::CurrentThread,
+        public_origin: "https://app.example.test".into(),
+        api_origin: mock_origin.parse().unwrap(),
+        credential_origin: mock_origin.parse().unwrap(),
+        identity_origin_string: mock_origin.clone(),
+        browser_api_origin: "https://app.example.test".into(),
+        billing_origin: mock_origin.parse().unwrap(),
+        docs_root: Default::default(),
+        confidential_storage_enabled: false,
+        turnstile_site_key: String::new(),
+        github_app_slug: String::new(),
+        github_app_client_id: String::new(),
+        support_email: None,
+        updates_site: None,
+        analytics: None,
+    });
+    let web_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let web_origin = format!("http://{}", web_listener.local_addr().unwrap());
+    let web = tokio::spawn(async move {
+        axum::serve(web_listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let csrf = new_csrf_token();
+    let base_cookie = format!("codewire.session_token=synthetic; codewire_ssr_csrf={csrf}");
+
+    // 1. Default payg + $3 signup credit without a card routes to /onboarding/plan.
+    for entry in [
+        "/onboarding",
+        "/onboarding/",
+        "/dashboard/",
+        "/setup-2fa?return_to=/dashboard/",
+    ] {
+        let res = client
+            .get(format!("{web_origin}{entry}"))
+            .header(header::COOKIE, &base_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER, "entry={entry}");
+        assert_eq!(
+            res.headers()[header::LOCATION],
+            "/example-org/onboarding/plan",
+            "entry={entry}"
+        );
+    }
+
+    // 2. GET /{slug}/onboarding/plan renders the plan picker with $3 credit, $20 card bonus, and Skip.
+    let plan_res = client
+        .get(format!("{web_origin}/example-org/onboarding/plan"))
+        .header(header::COOKIE, &base_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plan_res.status(), StatusCode::OK);
+    let plan_html = plan_res.text().await.unwrap();
+    assert!(plan_html.contains("Choose a plan to unlock Cloud"));
+    assert!(plan_html.contains("$3 free credit ready"));
+    assert!(plan_html.contains("+$20 with card"));
+    assert!(plan_html.contains(r#"action="/example-org/onboarding/plan/_actions/skip""#));
+    assert!(plan_html.contains(r#"data-card-plan="payg""#));
+
+    // 3. New org flow (?flow=org) ALSO renders the plan picker rather than redirecting away.
+    let org_plan_res = client
+        .get(format!("{web_origin}/example-org/onboarding/plan?flow=org"))
+        .header(header::COOKIE, &base_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(org_plan_res.status(), StatusCode::OK);
+    let org_plan_html = org_plan_res.text().await.unwrap();
+    assert!(org_plan_html.contains("Choose a plan to unlock Cloud"));
+    assert!(org_plan_html.contains(r#"href="/example-org/""#));
+
+    // 4. Skipping /onboarding/plan advances to 2FA and sets the skip cookie so entry routes never loop back.
+    let skip_res = client
+        .post(format!(
+            "{web_origin}/example-org/onboarding/plan/_actions/skip"
+        ))
+        .header(header::COOKIE, &base_cookie)
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!("_csrf={csrf}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(skip_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        skip_res.headers()[header::LOCATION],
+        "/example-org/onboarding/2fa"
+    );
+    let skipped_cookie_header = skip_res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with("codewire_onboarding_plan_skipped="))
+        .expect("skip action must set codewire_onboarding_plan_skipped cookie");
+    let skipped_pair = skipped_cookie_header.split(';').next().unwrap();
+    assert_eq!(skipped_pair, "codewire_onboarding_plan_skipped=example-org");
+
+    let cookie_after_skip = format!("{base_cookie}; {skipped_pair}");
+    for entry in [
+        "/onboarding",
+        "/dashboard/",
+        "/setup-2fa?return_to=/dashboard/",
+    ] {
+        let res = client
+            .get(format!("{web_origin}{entry}"))
+            .header(header::COOKIE, &cookie_after_skip)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::SEE_OTHER,
+            "after skip entry={entry}"
+        );
+        assert_eq!(
+            res.headers()[header::LOCATION],
+            "/example-org/onboarding/2fa",
+            "after skip entry={entry}"
+        );
+    }
+
+    // 5. Once 2FA, GitHub, and AI are completed after skipping plan, /dashboard/ finishes onboarding.
+    two_factor_enabled.store(true, Ordering::SeqCst);
+    has_github.store(true, Ordering::SeqCst);
+    has_ai.store(true, Ordering::SeqCst);
+    let finish_res = client
+        .get(format!("{web_origin}/dashboard/"))
+        .header(header::COOKIE, &cookie_after_skip)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finish_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(finish_res.headers()[header::LOCATION], "/example-org/");
+
+    // 6. PAYG WITH a saved card on file (or Pro) skips /onboarding/plan without needing the skip cookie.
+    onboarding_completed.store(false, Ordering::SeqCst);
+    two_factor_enabled.store(false, Ordering::SeqCst);
+    has_payment_method.store(true, Ordering::SeqCst);
+    let payg_card_res = client
+        .get(format!("{web_origin}/example-org/onboarding/plan"))
+        .header(header::COOKIE, &base_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(payg_card_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        payg_card_res.headers()[header::LOCATION],
+        "/example-org/onboarding/2fa"
+    );
+
+    has_payment_method.store(false, Ordering::SeqCst);
+    plan_is_pro.store(true, Ordering::SeqCst);
+    let pro_res = client
+        .get(format!("{web_origin}/example-org/onboarding/plan"))
+        .header(header::COOKIE, &base_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pro_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        pro_res.headers()[header::LOCATION],
+        "/example-org/onboarding/2fa"
+    );
+
+    web.abort();
+    mock.abort();
+}

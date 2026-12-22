@@ -54,6 +54,7 @@ pub(super) async fn dashboard(
         let progress = super::onboarding::resolve_onboarding_progress(
             &state,
             &identity,
+            &headers,
             cookie.clone(),
             orgs,
             (!query.org.is_empty()).then_some(query.org.as_str()),

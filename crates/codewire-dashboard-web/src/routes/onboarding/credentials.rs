@@ -194,10 +194,12 @@ pub(crate) async fn render_code_step(
         Err(response) => return response,
     };
     let (plan_done, credentials) = tokio::join!(
-        billing_connect::organization_has_active_plan(state, cookie.clone(), &org.id),
+        billing_connect::organization_onboarding_plan_done(state, cookie.clone(), &org.id),
         credentials_connect::list_credentials(state, cookie.clone()),
     );
     let plan_done = plan_done.unwrap_or(false);
+    let plan_step_done =
+        plan_done || crate::security::onboarding_plan_skipped_for_org(headers, &org.slug);
     let credentials = credentials.unwrap_or_default();
     let flags = CredentialFlags::from_credentials(&credentials);
     let has_feedback_or_dialog = in_place.is_some()
@@ -208,7 +210,7 @@ pub(crate) async fn render_code_step(
         if !flags.ai_done() {
             return redirect(format!("/{}/onboarding/ai", org.slug), headers);
         }
-        if !identity.onboarding_completed() && identity.two_factor_enabled() && plan_done {
+        if !identity.onboarding_completed() && identity.two_factor_enabled() && plan_step_done {
             mark_onboarding_completed_best_effort(state, cookie).await;
         }
         return redirect(format!("/{}/", org.slug), headers);
@@ -302,10 +304,12 @@ pub(crate) async fn render_ai_step(
         Err(response) => return response,
     };
     let (plan_done, credentials) = tokio::join!(
-        billing_connect::organization_has_active_plan(state, cookie.clone(), &org.id),
+        billing_connect::organization_onboarding_plan_done(state, cookie.clone(), &org.id),
         credentials_connect::list_credentials(state, cookie.clone()),
     );
     let plan_done = plan_done.unwrap_or(false);
+    let plan_step_done =
+        plan_done || crate::security::onboarding_plan_skipped_for_org(headers, &org.slug);
     let credentials = credentials.unwrap_or_default();
     let flags = CredentialFlags::from_credentials(&credentials);
     let has_feedback_or_dialog = in_place.is_some()
@@ -314,7 +318,7 @@ pub(crate) async fn render_ai_step(
         || !query.dialog.is_empty();
     if flags.ai_done()
         && identity.two_factor_enabled()
-        && plan_done
+        && plan_step_done
         && flags.code_done()
         && !has_feedback_or_dialog
     {

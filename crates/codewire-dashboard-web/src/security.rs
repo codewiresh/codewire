@@ -67,6 +67,37 @@ pub(crate) fn clear_onboarding_plan_cookie(public_origin: &str) -> String {
     clear_scoped_cookie(public_origin, ONBOARDING_PLAN_COOKIE, "/")
 }
 
+/// Records that the user explicitly skipped onboarding Step 2 (plan/card
+/// prompt) for an organization so revisiting `/onboarding`, `/dashboard/`, or
+/// `/setup-2fa` during the same onboarding session advances past Step 2 instead
+/// of looping back to `/{slug}/onboarding/plan`.
+pub(crate) const ONBOARDING_PLAN_SKIPPED_COOKIE: &str = "codewire_onboarding_plan_skipped";
+
+pub(crate) fn onboarding_plan_skipped_cookie(
+    public_origin: &str,
+    org_slug: &str,
+) -> Option<String> {
+    if !crate::view::valid_organization_slug(org_slug) {
+        return None;
+    }
+    lax_scoped_secret_cookie(
+        public_origin,
+        ONBOARDING_PLAN_SKIPPED_COOKIE,
+        org_slug,
+        "/",
+        ONBOARDING_PLAN_TTL_SECONDS,
+    )
+}
+
+pub(crate) fn onboarding_plan_skipped_for_org(headers: &HeaderMap, org_slug: &str) -> bool {
+    unique_cookie_value(headers, ONBOARDING_PLAN_SKIPPED_COOKIE)
+        .is_some_and(|slug| slug == org_slug)
+}
+
+pub(crate) fn clear_onboarding_plan_skipped_cookie(public_origin: &str) -> String {
+    clear_scoped_cookie(public_origin, ONBOARDING_PLAN_SKIPPED_COOKIE, "/")
+}
+
 pub(crate) fn canonical_cookie(headers: &HeaderMap) -> Result<HeaderValue, ()> {
     let token = session_cookie(headers).ok_or(())?;
     HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={token}")).map_err(|_| ())

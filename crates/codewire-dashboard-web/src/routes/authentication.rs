@@ -1011,7 +1011,8 @@ pub(super) async fn setup_two_factor(
             );
         }
         if let Ok(cookie) = canonical_cookie(&headers)
-            && !crate::billing_connect::organization_has_active_plan(&state, cookie, &org_id)
+            && !crate::security::onboarding_plan_skipped_for_org(&headers, &org_slug)
+            && !crate::billing_connect::organization_onboarding_plan_done(&state, cookie, &org_id)
                 .await
                 .unwrap_or(false)
         {

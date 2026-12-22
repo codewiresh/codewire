@@ -50,8 +50,15 @@ pub(in crate::routes) async fn welcome_page(
         .unwrap_or_default();
     if identity.cloud_activated() || orgs.iter().any(|org| !org.cloud_activation_pending) {
         if orgs.iter().any(|org| valid_organization_slug(&org.slug)) {
-            let progress =
-                resolve_onboarding_progress(&state, &identity, cookie.clone(), &orgs, None).await;
+            let progress = resolve_onboarding_progress(
+                &state,
+                &identity,
+                &headers,
+                cookie.clone(),
+                &orgs,
+                None,
+            )
+            .await;
             if let Some(next) = progress.first_incomplete_path() {
                 return redirect(next, &headers);
             }
@@ -98,10 +105,16 @@ pub(in crate::routes) async fn skip_plan_action(
         return error_page(WebError::CsrfRejected);
     }
     let next = next_after_plan_live(&state, &identity, cookie, &org.slug, false).await;
-    crate::security::with_response_cookie(
+    let mut response = crate::security::with_response_cookie(
         redirect(next, &headers),
         crate::security::clear_onboarding_plan_cookie(&state.public_origin),
-    )
+    );
+    if let Some(skipped_cookie) =
+        crate::security::onboarding_plan_skipped_cookie(&state.public_origin, &org.slug)
+    {
+        response = crate::security::with_response_cookie(response, skipped_cookie);
+    }
+    response
 }
 
 /// Step 6: Install the Codewire CLI (`GET /{slug}/onboarding/cli`), shown at
@@ -121,7 +134,7 @@ pub(in crate::routes) async fn cli_page(
             Err(response) => return response,
         };
     let (plan_done, credentials) = tokio::join!(
-        billing_connect::organization_has_active_plan(&state, cookie.clone(), &org.id),
+        billing_connect::organization_onboarding_plan_done(&state, cookie.clone(), &org.id),
         credentials_connect::list_credentials(&state, cookie),
     );
     let plan_done = plan_done.unwrap_or(false);
@@ -237,7 +250,7 @@ pub(in crate::routes) async fn waiting_page(
     let csrf = page_csrf_token(&headers);
     let step_done = [
         true,
-        facts.as_ref().is_some_and(|f| f.has_active_plan),
+        facts.as_ref().is_some_and(|f| f.plan_done),
         identity.two_factor_enabled(),
         true,
         true,

@@ -410,6 +410,7 @@ impl OnboardingProgress {
 pub(super) async fn resolve_onboarding_progress(
     state: &AppState,
     identity: &IdentityUser,
+    headers: &HeaderMap,
     cookie: axum::http::HeaderValue,
     orgs: &[OrganizationRow],
     preferred_slug: Option<&str>,
@@ -430,18 +431,20 @@ pub(super) async fn resolve_onboarding_progress(
         };
     };
     let can_list_credentials = enforce_two_factor(identity).is_ok();
-    let (plan_done, credentials) = if can_list_credentials {
+    let (billing_plan_done, credentials) = if can_list_credentials {
         let (plan, creds) = tokio::join!(
-            billing_connect::organization_has_active_plan(state, cookie.clone(), &org.id),
+            billing_connect::organization_onboarding_plan_done(state, cookie.clone(), &org.id),
             credentials_connect::list_credentials(state, cookie),
         );
         (plan.unwrap_or(false), creds.unwrap_or_default())
     } else {
-        let plan = billing_connect::organization_has_active_plan(state, cookie, &org.id)
+        let plan = billing_connect::organization_onboarding_plan_done(state, cookie, &org.id)
             .await
             .unwrap_or(false);
         (plan, Vec::new())
     };
+    let plan_done =
+        billing_plan_done || crate::security::onboarding_plan_skipped_for_org(headers, &org.slug);
     let flags = CredentialFlags::from_credentials(&credentials);
     OnboardingProgress {
         org_slug: org.slug.clone(),
@@ -489,7 +492,7 @@ pub(super) async fn entry_page(State(state): State<AppState>, headers: HeaderMap
         Err(error) => return error_page(error),
     };
     let progress =
-        resolve_onboarding_progress(&state, &identity, cookie.clone(), &orgs, None).await;
+        resolve_onboarding_progress(&state, &identity, &headers, cookie.clone(), &orgs, None).await;
     if let Some(next) = progress.first_incomplete_path() {
         return redirect(next, &headers);
     }
@@ -650,7 +653,8 @@ pub(super) async fn workspace_page(State(state): State<AppState>, headers: Heade
         && orgs.iter().any(|org| valid_organization_slug(&org.slug))
     {
         let progress =
-            resolve_onboarding_progress(&state, &identity, cookie.clone(), &orgs, None).await;
+            resolve_onboarding_progress(&state, &identity, &headers, cookie.clone(), &orgs, None)
+                .await;
         if let Some(next) = progress.first_incomplete_path() {
             return redirect(next, &headers);
         }
@@ -838,7 +842,7 @@ pub(super) async fn plan_page(
             Err(error) => return error_page(error),
         };
     let org_only = is_org_only_flow(&identity, &query.flow);
-    if facts.has_active_plan {
+    if facts.plan_done {
         let next = next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await;
         return redirect(next, &headers);
     }
@@ -1308,9 +1312,10 @@ pub(super) async fn two_factor_page(
         let next = next_after_plan_live(&state, &identity, cookie, &org.slug, false).await;
         return redirect(next, &headers);
     }
-    let plan_done = billing_connect::organization_has_active_plan(&state, cookie.clone(), &org.id)
-        .await
-        .unwrap_or(false);
+    let plan_done =
+        billing_connect::organization_onboarding_plan_done(&state, cookie.clone(), &org.id)
+            .await
+            .unwrap_or(false);
     let return_to = safe_auth_continuation(&query.return_to)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("/{}/onboarding/code", org.slug));
@@ -1545,9 +1550,10 @@ pub(super) async fn complete_action(
     )
     .await
     {
-        Ok(response) if response.status.is_success() => {
-            redirect(format!("/{}/", org.slug), &headers)
-        }
+        Ok(response) if response.status.is_success() => with_response_cookie(
+            redirect(format!("/{}/", org.slug), &headers),
+            crate::security::clear_onboarding_plan_skipped_cookie(&state.public_origin),
+        ),
         Ok(response) if response.status == StatusCode::UNAUTHORIZED => {
             login_redirect(&continuation, &headers)
         }

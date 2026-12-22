@@ -3464,8 +3464,11 @@ pub(crate) struct EnvironmentsPageView {
 pub(crate) struct SandboxStartView {
     /// What the standard cloud size costs an hour ("€0.2091"), when metered.
     pub(crate) hourly: Option<String>,
-    /// A card or positive credit balance is on file, so a cloud Sandbox can be created now.
-    pub(crate) has_card: bool,
+    /// A real saved payment method is on file (`overview.has_payment_method`).
+    pub(crate) has_payment_method: bool,
+    /// A saved payment method or positive credit balance is on file, so a cloud
+    /// Sandbox can be created now without adding a card first.
+    pub(crate) can_launch_cloud: bool,
     /// The organization has an active Cloud plan (or is unmetered / billing-disabled).
     pub(crate) has_active_plan: bool,
     /// The organization pays for cloud use (billing on and not unmetered).

@@ -486,7 +486,8 @@ pub(crate) fn sandbox_start_from_overview(
     });
     SandboxStartView {
         hourly: (metered && hourly > 0).then(|| euro_text(hourly)),
-        has_card: overview.has_payment_method || overview.credit_balance_nano_eur > 0,
+        has_payment_method: overview.has_payment_method,
+        can_launch_cloud: overview.has_payment_method || overview.credit_balance_nano_eur > 0,
         has_active_plan: overview_has_active_plan(overview),
         metered,
         cloud_activation_pending: overview.cloud_activation_pending,
@@ -1408,9 +1409,11 @@ pub(crate) async fn create_plan_gate(
     plan_gate_from_overview(state, cookie, org_id, can_admin, return_to, &overview).await
 }
 
-/// Whether `overview` shows the organization has already satisfied onboarding
-/// Step 2 (either billing is disabled/unmetered, an active/trialing/past_due
-/// plan is chosen, or an active subscription exists).
+/// Whether `overview` shows the organization has an active Cloud plan (billing
+/// disabled/unmetered, a reserved pending plan, an active/trialing/past_due
+/// named plan including default `payg`, or an active subscription). Used for
+/// Cloud Sandbox eligibility and account-home summaries, not onboarding Step 2
+/// prompting.
 pub(crate) fn overview_has_active_plan(overview: &GetBillingOverviewResponse) -> bool {
     if !overview.billing_enabled || overview.unmetered {
         return true;
@@ -1425,9 +1428,37 @@ pub(crate) fn overview_has_active_plan(overview: &GetBillingOverviewResponse) ->
     has_named_plan || overview.active_subscriptions > 0
 }
 
+/// Whether `overview` shows the organization has already satisfied onboarding
+/// Step 2 (billing disabled/unmetered, a reserved pending plan, an active
+/// subscription, an active/trialing/past_due paid plan, or `payg` with a saved
+/// payment method). Default `payg` without a saved card still prompts Step 2.
+pub(crate) fn overview_onboarding_plan_done(overview: &GetBillingOverviewResponse) -> bool {
+    if !overview.billing_enabled || overview.unmetered {
+        return true;
+    }
+    if !overview.pending_plan.trim().is_empty() {
+        return true;
+    }
+    if overview.active_subscriptions > 0 {
+        return true;
+    }
+    let plan = overview.plan.trim().to_ascii_lowercase();
+    let status = overview.status.trim().to_ascii_lowercase();
+    let status_ok =
+        status.is_empty() || matches!(status.as_str(), "active" | "trialing" | "past_due");
+    if !status_ok {
+        return false;
+    }
+    match plan.as_str() {
+        "pro" | "max" | "ultra" => true,
+        "payg" => overview.has_payment_method,
+        _ => false,
+    }
+}
+
 /// Lightweight check for whether an organization has already satisfied the
 /// onboarding plan step, without fetching Stripe payment methods.
-pub(crate) async fn organization_has_active_plan(
+pub(crate) async fn organization_onboarding_plan_done(
     state: &AppState,
     cookie: HeaderValue,
     org_id: &str,
@@ -1444,13 +1475,13 @@ pub(crate) async fn organization_has_active_plan(
             _ => crate::error::WebError::Connect(error),
         })?
         .into_owned();
-    Ok(overview_has_active_plan(&overview))
+    Ok(overview_onboarding_plan_done(&overview))
 }
 
 /// Reads the minimal billing overview and Stripe publishable key for onboarding Step 2 (#6659).
 pub(crate) struct OnboardingBillingFacts {
     pub(crate) billing_enabled: bool,
-    pub(crate) has_active_plan: bool,
+    pub(crate) plan_done: bool,
     pub(crate) has_payment_method: bool,
     pub(crate) credit_balance: Option<String>,
     pub(crate) pending_plan: String,
@@ -1479,12 +1510,12 @@ pub(crate) async fn onboarding_billing_facts(
             _ => crate::error::WebError::Connect(error),
         })?
         .into_owned();
-    let has_active_plan = overview_has_active_plan(&overview);
+    let plan_done = overview_onboarding_plan_done(&overview);
     let credit_balance = signup_credit_text(overview.credit_balance_nano_eur);
     if !overview.billing_enabled {
         return Ok(OnboardingBillingFacts {
             billing_enabled: false,
-            has_active_plan,
+            plan_done,
             has_payment_method: false,
             credit_balance,
             pending_plan: overview.pending_plan,
@@ -1509,7 +1540,7 @@ pub(crate) async fn onboarding_billing_facts(
     };
     Ok(OnboardingBillingFacts {
         billing_enabled: overview.billing_enabled,
-        has_active_plan,
+        plan_done,
         has_payment_method: overview.has_payment_method,
         credit_balance,
         pending_plan: overview.pending_plan,
@@ -2492,14 +2523,23 @@ mod tests {
         };
 
         // (a) No card + 0 credit (or negative) -> needs a card.
-        assert!(!sandbox_start_from_overview(&overview(false, 0)).has_card);
-        assert!(!sandbox_start_from_overview(&overview(false, -10_000_000)).has_card);
+        let empty = sandbox_start_from_overview(&overview(false, 0));
+        assert!(!empty.has_payment_method);
+        assert!(!empty.can_launch_cloud);
+        let negative = sandbox_start_from_overview(&overview(false, -10_000_000));
+        assert!(!negative.has_payment_method);
+        assert!(!negative.can_launch_cloud);
 
-        // (b) No card + positive credit balance -> ready to create a cloud sandbox.
-        assert!(sandbox_start_from_overview(&overview(false, 25_000_000_000)).has_card);
+        // (b) No card + positive credit balance -> ready to create a cloud sandbox,
+        //     but NEVER reported as having a saved payment method.
+        let credit_only = sandbox_start_from_overview(&overview(false, 25_000_000_000));
+        assert!(!credit_only.has_payment_method);
+        assert!(credit_only.can_launch_cloud);
 
-        // (c) Saved card + 0 credit -> ready to create a cloud sandbox.
-        assert!(sandbox_start_from_overview(&overview(true, 0)).has_card);
+        // (c) Saved card + 0 credit -> ready to create a cloud sandbox AND has payment method.
+        let card_only = sandbox_start_from_overview(&overview(true, 0));
+        assert!(card_only.has_payment_method);
+        assert!(card_only.can_launch_cloud);
     }
 
     #[test]
@@ -2535,5 +2575,87 @@ mod tests {
             status: "active".to_owned(),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn overview_onboarding_plan_done_prompts_uncarded_default_payg_without_blocking_cloud_create() {
+        let default_payg_with_signup_credit = GetBillingOverviewResponse {
+            billing_enabled: true,
+            unmetered: false,
+            plan: "payg".to_owned(),
+            status: "active".to_owned(),
+            has_payment_method: false,
+            active_subscriptions: 0,
+            pending_plan: String::new(),
+            credit_balance_nano_eur: 3_000_000_000,
+            ..Default::default()
+        };
+
+        // Onboarding Step 2 must still prompt uncarded default-payg orgs.
+        assert!(!overview_onboarding_plan_done(
+            &default_payg_with_signup_credit
+        ));
+        // Cloud Sandbox creation and account home must NOT treat default-payg as plan-gated.
+        assert!(overview_has_active_plan(&default_payg_with_signup_credit));
+        assert_eq!(
+            overview_plan_gate_state(&default_payg_with_signup_credit),
+            None
+        );
+        let start = sandbox_start_from_overview(&default_payg_with_signup_credit);
+        assert!(start.has_active_plan);
+        assert!(!start.has_payment_method);
+        assert!(start.can_launch_cloud);
+
+        // PAYG with a saved card on file satisfies Step 2.
+        let payg_with_card = GetBillingOverviewResponse {
+            has_payment_method: true,
+            ..default_payg_with_signup_credit.clone()
+        };
+        assert!(overview_onboarding_plan_done(&payg_with_card));
+
+        // Paid plans (active/trialing/past_due), pending plans, active subscriptions,
+        // unmetered, and billing-disabled orgs all satisfy Step 2.
+        for plan in ["pro", "max", "ultra"] {
+            for status in ["active", "trialing", "past_due"] {
+                let paid = GetBillingOverviewResponse {
+                    billing_enabled: true,
+                    plan: plan.to_owned(),
+                    status: status.to_owned(),
+                    ..Default::default()
+                };
+                assert!(
+                    overview_onboarding_plan_done(&paid),
+                    "{plan}/{status} should mark onboarding plan done"
+                );
+            }
+        }
+        assert!(overview_onboarding_plan_done(&GetBillingOverviewResponse {
+            pending_plan: "pro".to_owned(),
+            ..default_payg_with_signup_credit.clone()
+        }));
+        assert!(overview_onboarding_plan_done(&GetBillingOverviewResponse {
+            active_subscriptions: 1,
+            ..default_payg_with_signup_credit.clone()
+        }));
+        assert!(overview_onboarding_plan_done(&GetBillingOverviewResponse {
+            unmetered: true,
+            ..default_payg_with_signup_credit.clone()
+        }));
+        assert!(overview_onboarding_plan_done(&GetBillingOverviewResponse {
+            billing_enabled: false,
+            ..default_payg_with_signup_credit.clone()
+        }));
+
+        // Canceled / inactive plans with no active subscription still need Step 2.
+        assert!(!overview_onboarding_plan_done(
+            &GetBillingOverviewResponse {
+                billing_enabled: true,
+                plan: "pro".to_owned(),
+                status: "canceled".to_owned(),
+                has_payment_method: true,
+                active_subscriptions: 0,
+                ..Default::default()
+            }
+        ));
     }
 }

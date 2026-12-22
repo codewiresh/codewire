@@ -4845,9 +4845,10 @@ mod tests {
     #[test]
     fn the_start_panel_follows_billing_and_the_viewer() {
         use crate::view::SandboxStartView;
-        let metered = |has_card| SandboxStartView {
+        let metered = |has_payment_method| SandboxStartView {
             hourly: Some("$0.2091".into()),
-            has_card,
+            has_payment_method,
+            can_launch_cloud: has_payment_method,
             has_active_plan: true,
             metered: true,
             cloud_activation_pending: false,
@@ -4890,6 +4891,37 @@ mod tests {
         let html = render_start(None, true);
         assert!(html.contains("No Sandboxes found"));
         assert!(!html.contains("Start your first sandbox"));
+    }
+
+    #[test]
+    fn waiting_start_panel_never_claims_payment_method_saved_without_card() {
+        use codewire_proto::codewire::console::v1::GetBillingOverviewResponse;
+
+        let default_payg_no_card = GetBillingOverviewResponse {
+            billing_enabled: true,
+            unmetered: false,
+            plan: "payg".into(),
+            status: "active".into(),
+            has_payment_method: false,
+            credit_balance_nano_eur: 3_000_000_000,
+            cloud_activation_pending: true,
+            ..Default::default()
+        };
+        let start = crate::billing_connect::sandbox_start_from_overview(&default_payg_no_card);
+        assert!(!start.has_payment_method);
+        assert!(start.can_launch_cloud);
+        let html = render_start(Some(start), true);
+        assert!(!html.contains("Payment method saved"));
+        assert!(html.contains("Billing optional until activation"));
+
+        let payg_with_card = GetBillingOverviewResponse {
+            has_payment_method: true,
+            ..default_payg_no_card
+        };
+        let start_with_card = crate::billing_connect::sandbox_start_from_overview(&payg_with_card);
+        assert!(start_with_card.has_payment_method);
+        let html_with_card = render_start(Some(start_with_card), true);
+        assert!(html_with_card.contains("Payment method saved ($0 charged today)"));
     }
 
     /// Owner report (2026-10-01): a deleted Sandbox vanished at once behind a
