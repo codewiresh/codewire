@@ -2233,13 +2233,15 @@ async fn default_payg_without_card_prompts_plan_picker_and_skip_advances_without
             }
             if path.ends_with("/GetBillingOverview") {
                 let is_pro = mock_pro.load(Ordering::SeqCst);
+                // Match `codewire-billing/src/overview.rs`: any active plan status
+                // (including default uncarded `payg`) returns `active_subscriptions = 1`.
                 let bytes = GetBillingOverviewResponse {
                     billing_enabled: true,
                     unmetered: false,
                     plan: if is_pro { "pro".into() } else { "payg".into() },
                     status: "active".into(),
                     has_payment_method: mock_card.load(Ordering::SeqCst),
-                    active_subscriptions: i32::from(is_pro),
+                    active_subscriptions: 1,
                     credit_balance_nano_eur: 3_000_000_000,
                     ..Default::default()
                 }
@@ -2434,6 +2436,20 @@ async fn default_payg_without_card_prompts_plan_picker_and_skip_advances_without
         .unwrap();
     assert_eq!(finish_res.status(), StatusCode::SEE_OTHER);
     assert_eq!(finish_res.headers()[header::LOCATION], "/example-org/");
+
+    // 5b. A user who already completed onboarding creating a new default-payg org
+    // still sees the plan picker on GET /{slug}/onboarding/plan?flow=org (200, not 303).
+    assert!(onboarding_completed.load(Ordering::SeqCst));
+    let post_onboarding_org_plan = client
+        .get(format!("{web_origin}/example-org/onboarding/plan?flow=org"))
+        .header(header::COOKIE, &base_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_onboarding_org_plan.status(), StatusCode::OK);
+    let post_onboarding_org_plan_html = post_onboarding_org_plan.text().await.unwrap();
+    assert!(post_onboarding_org_plan_html.contains("Choose a plan to unlock Cloud"));
+    assert!(post_onboarding_org_plan_html.contains(r#"href="/example-org/""#));
 
     // 6. PAYG WITH a saved card on file (or Pro) skips /onboarding/plan without needing the skip cookie.
     onboarding_completed.store(false, Ordering::SeqCst);

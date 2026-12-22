@@ -1429,9 +1429,11 @@ pub(crate) fn overview_has_active_plan(overview: &GetBillingOverviewResponse) ->
 }
 
 /// Whether `overview` shows the organization has already satisfied onboarding
-/// Step 2 (billing disabled/unmetered, a reserved pending plan, an active
-/// subscription, an active/trialing/past_due paid plan, or `payg` with a saved
-/// payment method). Default `payg` without a saved card still prompts Step 2.
+/// Step 2 (billing disabled/unmetered, a reserved pending plan, an
+/// active/trialing/past_due paid or unlimited plan, `payg` with a saved
+/// payment method, or a non-`payg` active subscription). Default `payg`
+/// without a saved card still prompts Step 2 even though `codewire-billing`
+/// reports `active_subscriptions = 1` for any active plan status.
 pub(crate) fn overview_onboarding_plan_done(overview: &GetBillingOverviewResponse) -> bool {
     if !overview.billing_enabled || overview.unmetered {
         return true;
@@ -1439,21 +1441,20 @@ pub(crate) fn overview_onboarding_plan_done(overview: &GetBillingOverviewRespons
     if !overview.pending_plan.trim().is_empty() {
         return true;
     }
-    if overview.active_subscriptions > 0 {
-        return true;
-    }
     let plan = overview.plan.trim().to_ascii_lowercase();
     let status = overview.status.trim().to_ascii_lowercase();
     let status_ok =
         status.is_empty() || matches!(status.as_str(), "active" | "trialing" | "past_due");
+    if plan == "payg" {
+        return status_ok && overview.has_payment_method;
+    }
+    if overview.active_subscriptions > 0 {
+        return true;
+    }
     if !status_ok {
         return false;
     }
-    match plan.as_str() {
-        "pro" | "max" | "ultra" => true,
-        "payg" => overview.has_payment_method,
-        _ => false,
-    }
+    matches!(plan.as_str(), "pro" | "max" | "ultra" | "unlimited")
 }
 
 /// Lightweight check for whether an organization has already satisfied the
@@ -2579,21 +2580,30 @@ mod tests {
 
     #[test]
     fn overview_onboarding_plan_done_prompts_uncarded_default_payg_without_blocking_cloud_create() {
+        // Real `codewire-billing/src/overview.rs` shape: default active payg
+        // reports `active_subscriptions = 1` even with no saved payment method.
         let default_payg_with_signup_credit = GetBillingOverviewResponse {
             billing_enabled: true,
             unmetered: false,
             plan: "payg".to_owned(),
             status: "active".to_owned(),
             has_payment_method: false,
-            active_subscriptions: 0,
+            active_subscriptions: 1,
             pending_plan: String::new(),
             credit_balance_nano_eur: 3_000_000_000,
             ..Default::default()
         };
 
-        // Onboarding Step 2 must still prompt uncarded default-payg orgs.
+        // Onboarding Step 2 must still prompt uncarded default-payg orgs
+        // regardless of whether `active_subscriptions` is 1 or 0.
         assert!(!overview_onboarding_plan_done(
             &default_payg_with_signup_credit
+        ));
+        assert!(!overview_onboarding_plan_done(
+            &GetBillingOverviewResponse {
+                active_subscriptions: 0,
+                ..default_payg_with_signup_credit.clone()
+            }
         ));
         // Cloud Sandbox creation and account home must NOT treat default-payg as plan-gated.
         assert!(overview_has_active_plan(&default_payg_with_signup_credit));
@@ -2613,9 +2623,10 @@ mod tests {
         };
         assert!(overview_onboarding_plan_done(&payg_with_card));
 
-        // Paid plans (active/trialing/past_due), pending plans, active subscriptions,
-        // unmetered, and billing-disabled orgs all satisfy Step 2.
-        for plan in ["pro", "max", "ultra"] {
+        // Paid / unlimited plans (active/trialing/past_due), pending plans,
+        // non-payg active subscriptions, unmetered, and billing-disabled orgs
+        // all satisfy Step 2.
+        for plan in ["pro", "max", "ultra", "unlimited"] {
             for status in ["active", "trialing", "past_due"] {
                 let paid = GetBillingOverviewResponse {
                     billing_enabled: true,
@@ -2634,6 +2645,7 @@ mod tests {
             ..default_payg_with_signup_credit.clone()
         }));
         assert!(overview_onboarding_plan_done(&GetBillingOverviewResponse {
+            plan: String::new(),
             active_subscriptions: 1,
             ..default_payg_with_signup_credit.clone()
         }));
