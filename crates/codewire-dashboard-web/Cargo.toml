@@ -18,6 +18,7 @@ buffa-types = { workspace = true }
 codewire-access = { workspace = true }
 codewire-admin-proto = { workspace = true, features = ["client"] }
 codewire-audit-text = { workspace = true }
+codewire-dashboard-core = { workspace = true }
 codewire-oidc = { workspace = true }
 codewire-project = { workspace = true }
 codewire-project-proto = { workspace = true }
@@ -47,6 +48,7 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+codewire-dashboard-core = { workspace = true, features = ["test-support"] }
 codewire-workspace-hack.workspace = true
 tracing-subscriber = { workspace = true }
 

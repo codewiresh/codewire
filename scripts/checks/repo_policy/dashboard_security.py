@@ -17,7 +17,10 @@ from pathlib import Path
 
 from .shared import ROOT, argparse
 
-DASHBOARD_SRC = Path("crates/codewire-dashboard-web/src")
+DASHBOARD_SRCS = (
+    Path("crates/codewire-dashboard-core/src"),
+    Path("crates/codewire-dashboard-web/src"),
+)
 ROUTES_MOD = Path("crates/codewire-dashboard-web/src/routes/mod.rs")
 GITHUB_INSTALL_RS = Path("crates/codewire-dashboard-web/src/routes/credentials/github_install.rs")
 
@@ -125,28 +128,29 @@ def _strip_test_module(source: str) -> str:
 
 def _check_cookies(root: Path) -> list[str]:
     failures: list[str] = []
-    src_dir = root / DASHBOARD_SRC
-    if not src_dir.is_dir():
-        return [f"dashboard-security: missing {DASHBOARD_SRC}"]
-    for rs_file in sorted(src_dir.rglob("*.rs")):
-        if rs_file.name == "tests.rs" or rs_file.name.endswith("_tests.rs") or "tests" in rs_file.relative_to(src_dir).parts:
-            continue
-        body = _strip_test_module(rs_file.read_text(encoding="utf-8"))
-        for match in COOKIE_LITERAL_RE.finditer(body):
-            cookie = match.group(1)
-            rel = rs_file.relative_to(root)
-            line_no = body.count("\n", 0, match.start()) + 1
-            missing = []
-            if "HttpOnly" not in cookie:
-                missing.append("HttpOnly")
-            if "SameSite=Strict" not in cookie and "SameSite=Lax" not in cookie:
-                missing.append("SameSite=Strict|Lax")
-            if "Secure" not in cookie and "{secure}" not in cookie:
-                missing.append("Secure/{secure}")
-            if missing:
-                failures.append(
-                    f"dashboard-security: {rel}:{line_no} cookie literal missing {', '.join(missing)}: {cookie!r}"
-                )
+    for rel_src in DASHBOARD_SRCS:
+        src_dir = root / rel_src
+        if not src_dir.is_dir():
+            return [f"dashboard-security: missing {rel_src}"]
+        for rs_file in sorted(src_dir.rglob("*.rs")):
+            if rs_file.name == "tests.rs" or rs_file.name.endswith("_tests.rs") or "tests" in rs_file.relative_to(src_dir).parts:
+                continue
+            body = _strip_test_module(rs_file.read_text(encoding="utf-8"))
+            for match in COOKIE_LITERAL_RE.finditer(body):
+                cookie = match.group(1)
+                rel = rs_file.relative_to(root)
+                line_no = body.count("\n", 0, match.start()) + 1
+                missing = []
+                if "HttpOnly" not in cookie:
+                    missing.append("HttpOnly")
+                if "SameSite=Strict" not in cookie and "SameSite=Lax" not in cookie:
+                    missing.append("SameSite=Strict|Lax")
+                if "Secure" not in cookie and "{secure}" not in cookie:
+                    missing.append("Secure/{secure}")
+                if missing:
+                    failures.append(
+                        f"dashboard-security: {rel}:{line_no} cookie literal missing {', '.join(missing)}: {cookie!r}"
+                    )
     return failures
 
 
@@ -231,8 +235,10 @@ def self_test() -> list[str]:
     failures: list[str] = []
     with tempfile.TemporaryDirectory(prefix="dashboard-security-") as td:
         root = Path(td)
-        (root / DASHBOARD_SRC / "routes/credentials").mkdir(parents=True)
-        (root / DASHBOARD_SRC / "security.rs").write_text(
+        core_src, web_src = DASHBOARD_SRCS
+        (root / core_src).mkdir(parents=True)
+        (root / web_src / "routes/credentials").mkdir(parents=True)
+        (root / core_src / "security.rs").write_text(
             'fn ok() -> String { format!("c=v; Path=/; HttpOnly; SameSite=Lax{secure}") }\n',
             encoding="utf-8",
         )
@@ -249,7 +255,7 @@ def self_test() -> list[str]:
             failures.append(f"self-test: valid dashboard tree failed: {good}")
 
         # 1. Cookie missing HttpOnly fails.
-        (root / DASHBOARD_SRC / "security.rs").write_text(
+        (root / core_src / "security.rs").write_text(
             'fn bad() -> String { format!("c=v; Path=/; SameSite=Lax{secure}") }\n',
             encoding="utf-8",
         )
@@ -258,7 +264,7 @@ def self_test() -> list[str]:
             failures.append(f"self-test: missing HttpOnly not caught: {c_fail}")
 
         # 2. New POST route without DefaultBodyLimit fails.
-        (root / DASHBOARD_SRC / "security.rs").write_text(
+        (root / core_src / "security.rs").write_text(
             'fn ok() -> String { format!("c=v; Path=/; HttpOnly; SameSite=Strict{secure}") }\n',
             encoding="utf-8",
         )

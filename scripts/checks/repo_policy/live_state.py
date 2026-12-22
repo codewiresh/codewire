@@ -22,6 +22,7 @@ ALLOWLIST = "scripts/checks/contracts/live-state-allowlist.json"
 SCANNED_PREFIXES = (
     "crates/codewire-dashboard-web/templates/",
     "crates/codewire-dashboard-web/src/",
+    "crates/codewire-dashboard-core/src/",
     "packages/codewire-design/",
 )
 SCANNED_SUFFIXES = (".html", ".js", ".rs")

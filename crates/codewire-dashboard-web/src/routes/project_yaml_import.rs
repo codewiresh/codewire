@@ -23,8 +23,7 @@ use codewire_project::{
     parse_project_yaml, validate_repository_destinations,
 };
 use codewire_proto::codewire::v1::{
-    GithubRepositoryServiceClient, ProjectSkillSelection, ProjectSkillSource,
-    ReadGithubRepositoryProjectYamlRequest,
+    GithubRepositoryServiceClient, ReadGithubRepositoryProjectYamlRequest,
 };
 use connectrpc::{ConnectError, ErrorCode, client::ClientConfig};
 use serde::{Deserialize, Serialize};
@@ -800,54 +799,10 @@ fn validate_relative_skill_path(raw: &str, line_num: usize) -> Result<String, St
     Ok(parts.join("/"))
 }
 
-/// Formats `SkillSelection` entries for compact read-only display.
-pub(crate) fn format_skills_display(skills: &[SkillSelection]) -> Vec<String> {
-    skills
-        .iter()
-        .filter(|skill| skill.source == SkillSource::Repository)
-        .map(|skill| {
-            if skill.agents.is_empty() {
-                skill.reference.clone()
-            } else {
-                format!("{} ({})", skill.reference, skill.agents.join(", "))
-            }
-        })
-        .collect()
-}
-
-/// Formats proto `ProjectSkillSelection` entries for compact read-only display.
-pub(crate) fn format_proto_skills_display(skills: &[ProjectSkillSelection]) -> Vec<String> {
-    skills
-        .iter()
-        .filter(|skill| {
-            skill.source
-                == buffa::EnumValue::Known(ProjectSkillSource::PROJECT_SKILL_SOURCE_REPOSITORY)
-        })
-        .map(|skill| {
-            if skill.agents.is_empty() {
-                skill.reference.clone()
-            } else {
-                format!("{} ({})", skill.reference, skill.agents.join(", "))
-            }
-        })
-        .collect()
-}
-
-/// Formats repository `SkillSelection` entries back into textarea lines.
-pub(crate) fn format_skills_input_text(skills: &[SkillSelection]) -> String {
-    skills
-        .iter()
-        .filter(|skill| skill.source == SkillSource::Repository)
-        .map(|skill| {
-            if skill.agents.is_empty() {
-                skill.reference.clone()
-            } else {
-                format!("{} {}", skill.reference, skill.agents.join(","))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+#[cfg(test)]
+pub(crate) use codewire_dashboard_core::skills_display::{
+    format_skills_display, format_skills_input_text,
+};
 
 #[cfg(test)]
 mod tests {

@@ -10,7 +10,7 @@ depend on its caller is `no-store`, and anything cached says so in its own
 ## `edge-never-caches-per-caller`: per-caller responses are never stored at the edge
 
 Issues: #5054, #5123, #5072. Code: `keep_responses_private` and
-`HOME_CACHE_CONTROL` in `crates/codewire-dashboard-web/src/security.rs`; the
+`HOME_CACHE_CONTROL` in `crates/codewire-dashboard-core/src/security.rs`; the
 route walker in `crates/codewire-dashboard-web/src/routes/cache_policy_tests.rs`.
 
 - **Entry points:** the dashboard origin through Dev's real edge, as a

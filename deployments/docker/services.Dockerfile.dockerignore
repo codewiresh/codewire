@@ -80,6 +80,20 @@ crates/codewire-client-ffi/**
 !crates/codewire-client-ffi/benches/*.rs
 !crates/codewire-client-ffi/benches/*/main.rs
 
+crates/codewire-dashboard-core/**
+!crates/codewire-dashboard-core/Cargo.toml
+!crates/codewire-dashboard-core/build.rs
+!crates/codewire-dashboard-core/src/lib.rs
+!crates/codewire-dashboard-core/src/main.rs
+!crates/codewire-dashboard-core/src/bin/*.rs
+!crates/codewire-dashboard-core/src/bin/*/main.rs
+!crates/codewire-dashboard-core/examples/*.rs
+!crates/codewire-dashboard-core/examples/*/main.rs
+!crates/codewire-dashboard-core/tests/*.rs
+!crates/codewire-dashboard-core/tests/*/main.rs
+!crates/codewire-dashboard-core/benches/*.rs
+!crates/codewire-dashboard-core/benches/*/main.rs
+
 crates/codewire-dashboard-web/**
 !crates/codewire-dashboard-web/Cargo.toml
 !crates/codewire-dashboard-web/build.rs

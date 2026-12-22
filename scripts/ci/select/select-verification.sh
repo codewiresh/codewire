@@ -1465,6 +1465,7 @@ if [ "$event_selected" = false ]; then
         select_token rust_pkg_codewire
         select_token rust_pkg_codewire_cli
         select_token rust_pkg_codewire_client
+        select_token rust_pkg_codewire_dashboard_core
         select_token rust_pkg_codewire_dashboard_web
         select_token rust_pkg_codewire_orchestration
         select_token rust_pkg_codewire_orchestration_core
@@ -1482,6 +1483,7 @@ if [ "$event_selected" = false ]; then
         select_token rust_pkg_codewire
         select_token rust_pkg_codewire_cli
         select_token rust_pkg_codewire_client
+        select_token rust_pkg_codewire_dashboard_core
         select_token rust_pkg_codewire_dashboard_web
         select_token rust_pkg_codewire_orchestration
         select_token rust_pkg_codewire_orchestration_core
@@ -1497,6 +1499,7 @@ if [ "$event_selected" = false ]; then
         select_token rust_pkg_codewire
         select_token rust_pkg_codewire_cli
         select_token rust_pkg_codewire_client
+        select_token rust_pkg_codewire_dashboard_core
         select_token rust_pkg_codewire_dashboard_web
         select_token rust_pkg_codewire_orchestration
         select_token rust_pkg_codewire_orchestration_core
@@ -1853,6 +1856,7 @@ if [ "$event_selected" = false ]; then
           select_token rust_pkg_codewire_orchestration_core
           select_token rust_pkg_codewire_orchestration_worker
         select_token rust_pkg_codewire_orchestration_worker
+          select_token rust_pkg_codewire_dashboard_core
           select_token rust_pkg_codewire_dashboard_web
           select_token rust_pkg_codewire_cli
           ;;
@@ -1872,7 +1876,7 @@ if [ "$event_selected" = false ]; then
       if [ "$crate" != codewire-workspace-hack ]; then
         changed_crates["$crate"]=1
       fi
-      if [ "$crate" = codewire-dashboard-web ]; then
+      if [ "$crate" = codewire-dashboard-web ] || [ "$crate" = codewire-dashboard-core ]; then
         select_token deploy
         select_token edge_kind
         select_token web

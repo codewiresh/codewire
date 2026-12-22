@@ -836,7 +836,7 @@ fn declared_orchestration_origins_match_dashboard_without_overriding_kind() {
     let main = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
     let dashboard_config = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../codewire-dashboard-web/src/config.rs"
+        "/../codewire-dashboard-core/src/config.rs"
     ));
     assert!(main.contains(".unwrap_or_else(|_| \"http://127.0.0.1:5173\".into())"));
     assert!(dashboard_config.contains(".unwrap_or_else(|_| \"http://127.0.0.1:5173\".to_owned())"));

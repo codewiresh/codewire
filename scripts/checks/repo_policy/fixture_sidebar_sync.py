@@ -320,7 +320,7 @@ def _render_askama(source: str, env: dict[str, Any], templates_dir: Path) -> str
 
 
 # ---------------------------------------------------------------------------
-# View models mirroring crates/codewire-dashboard-web/src/view.rs
+# View models mirroring crates/codewire-dashboard-core/src/view.rs
 # ---------------------------------------------------------------------------
 
 
@@ -485,7 +485,7 @@ class _FixtureI18n:
             en_path = (
                 Path(__file__).resolve().parents[3]
                 / "crates"
-                / "codewire-dashboard-web"
+                / "codewire-dashboard-core"
                 / "locales"
                 / "en.toml"
             )

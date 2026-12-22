@@ -18,7 +18,7 @@ auth **/*token*/** crates/codewire-access/tests/fixtures/claude-oauth-token/READ
 auth **/*session_token* absent
 auth **/*cookie* crates/codewire-idp/src/oauth/state_cookie.rs
 auth **/*csrf* absent
-auth **/*api_key* crates/codewire-dashboard-web/src/personal_api_keys_connect.rs
+auth **/*api_key* crates/codewire-dashboard-core/src/personal_api_keys_connect.rs
 auth **/*api-key* apps/dashboard/e2e/ssr-dashboard.personal-api-keys-live.ssr.ts
 auth **/*apikey* libs/sdk-go/apikeys.go
 auth **/*permission* .gitea/workflows/github-app-permissions.yaml
@@ -28,7 +28,7 @@ auth **/*revoc* crates/codewire-cli/src/commands/credential_repository/revocatio
 auth **/*revoke* scripts/ci/release/revoke-github-app-token.sh
 auth **/*fenc* crates/codewire-coordinator/src/session/fenced.rs
 auth **/*suspen* crates/codewire-dashboard-web/src/routes/admin/account_suspension.rs
-auth **/*deletion* crates/codewire-dashboard-web/src/admin_account_deletion.rs
+auth **/*deletion* crates/codewire-dashboard-core/src/admin_account_deletion.rs
 auth **/*webhook* crates/codewire-billing/src/webhook.rs
 auth **/*signature* crates/codewire-cw-release/examples/verify-release-signatures.rs
 auth **/*attest* crates/codewire-orchestration-core/src/runtime/kubernetes/attestation.rs
@@ -64,7 +64,7 @@ auth crates/codewire-orchestration-worker/src/worker/setup_lease* crates/codewir
 auth crates/codewire-orchestration-worker/src/worker/setup_lease*/** crates/codewire-orchestration-worker/src/worker/setup_lease/stale_claim.rs
 auth crates/codewire-orchestration-worker/src/temporal/activity_run* crates/codewire-orchestration-worker/src/temporal/activity_run.rs
 auth crates/codewire-orchestration-worker/src/temporal/activity_run*/** absent
-auth crates/codewire-dashboard-web/src/transport.rs crates/codewire-dashboard-web/src/transport.rs
+auth crates/codewire-dashboard-core/src/transport.rs crates/codewire-dashboard-core/src/transport.rs
 auth libs/sdk-*/**/settings* libs/sdk-go/settings.go
 auth libs/sdk-*/**/_settings* libs/sdk-python/codewire/_settings.py
 auth crates/codewire-client/src/** crates/codewire-client/src/auth.rs
@@ -75,7 +75,7 @@ auth docs/dev/SANDBOX-IDENTITY.md docs/dev/SANDBOX-IDENTITY.md
 auth SPEC.md SPEC.md
 auth **/*invit* crates/codewire-dashboard-web/src/routes/invitations.rs
 auth **/*invit*/** crates/codewire-dashboard-web/src/routes/my_invitations/tests.rs
-auth crates/codewire-dashboard-web/src/admin_connect* crates/codewire-dashboard-web/src/admin_connect.rs
+auth crates/codewire-dashboard-core/src/admin_connect* crates/codewire-dashboard-core/src/admin_connect.rs
 credentials crates/codewire-credential-*/** crates/codewire-credential-bridge/Cargo.toml
 credentials crates/codewire-local-credentials/** crates/codewire-local-credentials/Cargo.toml
 credentials crates/codewire-platform-credentials/** crates/codewire-platform-credentials/Cargo.toml

@@ -98,6 +98,7 @@ NON_CLI_EXCLUDED_CRATES = (
     "crates/codewire-billing",
     "crates/codewire-client-ffi",
     "crates/codewire-coordinator",
+    "crates/codewire-dashboard-core",
     "crates/codewire-dashboard-web",
     "crates/codewire-desktop",
     "crates/codewire-egress-node",

@@ -81,7 +81,7 @@ map_token() {
     rust_pkg_codewire_daemon | transport_pkg_codewire_daemon)
       want "$token" workspace-services credentials ;;
     rust_pkg_codewire_daemon_bridge) want "$token" workspace-services ;;
-    rust_pkg_codewire_dashboard_web | web) want "$token" dashboard-browser ;;
+    rust_pkg_codewire_dashboard_web | rust_pkg_codewire_dashboard_core | web) want "$token" dashboard-browser ;;
     # The words of an audit event, for the dashboard's Audit log page and `cw audit`.
     rust_pkg_codewire_audit_text) want "$token" dashboard-browser ;;
     # The IdP and its OIDC library sign every browser in and own edge routes;
@@ -210,7 +210,7 @@ else
       case "$token" in
         rust_pkg_codewire_server_core | rust_pkg_codewire_orchestration | \
           rust_pkg_codewire_orchestration_core | rust_pkg_codewire_orchestration_worker | \
-          rust_pkg_codewire_dashboard_web | rust_pkg_codewire_cli)
+          rust_pkg_codewire_dashboard_web | rust_pkg_codewire_dashboard_core | rust_pkg_codewire_cli)
           crate="${token#rust_pkg_}"
           [[ "$changed_crates" == *" ${crate//_/-} "* ]] || continue
           ;;

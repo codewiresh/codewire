@@ -1,0 +1,50 @@
+[package]
+name = "codewire-dashboard-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license = "AGPL-3.0-only"
+description = "Core state, Connect clients, view models, and auth/security primitives for the Codewire dashboard."
+
+[features]
+# Test-only hooks for downstream dashboard-web route tests.
+test-support = []
+
+[dependencies]
+ammonia = { workspace = true }
+anyhow = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+buffa = { workspace = true }
+buffa-types = { workspace = true }
+codewire-access = { workspace = true }
+codewire-admin-proto = { workspace = true, features = ["client"] }
+codewire-egress-policy = { workspace = true }
+codewire-project = { workspace = true }
+codewire-project-proto = { workspace = true }
+codewire-proto = { workspace = true, features = ["client"] }
+codewire-server-core = { workspace = true, features = ["otel"] }
+codewire-workload-secrets = { workspace = true }
+codewire-workspace-image = { workspace = true }
+connectrpc = { workspace = true, features = ["client"] }
+http = { workspace = true }
+http-body-util = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+time = { workspace = true, features = ["formatting", "macros", "parsing", "serde-well-known"] }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+codewire-workspace-hack.workspace = true
+
+[lints]
+workspace = true

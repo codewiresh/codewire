@@ -24,6 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 E2E = "apps/dashboard/e2e"
 CRATE = "crates/codewire-dashboard-web"
+CRATES = (CRATE, "crates/codewire-dashboard-core")
 # Every signed-in page passes through these: a change runs the whole suite.
 SHARED = (
     "src/account_sessions.rs",
@@ -67,6 +68,17 @@ def spec_covers(root: Path) -> dict[str, set[str]]:
     return covers
 
 
+def _dashboard_relative(path: str) -> str | None:
+    for crate in CRATES:
+        if path.startswith((f"{crate}/src/", f"{crate}/templates/")):
+            return path[len(crate) + 1:]
+    return None
+
+
+def _dashboard_file_exists(root: Path, relative: str) -> bool:
+    return any((root / crate / relative).is_file() for crate in CRATES)
+
+
 def select(changed: list[str], covers: dict[str, set[str]], fixtures: set[str]) -> tuple[str, list[str]]:
     """("all", [reason]), ("specs", names) or ("only-changed", [])."""
     specs: set[str] = set()
@@ -74,8 +86,8 @@ def select(changed: list[str], covers: dict[str, set[str]], fixtures: set[str]) 
     for path in changed:
         if path.endswith(".md"):
             continue
-        if path.startswith((f"{CRATE}/src/", f"{CRATE}/templates/")):
-            relative = path[len(CRATE) + 1:]
+        relative = _dashboard_relative(path)
+        if relative is not None:
             covering = {name for name, files in covers.items() if relative in files}
             if not covering:
                 return "all", [f"{path} is shared or not mapped to a Kind dashboard spec"]
@@ -121,12 +133,12 @@ def check(root: Path) -> list[str]:
         if not files:
             problems.append(f"{name} has no `// covers:` lines")
         for relative in sorted(files):
-            if not (root / CRATE / relative).is_file():
+            if not _dashboard_file_exists(root, relative):
                 problems.append(f"{name} covers {relative}, which does not exist")
             if relative in SHARED:
                 problems.append(f"{name} covers the shared {relative}; a change to it runs every spec")
     for relative in SHARED:
-        if not (root / CRATE / relative).is_file():
+        if not _dashboard_file_exists(root, relative):
             problems.append(f"shared {relative} does not exist")
     return problems
 

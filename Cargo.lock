@@ -2002,6 +2002,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "codewire-dashboard-core"
+version = "0.1.0"
+dependencies = [
+ "ammonia",
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "buffa",
+ "buffa-types",
+ "codewire-access",
+ "codewire-admin-proto",
+ "codewire-egress-policy",
+ "codewire-project",
+ "codewire-project-proto",
+ "codewire-proto",
+ "codewire-server-core",
+ "codewire-workload-secrets",
+ "codewire-workspace-hack",
+ "codewire-workspace-image",
+ "connectrpc",
+ "http",
+ "http-body-util",
+ "rand 0.8.6",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "codewire-dashboard-web"
 version = "0.1.0"
 dependencies = [
@@ -2015,6 +2052,7 @@ dependencies = [
  "codewire-access",
  "codewire-admin-proto",
  "codewire-audit-text",
+ "codewire-dashboard-core",
  "codewire-egress-policy",
  "codewire-oidc",
  "codewire-project",

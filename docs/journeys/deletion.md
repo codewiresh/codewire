@@ -98,7 +98,7 @@ Issue: #3586. Not yet observed.
 Issue: #4541. Observed on Dev (`ea9855ea7d`, 2026-12-07); Production not yet observed. Code:
 `crates/codewire-server-core/src/org_deletion/admin.rs`,
 `crates/codewire-idp/src/organization_admin_delete.rs`,
-`crates/codewire-dashboard-web/src/admin_organization_deletion.rs`, and
+`crates/codewire-dashboard-core/src/admin_organization_deletion.rs`, and
 `crates/codewire-dashboard-web/src/routes/admin/organization_delete.rs`. The
 rules are in `docs/dev/AUTH-POLICY.md` under "Account deletion by an admin or
 the purge".

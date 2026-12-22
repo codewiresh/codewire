@@ -13,7 +13,7 @@ from .shared import *
 
 DEFINITION_OWNER = "crates/codewire-server-core/src/obs.rs"
 CALLERS = (
-    "crates/codewire-dashboard-web/src/transport.rs",
+    "crates/codewire-dashboard-core/src/transport.rs",
     "crates/codewire-egress-node/src/orchestration.rs",
     "crates/codewire-orchestration-core/src/credential_relay_client.rs",
     "crates/codewire-orchestration-core/src/egress/leader_forward.rs",

@@ -99,7 +99,7 @@ Issue: #5304. Code: `crates/codewire-dashboard-web/templates/admin-overview.html
 
 Issue: #5318. Code: `monthly_usage` in
 `crates/codewire-orchestration/src/api/admin.rs`, and `stats` in
-`crates/codewire-dashboard-web/src/admin_connect.rs`.
+`crates/codewire-dashboard-core/src/admin_connect.rs`.
 
 - **Entry points:** Admin → Overview (`/admin/`), signed in as a platform
   administrator.

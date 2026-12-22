@@ -1252,8 +1252,8 @@ Issue: #4762.
 Issue: #7016. Code: `crates/codewire-dashboard-web/templates/environment-list.html`,
 `crates/codewire-dashboard-web/templates/environment-row.html`,
 `crates/codewire-dashboard-web/templates/environment-lifetime.html`,
-`crates/codewire-dashboard-web/src/environment_connect.rs`,
-`crates/codewire-dashboard-web/src/view.rs`,
+`crates/codewire-dashboard-core/src/environment_connect.rs`,
+`crates/codewire-dashboard-core/src/view.rs`,
 `packages/codewire-design/routes/environments.css`.
 
 - **Entry points:** the Sandboxes page (`/<org>/`), on initial load and after a

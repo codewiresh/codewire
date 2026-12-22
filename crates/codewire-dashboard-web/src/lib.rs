@@ -4,87 +4,42 @@
 //! on the raw IdP session contract and product data stays on generated Connect
 //! services. Only the canonical browser session cookie crosses those bounds.
 
-mod account_home;
-mod account_native_sign_ins;
-mod account_sessions;
-mod account_sign_in_methods;
-mod account_two_factor;
-mod account_user_tokens;
-mod admin_account_deletion;
-mod admin_connect;
-mod admin_organization_deletion;
-mod admin_sandbox_counts;
 mod agentic;
 mod analytics;
-mod api_key_permissions;
-mod artifacts_connect;
 mod assets;
-mod assistant_channels_connect;
-mod audit_connect;
-mod auth;
-mod automations_connect;
-mod billing_banner;
-mod billing_connect;
-mod checkpoint_connect;
+#[cfg(test)]
+mod billing_connect_tests;
 mod compression;
-mod config;
-mod connect;
-mod credentials_connect;
-mod dependency;
 mod docs;
-mod environment_connect;
-mod environment_drafts;
-mod environment_source_forms;
-mod environment_sources;
-mod error;
-mod github_check;
-mod google_ads;
-mod hosts_connect;
-pub(crate) mod i18n;
-mod live_connect;
-mod mailto;
-mod mesh_connect;
-mod network_policies_connect;
-mod org_cache_connect;
-mod org_otel_connect;
-mod organization_connect;
-mod personal_api_keys_connect;
+#[cfg(test)]
+mod environment_sources_tests;
 mod playground;
-mod public_rates;
-mod raw_auth;
+#[cfg(test)]
+mod public_rates_tests;
 mod response;
 mod routes;
-mod sandbox_identity_connect;
-mod secret_binding;
-mod secrets_presets_connect;
-mod security;
 mod server_timing;
-mod singleflight;
-mod snapshot_connect;
-mod sse_heartbeat;
-mod state;
-mod tailscale_connect;
 mod templates;
+
+pub(crate) use codewire_dashboard_core::{
+    account_home, account_native_sign_ins, account_sessions, account_sign_in_methods,
+    account_two_factor, account_user_tokens, admin_account_deletion, admin_connect,
+    admin_organization_deletion, api_key_permissions, artifacts_connect,
+    assistant_channels_connect, audit_connect, auth, automations_connect, billing_banner,
+    billing_connect, checkpoint_connect, connect, credentials_connect, dependency,
+    environment_connect, environment_drafts, environment_source_forms, environment_sources, error,
+    github_check, google_ads, hosts_connect, i18n, live_connect, mesh_connect,
+    network_policies_connect, org_cache_connect, org_otel_connect, organization_connect,
+    personal_api_keys_connect, public_rates, raw_auth, sandbox_identity_connect, secret_binding,
+    secrets_presets_connect, security, snapshot_connect, sse_heartbeat, state, tailscale_connect,
+    time_display, transport, updates_connect, view,
+};
 #[cfg(test)]
-mod test_support;
-mod time_display;
-mod transport;
-mod updates_connect;
-mod usage_scale;
-mod view;
+pub(crate) use codewire_dashboard_core::{admin_sandbox_counts, test_support};
 
 use axum::Router;
 
-pub use config::{Config, RuntimeMode};
-
-/// The targets the dashboard writes logs for, each at its level and above,
-/// for `codewire_server_core::obs::init_traces_with_logs_from`. Nothing else
-/// in the dashboard, or in a library it uses, writes a log line.
-pub const LOG_TARGETS: &[(&str, tracing::Level)] = &[
-    updates_connect::LOG_TARGET,
-    config::LOG_TARGET,
-    google_ads::LOG_TARGET,
-];
+pub use codewire_dashboard_core::{Config, LOG_TARGETS, RuntimeMode};
 use state::AppState;
 
 /// Build the dashboard router without starting a listener.

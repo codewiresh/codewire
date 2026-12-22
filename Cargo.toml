@@ -10,6 +10,7 @@ members = [
     "crates/codewire-cache",
     "crates/codewire-client",
     "crates/codewire-client-ffi",
+    "crates/codewire-dashboard-core",
     "crates/codewire-dashboard-web",
     "crates/codewire-coordinator",
     "crates/codewire-daemon",
@@ -81,6 +82,7 @@ codewire-access = { path = "crates/codewire-access" }
 codewire = { path = "crates/codewire" }
 codewire-client = { path = "crates/codewire-client" }
 codewire-client-ffi = { path = "crates/codewire-client-ffi" }
+codewire-dashboard-core = { path = "crates/codewire-dashboard-core" }
 codewire-types = { path = "crates/codewire-types" }
 codewire-workspace-image = { path = "crates/codewire-workspace-image" }
 codewire-server-core = { path = "crates/codewire-server-core" }

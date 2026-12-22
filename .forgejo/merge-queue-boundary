@@ -75,7 +75,7 @@ crates/codewire-orchestration-worker/src/worker/setup_lease*
 crates/codewire-orchestration-worker/src/worker/setup_lease*/**
 crates/codewire-orchestration-worker/src/temporal/activity_run*
 crates/codewire-orchestration-worker/src/temporal/activity_run*/**
-crates/codewire-dashboard-web/src/transport.rs
+crates/codewire-dashboard-core/src/transport.rs
 libs/sdk-*/**/settings*
 libs/sdk-*/**/_settings*
 crates/codewire-client/src/**
@@ -86,7 +86,7 @@ docs/dev/SANDBOX-IDENTITY.md
 SPEC.md
 **/*invit*
 **/*invit*/**
-crates/codewire-dashboard-web/src/admin_connect*
+crates/codewire-dashboard-core/src/admin_connect*
 [credentials]
 crates/codewire-credential-*/**
 crates/codewire-local-credentials/**

@@ -57,6 +57,7 @@ crates/codewire-ui/**
 !crates/codewire-admin-proto/**
 !crates/codewire-audit-text/**
 !crates/codewire-daemon-proto/**
+!crates/codewire-dashboard-core/**
 !crates/codewire-dashboard-web/**
 !crates/codewire-egress-policy/**
 !crates/codewire-oidc/**
