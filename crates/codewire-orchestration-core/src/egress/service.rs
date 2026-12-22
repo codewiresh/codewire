@@ -596,11 +596,15 @@ impl EgressServiceState {
                 .get("runtimeClassName")
                 .and_then(serde_json::Value::as_str)
                 == Some(crate::sandbox::template::RUNTIME_CLASS_METAL_V2);
-        if facts.controllers.is_empty()
-            && (is_direct_warm || is_direct_confidential || is_metal_v2)
+        // On `metal-v2`, `claim_uid == sandbox_uid` stays constant across
+        // `stop_vm -> start_vm` while `pod_uid` rotates to a fresh per-boot
+        // incarnation UID (#8109).
+        let metal_v2_uids_match =
+            is_metal_v2 && binding.claim_uid == binding.sandbox_uid && !binding.pod_uid.is_empty();
+        let direct_uids_match = (is_direct_warm || is_direct_confidential)
             && binding.claim_uid == binding.pod_uid
-            && binding.sandbox_uid == binding.pod_uid
-        {
+            && binding.sandbox_uid == binding.pod_uid;
+        if facts.controllers.is_empty() && (direct_uids_match || metal_v2_uids_match) {
             return Ok(super::pre_switch::pod_whole_broker(facts));
         }
         let Some(controller) = facts.controllers.iter().find(|controller| {

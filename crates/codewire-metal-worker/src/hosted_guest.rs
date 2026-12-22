@@ -114,6 +114,7 @@ const HOSTED_PASSTHROUGH_ENV_KEYS: &[&str] = &[
 ];
 
 const SUPERVISOR_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const SUPERVISOR_DESTROY_TIMEOUT: Duration = Duration::from_millis(500);
 const SUPERVISOR_HIBERNATE_STOP_TIMEOUT: Duration = Duration::from_secs(360);
 
 #[derive(Serialize, Deserialize)]
@@ -2967,7 +2968,11 @@ impl VmmBackend for HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
         if let Some(active) = active {
-            stop_supervisor_child(active.child).await;
+            // Destroy permanently discards the VM and its workspace disk, so
+            // do not wait 10s for a graceful guest ACPI poweroff; give the
+            // supervisor a brief window to reap Cloud Hypervisor before
+            // SIGKILL (and cgroup.kill immediately after).
+            stop_supervisor_child_with_timeout(active.child, SUPERVISOR_DESTROY_TIMEOUT).await;
             active.live.finish_reader().await;
         }
         self.runtime_logs.remove(vm_id);

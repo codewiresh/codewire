@@ -3051,6 +3051,21 @@ async fn metal_v2_lockdown_refusal_accepts_broker_vm_and_refuses_unlabelled_or_m
         None
     );
 
+    // Resumed metal-v2 VM (`stop_vm -> start_vm`) rotates `pod_uid` while
+    // preserving `claim_uid == sandbox_uid`; lockdown check must still pass.
+    let mut resumed_binding = binding.clone();
+    resumed_binding.pod_uid = "55555555-5555-4555-8555-555555555555".into();
+    let mut resumed_guest = guest.clone();
+    resumed_guest.uid = resumed_binding.pod_uid.clone();
+    let mut resumed_facts = facts.clone();
+    resumed_facts.uid = Some(resumed_binding.pod_uid.clone());
+    assert_eq!(
+        svc.lockdown_refusal(&resumed_guest, &resumed_facts, &resumed_binding)
+            .await
+            .unwrap(),
+        None
+    );
+
     // Unlabelled metal-v2 VM is refused with NotBrokerMode.
     let mut unlabelled = facts.clone();
     unlabelled.labels.clear();
