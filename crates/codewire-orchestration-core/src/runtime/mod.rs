@@ -141,6 +141,13 @@ pub struct ClaimCreated {
     /// Optional member IP already known from the create response (e.g. metal-v2
     /// `VmRecord.virtual_ip`), avoiding a redundant follow-up `observe_member` GET.
     pub member_ip: Option<String>,
+    /// True when the guest verified and applied a signed inline workspace
+    /// binding over `HostedMessage::Tokens` and acknowledged via `TokensAck`
+    /// (#8109).
+    pub inline_bound: bool,
+    /// Guest daemon's Ed25519 SSH host public key returned in `TokensAck`
+    /// during inline vsock workspace binding (#8109).
+    pub host_public_key_openssh: Option<String>,
 }
 
 /// Live address of a just-bound Pod passed from `bind_before_ready` to
@@ -299,6 +306,8 @@ pub trait RuntimeClaims: Send + Sync {
             resource_version: None,
             freshly_created: false,
             member_ip: None,
+            inline_bound: false,
+            host_public_key_openssh: None,
         })
     }
 }

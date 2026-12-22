@@ -966,7 +966,283 @@ fn transport_failure(error: &ConnectError) -> String {
 
 /// Poll interval while a pre-booted warm standby waits for its claiming
 /// tenant's projected binding token file to appear (#8109).
-const PREBOOT_TOKEN_POLL: Duration = Duration::from_millis(10);
+const PREBOOT_TOKEN_POLL: Duration = Duration::from_millis(2);
+#[cfg(target_os = "linux")]
+const MAX_INLINE_BINDING_BYTES: usize = 32 * 1024;
+#[cfg(target_os = "linux")]
+const INLINE_BINDING_CLOCK_SKEW_SECS: i64 = 60;
+
+/// Result of binding either via verified inline vsock payload (`from_inline = true`)
+/// or via the standard `BindWorkspace` HTTPS RPC (`from_inline = false`).
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct InlineBindResult {
+    pub bound: BoundWorkspace,
+    /// When a pre-booted warm standby adopted orchestration's `claim_uid` from
+    /// a verified `SignedInlineBinding`, carries the adopted Pod UID.
+    pub adopted_pod_uid: Option<String>,
+    pub from_inline: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            _ => return None,
+        };
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "linux")]
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Fail-closed verification of `<token_dir>/inline-binding.json` carried over
+/// `HostedMessage::Tokens` (#8109). Returns `Ok(None)` when no inline binding
+/// file is present, `Ok(Some(...))` when every cryptographic and policy check
+/// passes, and `Err(reason)` when a present file fails verification (caller
+/// logs and falls back to `BindWorkspace` RPC).
+#[cfg(target_os = "linux")]
+pub(crate) async fn try_verify_inline_binding(
+    token_path: &Path,
+    config: &WorkspaceBindingConfig,
+    pubkey_hex: Option<&str>,
+    allow_pod_uid_adoption: bool,
+    now_unix_secs: i64,
+) -> Result<Option<(BoundWorkspace, Option<String>)>, &'static str> {
+    if config.measured().is_some() {
+        return Ok(None);
+    }
+    let Some(token_dir) = token_path.parent() else {
+        return Ok(None);
+    };
+    let inline_path = token_dir.join(codewire_daemon_proto::INLINE_BINDING_FILE_NAME);
+    let file = match tokio::fs::File::open(&inline_path).await {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("read_error"),
+    };
+    let Some(pubkey_hex) = pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("missing_pubkey");
+    };
+    let mut raw = Zeroizing::new(Vec::with_capacity(1024));
+    file.take((MAX_INLINE_BINDING_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|_| "read_error")?;
+    if raw.len() > MAX_INLINE_BINDING_BYTES {
+        return Err("oversized");
+    }
+    let inline: codewire_vmm_guest_probe::hosted_control::SignedInlineBinding =
+        serde_json::from_slice(&raw).map_err(|_| "malformed_json")?;
+    inline.validate().map_err(|_| "invalid_fields")?;
+    if inline.interception {
+        return Err("interception_unsupported");
+    }
+    if now_unix_secs > inline.expires_at_unix_secs
+        || now_unix_secs.saturating_add(INLINE_BINDING_CLOCK_SKEW_SECS) < inline.issued_at_unix_secs
+    {
+        return Err("expired_or_not_yet_valid");
+    }
+
+    // Token fencing: binding_token_sha256 must match the live projected token.
+    let binding_token = read_binding_token(token_path)
+        .await
+        .ok_or("binding_token_unavailable")?;
+    let expected_digest =
+        codewire_vmm_guest_probe::hosted_control::binding_token_sha256_hex(&binding_token);
+    if !ct_eq_bytes(
+        expected_digest.as_bytes(),
+        inline.binding_token_sha256.as_bytes(),
+    ) {
+        return Err("token_digest_mismatch");
+    }
+
+    // Ed25519 signature verification against immutable boot-time pubkey.
+    let key_bytes: [u8; 32] = decode_hex_bytes(pubkey_hex)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or("invalid_pubkey")?;
+    let verifying_key =
+        ed25519_dalek::VerifyingKey::from_bytes(&key_bytes).map_err(|_| "invalid_pubkey")?;
+    let sig_bytes: [u8; 64] = decode_hex_bytes(&inline.signature_hex)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or("invalid_signature_hex")?;
+    let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+    verifying_key
+        .verify_strict(&inline.canonical_signing_bytes(), &signature)
+        .map_err(|_| "signature_verification_failed")?;
+
+    // Pod UID fencing: non-prebooted VMs must match their boot pod_uid;
+    // pre-booted warm standbys may adopt the signed claim pod_uid.
+    let (effective_config, adopted_pod_uid) = if inline.pod_uid == config.pod_uid() {
+        (config.clone(), None)
+    } else if allow_pod_uid_adoption {
+        let adopted = config
+            .for_restored_pod(inline.pod_uid.clone(), None)
+            .map_err(|_| "invalid_adopted_pod_uid")?;
+        (adopted, Some(inline.pod_uid.clone()))
+    } else {
+        return Err("pod_uid_mismatch");
+    };
+
+    let fields = BindResponseFields {
+        environment_id: &inline.environment_id,
+        pod_uid: &inline.pod_uid,
+        operation_generation: inline.operation_generation,
+        daemon_credential: &inline.daemon_credential,
+        projection_selection_sha256: &inline.projection_selection_sha256,
+        managed_credential_clients: &inline.managed_credential_clients,
+        working_directory: &inline.working_directory,
+        server_url: &inline.server_url,
+    };
+    let binding = effective_config
+        .validate(&fields)
+        .map_err(|_| "binding_validation_failed")?
+        .with_interception(inline.interception);
+    Ok(Some((
+        BoundWorkspace {
+            binding,
+            access: None,
+            #[cfg(unix)]
+            defaults: None,
+            #[cfg(target_os = "linux")]
+            host_key_recorded: false,
+            #[cfg(target_os = "linux")]
+            build_cache: None,
+        },
+        adopted_pod_uid,
+    )))
+}
+
+/// Like [`bind_until_accepted`], checking for a verified signed inline binding
+/// carried over `HostedMessage::Tokens` before dialing `BindWorkspace` over
+/// HTTPS (#8109). Falls back cleanly to `BindWorkspace` if no inline binding is
+/// present or if verification fails.
+#[cfg(target_os = "linux")]
+pub(crate) async fn bind_until_accepted_with_inline(
+    client: &BindingClient,
+    config: &WorkspaceBindingConfig,
+    pubkey_hex: Option<&str>,
+    allow_pod_uid_adoption: bool,
+) -> InlineBindResult {
+    let timing = client.timing;
+    let mut backoff = timing.initial_backoff;
+    let mut attempts = 0_u64;
+    let mut logged_waiting_for_token = false;
+    let mut inline_checked_failed = false;
+    loop {
+        if !inline_checked_failed
+            && tokio::fs::try_exists(&client.token_path).await.ok() == Some(true)
+        {
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .unwrap_or(0);
+            match try_verify_inline_binding(
+                &client.token_path,
+                config,
+                pubkey_hex,
+                allow_pod_uid_adoption,
+                now,
+            )
+            .await
+            {
+                Ok(Some((bound, adopted_pod_uid))) => {
+                    tracing::info!(
+                        adopted_pod_uid = adopted_pod_uid.is_some(),
+                        "workspace binding accepted inline over vsock"
+                    );
+                    return InlineBindResult {
+                        bound,
+                        adopted_pod_uid,
+                        from_inline: true,
+                    };
+                }
+                Ok(None) => {
+                    // No inline binding file present; proceed with standard RPC.
+                    inline_checked_failed = true;
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        reason,
+                        "inline workspace binding verification failed; falling back to BindWorkspace RPC"
+                    );
+                    inline_checked_failed = true;
+                }
+            }
+        }
+        attempts = attempts.saturating_add(1);
+        let started = tokio::time::Instant::now();
+        let error = match client.attempt(config).await {
+            Ok(bound) => {
+                tracing::info!(
+                    attempts,
+                    access = bound.access.is_some(),
+                    "workspace binding accepted"
+                );
+                return InlineBindResult {
+                    bound,
+                    adopted_pod_uid: None,
+                    from_inline: false,
+                };
+            }
+            Err(error) => error,
+        };
+        if error == AttemptError::NotFound {
+            backoff = timing.initial_backoff;
+            tracing::debug!(
+                attempts,
+                "workspace binding not recorded yet; calling again"
+            );
+            tokio::time::sleep_until(started + timing.minimum_attempt).await;
+            continue;
+        }
+        if error == AttemptError::IdentityUnavailable
+            && tokio::fs::try_exists(&client.token_path).await.ok() == Some(false)
+        {
+            if !logged_waiting_for_token {
+                logged_waiting_for_token = true;
+                tracing::info!(
+                    "workspace binding waiting for projected binding token (pre-booted standby)"
+                );
+            }
+            backoff = timing.initial_backoff;
+            tokio::time::sleep(PREBOOT_TOKEN_POLL).await;
+            continue;
+        }
+        let pause = jittered(backoff);
+        tracing::warn!(
+            attempts,
+            outcome = error.label(),
+            retry_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
+            "workspace binding attempt failed; retrying"
+        );
+        tokio::time::sleep(pause).await;
+        backoff = (backoff * 2).min(timing.max_backoff);
+    }
+}
 
 /// Call until an accepted binding arrives. `not_found` is called again at
 /// once (paced to `minimum_attempt`); a missing token file in a pre-booted
@@ -974,6 +1250,7 @@ const PREBOOT_TOKEN_POLL: Duration = Duration::from_millis(10);
 /// binds immediately once `HostedMessage::Tokens` writes the token; every
 /// other outcome backs off exponentially with jitter. This never returns an
 /// error and never exits.
+#[allow(dead_code)]
 pub(crate) async fn bind_until_accepted(
     client: &BindingClient,
     config: &WorkspaceBindingConfig,

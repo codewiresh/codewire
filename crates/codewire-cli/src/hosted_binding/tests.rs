@@ -1308,3 +1308,182 @@ async fn daemon_restarted_flag_follows_installed_binding_and_not_fetch_bound_acc
     let flags = fixture.recorded.lock().unwrap().daemon_restarted.clone();
     assert_eq!(flags, vec![false, true, false]);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn inline_binding_verifies_ed25519_signature_token_fencing_and_fails_closed() {
+    use codewire_vmm_guest_probe::hosted_control::{SignedInlineBinding, binding_token_sha256_hex};
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    let dir = TempDir::new().unwrap();
+    let token_path = dir.path().join("token");
+    std::fs::write(&token_path, SYNTHETIC_PROJECTED_TOKEN).unwrap();
+    let roots_path = dir.path().join("ca.crt");
+    std::fs::write(
+        &roots_path,
+        "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+
+    let signing_key = SigningKey::from_bytes(&[7_u8; 32]);
+    let pubkey_hex: String = signing_key
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let wrong_pubkey_hex: String = SigningKey::from_bytes(&[9_u8; 32])
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let sign = |mut b: SignedInlineBinding| -> SignedInlineBinding {
+        let sig = signing_key.sign(&b.canonical_signing_bytes());
+        b.signature_hex = sig.to_bytes().iter().map(|x| format!("{x:02x}")).collect();
+        b
+    };
+
+    let now = 1_700_000_030_i64;
+    let base_inline = || {
+        sign(SignedInlineBinding {
+            environment_id: ENVIRONMENT.to_owned(),
+            pod_uid: POD.to_owned(),
+            operation_generation: 1,
+            daemon_credential: SYNTHETIC_CREDENTIAL.to_owned(),
+            projection_selection_sha256: String::new(),
+            managed_credential_clients: "v1:none".to_owned(),
+            working_directory: "/workspace".to_owned(),
+            server_url: "https://codewire.test".to_owned(),
+            interception: false,
+            migration_epoch: 1,
+            binding_token_sha256: binding_token_sha256_hex(SYNTHETIC_PROJECTED_TOKEN),
+            issued_at_unix_secs: 1_700_000_000,
+            expires_at_unix_secs: 1_700_000_060,
+            signature_hex: String::new(),
+        })
+    };
+
+    let make_config = |pod_uid: &str| {
+        let lookup = |name: &str| -> Option<OsString> {
+            match name {
+                WORKSPACE_BINDING_URL_ENV => Some("https://binding.internal:8087".into()),
+                WORKSPACE_POD_UID_ENV => Some(pod_uid.into()),
+                _ => None,
+            }
+        };
+        match HostedDaemonMode::from_lookup(lookup).unwrap() {
+            HostedDaemonMode::Binding(cfg) => cfg
+                .with_token_path(&token_path)
+                .with_tls_roots_file(&roots_path),
+            _ => panic!("expected binding mode"),
+        }
+    };
+
+    let inline_path = dir
+        .path()
+        .join(codewire_daemon_proto::INLINE_BINDING_FILE_NAME);
+    let config = make_config(POD);
+
+    // 1. Absent inline-binding.json returns Ok(None) (normal RPC path).
+    assert!(
+        try_verify_inline_binding(&token_path, &config, Some(&pubkey_hex), false, now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Valid signed inline binding succeeds and matches Pod UID.
+    std::fs::write(&inline_path, serde_json::to_vec(&base_inline()).unwrap()).unwrap();
+    let (bound, adopted) =
+        try_verify_inline_binding(&token_path, &config, Some(&pubkey_hex), false, now)
+            .await
+            .unwrap()
+            .expect("valid inline binding");
+    assert_eq!(bound.binding.environment_id().to_string(), ENVIRONMENT);
+    assert_eq!(bound.binding.operation_generation(), 1);
+    assert!(adopted.is_none());
+
+    // 3. Missing or wrong pubkey fails closed.
+    assert_eq!(
+        try_verify_inline_binding(&token_path, &config, None, false, now)
+            .await
+            .unwrap_err(),
+        "missing_pubkey"
+    );
+    assert_eq!(
+        try_verify_inline_binding(&token_path, &config, Some(&wrong_pubkey_hex), false, now)
+            .await
+            .unwrap_err(),
+        "signature_verification_failed"
+    );
+
+    // 4. Tampered credential fails signature check.
+    let mut tampered = base_inline();
+    tampered.daemon_credential = "tampered-credential".to_owned();
+    std::fs::write(&inline_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+    assert_eq!(
+        try_verify_inline_binding(&token_path, &config, Some(&pubkey_hex), false, now)
+            .await
+            .unwrap_err(),
+        "signature_verification_failed"
+    );
+
+    // 5. Expired payload fails closed.
+    std::fs::write(&inline_path, serde_json::to_vec(&base_inline()).unwrap()).unwrap();
+    assert_eq!(
+        try_verify_inline_binding(
+            &token_path,
+            &config,
+            Some(&pubkey_hex),
+            false,
+            1_700_000_061
+        )
+        .await
+        .unwrap_err(),
+        "expired_or_not_yet_valid"
+    );
+
+    // 6. Token fencing: rotating the projected token invalidates the signed binding.
+    std::fs::write(&token_path, "different.projected.token").unwrap();
+    assert_eq!(
+        try_verify_inline_binding(&token_path, &config, Some(&pubkey_hex), false, now)
+            .await
+            .unwrap_err(),
+        "token_digest_mismatch"
+    );
+    std::fs::write(&token_path, SYNTHETIC_PROJECTED_TOKEN).unwrap();
+
+    // 7. Interception=true is refused on the inline fast path.
+    let mut intercepted = base_inline();
+    intercepted.interception = true;
+    let intercepted = sign(intercepted);
+    std::fs::write(&inline_path, serde_json::to_vec(&intercepted).unwrap()).unwrap();
+    assert_eq!(
+        try_verify_inline_binding(&token_path, &config, Some(&pubkey_hex), false, now)
+            .await
+            .unwrap_err(),
+        "interception_unsupported"
+    );
+
+    // 8. Pod UID mismatch is refused when adoption is off, and adopted when on.
+    std::fs::write(&inline_path, serde_json::to_vec(&base_inline()).unwrap()).unwrap();
+    let standby_cfg = make_config(OTHER_POD);
+    assert_eq!(
+        try_verify_inline_binding(&token_path, &standby_cfg, Some(&pubkey_hex), false, now)
+            .await
+            .unwrap_err(),
+        "pod_uid_mismatch"
+    );
+    let (adopted_bound, adopted_uid) =
+        try_verify_inline_binding(&token_path, &standby_cfg, Some(&pubkey_hex), true, now)
+            .await
+            .unwrap()
+            .expect("preboot standby adopts signed pod_uid");
+    assert_eq!(adopted_uid.as_deref(), Some(POD));
+    assert_eq!(
+        adopted_bound.binding.environment_id().to_string(),
+        ENVIRONMENT
+    );
+}

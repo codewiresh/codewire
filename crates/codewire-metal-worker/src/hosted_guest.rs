@@ -167,6 +167,8 @@ pub(crate) enum HostedSupervisorReply {
         pid: u32,
         api_socket: PathBuf,
         vsock_socket: PathBuf,
+        #[serde(default)]
+        tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck,
     },
     RuntimeRecord {
         line: String,
@@ -344,6 +346,7 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
         pid: vm.pid(),
         api_socket: vm.api_socket().to_path_buf(),
         vsock_socket: vm.vsock_socket().to_path_buf(),
+        tokens_ack: vm.tokens_ack().clone(),
     })?;
 
     let mut armed_notified = false;
@@ -929,6 +932,11 @@ impl HostedGuestVmmBackend {
             }
         }
 
+        let inline_binding_pubkey = std::env::var("CW_METAL_EPOCH_VERIFIER_PUBKEY")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+
         let config = MetalHostedGuestConfig {
             runtime_root,
             cw_binary,
@@ -940,6 +948,7 @@ impl HostedGuestVmmBackend {
             binding_tls_roots_dir,
             hosted_env,
             pre_admitted_runtime: None,
+            inline_binding_pubkey,
         };
         let base_uid = std::env::var("CW_METAL_UID_BASE")
             .ok()
@@ -1740,6 +1749,7 @@ impl HostedGuestVmmBackend {
             egress_token: egress_token.to_owned(),
             custom_image,
             restore_generation: None,
+            inline_binding: spec.inline_binding.clone(),
         };
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
             config: self.config_for_supervisor().await,
@@ -1820,6 +1830,7 @@ impl HostedGuestVmmBackend {
                 pid,
                 api_socket,
                 vsock_socket,
+                ..
             } => (pid, api_socket, vsock_socket),
             HostedSupervisorReply::Error { message } => {
                 let _ = child.wait().await;
@@ -2345,6 +2356,7 @@ impl HostedGuestVmmBackend {
             u32,
             PathBuf,
             PathBuf,
+            codewire_vmm_guest_probe::hosted_control::TokensAck,
         ),
         WorkerError,
     > {
@@ -2359,6 +2371,7 @@ impl HostedGuestVmmBackend {
             egress_token: egress_token.to_owned(),
             custom_image: standby.custom_image.clone(),
             restore_generation: None,
+            inline_binding: spec.inline_binding.clone(),
         };
         let mut line = serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec })
             .map_err(|err| WorkerError::Vmm(format!("encode activate command: {err}")))?;
@@ -2402,6 +2415,7 @@ impl HostedGuestVmmBackend {
                 pid,
                 api_socket,
                 vsock_socket,
+                tokens_ack,
             } => Ok((
                 standby.child,
                 standby.stdin,
@@ -2411,6 +2425,7 @@ impl HostedGuestVmmBackend {
                 pid,
                 api_socket,
                 vsock_socket,
+                tokens_ack,
             )),
             HostedSupervisorReply::Error { message } => {
                 let _ = standby.child.wait().await;
@@ -2498,14 +2513,14 @@ impl VmmBackend for HostedGuestVmmBackend {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
         self.launch_with_claim_uid(spec, None)
             .await
-            .map(|(handle, _)| handle)
+            .map(|outcome| outcome.handle)
     }
 
     async fn launch_with_claim_uid(
         &self,
         spec: &VmmLaunchSpec,
         on_claim_uid_selected: Option<crate::vmm::ClaimUidSelectedCallback>,
-    ) -> Result<(VmmHandle, Option<String>), WorkerError> {
+    ) -> Result<crate::vmm::VmmLaunchOutcome, WorkerError> {
         let creds_dir = spec.vm_state_dir.join("credentials");
         let daemon_token =
             crate::fs_guard::read_regular_to_string_no_follow(&creds_dir.join("daemon.token"))
@@ -2556,14 +2571,19 @@ impl VmmBackend for HostedGuestVmmBackend {
             };
             if let Some(standby) = self.take_warm_standby(&warm_key) {
                 let standby_claim_uid = standby.claim_uid.clone();
-                if let Some(cb) = &on_claim_uid_selected {
-                    cb(&standby_claim_uid);
-                }
+                let activate_claim_uid = if spec.inline_binding.is_some() {
+                    claim_uid.as_str()
+                } else {
+                    if let Some(cb) = &on_claim_uid_selected {
+                        cb(&standby_claim_uid);
+                    }
+                    standby_claim_uid.as_str()
+                };
                 match self
                     .activate_standby(
                         standby,
                         spec,
-                        &standby_claim_uid,
+                        activate_claim_uid,
                         &daemon_token,
                         &egress_token,
                     )
@@ -2578,6 +2598,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                         pid,
                         api_socket,
                         vsock_socket,
+                        tokens_ack,
                     )) => {
                         let (api_socket, vsock_socket, vsock_root) = match validate_supervisor_ready(
                             &engine_root,
@@ -2602,6 +2623,16 @@ impl VmmBackend for HostedGuestVmmBackend {
                             stdout,
                             Arc::clone(&self.runtime_logs),
                         );
+                        let claim_uid_override = if tokens_ack.inline_bound {
+                            None
+                        } else {
+                            if let Some(cb) = &on_claim_uid_selected {
+                                cb(&standby_claim_uid);
+                            }
+                            Some(standby_claim_uid.clone())
+                        };
+                        let effective_claim_uid =
+                            claim_uid_override.as_deref().unwrap_or(claim_uid.as_str());
                         let handle = VmmHandle { pid, api_socket };
                         self.engine_roots
                             .lock()
@@ -2622,11 +2653,16 @@ impl VmmBackend for HostedGuestVmmBackend {
                             );
                         tracing::info!(
                             vm_id = %spec.vm_id,
-                            claim_uid = %standby_claim_uid,
+                            claim_uid = %effective_claim_uid,
+                            inline_bound = tokens_ack.inline_bound,
                             ?shape,
                             "claimed pre-booted warm-pool standby VM"
                         );
-                        return Ok((handle, Some(standby_claim_uid)));
+                        return Ok(crate::vmm::VmmLaunchOutcome {
+                            handle,
+                            claim_uid_override,
+                            tokens_ack,
+                        });
                     }
                     Err(err) => {
                         if let Some(cb) = &on_claim_uid_selected {
@@ -2655,7 +2691,14 @@ impl VmmBackend for HostedGuestVmmBackend {
                 .await
             {
                 match res {
-                    Ok(handle) => return Ok((handle, None)),
+                    Ok(handle) => {
+                        return Ok(crate::vmm::VmmLaunchOutcome {
+                            handle,
+                            claim_uid_override: None,
+                            tokens_ack:
+                                codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
+                        });
+                    }
                     Err(err) => {
                         tracing::warn!(
                             vm_id = %spec.vm_id,
@@ -2701,6 +2744,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             egress_token,
             custom_image,
             restore_generation: spec.restore_generation,
+            inline_binding: spec.inline_binding.clone(),
         };
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::ColdBoot {
             config: self.config_for_supervisor().await,
@@ -2749,12 +2793,13 @@ impl VmmBackend for HostedGuestVmmBackend {
             }
         };
 
-        let (pid, api_socket, vsock_socket) = match reply {
+        let (pid, api_socket, vsock_socket, tokens_ack) = match reply {
             HostedSupervisorReply::Ready {
                 pid,
                 api_socket,
                 vsock_socket,
-            } => (pid, api_socket, vsock_socket),
+                tokens_ack,
+            } => (pid, api_socket, vsock_socket, tokens_ack),
             HostedSupervisorReply::Error { message } => {
                 let _ = child.wait().await;
                 return Err(WorkerError::Vmm(format!(
@@ -2807,7 +2852,11 @@ impl VmmBackend for HostedGuestVmmBackend {
                 live,
             },
         );
-        Ok((handle, None))
+        Ok(crate::vmm::VmmLaunchOutcome {
+            handle,
+            claim_uid_override: None,
+            tokens_ack,
+        })
     }
 
     async fn pause(&self, _vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
@@ -3192,6 +3241,7 @@ mod tests {
             binding_tls_roots_dir: PathBuf::from("/nonexistent/binding-roots"),
             hosted_env: BTreeMap::new(),
             pre_admitted_runtime: None,
+            inline_binding_pubkey: None,
         };
         let key = compute_golden_snapshot_key_for_image(&config, 1, 1024, 120, None).unwrap();
         let custom_key = compute_golden_snapshot_key_for_image(
@@ -3284,6 +3334,7 @@ mod tests {
             netns_path: None,
             image_ref: None,
             restore_generation: None,
+            inline_binding: None,
         };
         assert!(
             backend

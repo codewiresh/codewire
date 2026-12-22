@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_DAEMON_GUEST_PORT, HostedSettings, HostedTokens, HostedWorkspaceInit,
+    SignedInlineBinding, TokensAck,
 };
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
@@ -73,6 +74,10 @@ pub struct MetalHostedGuestConfig {
     /// SHA-256 fallback) before launching Cloud Hypervisor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_admitted_runtime: Option<PreAdmittedMetalRuntime>,
+    /// Optional 64-hex-char Ed25519 public verifying key for signed inline
+    /// workspace bindings (`CODEWIRE_INLINE_BINDING_PUBKEY`, #8109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_binding_pubkey: Option<String>,
 }
 
 /// Parent-admitted immutable runtime artifacts and `cw-runtime` catalog disk
@@ -234,6 +239,10 @@ pub struct MetalHostedVmSpec {
     /// `start_vm` after a hibernated stop.
     #[serde(default)]
     pub restore_generation: Option<u64>,
+    /// Optional control-plane signed inline workspace binding carried over
+    /// `HostedMessage::Tokens` (#8109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_binding: Option<SignedInlineBinding>,
 }
 
 /// Pre-booted standby VM waiting at the vsock hosted-control gate with full
@@ -265,6 +274,7 @@ pub struct MetalHostedVm {
     running: RunningVm,
     guest_log_task: Option<tokio::task::JoinHandle<()>>,
     sleep: sleep::MetalSleepControl,
+    tokens_ack: TokensAck,
 }
 
 impl MetalHostedVm {
@@ -278,6 +288,10 @@ impl MetalHostedVm {
 
     pub fn vsock_socket(&self) -> &std::path::Path {
         &self.running.paths().vsock_socket
+    }
+
+    pub fn tokens_ack(&self) -> &TokensAck {
+        &self.tokens_ack
     }
 
     /// Wakes a paused VM (resumes Cloud Hypervisor + thaws guest `/workload`).
@@ -613,6 +627,7 @@ pub async fn activate_metal_hosted_standby_with_records(
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
         egress: Some(spec.egress_token.clone()),
+        inline_binding: spec.inline_binding.clone(),
     };
     tokens
         .validate()
@@ -627,24 +642,32 @@ pub async fn activate_metal_hosted_standby_with_records(
 
     let t_hand_over = Instant::now();
     let prebooted = prebooted_claim_uid.is_some();
-    if let Some(expected_uid) = prebooted_claim_uid {
-        if spec.claim_uid != expected_uid {
+    let tokens_ack = if let Some(expected_uid) = prebooted_claim_uid {
+        if spec.inline_binding.is_none() && spec.claim_uid != expected_uid {
             log_forwarder.abort();
             let _ = running.stop().await;
             return Err(PodRuntimeError::Setting(
                 "prebooted standby claim_uid mismatch",
             ));
         }
-        if let Err(error) = hosted::send_tokens_only(&running, tokens.clone()).await {
-            log_forwarder.abort();
-            let _ = running.stop().await;
-            return Err(error);
+        match hosted::send_tokens_with_ack(&running, tokens.clone()).await {
+            Ok(ack) => ack,
+            Err(error) => {
+                log_forwarder.abort();
+                let _ = running.stop().await;
+                return Err(error);
+            }
         }
-    } else if let Err(error) = hosted::hand_over(&running, hosted_settings, tokens.clone()).await {
-        log_forwarder.abort();
-        let _ = running.stop().await;
-        return Err(error);
-    }
+    } else {
+        match hosted::hand_over_with_ack(&running, hosted_settings, tokens.clone()).await {
+            Ok(ack) => ack,
+            Err(error) => {
+                log_forwarder.abort();
+                let _ = running.stop().await;
+                return Err(error);
+            }
+        }
+    };
     let hand_over_ms = t_hand_over.elapsed().as_millis();
 
     let sleep = match sleep::MetalSleepControl::attach(
@@ -663,9 +686,10 @@ pub async fn activate_metal_hosted_standby_with_records(
     };
 
     eprintln!(
-        "metal-hosted-timing: phase=activate vm_id={} prebooted={} hand_over_ms={} activate_total_ms={}",
+        "metal-hosted-timing: phase=activate vm_id={} prebooted={} inline_bound={} hand_over_ms={} activate_total_ms={}",
         spec.vm_id,
         prebooted,
+        tokens_ack.inline_bound,
         hand_over_ms,
         t_activate.elapsed().as_millis(),
     );
@@ -674,6 +698,7 @@ pub async fn activate_metal_hosted_standby_with_records(
         running,
         guest_log_task: Some(log_forwarder.into_task()),
         sleep,
+        tokens_ack,
     })
 }
 
@@ -701,6 +726,7 @@ pub async fn boot_metal_hosted_vm_with_records(
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
         egress: Some(spec.egress_token.clone()),
+        inline_binding: spec.inline_binding.clone(),
     };
     tokens
         .validate()
@@ -832,6 +858,23 @@ fn build_hosted_settings_for_claim_uid(
         format!("127.0.0.1:{HOSTED_DAEMON_GUEST_PORT}"),
     );
     env_map.insert("CODEWIRE_POD_UID".to_owned(), claim_uid.to_owned());
+    if let Some(pubkey) = cfg
+        .inline_binding_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        env_map.insert(
+            codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV.to_owned(),
+            pubkey.to_owned(),
+        );
+    }
+    if preboot_without_tokens {
+        env_map.insert(
+            codewire_daemon_proto::PREBOOT_STANDBY_ENV.to_owned(),
+            "true".to_owned(),
+        );
+    }
     env_map
         .entry("HOME".to_owned())
         .or_insert_with(|| "/home/codewire".to_owned());
@@ -1297,6 +1340,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
         egress: Some(spec.egress_token.clone()),
+        inline_binding: spec.inline_binding.clone(),
     };
     tokens
         .validate()
@@ -1516,6 +1560,7 @@ mod tests {
             binding_tls_roots_dir: PathBuf::from("/nonexistent/binding-roots"),
             hosted_env,
             pre_admitted_runtime: None,
+            inline_binding_pubkey: None,
         }
     }
 
@@ -1531,6 +1576,7 @@ mod tests {
             egress_token: "cwmv2.egress.payload.sig".to_owned(),
             custom_image: None,
             restore_generation: None,
+            inline_binding: None,
         }
     }
 

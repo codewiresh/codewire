@@ -126,6 +126,20 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     let measured = config.measured().is_some();
     #[cfg(target_os = "linux")]
     let bind_host_key = prepare_bind_host_key(&paths, &client);
+    #[cfg(target_os = "linux")]
+    let inline_binding_pubkey = std::env::var(codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    #[cfg(target_os = "linux")]
+    let preboot_standby = std::env::var(codewire_daemon_proto::PREBOOT_STANDBY_ENV)
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    #[cfg(target_os = "linux")]
+    let (egress_activation_tx, egress_activation_rx) =
+        tokio::sync::watch::channel(None::<hosted_egress::InlineEgressActivation>);
+    #[cfg(target_os = "linux")]
+    let egress_self_check_passed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Start the egress check / stream alongside workspace binding so the 2 s
     // silent-UDP self-check overlaps readiness and binding on cold creates and
     // finishes before claim on warm-pool members (#6200, #5602). A failing
@@ -139,6 +153,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         let health = refusal.as_ref().map(|refusal| refusal.egress());
         let prewarm_config =
             (standard_guest && prewarm_browser_enabled()).then(|| config.prewarm_config());
+        let self_check_passed = std::sync::Arc::clone(&egress_self_check_passed);
         let check = async move {
             let egress_check = async {
                 if carried {
@@ -153,8 +168,14 @@ pub(crate) async fn run_bound_hosted_daemon_with(
                 } else if sidecar_egress {
                     Ok(None)
                 } else if let Some(egress) = egress {
-                    let (trust, handle) =
-                        hosted_egress::start(egress, health.unwrap_or_default()).await?;
+                    let (trust, handle) = hosted_egress::start_with_inline_activation(
+                        egress,
+                        health.unwrap_or_default(),
+                        preboot_standby,
+                        egress_activation_rx,
+                        self_check_passed,
+                    )
+                    .await?;
                     Ok(Some((trust, handle)))
                 } else {
                     Ok(None)
@@ -181,6 +202,23 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         std::future::ready(anyhow::Ok(((), None::<codewire_daemon::PrewarmedBrowser>))),
         None::<UnboundPauseFn>,
     );
+    #[cfg(target_os = "linux")]
+    let (inline_result, check) = bind_with_check_and_pause(
+        || {
+            hosted_binding::bind_until_accepted_with_inline(
+                &client,
+                &config,
+                inline_binding_pubkey.as_deref(),
+                preboot_standby,
+            )
+        },
+        check,
+        WARM_IDLE_PAUSE_GRACE,
+        WARM_RESUME_BIND_GRACE,
+        pause_unbound,
+    )
+    .await?;
+    #[cfg(not(target_os = "linux"))]
     let (bound, check) = bind_with_check_and_pause(
         || hosted_binding::bind_until_accepted(&client, &config),
         check,
@@ -189,11 +227,44 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         pause_unbound,
     )
     .await?;
+    #[cfg(target_os = "linux")]
+    let (config, bound, inline_bound) = {
+        let mut cfg = config;
+        if let Some(adopted_uid) = inline_result.adopted_pod_uid {
+            cfg = cfg
+                .for_restored_pod(adopted_uid, None)
+                .context("adopt verified inline binding pod_uid")?;
+        }
+        (cfg, inline_result.bound, inline_result.from_inline)
+    };
     paths
         .install_binding(&bound.binding)
         .context("install hosted daemon binding")?;
     #[cfg(target_os = "linux")]
-    let recorded_host_key = keep_bind_host_key(&paths, &bound, bind_host_key);
+    let recorded_host_key = if inline_bound {
+        let adopted_key = adopt_inline_bind_host_key(&paths, &bound, bind_host_key);
+        let self_check_ok = egress_self_check_passed.load(std::sync::atomic::Ordering::Acquire);
+        write_inline_bind_ack(
+            &paths,
+            &bound.binding.environment_id().to_string(),
+            config.pod_uid(),
+            bound.binding.operation_generation(),
+            adopted_key.as_deref(),
+            self_check_ok,
+        );
+        if let Ok(pod_uid_uuid) = uuid::Uuid::parse_str(config.pod_uid()) {
+            let _ = egress_activation_tx.send(Some(hosted_egress::InlineEgressActivation {
+                pod_uid: pod_uid_uuid,
+                skip_handshake_gate: !bound.binding.interception(),
+            }));
+        }
+        // On pre-booted standbys, guest PID 1 returns `host_public_key_openssh`
+        // in `TokensAck` so orchestration records it in TX1; on cold/golden
+        // boots, `hosted_access` records it asynchronously once serving starts.
+        if preboot_standby { adopted_key } else { None }
+    } else {
+        keep_bind_host_key(&paths, &bound, bind_host_key)
+    };
     if config.measured().is_some() {
         submit_confidential_attestation_if_present(&client).await;
     }
@@ -464,6 +535,70 @@ fn keep_bind_host_key(
             tracing::error!(error = %error, "could not store the host key the bind recorded");
             None
         }
+    }
+}
+
+/// Stores the generated SSH host key during inline vsock binding and returns
+/// its OpenSSH public key line so it can be returned in `TokensAck` (#8109).
+#[cfg(target_os = "linux")]
+fn adopt_inline_bind_host_key(
+    paths: &codewire_daemon::hosted_state::HostedStatePaths,
+    bound: &hosted_binding::BoundWorkspace,
+    key: Option<codewire_workspace_access::daemon_access::PendingHostKey>,
+) -> Option<String> {
+    use codewire_workspace_access::daemon_access::HostKeyStore;
+    let key = key?;
+    match HostKeyStore::new(&paths.state_directory)
+        .adopt(bound.binding.operation_generation(), &key)
+    {
+        Ok(()) => Some(key.public_key_line()),
+        Err(error) => {
+            tracing::error!(error = %error, "could not store the inline-bound SSH host key");
+            None
+        }
+    }
+}
+
+/// Atomically publishes `/codewire/run/daemon/inline-bind-ack.json` so guest
+/// PID 1 can return `TokensAck` over `HostedMessage::Tokens` (#8109).
+#[cfg(target_os = "linux")]
+fn write_inline_bind_ack(
+    paths: &codewire_daemon::hosted_state::HostedStatePaths,
+    environment_id: &str,
+    pod_uid: &str,
+    operation_generation: u64,
+    host_public_key_openssh: Option<&str>,
+    egress_self_check_passed: bool,
+) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let ack = codewire_vmm_guest_probe::hosted_control::InlineBindAckFile {
+        environment_id: environment_id.to_owned(),
+        pod_uid: pod_uid.to_owned(),
+        operation_generation,
+        host_public_key_openssh: host_public_key_openssh.map(str::to_owned),
+        egress_self_check_passed,
+    };
+    let Ok(bytes) = serde_json::to_vec(&ack) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&paths.state_directory);
+    let tmp = paths.state_directory.join(format!(
+        ".{}",
+        codewire_daemon_proto::INLINE_BIND_ACK_FILE_NAME
+    ));
+    let dest = paths
+        .state_directory
+        .join(codewire_daemon_proto::INLINE_BIND_ACK_FILE_NAME);
+    let write_res = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+        .and_then(|()| std::fs::rename(&tmp, &dest));
+    if let Err(error) = write_res {
+        tracing::warn!(error = %error, "could not write inline-bind-ack.json");
     }
 }
 

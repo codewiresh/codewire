@@ -238,6 +238,8 @@ impl RuntimeClaims for KubernetesDriver {
             resource_version,
             freshly_created,
             member_ip: None,
+            inline_bound: false,
+            host_public_key_openssh: None,
         })
     }
 }

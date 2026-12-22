@@ -68,6 +68,7 @@ fn sample_create_req(idx: u32) -> CreateVmRequest {
         tenant_vni: None,
         migration_epoch: None,
         dedicated_cpu: false,
+        inline_binding: None,
     }
 }
 

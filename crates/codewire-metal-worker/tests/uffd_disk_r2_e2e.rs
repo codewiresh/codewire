@@ -83,6 +83,7 @@ fn cold_boot_request(vm_id: &str, org_id: &str) -> CreateVmRequest {
         tenant_vni: None,
         migration_epoch: None,
         dedicated_cpu: false,
+        inline_binding: None,
     }
 }
 
@@ -249,6 +250,7 @@ async fn snapshot_vm_indexes_sparse_memory_for_cross_node_peer_uffd_wake_and_nvm
             tenant_vni: None,
             migration_epoch: None,
             dedicated_cpu: false,
+            inline_binding: None,
         })
         .await
         .expect("wake vm-dst-1 from peer disk snapshot");
@@ -316,6 +318,7 @@ async fn snapshot_vm_indexes_sparse_memory_for_cross_node_peer_uffd_wake_and_nvm
             tenant_vni: None,
             migration_epoch: None,
             dedicated_cpu: false,
+            inline_binding: None,
         })
         .await
         .expect("wake vm-dst-2");
@@ -487,6 +490,7 @@ async fn snapshot_r2_aead_upload_and_cold_wake_with_nvme_read_through() {
             tenant_vni: None,
             migration_epoch: None,
             dedicated_cpu: false,
+            inline_binding: None,
         })
         .await
         .expect_err("cross-tenant R2 wake must fail");
@@ -519,6 +523,7 @@ async fn snapshot_r2_aead_upload_and_cold_wake_with_nvme_read_through() {
             tenant_vni: None,
             migration_epoch: None,
             dedicated_cpu: false,
+            inline_binding: None,
         })
         .await
         .expect("cold R2 wake");
@@ -635,6 +640,7 @@ async fn manager_uffd_fallback_policy_fail_closed_behavior() {
             tenant_vni: None,
             migration_epoch: None,
             dedicated_cpu: false,
+            inline_binding: None,
         })
         .await;
 

@@ -573,12 +573,18 @@ impl RuntimeClaims for MetalDriver {
                 freshly_created: false,
                 member_ip: (!existing.virtual_ip.is_unspecified())
                     .then(|| existing.virtual_ip.to_string()),
+                inline_bound: existing.inline_bound,
+                host_public_key_openssh: existing.host_public_key_openssh,
             });
         }
 
         let idx = self.pick_endpoint_index();
         let ep = &self.config.endpoints[idx];
-        let claim_uid = Uuid::new_v4().to_string();
+        let claim_uid = claim
+            .inline_binding
+            .as_ref()
+            .map(|spec| spec.pod_uid.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
         let vcpus = u32::try_from((claim.cpu_millicores.max(1_000) + 999) / 1_000).unwrap_or(1);
         let memory_mib = u32::try_from(claim.memory_mib.max(512)).unwrap_or(512);
         let disk_gib = u32::try_from(claim.disk_gib.max(10)).unwrap_or(10);
@@ -593,6 +599,36 @@ impl RuntimeClaims for MetalDriver {
             .vip_allocator
             .allocate(tenant_vni)
             .context("allocate stable tenant-scoped virtual IP")?;
+        let daemon_token = format_metal_v2_token(AttestTokenKind::Daemon, &vm_id);
+        let egress_token = format_metal_v2_token(AttestTokenKind::Egress, &vm_id);
+        let inline_binding = claim.inline_binding.as_ref().map(|spec| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .unwrap_or(0);
+            let mut signed = codewire_vmm_guest_probe::hosted_control::SignedInlineBinding {
+                environment_id: claim.environment_id.clone(),
+                pod_uid: claim_uid.clone(),
+                operation_generation: claim.operation_generation,
+                daemon_credential: spec.daemon_credential.clone(),
+                projection_selection_sha256: spec.projection_selection_sha256.clone(),
+                managed_credential_clients: spec.managed_credential_clients.clone(),
+                working_directory: spec.working_directory.clone(),
+                server_url: spec.server_url.clone(),
+                interception: false,
+                migration_epoch: INITIAL_MIGRATION_EPOCH,
+                binding_token_sha256:
+                    codewire_vmm_guest_probe::hosted_control::binding_token_sha256_hex(
+                        &daemon_token,
+                    ),
+                issued_at_unix_secs: now,
+                expires_at_unix_secs: now.saturating_add(60),
+                signature_hex: String::new(),
+            };
+            self.epoch_authority.sign_inline_binding(&mut signed);
+            signed
+        });
         let req = CreateVmRequest {
             vm_id: vm_id.clone(),
             environment_id: claim.environment_id.clone(),
@@ -605,14 +641,15 @@ impl RuntimeClaims for MetalDriver {
                 disk_gib,
             },
             launch_mode,
-            daemon_token: format_metal_v2_token(AttestTokenKind::Daemon, &vm_id),
-            egress_token: format_metal_v2_token(AttestTokenKind::Egress, &vm_id),
+            daemon_token,
+            egress_token,
             image_digest: None,
             image_ref: claim.image_ref.clone(),
             virtual_ip: Some(virtual_ip),
             tenant_vni: Some(tenant_vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
             dedicated_cpu: claim.dedicated_cpu,
+            inline_binding,
         };
 
         // Record the target worker before awaiting `POST /v1/vms` so guest
@@ -652,6 +689,8 @@ impl RuntimeClaims for MetalDriver {
                 freshly_created: false,
                 member_ip: (!existing.virtual_ip.is_unspecified())
                     .then(|| existing.virtual_ip.to_string()),
+                inline_bound: existing.inline_bound,
+                host_public_key_openssh: existing.host_public_key_openssh,
             });
         }
         let response = match raw_response
@@ -690,6 +729,8 @@ impl RuntimeClaims for MetalDriver {
             resource_version: None,
             freshly_created: true,
             member_ip: (!record.virtual_ip.is_unspecified()).then(|| record.virtual_ip.to_string()),
+            inline_bound: record.inline_bound,
+            host_public_key_openssh: record.host_public_key_openssh,
         })
     }
 }

@@ -122,6 +122,7 @@ fn tokens(binding: &str) -> HostedTokens {
         binding: binding.to_owned(),
         credential: None,
         egress: None,
+        inline_binding: None,
     }
 }
 

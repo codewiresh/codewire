@@ -128,6 +128,45 @@ fn sha256_hex_prefix(input: &[u8], bytes: usize) -> String {
     hex
 }
 
+/// Unsigned workspace binding inputs passed from `try_metal_v2_inline_create`
+/// into `MetalDriver::claim_with_details` so `MetalDriver` can sign a
+/// `SignedInlineBinding` bound to the per-VM `daemon_token` and carry it over
+/// `HostedMessage::Tokens` (#8109).
+#[derive(Clone)]
+pub struct InlineBindingSpec {
+    pub pod_uid: String,
+    pub daemon_credential: String,
+    pub projection_selection_sha256: String,
+    pub managed_credential_clients: String,
+    pub working_directory: String,
+    pub server_url: String,
+}
+
+impl std::fmt::Debug for InlineBindingSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InlineBindingSpec")
+            .field("pod_uid", &self.pod_uid)
+            .field("daemon_credential", &"[REDACTED]")
+            .field(
+                "projection_selection_sha256",
+                &self.projection_selection_sha256,
+            )
+            .field(
+                "managed_credential_clients",
+                &self.managed_credential_clients,
+            )
+            .field("working_directory", &self.working_directory)
+            .field("server_url", &self.server_url)
+            .finish()
+    }
+}
+
+impl Drop for InlineBindingSpec {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.daemon_credential);
+    }
+}
+
 /// Inputs for one environment-scoped SandboxClaim.
 #[derive(Debug, Clone, Default)]
 pub struct ClaimOpts {
@@ -156,6 +195,9 @@ pub struct ClaimOpts {
     /// checkpoint restore to stage `sandbox-<env_id>-r<gen>` alongside the
     /// untouched prior incarnation, #6819). Defaults to `claim_name(&environment_id)`.
     pub claim_name_override: Option<String>,
+    /// Optional plain non-intercepted inline workspace binding spec for
+    /// `metal-v2` warm claims (#8109).
+    pub inline_binding: Option<InlineBindingSpec>,
 }
 
 /// Build `sandbox-` + environment ID, truncated to the 63-character

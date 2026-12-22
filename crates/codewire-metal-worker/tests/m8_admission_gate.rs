@@ -660,6 +660,7 @@ fn create_request(vm_id: &str, launch_mode: LaunchMode) -> CreateVmRequest {
         tenant_vni: None,
         migration_epoch: None,
         dedicated_cpu: false,
+        inline_binding: None,
     }
 }
 

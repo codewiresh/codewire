@@ -667,6 +667,49 @@ impl MetalVmManager {
             chown_if_root(&disk_path, uid_slot.uid, uid_slot.gid)?;
         }
 
+        let verified_inline_binding = match req.inline_binding {
+            Some(inline) => {
+                let now = OffsetDateTime::now_utc().unix_timestamp();
+                let token_ok = inline.binding_token_sha256
+                    == codewire_vmm_guest_probe::hosted_control::binding_token_sha256_hex(
+                        &req.daemon_token,
+                    )
+                    && inline.environment_id == req.environment_id
+                    && inline.pod_uid == req.claim_uid
+                    && inline.operation_generation == req.operation_generation
+                    && !inline.interception;
+                match (token_ok, &self.epoch_verifier) {
+                    (true, Some(verifier))
+                        if verifier.verify_inline_binding(&inline, now).is_ok() =>
+                    {
+                        Some(inline)
+                    }
+                    (false, _) => {
+                        tracing::warn!(
+                            vm_id = %req.vm_id,
+                            "inline workspace binding failed token/identity fencing; falling back to BindWorkspace"
+                        );
+                        None
+                    }
+                    (true, None) => {
+                        tracing::debug!(
+                            vm_id = %req.vm_id,
+                            "no epoch verifier configured on metal worker; skipping inline workspace binding"
+                        );
+                        None
+                    }
+                    (true, Some(_)) => {
+                        tracing::warn!(
+                            vm_id = %req.vm_id,
+                            "inline workspace binding failed Ed25519 signature verification; falling back to BindWorkspace"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
         let launch_spec = VmmLaunchSpec {
             vm_id: req.vm_id.clone(),
             vm_state_dir: vm_state_dir.clone(),
@@ -679,6 +722,7 @@ impl MetalVmManager {
             netns_path: Some(netns.path.clone()),
             image_ref: req.image_ref.clone(),
             restore_generation: None,
+            inline_binding: verified_inline_binding,
         };
 
         let admission_req = VmAdmissionRequest::for_launch(
@@ -746,6 +790,8 @@ impl MetalVmManager {
             image_ref: req.image_ref,
             created_at: OffsetDateTime::now_utc(),
             stopped_at: None,
+            inline_bound: false,
+            host_public_key_openssh: None,
         };
 
         {
@@ -771,7 +817,11 @@ impl MetalVmManager {
                     vm.record.claim_uid = selected_uid.to_owned();
                 }
             });
-        let (vmm_handle, claim_uid_override) = self
+        let crate::vmm::VmmLaunchOutcome {
+            handle: vmm_handle,
+            claim_uid_override,
+            tokens_ack,
+        } = self
             .vmm
             .launch_with_claim_uid(&launch_spec, Some(on_claim_uid_selected))
             .await?;
@@ -779,6 +829,8 @@ impl MetalVmManager {
             record.claim_uid = selected_uid;
             let _ = fs::write(vm_state_dir.join("claim.uid"), record.claim_uid.as_bytes());
         }
+        record.inline_bound = tokens_ack.inline_bound;
+        record.host_public_key_openssh = tokens_ack.host_public_key_openssh;
 
         #[cfg(target_os = "linux")]
         if crate::fs_guard::is_effective_root() && self.vmm.requires_existing_artifact_paths() {
@@ -931,6 +983,7 @@ impl MetalVmManager {
                     netns_path: Some(vm.netns.path.clone()),
                     image_ref: vm.record.image_ref.clone(),
                     restore_generation: vm.restore_generation,
+                    inline_binding: None,
                 },
                 vm.record.organization_id.clone(),
                 vm.cgroup.clone(),
@@ -1720,6 +1773,7 @@ mod tests {
             tenant_vni: None,
             migration_epoch: None,
             dedicated_cpu: false,
+            inline_binding: None,
         };
 
         let mgr_task = Arc::clone(&manager);
@@ -1839,6 +1893,7 @@ mod tests {
                 tenant_vni: None,
                 migration_epoch: None,
                 dedicated_cpu: false,
+                inline_binding: None,
             })
             .await
             .expect("create burstable VM");
@@ -1874,6 +1929,7 @@ mod tests {
                 tenant_vni: None,
                 migration_epoch: None,
                 dedicated_cpu: true,
+                inline_binding: None,
             })
             .await
             .expect("create dedicated VM");
@@ -2003,6 +2059,7 @@ mod tests {
             tenant_vni: None,
             migration_epoch: None,
             dedicated_cpu: false,
+            inline_binding: None,
         };
 
         // Start create_vm, wait until vmm.launch() is active (so capacity, UID,
@@ -2053,17 +2110,18 @@ mod tests {
                 &self,
                 spec: &VmmLaunchSpec,
                 on_claim_uid_selected: Option<crate::vmm::ClaimUidSelectedCallback>,
-            ) -> Result<(VmmHandle, Option<String>), WorkerError> {
+            ) -> Result<crate::vmm::VmmLaunchOutcome, WorkerError> {
                 if let Some(cb) = on_claim_uid_selected {
                     cb(&self.override_uid);
                 }
-                Ok((
-                    VmmHandle {
+                Ok(crate::vmm::VmmLaunchOutcome {
+                    handle: VmmHandle {
                         pid: 4242,
                         api_socket: spec.vm_state_dir.join("ch-api.sock"),
                     },
-                    Some(self.override_uid.clone()),
-                ))
+                    claim_uid_override: Some(self.override_uid.clone()),
+                    tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
+                })
             }
 
             async fn pause(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
@@ -2151,6 +2209,7 @@ mod tests {
                 tenant_vni: None,
                 migration_epoch: None,
                 dedicated_cpu: false,
+                inline_binding: None,
             })
             .await
             .expect("create_vm must succeed");
@@ -2168,5 +2227,210 @@ mod tests {
             })
             .expect("attest_vm must return adopted standby claim_uid");
         assert_eq!(attested.record.claim_uid, standby_uid);
+    }
+
+    #[tokio::test]
+    async fn create_vm_verifies_inline_binding_and_propagates_tokens_ack_or_falls_back() {
+        use codewire_vmm_guest_probe::hosted_control::{
+            SignedInlineBinding, TokensAck, binding_token_sha256_hex,
+        };
+
+        struct AckRecordingVmm {
+            seen_inline: std::sync::Mutex<Vec<bool>>,
+            ack_key: String,
+        }
+
+        #[async_trait::async_trait]
+        impl VmmBackend for AckRecordingVmm {
+            async fn launch(&self, _spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+                unreachable!("create_vm must call launch_with_claim_uid")
+            }
+
+            async fn launch_with_claim_uid(
+                &self,
+                spec: &VmmLaunchSpec,
+                _on_claim_uid_selected: Option<crate::vmm::ClaimUidSelectedCallback>,
+            ) -> Result<crate::vmm::VmmLaunchOutcome, WorkerError> {
+                let has_inline = spec.inline_binding.is_some();
+                self.seen_inline.lock().unwrap().push(has_inline);
+                Ok(crate::vmm::VmmLaunchOutcome {
+                    handle: VmmHandle {
+                        pid: 5151,
+                        api_socket: spec.vm_state_dir.join("ch-api.sock"),
+                    },
+                    claim_uid_override: None,
+                    tokens_ack: if has_inline {
+                        TokensAck {
+                            inline_bound: true,
+                            host_public_key_openssh: Some(self.ack_key.clone()),
+                            egress_self_check_passed: true,
+                            daemon_bound: true,
+                        }
+                    } else {
+                        TokensAck::default()
+                    },
+                })
+            }
+
+            async fn pause(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn snapshot(
+                &self,
+                _vm_id: &str,
+                _handle: &VmmHandle,
+                _destination_dir: &Path,
+            ) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn receive_migration(
+                &self,
+                _vm_id: &str,
+                _handle: &VmmHandle,
+                _receiver_url: &MigrationTransportUrl,
+            ) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn send_migration(
+                &self,
+                _vm_id: &str,
+                _handle: &VmmHandle,
+                _destination_url: &MigrationTransportUrl,
+            ) -> Result<crate::vmm::MigrationTransferStats, WorkerError> {
+                unreachable!("unused in inline binding test")
+            }
+            async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn destroy(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+                Ok(true)
+            }
+            fn requires_existing_artifact_paths(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let kernel_path = dir.path().join("vmlinux");
+        std::fs::write(&kernel_path, b"fake-kernel").unwrap();
+        let authority = crate::migration::EpochAuthority::from_seed([42_u8; 32]);
+        let wrong_authority = crate::migration::EpochAuthority::from_seed([99_u8; 32]);
+        let host_key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestInlineAckHostKeyMaterial".to_owned();
+        let vmm = Arc::new(AckRecordingVmm {
+            seen_inline: std::sync::Mutex::new(Vec::new()),
+            ack_key: host_key.clone(),
+        });
+        let manager = MetalVmManager::new_with_epoch_verifier(
+            WorkerConfig {
+                node_name: "metal-inline-test".into(),
+                state_root: dir.path().join("state"),
+                snapshot_root: dir.path().join("snapshots"),
+                kernel_path: dir.path().join("vmlinux"),
+                total_vcpus: 16,
+                total_memory_mib: 32768,
+                max_vms: 8,
+                uid_base: 200_000,
+            },
+            Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+            Arc::new(crate::netns::InMemoryNetnsManager::default()),
+            vmm.clone(),
+            Some(authority.verifier()),
+        )
+        .unwrap();
+
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let daemon_tok = "cwmv2.daemon.sandbox-inline-1.secret";
+        let env_id = "5f0c6a1e-0000-4000-8000-000000000010";
+        let claim_uid = "5f0c6a1e-0000-4000-8000-000000000020";
+        let mut valid_inline = SignedInlineBinding {
+            environment_id: env_id.to_owned(),
+            pod_uid: claim_uid.to_owned(),
+            operation_generation: 1,
+            daemon_credential: "cwtok.payload.sig".to_owned(),
+            projection_selection_sha256: String::new(),
+            managed_credential_clients: String::new(),
+            working_directory: "/workspace".to_owned(),
+            server_url: "https://codewire.example".to_owned(),
+            interception: false,
+            migration_epoch: 1,
+            binding_token_sha256: binding_token_sha256_hex(daemon_tok),
+            issued_at_unix_secs: now,
+            expires_at_unix_secs: now + 60,
+            signature_hex: String::new(),
+        };
+        authority.sign_inline_binding(&mut valid_inline);
+
+        // 1. Valid signed inline binding passes verification and propagates TokensAck.
+        let rec = manager
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-inline-1".into(),
+                environment_id: env_id.into(),
+                organization_id: "org-1".into(),
+                claim_uid: claim_uid.into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: daemon_tok.into(),
+                egress_token: "cwmv2.egress.sandbox-inline-1.secret".into(),
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: Some(valid_inline.clone()),
+            })
+            .await
+            .unwrap();
+        assert!(rec.inline_bound);
+        assert_eq!(
+            rec.host_public_key_openssh.as_deref(),
+            Some(host_key.as_str())
+        );
+
+        // 2. Wrong-authority signature is stripped -> clean fallback (inline_bound = false).
+        let mut bad_inline = valid_inline;
+        let daemon_tok_2 = "cwmv2.daemon.sandbox-inline-2.secret";
+        bad_inline.binding_token_sha256 = binding_token_sha256_hex(daemon_tok_2);
+        wrong_authority.sign_inline_binding(&mut bad_inline);
+        let rec_fallback = manager
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-inline-2".into(),
+                environment_id: env_id.into(),
+                organization_id: "org-1".into(),
+                claim_uid: claim_uid.into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: daemon_tok_2.into(),
+                egress_token: "cwmv2.egress.sandbox-inline-2.secret".into(),
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: Some(bad_inline),
+            })
+            .await
+            .unwrap();
+        assert!(!rec_fallback.inline_bound);
+        assert!(rec_fallback.host_public_key_openssh.is_none());
+        assert_eq!(*vmm.seen_inline.lock().unwrap(), vec![true, false]);
     }
 }

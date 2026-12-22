@@ -375,6 +375,7 @@ async fn worker_blocks_unverified_target_unpause_and_permanently_fences_source_e
             tenant_vni: Some(vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
             dedicated_cpu: false,
+            inline_binding: None,
         })
         .await
         .expect("create source VM");
@@ -596,6 +597,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
             tenant_vni: Some(vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
             dedicated_cpu: false,
+            inline_binding: None,
         })
         .await
         .expect("create source vm");
@@ -997,6 +999,7 @@ async fn commit_migration_refuses_unpause_when_local_overlay_lags_behind_target_
             tenant_vni: Some(vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
             dedicated_cpu: false,
+            inline_binding: None,
         })
         .await
         .expect("create source");
@@ -1375,6 +1378,7 @@ async fn encrypted_cross_node_stream_migration_end_to_end_and_nonblocking_prepar
             tenant_vni: Some(vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
             dedicated_cpu: false,
+            inline_binding: None,
         })
         .await
         .expect("create source VM");
@@ -1524,6 +1528,7 @@ async fn encrypted_stream_migration_fails_closed_on_missing_or_wrong_key_and_abo
             tenant_vni: Some(vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
             dedicated_cpu: false,
+            inline_binding: None,
         })
         .await
         .expect("create source VM");

@@ -582,6 +582,7 @@ mod tests {
                     dedicated_cpu: false,
                     image_ref: None,
                     claim_name_override: None,
+                    inline_binding: None,
                 },
             )
             .await

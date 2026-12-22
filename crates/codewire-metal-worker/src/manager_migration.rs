@@ -86,6 +86,7 @@ impl MetalVmManager {
             tenant_vni: Some(req.tenant_vni),
             migration_epoch: Some(req.target_epoch),
             dedicated_cpu: false,
+            inline_binding: None,
         };
 
         let _ = self.create_vm(create_req).await?;

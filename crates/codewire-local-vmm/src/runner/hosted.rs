@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use codewire_vmm_guest_probe::hosted_control::{
-    HOSTED_CONTROL_VSOCK_PORT, HOSTED_HELLO_LEN, HOSTED_REPLY_LEN, HostedControlError,
-    HostedControlKey, HostedMessage, decode_hello, decode_reply,
+    HOSTED_CONTROL_VSOCK_PORT, HOSTED_HELLO_LEN, HOSTED_REPLY_ACK_HEADER_LEN, HOSTED_REPLY_LEN,
+    HostedControlError, HostedControlKey, HostedMessage, TokensAck, decode_hello, decode_reply,
+    decode_reply_with_ack, reply_ack_payload_len,
 };
 use codewire_vmm_guest_probe::{
     CHECKPOINT_HOST_ENTROPY_LEN, CheckpointAction, CheckpointRequest, CheckpointStatus,
@@ -48,6 +49,22 @@ impl RunningVm {
     /// has answered that it applied it.
     pub async fn send_hosted(&self, message: &HostedMessage) -> Result<(), HostedSendError> {
         send_hosted_target(
+            &self.hybrid,
+            &self.token,
+            self.vm_id(),
+            self.generation(),
+            message,
+        )
+        .await
+    }
+
+    /// Sends one message to this boot's guest and returns its [`TokensAck`]
+    /// from either a v2 (`CWHCR2`) or legacy v1 (`CWHCR1`) reply (#8109).
+    pub async fn send_hosted_with_ack(
+        &self,
+        message: &HostedMessage,
+    ) -> Result<TokensAck, HostedSendError> {
+        send_hosted_target_with_ack(
             &self.hybrid,
             &self.token,
             self.vm_id(),
@@ -277,6 +294,54 @@ impl SuspendControl {
         )
         .await
     }
+}
+
+/// One hosted control exchange that decodes either a legacy v1 (`CWHCR1`)
+/// reply (returning [`TokensAck::default()`]) or a v2 (`CWHCR2`) reply carrying
+/// [`TokensAck`] (#8109).
+pub(super) async fn send_hosted_target_with_ack(
+    hybrid: &HybridVsockTarget,
+    token: &str,
+    vm_id: Uuid,
+    generation: u64,
+    message: &HostedMessage,
+) -> Result<TokensAck, HostedSendError> {
+    let key = HostedControlKey::derive(token, vm_id, generation)?;
+    let exchange = async {
+        let mut stream = hybrid.connect_guest_port(HOSTED_CONTROL_VSOCK_PORT).await?;
+        let mut hello = [0_u8; HOSTED_HELLO_LEN];
+        stream.read_exact(&mut hello).await?;
+        let challenge = decode_hello(&hello)?;
+        stream.write_all(&message.encode(&key, &challenge)?).await?;
+        stream.flush().await?;
+        let mut header = [0_u8; HOSTED_REPLY_ACK_HEADER_LEN];
+        stream.read_exact(&mut header).await?;
+        let (applied, ack) = match reply_ack_payload_len(&header)? {
+            None => {
+                let mut reply = [0_u8; HOSTED_REPLY_LEN];
+                reply[..HOSTED_REPLY_ACK_HEADER_LEN].copy_from_slice(&header);
+                stream
+                    .read_exact(&mut reply[HOSTED_REPLY_ACK_HEADER_LEN..])
+                    .await?;
+                decode_reply_with_ack(&reply, &key, &challenge)?
+            }
+            Some(payload_len) => {
+                let mut reply = vec![0_u8; HOSTED_REPLY_ACK_HEADER_LEN + payload_len + 32];
+                reply[..HOSTED_REPLY_ACK_HEADER_LEN].copy_from_slice(&header);
+                stream
+                    .read_exact(&mut reply[HOSTED_REPLY_ACK_HEADER_LEN..])
+                    .await?;
+                decode_reply_with_ack(&reply, &key, &challenge)?
+            }
+        };
+        if !applied {
+            return Err(HostedSendError::NotApplied);
+        }
+        Ok(ack)
+    };
+    tokio::time::timeout(EXCHANGE_TIMEOUT, exchange)
+        .await
+        .map_err(|_| HostedSendError::Timeout)?
 }
 
 /// One hosted control exchange with the guest of boot `vm_id`/`generation`

@@ -139,12 +139,42 @@ pub async fn try_metal_v2_inline_create(
     if let Err(err) = runtime.check_runtime_profile(&intent) {
         anyhow::bail!("runtime profile: {err}");
     }
-    let claim_opts = environment_claim_opts(
+    let mut claim_opts = environment_claim_opts(
         &image_ref,
         &template_base,
         &row,
         authority.operation_generation(),
     );
+    // Build unsigned plain inline binding inputs so `MetalDriver` can sign a
+    // `SignedInlineBinding` (bound to the per-VM `daemon_token`) and deliver
+    // it over `HostedMessage::Tokens` on warm claims (#8109).
+    if let Some(pre_captured) = pod_scope_capture(&row) {
+        let pre_claim_uid = uuid::Uuid::new_v4().to_string();
+        if let Ok(daemon_credential) = daemon_credential_for(
+            &ctx.sandbox_cfg.session_secret,
+            env_id,
+            &pre_claim_uid,
+            WorkspaceCredentialScope::Pod,
+        ) {
+            let server_url = std::env::var("CODEWIRE_FRONTEND_URL")
+                .ok()
+                .and_then(|raw| {
+                    codewire_daemon_proto::sandbox_server_origin(&raw).map(str::to_owned)
+                })
+                .unwrap_or_default();
+            let working_directory = row.project_spec.working_directory.clone();
+            claim_opts.inline_binding = Some(crate::sandbox::InlineBindingSpec {
+                pod_uid: pre_claim_uid,
+                daemon_credential,
+                projection_selection_sha256: pre_captured
+                    .projection_selection_sha256
+                    .unwrap_or_default(),
+                managed_credential_clients: pre_captured.managed_credential_clients,
+                working_directory,
+                server_url,
+            });
+        }
+    }
 
     let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
     let profile = start_profile(&ctx.sandbox_cfg, &row);
@@ -158,6 +188,10 @@ pub async fn try_metal_v2_inline_create(
     let vm_id = created.claim.name;
     let claim_uid = created.claim.uid;
     let claimed_member_ip = created.member_ip.filter(|ip| !ip.is_empty());
+    let inline_bound = created.inline_bound;
+    let inline_host_key = created
+        .host_public_key_openssh
+        .filter(|key| crate::workspace_binding::valid_host_key(key));
     observe_create_stage(
         StartStage::CreateClaim,
         StartPath::Cold,
@@ -224,18 +258,62 @@ pub async fn try_metal_v2_inline_create(
         }),
         record_since_accepted: true,
     };
+    if inline_bound {
+        // Record plain non-intercepted trust (`ca_given = false`) so
+        // `write_binding_with_plain_interception_and_log(..., true, ...)`
+        // pre-decides `interception = false` atomically in TX1 and the
+        // background `cw-egress` `Admit` never waits for a `BindWorkspace` RPC.
+        sqlx::query(
+            "INSERT INTO sandbox_pod_interception_trust (pod_uid, ca_given)
+             VALUES ($1, false)
+             ON CONFLICT (pod_uid) DO NOTHING",
+        )
+        .bind(&claim_uid)
+        .execute(&mut *tx)
+        .await?;
+    }
     write_binding_with_plain_interception_and_log(
         &mut tx,
         &bind_record,
-        false,
+        inline_bound,
         Some(&folded_bind_log),
     )
     .await?;
+    if inline_bound && let Some(public_key) = inline_host_key.as_deref() {
+        sqlx::query(
+            r#"WITH pruned AS (
+                   DELETE FROM sandbox_ssh_host_keys k
+                    WHERE k.environment_id = $1
+                      AND k.pod_uid <> $3
+                      AND NOT EXISTS (
+                          SELECT 1 FROM sandbox_workspace_bindings w
+                           WHERE w.environment_id = k.environment_id
+                             AND w.pod_uid = k.pod_uid
+                             AND w.released_at IS NULL)
+               )
+               INSERT INTO sandbox_ssh_host_keys
+                   (environment_id, operation_generation, pod_uid, public_key_openssh)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (environment_id, operation_generation) DO NOTHING"#,
+        )
+        .bind(env_id)
+        .bind(captured.operation_generation)
+        .bind(&claim_uid)
+        .bind(public_key)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
 
     // Wake any `BindWorkspace` long-poll parked on this replica immediately.
     if let Some(notifications) = &ctx.binding_notifications {
         notifications.notify(&claim_uid);
+    }
+    if inline_bound
+        && inline_host_key.is_some()
+        && let Some(hub) = &ctx.host_key_notifications
+    {
+        hub.notify(env_id);
     }
     observe_create_stage(
         StartStage::WorkspaceBind,
@@ -281,7 +359,8 @@ pub async fn try_metal_v2_inline_create(
                 anyhow::ensure!(!ip.is_empty(), "metal VM {vm_id} reported empty virtual IP");
                 Ok((proven, ip))
             };
-            let daemon_fut = read_metal_daemon_readiness(ctx, env_id, &claim_uid, host_key_notify);
+            let daemon_fut =
+                read_metal_daemon_readiness(ctx, env_id, &claim_uid, inline_bound, host_key_notify);
             let (prove_res, daemon) = tokio::join!(prove_ip_fut, daemon_fut);
             Ok((prove_res?, daemon))
         })
@@ -391,6 +470,7 @@ async fn read_metal_daemon_readiness(
     ctx: &WorkerContext,
     env_id: &str,
     claim_uid: &str,
+    inline_bound: bool,
     mut host_key_notify: Option<crate::workspace_binding::store::BindingSubscription>,
 ) -> Option<DaemonReadiness> {
     let runtime = ctx.runtime.as_deref()?;
@@ -403,7 +483,7 @@ async fn read_metal_daemon_readiness(
     .ok()?;
     let deadline = tokio::time::Instant::now() + METAL_DAEMON_STATUS_TIMEOUT;
     let retry_deadline = tokio::time::Instant::now() + METAL_DAEMON_RETRY_WINDOW;
-    if let Some(sub) = host_key_notify.as_mut() {
+    if !inline_bound && let Some(sub) = host_key_notify.as_mut() {
         // Wait briefly for the guest's host-key / binding notification before
         // dialing the first metal tunnel, avoiding doomed pre-bind dials while
         // still falling back quickly if the bind hit another replica.

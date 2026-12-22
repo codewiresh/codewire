@@ -331,6 +331,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
         egress: Some(spec.egress_token.clone()),
+        inline_binding: None,
     };
     tokens
         .validate()
@@ -475,6 +476,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         running,
         guest_log_task: Some(log_forwarder.into_task()),
         sleep,
+        tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
     }))
 }
 

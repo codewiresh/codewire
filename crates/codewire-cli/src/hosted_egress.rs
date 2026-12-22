@@ -13,6 +13,7 @@ use anyhow::{Context as _, anyhow};
 use codewire_daemon_proto::{CLUSTER_DNS_IP_ENV, EGRESS_SIDECAR_ENV, EGRESS_TOKEN_PATH};
 use codewire_network_session::guest::hosted::{
     EgressEvents, HostedEgressConfig, PodConnector, RoundEnd, VersionRefused, run, run_with_local,
+    run_with_local_pinned,
 };
 use codewire_network_session::guest::{
     InterfaceProbes, PROBE_TIMEOUT, ProbeOutcome, SelfCheckProbes, self_check,
@@ -396,12 +397,48 @@ impl EgressHandle {
     }
 }
 
+/// Signal sent by `hosted_daemon` to a pre-booted warm standby's egress task
+/// when a verified signed inline workspace binding arrives on claim (#8109).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InlineEgressActivation {
+    /// Final bound Pod UID (possibly adopted from `SignedInlineBinding`).
+    pub pod_uid: Uuid,
+    /// True when the sandbox is plain non-intercepted (`interception = false`)
+    /// and bound inline: if the pre-boot lockdown self-check already passed,
+    /// the daemon can start serving immediately with `EgressTrust::None` while
+    /// the background egress stream connects to `cw-egress`.
+    pub skip_handshake_gate: bool,
+}
+
 /// Attach the TUN, start the egress loop, and return once the first
 /// self-check has passed, with that session's egress trust and a handle to
 /// restart the loop after a hibernate restore (#4001, #6647).
+#[allow(dead_code)]
 pub(crate) async fn start(
     settings: EgressSettings,
     refusal: codewire_daemon::platform_refusal::PlatformRefusal,
+) -> anyhow::Result<(EgressTrust, EgressHandle)> {
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let passed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    start_with_inline_activation(settings, refusal, false, rx, passed).await
+}
+
+/// Like [`start`], supporting pre-boot warm-standby lockdown self-checks and
+/// inline-binding egress activation (#8109).
+///
+/// In a pre-booted warm standby (`preboot_standby = true`), the routing and
+/// lockdown self-check runs immediately while idle before claim; if it fails,
+/// the standby fails closed and exits. Once it passes, an inline-bound plain
+/// non-intercepted claim unblocks serving immediately with `EgressTrust::None`
+/// while the background egress task connects to `cw-egress` with `pinned =
+/// Some(EgressTrust::None)` (refusing to bridge if `cw-egress` ever returns a
+/// different trust).
+pub(crate) async fn start_with_inline_activation(
+    settings: EgressSettings,
+    refusal: codewire_daemon::platform_refusal::PlatformRefusal,
+    preboot_standby: bool,
+    mut activation_rx: tokio::sync::watch::Receiver<Option<InlineEgressActivation>>,
+    self_check_passed: Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<(EgressTrust, EgressHandle)> {
     let tun = codewire_vmm_guest_probe::tun::open(HOSTED_TUN_NAME)
         .map_err(|error| anyhow!("attach the egress TUN {HOSTED_TUN_NAME}: {error}"))?;
@@ -410,10 +447,113 @@ pub(crate) async fn start(
     let tun: Arc<AsyncFd<OwnedFd>> =
         Arc::new(AsyncFd::new(tun).context("register the egress TUN")?);
     let handle = EgressHandle {
-        tun,
+        tun: Arc::clone(&tun),
         task: Mutex::new(None),
     };
-    let trust = handle.restart(settings, refusal).await?;
+    if !preboot_standby {
+        let trust = handle.restart(settings, refusal).await?;
+        return Ok((trust, handle));
+    }
+
+    let (ready, ready_rx) = oneshot::channel();
+    let mut events = LoggedEvents::new(Some(ready)).reporting_to(refusal);
+    let config = HostedEgressConfig::HOSTED;
+    let local_bridge = tailscale_transparent::spawn_local_bridge(
+        codewire_daemon::tailscale::route_table_receiver(),
+    )
+    .context("start transparent Tailscale egress bridge")?;
+    let dns = settings.cluster_dns;
+    let tun_task = Arc::clone(&tun);
+    let join = tokio::spawn(async move {
+        let routing_log = Mutex::new(RoundLog::default());
+        let token_path = std::path::Path::new(EGRESS_TOKEN_PATH);
+
+        // If the egress token has not arrived yet, run the lockdown self-check
+        // right now while the warm standby sits idle so claim never pays for
+        // routing/probe checks or the cw-egress Admit RTT on plain creates.
+        let mut preboot_ok = false;
+        if tokio::fs::try_exists(token_path).await.ok() == Some(false) {
+            match after_routing(routing::verify, &routing_log, pod_probes(dns)).await {
+                SelfCheck::Passed => {
+                    preboot_ok = true;
+                    self_check_passed.store(true, std::sync::atomic::Ordering::Release);
+                    tracing::info!("pre-boot standby egress lockdown self-check passed");
+                }
+                SelfCheck::Failed(reason) => {
+                    tracing::error!(
+                        ?reason,
+                        "pre-boot standby egress lockdown self-check failed; failing closed"
+                    );
+                    return;
+                }
+            }
+        }
+
+        // Wait for either an inline-binding activation signal or the projected
+        // egress token file to appear.
+        let activation = loop {
+            if let Some(act) = *activation_rx.borrow() {
+                break Some(act);
+            }
+            if tokio::fs::try_exists(token_path).await.ok() != Some(false) {
+                // Token appeared: give hosted_daemon a brief chance to deliver
+                // InlineEgressActivation if it bound inline, otherwise proceed
+                // with fallback.
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(5),
+                    activation_rx.wait_for(Option::is_some),
+                )
+                .await;
+                break *activation_rx.borrow();
+            }
+            tokio::select! {
+                changed = activation_rx.changed() => {
+                    if changed.is_err() {
+                        break None;
+                    }
+                }
+                _ = tokio::time::sleep(PREBOOT_EGRESS_TOKEN_POLL) => {}
+            }
+        };
+
+        let effective_pod_uid = activation
+            .map(|act| act.pod_uid)
+            .unwrap_or(settings.pod_uid);
+        let initial_pinned = if preboot_ok && activation.is_some_and(|act| act.skip_handshake_gate)
+        {
+            // Lockdown self-check already passed and the signed inline binding
+            // proved interception is off (`EgressTrust::None`). Unblock
+            // `serve_after` immediately and pin `EgressTrust::None` so the
+            // background `cw-egress` stream fails closed on any trust mismatch.
+            events.egress_trust(&EgressTrust::None);
+            events.ready();
+            Some(EgressTrust::None)
+        } else {
+            None
+        };
+
+        wait_for_projected_egress_token(token_path).await;
+        let connector = PodConnector::new(
+            settings.stream_addr,
+            EGRESS_TOKEN_PATH.into(),
+            effective_pod_uid,
+            config.self_check_bound + PROBE_TIMEOUT,
+        );
+        run_with_local_pinned(
+            &config,
+            &connector,
+            || after_routing(routing::verify, &routing_log, pod_probes(dns)),
+            tun_task,
+            Some(local_bridge),
+            initial_pinned,
+            &mut events,
+        )
+        .await;
+    });
+    *handle.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(join.abort_handle());
+    let trust = ready_rx
+        .await
+        .map_err(|_| anyhow!("the egress loop ended before its self-check passed"))?;
     Ok((trust, handle))
 }
 
@@ -516,7 +656,7 @@ where
     Ok(())
 }
 
-const PREBOOT_EGRESS_TOKEN_POLL: Duration = Duration::from_millis(10);
+const PREBOOT_EGRESS_TOKEN_POLL: Duration = Duration::from_millis(2);
 
 async fn wait_for_projected_egress_token(path: &std::path::Path) {
     if tokio::fs::try_exists(path).await.ok() != Some(false) {

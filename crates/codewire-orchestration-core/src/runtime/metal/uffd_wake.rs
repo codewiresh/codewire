@@ -135,6 +135,7 @@ impl MetalDriver {
             tenant_vni: Some(tenant_vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
             dedicated_cpu: false,
+            inline_binding: None,
         };
 
         let url = format!("{}/v1/vms", target_ep.base_url.trim_end_matches('/'));

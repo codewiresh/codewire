@@ -230,6 +230,8 @@ mod tests {
             migration_epoch: 1,
             created_at: time::OffsetDateTime::now_utc(),
             stopped_at: None,
+            inline_bound: false,
+            host_public_key_openssh: None,
         }
     }
 

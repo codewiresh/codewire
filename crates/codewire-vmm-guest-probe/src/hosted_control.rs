@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use hmac::{Hmac, Mac as _};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -493,6 +493,15 @@ fn is_valid_root_generation(value: &str) -> bool {
 pub const HOSTED_CHALLENGE_LEN: usize = 32;
 pub const HOSTED_HELLO_LEN: usize = 40;
 pub const HOSTED_REPLY_LEN: usize = 48;
+/// Header length for a v2 hosted control reply carrying a `TokensAck` payload:
+/// magic (8) + applied (2) + reserved (2) + payload_len (4).
+pub const HOSTED_REPLY_ACK_HEADER_LEN: usize = 16;
+/// Maximum JSON payload carried in a v2 hosted control reply (`TokensAck`).
+pub const HOSTED_MAX_REPLY_PAYLOAD: usize = 4 * 1024;
+/// Maximum TTL (in seconds) allowed on a `SignedInlineBinding`.
+pub const MAX_INLINE_BINDING_TTL_SECS: i64 = 300;
+/// Domain separation tag for `SignedInlineBinding` Ed25519 signatures.
+pub const INLINE_BINDING_SIGNATURE_DOMAIN: &[u8] = b"codewire-inline-binding-v1\0";
 /// A message's header before its payload: magic, kind, reserved, length.
 pub const HOSTED_REQUEST_HEADER_LEN: usize = 16;
 /// The largest payload: the settings with two roots bundles, or three tokens.
@@ -507,14 +516,16 @@ const TAG_LEN: usize = 32;
 /// compatibility, while guest `container_plan` derives the daemon's `HOME`,
 /// `USER`, `LOGNAME`, and `CODEWIRE_HOME_ROOT` from the validated
 /// `WorkspacePlan` identity so arbitrary OCI images keep their uid-1000 home.
-pub const HOSTED_ENVIRONMENT_NAMES: [&str; 14] = [
+pub const HOSTED_ENVIRONMENT_NAMES: [&str; 16] = [
     "CODEWIRE_API_ADDR",
     "CODEWIRE_CLUSTER_DNS_IP",
     "CODEWIRE_CODEX_LOGIN_CHECK_PERIOD_SECONDS",
     "CODEWIRE_DERP_ADDR",
     "CODEWIRE_EGRESS_STREAM_ADDR",
+    "CODEWIRE_INLINE_BINDING_PUBKEY",
     "CODEWIRE_MESH_ADDR",
     "CODEWIRE_POD_UID",
+    "CODEWIRE_PREBOOT_STANDBY",
     "CODEWIRE_PREWARM_BROWSER",
     "CODEWIRE_TAILNET_HOST_TERMINATED",
     "CODEWIRE_WORKSPACE_BINDING_ADDR",
@@ -531,9 +542,11 @@ const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const HELLO_MAGIC: &[u8; 8] = b"CWHCH1\0\0";
 const REQUEST_MAGIC: &[u8; 8] = b"CWHCQ1\0\0";
 const REPLY_MAGIC: &[u8; 8] = b"CWHCR1\0\0";
+const REPLY_ACK_MAGIC: &[u8; 8] = b"CWHCR2\0\0";
 const KEY_DOMAIN: &[u8] = b"codewire-hosted-control-v1\0";
 const REQUEST_DOMAIN: &[u8] = b"codewire-hosted-control-request-v1\0";
 const REPLY_DOMAIN: &[u8] = b"codewire-hosted-control-reply-v1\0";
+const REPLY_ACK_DOMAIN: &[u8] = b"codewire-hosted-control-reply-v2\0";
 const TOKEN_MIN_LEN: usize = 32;
 const TOKEN_MAX_LEN: usize = 512;
 
@@ -746,6 +759,244 @@ pub struct HostedSettings {
     pub preboot_without_tokens: bool,
 }
 
+/// Control-plane signed inline workspace binding carried over
+/// `HostedMessage::Tokens` on `metal-v2` warm claims (#8109).
+///
+/// Signed by orchestration's Ed25519 epoch authority and verified inside the
+/// guest daemon against the immutable boot-time `CODEWIRE_INLINE_BINDING_PUBKEY`.
+/// Bound cryptographically to `binding_token_sha256` (the per-VM binding token),
+/// `migration_epoch`, and a short expiry window so a captured payload can never
+/// be forged by the host worker or replayed onto another VM.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedInlineBinding {
+    pub environment_id: String,
+    pub pod_uid: String,
+    pub operation_generation: i64,
+    pub daemon_credential: String,
+    #[serde(default)]
+    pub projection_selection_sha256: String,
+    #[serde(default)]
+    pub managed_credential_clients: String,
+    #[serde(default)]
+    pub working_directory: String,
+    #[serde(default)]
+    pub server_url: String,
+    #[serde(default)]
+    pub interception: bool,
+    pub migration_epoch: u64,
+    /// Lowercase hex SHA-256 of the per-VM `HostedTokens::binding` token.
+    pub binding_token_sha256: String,
+    pub issued_at_unix_secs: i64,
+    pub expires_at_unix_secs: i64,
+    /// Lowercase hex 64-byte Ed25519 signature over [`Self::canonical_signing_bytes`].
+    pub signature_hex: String,
+}
+
+impl std::fmt::Debug for SignedInlineBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedInlineBinding")
+            .field("environment_id", &self.environment_id)
+            .field("pod_uid", &self.pod_uid)
+            .field("operation_generation", &self.operation_generation)
+            .field("daemon_credential", &"[REDACTED]")
+            .field(
+                "projection_selection_sha256",
+                &self.projection_selection_sha256,
+            )
+            .field(
+                "managed_credential_clients",
+                &self.managed_credential_clients,
+            )
+            .field("working_directory", &self.working_directory)
+            .field("server_url", &self.server_url)
+            .field("interception", &self.interception)
+            .field("migration_epoch", &self.migration_epoch)
+            .field("binding_token_sha256", &self.binding_token_sha256)
+            .field("issued_at_unix_secs", &self.issued_at_unix_secs)
+            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
+            .field("signature_hex_len", &self.signature_hex.len())
+            .finish()
+    }
+}
+
+impl Drop for SignedInlineBinding {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.daemon_credential);
+    }
+}
+
+/// Lowercase hex SHA-256 digest of a binding token for token fencing.
+pub fn binding_token_sha256_hex(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn is_lower_hex(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+impl SignedInlineBinding {
+    /// Canonical domain-separated signing transcript covering every binding
+    /// field with length-prefixed encoding so fields can never collide.
+    pub fn canonical_signing_bytes(&self) -> Vec<u8> {
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(INLINE_BINDING_SIGNATURE_DOMAIN);
+        push_str(&mut buf, &self.environment_id);
+        push_str(&mut buf, &self.pod_uid);
+        buf.extend_from_slice(&self.operation_generation.to_le_bytes());
+        push_str(&mut buf, &self.daemon_credential);
+        push_str(&mut buf, &self.projection_selection_sha256);
+        push_str(&mut buf, &self.managed_credential_clients);
+        push_str(&mut buf, &self.working_directory);
+        push_str(&mut buf, &self.server_url);
+        buf.push(u8::from(self.interception));
+        buf.extend_from_slice(&self.migration_epoch.to_le_bytes());
+        push_str(&mut buf, &self.binding_token_sha256);
+        buf.extend_from_slice(&self.issued_at_unix_secs.to_le_bytes());
+        buf.extend_from_slice(&self.expires_at_unix_secs.to_le_bytes());
+        buf
+    }
+
+    /// Structural validation enforced on both wire encode/decode and before
+    /// cryptographic signature verification.
+    pub fn validate(&self) -> Result<(), HostedControlError> {
+        let bad = || HostedControlError::InvalidContent;
+        if Uuid::parse_str(&self.environment_id)
+            .ok()
+            .filter(|id| !id.is_nil() && id.to_string() == self.environment_id)
+            .is_none()
+        {
+            return Err(bad());
+        }
+        if Uuid::parse_str(&self.pod_uid)
+            .ok()
+            .filter(|id| !id.is_nil() && id.to_string() == self.pod_uid)
+            .is_none()
+        {
+            return Err(bad());
+        }
+        if self.operation_generation <= 0 || self.migration_epoch == 0 {
+            return Err(bad());
+        }
+        if self.daemon_credential.is_empty()
+            || self.daemon_credential.len() > MAX_TOKEN_BYTES
+            || self
+                .daemon_credential
+                .bytes()
+                .any(|byte| byte.is_ascii_control())
+        {
+            return Err(bad());
+        }
+        if !self.projection_selection_sha256.is_empty()
+            && !is_lower_hex(&self.projection_selection_sha256, 64)
+        {
+            return Err(bad());
+        }
+        if self.managed_credential_clients.len() > 1024
+            || self
+                .managed_credential_clients
+                .bytes()
+                .any(|byte| byte.is_ascii_control())
+        {
+            return Err(bad());
+        }
+        if self.working_directory.len() > MAX_VALUE_BYTES
+            || self
+                .working_directory
+                .bytes()
+                .any(|byte| byte.is_ascii_control())
+        {
+            return Err(bad());
+        }
+        if self.server_url.len() > 2048
+            || self.server_url.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return Err(bad());
+        }
+        if !is_lower_hex(&self.binding_token_sha256, 64) {
+            return Err(bad());
+        }
+        let ttl = self
+            .expires_at_unix_secs
+            .checked_sub(self.issued_at_unix_secs)
+            .ok_or_else(bad)?;
+        if !(0..=MAX_INLINE_BINDING_TTL_SECS).contains(&ttl) {
+            return Err(bad());
+        }
+        if !is_lower_hex(&self.signature_hex, 128) {
+            return Err(bad());
+        }
+        Ok(())
+    }
+}
+
+/// Guest acknowledgement returned in a v2 reply (`CWHCR2`) to
+/// `HostedMessage::Tokens` when the host carries a [`SignedInlineBinding`]
+/// (#8109).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokensAck {
+    /// True when the guest daemon verified and applied the inline workspace
+    /// binding without needing a guest->orchestration `BindWorkspace` RPC.
+    #[serde(default)]
+    pub inline_bound: bool,
+    /// Guest daemon's Ed25519 SSH host public key (`ssh-ed25519 <base64>`),
+    /// generated and adopted during inline binding so orchestration can record
+    /// it in TX1 without a separate `RecordHostKey` RPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_public_key_openssh: Option<String>,
+    /// True when the guest's lockdown egress self-check already passed before
+    /// claim.
+    #[serde(default)]
+    pub egress_self_check_passed: bool,
+    /// True when `cw-daemon` accepted the binding and is transitioning to serve.
+    #[serde(default)]
+    pub daemon_bound: bool,
+}
+
+impl TokensAck {
+    pub fn validate(&self) -> Result<(), HostedControlError> {
+        if let Some(key) = self.host_public_key_openssh.as_deref()
+            && (key.is_empty()
+                || key.len() > 256
+                || !key.starts_with("ssh-ed25519 ")
+                || key.bytes().any(|byte| byte.is_ascii_control()))
+        {
+            return Err(HostedControlError::InvalidContent);
+        }
+        Ok(())
+    }
+}
+
+/// File written atomically by `cw-daemon` inside `/codewire/run/daemon/` after
+/// verifying and installing a [`SignedInlineBinding`] so guest PID 1 can
+/// construct [`TokensAck`] (#8109).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InlineBindAckFile {
+    pub environment_id: String,
+    pub pod_uid: String,
+    pub operation_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_public_key_openssh: Option<String>,
+    #[serde(default)]
+    pub egress_self_check_passed: bool,
+}
+
 /// The tokens that cross into a standard guest, each Pod-bound and each
 /// checked by the service it opens, never by anything the guest says
 /// (cw-security, #5602 comments 130894 and 130903):
@@ -768,6 +1019,11 @@ pub struct HostedTokens {
     /// stream with; absent in guest-carried mode.
     #[serde(default)]
     pub egress: Option<String>,
+    /// Optional control-plane signed inline workspace binding (`metal-v2` warm
+    /// claim fast path, #8109). Omitted on the wire when `None` for full
+    /// compatibility with older guests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_binding: Option<SignedInlineBinding>,
 }
 
 impl HostedSettings {
@@ -814,6 +1070,15 @@ impl HostedTokens {
                 .any(|token| token.as_deref().is_some_and(|token| !valid(token)))
         {
             return Err(HostedControlError::InvalidContent);
+        }
+        if let Some(inline) = &self.inline_binding {
+            if self.binding.is_empty() {
+                return Err(HostedControlError::InvalidContent);
+            }
+            inline.validate()?;
+            if inline.binding_token_sha256 != binding_token_sha256_hex(&self.binding) {
+                return Err(HostedControlError::InvalidContent);
+            }
         }
         Ok(())
     }
@@ -985,6 +1250,95 @@ pub fn decode_reply(
     }
 }
 
+/// Encodes a v2 hosted control reply (`CWHCR2`) carrying `applied` and a
+/// [`TokensAck`] JSON payload, MACed over the exchange challenge.
+pub fn encode_reply_with_ack(
+    key: &HostedControlKey,
+    challenge: &[u8; HOSTED_CHALLENGE_LEN],
+    applied: bool,
+    ack: &TokensAck,
+) -> Result<Vec<u8>, HostedControlError> {
+    ack.validate()?;
+    let payload = serde_json::to_vec(ack).map_err(|_| HostedControlError::InvalidContent)?;
+    if payload.len() > HOSTED_MAX_REPLY_PAYLOAD {
+        return Err(HostedControlError::InvalidContent);
+    }
+    let length = u32::try_from(payload.len()).map_err(|_| HostedControlError::InvalidContent)?;
+    let mut bytes = Vec::with_capacity(HOSTED_REPLY_ACK_HEADER_LEN + payload.len() + TAG_LEN);
+    bytes.extend_from_slice(REPLY_ACK_MAGIC);
+    bytes.extend_from_slice(&u16::from(applied).to_le_bytes());
+    bytes.extend_from_slice(&[0, 0]);
+    bytes.extend_from_slice(&length.to_le_bytes());
+    bytes.extend_from_slice(&payload);
+    let mut mac = key.mac(REPLY_ACK_DOMAIN, challenge);
+    mac.update(&bytes);
+    bytes.extend_from_slice(&mac.finalize().into_bytes());
+    Ok(bytes)
+}
+
+/// Inspects the first 16 bytes of a hosted control reply header and returns
+/// `Ok(None)` for a v1 fixed-size (`CWHCR1`, 48-byte) reply or `Ok(Some(len))`
+/// for a v2 (`CWHCR2`) reply with `len` payload bytes followed by the 32-byte
+/// HMAC tag.
+pub fn reply_ack_payload_len(header: &[u8]) -> Result<Option<usize>, HostedControlError> {
+    if header.len() != HOSTED_REPLY_ACK_HEADER_LEN {
+        return Err(HostedControlError::InvalidLength);
+    }
+    if &header[..8] == REPLY_MAGIC {
+        return Ok(None);
+    }
+    if &header[..8] != REPLY_ACK_MAGIC {
+        return Err(HostedControlError::InvalidMagic);
+    }
+    if header[10..12] != [0, 0] {
+        return Err(HostedControlError::InvalidFraming);
+    }
+    let length = usize::try_from(u32::from_le_bytes(
+        header[12..16].try_into().expect("fixed length"),
+    ))
+    .map_err(|_| HostedControlError::InvalidFraming)?;
+    if length > HOSTED_MAX_REPLY_PAYLOAD {
+        return Err(HostedControlError::InvalidLength);
+    }
+    Ok(Some(length))
+}
+
+/// Decodes either a v1 (`CWHCR1`, returning `TokensAck::default()`) or a v2
+/// (`CWHCR2`, verifying the HMAC before parsing [`TokensAck`]) reply frame.
+pub fn decode_reply_with_ack(
+    bytes: &[u8],
+    key: &HostedControlKey,
+    challenge: &[u8; HOSTED_CHALLENGE_LEN],
+) -> Result<(bool, TokensAck), HostedControlError> {
+    if bytes.len() < HOSTED_REPLY_ACK_HEADER_LEN {
+        return Err(HostedControlError::InvalidLength);
+    }
+    if &bytes[..8] == REPLY_MAGIC {
+        let applied = decode_reply(bytes, key, challenge)?;
+        return Ok((applied, TokensAck::default()));
+    }
+    let Some(length) = reply_ack_payload_len(&bytes[..HOSTED_REPLY_ACK_HEADER_LEN])? else {
+        return Err(HostedControlError::InvalidMagic);
+    };
+    if bytes.len() != HOSTED_REPLY_ACK_HEADER_LEN + length + TAG_LEN {
+        return Err(HostedControlError::InvalidLength);
+    }
+    let (authenticated, tag) = bytes.split_at(bytes.len() - TAG_LEN);
+    let mut mac = key.mac(REPLY_ACK_DOMAIN, challenge);
+    mac.update(authenticated);
+    mac.verify_slice(tag)
+        .map_err(|_| HostedControlError::InvalidTag)?;
+    let applied = match u16::from_le_bytes(bytes[8..10].try_into().expect("fixed status")) {
+        0 => false,
+        1 => true,
+        _ => return Err(HostedControlError::InvalidFraming),
+    };
+    let ack: TokensAck = serde_json::from_slice(&authenticated[HOSTED_REPLY_ACK_HEADER_LEN..])
+        .map_err(|_| HostedControlError::InvalidContent)?;
+    ack.validate()?;
+    Ok((applied, ack))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1019,6 +1373,7 @@ mod tests {
             binding: "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln".to_owned(),
             credential: None,
             egress: Some("eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJlZ3Jlc3MifQ.c2ln".to_owned()),
+            inline_binding: None,
         }
     }
 
@@ -1410,5 +1765,125 @@ mod tests {
                 "expected refusal for {bad}"
             );
         }
+    }
+
+    fn sample_inline_binding(binding_token: &str) -> SignedInlineBinding {
+        SignedInlineBinding {
+            environment_id: "5f0c6a1e-0000-4000-8000-000000000010".to_owned(),
+            pod_uid: "5f0c6a1e-0000-4000-8000-000000000020".to_owned(),
+            operation_generation: 1,
+            daemon_credential: "cwtok.payload.signature".to_owned(),
+            projection_selection_sha256: String::new(),
+            managed_credential_clients: String::new(),
+            working_directory: "/workspace".to_owned(),
+            server_url: "https://codewire.example".to_owned(),
+            interception: false,
+            migration_epoch: 1,
+            binding_token_sha256: binding_token_sha256_hex(binding_token),
+            issued_at_unix_secs: 1_700_000_000,
+            expires_at_unix_secs: 1_700_000_060,
+            signature_hex: "ab".repeat(64),
+        }
+    }
+
+    #[test]
+    fn signed_inline_binding_round_trips_and_enforces_token_fencing() {
+        let challenge = [11_u8; HOSTED_CHALLENGE_LEN];
+        let mut with_inline = tokens();
+        with_inline.inline_binding = Some(sample_inline_binding(&with_inline.binding));
+
+        // Debug redacts daemon_credential.
+        let dbg = format!("{:?}", with_inline.inline_binding.as_ref().unwrap());
+        assert!(!dbg.contains("cwtok.payload.signature"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Wire compatibility: `inline_binding: None` omits the field entirely.
+        let legacy_json = serde_json::to_string(&tokens()).unwrap();
+        assert!(!legacy_json.contains("inline_binding"));
+
+        let frame = HostedMessage::Tokens(with_inline.clone())
+            .encode(&key(1), &challenge)
+            .unwrap();
+        let decoded = HostedMessage::decode(&frame, &key(1), &challenge).unwrap();
+        assert_eq!(decoded, HostedMessage::Tokens(with_inline.clone()));
+
+        // Token fencing: mismatched binding_token_sha256 is refused on encode.
+        let mut wrong_token = with_inline.clone();
+        wrong_token.binding = "synthetic-other-binding-token".to_owned();
+        assert_eq!(
+            HostedMessage::Tokens(wrong_token).encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+
+        // Zero migration epoch or excessive TTL is refused.
+        let mut zero_epoch = with_inline.clone();
+        zero_epoch.inline_binding.as_mut().unwrap().migration_epoch = 0;
+        assert_eq!(
+            HostedMessage::Tokens(zero_epoch).encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+        let mut bad_ttl = with_inline;
+        bad_ttl
+            .inline_binding
+            .as_mut()
+            .unwrap()
+            .expires_at_unix_secs = 1_700_000_000 + MAX_INLINE_BINDING_TTL_SECS + 1;
+        assert_eq!(
+            HostedMessage::Tokens(bad_ttl).encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+    }
+
+    #[test]
+    fn reply_with_ack_decodes_both_v1_and_v2_and_rejects_tampering() {
+        let challenge = [13_u8; HOSTED_CHALLENGE_LEN];
+        // V1 fixed reply decodes with default TokensAck.
+        let v1 = encode_reply(&key(1), &challenge, true);
+        assert_eq!(
+            reply_ack_payload_len(&v1[..HOSTED_REPLY_ACK_HEADER_LEN]).unwrap(),
+            None
+        );
+        assert_eq!(
+            decode_reply_with_ack(&v1, &key(1), &challenge).unwrap(),
+            (true, TokensAck::default())
+        );
+
+        // V2 TokensAck reply round-trips and authenticates.
+        let ack = TokensAck {
+            inline_bound: true,
+            host_public_key_openssh: Some(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForUnitTest".to_owned(),
+            ),
+            egress_self_check_passed: true,
+            daemon_bound: true,
+        };
+        let v2 = encode_reply_with_ack(&key(1), &challenge, true, &ack).unwrap();
+        let payload_len = reply_ack_payload_len(&v2[..HOSTED_REPLY_ACK_HEADER_LEN])
+            .unwrap()
+            .expect("v2 payload length");
+        assert_eq!(
+            v2.len(),
+            HOSTED_REPLY_ACK_HEADER_LEN + payload_len + TAG_LEN
+        );
+        assert_eq!(
+            decode_reply_with_ack(&v2, &key(1), &challenge).unwrap(),
+            (true, ack.clone())
+        );
+
+        // Tampered payload, wrong key, or wrong challenge fails closed.
+        let mut tampered = v2.clone();
+        tampered[HOSTED_REPLY_ACK_HEADER_LEN] ^= 1;
+        assert_eq!(
+            decode_reply_with_ack(&tampered, &key(1), &challenge),
+            Err(HostedControlError::InvalidTag)
+        );
+        assert_eq!(
+            decode_reply_with_ack(&v2, &key(2), &challenge),
+            Err(HostedControlError::InvalidTag)
+        );
+        assert_eq!(
+            decode_reply_with_ack(&v2, &key(1), &[14_u8; HOSTED_CHALLENGE_LEN]),
+            Err(HostedControlError::InvalidTag)
+        );
     }
 }

@@ -76,6 +76,7 @@ fn sample_claim(org_id: &str, env_id: &str) -> ClaimOpts {
         dedicated_cpu: false,
         image_ref: None,
         claim_name_override: None,
+        inline_binding: None,
     }
 }
 
@@ -1303,6 +1304,8 @@ fn record_to_member_facts_creating_oci_pull_passes_egress_image_pull_admission()
         image_ref: Some("ubuntu:24.04".to_owned()),
         created_at: time::OffsetDateTime::now_utc(),
         stopped_at: None,
+        inline_bound: false,
+        host_public_key_openssh: None,
     };
 
     let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);

@@ -19,8 +19,8 @@ use super::*;
 use crate::hosted_control::{
     HOSTED_CONTROL_VSOCK_PORT, HOSTED_DAEMON_LISTENER_FD, HOSTED_DAEMON_LISTENER_FD_ENV,
     HOSTED_HELLO_LEN, HOSTED_REQUEST_HEADER_LEN, HostedControlKey, HostedEgressMode, HostedMessage,
-    HostedSettings, HostedTokens, HostedWorkspaceInit, RestoreSettingsFile, encode_hello,
-    encode_reply,
+    HostedSettings, HostedTokens, HostedWorkspaceInit, InlineBindAckFile, RestoreSettingsFile,
+    TokensAck, binding_token_sha256_hex, encode_hello, encode_reply, encode_reply_with_ack,
 };
 
 pub(super) mod api_relay;
@@ -58,6 +58,10 @@ const RESTORE_SETTINGS_NAME: &str = "settings.json";
 const DAEMON_RUN_SUBDIR: &CStr = c"daemon";
 const CREDENTIAL_FILE_NAME: &CStr = c"credential";
 const ACCESS_READY_FILE_NAME: &CStr = c"access-ready";
+const INLINE_BIND_ACK_CSTR: &CStr = c"inline-bind-ack.json";
+const MAX_INLINE_BIND_ACK_BYTES: usize = 4 * 1024;
+const INLINE_BIND_ACK_TIMEOUT: Duration = Duration::from_millis(250);
+const INLINE_BIND_ACK_POLL: Duration = Duration::from_millis(1);
 /// Prefix of per-generation Ed25519 SSH host keys written by
 /// `codewire_workspace_access::daemon_access::HostKeyStore`. Removed before
 /// thaw so a snapshot fork at `operation_generation == 1` can never reuse the
@@ -276,6 +280,12 @@ impl HostedState {
         received.settings.is_some() || received.tokens.is_some()
     }
 
+    /// Returns whether workspace ownership has been published (i.e. the
+    /// workspace container is already started, as in a pre-booted warm standby).
+    fn has_owner(&self) -> bool {
+        self.lock().owner.is_some()
+    }
+
     /// Locks the hosted guest out of `Idle` before `checkpoint::resume`
     /// rotates `IDENTITY`, so any failure during resume fails closed and
     /// refuses `Thaw`, `RestoreSettings`, and `Tokens` (#6647).
@@ -389,7 +399,11 @@ impl HostedState {
                 );
                 if self.attested_binding_token.is_some() {
                     // Confidential SEV-SNP guests never accept host-delivered
-                    // binding or credential SA tokens.
+                    // binding or credential SA tokens, or inline bindings.
+                    ensure!(
+                        tokens.inline_binding.is_none(),
+                        "inline binding is forbidden in confidential SEV-SNP mode"
+                    );
                     tokens.binding.clear();
                     tokens.credential = None;
                 } else {
@@ -397,6 +411,21 @@ impl HostedState {
                         !tokens.binding.is_empty(),
                         "hosted tokens require a non-empty binding token"
                     );
+                    if let Some(inline) = &tokens.inline_binding {
+                        ensure!(
+                            self.confidential_init_data.is_none(),
+                            "inline binding is forbidden in confidential SEV-SNP mode"
+                        );
+                        ensure!(
+                            received.restore == RestorePhase::Idle,
+                            "inline binding is refused during hibernate restore"
+                        );
+                        ensure!(
+                            inline.binding_token_sha256
+                                == binding_token_sha256_hex(&tokens.binding),
+                            "inline binding token digest does not match hosted binding token"
+                        );
+                    }
                 }
                 // The egress token is broker mode's alone, and that mode's
                 // need: the two modes stay apart.
@@ -638,6 +667,16 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
         .context("read the hosted message")?;
     let message = HostedMessage::decode(&frame, &key, &challenge)
         .context("authenticate the hosted message")?;
+    let inline_target = match &message {
+        HostedMessage::Tokens(tokens) => tokens.inline_binding.as_ref().map(|inline| {
+            (
+                inline.environment_id.clone(),
+                inline.pod_uid.clone(),
+                u64::try_from(inline.operation_generation).unwrap_or(0),
+            )
+        }),
+        _ => None,
+    };
     let applied = match state.accept(message) {
         Ok(()) => true,
         Err(error) => {
@@ -645,12 +684,99 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
             false
         }
     };
-    tokio::io::AsyncWriteExt::write_all(&mut stream, &encode_reply(&key, &challenge, applied))
-        .await
-        .context("write the hosted reply")?;
+    if let Some((environment_id, pod_uid, generation)) = inline_target {
+        let ack = if applied && state.has_owner() {
+            wait_for_inline_bind_ack(&state.layout.run_dir, &environment_id, &pod_uid, generation)
+                .await
+        } else {
+            TokensAck::default()
+        };
+        let reply = encode_reply_with_ack(&key, &challenge, applied, &ack)
+            .context("encode the hosted v2 reply")?;
+        tokio::io::AsyncWriteExt::write_all(&mut stream, &reply)
+            .await
+            .context("write the hosted v2 reply")?;
+    } else {
+        tokio::io::AsyncWriteExt::write_all(&mut stream, &encode_reply(&key, &challenge, applied))
+            .await
+            .context("write the hosted reply")?;
+    }
     tokio::io::AsyncWriteExt::flush(&mut stream)
         .await
         .context("flush the hosted reply")
+}
+
+/// Polls briefly for `cw-daemon` to verify and install the signed inline
+/// binding and publish `inline-bind-ack.json` inside `/run/codewire/hosted/run/daemon`.
+/// Returns `TokensAck::default()` (`inline_bound = false`) on timeout or
+/// malformed/symlinked files so the host falls back cleanly to `BindWorkspace`.
+async fn wait_for_inline_bind_ack(
+    run_dir: &Path,
+    environment_id: &str,
+    pod_uid: &str,
+    operation_generation: u64,
+) -> TokensAck {
+    let deadline = tokio::time::Instant::now() + INLINE_BIND_ACK_TIMEOUT;
+    loop {
+        if let Some(ack) =
+            read_inline_bind_ack(run_dir, environment_id, pod_uid, operation_generation)
+        {
+            return ack;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return TokensAck::default();
+        }
+        tokio::time::sleep(INLINE_BIND_ACK_POLL).await;
+    }
+}
+
+/// Reads `/run/codewire/hosted/run/daemon/inline-bind-ack.json` without
+/// following symlinks at any directory or file component (`O_NOFOLLOW`),
+/// validating that the ack matches the exact claimed `(environment_id,
+/// pod_uid, operation_generation)` and carries a valid OpenSSH Ed25519 key.
+fn read_inline_bind_ack(
+    run_dir: &Path,
+    environment_id: &str,
+    pod_uid: &str,
+    operation_generation: u64,
+) -> Option<TokensAck> {
+    let daemon_dir = open_run_daemon_dir(run_dir).ok().flatten()?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `daemon_dir` is an open directory fd and `INLINE_BIND_ACK_CSTR` is NUL-terminated.
+    let fd = unsafe { libc::openat(daemon_dir.as_raw_fd(), INLINE_BIND_ACK_CSTR.as_ptr(), flags) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly opened regular file descriptor owned exclusively here.
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_INLINE_BIND_ACK_BYTES as u64 {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    std::io::Read::read_to_end(
+        &mut file.take((MAX_INLINE_BIND_ACK_BYTES + 1) as u64),
+        &mut raw,
+    )
+    .ok()?;
+    if raw.len() > MAX_INLINE_BIND_ACK_BYTES {
+        return None;
+    }
+    let parsed: InlineBindAckFile = serde_json::from_slice(&raw).ok()?;
+    if parsed.environment_id != environment_id
+        || parsed.pod_uid != pod_uid
+        || parsed.operation_generation != operation_generation
+    {
+        return None;
+    }
+    let ack = TokensAck {
+        inline_bound: true,
+        host_public_key_openssh: parsed.host_public_key_openssh,
+        egress_self_check_passed: parsed.egress_self_check_passed,
+        daemon_bound: true,
+    };
+    ack.validate().ok()?;
+    Some(ack)
 }
 
 fn write_settings(layout: &HostedLayout, settings: &HostedSettings) -> Result<()> {
@@ -844,6 +970,29 @@ fn write_tokens(
         Some(attested) => (Some(attested), None),
         None => (Some(tokens.binding.as_str()), tokens.credential.as_deref()),
     };
+    // Write `inline-binding.json` atomically BEFORE `token` so `cw-daemon`
+    // sees both files the instant the binding token appears; remove any stale
+    // copy whenever no inline binding is carried (e.g. token rotation/restore).
+    create_owned_dir(&layout.binding_token_dir, uid, gid)?;
+    let inline_path = layout
+        .binding_token_dir
+        .join(codewire_daemon_proto::INLINE_BINDING_FILE_NAME);
+    if attested_binding_token.is_none()
+        && let Some(inline) = tokens.inline_binding.as_ref()
+    {
+        let encoded =
+            serde_json::to_vec(inline).context("encode hosted inline workspace binding")?;
+        let staged = layout.binding_token_dir.join(format!(
+            ".{}",
+            codewire_daemon_proto::INLINE_BINDING_FILE_NAME
+        ));
+        write_durable(&staged, &encoded, 0o600)?;
+        lchown(&staged, uid, gid)?;
+        fs::rename(&staged, &inline_path).context("publish hosted inline workspace binding")?;
+    } else {
+        remove_if_present(&inline_path).context("remove stale hosted inline workspace binding")?;
+    }
+
     for (directory, token) in [
         (&layout.binding_token_dir, binding_token),
         (&layout.credential_token_dir, credential_token),
@@ -1433,6 +1582,7 @@ mod tests {
                 binding: "eyJh.eyJi.old".into(),
                 credential: Some("eyJh.eyJj.old".into()),
                 egress: Some("eyJh.eyJl.old".into()),
+                inline_binding: None,
             }))
             .unwrap();
         state.publish(uid, gid).unwrap();
@@ -1602,6 +1752,7 @@ mod tests {
                     binding: "eyJh.eyJi.early".into(),
                     credential: None,
                     egress: Some("eyJh.eyJl.early".into()),
+                    inline_binding: None,
                 }))
                 .is_err()
         );
@@ -1621,6 +1772,7 @@ mod tests {
                     binding: "eyJh.eyJi.early".into(),
                     credential: None,
                     egress: Some("eyJh.eyJl.early".into()),
+                    inline_binding: None,
                 }))
                 .is_err()
         );
@@ -1684,6 +1836,7 @@ mod tests {
                 binding: "eyJh.eyJi.new".into(),
                 credential: None,
                 egress: Some("eyJh.eyJl.new".into()),
+                inline_binding: None,
             }))
             .unwrap();
         assert_eq!(
@@ -1796,6 +1949,7 @@ mod tests {
                 binding: "eyJh.eyJi.new".into(),
                 credential: None,
                 egress: Some("eyJh.eyJl.new".into()),
+                inline_binding: None,
             }))
             .unwrap();
 
@@ -2030,6 +2184,7 @@ mod tests {
                 binding: "binding-tok".to_owned(),
                 credential: Some("cred-tok".to_owned()),
                 egress: Some("egress-tok".to_owned()),
+                inline_binding: None,
             });
             state.changed.notify_all();
         }
@@ -2072,6 +2227,7 @@ mod tests {
                 binding: "tenant-binding-tok".to_owned(),
                 credential: Some("tenant-cred-tok".to_owned()),
                 egress: Some("tenant-egress-tok".to_owned()),
+                inline_binding: None,
             }))
             .unwrap();
         assert_eq!(
@@ -2117,5 +2273,126 @@ mod tests {
             .accept(HostedMessage::Settings(settings))
             .expect_err("confidential SEV-SNP must refuse preboot_without_tokens");
         assert!(err.to_string().contains("confidential"));
+    }
+
+    #[test]
+    fn inline_binding_writes_atomically_enforces_confidential_and_restore_guards_and_reads_ack_nofollow()
+     {
+        use crate::hosted_control::SignedInlineBinding;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = test_layout(dir.path());
+        let state = HostedState::new(layout.clone(), true, None, None, None);
+        let mut settings = test_settings("11111111-2222-3333-4444-555555555555", "ca.crt", "PEM");
+        settings.preboot_without_tokens = true;
+        state.accept(HostedMessage::Settings(settings)).unwrap();
+        // SAFETY: geteuid and getegid read this process's ids and cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        state.publish(uid, gid).unwrap();
+
+        let binding_tok = "cwmv2.daemon.sandbox-1.secret123";
+        let inline = SignedInlineBinding {
+            environment_id: "5f0c6a1e-0000-4000-8000-000000000010".to_owned(),
+            pod_uid: "5f0c6a1e-0000-4000-8000-000000000020".to_owned(),
+            operation_generation: 1,
+            daemon_credential: "cwtok.payload.sig".to_owned(),
+            projection_selection_sha256: String::new(),
+            managed_credential_clients: String::new(),
+            working_directory: "/workspace".to_owned(),
+            server_url: "https://codewire.example".to_owned(),
+            interception: false,
+            migration_epoch: 1,
+            binding_token_sha256: binding_token_sha256_hex(binding_tok),
+            issued_at_unix_secs: 1_700_000_000,
+            expires_at_unix_secs: 1_700_000_060,
+            signature_hex: "ab".repeat(64),
+        };
+
+        // Token-fencing mismatch is refused.
+        let mut bad_inline = inline.clone();
+        bad_inline.binding_token_sha256 = "00".repeat(32);
+        assert!(
+            state
+                .accept(HostedMessage::Tokens(HostedTokens {
+                    binding: binding_tok.to_owned(),
+                    credential: Some(binding_tok.to_owned()),
+                    egress: Some("cwmv2.egress.sandbox-1.secret".to_owned()),
+                    inline_binding: Some(bad_inline),
+                }))
+                .is_err()
+        );
+
+        // Valid inline binding writes inline-binding.json alongside token.
+        state
+            .accept(HostedMessage::Tokens(HostedTokens {
+                binding: binding_tok.to_owned(),
+                credential: Some(binding_tok.to_owned()),
+                egress: Some("cwmv2.egress.sandbox-1.secret".to_owned()),
+                inline_binding: Some(inline.clone()),
+            }))
+            .unwrap();
+        let inline_path = layout
+            .binding_token_dir
+            .join(codewire_daemon_proto::INLINE_BINDING_FILE_NAME);
+        assert!(inline_path.is_file());
+        let decoded: SignedInlineBinding =
+            serde_json::from_slice(&fs::read(&inline_path).unwrap()).unwrap();
+        assert_eq!(decoded, inline);
+
+        // Subsequent token rotation without inline_binding removes stale inline-binding.json.
+        state
+            .accept(HostedMessage::Tokens(HostedTokens {
+                binding: "cwmv2.daemon.sandbox-1.rotated".to_owned(),
+                credential: None,
+                egress: Some("cwmv2.egress.sandbox-1.rotated".to_owned()),
+                inline_binding: None,
+            }))
+            .unwrap();
+        assert!(!inline_path.exists());
+
+        // Symlinked ack file is refused by O_NOFOLLOW.
+        let daemon_dir = layout.run_dir.join("daemon");
+        fs::create_dir_all(&daemon_dir).unwrap();
+        let outside = dir.path().join("outside-ack.json");
+        let ack_json = serde_json::to_vec(&InlineBindAckFile {
+            environment_id: inline.environment_id.clone(),
+            pod_uid: inline.pod_uid.clone(),
+            operation_generation: 1,
+            host_public_key_openssh: Some(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForUnitTest".to_owned(),
+            ),
+            egress_self_check_passed: true,
+        })
+        .unwrap();
+        fs::write(&outside, &ack_json).unwrap();
+        let ack_path = daemon_dir.join(codewire_daemon_proto::INLINE_BIND_ACK_FILE_NAME);
+        std::os::unix::fs::symlink(&outside, &ack_path).unwrap();
+        assert!(
+            read_inline_bind_ack(&layout.run_dir, &inline.environment_id, &inline.pod_uid, 1)
+                .is_none()
+        );
+        fs::remove_file(&ack_path).unwrap();
+
+        // Regular ack file with matching identity succeeds; mismatched pod_uid is ignored.
+        fs::write(&ack_path, &ack_json).unwrap();
+        assert!(
+            read_inline_bind_ack(
+                &layout.run_dir,
+                &inline.environment_id,
+                "99999999-9999-4999-8999-999999999999",
+                1
+            )
+            .is_none()
+        );
+        let ack = read_inline_bind_ack(&layout.run_dir, &inline.environment_id, &inline.pod_uid, 1)
+            .expect("valid ack");
+        assert!(ack.inline_bound);
+        assert!(ack.egress_self_check_passed);
+        assert!(ack.daemon_bound);
+        assert!(
+            ack.host_public_key_openssh
+                .as_deref()
+                .is_some_and(|k| k.starts_with("ssh-ed25519 "))
+        );
     }
 }

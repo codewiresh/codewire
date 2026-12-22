@@ -145,6 +145,7 @@ fn sample_create_request(vm_id: &str, org_id: &str, vip: Ipv4Addr) -> CreateVmRe
         tenant_vni: Some(derive_tenant_vni(org_id)),
         migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
         dedicated_cpu: false,
+        inline_binding: None,
     }
 }
 
@@ -1045,6 +1046,7 @@ fn m4_uid_pool_and_ch_args_enforce_unprivileged_confined_vmm_guardrails() {
         netns_path: None,
         image_ref: None,
         restore_generation: None,
+        inline_binding: None,
     };
 
     for mode in [
@@ -1402,6 +1404,7 @@ async fn m4_noisy_neighbor_bounds_reject_unbounded_cgroups_disk_limits_and_capac
         netns_path: None,
         image_ref: None,
         restore_generation: None,
+        inline_binding: None,
     };
     let built = CloudHypervisorArgs::build_with_io_limits(
         Path::new("/usr/bin/cloud-hypervisor"),
@@ -1901,6 +1904,7 @@ async fn m4_p0_2_cloud_hypervisor_backend_fails_closed_without_valid_netns() {
         netns_path: None,
         image_ref: None,
         restore_generation: None,
+        inline_binding: None,
     };
     let err = backend
         .launch(&spec_missing)

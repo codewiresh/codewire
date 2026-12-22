@@ -493,6 +493,24 @@ pub const HOSTED_ROOT_EXEC_TOKEN_FD: i32 = 10;
 /// environment map (`CODEWIRE_POD_UID`, platform peers) so the restored daemon
 /// re-binds as the new Pod before serving.
 pub const HOSTED_DAEMON_RESTORE_SETTINGS_FILE: &str = "/run/codewire-hosted/restore/settings.json";
+/// Environment variable delivering the control-plane Ed25519 public verifying
+/// key (64 hex chars) into a hosted guest's immutable boot settings so
+/// `cw-daemon` can verify signed inline workspace bindings carried over
+/// `HostedMessage::Tokens` (#8109).
+pub const INLINE_BINDING_PUBKEY_ENV: &str = "CODEWIRE_INLINE_BINDING_PUBKEY";
+/// Environment variable set to `"true"` in immutable boot settings when a
+/// `metal-v2` warm standby pre-boots `systemd` + unbound `cw-daemon` before
+/// tenant claim (`preboot_without_tokens = true`, #8109).
+pub const PREBOOT_STANDBY_ENV: &str = "CODEWIRE_PREBOOT_STANDBY";
+/// File name written atomically by guest PID 1 beside the binding token inside
+/// [`WORKSPACE_BINDING_TOKEN_MOUNT_PATH`] when `HostedMessage::Tokens` carries
+/// a signed inline workspace binding (#8109).
+pub const INLINE_BINDING_FILE_NAME: &str = "inline-binding.json";
+/// File name written atomically by `cw-daemon` inside `/codewire/run/daemon/`
+/// after verifying and installing a signed inline workspace binding so guest
+/// PID 1 can return `TokensAck` (including the daemon's SSH host public key)
+/// over `HostedMessage::Tokens` (#8109).
+pub const INLINE_BIND_ACK_FILE_NAME: &str = "inline-bind-ack.json";
 /// Workspace access is ready: the daemon is bound, its SSH server listens on
 /// [`WORKSPACE_SSH_PORT`] and its host key is recorded. Tailnet comes up
 /// after, asynchronously, and is not part of this marker.

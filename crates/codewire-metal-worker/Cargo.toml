@@ -24,6 +24,7 @@ clap = { workspace = true }
 codewire-confinement = { workspace = true }
 codewire-local-vmm = { path = "../codewire-local-vmm", optional = true }
 codewire-tls = { workspace = true }
+codewire-vmm-guest-probe = { workspace = true }
 ed25519-dalek = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }

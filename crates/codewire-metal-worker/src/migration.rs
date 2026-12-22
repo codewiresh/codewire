@@ -213,6 +213,17 @@ impl EpochAuthority {
         cert.signature_hex = encode_hex(&signature.to_bytes());
         Ok(cert)
     }
+
+    /// Sign a [`SignedInlineBinding`] in-place with this control-plane Ed25519
+    /// authority (#8109).
+    pub fn sign_inline_binding(
+        &self,
+        binding: &mut codewire_vmm_guest_probe::hosted_control::SignedInlineBinding,
+    ) {
+        let transcript = binding.canonical_signing_bytes();
+        let signature = self.signing_key.sign(&transcript);
+        binding.signature_hex = encode_hex(&signature.to_bytes());
+    }
 }
 
 /// Public-key-only verifier held by `cw-metal-worker` nodes and the overlay
@@ -279,6 +290,41 @@ impl EpochVerifier {
                 WorkerError::EpochFencingViolation(format!(
                     "invalid Ed25519 signature on epoch certificate for VM {} epoch {}",
                     cert.vm_id, cert.epoch
+                ))
+            })?;
+        Ok(())
+    }
+
+    /// Verify a [`SignedInlineBinding`]'s structure, expiry window, and Ed25519
+    /// signature against this control-plane public key (#8109).
+    pub fn verify_inline_binding(
+        &self,
+        binding: &codewire_vmm_guest_probe::hosted_control::SignedInlineBinding,
+        now_unix_secs: i64,
+    ) -> Result<(), WorkerError> {
+        binding.validate().map_err(|err| {
+            WorkerError::EpochFencingViolation(format!("invalid inline binding fields: {err}"))
+        })?;
+        if now_unix_secs > binding.expires_at_unix_secs {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "inline binding for env {} expired at {}",
+                binding.environment_id, binding.expires_at_unix_secs
+            )));
+        }
+        let sig_bytes = decode_hex(&binding.signature_hex).map_err(|err| {
+            WorkerError::EpochFencingViolation(format!("malformed inline binding signature: {err}"))
+        })?;
+        let sig_array: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+            WorkerError::EpochFencingViolation("Ed25519 signature must be exactly 64 bytes".into())
+        })?;
+        let signature = Signature::from_bytes(&sig_array);
+        let transcript = binding.canonical_signing_bytes();
+        self.verifying_key
+            .verify_strict(&transcript, &signature)
+            .map_err(|_| {
+                WorkerError::EpochFencingViolation(format!(
+                    "invalid Ed25519 signature on inline binding for env {}",
+                    binding.environment_id
                 ))
             })?;
         Ok(())

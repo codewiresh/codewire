@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_DAEMON_GUEST_PORT, HOSTED_DAEMON_INGRESS_VSOCK_PORT, HOSTED_ENVIRONMENT_NAMES,
     HOSTED_INGRESS_CONNECT, HOSTED_INGRESS_IDLE, HOSTED_INGRESS_MAX_JOINS,
-    HOSTED_SSH_INGRESS_VSOCK_PORT, HostedMessage, HostedSettings, HostedTokens,
+    HOSTED_SSH_INGRESS_VSOCK_PORT, HostedMessage, HostedSettings, HostedTokens, TokensAck,
     join_until_idle_waking,
 };
 use std::sync::Arc;
@@ -159,6 +159,7 @@ pub(super) fn read_tokens(
                 token(&paths.egress_token)?.ok_or(PodRuntimeError::Setting("the egress token"))?,
             ),
         },
+        inline_binding: None,
     };
     tokens
         .validate()
@@ -191,6 +192,7 @@ pub(super) fn read_confidential_tokens(
                 token(&paths.egress_token)?.ok_or(PodRuntimeError::Setting("the egress token"))?,
             ),
         },
+        inline_binding: None,
     };
     tokens
         .validate()
@@ -319,6 +321,39 @@ pub(super) async fn send_tokens_only(
     Ok(())
 }
 
+/// Sends [`HostedTokens`] (optionally carrying a `SignedInlineBinding`) over
+/// vsock and returns the guest's [`TokensAck`] (#8109).
+///
+/// Rolling-upgrade compatibility: if `tokens.inline_binding` is `Some(_)` and
+/// an older guest initramfs rejects the unknown `inline_binding` JSON field
+/// (`deny_unknown_fields`), retries once with `inline_binding: None` and
+/// returns `TokensAck::default()` so the guest falls back to `BindWorkspace`.
+pub(super) async fn send_tokens_with_ack(
+    running: &RunningVm,
+    tokens: HostedTokens,
+) -> Result<TokensAck, PodRuntimeError> {
+    let has_inline = tokens.inline_binding.is_some();
+    match running
+        .send_hosted_with_ack(&HostedMessage::Tokens(tokens.clone()))
+        .await
+    {
+        Ok(ack) => Ok(ack),
+        Err(
+            crate::runner::HostedSendError::Io(_)
+            | crate::runner::HostedSendError::Protocol(_)
+            | crate::runner::HostedSendError::NotApplied,
+        ) if has_inline => {
+            let mut fallback = tokens;
+            fallback.inline_binding = None;
+            running
+                .send_hosted(&HostedMessage::Tokens(fallback))
+                .await?;
+            Ok(TokensAck::default())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Sends the settings and first tokens, so the guest can start its
 /// workspace. The VM has only just started, so the first send retries until
 /// the guest's control listener answers or [`HAND_OVER_TIMEOUT`] passes.
@@ -329,6 +364,16 @@ pub(super) async fn hand_over(
 ) -> Result<(), PodRuntimeError> {
     send_settings_only(running, settings).await?;
     send_tokens_only(running, tokens).await
+}
+
+/// Sends the settings and first tokens, returning [`TokensAck`] (#8109).
+pub(super) async fn hand_over_with_ack(
+    running: &RunningVm,
+    settings: HostedSettings,
+    tokens: HostedTokens,
+) -> Result<TokensAck, PodRuntimeError> {
+    send_settings_only(running, settings).await?;
+    send_tokens_with_ack(running, tokens).await
 }
 
 /// Guest-to-host control channels: vsock `7784` (suspend, hibernate,

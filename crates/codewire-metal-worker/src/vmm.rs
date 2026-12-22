@@ -124,6 +124,9 @@ pub struct VmmLaunchSpec {
     pub image_ref: Option<String>,
     /// Optional hibernate restore generation for `stop_vm -> start_vm` restore.
     pub restore_generation: Option<u64>,
+    /// Optional control-plane signed inline workspace binding carried over
+    /// `HostedMessage::Tokens` (#8109).
+    pub inline_binding: Option<codewire_vmm_guest_probe::hosted_control::SignedInlineBinding>,
 }
 
 /// Validated Cloud Hypervisor `v55.0` command line.
@@ -346,19 +349,31 @@ pub struct MigrationTransferStats {
 /// `claim_uid` is adopted (strictly before tenant tokens enter the guest).
 pub type ClaimUidSelectedCallback = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Outcome returned by [`VmmBackend::launch_with_claim_uid`].
+#[derive(Clone, Debug)]
+pub struct VmmLaunchOutcome {
+    pub handle: VmmHandle,
+    pub claim_uid_override: Option<String>,
+    pub tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck,
+}
+
 #[async_trait]
 pub trait VmmBackend: Send + Sync {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError>;
 
     /// Like [`Self::launch`], allowing a pre-booted warm standby backend to
     /// adopt its fresh standby `claim_uid` atomically before releasing tenant
-    /// tokens into the guest (#8109).
+    /// tokens into the guest, and returning the guest's [`TokensAck`] (#8109).
     async fn launch_with_claim_uid(
         &self,
         spec: &VmmLaunchSpec,
         _on_claim_uid_selected: Option<ClaimUidSelectedCallback>,
-    ) -> Result<(VmmHandle, Option<String>), WorkerError> {
-        Ok((self.launch(spec).await?, None))
+    ) -> Result<VmmLaunchOutcome, WorkerError> {
+        Ok(VmmLaunchOutcome {
+            handle: self.launch(spec).await?,
+            claim_uid_override: None,
+            tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
+        })
     }
     async fn pause(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     async fn resume(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
@@ -875,6 +890,7 @@ mod tests {
             )),
             image_ref: None,
             restore_generation: None,
+            inline_binding: None,
         }
     }
 

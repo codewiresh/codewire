@@ -186,8 +186,31 @@ where
     Fut: Future<Output = SelfCheck>,
     E: EgressEvents,
 {
+    run_with_local_pinned(config, connector, self_check, tun, local, None, events).await
+}
+
+/// Like [`run_with_local`], optionally starting with an already-pinned
+/// [`EgressTrust`] (used when a pre-booted warm standby already passed its
+/// lockdown self-check and bound inline with `interception = false`, #8109).
+/// Any session whose host returns a different trust is still refused closed
+/// with [`RoundEnd::TrustChanged`].
+pub async fn run_with_local_pinned<C, F, Fut, E>(
+    config: &HostedEgressConfig,
+    connector: &C,
+    self_check: F,
+    tun: Arc<AsyncFd<OwnedFd>>,
+    local: Option<LocalPacketBridge>,
+    initial_pinned: Option<EgressTrust>,
+    events: &mut E,
+) -> Infallible
+where
+    C: EgressConnector,
+    F: Fn() -> Fut,
+    Fut: Future<Output = SelfCheck>,
+    E: EgressEvents,
+{
     // The trust of the session that first became ready; `Some` once ready.
-    let mut pinned = None;
+    let mut pinned = initial_pinned;
     let mut backoff = config.first_backoff;
     let mut unhealed_backoff = config.unhealed_backoff;
     loop {

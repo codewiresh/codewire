@@ -2,6 +2,7 @@
 
 use std::net::Ipv4Addr;
 
+use codewire_vmm_guest_probe::hosted_control::SignedInlineBinding;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -166,6 +167,10 @@ pub struct CreateVmRequest {
     /// receive burstable vCPU headroom above `resources.vcpus`.
     #[serde(default)]
     pub dedicated_cpu: bool,
+    /// Optional control-plane signed inline workspace binding carried over
+    /// `HostedMessage::Tokens` on warm claims (#8109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_binding: Option<SignedInlineBinding>,
 }
 
 impl std::fmt::Debug for CreateVmRequest {
@@ -186,6 +191,7 @@ impl std::fmt::Debug for CreateVmRequest {
             .field("tenant_vni", &self.tenant_vni)
             .field("migration_epoch", &self.migration_epoch)
             .field("dedicated_cpu", &self.dedicated_cpu)
+            .field("inline_binding", &self.inline_binding)
             .finish()
     }
 }
@@ -242,6 +248,15 @@ pub struct VmRecord {
     pub created_at: OffsetDateTime,
     #[serde(default, with = "utc_rfc3339::option")]
     pub stopped_at: Option<OffsetDateTime>,
+    /// True when the guest verified and applied the signed inline workspace
+    /// binding over `HostedMessage::Tokens` and acknowledged via `TokensAck`
+    /// (#8109).
+    #[serde(default)]
+    pub inline_bound: bool,
+    /// Guest daemon's Ed25519 SSH host public key returned in `TokensAck`
+    /// during inline vsock workspace binding (#8109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_public_key_openssh: Option<String>,
 }
 
 fn default_migration_epoch() -> u64 {
@@ -385,6 +400,7 @@ mod tests {
             tenant_vni: None,
             migration_epoch: None,
             dedicated_cpu: false,
+            inline_binding: None,
         };
         let create_dbg = format!("{create:?}");
         assert!(!create_dbg.contains("super-secret-daemon-token"));
