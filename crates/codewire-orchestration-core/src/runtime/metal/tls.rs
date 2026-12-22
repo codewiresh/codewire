@@ -204,6 +204,7 @@ mod tests {
             environment_id: "env-poll".into(),
             organization_id: "org-metal".into(),
             claim_uid: "uid-poll".into(),
+            incarnation_uid: None,
             operation_generation: 1,
             node_name: "metal-node-a".into(),
             uid: 60_000,

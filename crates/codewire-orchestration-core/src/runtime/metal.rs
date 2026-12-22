@@ -378,7 +378,7 @@ impl MetalDriver {
         RuntimeMember {
             namespace: placement.namespace.clone(),
             name: rec.vm_id.clone(),
-            uid: rec.claim_uid.clone(),
+            uid: rec.pod_uid().to_owned(),
             environment_id: rec.environment_id.clone(),
             organization_id: rec.organization_id.clone(),
             claim_uid: rec.claim_uid.clone(),
@@ -431,7 +431,7 @@ impl MetalDriver {
         MemberFacts {
             name: Some(rec.vm_id.clone()),
             namespace: Some(placement.namespace.clone()),
-            uid: Some(rec.claim_uid.clone()),
+            uid: Some(rec.pod_uid().to_owned()),
             terminating: rec.phase == VmPhase::Terminated,
             service_account: Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT.to_owned()),
             controllers: Vec::new(),
@@ -494,9 +494,9 @@ impl MetalDriver {
                 rec.phase.as_str().to_owned()
             },
             pod_deleting_at: None,
+            pod_uid: rec.pod_uid().to_owned(),
             node_name: rec.node_name,
             pod_name: rec.vm_id,
-            pod_uid: rec.claim_uid,
             pod_ip: rec.virtual_ip.to_string(),
             pod_timeline: PodStartTimeline::default(),
             workspace_pvc_name: String::new(),
@@ -848,9 +848,10 @@ impl RuntimeLifecycle for MetalDriver {
         let Some((_, rec)) = self.find_vm(&vm_id).await? else {
             return Ok(Vec::new());
         };
+        let uid = rec.pod_uid().to_owned();
         Ok(vec![Incarnation {
             name: rec.vm_id,
-            uid: rec.claim_uid,
+            uid,
         }])
     }
 
@@ -956,9 +957,12 @@ impl RuntimeLifecycle for MetalDriver {
         environment_id: &str,
     ) -> anyhow::Result<Option<Incarnation>> {
         let vm_id = Self::vm_id_for_env(environment_id);
-        Ok(self.find_vm(&vm_id).await?.map(|(_, rec)| Incarnation {
-            name: rec.vm_id,
-            uid: rec.claim_uid,
+        Ok(self.find_vm(&vm_id).await?.map(|(_, rec)| {
+            let uid = rec.pod_uid().to_owned();
+            Incarnation {
+                name: rec.vm_id,
+                uid,
+            }
         }))
     }
 
@@ -975,13 +979,13 @@ impl RuntimeLifecycle for MetalDriver {
         _placement: &Placement,
         member_name: &str,
     ) -> anyhow::Result<Option<Incarnation>> {
-        Ok(self
-            .find_vm(member_name)
-            .await?
-            .map(|(_, rec)| Incarnation {
+        Ok(self.find_vm(member_name).await?.map(|(_, rec)| {
+            let uid = rec.pod_uid().to_owned();
+            Incarnation {
                 name: rec.vm_id,
-                uid: rec.claim_uid,
-            }))
+                uid,
+            }
+        }))
     }
 
     async fn scale_down_current(
@@ -1035,9 +1039,10 @@ impl RuntimeLifecycle for MetalDriver {
     ) -> anyhow::Result<Option<Incarnation>> {
         let vm_id = Self::vm_id_for_env(environment_id);
         Ok(self.find_vm(&vm_id).await?.and_then(|(_, rec)| {
+            let uid = rec.pod_uid().to_owned();
             (rec.phase == VmPhase::Terminated).then_some(Incarnation {
                 name: rec.vm_id,
-                uid: rec.claim_uid,
+                uid,
             })
         }))
     }
@@ -1100,7 +1105,7 @@ impl RuntimeObservations for MetalDriver {
             rec.claim_uid.clone(),
             Incarnation {
                 name: rec.vm_id.clone(),
-                uid: rec.claim_uid.clone(),
+                uid: rec.pod_uid().to_owned(),
             },
         );
         Ok(RuntimeObservation {
@@ -1249,10 +1254,11 @@ impl RuntimeAttestation for MetalDriver {
             .attest_vm_token_with_kind(vm_id, token, AttestTokenKind::Daemon)
             .await
             .map_err(|_| PodIdentityError::Unauthenticated)?;
+        let pod_uid = resp.record.pod_uid().to_owned();
         Ok(VerifiedPodIdentity::from_attested_metal_vm(
             RUNTIME_PROFILE_METAL_V2.to_owned(),
             resp.record.vm_id,
-            resp.record.claim_uid,
+            pod_uid,
             PodIdentityPurpose::WorkspaceBinding,
         ))
     }
@@ -1285,10 +1291,11 @@ impl RuntimeAttestation for MetalDriver {
             .attest_vm_token_with_kind(vm_id, token.trim(), AttestTokenKind::Egress)
             .await
             .map_err(|_| PodIdentityError::Unauthenticated)?;
+        let pod_uid = resp.record.pod_uid().to_owned();
         Ok(VerifiedPodIdentity::from_attested_metal_vm(
             RUNTIME_PROFILE_METAL_V2.to_owned(),
             resp.record.vm_id,
-            resp.record.claim_uid,
+            pod_uid,
             PodIdentityPurpose::Egress,
         ))
     }
@@ -1351,7 +1358,7 @@ impl RuntimeAttestation for MetalDriver {
             kind: Some("MetalVm".into()),
             name: Some(rec.vm_id.clone()),
             namespace: Some(placement.namespace.clone()),
-            uid: Some(rec.claim_uid.clone()),
+            uid: Some(rec.pod_uid().to_owned()),
             terminating: rec.phase == VmPhase::Terminated,
             controllers: Vec::new(),
             labels: member.labels,

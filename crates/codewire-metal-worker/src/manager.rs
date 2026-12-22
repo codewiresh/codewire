@@ -503,19 +503,10 @@ impl MetalVmManager {
         &self.shards[idx]
     }
 
-    fn reserve_capacity(&self, vcpus: u32, memory_mib: u32) -> Result<(), WorkerError> {
-        let prev_vms = self.active_vms.fetch_add(1, Ordering::AcqRel);
-        if prev_vms >= self.config.max_vms {
-            self.active_vms.fetch_sub(1, Ordering::AcqRel);
-            return Err(WorkerError::CapacityExhausted(format!(
-                "max_vms ({}) reached on {}",
-                self.config.max_vms, self.config.node_name
-            )));
-        }
+    fn reserve_compute(&self, vcpus: u32, memory_mib: u32) -> Result<(), WorkerError> {
         let prev_vcpus = self.used_vcpus.fetch_add(vcpus, Ordering::AcqRel);
         if prev_vcpus.saturating_add(vcpus) > self.config.total_vcpus {
             self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
-            self.active_vms.fetch_sub(1, Ordering::AcqRel);
             return Err(WorkerError::CapacityExhausted(format!(
                 "vCPU capacity ({}) exceeded on {}",
                 self.config.total_vcpus, self.config.node_name
@@ -525,7 +516,6 @@ impl MetalVmManager {
         if prev_mem.saturating_add(memory_mib) > self.config.total_memory_mib {
             self.used_memory_mib.fetch_sub(memory_mib, Ordering::AcqRel);
             self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
-            self.active_vms.fetch_sub(1, Ordering::AcqRel);
             return Err(WorkerError::CapacityExhausted(format!(
                 "memory capacity ({} MiB) exceeded on {}",
                 self.config.total_memory_mib, self.config.node_name
@@ -534,9 +524,29 @@ impl MetalVmManager {
         Ok(())
     }
 
-    pub(crate) fn release_capacity(&self, vcpus: u32, memory_mib: u32) {
+    fn release_compute(&self, vcpus: u32, memory_mib: u32) {
         self.used_memory_mib.fetch_sub(memory_mib, Ordering::AcqRel);
         self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
+    }
+
+    fn reserve_capacity(&self, vcpus: u32, memory_mib: u32) -> Result<(), WorkerError> {
+        let prev_vms = self.active_vms.fetch_add(1, Ordering::AcqRel);
+        if prev_vms >= self.config.max_vms {
+            self.active_vms.fetch_sub(1, Ordering::AcqRel);
+            return Err(WorkerError::CapacityExhausted(format!(
+                "max_vms ({}) reached on {}",
+                self.config.max_vms, self.config.node_name
+            )));
+        }
+        if let Err(err) = self.reserve_compute(vcpus, memory_mib) {
+            self.active_vms.fetch_sub(1, Ordering::AcqRel);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_capacity(&self, vcpus: u32, memory_mib: u32) {
+        self.release_compute(vcpus, memory_mib);
         self.active_vms.fetch_sub(1, Ordering::AcqRel);
     }
 
@@ -785,6 +795,7 @@ impl MetalVmManager {
             environment_id: req.environment_id,
             organization_id: req.organization_id,
             claim_uid: req.claim_uid,
+            incarnation_uid: None,
             operation_generation: req.operation_generation,
             node_name: self.config.node_name.clone(),
             phase: VmPhase::Creating,
@@ -947,18 +958,30 @@ impl MetalVmManager {
             Some(ShardSlot::Ready(vm)) => vm,
             _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
         };
+        let was_stopped = vm.record.phase == VmPhase::Stopped;
         vm.record.phase = VmPhase::Stopped;
         vm.record.stopped_at = Some(OffsetDateTime::now_utc());
+        if !was_stopped {
+            self.release_compute(vm.record.resources.vcpus, vm.record.resources.memory_mib);
+        }
         Ok(vm.record.clone())
     }
 
     pub async fn start_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
-        let (launch_spec, organization_id, cgroup, previous_claim_uid) = {
-            let shard = self
+        let next_incarnation_uid = uuid::Uuid::new_v4().to_string();
+        let (
+            launch_spec,
+            organization_id,
+            cgroup,
+            reserved_resources,
+            previous_incarnation_uid,
+            previous_pod_uid,
+        ) = {
+            let mut shard = self
                 .shard_for(vm_id)
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let vm = match shard.get(vm_id) {
+            let vm = match shard.get_mut(vm_id) {
                 Some(ShardSlot::Ready(vm)) => vm,
                 _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
             };
@@ -976,6 +999,7 @@ impl MetalVmManager {
                     action: "start",
                 });
             }
+            self.reserve_compute(vm.record.resources.vcpus, vm.record.resources.memory_mib)?;
             let snapshot_dir = match &vm.launch_mode {
                 LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => None,
                 LaunchMode::GoldenSnapshotFork { snapshot_id }
@@ -987,6 +1011,12 @@ impl MetalVmManager {
                 vcpus: vm.record.burst_vcpus.unwrap_or(vm.record.resources.vcpus),
                 ..vm.record.resources
             };
+            // Rotate the per-boot `incarnation_uid` (`pod_uid`) BEFORE launch so
+            // `/v1/attest` returns the new incarnation immediately while keeping
+            // `claim_uid` (`sandbox_uid`) constant across stop/start (#8109).
+            let previous_incarnation_uid = vm.record.incarnation_uid.clone();
+            let previous_pod_uid = vm.record.pod_uid().to_owned();
+            vm.record.incarnation_uid = Some(next_incarnation_uid.clone());
             (
                 VmmLaunchSpec {
                     vm_id: vm_id.to_owned(),
@@ -1004,8 +1034,25 @@ impl MetalVmManager {
                 },
                 vm.record.organization_id.clone(),
                 vm.cgroup.clone(),
-                vm.record.claim_uid.clone(),
+                vm.record.resources,
+                previous_incarnation_uid,
+                previous_pod_uid,
             )
+        };
+
+        let rollback_start = |previous_incarnation_uid: Option<String>, previous_pod_uid: &str| {
+            let _ = fs::write(
+                launch_spec.vm_state_dir.join("claim.uid"),
+                previous_pod_uid.as_bytes(),
+            );
+            let mut shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id) {
+                vm.record.incarnation_uid = previous_incarnation_uid;
+            }
+            self.release_compute(reserved_resources.vcpus, reserved_resources.memory_mib);
         };
 
         let admission_req = VmAdmissionRequest::for_launch(
@@ -1015,14 +1062,13 @@ impl MetalVmManager {
             &cgroup,
             DiskIoLimits::default(),
         );
-        self.admission.admit(&admission_req)?;
+        if let Err(err) = self.admission.admit(&admission_req) {
+            rollback_start(previous_incarnation_uid, &previous_pod_uid);
+            return Err(err);
+        }
 
-        // Rotate `claim_uid` on every `stop_vm -> start_vm` boot so
-        // orchestration binds a fresh incarnation instead of hitting
-        // `released binding` for the pre-stop UID (#8109).
-        let next_claim_uid = uuid::Uuid::new_v4().to_string();
         let claim_uid_path = launch_spec.vm_state_dir.join("claim.uid");
-        let _ = fs::write(&claim_uid_path, next_claim_uid.as_bytes());
+        let _ = fs::write(&claim_uid_path, next_incarnation_uid.as_bytes());
 
         let uffd_session = match self
             .prepare_uffd_session(&organization_id, &launch_spec.launch_mode)
@@ -1030,7 +1076,7 @@ impl MetalVmManager {
         {
             Ok(session) => session,
             Err(err) => {
-                let _ = fs::write(&claim_uid_path, previous_claim_uid.as_bytes());
+                rollback_start(previous_incarnation_uid, &previous_pod_uid);
                 return Err(err);
             }
         };
@@ -1040,7 +1086,7 @@ impl MetalVmManager {
                 if let Some(session) = &uffd_session {
                     session.cancel_and_abort();
                 }
-                let _ = fs::write(&claim_uid_path, previous_claim_uid.as_bytes());
+                rollback_start(previous_incarnation_uid, &previous_pod_uid);
                 return Err(err);
             }
         };
@@ -1054,6 +1100,7 @@ impl MetalVmManager {
                 if let Some(session) = &uffd_session {
                     session.cancel_and_abort();
                 }
+                self.release_compute(reserved_resources.vcpus, reserved_resources.memory_mib);
                 return Err(WorkerError::NotFound(vm_id.to_owned()));
             }
         };
@@ -1067,6 +1114,8 @@ impl MetalVmManager {
                 if let Some(session) = &uffd_session {
                     session.cancel_and_abort();
                 }
+                drop(shard);
+                rollback_start(previous_incarnation_uid, &previous_pod_uid);
                 return Err(err);
             }
         }
@@ -1074,11 +1123,12 @@ impl MetalVmManager {
             if let Some(session) = &uffd_session {
                 session.cancel_and_abort();
             }
+            drop(shard);
+            rollback_start(previous_incarnation_uid, &previous_pod_uid);
             return Err(err);
         }
         vm.uffd_session = uffd_session;
         vm.vmm = Some(handle);
-        vm.record.claim_uid = next_claim_uid;
         vm.record.phase = VmPhase::Running;
         vm.record.stopped_at = None;
         Ok(vm.record.clone())
@@ -1392,10 +1442,14 @@ impl MetalVmManager {
         } else {
             self.uid_pool.quarantine(managed.uid_slot);
         }
-        self.release_capacity(
-            managed.record.resources.vcpus,
-            managed.record.resources.memory_mib,
-        );
+        if managed.record.phase == VmPhase::Stopped {
+            self.active_vms.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            self.release_capacity(
+                managed.record.resources.vcpus,
+                managed.record.resources.memory_mib,
+            );
+        }
         Ok(())
     }
 
@@ -2579,18 +2633,39 @@ mod tests {
         assert_eq!(created.claim_uid, initial_claim_uid);
 
         manager.stop_vm("sandbox-rotate-1").await.unwrap();
+        let cap_stopped = manager.capacity();
+        assert_eq!(cap_stopped.used_vcpus, 0);
+        assert_eq!(cap_stopped.used_memory_mib, 0);
+
         let started = manager.start_vm("sandbox-rotate-1").await.unwrap();
-        assert_ne!(
+        assert_eq!(
             started.claim_uid, initial_claim_uid,
-            "start_vm must mint a fresh claim_uid so orchestration never hits released binding"
+            "start_vm must preserve persistent claim_uid (sandbox_uid) across stop/start"
+        );
+        assert_ne!(
+            started.pod_uid(),
+            initial_claim_uid,
+            "start_vm must mint a fresh incarnation_uid (pod_uid) so orchestration never hits released binding"
         );
         assert!(
-            uuid::Uuid::parse_str(&started.claim_uid).is_ok(),
-            "rotated claim_uid must be a valid UUID"
+            uuid::Uuid::parse_str(started.pod_uid()).is_ok(),
+            "rotated pod_uid must be a valid UUID"
         );
         let on_disk = fs::read_to_string(state_root.join("vms/sandbox-rotate-1/claim.uid"))
             .expect("claim.uid on disk");
-        assert_eq!(on_disk.trim(), started.claim_uid);
+        assert_eq!(on_disk.trim(), started.pod_uid());
+
+        let cap_restarted = manager.capacity();
+        assert_eq!(cap_restarted.used_vcpus, 1);
+        assert_eq!(cap_restarted.used_memory_mib, 1024);
+
+        // Destroying a Stopped VM must not underflow used_vcpus / used_memory_mib.
+        manager.stop_vm("sandbox-rotate-1").await.unwrap();
+        manager.destroy_vm("sandbox-rotate-1").await.unwrap();
+        let cap_destroyed = manager.capacity();
+        assert_eq!(cap_destroyed.active_vms, 0);
+        assert_eq!(cap_destroyed.used_vcpus, 0);
+        assert_eq!(cap_destroyed.used_memory_mib, 0);
     }
 
     #[tokio::test]

@@ -1278,6 +1278,7 @@ fn record_to_member_facts_creating_oci_pull_passes_egress_image_pull_admission()
         environment_id: "env-oci-pull-1".to_owned(),
         organization_id: "org-oci-pull-1".to_owned(),
         claim_uid: "11111111-2222-3333-4444-555555555555".to_owned(),
+        incarnation_uid: None,
         operation_generation: 1,
         node_name: "node-oci-0".to_owned(),
         phase: VmPhase::Creating,

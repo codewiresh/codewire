@@ -203,6 +203,13 @@ pub struct VmRecord {
     pub environment_id: String,
     pub organization_id: String,
     pub claim_uid: String,
+    /// Per-boot incarnation UID presented as `pod_uid` to workspace binding
+    /// and `cw-egress` attestation. Defaults to `claim_uid` on initial
+    /// `create_vm` and rotates to a fresh UUID on every `stop_vm -> start_vm`
+    /// while `claim_uid` remains constant as the persistent sandbox/claim UID
+    /// (#8109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation_uid: Option<String>,
     pub operation_generation: i64,
     pub node_name: String,
     pub phase: VmPhase,
@@ -257,6 +264,14 @@ pub struct VmRecord {
     /// during inline vsock workspace binding (#8109).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_public_key_openssh: Option<String>,
+}
+
+impl VmRecord {
+    /// Returns the per-boot incarnation UID (`pod_uid`) for workspace binding
+    /// and egress attestation, falling back to `claim_uid` on the initial boot.
+    pub fn pod_uid(&self) -> &str {
+        self.incarnation_uid.as_deref().unwrap_or(&self.claim_uid)
+    }
 }
 
 fn default_migration_epoch() -> u64 {
