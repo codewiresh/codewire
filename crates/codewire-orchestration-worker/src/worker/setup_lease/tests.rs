@@ -45,6 +45,140 @@ fn the_run_holding_the_claim_outranks_an_owner_of_another_or_no_run() {
     assert!(!takeover_allowed(&identity(7, "7", 1), None, &runless));
 }
 
+fn locked_row(
+    generation: i64,
+    desired_state: &str,
+    state: &str,
+    setup_phase: i32,
+) -> LockedSetupRow {
+    LockedSetupRow {
+        generation,
+        desired_state: desired_state.into(),
+        state: state.into(),
+        since_accepted_secs: None,
+        setup_phase,
+        setup_complete: false,
+        setup_owner_generation: None,
+        setup_owner_activity_id: None,
+        setup_owner_attempt: None,
+        setup_owner_phase: None,
+        setup_owner_status: None,
+        setup_owner_pod_uid: None,
+        setup_owner_workflow_run_id: None,
+    }
+}
+
+fn lease_with_status(
+    identity: SetupActivityIdentity,
+    run: Option<&str>,
+    phase: i32,
+    status: SetupLeaseStatus,
+) -> SetupLeaseRecord {
+    SetupLeaseRecord {
+        identity,
+        workflow_run_id: run.map(str::to_owned),
+        phase,
+        status,
+        pod_uid: match status {
+            SetupLeaseStatus::Claimed => None,
+            SetupLeaseStatus::Running | SetupLeaseStatus::Reaping => Some("pod-1".into()),
+        },
+    }
+}
+
+#[test]
+fn classify_control_flow_exit_handles_between_exec_states() {
+    let id = identity(3, "setup", 1);
+    let claimed = lease_with_status(id.clone(), Some("run-a"), 2, SetupLeaseStatus::Claimed);
+    let running = lease_with_status(id.clone(), Some("run-a"), 2, SetupLeaseStatus::Running);
+    let reaping = lease_with_status(id, Some("run-a"), 2, SetupLeaseStatus::Reaping);
+
+    let healthy = locked_row(3, "started", "running", 2);
+    let stopped = locked_row(3, "stopped", "running", 2);
+    let stopping = locked_row(3, "started", "stopping", 2);
+    let newer_gen = locked_row(4, "started", "running", 2);
+
+    // Another activity already owns the lease: leave it alone.
+    assert_eq!(
+        classify_control_flow_exit(&healthy, &claimed, false, 2).unwrap(),
+        ControlFlowExitAction::NoOp
+    );
+    assert_eq!(
+        classify_control_flow_exit(&stopped, &running, false, 2).unwrap(),
+        ControlFlowExitAction::NoOp
+    );
+
+    // Own claimed lease: always clear immediately, regardless of desired_state
+    // or generation.
+    for row in [&healthy, &stopped, &stopping, &newer_gen] {
+        assert_eq!(
+            classify_control_flow_exit(row, &claimed, true, 2).unwrap(),
+            ControlFlowExitAction::ClearClaimed
+        );
+    }
+
+    // Own running lease between execs: do not suspend a healthy running
+    // Sandbox, but reap when leaving started/running.
+    assert_eq!(
+        classify_control_flow_exit(&healthy, &running, true, 2).unwrap(),
+        ControlFlowExitAction::NoOp
+    );
+    assert_eq!(
+        classify_control_flow_exit(&newer_gen, &running, true, 2).unwrap(),
+        ControlFlowExitAction::NoOp
+    );
+    assert_eq!(
+        classify_control_flow_exit(&stopped, &running, true, 2).unwrap(),
+        ControlFlowExitAction::MarkReaping
+    );
+    assert_eq!(
+        classify_control_flow_exit(&stopping, &running, true, 2).unwrap(),
+        ControlFlowExitAction::MarkReaping
+    );
+
+    // Own reaping lease already entered teardown (e.g. during an exec wait):
+    // do not re-run suspend and quiescence.
+    for row in [&healthy, &stopped, &stopping] {
+        assert_eq!(
+            classify_control_flow_exit(row, &reaping, true, 2).unwrap(),
+            ControlFlowExitAction::NoOp
+        );
+    }
+
+    // Phase mismatch fails closed with AuthorityLost.
+    let err = classify_control_flow_exit(&healthy, &claimed, true, 1).unwrap_err();
+    assert!(super::super::activity_authority::is_authority_lost(&err));
+    let wrong_phase_row = locked_row(3, "started", "running", 3);
+    let err = classify_control_flow_exit(&wrong_phase_row, &claimed, true, 2).unwrap_err();
+    assert!(super::super::activity_authority::is_authority_lost(&err));
+}
+
+#[test]
+fn should_clear_after_no_pod_only_clears_same_generation_leaving_started_running() {
+    let old = lease_with_status(
+        identity(3, "setup", 1),
+        Some("run-a"),
+        2,
+        SetupLeaseStatus::Reaping,
+    );
+    assert!(should_clear_after_no_pod(
+        &locked_row(3, "stopped", "running", 2),
+        &old
+    ));
+    assert!(should_clear_after_no_pod(
+        &locked_row(3, "started", "stopped", 2),
+        &old
+    ));
+    assert!(!should_clear_after_no_pod(
+        &locked_row(3, "started", "running", 2),
+        &old
+    ));
+    assert!(!should_clear_after_no_pod(
+        &locked_row(4, "stopped", "stopped", 2),
+        &old
+    ));
+}
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn db_setup_lease_fences_stale_attempt_writes_and_recovers() {
@@ -571,6 +705,170 @@ async fn db_a_lease_with_no_run_is_outranked_by_the_run_holding_the_claim() {
     assert_eq!(
         read().await.unwrap(),
         (Some("claimed".into()), Some(1), Some("run-a".into()))
+    );
+
+    for (table, id) in [
+        ("environments", &environment_id),
+        ("environment_presets", &preset_id),
+        ("organizations", &org_id),
+        ("users", &user_id),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE {column} = $1",
+            column = "id"
+        )))
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// #6274: between-exec control-flow exit clears a `claimed` owner even after
+/// `desired_state` leaves `started`, leaves a `running` owner untouched while
+/// the Sandbox is still `running`/`started`, and transitions a `running` owner
+/// to `reaping` + clears it in `finish_teardown_after_no_pod` when the same
+/// generation leaves `started`/`running` so a later start in the same run can
+/// claim the phase.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_between_exec_control_flow_exit_and_teardown() {
+    let database_url =
+        std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database_url).await.unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let user_id = format!("usr_ctrl_exit_{suffix}");
+    let org_id = format!("org_ctrl_exit_{suffix}");
+    let preset_id = format!("pre_ctrl_exit_{suffix}");
+    let environment_id = format!("env_ctrl_exit_{suffix}");
+    let spec = "'{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb";
+    sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+        .bind(&user_id)
+        .bind(format!("{suffix}@ctrl-exit.invalid"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, 'Ctrl exit', $2, $3)",
+    )
+    .bind(&org_id)
+    .bind(format!("ctrl-exit-{suffix}"))
+    .bind(&user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO environment_presets (id, org_id, name, slug, project_spec) \
+         VALUES ($1, $2, 'Ctrl exit', $3, {spec})"
+    )))
+    .bind(&preset_id)
+    .bind(&org_id)
+    .bind(format!("ctrl-exit-{suffix}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO environments (id, org_id, created_by, type, state, desired_state, preset_id, project_spec) \
+         VALUES ($1, $2, $3, 'sandbox', 'running', 'started', $4, {spec})"
+    )))
+    .bind(&environment_id)
+    .bind(&org_id)
+    .bind(&user_id)
+    .bind(&preset_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sandbox_environment_backend (environment_id, namespace, setup_phase) \
+         VALUES ($1, 'ctrl-exit-test', 1)",
+    )
+    .bind(&environment_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let generation = ActivityAuthority::claim(&pool, &environment_id, "run-a", 10)
+        .await
+        .unwrap();
+    let authority = ActivityAuthority::capture_for_run(&pool, &environment_id, generation, "run-a")
+        .await
+        .unwrap();
+    let read_status = || async {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT setup_owner_status FROM sandbox_environment_backend WHERE environment_id = $1",
+        )
+        .bind(&environment_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // 1. A `claimed` owner is cleared even after desired_state moved to stopped.
+    let first =
+        SetupPhaseAuthority::new(authority.clone(), identity(generation, "setup-1", 1)).unwrap();
+    assert_eq!(
+        first.prepare_phase(1).await.unwrap(),
+        PhasePreparation::Ready(PhaseAcquire::Acquired)
+    );
+    sqlx::query("UPDATE environments SET desired_state = 'stopped' WHERE id = $1")
+        .bind(&environment_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(first.prepare_control_flow_exit(1).await.unwrap(), None);
+    assert_eq!(read_status().await, None);
+
+    // 2. Restore started/running: a `running` owner between execs on a healthy
+    // Sandbox is left alone (no needless suspend).
+    sqlx::query(
+        "UPDATE environments SET desired_state = 'started', state = 'running' WHERE id = $1",
+    )
+    .bind(&environment_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let second =
+        SetupPhaseAuthority::new(authority.clone(), identity(generation, "setup-2", 1)).unwrap();
+    assert_eq!(
+        second.prepare_phase(1).await.unwrap(),
+        PhasePreparation::Ready(PhaseAcquire::Acquired)
+    );
+    second.mark_running(1, "pod-live").await.unwrap();
+    assert_eq!(second.prepare_control_flow_exit(1).await.unwrap(), None);
+    assert_eq!(read_status().await.as_deref(), Some("running"));
+
+    // 3. Once the Sandbox leaves started/running, prepare_control_flow_exit
+    // moves `running` -> `reaping`, a second call does not re-suspend, and
+    // finish_teardown_after_no_pod clears the same-generation tuple so a later
+    // activity in the same run can claim the phase.
+    sqlx::query("UPDATE environments SET desired_state = 'stopped' WHERE id = $1")
+        .bind(&environment_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reaping = second
+        .prepare_control_flow_exit(1)
+        .await
+        .unwrap()
+        .expect("running owner leaving started/running enters reaping");
+    assert_eq!(reaping.status, SetupLeaseStatus::Reaping);
+    assert_eq!(read_status().await.as_deref(), Some("reaping"));
+    assert_eq!(second.prepare_control_flow_exit(1).await.unwrap(), None);
+
+    second.finish_teardown_after_no_pod(&reaping).await.unwrap();
+    assert_eq!(read_status().await, None);
+
+    sqlx::query(
+        "UPDATE environments SET desired_state = 'started', state = 'running' WHERE id = $1",
+    )
+    .bind(&environment_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let third = SetupPhaseAuthority::new(authority, identity(generation, "setup-3", 1)).unwrap();
+    assert_eq!(
+        third.prepare_phase(1).await.unwrap(),
+        PhasePreparation::Ready(PhaseAcquire::Acquired)
     );
 
     for (table, id) in [

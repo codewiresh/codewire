@@ -41,12 +41,18 @@ pub async fn handle_post_start_configuration(
             .map_err(classify_setup_recovery_error)?,
     }
 
-    Box::pin(under_post_start_lease(&phase_authority, phase, async {
+    let outcome = Box::pin(under_post_start_lease(&phase_authority, phase, async {
         ops.configure_git_identity(&input.namespace).await?;
         Box::pin(run_post_start_script(&mut ops, &input)).await?;
         ops.ensure_can_commit().await
     }))
-    .await
+    .await;
+    if let Err(error) = &outcome
+        && is_cancellation_or_authority_loss(error)
+    {
+        ops.finish_control_flow_exit(&input).await?;
+    }
+    outcome
 }
 
 /// Finishes the post-start `steps`, run under this activity's lease. On

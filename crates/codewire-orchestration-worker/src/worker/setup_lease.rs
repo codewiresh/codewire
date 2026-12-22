@@ -588,7 +588,7 @@ impl SetupPhaseAuthority {
     ) -> anyhow::Result<Option<SetupLeaseRecord>> {
         let mut tx = self.pool.begin().await?;
         let row = lock_setup_rows(&mut tx, &self.environment_id).await?;
-        let owner = row.owner()?.ok_or(AuthorityLost)?;
+        let mut owner = row.owner()?.ok_or(AuthorityLost)?;
         if !self.holds(&owner) || owner.phase != phase {
             return Err(AuthorityLost.into());
         }
@@ -598,15 +598,25 @@ impl SetupPhaseAuthority {
         }
         if owner.status == SetupLeaseStatus::Running {
             mark_reaping(&mut tx, &self.environment_id, &owner).await?;
+            owner.status = SetupLeaseStatus::Reaping;
         }
         tx.commit().await?;
         Ok(Some(owner))
     }
 
     /// Prepare a cancellation/authority-loss exit that happened between
-    /// workspace execs. A claimed lease has launched no process and can be
-    /// released immediately. A running lease becomes reaping and must be
-    /// followed by the no-Pod fence before the activity returns.
+    /// workspace execs.
+    ///
+    /// - A `claimed` lease has launched no process and is released immediately.
+    /// - A `running` lease on a Sandbox still in `started`/`running` is left
+    ///   for the next attempt or replacement run to recover without suspending
+    ///   a healthy Sandbox (every exec this activity launched has already
+    ///   exited).
+    /// - A `running` lease on a Sandbox that has left `started`/`running`
+    ///   becomes `reaping` and must be followed by the no-Pod fence and
+    ///   [`Self::finish_teardown_after_no_pod`] before the activity returns.
+    /// - A `reaping` lease already entered the teardown path (for example
+    ///   during an exec wait) and is not re-suspended.
     pub async fn prepare_control_flow_exit(
         &self,
         phase: i32,
@@ -616,31 +626,23 @@ impl SetupPhaseAuthority {
             tx.commit().await?;
             return Ok(None);
         };
-        let Some(owner) = row.owner()? else {
+        let Some(mut owner) = row.owner()? else {
             tx.commit().await?;
             return Ok(None);
         };
-        if !self.holds(&owner) {
-            // A replacement already transferred ownership and is responsible
-            // for any recovery attached to its persisted tuple.
-            tx.commit().await?;
-            return Ok(None);
-        }
-        if owner.phase != phase || owner.phase != row.setup_phase {
-            return Err(AuthorityLost.into());
-        }
-        match owner.status {
-            SetupLeaseStatus::Claimed => {
+        match classify_control_flow_exit(&row, &owner, self.holds(&owner), phase)? {
+            ControlFlowExitAction::NoOp => {
+                tx.commit().await?;
+                Ok(None)
+            }
+            ControlFlowExitAction::ClearClaimed => {
                 clear_owner(&mut tx, &self.environment_id, &owner).await?;
                 tx.commit().await?;
                 Ok(None)
             }
-            SetupLeaseStatus::Running => {
+            ControlFlowExitAction::MarkReaping => {
                 mark_reaping(&mut tx, &self.environment_id, &owner).await?;
-                tx.commit().await?;
-                Ok(Some(owner))
-            }
-            SetupLeaseStatus::Reaping => {
+                owner.status = SetupLeaseStatus::Reaping;
                 tx.commit().await?;
                 Ok(Some(owner))
             }
@@ -692,16 +694,18 @@ impl SetupPhaseAuthority {
             tx.commit().await?;
             return Ok(());
         };
-        if owner != *old_owner {
+        if owner.identity != old_owner.identity
+            || owner.workflow_run_id != old_owner.workflow_run_id
+            || owner.phase != old_owner.phase
+            || owner.pod_uid != old_owner.pod_uid
+        {
             tx.commit().await?;
             return Ok(());
         }
         if owner.status != SetupLeaseStatus::Reaping {
             return Err(AuthorityLost.into());
         }
-        if row.generation == old_owner.identity.generation
-            && (row.desired_state != "started" || row.state != "running")
-        {
+        if should_clear_after_no_pod(&row, old_owner) {
             clear_owner(&mut tx, &self.environment_id, &owner).await?;
         }
         tx.commit().await?;
@@ -933,6 +937,45 @@ fn takeover_allowed(
         || (current.generation == owned.generation
             && (owner.workflow_run_id.as_deref() != current_run
                 || (current.activity_id == owned.activity_id && current.attempt > owned.attempt)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlFlowExitAction {
+    NoOp,
+    ClearClaimed,
+    MarkReaping,
+}
+
+fn classify_control_flow_exit(
+    row: &LockedSetupRow,
+    owner: &SetupLeaseRecord,
+    holds: bool,
+    phase: i32,
+) -> anyhow::Result<ControlFlowExitAction> {
+    if !holds {
+        // A replacement already transferred ownership and is responsible
+        // for any recovery attached to its persisted tuple.
+        return Ok(ControlFlowExitAction::NoOp);
+    }
+    if owner.phase != phase || owner.phase != row.setup_phase {
+        return Err(AuthorityLost.into());
+    }
+    match owner.status {
+        SetupLeaseStatus::Claimed => Ok(ControlFlowExitAction::ClearClaimed),
+        SetupLeaseStatus::Running => {
+            if row.desired_state == "started" && row.state == "running" {
+                Ok(ControlFlowExitAction::NoOp)
+            } else {
+                Ok(ControlFlowExitAction::MarkReaping)
+            }
+        }
+        SetupLeaseStatus::Reaping => Ok(ControlFlowExitAction::NoOp),
+    }
+}
+
+fn should_clear_after_no_pod(row: &LockedSetupRow, old_owner: &SetupLeaseRecord) -> bool {
+    row.generation == old_owner.identity.generation
+        && (row.desired_state != "started" || row.state != "running")
 }
 
 fn require_current(row: &LockedSetupRow, identity: &SetupActivityIdentity) -> anyhow::Result<()> {

@@ -180,10 +180,59 @@ fn classify_setup_recovery_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+fn is_cancellation_or_authority_loss(error: &anyhow::Error) -> bool {
+    is_authority_lost(error) || is_setup_activity_cancelled(error)
+}
+
 fn is_setup_control_flow(error: &anyhow::Error) -> bool {
-    is_authority_lost(error)
-        || is_setup_activity_cancelled(error)
-        || is_setup_recovery_failed(error)
+    is_cancellation_or_authority_loss(error) || is_setup_recovery_failed(error)
+}
+
+/// Complete a between-exec cancellation or authority-loss exit: prepare the
+/// lease transition, and only if it entered `reaping`, observe Pod absence and
+/// finish the teardown. `AuthorityLost` from any cleanup step means another
+/// activity already took over the lease and is treated as done so the caller
+/// reports its original control-flow error; any other error is classified as
+/// `SetupRecoveryFailed` so cancellation is never reported with an incomplete
+/// teardown fence.
+async fn finish_control_flow_exit_with<
+    Prepare,
+    PrepareFut,
+    Suspend,
+    SuspendFut,
+    Finish,
+    FinishFut,
+>(
+    prepare: Prepare,
+    suspend: Suspend,
+    finish: Finish,
+) -> anyhow::Result<()>
+where
+    Prepare: FnOnce() -> PrepareFut,
+    PrepareFut: std::future::Future<Output = anyhow::Result<Option<SetupLeaseRecord>>>,
+    Suspend: FnOnce(SetupLeaseRecord) -> SuspendFut,
+    SuspendFut: std::future::Future<Output = anyhow::Result<()>>,
+    Finish: FnOnce(SetupLeaseRecord) -> FinishFut,
+    FinishFut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let Some(owner) = (match prepare().await {
+        Ok(owner) => owner,
+        Err(error) if is_authority_lost(&error) => return Ok(()),
+        Err(error) => return Err(classify_setup_recovery_error(error)),
+    }) else {
+        return Ok(());
+    };
+    if let Err(error) = suspend(owner.clone()).await {
+        if is_authority_lost(&error) {
+            return Ok(());
+        }
+        return Err(classify_setup_recovery_error(error));
+    }
+    match finish(owner).await {
+        Ok(()) => Ok(()),
+        Err(error) if is_authority_lost(&error) => Ok(()),
+        Err(error) => Err(classify_setup_recovery_error(error)),
+    }
 }
 
 async fn activity_cancelled(activity_ctx: Option<&ActivityContext>) {
@@ -1036,6 +1085,9 @@ impl WorkerSetupOps<'_> {
     ) -> anyhow::Result<()> {
         self.suspend_and_observe(input, old_owner).await?;
         if is_setup_activity_cancelled(&error) || self.cancellation_requested() {
+            self.phase_authority
+                .finish_teardown_after_no_pod(old_owner)
+                .await?;
             return Err(SetupActivityCancelled.into());
         }
         // Keep the exact old tuple in `reaping`. A later Temporal attempt must
@@ -1057,6 +1109,9 @@ impl WorkerSetupOps<'_> {
             .ok_or_else(|| anyhow::Error::new(super::activity_authority::AuthorityLost))?;
         self.suspend_and_observe(input, old_owner).await?;
         if self.cancellation_requested() {
+            self.phase_authority
+                .finish_teardown_after_no_pod(old_owner)
+                .await?;
             return Err(SetupActivityCancelled.into());
         }
 
@@ -1118,11 +1173,30 @@ impl WorkerSetupOps<'_> {
             self.recover_setup_phase(input, &owner).await?;
         } else {
             self.suspend_and_observe(input, &owner).await?;
+            self.phase_authority
+                .finish_teardown_after_no_pod(&owner)
+                .await?;
         }
         if launch_group_active {
             *recovery_complete = true;
         }
         Ok(())
+    }
+
+    pub(super) async fn finish_control_flow_exit(&self, input: &Inputs) -> anyhow::Result<()> {
+        finish_control_flow_exit_with(
+            || {
+                self.phase_authority
+                    .prepare_control_flow_exit(self.active_phase)
+            },
+            |owner| async move { self.suspend_and_observe(input, &owner).await },
+            |owner| async move {
+                self.phase_authority
+                    .finish_teardown_after_no_pod(&owner)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn recover_current_exec(
@@ -2383,10 +2457,14 @@ async fn run_setup(
         };
         if let Err(err) = runner.run(&mut input).await {
             if is_setup_control_flow(&err) {
+                if is_cancellation_or_authority_loss(&err) {
+                    runner.ops.finish_control_flow_exit(&input).await?;
+                }
                 return Err(err);
             }
             if let Err(record_error) = runner.record_error(env_id, input.setup_phase, &err).await {
                 if is_authority_lost(&record_error) {
+                    runner.ops.finish_control_flow_exit(&input).await?;
                     return Err(record_error);
                 }
                 tracing::warn!(env = env_id, error = %record_error, "setup: failed to record setup error");

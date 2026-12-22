@@ -1316,3 +1316,140 @@ fn transient_daemon_connect_error_only_matches_upstream_unavailable() {
         &codewire_server_core::AppError::Forbidden
     ));
 }
+
+#[test]
+fn cancellation_or_authority_loss_excludes_recovery_failed_and_ordinary_errors() {
+    assert!(is_cancellation_or_authority_loss(&anyhow::Error::new(
+        super::super::activity_authority::AuthorityLost
+    )));
+    assert!(is_cancellation_or_authority_loss(&anyhow::Error::new(
+        SetupActivityCancelled
+    )));
+    assert!(!is_cancellation_or_authority_loss(&anyhow::Error::new(
+        SetupRecoveryFailed {
+            message: "retryable".into(),
+        }
+    )));
+    assert!(!is_cancellation_or_authority_loss(&anyhow::anyhow!(
+        "ordinary setup error"
+    )));
+}
+
+fn test_reaping_owner() -> SetupLeaseRecord {
+    SetupLeaseRecord {
+        identity: SetupActivityIdentity {
+            generation: 1,
+            activity_id: "setup-1".into(),
+            attempt: 1,
+        },
+        workflow_run_id: Some("run-a".into()),
+        phase: 2,
+        status: super::super::setup_lease::SetupLeaseStatus::Reaping,
+        pod_uid: Some("pod-1".into()),
+    }
+}
+
+#[tokio::test]
+async fn finish_control_flow_exit_skips_suspend_when_prepare_returns_none() {
+    let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let c1 = calls.clone();
+    let c2 = calls.clone();
+    let c3 = calls.clone();
+    finish_control_flow_exit_with(
+        move || async move {
+            c1.lock().unwrap().push("prepare");
+            Ok(None)
+        },
+        move |_| async move {
+            c2.lock().unwrap().push("suspend");
+            Ok(())
+        },
+        move |_| async move {
+            c3.lock().unwrap().push("finish");
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(*calls.lock().unwrap(), vec!["prepare"]);
+}
+
+#[tokio::test]
+async fn finish_control_flow_exit_reaps_and_finishes_when_prepare_returns_reaping_owner() {
+    let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let c1 = calls.clone();
+    let c2 = calls.clone();
+    let c3 = calls.clone();
+    let owner = test_reaping_owner();
+    let expected = owner.clone();
+    finish_control_flow_exit_with(
+        move || async move {
+            c1.lock().unwrap().push("prepare");
+            Ok(Some(owner))
+        },
+        move |seen| {
+            let expected = expected.clone();
+            async move {
+                assert_eq!(seen, expected);
+                c2.lock().unwrap().push("suspend");
+                Ok(())
+            }
+        },
+        move |_| async move {
+            c3.lock().unwrap().push("finish");
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(*calls.lock().unwrap(), vec!["prepare", "suspend", "finish"]);
+}
+
+#[tokio::test]
+async fn finish_control_flow_exit_swallows_authority_loss_and_classifies_other_failures() {
+    // AuthorityLost from any step means another activity took over; return Ok
+    // so the caller reports its original control-flow error.
+    finish_control_flow_exit_with(
+        || async { Err(super::super::activity_authority::AuthorityLost.into()) },
+        |_| async { panic!("suspend must not run after prepare AuthorityLost") },
+        |_| async { panic!("finish must not run after prepare AuthorityLost") },
+    )
+    .await
+    .unwrap();
+
+    finish_control_flow_exit_with(
+        || async { Ok(Some(test_reaping_owner())) },
+        |_| async { Err(super::super::activity_authority::AuthorityLost.into()) },
+        |_| async { panic!("finish must not run after suspend AuthorityLost") },
+    )
+    .await
+    .unwrap();
+
+    finish_control_flow_exit_with(
+        || async { Ok(Some(test_reaping_owner())) },
+        |_| async { Ok(()) },
+        |_| async { Err(super::super::activity_authority::AuthorityLost.into()) },
+    )
+    .await
+    .unwrap();
+
+    // Non-AuthorityLost failures become SetupRecoveryFailed so cancellation is
+    // never reported before teardown completes.
+    let err = finish_control_flow_exit_with(
+        || async { Ok(Some(test_reaping_owner())) },
+        |_| async { Err(anyhow::anyhow!("runtime unreachable")) },
+        |_| async { panic!("finish must not run after suspend failure") },
+    )
+    .await
+    .unwrap_err();
+    assert!(is_setup_recovery_failed(&err), "got {err:#}");
+
+    let err = finish_control_flow_exit_with(
+        || async { Ok(Some(test_reaping_owner())) },
+        |_| async { Ok(()) },
+        |_| async { Err(anyhow::anyhow!("db write failed")) },
+    )
+    .await
+    .unwrap_err();
+    assert!(is_setup_recovery_failed(&err), "got {err:#}");
+}

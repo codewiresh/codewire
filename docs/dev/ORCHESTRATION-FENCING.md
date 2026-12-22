@@ -297,11 +297,18 @@ with `desired_state = 'started'` and `state = 'running'`. Otherwise the
 environment stays down. After scale-up it requires a different Pod UID and
 then takes the lease as `claimed`.
 
-A setup activity that is cancelled or loses authority establishes `reaping`
-and completes this no-Pod check before it reports cancellation. Dropping an
-exec future is never treated as process exit. Parallel clones share one
-lease and one launch group: an early error observes every sibling complete
-or enters the reaping path.
+A setup activity that is cancelled or loses authority during an exec wait
+establishes `reaping`, completes this no-Pod check, and clears the `reaping`
+tuple when the same generation has left `started`/`running` (leaving it as
+exit evidence for a newer generation or retry) before it reports
+cancellation. Between execs, every launched exec has already exited: a
+`claimed` lease is cleared immediately, a `running` lease on a Sandbox that
+has left `started`/`running` takes the same `reaping` and no-Pod teardown
+path, and a `running` lease on a Sandbox still in `started`/`running` is
+left for the next attempt or replacement run to recover without suspending a
+healthy Sandbox. Dropping an exec future is never treated as process exit.
+Parallel clones share one lease and one launch group: an early error
+observes every sibling complete or enters the reaping path.
 
 ### A claimed owner left behind
 
