@@ -492,6 +492,11 @@ where
     .context("start transparent Tailscale egress bridge")?;
     let dns = settings.cluster_dns;
     tokio::spawn(async move {
+        // Pre-booted warm standbys materialize an empty egress-token directory
+        // until `HostedMessage::Tokens` arrives on tenant claim (#8109). Wait
+        // locally instead of entering exponential backoff on ENOENT so the
+        // egress stream + self-check start immediately upon claim.
+        wait_for_projected_egress_token(std::path::Path::new(EGRESS_TOKEN_PATH)).await;
         let routing_log = Mutex::new(RoundLog::default());
         run_with_local(
             &config,
@@ -504,6 +509,18 @@ where
         .await
     });
     Ok(())
+}
+
+const PREBOOT_EGRESS_TOKEN_POLL: Duration = Duration::from_millis(10);
+
+async fn wait_for_projected_egress_token(path: &std::path::Path) {
+    if tokio::fs::try_exists(path).await.ok() != Some(false) {
+        return;
+    }
+    tracing::info!("egress loop waiting for projected egress token (pre-booted standby)");
+    while tokio::fs::try_exists(path).await.ok() == Some(false) {
+        tokio::time::sleep(PREBOOT_EGRESS_TOKEN_POLL).await;
+    }
 }
 
 /// The Pod's probes, or a DNS failure when there is no resolver to probe.
@@ -1002,5 +1019,35 @@ mod tests {
         // The same reason again after a minute.
         assert_eq!(log.admit("dns", at(75)), Some(1));
         assert_eq!(log.admit("dns", at(80)), None);
+    }
+
+    #[tokio::test]
+    async fn wait_for_projected_egress_token_returns_immediately_when_present_and_wakes_on_publish()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_path = dir.path().join("token");
+
+        // Already-present token returns immediately.
+        std::fs::write(&token_path, "existing-token").expect("write token");
+        let start = Instant::now();
+        wait_for_projected_egress_token(&token_path).await;
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        // Absent token waits until published, then wakes within a few polls.
+        std::fs::remove_file(&token_path).expect("remove token");
+        let writer_path = token_path.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            std::fs::write(&writer_path, "tenant-egress-token").expect("publish token");
+        });
+        let start = Instant::now();
+        wait_for_projected_egress_token(&token_path).await;
+        writer.await.expect("writer task");
+        assert!(
+            start.elapsed() >= Duration::from_millis(20)
+                && start.elapsed() < Duration::from_millis(250),
+            "expected prompt wakeup on token publish, elapsed={:?}",
+            start.elapsed()
+        );
     }
 }
