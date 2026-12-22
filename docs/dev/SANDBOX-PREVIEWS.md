@@ -1,8 +1,8 @@
 # Sandbox previews
 
-A preview is an HTTPS URL that forwards HTTP requests to an application's
-internal Sandbox port. It is not a public TCP port mapping, and there is no
-separate external port number to choose.
+A preview is an HTTPS URL that forwards HTTP and WebSocket requests to an
+application's internal Sandbox port. It is not a public TCP port mapping, and
+there is no separate external port number to choose.
 
 The creation page reads the deployment's public `preview_base_domain` from
 `GetEnvironmentCreateOptions`. Before creation it shows a non-clickable pattern:
@@ -102,9 +102,47 @@ until those cookies expire. Listing the preview domains on the Public Suffix
 List would make each preview its own site and remove these shared-site limits.
 Private/confidential responses force non-cacheable browser and shared-cache
 policy even if the application requests public caching. Public-preview caching
-is otherwise unchanged. WebSocket upgrade support is not added by this flow.
+is otherwise unchanged.
 Application redirects are returned to the browser unchanged; the proxy never
 follows them into a different target on the application's behalf.
+
+## Application WebSockets
+
+Hosted preview URLs carry application WebSockets (`wss://`) — such as dev
+server HMR, live reload, and real-time app sockets — over both the daemon
+`ForwardTcp` loopback path and the legacy Pod-address fallback:
+
+- **Handshake validation:** Only RFC 6455 `GET` upgrades with
+  `Connection: Upgrade`, `Upgrade: websocket`, `Sec-WebSocket-Version: 13`, and
+  a valid 16-byte base64 `Sec-WebSocket-Key` are upgraded; malformed WebSocket
+  upgrade attempts fail closed with `400`. Upstream `101 Switching Protocols`
+  responses must carry a matching `Sec-WebSocket-Accept`, `Connection: Upgrade`,
+  and `Upgrade: websocket`; invalid `101` responses fail closed with `503`.
+  Non-`101` upstream HTTP responses are returned to the caller as filtered HTTP
+  responses without upgrading.
+- **Authentication, origin, and policy:** WebSocket upgrades enforce the same
+  host, target, reserved-port (`2222`, `5901`, `9222`, `38081`), visibility,
+  confidential-storage, and organization-deletion checks as HTTP preview
+  requests. Unauthenticated upgrades to private or confidential previews fail
+  closed with `401` (`WWW-Authenticate: Bearer realm="Codewire preview"`), never
+  a sign-in redirect. Cookie-authenticated WebSocket upgrades also require an
+  exact preview `Origin` header (`https://{host}`) in addition to Fetch
+  Metadata checks to prevent cross-site WebSocket hijacking.
+- **Header sanitization:** Codewire credentials, reserved cookies,
+  `x-codewire-*`, `Clear-Site-Data`, sibling-domain `Set-Cookie`, and all
+  `Connection`-nominated hop-by-hop headers are stripped in both directions.
+  The proxy emits exact `Connection: Upgrade` and `Upgrade: websocket` headers
+  alongside the negotiated `Sec-WebSocket-*` headers (`Sec-WebSocket-Key`,
+  `Sec-WebSocket-Version`, `Sec-WebSocket-Accept`, `Sec-WebSocket-Protocol`,
+  and `Sec-WebSocket-Extensions`).
+- **Active teardown and bounds:** Each open preview WebSocket holds a preview
+  concurrency slot for its lifetime and stays bound to its originating session,
+  port ID, and policy. Logout, session expiry, credential revocation, port
+  deletion or recreation, access-policy tightening, Sandbox stop or
+  hibernation, replica drain, or 30 minutes without traffic tear the tunnel
+  down fail-closed, driven by live/revocation notifications and a 30-second
+  revalidation backstop. Code:
+  `crates/codewire-orchestration/src/api/preview/websocket.rs`.
 
 ## How the proxy reaches the app
 

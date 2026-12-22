@@ -136,7 +136,7 @@ impl PreviewUpstream {
 
     /// Tests: every environment's daemon is `client`.
     #[cfg(test)]
-    fn fixed(client: SessionClient) -> Self {
+    pub(super) fn fixed(client: SessionClient) -> Self {
         Self::with_access(DaemonAccess::Fixed(client))
     }
 
@@ -248,6 +248,18 @@ impl PreviewUpstream {
         format!("http://{environment_id}.{namespace}.{UPSTREAM_SUFFIX}:{port}{path_and_query}")
             .parse()
             .map_err(|_| UpstreamError::Invalid)
+    }
+
+    /// Open a dedicated unpooled `ForwardTcp` stream to `port` on the
+    /// workload's loopback, used for upgraded WebSocket connections.
+    pub(super) async fn open_stream(
+        &self,
+        namespace: &str,
+        environment_id: &str,
+        port: u16,
+    ) -> Result<ForwardStream, UpstreamError> {
+        let client = self.access.client(namespace, environment_id).await?;
+        open(&client, port).await
     }
 
     /// Send one request, built with [`Self::uri`], through the pool.

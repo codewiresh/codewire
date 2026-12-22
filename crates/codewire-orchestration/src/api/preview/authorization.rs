@@ -857,8 +857,19 @@ pub(super) async fn grant_user(
     if !opaque_token(token) {
         return Ok(None);
     }
+    grant_user_by_hash(state, &token_hash(token), host, matched, target).await
+}
+
+#[expect(clippy::result_large_err, reason = "the error is the HTTP response")]
+pub(super) async fn grant_user_by_hash(
+    state: &PreviewContext<'_>,
+    digest: &str,
+    host: &str,
+    matched: &PreviewHostMatch,
+    target: &PreviewTarget,
+) -> Result<Option<AuthUser>, Response> {
     let row: Option<(String,bool)> = sqlx::query_as("SELECT s.user_id,u.is_admin FROM preview_browser_grants g JOIN sessions s ON s.id=g.session_id JOIN users u ON u.id=s.user_id WHERE g.token_hash=$1 AND g.host=$2 AND g.organization_id=$3 AND g.environment_id=$4 AND g.port_id=$5 AND s.expires_at > clock_timestamp() AND u.enabled")
-        .bind(token_hash(token)).bind(host).bind(&matched.org_id).bind(&target.env_id).bind(&target.port_id).fetch_optional(state.pool).await.map_err(|_| unavailable())?;
+        .bind(digest).bind(host).bind(&matched.org_id).bind(&target.env_id).bind(&target.port_id).fetch_optional(state.pool).await.map_err(|_| unavailable())?;
     Ok(row.map(|(user_id, is_admin)| AuthUser {
         user_id,
         org_id: None,

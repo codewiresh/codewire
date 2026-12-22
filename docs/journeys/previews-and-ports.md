@@ -18,6 +18,7 @@ Updated 2026-12-16.
 | `ports-local-publish` | #4347 | observed on the branch, 2026-11-13 (#4415) | not yet observed | n/a | n/a |
 | `preview-cloud-loopback` | #4357 | n/a | n/a | observed 2026-12-16 on `c6fde215e8` (#4357, #4700) | loopback observed 2026-11-25 on v0.4.32 (#4370); signed-out `creator` not yet observed |
 | `preview-error-pages` | #5473 | n/a | n/a | not yet observed | not yet observed |
+| `preview-cloud-websockets` | #6102 | n/a | n/a | not yet observed | not yet observed |
 | `ssh-socket-forward` | #5608 | observed 2026-11-20 (#5625) | not yet observed | observed 2026-11-21 (#5621) | not yet observed |
 | `local-https-hostnames` | #4316 | no command yet | no command yet | n/a | n/a |
 | `preview-host-variable` | #4316 | no command yet | no command yet | no command yet | no command yet |
@@ -206,6 +207,33 @@ app"). Code: `crates/codewire-orchestration/src/api/preview.rs`,
       `x-codewire-service` stripped) — fixed by switching preview backend
       failures to `503 Service Unavailable`; idle-port `503` pass-through not
       yet observed on Dev.
+
+## `preview-cloud-websockets`: application WebSockets through a cloud preview URL
+
+Issues: #6102, #8472. Spec: `docs/dev/SANDBOX-PREVIEWS.md` ("Application
+WebSockets"). Code: `crates/codewire-orchestration/src/api/preview/websocket.rs`.
+
+- **Entry points:** any cloud preview URL (`wss://...`) opened from a browser
+  page on the preview origin or from a WebSocket client sending
+  `Authorization: Bearer cw_...`.
+- **States to exercise:**
+  - an application WebSocket server bound to `127.0.0.1` inside a running
+    Sandbox (e.g. a dev server with HMR or a WebSocket echo server) reached
+    over a `creator` preview URL;
+  - exchanging frames bidirectionally and keeping the socket open across idle
+    pauses;
+  - an unauthenticated WebSocket upgrade to a `creator` preview (`401` with
+    `WWW-Authenticate: Bearer realm="Codewire preview"`, never a `303`
+    redirect);
+  - a cross-origin cookie-authenticated WebSocket attempt (`403`);
+  - unpublishing the port, tightening access policy, or signing out while a
+    WebSocket is open (the open socket closes automatically).
+- **Proof:**
+  - The preview page opens `wss://` to its own preview origin, receives `101
+    Switching Protocols`, exchanges messages bidirectionally, and stays open.
+  - Unauthenticated and cross-origin cookie upgrades fail closed (`401`/`403`).
+  - Unpublishing the port or signing out tears down the open WebSocket.
+- **Observed:** not yet observed.
 
 ## `ssh-socket-forward`: a Unix socket in the environment, forwarded over SSH
 

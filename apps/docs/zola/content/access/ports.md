@@ -1,7 +1,7 @@
 ---
 title: Ports and preview URLs
 description: Publish a port inside an environment as an HTTPS preview URL (hosted) or on 127.0.0.1 and *.cw.localhost (local VM).
-updated: 2026-12-16
+updated: 2026-12-22
 weight: 5
 aliases: ["/guides/previews", "/concepts/preview-environments"]
 ---
@@ -41,6 +41,7 @@ Publishing requires a running environment. You can also declare ports in [`codew
 | `ENV` or `--in ENV` | Environment name (defaults to `cw use`) |
 
 - **Authentication:** `creator` and `org_members` previews redirect signed-out browsers to sign in; scripts get `401` and can authenticate with `Authorization: Bearer cw_…` ([API keys](@/organizations/api-keys.md)). Codewire strips its own cookies/tokens before forwarding to your app, while passing your app's cookies and `Basic` auth through.
+- **WebSockets:** Preview URLs carry application WebSockets (`wss://`) for dev servers (Vite/Next HMR, live reload) and real-time apps under the same authentication, origin, and access-policy rules as HTTP requests. Open WebSockets close automatically if you sign out, your session expires, or the port or access policy changes.
 - **Reserved ports:** `2222` (SSH), `5901` (display), and `9222` (unauthenticated browser remote debugging) cannot be published. Reach `5901` and `9222` over an [SSH local forward](@/access/ssh-and-vscode.md#port-forwarding).
 - **Dashboard:** the Sandbox page's **Ports** dialog manages the same previews with **Open** and **Copy** buttons.
 

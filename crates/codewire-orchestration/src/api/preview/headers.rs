@@ -75,6 +75,21 @@ pub(super) fn workload_request_headers(headers: &HeaderMap, platform_bearer: boo
     result
 }
 
+/// Headers forwarded to the workload on a validated WebSocket upgrade.
+/// Reuses [`workload_request_headers`] so platform credentials, reserved
+/// cookies, `x-codewire-*`, and any `Connection`-nominated hop-by-hop headers
+/// are stripped, then adds only the exact WebSocket upgrade headers.
+pub(super) fn workload_websocket_request_headers(
+    headers: &HeaderMap,
+    platform_bearer: bool,
+) -> HeaderMap {
+    let mut result = workload_request_headers(headers, platform_bearer);
+    result.remove(header::CONTENT_LENGTH);
+    result.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    result.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    result
+}
+
 fn permitted_application_cookie(value: &HeaderValue, preview_host: &str) -> bool {
     let Ok(value) = value.to_str() else {
         return false;
@@ -122,6 +137,20 @@ pub(super) fn browser_response_headers(headers: &HeaderMap, preview_host: &str) 
         }
         result.append(name.clone(), value.clone());
     }
+    result
+}
+
+/// Headers returned to the browser on a validated `101 Switching Protocols`
+/// WebSocket response. Strips hop-by-hop headers, `Clear-Site-Data`,
+/// `x-codewire-*`, and disallowed `Set-Cookie` values, then emits exact
+/// `Connection: Upgrade` and `Upgrade: websocket`.
+pub(super) fn browser_websocket_response_headers(
+    headers: &HeaderMap,
+    preview_host: &str,
+) -> HeaderMap {
+    let mut result = browser_response_headers(headers, preview_host);
+    result.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    result.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     result
 }
 
@@ -348,5 +377,124 @@ mod tests {
             assert!(!output.contains_key("x-private"));
             assert!(!output.contains_key(header::COOKIE));
         }
+    }
+
+    #[test]
+    fn websocket_request_headers_keep_upgrade_fields_and_strip_credentials_and_smuggled_headers() {
+        let api_key = format!("Bearer cw_{}", "c".repeat(64));
+        let mut input = HeaderMap::new();
+        input.insert(header::HOST, HeaderValue::from_static(HOST));
+        input.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("Upgrade, X-Smuggled"),
+        );
+        input.insert(header::UPGRADE, HeaderValue::from_static("WebSocket"));
+        input.insert(
+            HeaderName::from_static("sec-websocket-key"),
+            HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+        );
+        input.insert(
+            HeaderName::from_static("sec-websocket-version"),
+            HeaderValue::from_static("13"),
+        );
+        input.insert(
+            HeaderName::from_static("sec-websocket-protocol"),
+            HeaderValue::from_static("vite-hmr"),
+        );
+        input.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://web-abcde-org.preview.test"),
+        );
+        input.insert(
+            HeaderName::from_static("x-smuggled"),
+            HeaderValue::from_static("drop-me"),
+        );
+        input.insert(
+            HeaderName::from_static("x-codewire-user"),
+            HeaderValue::from_static("spoofed"),
+        );
+        input.insert(header::CONTENT_LENGTH, HeaderValue::from_static("42"));
+        input.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&api_key).unwrap(),
+        );
+        input.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic YXBwOnNlY3JldA=="),
+        );
+        input.insert(
+            header::COOKIE,
+            HeaderValue::from_static("__Host-codewire-preview=grant; app=ok"),
+        );
+
+        let output = workload_websocket_request_headers(&input, false);
+        assert_eq!(output[header::CONNECTION], "Upgrade");
+        assert_eq!(output[header::UPGRADE], "websocket");
+        assert_eq!(output["sec-websocket-key"], "dGhlIHNhbXBsZSBub25jZQ==");
+        assert_eq!(output["sec-websocket-version"], "13");
+        assert_eq!(output["sec-websocket-protocol"], "vite-hmr");
+        assert_eq!(output[header::ORIGIN], "https://web-abcde-org.preview.test");
+        assert_eq!(output[header::AUTHORIZATION], "Basic YXBwOnNlY3JldA==");
+        assert_eq!(output[header::COOKIE], "app=ok");
+        assert!(!output.contains_key(header::HOST));
+        assert!(!output.contains_key(header::CONTENT_LENGTH));
+        assert!(!output.contains_key("x-smuggled"));
+        assert!(!output.contains_key("x-codewire-user"));
+    }
+
+    #[test]
+    fn websocket_response_headers_keep_accept_and_strip_reserved_cookies_and_hop_by_hop() {
+        let mut input = HeaderMap::new();
+        input.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("Upgrade, X-Secret-Hop"),
+        );
+        input.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        input.insert(
+            HeaderName::from_static("sec-websocket-accept"),
+            HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        );
+        input.insert(
+            HeaderName::from_static("sec-websocket-protocol"),
+            HeaderValue::from_static("vite-hmr"),
+        );
+        input.insert(
+            HeaderName::from_static("x-secret-hop"),
+            HeaderValue::from_static("drop"),
+        );
+        input.insert(
+            HeaderName::from_static("clear-site-data"),
+            HeaderValue::from_static("\"cookies\""),
+        );
+        input.insert(
+            HeaderName::from_static("x-codewire-internal"),
+            HeaderValue::from_static("drop"),
+        );
+        input.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static("app=ws; Path=/"),
+        );
+        input.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static("__Host-codewire-preview=forged; Path=/"),
+        );
+        input.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static("sibling=1; Domain=.preview.test"),
+        );
+
+        let output = browser_websocket_response_headers(&input, HOST);
+        assert_eq!(output[header::CONNECTION], "Upgrade");
+        assert_eq!(output[header::UPGRADE], "websocket");
+        assert_eq!(
+            output["sec-websocket-accept"],
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        assert_eq!(output["sec-websocket-protocol"], "vite-hmr");
+        assert_eq!(output[header::SET_COOKIE], "app=ws; Path=/");
+        assert_eq!(output.get_all(header::SET_COOKIE).iter().count(), 1);
+        assert!(!output.contains_key("x-secret-hop"));
+        assert!(!output.contains_key("clear-site-data"));
+        assert!(!output.contains_key("x-codewire-internal"));
     }
 }

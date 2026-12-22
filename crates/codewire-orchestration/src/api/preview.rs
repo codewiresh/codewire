@@ -28,6 +28,7 @@ mod error_page;
 mod guard;
 mod headers;
 mod upstream;
+mod websocket;
 
 use error_page::PreviewFailure;
 
@@ -92,7 +93,7 @@ pub fn mount_outside(app: axum::Router, state: ApiState) -> axum::Router {
 /// Non-preview hosts pass through to the orchestration router unchanged.
 async fn preview_proxy_middleware(
     State(state): State<ApiState>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response {
     let Some(host) = request_host(request.headers(), request.uri()).map(str::to_string) else {
@@ -115,7 +116,7 @@ async fn preview_proxy_middleware(
         return preview_error(StatusCode::NOT_FOUND, "preview endpoint not found");
     }
 
-    let Some(_preview_slot) = state.preview_upstream.try_acquire_preview_slot(&host) else {
+    let Some(preview_slot) = state.preview_upstream.try_acquire_preview_slot(&host) else {
         let mut response = preview_error(
             StatusCode::TOO_MANY_REQUESTS,
             "preview concurrency limit exceeded; retry shortly",
@@ -126,6 +127,7 @@ async fn preview_proxy_middleware(
         return response;
     };
 
+    let upgrade = websocket::inspect_upgrade(&mut request);
     let method = request.method().clone();
     let uri = request.uri().clone();
     let headers = request.headers().clone();
@@ -206,18 +208,46 @@ async fn preview_proxy_middleware(
         target
     };
 
-    proxy_to_preview_target(
-        &state,
-        method,
-        uri,
-        headers,
-        platform_bearer,
-        is_browser,
-        body,
-        &host,
-        &target,
-    )
-    .await
+    match upgrade {
+        websocket::UpgradeRequest::Invalid(message) => {
+            preview_error(StatusCode::BAD_REQUEST, message)
+        }
+        websocket::UpgradeRequest::WebSocket { key, on_upgrade } => {
+            let Some(revalidation_auth) =
+                websocket::revalidation_auth(&headers, &target, platform_bearer)
+            else {
+                return preview_sign_in_required();
+            };
+            websocket::proxy_websocket(
+                &state,
+                &uri,
+                &headers,
+                platform_bearer,
+                &host,
+                host_match,
+                target,
+                key,
+                on_upgrade,
+                preview_slot,
+                revalidation_auth,
+            )
+            .await
+        }
+        websocket::UpgradeRequest::None => {
+            proxy_to_preview_target(
+                &state,
+                method,
+                uri,
+                headers,
+                platform_bearer,
+                is_browser,
+                body,
+                &host,
+                &target,
+            )
+            .await
+        }
+    }
 }
 
 /// Wakes a suspended `standard` Sandbox by opening a fresh TCP connection to
@@ -370,7 +400,11 @@ async fn authorize_request(
         Ok(user) => user,
         Err(response) => return Err(response),
     };
-    if grant.is_some() && !browser::safe_cookie_request(method, headers, &format!("https://{host}"))
+    let preview_origin = format!("https://{host}");
+    if grant.is_some()
+        && (!browser::safe_cookie_request(method, headers, &preview_origin)
+            || (websocket::is_websocket_upgrade_header(headers)
+                && !browser::exact_origin(headers, &preview_origin)))
     {
         return Err(preview_error(
             StatusCode::FORBIDDEN,

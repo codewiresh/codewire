@@ -971,3 +971,185 @@ async fn an_organization_being_deleted_opens_no_preview() -> Result<()> {
     .await;
     result.and(f.cleanup().await)
 }
+
+#[tokio::test]
+#[ignore = "requires disposable TEST_DATABASE_URL"]
+async fn preview_websocket_enforces_auth_origin_and_tears_down_on_revocation_or_policy_change()
+-> Result<()> {
+    use super::super::websocket::{RevalidationAuth, TeardownReason, revalidate_session};
+    use crate::api::test_state;
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let f = Fixture::create(4).await?;
+    let result = async {
+        // Mint a real preview browser grant for preview-user on preview-port.
+        let (continuation, nonce) = f.begin().await?;
+        let code = f.approve(&continuation).await?;
+        let grant_token = f.finish(&code, &nonce).await?;
+
+        // Start a real WebSocket echo server on loopback and bind preview-port to it.
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let backend_port = backend_listener.local_addr()?.port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = backend_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let Message::Text(text) = msg
+                            && ws.send(Message::Text(format!("ok:{text}").into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        sqlx::query("UPDATE environment_ports SET port=$1 WHERE id='preview-port'")
+            .bind(i32::from(backend_port))
+            .execute(&f.pool)
+            .await?;
+
+        let mut state = test_state::offline(f.pool.clone()).await;
+        state.session_secret = SECRET.to_owned();
+        state.org_slugs = std::sync::Arc::new(super::super::OrgSlugCache::new(Duration::ZERO));
+        let app = super::super::mount_outside(axum::Router::new(), state.clone());
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_addr = proxy_listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, app).await;
+        });
+
+        let ws_request = |cookie: Option<&str>, origin: Option<&str>, fetch_site: Option<&str>| {
+            let mut req = format!("ws://{proxy_addr}/hmr").into_client_request().unwrap();
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_static(HOST));
+            if let Some(cookie) = cookie {
+                req.headers_mut()
+                    .insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+            }
+            if let Some(origin) = origin {
+                req.headers_mut()
+                    .insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+            }
+            if let Some(site) = fetch_site {
+                req.headers_mut()
+                    .insert("sec-fetch-site", HeaderValue::from_str(site).unwrap());
+            }
+            req
+        };
+
+        // 1. Unauthenticated WebSocket on private preview fails closed with 401 (never 303).
+        let unauth = tokio_tungstenite::connect_async(ws_request(None, None, None))
+            .await
+            .unwrap_err();
+        match unauth {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                anyhow::ensure!(resp.status() == StatusCode::UNAUTHORIZED);
+                anyhow::ensure!(
+                    resp.headers().get(header::WWW_AUTHENTICATE)
+                        == Some(&HeaderValue::from_static(
+                            r#"Bearer realm="Codewire preview""#
+                        ))
+                );
+            }
+            other => anyhow::bail!("expected 401 for unauthenticated ws, got {other:?}"),
+        }
+
+        // 2. Cookie-authenticated WebSocket without exact Origin or from another preview is 403.
+        let grant_cookie = format!("{GRANT_COOKIE}={grant_token}");
+        for (origin, site) in [
+            (None, None),
+            (Some("https://other-abcde-preview-org.preview.test"), Some("same-site")),
+            (Some("https://evil.example"), Some("cross-site")),
+        ] {
+            let denied = tokio_tungstenite::connect_async(ws_request(
+                Some(&grant_cookie),
+                origin,
+                site,
+            ))
+            .await
+            .unwrap_err();
+            match denied {
+                tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                    anyhow::ensure!(resp.status() == StatusCode::FORBIDDEN);
+                }
+                other => anyhow::bail!("expected 403 for CSWSH origin check, got {other:?}"),
+            }
+        }
+
+        // 3. Cookie-authenticated WebSocket with exact Origin + same-origin succeeds.
+        let expected_origin = format!("https://{HOST}");
+        let (mut ws, resp) = tokio_tungstenite::connect_async(ws_request(
+            Some(&grant_cookie),
+            Some(&expected_origin),
+            Some("same-origin"),
+        ))
+        .await?;
+        anyhow::ensure!(resp.status() == StatusCode::SWITCHING_PROTOCOLS);
+        anyhow::ensure!(resp.headers()[header::CACHE_CONTROL] == "private, no-store");
+        ws.send(Message::Text("ping".into())).await?;
+        anyhow::ensure!(ws.next().await.unwrap()? == Message::Text("ok:ping".into()));
+
+        // 4. Revalidation passes while live, then fails on session expiry, logout,
+        //    policy tightening, and port deletion.
+        let (matched, target) = f.target().await?;
+        let auth = RevalidationAuth::Grant {
+            token_hash: token_hash(&grant_token),
+        };
+        anyhow::ensure!(
+            revalidate_session(&state, &matched, &target, HOST, &auth)
+                .await
+                .is_ok()
+        );
+
+        // Public -> creator transition tears down previously public WebSocket.
+        anyhow::ensure!(
+            revalidate_session(&state, &matched, &target, HOST, &RevalidationAuth::Public).await
+                == Err(TeardownReason::PolicyChanged)
+        );
+
+        // Session expiry tears down cookie-authenticated WebSocket.
+        sqlx::query("UPDATE sessions SET expires_at = clock_timestamp() - interval '1 second' WHERE id='preview-session'")
+            .execute(&f.pool)
+            .await?;
+        anyhow::ensure!(
+            revalidate_session(&state, &matched, &target, HOST, &auth).await
+                == Err(TeardownReason::SessionRevoked)
+        );
+        sqlx::query("UPDATE sessions SET expires_at = clock_timestamp() + interval '1 hour' WHERE id='preview-session'")
+            .execute(&f.pool)
+            .await?;
+        anyhow::ensure!(
+            revalidate_session(&state, &matched, &target, HOST, &auth)
+                .await
+                .is_ok()
+        );
+
+        // Deleting the port and notifying live signals tears down the open WebSocket immediately.
+        sqlx::query("UPDATE environment_ports SET deletion_requested_at = NOW() WHERE id='preview-port'")
+            .execute(&f.pool)
+            .await?;
+        state.live.notify(
+            crate::api::live::PREVIEW_TARGET_CHANGES_CHANNEL,
+            "preview-org:abcde-preview-env",
+        );
+        let closed = tokio::time::timeout(Duration::from_secs(2), ws.next()).await?;
+        anyhow::ensure!(
+            matches!(closed, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+            "expected open preview websocket to tear down on port deletion, got {closed:?}"
+        );
+
+        server.abort();
+        Ok(())
+    }
+    .await;
+    result.and(f.cleanup().await)
+}
