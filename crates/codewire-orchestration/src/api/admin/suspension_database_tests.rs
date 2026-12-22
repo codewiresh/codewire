@@ -158,6 +158,7 @@ async fn refusal(pool: &PgPool, org: &str) -> Result<Option<String>> {
             cpu_millicores: 1_000,
             memory_mb: 1_024,
             disk_gb: 10,
+            user_id: None,
         },
     )
     .await;

@@ -952,6 +952,149 @@ async fn create_environment_failure_records_otel_span_and_prometheus_counter() {
         Some("user_token_not_allowed")
     );
     assert_eq!(rpc_span.attr("codewire.synthetic"), Some("false"));
+    assert_eq!(rpc_span.attr("org_id"), Some("org-1"));
+    assert_eq!(rpc_span.attr("user_id"), Some("synthetic-user"));
+
+    // Prometheus labels must stay strictly closed (never org_id or user_id).
+    let mut rendered = Vec::new();
+    TextEncoder::new()
+        .encode(&prometheus::gather(), &mut rendered)
+        .unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    for line in text
+        .lines()
+        .filter(|line| line.starts_with("codewire_sandbox_create_failures_total{"))
+    {
+        assert!(
+            !line.contains("org_id=") && !line.contains("user_id="),
+            "high-cardinality label leaked into Prometheus metric: {line}"
+        );
+    }
+}
+
+#[test]
+fn create_environment_rpc_error_logs_org_and_user_correlation_without_secrets() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use prometheus::{Encoder, TextEncoder};
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Default)]
+    struct FieldRecorder(BTreeMap<String, String>);
+
+    impl Visit for FieldRecorder {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    type CapturedEvents = Arc<Mutex<Vec<(tracing::Level, BTreeMap<String, String>)>>>;
+
+    struct EventCapture(CapturedEvents);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut recorder = FieldRecorder::default();
+            event.record(&mut recorder);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), recorder.0));
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(EventCapture(Arc::clone(&captured)));
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer cw_secret_tok_do_not_log"),
+    );
+    headers.insert(
+        axum::http::header::HeaderName::from_static("x-request-id"),
+        axum::http::HeaderValue::from_static("req-corr-123"),
+    );
+    let ctx = RequestContext::new(headers);
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert("organization_slug".to_owned(), "acme".to_owned());
+    metadata.insert("plan_state".to_owned(), "none".to_owned());
+    let err = AppError::CodedWithMetadata {
+        status: axum::http::StatusCode::PAYMENT_REQUIRED,
+        code: "plan_required",
+        detail: std::borrow::Cow::Borrowed("synthetic detail should not leak raw bearer token"),
+        metadata,
+    };
+
+    tracing::subscriber::with_default(subscriber, || {
+        let span = tracing::debug_span!(
+            "create_environment_rpc",
+            otel.status_code = tracing::field::Empty,
+            rpc.connect.error_code = tracing::field::Empty,
+            codewire.error.reason = tracing::field::Empty,
+            codewire.synthetic = tracing::field::Empty,
+            org_id = tracing::field::Empty,
+            user_id = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let _ = create_environment_rpc_error(&err, &ctx, Some("org-42"), Some("user-99"));
+    });
+
+    let events = captured.lock().unwrap();
+    let (level, fields) = events
+        .iter()
+        .find(|(_, fields)| {
+            fields
+                .get("message")
+                .is_some_and(|m| m.contains("create_environment_rpc failed"))
+        })
+        .expect("expected create_environment_rpc failed WARN event");
+    assert_eq!(*level, tracing::Level::WARN);
+    assert_eq!(fields.get("org_id").map(String::as_str), Some("org-42"));
+    assert_eq!(fields.get("user_id").map(String::as_str), Some("user-99"));
+    assert_eq!(
+        fields.get("reason").map(String::as_str),
+        Some("plan_required")
+    );
+    assert_eq!(
+        fields.get("request_id").map(String::as_str),
+        Some("req-corr-123")
+    );
+    for (key, value) in fields {
+        assert!(
+            !value.contains("cw_secret_tok_do_not_log"),
+            "credential leaked into log field {key}: {value}"
+        );
+    }
+
+    let mut rendered = Vec::new();
+    TextEncoder::new()
+        .encode(&prometheus::gather(), &mut rendered)
+        .unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    for line in text
+        .lines()
+        .filter(|line| line.starts_with("codewire_sandbox_create_failures_total{"))
+    {
+        assert!(
+            !line.contains("org-42")
+                && !line.contains("user-99")
+                && !line.contains("org_id=")
+                && !line.contains("user_id="),
+            "high-cardinality label leaked into Prometheus metric: {line}"
+        );
+    }
 }
 
 #[test]

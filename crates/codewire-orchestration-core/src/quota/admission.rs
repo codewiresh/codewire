@@ -101,6 +101,14 @@ pub async fn check_credit_in(
     transaction: &mut Transaction<'_, Postgres>,
     org_id: &str,
 ) -> Result<(), AppError> {
+    check_credit_with_user_in(transaction, org_id, None).await
+}
+
+async fn check_credit_with_user_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    org_id: &str,
+    user_id: Option<&str>,
+) -> Result<(), AppError> {
     let credit: Option<(String, bool, i64, i64)> = sqlx::query_as(
         r#"SELECT o.rate_card,
                   o.billing_exempt,
@@ -130,7 +138,12 @@ pub async fn check_credit_in(
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|error| {
-        tracing::warn!(org_id, %error, "credit check: failed to read the balance");
+        tracing::warn!(
+            org_id,
+            user_id = user_id.unwrap_or_default(),
+            %error,
+            "credit check: failed to read the balance"
+        );
         coded(
             StatusCode::SERVICE_UNAVAILABLE,
             "credit_unavailable",
@@ -147,7 +160,14 @@ pub async fn check_credit_in(
     if billing_exempt || allowance_remaining > 0 {
         return Ok(());
     }
-    evaluate_credit(&rate_card, balance)
+    evaluate_credit(&rate_card, balance).inspect_err(|_| {
+        tracing::warn!(
+            org_id,
+            user_id = user_id.unwrap_or_default(),
+            reason = RefusalReason::CreditExhausted.as_coded_str(),
+            "admission refused: compute credit exhausted"
+        );
+    })
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -172,6 +192,8 @@ impl OrgPlanEnforcementRow {
 }
 
 fn check_plan_shape_limits(
+    org_id: &str,
+    user_id: Option<&str>,
     row: &OrgPlanEnforcementRow,
     cpu_millicores: i32,
     memory_mb: i32,
@@ -186,6 +208,18 @@ fn check_plan_shape_limits(
         || memory_mb > max_memory_gib.saturating_mul(1_024)
         || disk_gb > max_disk_gib)
     {
+        tracing::warn!(
+            org_id,
+            user_id = user_id.unwrap_or_default(),
+            reason = RefusalReason::PlanVmSizeExceeded.as_coded_str(),
+            cpu_millicores,
+            memory_mb,
+            disk_gb,
+            max_vcpu,
+            max_memory_gib,
+            max_disk_gib,
+            "admission refused: requested VM size exceeds plan limit"
+        );
         return Err(coded_owned(
             StatusCode::FORBIDDEN,
             RefusalReason::PlanVmSizeExceeded.as_coded_str(),
@@ -209,6 +243,8 @@ fn plan_selection_url(slug: &str, public_origin: Option<&str>) -> String {
 }
 
 fn check_plan_status(
+    org_id: &str,
+    user_id: Option<&str>,
     row: &OrgPlanEnforcementRow,
     credit_enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
 ) -> Result<(), AppError> {
@@ -232,6 +268,13 @@ fn check_plan_status(
         return Ok(());
     }
     let plan_state = if is_inactive { "inactive" } else { "none" };
+    tracing::warn!(
+        org_id,
+        user_id = user_id.unwrap_or_default(),
+        reason = RefusalReason::PlanRequired.as_coded_str(),
+        plan_state,
+        "admission refused: billing plan required"
+    );
     let origin = std::env::var("FRONTEND_URL").ok();
     let plan_url = plan_selection_url(&row.slug, origin.as_deref());
     let detail = if is_inactive {
@@ -324,8 +367,8 @@ pub async fn check_plan_vm_size_in(
     if row.is_unmetered() {
         return Ok(());
     }
-    check_plan_status(&row, credit_enforcement)?;
-    check_plan_shape_limits(&row, cpu_millicores, memory_mb, disk_gb)
+    check_plan_status(org_id, None, &row, credit_enforcement)?;
+    check_plan_shape_limits(org_id, None, &row, cpu_millicores, memory_mb, disk_gb)
 }
 
 /// Row lock strength taken on `organizations` while admitting an environment
@@ -1041,6 +1084,7 @@ async fn load_org_quota_state(
 }
 
 fn evaluate_plan_enforcement(
+    org_id: &str,
     row: &OrgPlanEnforcementRow,
     usage: OrgEnvironmentUsage,
     request: &QuotaRequest<'_>,
@@ -1048,8 +1092,10 @@ fn evaluate_plan_enforcement(
     if row.is_unmetered() {
         return Ok(());
     }
-    check_plan_status(row, request.credit_enforcement)?;
+    check_plan_status(org_id, request.user_id, row, request.credit_enforcement)?;
     check_plan_shape_limits(
+        org_id,
+        request.user_id,
         row,
         request.cpu_millicores,
         request.memory_mb,
@@ -1061,6 +1107,14 @@ fn evaluate_plan_enforcement(
         && let Some(limit) = row.max_concurrent_sandboxes
         && usage.active_sandbox >= i64::from(limit)
     {
+        tracing::warn!(
+            org_id,
+            user_id = request.user_id.unwrap_or_default(),
+            reason = RefusalReason::PlanSandboxLimitReached.as_coded_str(),
+            active_sandbox = usage.active_sandbox,
+            limit,
+            "admission refused: plan concurrent sandbox limit reached"
+        );
         return Err(coded_owned(
             StatusCode::FORBIDDEN,
             RefusalReason::PlanSandboxLimitReached.as_coded_str(),
@@ -1087,7 +1141,7 @@ pub async fn check_plan_in(
     let Some(row) = load_org_plan_enforcement(transaction, org_id).await? else {
         return Ok(());
     };
-    evaluate_plan_enforcement(&row, usage, request)
+    evaluate_plan_enforcement(org_id, &row, usage, request)
 }
 
 /// Refuses anything that would use compute or storage in a suspended
@@ -1104,11 +1158,18 @@ pub async fn check_not_suspended_in(
             .await
             .map_err(|error| quota_unavailable(org_id, &error))?;
     match suspended {
-        Some(true) => Err(coded(
-            StatusCode::FORBIDDEN,
-            RefusalReason::OrganizationSuspended.as_coded_str(),
-            "this organization is suspended; write to hello@codewire.sh if you think this is a mistake",
-        )),
+        Some(true) => {
+            tracing::warn!(
+                org_id,
+                reason = RefusalReason::OrganizationSuspended.as_coded_str(),
+                "admission refused: organization is suspended"
+            );
+            Err(coded(
+                StatusCode::FORBIDDEN,
+                RefusalReason::OrganizationSuspended.as_coded_str(),
+                "this organization is suspended; write to hello@codewire.sh if you think this is a mistake",
+            ))
+        }
         _ => Ok(()),
     }
 }
@@ -1132,11 +1193,18 @@ pub async fn check_cloud_activated_in(
             .await
             .map_err(|error| quota_unavailable(org_id, &error))?;
     match waiting {
-        Some(true) => Err(coded(
-            StatusCode::FORBIDDEN,
-            RefusalReason::OrgNotActivated.as_coded_str(),
-            "this organization is waiting for cloud activation while we scale up capacity; local sandboxes stay free: cw create --local",
-        )),
+        Some(true) => {
+            tracing::warn!(
+                org_id,
+                reason = RefusalReason::OrgNotActivated.as_coded_str(),
+                "admission refused: organization is waiting for cloud activation"
+            );
+            Err(coded(
+                StatusCode::FORBIDDEN,
+                RefusalReason::OrgNotActivated.as_coded_str(),
+                "this organization is waiting for cloud activation while we scale up capacity; local sandboxes stay free: cw create --local",
+            ))
+        }
         _ => Ok(()),
     }
 }
@@ -1176,6 +1244,12 @@ pub async fn check_sharded_quota_with_org_state_in(
     request: QuotaRequest<'_>,
 ) -> Result<ShardedQuotaAdmission, AppError> {
     if org_state.suspended {
+        tracing::warn!(
+            org_id,
+            user_id = request.user_id.unwrap_or_default(),
+            reason = RefusalReason::OrganizationSuspended.as_coded_str(),
+            "admission refused: organization is suspended"
+        );
         return Err(coded(
             StatusCode::FORBIDDEN,
             RefusalReason::OrganizationSuspended.as_coded_str(),
@@ -1183,6 +1257,12 @@ pub async fn check_sharded_quota_with_org_state_in(
         ));
     }
     if request.backend.platform_compute() && org_state.cloud_waiting {
+        tracing::warn!(
+            org_id,
+            user_id = request.user_id.unwrap_or_default(),
+            reason = RefusalReason::OrgNotActivated.as_coded_str(),
+            "admission refused: organization is waiting for cloud activation"
+        );
         return Err(coded(
             StatusCode::FORBIDDEN,
             RefusalReason::OrgNotActivated.as_coded_str(),
@@ -1201,8 +1281,15 @@ pub async fn check_sharded_quota_with_org_state_in(
                 load_credit_balance_for_plan_check_in(transaction, org_id).await?;
         }
         if !plan_row.is_unmetered() {
-            check_plan_status(&plan_row, request.credit_enforcement)?;
+            check_plan_status(
+                org_id,
+                request.user_id,
+                &plan_row,
+                request.credit_enforcement,
+            )?;
             check_plan_shape_limits(
+                org_id,
+                request.user_id,
                 &plan_row,
                 request.cpu_millicores,
                 request.memory_mb,
@@ -1215,9 +1302,16 @@ pub async fn check_sharded_quota_with_org_state_in(
         && !org_state.is_unmetered();
     if needs_credit_check {
         if org_state.credit_loaded {
-            org_state.evaluate_loaded_credit()?;
+            org_state.evaluate_loaded_credit().inspect_err(|_| {
+                tracing::warn!(
+                    org_id,
+                    user_id = request.user_id.unwrap_or_default(),
+                    reason = RefusalReason::CreditExhausted.as_coded_str(),
+                    "admission refused: compute credit exhausted"
+                );
+            })?;
         } else {
-            check_credit_in(transaction, org_id).await?;
+            check_credit_with_user_in(transaction, org_id, request.user_id).await?;
         }
     }
     let caps = org_state.sharded_caps(effective_quota, request.env_type, request.backend);
@@ -1327,6 +1421,12 @@ pub async fn check_quota_with_org_state_in(
 ) -> Result<(), AppError> {
     if let Some(row) = org_state {
         if row.suspended {
+            tracing::warn!(
+                org_id,
+                user_id = request.user_id.unwrap_or_default(),
+                reason = RefusalReason::OrganizationSuspended.as_coded_str(),
+                "admission refused: organization is suspended"
+            );
             return Err(coded(
                 StatusCode::FORBIDDEN,
                 RefusalReason::OrganizationSuspended.as_coded_str(),
@@ -1334,6 +1434,12 @@ pub async fn check_quota_with_org_state_in(
             ));
         }
         if request.backend.platform_compute() && row.cloud_waiting {
+            tracing::warn!(
+                org_id,
+                user_id = request.user_id.unwrap_or_default(),
+                reason = RefusalReason::OrgNotActivated.as_coded_str(),
+                "admission refused: organization is waiting for cloud activation"
+            );
             return Err(coded(
                 StatusCode::FORBIDDEN,
                 RefusalReason::OrgNotActivated.as_coded_str(),
@@ -1369,7 +1475,7 @@ pub async fn check_quota_with_org_state_in(
             plan_row.credit_balance_nano_eur =
                 load_credit_balance_for_plan_check_in(transaction, org_id).await?;
         }
-        evaluate_plan_enforcement(&plan_row, usage, &request)?;
+        evaluate_plan_enforcement(org_id, &plan_row, usage, &request)?;
     }
     // A host's compute is its owner's: it needs no credit (owner,
     // 2026-11-13, #3609) and no CPU or memory headroom, but still counts as
@@ -1380,8 +1486,15 @@ pub async fn check_quota_with_org_state_in(
         && org_state.is_none_or(|row| !row.is_unmetered());
     if needs_credit_check {
         match org_state.filter(|row| row.credit_loaded) {
-            Some(row) => row.evaluate_loaded_credit()?,
-            None => check_credit_in(transaction, org_id).await?,
+            Some(row) => row.evaluate_loaded_credit().inspect_err(|_| {
+                tracing::warn!(
+                    org_id,
+                    user_id = request.user_id.unwrap_or_default(),
+                    reason = RefusalReason::CreditExhausted.as_coded_str(),
+                    "admission refused: compute credit exhausted"
+                );
+            })?,
+            None => check_credit_with_user_in(transaction, org_id, request.user_id).await?,
         }
     }
     evaluate_quota(
@@ -1392,6 +1505,15 @@ pub async fn check_quota_with_org_state_in(
         request.cpu_millicores,
         request.memory_mb,
     )
+    .inspect_err(|error| {
+        tracing::warn!(
+            org_id,
+            user_id = request.user_id.unwrap_or_default(),
+            reason = crate::create_failure_metrics::app_error_reason(error),
+            env_type = request.env_type,
+            "admission refused: organization quota exceeded"
+        );
+    })
 }
 
 /// One create's or start's demand on its organization's limits.
@@ -1403,6 +1525,7 @@ pub struct QuotaRequest<'a> {
     pub cpu_millicores: i32,
     pub memory_mb: i32,
     pub disk_gb: i32,
+    pub user_id: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -1460,18 +1583,58 @@ mod tests {
             };
 
         // Active payg passes plan status even at $0 (credit check returns credit_exhausted).
-        assert!(check_plan_status(&make_row(Some("active"), 0), CreditEnforcement::On).is_ok());
+        assert!(
+            check_plan_status(
+                "org-test",
+                Some("user-test"),
+                &make_row(Some("active"), 0),
+                CreditEnforcement::On
+            )
+            .is_ok()
+        );
         assert!(evaluate_credit("regular", 0).is_err());
 
         // Legacy org with no plan row and positive credit spends credit without plan_required.
-        assert!(check_plan_status(&make_row(None, 3_000_000_000), CreditEnforcement::On).is_ok());
+        assert!(
+            check_plan_status(
+                "org-test",
+                Some("user-test"),
+                &make_row(None, 3_000_000_000),
+                CreditEnforcement::On
+            )
+            .is_ok()
+        );
 
         // No plan row and $0 credit still returns plan_required.
-        assert!(check_plan_status(&make_row(None, 0), CreditEnforcement::On).is_err());
+        assert!(
+            check_plan_status(
+                "org-test",
+                Some("user-test"),
+                &make_row(None, 0),
+                CreditEnforcement::On
+            )
+            .is_err()
+        );
 
         // Canceled or unpaid paid subscription with $0 credit still returns plan_required.
-        assert!(check_plan_status(&make_row(Some("canceled"), 0), CreditEnforcement::On).is_err());
-        assert!(check_plan_status(&make_row(Some("unpaid"), 0), CreditEnforcement::On).is_err());
+        assert!(
+            check_plan_status(
+                "org-test",
+                Some("user-test"),
+                &make_row(Some("canceled"), 0),
+                CreditEnforcement::On
+            )
+            .is_err()
+        );
+        assert!(
+            check_plan_status(
+                "org-test",
+                Some("user-test"),
+                &make_row(Some("unpaid"), 0),
+                CreditEnforcement::On
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1824,8 +1987,13 @@ mod tests {
         state.slug = "acme".to_owned();
 
         // Missing plan (`sub_status == None`) is refused with plan_required + plan_state=none.
-        let err = check_plan_status(&state.as_plan_row(), CreditEnforcement::On)
-            .expect_err("unselected plan must be refused when credit enforcement is on");
+        let err = check_plan_status(
+            "org-test",
+            Some("user-test"),
+            &state.as_plan_row(),
+            CreditEnforcement::On,
+        )
+        .expect_err("unselected plan must be refused when credit enforcement is on");
         match &err {
             AppError::CodedWithMetadata {
                 status,
@@ -1856,8 +2024,13 @@ mod tests {
             "paused",
         ] {
             state.sub_status = Some(status.to_owned());
-            let err = check_plan_status(&state.as_plan_row(), CreditEnforcement::On)
-                .expect_err("inactive plan must be refused");
+            let err = check_plan_status(
+                "org-test",
+                Some("user-test"),
+                &state.as_plan_row(),
+                CreditEnforcement::On,
+            )
+            .expect_err("inactive plan must be refused");
             match &err {
                 AppError::CodedWithMetadata { metadata, .. } => {
                     assert_eq!(
@@ -1874,22 +2047,52 @@ mod tests {
         for status in ["active", "trialing", "past_due"] {
             state.sub_status = Some(status.to_owned());
             assert!(
-                check_plan_status(&state.as_plan_row(), CreditEnforcement::On).is_ok(),
+                check_plan_status(
+                    "org-test",
+                    Some("user-test"),
+                    &state.as_plan_row(),
+                    CreditEnforcement::On
+                )
+                .is_ok(),
                 "status={status} should be admitted"
             );
         }
 
         // CreditEnforcement::Off, rate_card='unlimited', and billing_exempt=true all bypass.
         state.sub_status = None;
-        assert!(check_plan_status(&state.as_plan_row(), CreditEnforcement::Off).is_ok());
+        assert!(
+            check_plan_status(
+                "org-test",
+                Some("user-test"),
+                &state.as_plan_row(),
+                CreditEnforcement::Off
+            )
+            .is_ok()
+        );
 
         let mut unlimited = state.clone();
         unlimited.rate_card = UNLIMITED_RATE_CARD.to_owned();
-        assert!(check_plan_status(&unlimited.as_plan_row(), CreditEnforcement::On).is_ok());
+        assert!(
+            check_plan_status(
+                "org-test",
+                Some("user-test"),
+                &unlimited.as_plan_row(),
+                CreditEnforcement::On
+            )
+            .is_ok()
+        );
 
         let mut exempt = state.clone();
         exempt.billing_exempt = true;
-        assert!(check_plan_status(&exempt.as_plan_row(), CreditEnforcement::On).is_ok());
+        assert!(
+            check_plan_status(
+                "org-test",
+                Some("user-test"),
+                &exempt.as_plan_row(),
+                CreditEnforcement::On
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1900,5 +2103,167 @@ mod tests {
         );
         assert_eq!(plan_selection_url("acme", None), "/acme/new/");
         assert_eq!(plan_selection_url("acme", Some("   ")), "/acme/new/");
+    }
+
+    #[test]
+    fn plan_admission_refusals_log_org_id_and_user_id_correlation() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        use codewire_server_core::credit_enforcement::CreditEnforcement;
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        #[derive(Default)]
+        struct FieldRecorder(BTreeMap<String, String>);
+
+        impl Visit for FieldRecorder {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.insert(field.name().to_owned(), value.to_owned());
+            }
+
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().to_owned(), format!("{value:?}"));
+            }
+        }
+
+        type CapturedEvents = Arc<Mutex<Vec<(tracing::Level, BTreeMap<String, String>)>>>;
+
+        struct EventCapture(CapturedEvents);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCapture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let mut recorder = FieldRecorder::default();
+                event.record(&mut recorder);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), recorder.0));
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(EventCapture(Arc::clone(&captured)));
+
+        tracing::subscriber::with_default(subscriber, || {
+            // 1. plan_required (plan_state = none)
+            let none_state = base_org_state("regular");
+            let err = check_plan_status(
+                "org-corr-1",
+                Some("user-corr-1"),
+                &none_state.as_plan_row(),
+                CreditEnforcement::On,
+            )
+            .expect_err("missing plan must refuse");
+            assert_eq!(
+                crate::create_failure_metrics::app_error_reason(&err),
+                "plan_required"
+            );
+
+            // 2. plan_vm_size_exceeded
+            let mut pro_state = base_org_state("regular");
+            pro_state.sub_status = Some("active".into());
+            pro_state.plan_key = Some("pro".into());
+            pro_state.plan_display_name = Some("Pro".into());
+            pro_state.max_concurrent_sandboxes = Some(10);
+            pro_state.max_vcpu = Some(8);
+            pro_state.max_memory_gib = Some(16);
+            pro_state.max_disk_gib = Some(50);
+            let err = check_plan_shape_limits(
+                "org-corr-2",
+                Some("user-corr-2"),
+                &pro_state.as_plan_row(),
+                16_000,
+                16_384,
+                50,
+            )
+            .expect_err("oversized VM must refuse");
+            assert_eq!(
+                crate::create_failure_metrics::app_error_reason(&err),
+                "plan_vm_size_exceeded"
+            );
+
+            // 3. plan_sandbox_limit_reached
+            let request = QuotaRequest {
+                credit_enforcement: CreditEnforcement::On,
+                quota: NO_QUOTA,
+                env_type: "sandbox",
+                backend: RuntimeBackend::Kubernetes,
+                cpu_millicores: 2_000,
+                memory_mb: 2_048,
+                disk_gb: 20,
+                user_id: Some("user-corr-3"),
+            };
+            let usage = OrgEnvironmentUsage {
+                active_total: 10,
+                active_sandbox: 10,
+                total_cpu: 20_000,
+                total_memory_mb: 20_480,
+            };
+            let err =
+                evaluate_plan_enforcement("org-corr-3", &pro_state.as_plan_row(), usage, &request)
+                    .expect_err("sandbox limit must refuse");
+            assert_eq!(
+                crate::create_failure_metrics::app_error_reason(&err),
+                "plan_sandbox_limit_reached"
+            );
+        });
+
+        let events = captured.lock().unwrap();
+        assert_eq!(
+            events.len(),
+            3,
+            "expected 3 WARN refusal events: {events:?}"
+        );
+
+        assert_eq!(events[0].0, tracing::Level::WARN);
+        assert_eq!(
+            events[0].1.get("org_id").map(String::as_str),
+            Some("org-corr-1")
+        );
+        assert_eq!(
+            events[0].1.get("user_id").map(String::as_str),
+            Some("user-corr-1")
+        );
+        assert_eq!(
+            events[0].1.get("reason").map(String::as_str),
+            Some("plan_required")
+        );
+        assert_eq!(
+            events[0].1.get("plan_state").map(String::as_str),
+            Some("none")
+        );
+
+        assert_eq!(events[1].0, tracing::Level::WARN);
+        assert_eq!(
+            events[1].1.get("org_id").map(String::as_str),
+            Some("org-corr-2")
+        );
+        assert_eq!(
+            events[1].1.get("user_id").map(String::as_str),
+            Some("user-corr-2")
+        );
+        assert_eq!(
+            events[1].1.get("reason").map(String::as_str),
+            Some("plan_vm_size_exceeded")
+        );
+
+        assert_eq!(events[2].0, tracing::Level::WARN);
+        assert_eq!(
+            events[2].1.get("org_id").map(String::as_str),
+            Some("org-corr-3")
+        );
+        assert_eq!(
+            events[2].1.get("user_id").map(String::as_str),
+            Some("user-corr-3")
+        );
+        assert_eq!(
+            events[2].1.get("reason").map(String::as_str),
+            Some("plan_sandbox_limit_reached")
+        );
     }
 }

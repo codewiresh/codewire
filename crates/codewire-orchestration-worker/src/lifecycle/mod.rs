@@ -307,6 +307,7 @@ impl Service<PgLifecycleStore> {
                 cpu_millicores: quota.cpu_millicores,
                 memory_mb: quota.memory_mb,
                 disk_gb,
+                user_id: None,
             },
         )
         .await?;

@@ -507,6 +507,7 @@ pub(crate) async fn admit_fork_environment(
             cpu_millicores: source.cpu_millicores,
             memory_mb: source.memory_mb,
             disk_gb: source.disk_gb,
+            user_id: Some(&user.user_id),
         },
     )
     .await?;

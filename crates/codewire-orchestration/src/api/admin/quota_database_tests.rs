@@ -546,6 +546,7 @@ async fn db_plan_derived_quotas_upgrade_and_override_precedence() -> Result<()> 
                 cpu_millicores: 8_000,
                 memory_mb: 16_384,
                 disk_gb: 10,
+                user_id: None,
             },
         )
         .await
@@ -583,6 +584,7 @@ async fn db_plan_derived_quotas_upgrade_and_override_precedence() -> Result<()> 
                 cpu_millicores: 4_000,
                 memory_mb: 8_192,
                 disk_gb: 10,
+                user_id: None,
             },
         )
         .await;

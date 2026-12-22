@@ -1116,6 +1116,7 @@ pub(crate) async fn admit_automation_run_in_pool(
             cpu_millicores,
             memory_mb,
             disk_gb,
+            user_id: Some(owner_user_id),
         },
     )
     .await?;

@@ -1198,6 +1198,7 @@ async fn insert_environment_attempt(
                 cpu_millicores: p.cpu_millicores,
                 memory_mb: p.memory_mb,
                 disk_gb: p.disk_gb,
+                user_id: Some(&p.user.user_id),
             },
         )
         .await?
@@ -1221,6 +1222,7 @@ async fn insert_environment_attempt(
                 cpu_millicores: p.cpu_millicores,
                 memory_mb: p.memory_mb,
                 disk_gb: p.disk_gb,
+                user_id: Some(&p.user.user_id),
             },
         )
         .await?;
@@ -1826,6 +1828,7 @@ pub(crate) struct CapacityRequest<'a> {
     pub(crate) cpu_millicores: i32,
     pub(crate) memory_mb: i32,
     pub(crate) disk_gb: i32,
+    pub(crate) user_id: Option<&'a str>,
 }
 
 /// Reserves a create's capacity: the organization's environment quota, for
@@ -1854,6 +1857,7 @@ pub(crate) async fn reserve_capacity_with_org_state(
             cpu_millicores: request.cpu_millicores,
             memory_mb: request.memory_mb,
             disk_gb: request.disk_gb,
+            user_id: request.user_id,
         },
     )
     .await
@@ -1876,6 +1880,7 @@ async fn reserve_capacity(
             cpu_millicores: request.cpu_millicores,
             memory_mb: request.memory_mb,
             disk_gb: request.disk_gb,
+            user_id: request.user_id,
         },
     )
     .await
@@ -3041,6 +3046,7 @@ credentials: {profile: user/work}
             cpu_millicores: 0,
             memory_mb: 0,
             disk_gb: 0,
+            user_id: None,
         };
         let quota = get_org_quota(&pool, &org_id).await.unwrap();
         assert_eq!(quota.max_concurrent_sandbox, 1);
@@ -4438,6 +4444,7 @@ credentials: {profile: user/work}
                 cpu_millicores: 1_000,
                 memory_mb: 1_024,
                 disk_gb: 10,
+                user_id: None,
             },
         )
         .await
@@ -4864,6 +4871,7 @@ credentials: {profile: user/work}
                 cpu_millicores: 1_000,
                 memory_mb: 1_024,
                 disk_gb: 10,
+                user_id: None,
             },
         )
         .await

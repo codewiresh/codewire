@@ -113,6 +113,7 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
         cpu_millicores,
         memory_mb,
         disk_gb: 10,
+        user_id: None,
     };
 
     // Pay as you go: 10 sandboxes, 8 vCPU / 16 GB RAM max.
@@ -720,6 +721,7 @@ async fn db_cloud_activation_gates_cloud_compute_and_propagates_on_invite() {
             cpu_millicores: 1_000,
             memory_mb: 1_024,
             disk_gb: 20,
+            user_id: None,
         },
     )
     .await
@@ -744,6 +746,7 @@ async fn db_cloud_activation_gates_cloud_compute_and_propagates_on_invite() {
             cpu_millicores: 1_000,
             memory_mb: 1_024,
             disk_gb: 20,
+            user_id: None,
         },
     )
     .await
@@ -768,6 +771,7 @@ async fn db_cloud_activation_gates_cloud_compute_and_propagates_on_invite() {
             cpu_millicores: 1_000,
             memory_mb: 1_024,
             disk_gb: 20,
+            user_id: None,
         },
     )
     .await
@@ -891,6 +895,7 @@ async fn db_default_cloud_sandbox_resources_pass_every_plan_definition() {
                     cpu_millicores: cpu,
                     memory_mb: mem,
                     disk_gb: disk,
+                    user_id: None,
                 },
             )
             .await;

@@ -187,6 +187,8 @@ impl proto::EnvironmentService for EnvironmentConnectService {
             rpc.connect.error_code = tracing::field::Empty,
             codewire.error.reason = tracing::field::Empty,
             codewire.synthetic = tracing::field::Empty,
+            org_id = tracing::field::Empty,
+            user_id = tracing::field::Empty,
         )
     )]
     async fn create_environment(
@@ -194,32 +196,59 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::CreateEnvironmentRequest>,
     ) -> ServiceResult<proto::CreateEnvironmentResponse> {
-        tracing::Span::current().record("codewire.synthetic", is_synthetic(&ctx));
+        let span = tracing::Span::current();
+        span.record("codewire.synthetic", is_synthetic(&ctx));
         let caller = codewire_server_core::connect::auth_caller(&ctx)?;
         let request = request.to_owned_message();
         let (user, org_id, mut body, credential) = match caller {
             codewire_server_core::connect::AuthenticatedCaller::User(user) => {
                 let user = user.clone();
+                span.record("user_id", user.user_id.as_str());
+                let requested_org = (!request.org_id.is_empty()).then_some(request.org_id.as_str());
+                if let Some(org) = requested_org {
+                    span.record("org_id", org);
+                }
                 let credential = auth_context(&ctx)?;
                 refuse_user_token_personal_secrets(credential, request.confirm_personal_secrets)
-                    .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
+                    .map_err(|error| {
+                        create_environment_rpc_error(
+                            &error,
+                            &ctx,
+                            requested_org,
+                            Some(&user.user_id),
+                        )
+                    })?;
                 let org_id = create_organization(&self.state.pool, &user, &request)
                     .await
-                    .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
-                let mut body = create_body(request)
-                    .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
+                    .map_err(|error| {
+                        create_environment_rpc_error(
+                            &error,
+                            &ctx,
+                            requested_org,
+                            Some(&user.user_id),
+                        )
+                    })?;
+                span.record("org_id", org_id.as_str());
+                let mut body = create_body(request).map_err(|error| {
+                    create_environment_rpc_error(&error, &ctx, Some(&org_id), Some(&user.user_id))
+                })?;
                 body.confirmed_with = confirmed_with(credential);
                 body.mesh_credential =
                     crate::api::create::mesh_admission::extract_presented_credential(ctx.headers());
                 (user, org_id, body, Some(credential))
             }
             codewire_server_core::connect::AuthenticatedCaller::Sandbox(sandbox) => {
+                let acting_user = sandbox_acting_user(sandbox);
+                span.record("org_id", sandbox.org_id.as_str());
+                span.record("user_id", acting_user.user_id.as_str());
                 if !request.org_id.is_empty() && request.org_id != sandbox.org_id {
                     return Err(create_environment_rpc_error(
                         &codewire_server_core::connect::sandbox_permission_denied(
                             "a sandbox token cannot create environments in another organization",
                         ),
                         &ctx,
+                        Some(&sandbox.org_id),
+                        Some(&acting_user.user_id),
                     ));
                 }
                 if request
@@ -232,30 +261,44 @@ impl proto::EnvironmentService for EnvironmentConnectService {
                             "a sandbox token cannot create environments in another organization",
                         ),
                         &ctx,
+                        Some(&sandbox.org_id),
+                        Some(&acting_user.user_id),
                     ));
                 }
-                let mut body = create_body(request)
-                    .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
+                let mut body = create_body(request).map_err(|error| {
+                    create_environment_rpc_error(
+                        &error,
+                        &ctx,
+                        Some(&sandbox.org_id),
+                        Some(&acting_user.user_id),
+                    )
+                })?;
                 crate::api::spawn::prepare_sandbox_spawn_create(
                     &self.state.pool,
                     sandbox,
                     &mut body,
                 )
                 .await
-                .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
-                (
-                    sandbox_acting_user(sandbox),
-                    sandbox.org_id.clone(),
-                    body,
-                    None,
-                )
+                .map_err(|error| {
+                    create_environment_rpc_error(
+                        &error,
+                        &ctx,
+                        Some(&sandbox.org_id),
+                        Some(&acting_user.user_id),
+                    )
+                })?;
+                (acting_user, sandbox.org_id.clone(), body, None)
             }
         };
         let (pending_audit, audit_done) = super::audit::pending_created_audit(credential).unzip();
         body.inline_created_audit = pending_audit;
         let environment = Box::pin(create_environment_core(&self.state, &user, &org_id, body))
             .await
-            .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
+            .map_err(|error| {
+                create_environment_rpc_error(&error, &ctx, Some(&org_id), Some(&user.user_id))
+            })?;
+        let err_org_id = org_id.clone();
+        let err_user_id = user.user_id.clone();
         super::audit::spawn_created_if_needed(
             self.state.pool.clone(),
             credential.cloned(),
@@ -272,7 +315,14 @@ impl proto::EnvironmentService for EnvironmentConnectService {
                     self.state.network_policy_flags,
                     self.state.idle_stop,
                 )
-                .map_err(|error| create_environment_rpc_error(&error, &ctx))?,
+                .map_err(|error| {
+                    create_environment_rpc_error(
+                        &error,
+                        &ctx,
+                        Some(&err_org_id),
+                        Some(&err_user_id),
+                    )
+                })?,
             )
             .into(),
             ..Default::default()
@@ -1881,12 +1931,29 @@ fn invalid_stored_value<T>(field: &'static str, value: &str) -> AppResult<T> {
 fn create_environment_rpc_error(
     error: &AppError,
     ctx: &RequestContext,
+    org_id: Option<&str>,
+    user_id: Option<&str>,
 ) -> connectrpc::ConnectError {
-    let rendered = render_environment_connect_error(error, request_id(ctx));
-    crate::start_metrics::record_create_failure(
-        rendered.code,
-        crate::start_metrics::app_error_reason(error),
-        is_synthetic(ctx),
+    let req_id = request_id(ctx);
+    let rendered = render_environment_connect_error(error, req_id);
+    let reason = crate::start_metrics::app_error_reason(error);
+    let synthetic = is_synthetic(ctx);
+    crate::start_metrics::record_create_failure(rendered.code, reason, synthetic);
+    let span = tracing::Span::current();
+    if let Some(org_id) = org_id {
+        span.record("org_id", org_id);
+    }
+    if let Some(user_id) = user_id {
+        span.record("user_id", user_id);
+    }
+    tracing::warn!(
+        org_id = org_id.unwrap_or_default(),
+        user_id = user_id.unwrap_or_default(),
+        code = rendered.code.as_str(),
+        reason,
+        synthetic,
+        request_id = req_id.unwrap_or_default(),
+        "create_environment_rpc failed"
     );
     wire_error(&rendered)
 }
