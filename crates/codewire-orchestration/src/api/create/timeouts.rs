@@ -51,17 +51,17 @@ pub(crate) fn resolve(
         .idle_stop_seconds
         .or(snapshot.idle_stop_seconds)
         .unwrap_or(0);
-    let is_standard = runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+    let supports_sleep = crate::sandbox::template::supports_vm_sleep(runtime_profile);
     let idle_suspend = body.idle_suspend_seconds.unwrap_or_else(|| {
         snapshot
             .idle_suspend_seconds
-            .filter(|_| is_standard)
+            .filter(|_| supports_sleep)
             .unwrap_or(0)
     });
     let idle_hibernate = body.idle_hibernate_seconds.unwrap_or_else(|| {
         snapshot
             .idle_hibernate_seconds
-            .filter(|_| is_standard)
+            .filter(|_| supports_sleep)
             .unwrap_or(0)
     });
     super::super::environments::validate_idle_hibernate_after_suspend(
@@ -95,6 +95,10 @@ mod tests {
             resolve(&body, from, "standard").unwrap(),
             (21_600, 900, 21_600)
         );
+        assert_eq!(
+            resolve(&body, from, "metal-v2").unwrap(),
+            (21_600, 900, 21_600)
+        );
         assert_eq!(resolve(&body, from, "commodity").unwrap(), (21_600, 0, 0));
         assert_eq!(
             resolve(&body, SnapshotTimeouts::default(), "standard").unwrap(),
@@ -116,6 +120,7 @@ mod tests {
             ..Default::default()
         };
         assert!(validate(&suspend(900), "standard").is_ok());
+        assert!(validate(&suspend(900), "metal-v2").is_ok());
         assert!(validate(&suspend(900), "commodity").is_err());
         assert!(validate(&suspend(0), "commodity").is_ok());
         assert!(validate(&suspend(60), "standard").is_err());

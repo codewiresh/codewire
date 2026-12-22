@@ -15,20 +15,20 @@ pub(crate) fn validate_idle_suspend_seconds(seconds: i32) -> AppResult<()> {
     })
 }
 
-/// Refuses a timeout for a Sandbox whose recorded runtime profile isn't
-/// `standard`.
+/// Refuses a timeout for a Sandbox whose recorded runtime profile does not
+/// support VM suspend (`standard` or `metal-v2`).
 pub(crate) fn require_standard_for_idle_suspend(
     runtime_profile: &str,
     seconds: i32,
 ) -> AppResult<()> {
-    if seconds == 0 || runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD {
+    if seconds == 0 || crate::sandbox::template::supports_vm_sleep(runtime_profile) {
         return Ok(());
     }
     Err(coded_owned(
         StatusCode::PRECONDITION_FAILED,
         "idle_suspend_unsupported",
         format!(
-            "only a sandbox on the standard runtime can suspend; this one runs on {}",
+            "only a sandbox on the standard or metal-v2 runtime can suspend; this one runs on {}",
             if runtime_profile.is_empty() {
                 "none"
             } else {
@@ -95,6 +95,7 @@ mod tests {
     #[test]
     fn only_standard_takes_a_timeout_and_off_is_always_accepted() {
         assert!(require_standard_for_idle_suspend("standard", 900).is_ok());
+        assert!(require_standard_for_idle_suspend("metal-v2", 900).is_ok());
         for profile in ["commodity", "confidential", "runc", "none", ""] {
             assert!(
                 require_standard_for_idle_suspend(profile, 0).is_ok(),

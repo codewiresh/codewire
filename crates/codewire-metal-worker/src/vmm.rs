@@ -122,6 +122,8 @@ pub struct VmmLaunchSpec {
     /// Optional arbitrary OCI image reference (`None` boots the baked default
     /// `systemd` workspace image).
     pub image_ref: Option<String>,
+    /// Optional hibernate restore generation for `stop_vm -> start_vm` restore.
+    pub restore_generation: Option<u64>,
 }
 
 /// Validated Cloud Hypervisor `v55.0` command line.
@@ -400,6 +402,25 @@ pub trait VmmBackend: Send + Sync {
     /// rather than `<vm_state_dir>/vsock.sock`.
     fn vsock_socket(&self, _vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {
         None
+    }
+    /// Fast-path wake of a paused VM before opening an inbound vsock tunnel.
+    async fn wake_if_paused(&self, _vm_id: &str) -> Result<(), WorkerError> {
+        Ok(())
+    }
+    /// Unconditional wake fallback when a tunnel dial fails during a racing
+    /// pause transition.
+    async fn wake_force(&self, _vm_id: &str) -> Result<(), WorkerError> {
+        Ok(())
+    }
+    /// Host-observed runtime record log (`vm-pause-record`, `vm-pause-state`,
+    /// `vm-hibernate-record`) for `vm_id` from the last `since` duration.
+    fn runtime_logs_since(
+        &self,
+        _vm_id: &str,
+        _since: std::time::Duration,
+        _limit_bytes: usize,
+    ) -> Vec<u8> {
+        Vec::new()
     }
 }
 
@@ -853,6 +874,7 @@ mod tests {
                 "/var/lib/cw-metal-worker/netns/cw-vm-sandbox-test-1",
             )),
             image_ref: None,
+            restore_generation: None,
         }
     }
 

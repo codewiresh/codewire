@@ -450,6 +450,7 @@ fn noisy_neighbor_cgroup_v2_and_ch_disk_io_bounds_are_enforced() {
         snapshot_dir: None,
         netns_path: None,
         image_ref: None,
+        restore_generation: None,
     };
 
     let custom_limits = DiskIoLimits {

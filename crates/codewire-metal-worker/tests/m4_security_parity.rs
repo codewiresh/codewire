@@ -1044,6 +1044,7 @@ fn m4_uid_pool_and_ch_args_enforce_unprivileged_confined_vmm_guardrails() {
         snapshot_dir: Some(PathBuf::from("/var/lib/cw-metal-worker/golden/std-v1")),
         netns_path: None,
         image_ref: None,
+        restore_generation: None,
     };
 
     for mode in [
@@ -1400,6 +1401,7 @@ async fn m4_noisy_neighbor_bounds_reject_unbounded_cgroups_disk_limits_and_capac
         snapshot_dir: None,
         netns_path: None,
         image_ref: None,
+        restore_generation: None,
     };
     let built = CloudHypervisorArgs::build_with_io_limits(
         Path::new("/usr/bin/cloud-hypervisor"),
@@ -1898,6 +1900,7 @@ async fn m4_p0_2_cloud_hypervisor_backend_fails_closed_without_valid_netns() {
         snapshot_dir: None,
         netns_path: None,
         image_ref: None,
+        restore_generation: None,
     };
     let err = backend
         .launch(&spec_missing)

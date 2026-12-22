@@ -56,6 +56,7 @@ pub use config::{
 };
 mod migration;
 pub use migration::LiveMigrationReceipt;
+mod sleep;
 mod tls;
 pub use tls::{
     CW_METAL_TLS_CA_CERT_PATH_ENV, CW_METAL_TLS_CLIENT_CERT_PATH_ENV,
@@ -254,28 +255,6 @@ impl MetalDriver {
             }
         }
         Ok(None)
-    }
-
-    async fn post_vm_action(&self, vm_id: &str, action: &str) -> anyhow::Result<VmRecord> {
-        let (idx, _) = self
-            .find_vm(vm_id)
-            .await?
-            .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
-        let ep = &self.config.endpoints[idx];
-        let url = format!(
-            "{}/v1/vms/{vm_id}/{action}",
-            ep.base_url.trim_end_matches('/')
-        );
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.config.auth_token)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?
-            .error_for_status()
-            .with_context(|| format!("POST {url} status"))?;
-        resp.json().await.with_context(|| format!("decode {url}"))
     }
 
     /// Query capacity and security posture (`shared=off`, `pagemap_verified`)
@@ -838,7 +817,9 @@ impl RuntimeLifecycle for MetalDriver {
     }
 
     async fn scale_down(&self, claim: &ClaimRef) -> anyhow::Result<()> {
-        let _ = self.post_vm_action(&claim.name, "stop").await?;
+        let _ = self
+            .post_vm_action_with_timeout(&claim.name, "stop", sleep::HIBERNATE_STOP_HTTP_TIMEOUT)
+            .await?;
         Ok(())
     }
 
@@ -883,7 +864,9 @@ impl RuntimeLifecycle for MetalDriver {
         _suspended: &ScaledDownRuntime,
         _support_image: &str,
     ) -> anyhow::Result<()> {
-        let _ = self.post_vm_action(&claim.name, "start").await?;
+        let _ = self
+            .post_vm_action_with_timeout(&claim.name, "start", sleep::RESTORE_START_HTTP_TIMEOUT)
+            .await?;
         Ok(())
     }
 
@@ -969,7 +952,9 @@ impl RuntimeLifecycle for MetalDriver {
         environment_id: &str,
     ) -> anyhow::Result<()> {
         let vm_id = Self::vm_id_for_env(environment_id);
-        let _ = self.post_vm_action(&vm_id, "stop").await?;
+        let _ = self
+            .post_vm_action_with_timeout(&vm_id, "stop", sleep::HIBERNATE_STOP_HTTP_TIMEOUT)
+            .await?;
         Ok(())
     }
 
@@ -980,7 +965,9 @@ impl RuntimeLifecycle for MetalDriver {
         _support_image: &str,
     ) -> anyhow::Result<()> {
         let vm_id = Self::vm_id_for_env(environment_id);
-        let _ = self.post_vm_action(&vm_id, "start").await?;
+        let _ = self
+            .post_vm_action_with_timeout(&vm_id, "start", sleep::RESTORE_START_HTTP_TIMEOUT)
+            .await?;
         Ok(())
     }
 
@@ -1172,10 +1159,12 @@ impl RuntimeObservations for MetalDriver {
     async fn set_vm_restore_generation(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
-        _generation: Option<u64>,
+        environment_id: &str,
+        generation: Option<u64>,
     ) -> anyhow::Result<()> {
-        Ok(())
+        let vm_id = Self::vm_id_for_env(environment_id);
+        self.set_vm_restore_generation_http(&vm_id, generation)
+            .await
     }
 
     async fn delete_refused_member(
@@ -1672,6 +1661,17 @@ impl RuntimeAccess for MetalDriver {
         _tail_lines: i64,
     ) -> anyhow::Result<Vec<u8>> {
         Ok(Vec::new())
+    }
+
+    async fn runtime_log_since(
+        &self,
+        _placement: &Placement,
+        member_name: &str,
+        since: Duration,
+        limit_bytes: i64,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.runtime_log_since_http(member_name, since, limit_bytes)
+            .await
     }
 
     async fn ssh_stream(

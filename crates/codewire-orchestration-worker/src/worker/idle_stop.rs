@@ -24,7 +24,7 @@ use crate::daemon_rpc::{
 use crate::lifecycle::{PgLifecycleStore, Service};
 use crate::sandbox::template::{
     RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
-    RUNTIME_PROFILE_STANDARD,
+    RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD,
 };
 
 /// `on` or `off`. Unset or empty is off.
@@ -83,6 +83,7 @@ pub(crate) fn counts_guest_cpu(runtime_profile: &str) -> bool {
     matches!(
         runtime_profile.trim(),
         RUNTIME_PROFILE_STANDARD
+            | RUNTIME_PROFILE_METAL_V2
             | RUNTIME_PROFILE_COMMODITY
             | RUNTIME_PROFILE_CONFIDENTIAL
             | RUNTIME_PROFILE_GVISOR
@@ -141,7 +142,7 @@ pub(crate) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Er
            FROM environments e
            JOIN sandbox_environment_backend b ON b.environment_id = e.id
            WHERE e.idle_stop_seconds > 0
-             AND NOT (e.runtime_profile = 'standard' AND e.idle_hibernate_seconds > 0)
+             AND NOT (e.runtime_profile IN ('standard', 'metal-v2') AND e.idle_hibernate_seconds > 0)
              AND e.desired_state = 'started' AND e.state = 'running'
              AND COALESCE(e.last_activity_at, e.started_at, e.created_at)
                  < NOW() - make_interval(

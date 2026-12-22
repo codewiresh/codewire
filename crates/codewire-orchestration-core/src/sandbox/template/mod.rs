@@ -86,7 +86,7 @@ pub use runtime_policy::{
     commodity_runtime_class, confidential_workspace_storage_class,
     configured_standard_storage_layout, is_commodity_runtime_class,
     required_workspace_storage_class, runtime_profile_spec, standard_block_storage_class,
-    validate_managed_runtime_profile,
+    supports_vm_sleep, validate_managed_runtime_profile,
 };
 pub(crate) use runtime_policy::{dind_image, docker_data_size_gib};
 pub use standard::validate_sizing as validate_standard_sizing;

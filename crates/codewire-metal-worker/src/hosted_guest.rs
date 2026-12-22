@@ -26,9 +26,10 @@ use codewire_local_vmm::image_disk::CustomImageDiskRecord;
 use codewire_local_vmm::oci::RegistryReference;
 use codewire_local_vmm::pod_runtime::metal_guest::{
     GOLDEN_MANIFEST_FILE, GoldenSnapshotManifest, MetalCustomOciImage, MetalHostedGuestConfig,
-    MetalHostedStandbySpec, MetalHostedVmSpec, MetalOciPullSpec, PreAdmittedMetalRuntime,
-    activate_metal_hosted_standby, boot_metal_hosted_from_golden_snapshot,
-    boot_metal_hosted_standby, boot_metal_hosted_vm, capture_metal_hosted_golden_snapshot,
+    MetalHostedStandbySpec, MetalHostedVmSpec, MetalOciPullSpec, MetalRecordSink,
+    PreAdmittedMetalRuntime, activate_metal_hosted_standby_with_records,
+    boot_metal_hosted_from_golden_snapshot_with_records, boot_metal_hosted_standby,
+    boot_metal_hosted_vm_with_records, capture_metal_hosted_golden_snapshot,
     compute_golden_snapshot_key_for_image, metal_hosted_state_disk_exists,
     pre_admit_metal_hosted_runtime, prune_stale_golden_snapshots, pull_metal_oci_image,
     seed_empty_state_disk_from_template, stage_custom_oci_image_disk,
@@ -42,6 +43,10 @@ use tokio::sync::Notify;
 
 use crate::ch_api::{self, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::error::WorkerError;
+use crate::hosted_guest_sleep::{
+    HostedSupervisorLiveCommand, RuntimeLogStore, SupervisorLiveBridge,
+    read_supervisor_reply_capturing_records,
+};
 use crate::types::LaunchMode;
 use crate::uid_pool::DEFAULT_UID_BASE;
 use crate::vmm::{MigrationTransferStats, VmmBackend, VmmHandle, VmmLaunchSpec};
@@ -109,6 +114,7 @@ const HOSTED_PASSTHROUGH_ENV_KEYS: &[&str] = &[
 ];
 
 const SUPERVISOR_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const SUPERVISOR_HIBERNATE_STOP_TIMEOUT: Duration = Duration::from_secs(360);
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -146,7 +152,7 @@ struct HostedSupervisorActivate {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-enum HostedSupervisorReply {
+pub(crate) enum HostedSupervisorReply {
     Standby {
         pid: u32,
     },
@@ -162,6 +168,11 @@ enum HostedSupervisorReply {
         api_socket: PathBuf,
         vsock_socket: PathBuf,
     },
+    RuntimeRecord {
+        line: String,
+    },
+    HibernateArmed,
+    Woke,
     Error {
         message: String,
     },
@@ -199,9 +210,16 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .context("install SIGINT handler")?;
 
-    let vm = match cmd {
+    let record_sink: MetalRecordSink = Arc::new(|line: &str| {
+        let _ = write_supervisor_reply(&HostedSupervisorReply::RuntimeRecord {
+            line: line.to_owned(),
+        });
+    });
+
+    let mut vm = match cmd {
         HostedSupervisorCommand::ColdBoot { config, spec } => {
-            match boot_metal_hosted_vm(&config, &spec).await {
+            match boot_metal_hosted_vm_with_records(&config, &spec, Arc::clone(&record_sink)).await
+            {
                 Ok(vm) => vm,
                 Err(err) => {
                     let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
@@ -251,7 +269,14 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
             config,
             spec,
             manifest,
-        } => match boot_metal_hosted_from_golden_snapshot(&config, &spec, &manifest).await {
+        } => match boot_metal_hosted_from_golden_snapshot_with_records(
+            &config,
+            &spec,
+            &manifest,
+            Arc::clone(&record_sink),
+        )
+        .await
+        {
             Ok(vm) => vm,
             Err(err) => {
                 let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
@@ -296,7 +321,14 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                         return Err(anyhow!(err));
                     }
                 };
-            match activate_metal_hosted_standby(standby_vm, &config, &activate.spec).await {
+            match activate_metal_hosted_standby_with_records(
+                standby_vm,
+                &config,
+                &activate.spec,
+                Arc::clone(&record_sink),
+            )
+            .await
+            {
                 Ok(vm) => vm,
                 Err(err) => {
                     let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
@@ -314,9 +346,49 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
         vsock_socket: vm.vsock_socket().to_path_buf(),
     })?;
 
-    tokio::select! {
-        _ = sigterm.recv() => {}
-        _ = sigint.recv() => {}
+    let mut armed_notified = false;
+    let mut live_line = String::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            res = stdin.read_line(&mut live_line) => {
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = live_line.trim();
+                        if !trimmed.is_empty()
+                            && let Ok(HostedSupervisorLiveCommand::Wake) = serde_json::from_str(trimmed)
+                        {
+                            match vm.wake().await {
+                                Ok(()) => {
+                                    let _ = write_supervisor_reply(&HostedSupervisorReply::Woke);
+                                }
+                                Err(err) => {
+                                    let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
+                                        message: err.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        live_line.clear();
+                    }
+                }
+            }
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
+            _ = tick.tick() => {
+                if !armed_notified && vm.is_hibernate_armed() {
+                    armed_notified = true;
+                    let _ = write_supervisor_reply(&HostedSupervisorReply::HibernateArmed);
+                }
+                vm.write_state_when_due().await;
+                if let Ok(exit) = vm.try_exit()
+                    && exit != codewire_local_vmm::runner::ExitClass::StillRunning
+                {
+                    break;
+                }
+            }
+        }
     }
 
     let _ = vm.stop().await;
@@ -708,6 +780,7 @@ struct ActiveHostedVm {
     vsock_root: PathBuf,
     vsock_socket: PathBuf,
     owner_uid: u32,
+    live: Arc<SupervisorLiveBridge>,
 }
 
 fn verify_supervisor_socket_path(
@@ -794,6 +867,7 @@ pub struct HostedGuestVmmBackend {
     /// Tracks each VM's short `<state_root>/r/<slot>` directory across
     /// `stop` -> `start` cycles so `destroy` always cleans it up with 0 leaks.
     engine_roots: Mutex<HashMap<String, PathBuf>>,
+    runtime_logs: Arc<RuntimeLogStore>,
     warm_pool: Option<WarmPoolState>,
     golden_snapshots: Option<GoldenSnapshotState>,
     oci_image_cache: OciImageCacheState,
@@ -938,6 +1012,7 @@ impl HostedGuestVmmBackend {
             pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
             vms: Mutex::new(HashMapEntry::new()),
             engine_roots: Mutex::new(HashMap::new()),
+            runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool,
             golden_snapshots,
             oci_image_cache,
@@ -1664,6 +1739,7 @@ impl HostedGuestVmmBackend {
             daemon_token: daemon_token.to_owned(),
             egress_token: egress_token.to_owned(),
             custom_image,
+            restore_generation: None,
         };
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
             config: self.config_for_supervisor().await,
@@ -1688,21 +1764,24 @@ impl HostedGuestVmmBackend {
                     return Some(Err(err));
                 }
             };
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
-                stop_supervisor_child(child).await;
-                let _ = fs::remove_dir_all(&engine_root);
-                return Some(Err(WorkerError::Vmm(format!(
-                    "write restore_golden stdin: {err}"
-                ))));
-            }
-            if let Err(err) = stdin.shutdown().await {
-                stop_supervisor_child(child).await;
-                let _ = fs::remove_dir_all(&engine_root);
-                return Some(Err(WorkerError::Vmm(format!(
-                    "close restore_golden stdin: {err}"
-                ))));
-            }
+        let Some(mut stdin) = child.stdin.take() else {
+            stop_supervisor_child(child).await;
+            let _ = fs::remove_dir_all(&engine_root);
+            return Some(Err(WorkerError::Vmm("restore_golden stdin missing".into())));
+        };
+        if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
+            stop_supervisor_child(child).await;
+            let _ = fs::remove_dir_all(&engine_root);
+            return Some(Err(WorkerError::Vmm(format!(
+                "write restore_golden stdin: {err}"
+            ))));
+        }
+        if let Err(err) = stdin.flush().await {
+            stop_supervisor_child(child).await;
+            let _ = fs::remove_dir_all(&engine_root);
+            return Some(Err(WorkerError::Vmm(format!(
+                "flush restore_golden stdin: {err}"
+            ))));
         }
 
         let Some(stdout) = child.stdout.take() else {
@@ -1713,9 +1792,14 @@ impl HostedGuestVmmBackend {
             )));
         };
         let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let reply: HostedSupervisorReply = match reader.read_line(&mut line).await {
-            Ok(0) => {
+        let reply = match read_supervisor_reply_capturing_records(
+            &mut reader,
+            &self.runtime_logs,
+            &spec.vm_id,
+        )
+        .await
+        {
+            Ok(None) => {
                 let status = child.wait().await.ok();
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(WorkerError::Vmm(format!(
@@ -1723,24 +1807,11 @@ impl HostedGuestVmmBackend {
                     spec.vm_id
                 ))));
             }
-            Ok(_) => match serde_json::from_str(line.trim()) {
-                Ok(reply) => reply,
-                Err(err) => {
-                    stop_supervisor_child(child).await;
-                    let _ = fs::remove_dir_all(&engine_root);
-                    return Some(Err(WorkerError::Vmm(format!(
-                        "decode restore_golden reply for {}: {err}",
-                        spec.vm_id
-                    ))));
-                }
-            },
+            Ok(Some(reply)) => reply,
             Err(err) => {
                 stop_supervisor_child(child).await;
                 let _ = fs::remove_dir_all(&engine_root);
-                return Some(Err(WorkerError::Vmm(format!(
-                    "read restore_golden reply for {}: {err}",
-                    spec.vm_id
-                ))));
+                return Some(Err(err));
             }
         };
 
@@ -1783,6 +1854,12 @@ impl HostedGuestVmmBackend {
             }
         };
 
+        let live = SupervisorLiveBridge::spawn(
+            spec.vm_id.clone(),
+            stdin,
+            reader,
+            Arc::clone(&self.runtime_logs),
+        );
         let handle = VmmHandle { pid, api_socket };
         self.engine_roots
             .lock()
@@ -1798,6 +1875,7 @@ impl HostedGuestVmmBackend {
                     vsock_root,
                     vsock_socket,
                     owner_uid: spec.uid_slot.uid,
+                    live,
                 },
             );
         tracing::info!(
@@ -2207,13 +2285,11 @@ impl HostedGuestVmmBackend {
                 let _ = fs::remove_dir_all(&engine_root);
                 Err(WorkerError::Vmm(format!("boot standby VM: {message}")))
             }
-            HostedSupervisorReply::Ready { .. }
-            | HostedSupervisorReply::Captured { .. }
-            | HostedSupervisorReply::Pulled { .. } => {
+            _ => {
                 stop_supervisor_child(child).await;
                 let _ = fs::remove_dir_all(&engine_root);
                 Err(WorkerError::Vmm(
-                    "unexpected Ready/Captured reply from standby supervisor".into(),
+                    "unexpected reply from standby supervisor".into(),
                 ))
             }
         }
@@ -2251,6 +2327,7 @@ impl HostedGuestVmmBackend {
         live
     }
 
+    #[allow(clippy::type_complexity)]
     async fn activate_standby(
         &self,
         mut standby: StandbySupervisor,
@@ -2258,7 +2335,19 @@ impl HostedGuestVmmBackend {
         claim_uid: &str,
         daemon_token: &str,
         egress_token: &str,
-    ) -> Result<(Child, PathBuf, u32, u32, PathBuf, PathBuf), WorkerError> {
+    ) -> Result<
+        (
+            Child,
+            ChildStdin,
+            BufReader<ChildStdout>,
+            PathBuf,
+            u32,
+            u32,
+            PathBuf,
+            PathBuf,
+        ),
+        WorkerError,
+    > {
         let vm_spec = MetalHostedVmSpec {
             engine_root: standby.engine_root.clone(),
             vm_id: spec.vm_id.clone(),
@@ -2269,6 +2358,7 @@ impl HostedGuestVmmBackend {
             daemon_token: daemon_token.to_owned(),
             egress_token: egress_token.to_owned(),
             custom_image: standby.custom_image.clone(),
+            restore_generation: None,
         };
         let mut line = serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec })
             .map_err(|err| WorkerError::Vmm(format!("encode activate command: {err}")))?;
@@ -2278,15 +2368,20 @@ impl HostedGuestVmmBackend {
             let _ = fs::remove_dir_all(&standby.engine_root);
             return Err(WorkerError::Vmm(format!("write activate command: {err}")));
         }
-        if let Err(err) = standby.stdin.shutdown().await {
+        if let Err(err) = standby.stdin.flush().await {
             stop_supervisor_child(standby.child).await;
             let _ = fs::remove_dir_all(&standby.engine_root);
-            return Err(WorkerError::Vmm(format!("close activate stdin: {err}")));
+            return Err(WorkerError::Vmm(format!("flush activate stdin: {err}")));
         }
 
-        let mut reply_line = String::new();
-        let reply: HostedSupervisorReply = match standby.stdout.read_line(&mut reply_line).await {
-            Ok(0) => {
+        let reply = match read_supervisor_reply_capturing_records(
+            &mut standby.stdout,
+            &self.runtime_logs,
+            &spec.vm_id,
+        )
+        .await
+        {
+            Ok(None) => {
                 let status = standby.child.wait().await.ok();
                 let _ = fs::remove_dir_all(&standby.engine_root);
                 return Err(WorkerError::Vmm(format!(
@@ -2294,24 +2389,11 @@ impl HostedGuestVmmBackend {
                     spec.vm_id
                 )));
             }
-            Ok(_) => match serde_json::from_str(reply_line.trim()) {
-                Ok(reply) => reply,
-                Err(err) => {
-                    stop_supervisor_child(standby.child).await;
-                    let _ = fs::remove_dir_all(&standby.engine_root);
-                    return Err(WorkerError::Vmm(format!(
-                        "decode warm standby reply for {}: {err}",
-                        spec.vm_id
-                    )));
-                }
-            },
+            Ok(Some(reply)) => reply,
             Err(err) => {
                 stop_supervisor_child(standby.child).await;
                 let _ = fs::remove_dir_all(&standby.engine_root);
-                return Err(WorkerError::Vmm(format!(
-                    "read warm standby reply for {}: {err}",
-                    spec.vm_id
-                )));
+                return Err(err);
             }
         };
 
@@ -2322,6 +2404,8 @@ impl HostedGuestVmmBackend {
                 vsock_socket,
             } => Ok((
                 standby.child,
+                standby.stdin,
+                standby.stdout,
                 standby.engine_root,
                 standby.uid,
                 pid,
@@ -2336,13 +2420,11 @@ impl HostedGuestVmmBackend {
                     spec.vm_id
                 )))
             }
-            HostedSupervisorReply::Standby { .. }
-            | HostedSupervisorReply::Captured { .. }
-            | HostedSupervisorReply::Pulled { .. } => {
+            _ => {
                 stop_supervisor_child(standby.child).await;
                 let _ = fs::remove_dir_all(&standby.engine_root);
                 Err(WorkerError::Vmm(format!(
-                    "unexpected Standby/Captured reply activating {}",
+                    "unexpected reply activating {}",
                     spec.vm_id
                 )))
             }
@@ -2396,15 +2478,16 @@ fn required_env(key: &str) -> anyhow::Result<String> {
         })
 }
 
-async fn stop_supervisor_child(mut child: Child) {
+async fn stop_supervisor_child(child: Child) {
+    stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
+}
+
+async fn stop_supervisor_child_with_timeout(mut child: Child, timeout: Duration) {
     if let Some(pid) = child.id() {
         // SAFETY: `pid` is our direct unprivileged child process.
         let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
     }
-    if tokio::time::timeout(SUPERVISOR_STOP_TIMEOUT, child.wait())
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(timeout, child.wait()).await.is_err() {
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
@@ -2455,7 +2538,10 @@ impl VmmBackend for HostedGuestVmmBackend {
         // ColdBoot creates with no existing engine_root / state.raw. On a
         // stop_vm -> start_vm resume, skip both and reuse the stopped VM's
         // existing engine_root so persistent workspace state is preserved.
-        if matches!(spec.launch_mode, LaunchMode::ColdBoot) && allow_fresh_fast_paths {
+        if matches!(spec.launch_mode, LaunchMode::ColdBoot)
+            && allow_fresh_fast_paths
+            && spec.restore_generation.is_none()
+        {
             let shape = WarmPoolShape {
                 vcpus: spec.resources.vcpus,
                 memory_mib: spec.resources.memory_mib,
@@ -2483,7 +2569,16 @@ impl VmmBackend for HostedGuestVmmBackend {
                     )
                     .await
                 {
-                    Ok((child, engine_root, owner_uid, pid, api_socket, vsock_socket)) => {
+                    Ok((
+                        child,
+                        stdin,
+                        stdout,
+                        engine_root,
+                        owner_uid,
+                        pid,
+                        api_socket,
+                        vsock_socket,
+                    )) => {
                         let (api_socket, vsock_socket, vsock_root) = match validate_supervisor_ready(
                             &engine_root,
                             owner_uid,
@@ -2501,6 +2596,12 @@ impl VmmBackend for HostedGuestVmmBackend {
                                 return Err(err);
                             }
                         };
+                        let live = SupervisorLiveBridge::spawn(
+                            spec.vm_id.clone(),
+                            stdin,
+                            stdout,
+                            Arc::clone(&self.runtime_logs),
+                        );
                         let handle = VmmHandle { pid, api_socket };
                         self.engine_roots
                             .lock()
@@ -2516,6 +2617,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     vsock_root,
                                     vsock_socket,
                                     owner_uid,
+                                    live,
                                 },
                             );
                         tracing::info!(
@@ -2598,6 +2700,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             daemon_token,
             egress_token,
             custom_image,
+            restore_generation: spec.restore_generation,
         };
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::ColdBoot {
             config: self.config_for_supervisor().await,
@@ -2607,48 +2710,42 @@ impl VmmBackend for HostedGuestVmmBackend {
         req_line.push('\n');
 
         let mut child = self.spawn_unprivileged_supervisor(spec.uid_slot.uid, spec.uid_slot.gid)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(req_line.as_bytes())
-                .await
-                .map_err(|err| WorkerError::Vmm(format!("write hosted supervisor stdin: {err}")))?;
-            stdin
-                .shutdown()
-                .await
-                .map_err(|err| WorkerError::Vmm(format!("close hosted supervisor stdin: {err}")))?;
-        }
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| WorkerError::Vmm("hosted supervisor stdin missing".into()))?;
+        stdin
+            .write_all(req_line.as_bytes())
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("write hosted supervisor stdin: {err}")))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("flush hosted supervisor stdin: {err}")))?;
 
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| WorkerError::Vmm("hosted supervisor stdout missing".into()))?;
         let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let read_res = reader.read_line(&mut line).await;
-        let reply: HostedSupervisorReply = match read_res {
-            Ok(0) => {
+        let reply = match read_supervisor_reply_capturing_records(
+            &mut reader,
+            &self.runtime_logs,
+            &spec.vm_id,
+        )
+        .await
+        {
+            Ok(None) => {
                 let status = child.wait().await.ok();
                 return Err(WorkerError::Vmm(format!(
                     "hosted supervisor for {} exited before ready (status: {status:?})",
                     spec.vm_id
                 )));
             }
-            Ok(_) => match serde_json::from_str(line.trim()) {
-                Ok(reply) => reply,
-                Err(err) => {
-                    stop_supervisor_child(child).await;
-                    return Err(WorkerError::Vmm(format!(
-                        "decode hosted supervisor reply for {}: {err}",
-                        spec.vm_id
-                    )));
-                }
-            },
+            Ok(Some(reply)) => reply,
             Err(err) => {
                 stop_supervisor_child(child).await;
-                return Err(WorkerError::Vmm(format!(
-                    "read hosted supervisor reply for {}: {err}",
-                    spec.vm_id
-                )));
+                return Err(err);
             }
         };
 
@@ -2658,19 +2755,17 @@ impl VmmBackend for HostedGuestVmmBackend {
                 api_socket,
                 vsock_socket,
             } => (pid, api_socket, vsock_socket),
-            HostedSupervisorReply::Standby { .. }
-            | HostedSupervisorReply::Captured { .. }
-            | HostedSupervisorReply::Pulled { .. } => {
-                stop_supervisor_child(child).await;
-                return Err(WorkerError::Vmm(format!(
-                    "unexpected Standby/Captured reply during cold boot of {}",
-                    spec.vm_id
-                )));
-            }
             HostedSupervisorReply::Error { message } => {
                 let _ = child.wait().await;
                 return Err(WorkerError::Vmm(format!(
                     "boot hosted guest {}: {message}",
+                    spec.vm_id
+                )));
+            }
+            _ => {
+                stop_supervisor_child(child).await;
+                return Err(WorkerError::Vmm(format!(
+                    "unexpected reply during cold boot of {}",
                     spec.vm_id
                 )));
             }
@@ -2690,6 +2785,12 @@ impl VmmBackend for HostedGuestVmmBackend {
             }
         };
 
+        let live = SupervisorLiveBridge::spawn(
+            spec.vm_id.clone(),
+            stdin,
+            reader,
+            Arc::clone(&self.runtime_logs),
+        );
         let handle = VmmHandle { pid, api_socket };
         self.engine_roots
             .lock()
@@ -2703,6 +2804,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 vsock_root,
                 vsock_socket,
                 owner_uid: spec.uid_slot.uid,
+                live,
             },
         );
         Ok((handle, None))
@@ -2773,9 +2875,15 @@ impl VmmBackend for HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
         if let Some(active) = active {
+            let timeout = if active.live.is_hibernate_armed() {
+                SUPERVISOR_HIBERNATE_STOP_TIMEOUT
+            } else {
+                SUPERVISOR_STOP_TIMEOUT
+            };
             // Preserve `<state_root>/r/<slot>` so a subsequent `start_vm`
             // resumes with the VM's persisted workspace state disk intact.
-            stop_supervisor_child(active.child).await;
+            stop_supervisor_child_with_timeout(active.child, timeout).await;
+            active.live.finish_reader().await;
         }
         Ok(())
     }
@@ -2793,7 +2901,9 @@ impl VmmBackend for HostedGuestVmmBackend {
             .remove(vm_id);
         if let Some(active) = active {
             stop_supervisor_child(active.child).await;
+            active.live.finish_reader().await;
         }
+        self.runtime_logs.remove(vm_id);
         if let Some(engine_root) = tracked_root {
             let _ = fs::remove_dir_all(&engine_root);
         }
@@ -2813,6 +2923,34 @@ impl VmmBackend for HostedGuestVmmBackend {
                 active.owner_uid,
             )
         })
+    }
+
+    async fn wake_if_paused(&self, vm_id: &str) -> Result<(), WorkerError> {
+        let live = {
+            let guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.get(vm_id).map(|active| Arc::clone(&active.live))
+        };
+        if let Some(live) = live
+            && live.may_be_paused()
+        {
+            live.wake().await?;
+        }
+        Ok(())
+    }
+
+    async fn wake_force(&self, vm_id: &str) -> Result<(), WorkerError> {
+        let live = {
+            let guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.get(vm_id).map(|active| Arc::clone(&active.live))
+        };
+        if let Some(live) = live {
+            live.wake().await?;
+        }
+        Ok(())
+    }
+
+    fn runtime_logs_since(&self, vm_id: &str, since: Duration, limit_bytes: usize) -> Vec<u8> {
+        self.runtime_logs.read_since(vm_id, since, limit_bytes)
     }
 }
 
@@ -3080,6 +3218,7 @@ mod tests {
             pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
             vms: Mutex::new(HashMapEntry::new()),
             engine_roots: Mutex::new(HashMap::new()),
+            runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool: None,
             golden_snapshots: Some(GoldenSnapshotState::new(
                 state_root.join("golden"),
@@ -3144,6 +3283,7 @@ mod tests {
             snapshot_dir: None,
             netns_path: None,
             image_ref: None,
+            restore_generation: None,
         };
         assert!(
             backend

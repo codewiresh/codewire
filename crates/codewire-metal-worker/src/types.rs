@@ -284,6 +284,13 @@ pub enum AttestTokenKind {
     Egress,
 }
 
+/// Request to set or clear the hibernate restore generation for a stopped VM's
+/// next `start_vm` (`POST /v1/vms/{vm_id}/restore-generation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetRestoreGenerationRequest {
+    pub restore_generation: Option<u64>,
+}
+
 /// Request to attest a VM's scoped daemon or egress token (`POST /v1/attest`).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AttestRequest {

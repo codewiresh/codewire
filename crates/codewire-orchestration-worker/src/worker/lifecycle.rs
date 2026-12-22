@@ -807,15 +807,26 @@ pub async fn handle_environment_start(
 
     let mut env = load_environment(&ctx.pool, env_id).await?;
     let restore_plan = match hibernate::load_hibernate_state(&ctx.pool, env_id).await {
-        Ok(stored) => hibernate::plan_start_restore(
-            &env.runtime_profile,
-            &stored,
-            ctx.sandbox_cfg
-                .standard_runtime
-                .as_ref()
-                .and_then(|rt| rt.runtime_image_digest()),
-            chrono::Utc::now(),
-        ),
+        Ok(stored) => {
+            // Only the K8s `standard` profile validates against the cluster's
+            // standard runtime Pod image digest here; `metal-v2` validates its
+            // own node runtime digest on the worker during restore admission.
+            let current_runtime_image_digest = (env.runtime_profile
+                == crate::sandbox::template::RUNTIME_PROFILE_STANDARD)
+                .then(|| {
+                    ctx.sandbox_cfg
+                        .standard_runtime
+                        .as_ref()
+                        .and_then(|rt| rt.runtime_image_digest())
+                })
+                .flatten();
+            hibernate::plan_start_restore(
+                &env.runtime_profile,
+                &stored,
+                current_runtime_image_digest,
+                chrono::Utc::now(),
+            )
+        }
         Err(_) => hibernate::StartRestorePlan::ColdStart,
     };
 
@@ -1142,7 +1153,7 @@ pub async fn handle_environment_start(
         authority.ensure().await?;
         tracing::warn!(environment_id = env_id, error = %e, "environment.start: mark started failed");
     }
-    if env.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD {
+    if crate::sandbox::template::supports_vm_sleep(&env.runtime_profile) {
         hibernate::finalize_start_restore(
             &ctx.pool,
             runtime,

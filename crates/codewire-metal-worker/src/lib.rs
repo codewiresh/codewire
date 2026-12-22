@@ -10,8 +10,11 @@ pub mod error;
 pub(crate) mod fs_guard;
 #[cfg(feature = "hosted-guest")]
 pub mod hosted_guest;
+#[cfg(feature = "hosted-guest")]
+mod hosted_guest_sleep;
 pub mod manager;
 mod manager_migration;
+mod manager_sleep;
 mod manager_uffd;
 pub mod migration;
 pub mod migration_tunnel;

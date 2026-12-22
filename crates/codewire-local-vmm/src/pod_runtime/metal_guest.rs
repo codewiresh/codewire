@@ -24,12 +24,16 @@ use zeroize::Zeroizing;
 use super::{
     BOOT_TIMEOUT, EgressMode, POD_VM_ID, PodImageSource, PodPaths, PodRuntimeError, PodSettings,
     VmState, admit_published_image, baked_catalog, boot_request, ensure_private_dir, guest_log,
-    hosted, oci_pull,
+    hibernate, hosted, oci_pull,
 };
 use crate::image_disk::{CustomImageDiskRecord, admit_custom};
-use crate::runner::{CheckpointImageDisk, OciPullRequest, RestoreBoot, RunningVm};
+use crate::runner::{CheckpointImageDisk, ExitClass, OciPullRequest, RestoreBoot, RunningVm};
 use crate::state::{CHECKPOINT_IN, CHECKPOINT_VMM_FILES};
 use crate::{CloudHypervisorRunner, RunnerConfig};
+
+#[path = "metal_guest/sleep.rs"]
+mod sleep;
+pub use sleep::{MetalRecordSink, compute_metal_runtime_digest, default_record_sink};
 
 /// Static node-level configuration for booting full Codewire hosted guests on
 /// a `cw-metal-worker` node.
@@ -226,6 +230,10 @@ pub struct MetalHostedVmSpec {
     /// `systemd` workspace image.
     #[serde(default)]
     pub custom_image: Option<MetalCustomOciImage>,
+    /// Optional hibernate restore generation requested by orchestration on
+    /// `start_vm` after a hibernated stop.
+    #[serde(default)]
+    pub restore_generation: Option<u64>,
 }
 
 /// Pre-booted standby VM waiting at the vsock hosted-control gate with full
@@ -237,6 +245,7 @@ pub struct MetalHostedStandbyVm {
     /// `CODEWIRE_POD_UID = uid` were already delivered and `systemd` + unbound
     /// `cw-daemon` booted to `DaemonStarted` with zero tokens on disk.
     prebooted_claim_uid: Option<String>,
+    boot: sleep::MetalVmBootContext,
 }
 
 impl MetalHostedStandbyVm {
@@ -255,6 +264,7 @@ impl MetalHostedStandbyVm {
 pub struct MetalHostedVm {
     running: RunningVm,
     guest_log_task: Option<tokio::task::JoinHandle<()>>,
+    sleep: sleep::MetalSleepControl,
 }
 
 impl MetalHostedVm {
@@ -270,14 +280,34 @@ impl MetalHostedVm {
         &self.running.paths().vsock_socket
     }
 
-    /// Gracefully stop the hosted guest VM and its network worker, preserving
-    /// its on-disk workspace state for a subsequent start/resume.
+    /// Wakes a paused VM (resumes Cloud Hypervisor + thaws guest `/workload`).
+    pub async fn wake(&self) -> Result<(), PodRuntimeError> {
+        self.sleep.wake().await
+    }
+
+    /// Whether the guest daemon has armed hibernate-on-stop.
+    pub fn is_hibernate_armed(&self) -> bool {
+        self.sleep.is_hibernate_armed()
+    }
+
+    /// Emits a periodic `vm-pause-state` line when due.
+    pub async fn write_state_when_due(&self) {
+        self.sleep.write_state_when_due().await;
+    }
+
+    /// Non-blocking check for VM exit.
+    pub fn try_exit(&mut self) -> Result<ExitClass, PodRuntimeError> {
+        Ok(self.running.try_exit()?)
+    }
+
+    /// Gracefully stop (or hibernate if armed) the hosted guest VM and its
+    /// network worker, preserving its on-disk workspace state for a subsequent
+    /// start/resume.
     pub async fn stop(mut self) -> Result<(), PodRuntimeError> {
         if let Some(task) = self.guest_log_task.take() {
             task.abort();
         }
-        let _ = self.running.stop().await?;
-        Ok(())
+        self.sleep.stop_or_hibernate(&mut self.running).await
     }
 }
 
@@ -288,7 +318,8 @@ pub async fn boot_metal_hosted_standby(
     cfg: &MetalHostedGuestConfig,
     spec: &MetalHostedStandbySpec,
 ) -> Result<MetalHostedStandbyVm, PodRuntimeError> {
-    let (_runner, standby) = boot_standby_with_runner(cfg, spec).await?;
+    let (runner, mut standby) = boot_standby_with_runner(cfg, spec).await?;
+    standby.boot.runner = Some(runner);
     Ok(standby)
 }
 
@@ -543,6 +574,13 @@ async fn boot_standby_with_runner(
             running,
             log_forwarder,
             prebooted_claim_uid,
+            boot: sleep::MetalVmBootContext {
+                runner: None,
+                engine_root,
+                settings,
+                image,
+                runtime_root: cfg.runtime_root.clone(),
+            },
         },
     ))
 }
@@ -557,6 +595,17 @@ pub async fn activate_metal_hosted_standby(
     standby: MetalHostedStandbyVm,
     cfg: &MetalHostedGuestConfig,
     spec: &MetalHostedVmSpec,
+) -> Result<MetalHostedVm, PodRuntimeError> {
+    activate_metal_hosted_standby_with_records(standby, cfg, spec, default_record_sink()).await
+}
+
+/// Like [`activate_metal_hosted_standby`], routing host-observed pause and
+/// hibernate record lines to `record_sink`.
+pub async fn activate_metal_hosted_standby_with_records(
+    standby: MetalHostedStandbyVm,
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalHostedVmSpec,
+    record_sink: MetalRecordSink,
 ) -> Result<MetalHostedVm, PodRuntimeError> {
     let t_activate = Instant::now();
     let hosted_settings = build_hosted_settings(cfg, spec)?;
@@ -573,6 +622,7 @@ pub async fn activate_metal_hosted_standby(
         mut running,
         log_forwarder,
         prebooted_claim_uid,
+        boot,
     } = standby;
 
     let t_hand_over = Instant::now();
@@ -585,17 +635,32 @@ pub async fn activate_metal_hosted_standby(
                 "prebooted standby claim_uid mismatch",
             ));
         }
-        if let Err(error) = hosted::send_tokens_only(&running, tokens).await {
+        if let Err(error) = hosted::send_tokens_only(&running, tokens.clone()).await {
             log_forwarder.abort();
             let _ = running.stop().await;
             return Err(error);
         }
-    } else if let Err(error) = hosted::hand_over(&running, hosted_settings, tokens).await {
+    } else if let Err(error) = hosted::hand_over(&running, hosted_settings, tokens.clone()).await {
         log_forwarder.abort();
         let _ = running.stop().await;
         return Err(error);
     }
     let hand_over_ms = t_hand_over.elapsed().as_millis();
+
+    let sleep = match sleep::MetalSleepControl::attach(
+        &running,
+        tokens,
+        boot,
+        std::sync::Arc::new(hibernate::HibernateControl::normal()),
+        record_sink,
+    ) {
+        Ok(sleep) => sleep,
+        Err(error) => {
+            log_forwarder.abort();
+            let _ = running.stop().await;
+            return Err(error);
+        }
+    };
 
     eprintln!(
         "metal-hosted-timing: phase=activate vm_id={} prebooted={} hand_over_ms={} activate_total_ms={}",
@@ -608,6 +673,7 @@ pub async fn activate_metal_hosted_standby(
     Ok(MetalHostedVm {
         running,
         guest_log_task: Some(log_forwarder.into_task()),
+        sleep,
     })
 }
 
@@ -616,6 +682,17 @@ pub async fn activate_metal_hosted_standby(
 pub async fn boot_metal_hosted_vm(
     cfg: &MetalHostedGuestConfig,
     spec: &MetalHostedVmSpec,
+) -> Result<MetalHostedVm, PodRuntimeError> {
+    boot_metal_hosted_vm_with_records(cfg, spec, default_record_sink()).await
+}
+
+/// Like [`boot_metal_hosted_vm`], routing host-observed pause and hibernate
+/// record lines to `record_sink` and attempting hibernate restore when
+/// `spec.restore_generation` is set.
+pub async fn boot_metal_hosted_vm_with_records(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalHostedVmSpec,
+    record_sink: MetalRecordSink,
 ) -> Result<MetalHostedVm, PodRuntimeError> {
     // Validate settings and tokens up front before booting Cloud Hypervisor so
     // bad specs fail fast without spinning up a VM.
@@ -629,6 +706,21 @@ pub async fn boot_metal_hosted_vm(
         .validate()
         .map_err(|_| PodRuntimeError::Setting("metal hosted daemon tokens"))?;
 
+    if let Some(expected_gen) = spec.restore_generation {
+        if let Some(restored) = sleep::try_restore_metal_hosted_hibernate(
+            cfg,
+            spec,
+            expected_gen,
+            std::sync::Arc::clone(&record_sink),
+        )
+        .await?
+        {
+            return Ok(restored);
+        }
+    } else {
+        hibernate::clear_hibernate_artifacts(&spec.engine_root);
+    }
+
     let standby = boot_metal_hosted_standby(
         cfg,
         &MetalHostedStandbySpec {
@@ -641,7 +733,7 @@ pub async fn boot_metal_hosted_vm(
         },
     )
     .await?;
-    activate_metal_hosted_standby(standby, cfg, spec).await
+    activate_metal_hosted_standby_with_records(standby, cfg, spec, record_sink).await
 }
 
 /// Run the isolated Phase 1 arbitrary-OCI pull+unpack VM for `metal-v2`,
@@ -1166,6 +1258,18 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
     spec: &MetalHostedVmSpec,
     manifest: &GoldenSnapshotManifest,
 ) -> Result<MetalHostedVm, PodRuntimeError> {
+    boot_metal_hosted_from_golden_snapshot_with_records(cfg, spec, manifest, default_record_sink())
+        .await
+}
+
+/// Like [`boot_metal_hosted_from_golden_snapshot`], routing host-observed
+/// pause and hibernate record lines to `record_sink`.
+pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalHostedVmSpec,
+    manifest: &GoldenSnapshotManifest,
+    record_sink: MetalRecordSink,
+) -> Result<MetalHostedVm, PodRuntimeError> {
     let t_boot = Instant::now();
     let admitted_custom = match &spec.custom_image {
         Some(custom) => Some((
@@ -1326,14 +1430,22 @@ pub async fn boot_metal_hosted_from_golden_snapshot(
     }
     let network_worker_ms = t_net.elapsed().as_millis();
 
-    let vm = activate_metal_hosted_standby(
+    let vm = activate_metal_hosted_standby_with_records(
         MetalHostedStandbyVm {
             running,
             log_forwarder,
             prebooted_claim_uid: None,
+            boot: sleep::MetalVmBootContext {
+                runner: Some(runner),
+                engine_root,
+                settings,
+                image,
+                runtime_root: cfg.runtime_root.clone(),
+            },
         },
         cfg,
         spec,
+        record_sink,
     )
     .await?;
 
@@ -1418,6 +1530,7 @@ mod tests {
             daemon_token: "cwmv2.daemon.payload.sig".to_owned(),
             egress_token: "cwmv2.egress.payload.sig".to_owned(),
             custom_image: None,
+            restore_generation: None,
         }
     }
 

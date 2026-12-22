@@ -9,7 +9,7 @@ use super::*;
 use crate::api::environment_daemon::{
     DaemonSuspend, environment_daemon_suspend_for_worker, environment_daemon_wake_for_worker,
 };
-use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+use crate::sandbox::template::supports_vm_sleep;
 #[cfg(test)]
 use crate::sleep_lock::EnvironmentSleepLocks;
 use crate::sleep_lock::lock_environment_sleep;
@@ -55,7 +55,7 @@ enum ResumeCheck {
 }
 
 fn require_standard_runtime(runtime_profile: &str, action: &str) -> AppResult<()> {
-    if runtime_profile == RUNTIME_PROFILE_STANDARD {
+    if supports_vm_sleep(runtime_profile) {
         return Ok(());
     }
     let profile = if runtime_profile.is_empty() {
@@ -66,7 +66,9 @@ fn require_standard_runtime(runtime_profile: &str, action: &str) -> AppResult<()
     Err(coded_owned(
         StatusCode::PRECONDITION_FAILED,
         "suspend_unsupported",
-        format!("only a sandbox on the standard runtime can {action}; this one runs on {profile}"),
+        format!(
+            "only a sandbox on the standard or metal-v2 runtime can {action}; this one runs on {profile}"
+        ),
     ))
 }
 
@@ -507,7 +509,15 @@ mod tests {
             SuspendCheck::Ready
         );
         assert_eq!(
+            check_suspend_target(&target("running", "metal-v2", false)).unwrap(),
+            SuspendCheck::Ready
+        );
+        assert_eq!(
             check_suspend_target(&target("running", "standard", true)).unwrap(),
+            SuspendCheck::AlreadySuspended
+        );
+        assert_eq!(
+            check_suspend_target(&target("running", "metal-v2", true)).unwrap(),
             SuspendCheck::AlreadySuspended
         );
         for profile in ["commodity", "confidential", "runc", ""] {
@@ -528,7 +538,15 @@ mod tests {
             ResumeCheck::Ready
         );
         assert_eq!(
+            check_resume_target(&target("running", "metal-v2", true)).unwrap(),
+            ResumeCheck::Ready
+        );
+        assert_eq!(
             check_resume_target(&target("running", "standard", false)).unwrap(),
+            ResumeCheck::AlreadyRunning
+        );
+        assert_eq!(
+            check_resume_target(&target("running", "metal-v2", false)).unwrap(),
             ResumeCheck::AlreadyRunning
         );
         let stopped = check_resume_target(&target("stopped", "standard", false)).unwrap_err();

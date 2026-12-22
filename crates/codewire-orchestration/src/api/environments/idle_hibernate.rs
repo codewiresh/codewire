@@ -38,19 +38,19 @@ pub(crate) fn validate_idle_hibernate_after_suspend(
 }
 
 /// Refuses a timeout or manual hibernate for a Sandbox whose recorded runtime
-/// profile isn't `standard`.
+/// profile does not support VM hibernate (`standard` or `metal-v2`).
 pub(crate) fn require_standard_for_idle_hibernate(
     runtime_profile: &str,
     seconds: i32,
 ) -> AppResult<()> {
-    if seconds == 0 || runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD {
+    if seconds == 0 || crate::sandbox::template::supports_vm_sleep(runtime_profile) {
         return Ok(());
     }
     Err(coded_owned(
         StatusCode::PRECONDITION_FAILED,
         "idle_hibernate_unsupported",
         format!(
-            "only a sandbox on the standard runtime can hibernate; this one runs on {}",
+            "only a sandbox on the standard or metal-v2 runtime can hibernate; this one runs on {}",
             if runtime_profile.is_empty() {
                 "none"
             } else {
@@ -204,6 +204,7 @@ mod tests {
     #[test]
     fn only_standard_takes_a_timeout_and_off_is_always_accepted() {
         assert!(require_standard_for_idle_hibernate("standard", 21_600).is_ok());
+        assert!(require_standard_for_idle_hibernate("metal-v2", 21_600).is_ok());
         for profile in ["commodity", "confidential", "runc", "none", ""] {
             assert!(
                 require_standard_for_idle_hibernate(profile, 0).is_ok(),

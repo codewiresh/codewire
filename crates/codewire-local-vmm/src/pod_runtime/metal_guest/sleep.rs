@@ -1,0 +1,496 @@
+//! Suspend/resume and hibernate/restore support for `metal-v2` hosted guests
+//! (#8109 Gate 1), reusing `pod_runtime`'s exact `Suspender`,
+//! `HibernateControl`, and host-observed record formats.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use codewire_vmm_guest_probe::hosted_control::{HostedTokens, HostedWorkspaceInit};
+use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
+
+use super::{
+    MetalHostedGuestConfig, MetalHostedVm, MetalHostedVmSpec, build_hosted_settings,
+    init_metal_hosted_runner,
+};
+use crate::CloudHypervisorRunner;
+use crate::image_disk::admit_custom;
+use crate::pod_runtime::{
+    AdmittedImage, BOOT_TIMEOUT, EXIT_POLL, EgressMode, PodImageSource, PodPaths, PodRuntimeError,
+    PodSettings, REBIND_TIMEOUT, STOP_TIMEOUT, VmState, admit_published_image, boot_request,
+    ensure_private_dir, guest_log, hibernate, hosted, oci_pull, storage_generation_for_image,
+    suspend,
+};
+use crate::runner::{ExitClass, RunningVm};
+
+/// Sink receiving host-observed `vm-pause-record`, `vm-pause-state`, and
+/// `vm-hibernate-record` lines emitted by the `metal-v2` supervisor.
+pub type MetalRecordSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Default record sink writing lines to stderr.
+pub fn default_record_sink() -> MetalRecordSink {
+    Arc::new(|line: &str| eprintln!("{line}"))
+}
+
+/// Computes a deterministic `sha256:<64 hex>` runtime digest from the metal
+/// node's immutable `artifacts.lock` and `cw-runtime.lock.json` manifests so
+/// hibernate restore admission rejects checkpoints captured on a different
+/// node runtime build.
+pub fn compute_metal_runtime_digest(runtime_root: &Path) -> Result<String, PodRuntimeError> {
+    let artifacts_lock = fs::read(runtime_root.join("artifacts.lock"))?;
+    let cw_runtime_lock = fs::read(runtime_root.join("cw-runtime.lock.json"))?;
+    Ok(digest_lock_bytes(&artifacts_lock, &cw_runtime_lock))
+}
+
+fn digest_lock_bytes(artifacts_lock: &[u8], cw_runtime_lock: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"codewire-metal-v2-runtime-v1\0");
+    hasher.update((artifacts_lock.len() as u64).to_le_bytes());
+    hasher.update(artifacts_lock);
+    hasher.update((cw_runtime_lock.len() as u64).to_le_bytes());
+    hasher.update(cw_runtime_lock);
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+/// Per-VM runtime context retained across standby activation so `MetalHostedVm`
+/// can execute `CloudHypervisorRunner::hibernate` on SIGTERM when armed.
+pub(super) struct MetalVmBootContext {
+    pub(super) runner: Option<CloudHypervisorRunner>,
+    pub(super) engine_root: PathBuf,
+    pub(super) settings: PodSettings,
+    pub(super) image: AdmittedImage,
+    pub(super) runtime_root: PathBuf,
+}
+
+/// Host-side suspend/resume and hibernate control attached to a live
+/// `MetalHostedVm`.
+pub(super) struct MetalSleepControl {
+    suspender: Arc<suspend::Suspender<crate::runner::SuspendControl>>,
+    hibernate_control: Arc<hibernate::HibernateControl>,
+    suspend_listener: tokio::task::JoinHandle<()>,
+    boot: MetalVmBootContext,
+    record_sink: MetalRecordSink,
+}
+
+impl MetalSleepControl {
+    pub(super) fn attach(
+        running: &RunningVm,
+        tokens: HostedTokens,
+        boot: MetalVmBootContext,
+        hibernate_control: Arc<hibernate::HibernateControl>,
+        record_sink: MetalRecordSink,
+    ) -> Result<Self, PodRuntimeError> {
+        let vmm_sha = boot
+            .runner
+            .as_ref()
+            .map(|r| r.vmm_identity().1)
+            .unwrap_or_default();
+        let tokens_for_read = tokens.clone();
+        let sink_for_suspender = Arc::clone(&record_sink);
+        let suspender = Arc::new(suspend::Suspender::new(
+            running.suspend_control(vmm_sha),
+            running.generation(),
+            tokens,
+            Box::new(move || Ok(tokens_for_read.clone())),
+            Box::new(move |record| (sink_for_suspender)(&record.line())),
+        ));
+        let suspend_listener = suspend::listen(
+            &running.paths().vsock_socket,
+            Arc::clone(&suspender),
+            Arc::clone(&hibernate_control),
+            None,
+        )?;
+        Ok(Self {
+            suspender,
+            hibernate_control,
+            suspend_listener,
+            boot,
+            record_sink,
+        })
+    }
+
+    pub(super) async fn wake(&self) -> Result<(), PodRuntimeError> {
+        let _ = self.suspender.wake().await?;
+        Ok(())
+    }
+
+    pub(super) fn is_hibernate_armed(&self) -> bool {
+        self.hibernate_control.is_armed()
+    }
+
+    pub(super) async fn write_state_when_due(&self) {
+        self.suspender.write_state_when_due().await;
+    }
+
+    /// Stops the VM cleanly, or runs `CloudHypervisorRunner::hibernate` if the
+    /// guest daemon armed hibernate before stop.
+    pub(super) async fn stop_or_hibernate(
+        self,
+        running: &mut RunningVm,
+    ) -> Result<(), PodRuntimeError> {
+        if !self.hibernate_control.is_armed() {
+            let result = suspend::stop_awake(
+                &self.suspender,
+                tokio::time::timeout(STOP_TIMEOUT, running.stop()),
+            )
+            .await
+            .unwrap_or(Ok(ExitClass::StillRunning));
+            self.suspend_listener.abort();
+            let _ = result?;
+            return Ok(());
+        }
+
+        if let Err(error) = self.suspender.wake().await {
+            eprintln!("metal-v2 runtime: hibernate could not wake paused VM: {error}");
+        }
+        self.suspender.wait_for_snapshot_cleanup().await;
+
+        let failure_reason: Option<&'static str> = match self.boot.runner.as_ref() {
+            None => Some("runner-unavailable"),
+            Some(runner) => {
+                let runtime_digest = self
+                    .boot
+                    .settings
+                    .runtime_image_digest
+                    .clone()
+                    .or_else(|| compute_metal_runtime_digest(&self.boot.runtime_root).ok())
+                    .unwrap_or_default();
+                if !hibernate::is_valid_runtime_image_digest(&runtime_digest) {
+                    Some("missing-runtime-image-digest")
+                } else {
+                    let restore_generation = running.generation();
+                    let vmm_sha = runner.vmm_identity().1;
+                    match tokio::time::timeout(
+                        hibernate::hibernate_timeout(self.boot.settings.memory_mib),
+                        runner.hibernate(running, Uuid::new_v4()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(hib)) => {
+                            let record = hibernate::build_record(
+                                &self.boot.settings,
+                                self.boot.image.image_disk_id(),
+                                self.boot.image.build_id_hex(),
+                                restore_generation,
+                                vmm_sha,
+                                runtime_digest,
+                                hib.restore,
+                            );
+                            match hibernate::write_hibernate_record(&self.boot.engine_root, &record)
+                            {
+                                Ok(()) => {
+                                    (self.record_sink)(&hibernate::format_hibernated_line(&record));
+                                    None
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "metal-v2 runtime: failed to write hibernate record: {error}"
+                                    );
+                                    hibernate::clear_hibernate_artifacts(&self.boot.engine_root);
+                                    Some("record-write-failed")
+                                }
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            eprintln!("metal-v2 runtime: hibernate failed: {error}");
+                            hibernate::clear_hibernate_artifacts(&self.boot.engine_root);
+                            Some("hibernate-failed")
+                        }
+                        Err(_) => {
+                            eprintln!("metal-v2 runtime: hibernate timed out");
+                            hibernate::clear_hibernate_artifacts(&self.boot.engine_root);
+                            Some("hibernate-timed-out")
+                        }
+                    }
+                }
+            }
+        };
+
+        let result = if let Some(reason) = failure_reason {
+            (self.record_sink)(&hibernate::format_hibernate_failed_line(reason));
+            let _ = tokio::time::timeout(STOP_TIMEOUT, running.stop())
+                .await
+                .unwrap_or(Ok(ExitClass::StillRunning))?;
+            Ok(())
+        } else {
+            Ok(())
+        };
+
+        self.suspend_listener.abort();
+        result
+    }
+}
+
+/// Attempts to admit and restore a hibernated `metal-v2` VM when
+/// `spec.restore_generation` is set. Returns `Ok(Some(vm))` when restore and
+/// post-restore `rebind-ok\n` succeed, or `Ok(None)` after emitting a host
+/// `fallback` record and clearing hibernate artifacts so the caller cold-boots
+/// cleanly from the retained workspace disk.
+pub(super) async fn try_restore_metal_hosted_hibernate(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalHostedVmSpec,
+    expected_generation: u64,
+    record_sink: MetalRecordSink,
+) -> Result<Option<MetalHostedVm>, PodRuntimeError> {
+    let t_restore = Instant::now();
+    let engine_root = ensure_private_dir(&spec.engine_root)?;
+    let run_directory = ensure_private_dir(&engine_root.join("run"))?;
+    let paths = PodPaths {
+        artifact_root: cfg.runtime_root.join("artifacts"),
+        artifact_lock: cfg.runtime_root.join("artifacts.lock"),
+        state_volume: engine_root.clone(),
+        image_disk: cfg.image_disk_dir.clone(),
+        run_directory,
+        cw_runtime_lock: cfg.runtime_root.join("cw-runtime.lock.json"),
+        hosted: hosted::HostedPaths {
+            binding_tls_roots: cfg.binding_tls_roots_dir.clone(),
+            ..hosted::HostedPaths::default()
+        },
+        ..PodPaths::default()
+    };
+
+    let (runner, catalog) =
+        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let runtime_digest = compute_metal_runtime_digest(&cfg.runtime_root)?;
+    let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
+    let (workspace_image, image_source, workspace_init) = match &spec.custom_image {
+        Some(custom) => (
+            custom.image_ref.clone(),
+            PodImageSource::OciPull,
+            HostedWorkspaceInit::Auto,
+        ),
+        None => (
+            cfg.workspace_image.clone(),
+            PodImageSource::ImageDisk {
+                image_disk_id: cfg.image_disk_id.clone(),
+                build_id: cfg.image_disk_build_id.clone(),
+            },
+            HostedWorkspaceInit::Systemd,
+        ),
+    };
+    let settings = PodSettings {
+        vcpus: u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(1),
+        memory_mib: spec.memory_mib.max(512),
+        state_disk_bytes: disk_bytes,
+        root_disk_bytes: crate::pod_runtime::settings::DEFAULT_ROOT_DISK_BYTES,
+        docker_disk_bytes: None,
+        workspace_image,
+        image_source,
+        platform_peers: cfg.platform_peers.clone(),
+        udp_peers: Vec::new(),
+        vm_state: VmState::Existing,
+        egress_mode: EgressMode::Broker,
+        workspace_init,
+        restore_generation: Some(expected_generation),
+        runtime_image_digest: Some(runtime_digest),
+        oci_pull_only: false,
+        workspace_block_device: None,
+        migration_generation: None,
+        migration_listen_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+        migration_peer_cert_sha256: None,
+    };
+
+    let image = match &spec.custom_image {
+        Some(custom) => {
+            let disk = admit_custom(&custom.image_disk_dir, None)?;
+            oci_pull::admit_custom_image(&settings, disk)?
+        }
+        None => admit_published_image(
+            &settings,
+            &paths,
+            &cfg.image_disk_id,
+            &cfg.image_disk_build_id,
+        )?,
+    };
+    let storage_generation = storage_generation_for_image(&image)?;
+    let vmm_sha = runner.vmm_identity().1;
+    let record = match hibernate::admit_hibernate_restore(
+        &engine_root,
+        &settings,
+        image.image_disk_id(),
+        image.build_id_hex(),
+        &storage_generation,
+        expected_generation,
+        &vmm_sha,
+    ) {
+        Ok(record) => record,
+        Err(reason) => {
+            hibernate::clear_hibernate_artifacts(&engine_root);
+            (record_sink)(&hibernate::format_fallback_line(
+                expected_generation,
+                reason,
+            ));
+            return Ok(None);
+        }
+    };
+
+    let hosted_settings = build_hosted_settings(cfg, spec)?;
+    let tokens = HostedTokens {
+        binding: spec.daemon_token.clone(),
+        credential: Some(spec.daemon_token.clone()),
+        egress: Some(spec.egress_token.clone()),
+    };
+    tokens
+        .validate()
+        .map_err(|_| PodRuntimeError::Setting("metal hosted daemon tokens"))?;
+
+    let restore_request = boot_request(
+        &settings,
+        &paths,
+        &engine_root,
+        &image,
+        catalog,
+        Some(record.to_restore_boot()),
+        false,
+    )?;
+
+    let prepared = match runner
+        .prepare_hosted(
+            restore_request,
+            settings.egress_mode.hosted(),
+            settings.workspace_init,
+        )
+        .await
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            eprintln!("metal-v2 runtime: hibernate restore prepare failed: {error}");
+            hibernate::clear_hibernate_artifacts(&engine_root);
+            (record_sink)(&hibernate::format_fallback_line(
+                expected_generation,
+                hibernate::FallbackReason::RestoreFailed,
+            ));
+            return Ok(None);
+        }
+    };
+    let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
+    let mut running = match runner
+        .start_hosted_restored(prepared, hosted_settings, tokens.clone())
+        .await
+    {
+        Ok(running) => running,
+        Err(error) => {
+            log_forwarder.abort();
+            eprintln!("metal-v2 runtime: hibernate restore start failed: {error}");
+            hibernate::clear_hibernate_artifacts(&engine_root);
+            (record_sink)(&hibernate::format_fallback_line(
+                expected_generation,
+                hibernate::FallbackReason::RestoreFailed,
+            ));
+            return Ok(None);
+        }
+    };
+
+    let hibernate_control = Arc::new(hibernate::HibernateControl::awaiting_rebind());
+    let sleep = match MetalSleepControl::attach(
+        &running,
+        tokens,
+        MetalVmBootContext {
+            runner: Some(runner),
+            engine_root: engine_root.clone(),
+            settings,
+            image,
+            runtime_root: cfg.runtime_root.clone(),
+        },
+        Arc::clone(&hibernate_control),
+        Arc::clone(&record_sink),
+    ) {
+        Ok(sleep) => sleep,
+        Err(error) => {
+            log_forwarder.abort();
+            let _ = running.stop_discarding_guest_state().await;
+            hibernate::clear_hibernate_artifacts(&engine_root);
+            (record_sink)(&hibernate::format_fallback_line(
+                expected_generation,
+                hibernate::FallbackReason::RestoreFailed,
+            ));
+            return Err(error);
+        }
+    };
+
+    if let Err(error) = running
+        .start_network_worker(&cfg.cw_binary, BOOT_TIMEOUT)
+        .await
+    {
+        sleep.suspend_listener.abort();
+        log_forwarder.abort();
+        let _ = running.stop_discarding_guest_state().await;
+        hibernate::clear_hibernate_artifacts(&engine_root);
+        eprintln!("metal-v2 runtime: restored VM network worker failed: {error}");
+        (record_sink)(&hibernate::format_fallback_line(
+            expected_generation,
+            hibernate::FallbackReason::RestoreFailed,
+        ));
+        return Ok(None);
+    }
+
+    let rebind_deadline = tokio::time::Instant::now() + REBIND_TIMEOUT;
+    let rebound = loop {
+        tokio::select! {
+            () = hibernate_control.wait_for_rebind() => break true,
+            () = tokio::time::sleep_until(rebind_deadline) => {
+                eprintln!("metal-v2 runtime: timed out waiting for restored daemon re-bind");
+                break false;
+            }
+            () = tokio::time::sleep(EXIT_POLL) => {
+                match running.try_exit() {
+                    Ok(ExitClass::StillRunning) => {}
+                    Ok(exit) => {
+                        eprintln!("metal-v2 runtime: restored VM exited before re-bind: {exit:?}");
+                        break false;
+                    }
+                    Err(error) => {
+                        eprintln!("metal-v2 runtime: restored VM exit poll failed: {error}");
+                        break false;
+                    }
+                }
+            }
+        }
+    };
+
+    if !rebound {
+        sleep.suspend_listener.abort();
+        log_forwarder.abort();
+        let _ = running.stop_discarding_guest_state().await;
+        hibernate::clear_hibernate_artifacts(&engine_root);
+        (record_sink)(&hibernate::format_fallback_line(
+            expected_generation,
+            hibernate::FallbackReason::RebindFailed,
+        ));
+        return Ok(None);
+    }
+
+    hibernate::clear_hibernate_artifacts(&engine_root);
+    (record_sink)(&hibernate::format_restored_line(expected_generation));
+    eprintln!(
+        "metal-hosted-timing: phase=hibernate-restore vm_id={} generation={} restore_total_ms={}",
+        spec.vm_id,
+        expected_generation,
+        t_restore.elapsed().as_millis(),
+    );
+
+    Ok(Some(MetalHostedVm {
+        running,
+        guest_log_task: Some(log_forwarder.into_task()),
+        sleep,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_runtime_digest_is_valid_and_sensitive_to_lock_changes() {
+        let d1 = digest_lock_bytes(b"artifacts-v1", b"cw-runtime-v1");
+        let d2 = digest_lock_bytes(b"artifacts-v1", b"cw-runtime-v1");
+        let d3 = digest_lock_bytes(b"artifacts-v2", b"cw-runtime-v1");
+        let d4 = digest_lock_bytes(b"artifacts-v1", b"cw-runtime-v2");
+        assert!(hibernate::is_valid_runtime_image_digest(&d1));
+        assert_eq!(d1, d2);
+        assert_ne!(d1, d3);
+        assert_ne!(d1, d4);
+    }
+}

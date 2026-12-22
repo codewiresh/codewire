@@ -17,7 +17,7 @@ use super::WorkerContext;
 use super::idle_stop::NO_OPEN_REQUEST;
 use crate::daemon_rpc::{DaemonActivity, environment_daemon_activity_for_worker};
 use crate::lifecycle::{PgLifecycleStore, Service};
-use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+use crate::sandbox::template::{RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD};
 
 const DAEMON_CALLS_AT_ONCE: usize = 8;
 
@@ -39,7 +39,7 @@ pub(super) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Er
                   e.suspended_at IS NOT NULL AS suspended
            FROM environments e
            JOIN sandbox_environment_backend b ON b.environment_id = e.id
-           WHERE e.idle_hibernate_seconds > 0 AND e.runtime_profile = $1
+           WHERE e.idle_hibernate_seconds > 0 AND e.runtime_profile IN ($1, $2)
              AND e.desired_state = 'started' AND e.state = 'running'
              AND COALESCE(b.sandbox_claim_name, '') NOT LIKE 'direct-%'
              AND COALESCE(e.last_activity_at, e.started_at, e.created_at)
@@ -48,6 +48,7 @@ pub(super) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Er
            ORDER BY e.id"#
     )))
     .bind(RUNTIME_PROFILE_STANDARD)
+    .bind(RUNTIME_PROFILE_METAL_V2)
     .fetch_all(pool)
     .await
 }

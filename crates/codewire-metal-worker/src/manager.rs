@@ -87,6 +87,7 @@ pub(crate) struct ManagedVm {
     launch_mode: LaunchMode,
     pub(crate) pending_migration: Option<StagedMigration>,
     pub(crate) uffd_session: Option<Arc<ActiveUffdSession>>,
+    pub(crate) restore_generation: Option<u64>,
 }
 
 pub(crate) struct LaunchingVm {
@@ -677,6 +678,7 @@ impl MetalVmManager {
             snapshot_dir,
             netns_path: Some(netns.path.clone()),
             image_ref: req.image_ref.clone(),
+            restore_generation: None,
         };
 
         let admission_req = VmAdmissionRequest::for_launch(
@@ -808,6 +810,7 @@ impl MetalVmManager {
             launch_mode: req.launch_mode,
             pending_migration: None,
             uffd_session,
+            restore_generation: None,
         };
 
         {
@@ -927,6 +930,7 @@ impl MetalVmManager {
                     snapshot_dir,
                     netns_path: Some(vm.netns.path.clone()),
                     image_ref: vm.record.image_ref.clone(),
+                    restore_generation: vm.restore_generation,
                 },
                 vm.record.organization_id.clone(),
                 vm.cgroup.clone(),

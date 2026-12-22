@@ -11,7 +11,7 @@ use crate::env_data::EnvironmentRow;
 use crate::hibernate_records::{self, HibernateRamBlobRef, HibernateRecord, HibernatedRecord};
 use crate::runtime::{Placement, RuntimeDriver};
 use crate::sandbox::direct_pool::PodRamBlobDownloadEnv;
-use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, StandardStorageLayout};
+use crate::sandbox::template::{StandardStorageLayout, supports_vm_sleep};
 use crate::worker::WorkerContext;
 use crate::worker::activity_authority::ActivityAuthority;
 use codewire_orchestration_core::ram_blob::{
@@ -188,7 +188,7 @@ pub(super) async fn arm_pre_stop_hibernate(
     pod_name_hint: &str,
     stop_reason: Option<&str>,
 ) -> ArmHibernateOutcome {
-    if env.runtime_profile != RUNTIME_PROFILE_STANDARD {
+    if !supports_vm_sleep(&env.runtime_profile) {
         return ArmHibernateOutcome::NotRequested;
     }
     let Some(reason) = hibernate_reason_for_stop(stop_reason) else {
@@ -792,7 +792,7 @@ pub(crate) fn plan_start_restore(
     current_runtime_image_digest: Option<&str>,
     now: DateTime<Utc>,
 ) -> StartRestorePlan {
-    if runtime_profile != RUNTIME_PROFILE_STANDARD {
+    if !supports_vm_sleep(runtime_profile) {
         return StartRestorePlan::ColdStart;
     }
     let Some(hibernated_at) = state.hibernated_at else {

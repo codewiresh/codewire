@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -27,8 +27,8 @@ use crate::migration::{
 use crate::overlay::OverlayRouteEntry;
 use crate::types::{
     AttestRequest, AttestResponse, CreateVmRequest, HOSTED_DAEMON_INGRESS_VSOCK_PORT,
-    HOSTED_SSH_INGRESS_VSOCK_PORT, METAL_TUNNEL_PROTOCOL, NodeCapacity, SnapshotVmRequest,
-    SnapshotVmResponse, VmRecord,
+    HOSTED_SSH_INGRESS_VSOCK_PORT, METAL_TUNNEL_PROTOCOL, NodeCapacity,
+    SetRestoreGenerationRequest, SnapshotVmRequest, SnapshotVmResponse, VmRecord,
 };
 use crate::uffd::{CHUNK_SHA256_HEADER, ChunkManifest, SNAPSHOT_ORG_HEADER, UffdPagerStats};
 use crate::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
@@ -50,6 +50,11 @@ fn build_protected_routes() -> Router<ServerState> {
         .route("/v1/vms/{vm_id}/start", post(start_vm))
         .route("/v1/vms/{vm_id}/suspend", post(suspend_vm))
         .route("/v1/vms/{vm_id}/resume", post(resume_vm))
+        .route(
+            "/v1/vms/{vm_id}/restore-generation",
+            post(set_restore_generation),
+        )
+        .route("/v1/vms/{vm_id}/runtime-logs", get(get_runtime_logs))
         .route("/v1/vms/{vm_id}/snapshot", post(snapshot_vm))
         .route("/v1/vms/{vm_id}/connect/{target}", get(connect_vm_tunnel))
         .route("/v1/vms/{vm_id}/uffd/stats", get(get_vm_uffd_stats))
@@ -211,6 +216,55 @@ async fn resume_vm(
 ) -> Result<Json<VmRecord>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     Ok(Json(state.manager.resume_vm(&vm_id).await?))
+}
+
+async fn set_restore_generation(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<SetRestoreGenerationRequest>,
+) -> Result<StatusCode, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    state
+        .manager
+        .set_restore_generation(&vm_id, req.restore_generation)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(serde::Deserialize)]
+struct RuntimeLogsQuery {
+    #[serde(default = "default_runtime_logs_since_secs")]
+    since_secs: u64,
+    #[serde(default = "default_runtime_logs_limit_bytes")]
+    limit_bytes: usize,
+}
+
+fn default_runtime_logs_since_secs() -> u64 {
+    120
+}
+
+fn default_runtime_logs_limit_bytes() -> usize {
+    8 * 1024 * 1024
+}
+
+async fn get_runtime_logs(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Query(query): Query<RuntimeLogsQuery>,
+) -> Result<Response, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    let bytes = state.manager.runtime_logs_since(
+        &vm_id,
+        Duration::from_secs(query.since_secs.min(86_400)),
+        query.limit_bytes.min(8 * 1024 * 1024),
+    )?;
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    Ok((StatusCode::OK, resp_headers, bytes).into_response())
 }
 
 async fn snapshot_vm(
@@ -503,7 +557,19 @@ async fn connect_vm_tunnel(
         }
     };
     let vsock_target = state.manager.vm_vsock_target(&vm_id)?;
-    let mut vsock_stream = open_hybrid_vsock(&vsock_target, vsock_port).await?;
+    state.manager.wake_vm_if_paused(&vm_id).await?;
+    let mut vsock_stream = match open_hybrid_vsock(&vsock_target, vsock_port).await {
+        Ok(stream) => stream,
+        Err(first_err) => {
+            if state.manager.wake_vm_force(&vm_id).await.is_ok() {
+                open_hybrid_vsock(&vsock_target, vsock_port)
+                    .await
+                    .map_err(|_| first_err)?
+            } else {
+                return Err(first_err);
+            }
+        }
+    };
 
     let on_upgrade = hyper::upgrade::on(req);
     tokio::spawn(async move {

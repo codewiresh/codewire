@@ -27,6 +27,14 @@ pub const RUNTIME_PROFILE_GVISOR: &str = "gvisor";
 /// Organization opt-in bare-metal Talos worker runtime profile (`cw-metal-worker`
 /// + `MetalDriver`, #8109). Never enabled by default.
 pub const RUNTIME_PROFILE_METAL_V2: &str = "metal-v2";
+
+/// Whether `runtime_profile` supports VM suspend/resume and hibernate/restore.
+pub fn supports_vm_sleep(runtime_profile: &str) -> bool {
+    matches!(
+        runtime_profile,
+        RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2
+    )
+}
 /// Comma-separated list of organization IDs permitted to use `metal-v2` (#8109).
 /// Empty by default (disabled for all organizations unless explicitly opted in).
 pub const METAL_V2_ALLOWED_ORG_IDS_ENV: &str = "METAL_V2_ALLOWED_ORG_IDS";
