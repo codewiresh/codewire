@@ -2791,15 +2791,26 @@ request limit, which is below Anthropic's own. The loopback routes carry no
 WebSockets.
 
 WebSockets cross only the TLS front door (#3999, #8472), on both local and
-hosted/platform-delegated front-door sessions, and only for Codex's model call
-(`GET chatgpt.com/backend-api/codex/responses`) and OpenAI's WebSocket
-endpoints (`GET api.openai.com/v1/responses` and `GET api.openai.com/v1/realtime`);
-any other upgrade is refused before a lease. The swap rule and the route's
-response policy cover the handshake: the placeholder is swapped for the sign-in
-or API key (refusing the `codewire-managed` stand-in on `api.openai.com`), a
-401 on a Codex sign-in is refreshed and retried once under the same rule as a
-request's (#4974), and the `101`'s headers pass the response policy without
-`set-cookie`. A `101` that echoes the injected credential fails the upgrade. After the `101` the socket's bytes are neither read nor redacted, so a
+hosted/platform-delegated front-door sessions, and only on allowlisted
+intercepted provider endpoints and host-bound credentials/secrets:
+- Codex (`chatgpt.com`): `GET /backend-api/codex/responses`
+- OpenAI API (`api.openai.com`): `GET /v1/responses`, `GET /v1/realtime`
+- Anthropic (`api.anthropic.com`): `GET /v1/...` (never `platform.claude.com`)
+- Gemini (`generativelanguage.googleapis.com`): `GET /ws/...`
+- Antigravity (`daily-cloudcode-pa.sandbox.googleapis.com`, `cloudcode-pa.googleapis.com`): `GET /v1internal:...` (never token/userinfo hosts)
+- Amp (`ampcode.com`): `GET /api/...`
+- Kimi (`api.moonshot.ai`, `api.kimi.com`, `api.moonshot.cn`): `GET /v1/...`, `GET /coding/v1/...`
+- Z.ai (`api.z.ai`, `open.bigmodel.cn`): `GET /api/...`
+- Host-bound credentials and host-bound secrets (non-registry canonical hosts): `GET` on any safe path, dialled only at the admitted `destination_ip`
+
+Any other upgrade (including token endpoints, GitHub, and OCI registries) is
+refused before a lease. The swap rule and the route's response policy cover
+the handshake: the placeholder is swapped for the leased credential (refusing
+the `codewire-managed` stand-in on `api.openai.com` and cross-host bound
+credential replays), a 401 on a Codex, Claude, or Antigravity sign-in is
+refreshed and retried once under the same rule as a request's (#4974), and
+the `101`'s headers pass the response policy without `set-cookie`. A `101`
+that echoes the injected credential fails the upgrade. After the `101` the socket's bytes are neither read nor redacted, so a
 credential the agent puts inside a frame reaches the provider as it is. While
 a swapped socket is open the broker leases its credential again every 30
 seconds; a refusal, a lease that does not answer within 5 seconds, another

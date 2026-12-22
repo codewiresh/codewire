@@ -628,7 +628,15 @@ impl Backend for CredentialRouteBackend {
             .routed(host, request)
             .map_err(|refusal| id.name_in(boxed(self.noted(host, refused(refusal, host)))))?;
         request.extensions_mut().insert(id);
-        match self.bridge.upgrade_intercepted(host, request).await {
+        let destination = request
+            .extensions()
+            .get::<InterceptedDestination>()
+            .map(|destination| destination.0);
+        match self
+            .bridge
+            .upgrade_intercepted_to(host, destination, request)
+            .await
+        {
             UpgradeAnswer::Switched { response, socket } => {
                 Ok((id.name_in(response), Box::new(socket)))
             }

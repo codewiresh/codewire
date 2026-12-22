@@ -360,6 +360,64 @@ async fn losing_the_epoch_resets_its_sockets() {
 }
 
 #[tokio::test]
+async fn by_host_provider_and_bound_secret_upgrades_classify_and_carry_destination_ip() {
+    let mut host = Host::websockets().await;
+    let gemini_request = Request::get(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+    )
+    .header(CONNECTION, "Upgrade")
+    .header(UPGRADE, "websocket")
+    .header("sec-websocket-key", "test-nonce")
+    .header("sec-websocket-version", "13")
+    .body(())
+    .unwrap();
+    let bridge = host.bridge.clone();
+    let gemini_task = tokio::spawn(async move {
+        bridge
+            .upgrade_intercepted("generativelanguage.googleapis.com", gemini_request)
+            .await
+    });
+    let GuestPayload::Upgrade(gemini_frame) = host.next().await else {
+        panic!("expected Upgrade frame for gemini");
+    };
+    assert_eq!(gemini_frame.capability_slot, "gemini");
+    assert_eq!(gemini_frame.route, "gemini-api");
+    assert_eq!(
+        gemini_frame.intercepted_host,
+        "generativelanguage.googleapis.com"
+    );
+    assert_eq!(gemini_frame.destination_ip, "");
+    gemini_task.abort();
+
+    let mut bound_request = Request::get("/realtime")
+        .header(CONNECTION, "Upgrade")
+        .header(UPGRADE, "websocket")
+        .header("sec-websocket-key", "test-nonce")
+        .header("sec-websocket-version", "13")
+        .body(())
+        .unwrap();
+    bound_request
+        .extensions_mut()
+        .insert(crate::BoundSecretRoute);
+    let destination: std::net::IpAddr = "1.1.1.1".parse().unwrap();
+    let bridge = host.bridge.clone();
+    let bound_task = tokio::spawn(async move {
+        bridge
+            .upgrade_intercepted_to("api.vendor.test", Some(destination), bound_request)
+            .await
+    });
+    let GuestPayload::Upgrade(bound_frame) = host.next().await else {
+        panic!("expected Upgrade frame for bound secret");
+    };
+    assert_eq!(bound_frame.capability_slot, crate::BOUND_SECRET_SLOT);
+    assert_eq!(bound_frame.route, crate::BOUND_SECRET_ROUTE);
+    assert_eq!(bound_frame.intercepted_host, "api.vendor.test");
+    assert_eq!(bound_frame.destination_ip, "1.1.1.1");
+    bound_task.abort();
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn a_stream_frame_for_a_socket_never_opened_ends_the_epoch() {
     let mut host = Host::websockets().await;
     host.data(&Uuid::new_v4().to_string(), b"stray").await;

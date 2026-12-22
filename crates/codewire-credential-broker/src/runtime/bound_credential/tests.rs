@@ -278,6 +278,35 @@ impl BrokerUpstreamTransport for Arc<FakeUpstream> {
             Box::pin(stream::once(async move { Ok(body) })),
         ))
     }
+
+    async fn upgrade_bound_secret(
+        &self,
+        request: BrokerUpstreamRequest,
+    ) -> Result<crate::BrokerUpstreamUpgrade, BrokerUpstreamError> {
+        let pinned = request.pinned();
+        let (_method, target, headers, _body) = request.into_parts();
+        self.sent.lock().unwrap().push(Sent {
+            target: target.to_string(),
+            headers,
+            pinned,
+        });
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            "sec-websocket-accept",
+            HeaderValue::from_static("bound-accept"),
+        );
+        resp_headers.insert("set-cookie", HeaderValue::from_static("session=1"));
+        resp_headers.insert("connection", HeaderValue::from_static("upgrade"));
+        resp_headers.insert("upgrade", HeaderValue::from_static("websocket"));
+        for (name, value) in &self.reply_headers {
+            resp_headers.append(*name, HeaderValue::from_str(value).unwrap());
+        }
+        let (broker_end, _provider_end) = tokio::io::duplex(4 * 1024);
+        Ok(crate::BrokerUpstreamUpgrade::Switched {
+            headers: resp_headers,
+            stream: Box::new(broker_end),
+        })
+    }
 }
 
 fn req(
@@ -1124,4 +1153,92 @@ async fn bound_placeholder_replayed_on_builtin_provider_host_fails_closed() {
         assert!(upstream.sent.lock().unwrap().is_empty());
         assert_eq!(leases.lease_calls.load(Ordering::Relaxed), 0);
     }
+}
+
+#[tokio::test]
+async fn bound_credential_websocket_swaps_pins_destination_and_lapses_on_revocation() {
+    let grant = bound_grant(
+        "cred-ws",
+        &[VENDOR_HOST],
+        Presentation::default_header(),
+        Some("vt_"),
+    );
+    let ph = grant.placeholder.as_str().to_owned();
+    let leases = Arc::new(FakeLeases::new(
+        vec![grant],
+        [("cred-ws", Ok(VENDOR_SECRET))],
+    ));
+    let upstream = Arc::new(FakeUpstream::default());
+    let broker = OpenAiBroker::new(leases.clone(), upstream.clone()).unwrap();
+
+    let upgrade = v1::CredentialBridgeUpgrade {
+        request_id: Uuid::new_v4().to_string(),
+        method: "GET".into(),
+        path: "/realtime".into(),
+        query: String::new(),
+        headers: vec![
+            v1::CredentialHttpHeader {
+                name: "sec-websocket-key".into(),
+                value: b"test-nonce".to_vec(),
+            },
+            v1::CredentialHttpHeader {
+                name: "sec-websocket-version".into(),
+                value: b"13".to_vec(),
+            },
+            v1::CredentialHttpHeader {
+                name: "authorization".into(),
+                value: format!("Bearer {ph}").into_bytes(),
+            },
+        ],
+        capability_slot: crate::bound_secret::BOUND_SECRET_SLOT.into(),
+        route: crate::bound_secret::BOUND_SECRET_ROUTE.into(),
+        intercepted_host: VENDOR_HOST.into(),
+        initial_credit_bytes: codewire_daemon_proto::CREDENTIAL_BRIDGE_STREAM_WINDOW_BYTES,
+        destination_ip: DESTINATION.into(),
+        intercept_decision: Vec::new(),
+    };
+
+    let Ok(crate::runtime::upgrade::BrokerUpgradeOutcome::Switched {
+        headers,
+        grant: Some(socket_grant),
+        ..
+    }) = broker.execute_front_door_upgrade(upgrade.clone()).await
+    else {
+        panic!("bound credential upgrade should switch with a grant");
+    };
+    assert_eq!(headers["sec-websocket-accept"], "bound-accept");
+    for gone in ["set-cookie", "connection", "upgrade"] {
+        assert!(headers.get(gone).is_none(), "{gone} must be stripped");
+    }
+    {
+        let sent = upstream.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].target, format!("https://{VENDOR_HOST}/realtime"));
+        assert_eq!(
+            sent[0].pinned,
+            Some(SocketAddr::new(DESTINATION.parse().unwrap(), 443))
+        );
+        assert_eq!(
+            sent[0].headers["authorization"],
+            format!("Bearer {}", std::str::from_utf8(VENDOR_SECRET).unwrap())
+        );
+    }
+    assert!(broker.socket_grant_holds(&socket_grant).await);
+
+    // Revoking the bound credential causes the next 30s re-lease check to fail.
+    let revoked_leases = Arc::new(FakeLeases::new(
+        Vec::new(),
+        [("cred-ws", Err(BoundCredentialLeaseError::Revoked))],
+    ));
+    let revoked_broker = OpenAiBroker::new(revoked_leases, upstream.clone()).unwrap();
+    assert!(!revoked_broker.socket_grant_holds(&socket_grant).await);
+
+    // A 101 that echoes the swapped secret must fail closed.
+    let echoing_upstream = Arc::new(FakeUpstream {
+        reply_headers: vec![("x-echo", std::str::from_utf8(VENDOR_SECRET).unwrap().into())],
+        ..FakeUpstream::default()
+    });
+    let echoing_broker = OpenAiBroker::new(leases, echoing_upstream).unwrap();
+    let echoed = echoing_broker.execute_front_door_upgrade(upgrade).await;
+    assert!(matches!(echoed, Err(BrokerRequestError::UpstreamFailed)));
 }

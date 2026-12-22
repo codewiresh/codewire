@@ -299,6 +299,13 @@ impl<U: BrokerUpstreamTransport> BrokerUpstreamTransport for RecordingUses<U> {
     ) -> Result<BrokerUpstreamResponse, BrokerUpstreamError> {
         self.0.send_bound_secret(request).await
     }
+
+    async fn upgrade_bound_secret(
+        &self,
+        request: BrokerUpstreamRequest,
+    ) -> Result<BrokerUpstreamUpgrade, BrokerUpstreamError> {
+        self.0.upgrade_bound_secret(request).await
+    }
 }
 
 #[cfg(test)]

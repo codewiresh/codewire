@@ -1456,11 +1456,14 @@ session through a relay".
   - **after an idle spell** of more than two minutes, when the platform has
     ended the joined stream, the next request is served, not failed: the
     relay joins again while it waits;
-  - **a WebSocket upgrade** to an allowed intercepted host endpoint
+  - **a WebSocket upgrade** to an allowlisted intercepted provider endpoint
     (`chatgpt.com/backend-api/codex/responses`, `api.openai.com/v1/responses`,
-    `api.openai.com/v1/realtime`) is carried through the platform's front-door
-    entry with credential swap and 30 s grant re-lease; any other path is
-    refused before a lease;
+    `api.openai.com/v1/realtime`, `api.anthropic.com/v1/...`,
+    `generativelanguage.googleapis.com/ws/...`, Antigravity `/v1internal:...`,
+    Amp `/api/...`, Kimi `/v1/...` or `/coding/v1/...`, Z.ai `/api/...`) or a
+    host-bound credential/secret is carried through the front-door entry with
+    credential swap and 30 s grant re-lease; any other path or token endpoint
+    is refused before a lease;
   - **with the front door gone,** a request to an intercepted host is
     refused by the egress broker and counted, and nothing is dialled
     directly;

@@ -212,7 +212,7 @@ where
         response
     }
 
-    fn audit_bound_cred(
+    pub(super) fn audit_bound_cred(
         &self,
         credential_id: &str,
         host: &str,
@@ -227,7 +227,7 @@ where
         });
     }
 
-    fn handle_bound_cred_lease_error(
+    pub(super) fn handle_bound_cred_lease_error(
         &self,
         error: BoundCredentialLeaseError,
         credential_id: &str,
@@ -321,7 +321,7 @@ pub(super) fn request_carries_bound_credential_placeholder(
 
 /// Checks that the subset of `grants` naming `host` obeys the `#5043`
 /// same-host conflict rule via [`BoundHostTable`].
-fn host_grants_are_unambiguous(grants: &[EpochBoundCredential], host: &str) -> bool {
+pub(super) fn host_grants_are_unambiguous(grants: &[EpochBoundCredential], host: &str) -> bool {
     let mut table = BoundHostTable::new();
     for grant in grants.iter().filter(|grant| grant.binding.names(host)) {
         if table.insert_bound_credential(&grant.binding).is_err() {
@@ -344,7 +344,7 @@ fn git_basic_challenge_response() -> BrokerHttpResponse {
     BrokerHttpResponse::new(StatusCode::UNAUTHORIZED, headers, Box::pin(stream::empty()))
 }
 
-fn refusal_response(refusal: &BoundCredentialRefusal) -> BrokerHttpResponse {
+pub(super) fn refusal_response(refusal: &BoundCredentialRefusal) -> BrokerHttpResponse {
     let mut headers = HeaderMap::new();
     for (name, value) in refusal.headers() {
         headers.insert(

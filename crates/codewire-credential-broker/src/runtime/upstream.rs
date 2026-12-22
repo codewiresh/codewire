@@ -74,6 +74,17 @@ pub trait BrokerUpstreamTransport: Send + Sync {
         drop(request);
         Err(BrokerUpstreamError::DestinationDenied)
     }
+
+    /// Send a front-door WebSocket opening request to a host-bound credential
+    /// or secret's host, its value already swapped in and dialled only at its
+    /// pinned address.
+    async fn upgrade_bound_secret(
+        &self,
+        request: BrokerUpstreamRequest,
+    ) -> Result<BrokerUpstreamUpgrade, BrokerUpstreamError> {
+        drop(request);
+        Err(BrokerUpstreamError::DestinationDenied)
+    }
 }
 
 /// A runtime with application sources only has no provider DNS/socket setup.
@@ -120,6 +131,16 @@ impl<T: BrokerUpstreamTransport> BrokerUpstreamTransport for Option<T> {
     ) -> Result<BrokerUpstreamResponse, BrokerUpstreamError> {
         match self {
             Some(transport) => transport.send_bound_secret(request).await,
+            None => Err(BrokerUpstreamError::DestinationDenied),
+        }
+    }
+
+    async fn upgrade_bound_secret(
+        &self,
+        request: BrokerUpstreamRequest,
+    ) -> Result<BrokerUpstreamUpgrade, BrokerUpstreamError> {
+        match self {
+            Some(transport) => transport.upgrade_bound_secret(request).await,
             None => Err(BrokerUpstreamError::DestinationDenied),
         }
     }

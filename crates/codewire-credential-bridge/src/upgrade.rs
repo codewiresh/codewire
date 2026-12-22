@@ -37,7 +37,7 @@ use super::upgraded_stream::{
 use super::{
     BridgeBodyStream, BridgeFailure, BridgeState, CredentialBridge, FIRST_RESPONSE_TIMEOUT,
     GuestOutput, HOST_SEND_TIMEOUT, PendingCancellation, PendingResponse, RESPONSE_BODY_BUFFER,
-    ResponsePhase, ResponseStart, classify_http_request, guest_message, headers_from_proto,
+    ResponsePhase, ResponseStart, classify_intercepted, guest_message, headers_from_proto,
     headers_to_proto, invalid_host_frame, refusal_response, require_live_epoch, take_registered,
     v1,
 };
@@ -179,10 +179,22 @@ impl CredentialBridge {
     /// intercepted for `host`. This bridge refuses it itself when the
     /// epoch's host does not carry WebSockets or a limit is reached.
     pub async fn upgrade_intercepted(&self, host: &str, request: Request<()>) -> UpgradeAnswer {
+        self.upgrade_intercepted_to(host, None, request).await
+    }
+
+    /// [`Self::upgrade_intercepted`], naming `destination`, the address the
+    /// egress broker admitted for the dial, used for host-bound credentials
+    /// and secrets.
+    pub async fn upgrade_intercepted_to(
+        &self,
+        host: &str,
+        destination: Option<std::net::IpAddr>,
+        request: Request<()>,
+    ) -> UpgradeAnswer {
         let refused = |refusal, provider| {
             UpgradeAnswer::Refused(refusal_response(refusal, provider, Some(host)))
         };
-        let frame = match upgrade_frame(host, &request) {
+        let frame = match upgrade_frame(host, destination, &request) {
             Ok(frame) => frame,
             Err(refusal) => return refused(refusal, None),
         };
@@ -419,11 +431,12 @@ fn admit_handshake(state: &BridgeState) -> Result<(u64, GuestOutput), Refusal> {
     Ok((active.epoch, active.output.clone()))
 }
 
-/// The handshake frame for `request`: classified exactly as a request is,
-/// with the upgrade's own headers aside, which the classifier refuses on
-/// every other request, and without framing or `Host`.
+/// The handshake frame for `request`: classified exactly as an intercepted
+/// request is, with the upgrade's own headers aside, which the classifier
+/// refuses on every other request, and without framing or `Host`.
 fn upgrade_frame(
     host: &str,
+    destination: Option<std::net::IpAddr>,
     request: &Request<()>,
 ) -> Result<v1::CredentialBridgeUpgrade, Refusal> {
     let headers = request.headers();
@@ -444,7 +457,14 @@ fn upgrade_frame(
     for name in websocket_headers {
         plain.remove(name);
     }
-    let classified = classify_http_request(request.method(), request.uri(), &plain)?;
+    let mut plain_request = Request::new(());
+    *plain_request.method_mut() = request.method().clone();
+    *plain_request.uri_mut() = request.uri().clone();
+    *plain_request.headers_mut() = plain;
+    if let Some(bound) = request.extensions().get::<crate::BoundSecretRoute>() {
+        plain_request.extensions_mut().insert(*bound);
+    }
+    let classified = classify_intercepted(host, &plain_request)?;
     let mut sent = headers.clone();
     sent.remove(HOST);
     Ok(v1::CredentialBridgeUpgrade {
@@ -458,6 +478,9 @@ fn upgrade_frame(
         route: classified.route.to_owned(),
         intercepted_host: host.to_owned(),
         initial_credit_bytes: CREDENTIAL_BRIDGE_STREAM_WINDOW_BYTES,
+        destination_ip: destination
+            .map(|address| address.to_string())
+            .unwrap_or_default(),
         intercept_decision: Vec::new(),
     })
 }

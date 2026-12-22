@@ -45,7 +45,7 @@ pub(in crate::runtime) struct Carried<'a> {
 /// header name, query and body: in a header's value, or in what an
 /// `Authorization: Basic` value decodes to; in the query string as sent or
 /// percent-decoded; and in the first [`SCANNED_BODY_BYTES`] of the body.
-pub(super) fn find(carried: &Carried<'_>, grants: &[EpochBoundSecret]) -> Vec<Found> {
+pub(in crate::runtime) fn find(carried: &Carried<'_>, grants: &[EpochBoundSecret]) -> Vec<Found> {
     let needles: Vec<&[u8]> = grants
         .iter()
         .map(|grant| grant.placeholder.as_str().as_bytes())
@@ -175,7 +175,7 @@ fn header_matches(bound: &[HeaderName], name: &HeaderName) -> bool {
 
 /// Whether `carried`, whose only placeholder is `grant`'s at `found`, holds
 /// it exactly as `binding` presents it.
-pub(super) fn decide(
+pub(in crate::runtime) fn decide(
     carried: &Carried<'_>,
     found: &[Found],
     grant: &EpochBoundSecret,

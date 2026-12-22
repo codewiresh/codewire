@@ -42,11 +42,11 @@ use crate::antigravity::{
 use crate::antigravity_oauth::AntigravityOAuthCredential;
 use crate::network::RouteHost;
 
-struct AntigravityRetry {
+pub(super) struct AntigravityRetry {
     host: &'static str,
     request: ValidatedAntigravityRequest,
     rejected: RefreshCredentialGeneration,
-    rejected_refreshed_at_unix: u64,
+    pub(super) rejected_refreshed_at_unix: u64,
     admitted_grant: DerivedGrant,
     purpose: OAuthPurpose,
 }
@@ -294,7 +294,7 @@ where
         ))
     }
 
-    async fn prepare_antigravity(
+    pub(super) async fn prepare_antigravity(
         &self,
         host: &'static str,
         request_id: Uuid,
@@ -337,7 +337,7 @@ where
         ))
     }
 
-    async fn prepare_antigravity_retry(
+    pub(super) async fn prepare_antigravity_retry(
         &self,
         request_id: Uuid,
         retry: AntigravityRetry,

@@ -342,6 +342,7 @@ fn front_door_guest_payloads() -> Vec<codewire::bridge::v1::credential_bridge_gu
             route: "openai-api".to_owned(),
             intercepted_host: "chatgpt.com".to_owned(),
             initial_credit_bytes: 65_536,
+            destination_ip: String::new(),
             intercept_decision: Vec::new(),
         }),
         Payload::StreamData(bridge_v1::CredentialBridgeStreamData {

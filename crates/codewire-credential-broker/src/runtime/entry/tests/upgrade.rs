@@ -33,6 +33,7 @@ fn handshake(path: &str, credential: Option<String>) -> v1::CredentialBridgeUpgr
         route: request.route,
         intercepted_host: request.intercepted_host,
         initial_credit_bytes: codewire_daemon_proto::CREDENTIAL_BRIDGE_STREAM_WINDOW_BYTES,
+        destination_ip: String::new(),
         intercept_decision: Vec::new(),
     }
 }
@@ -384,6 +385,7 @@ fn openai_api_handshake(path: &str, credential: Option<String>) -> v1::Credentia
         route: "openai-api".into(),
         intercepted_host: "api.openai.com".into(),
         initial_credit_bytes: codewire_daemon_proto::CREDENTIAL_BRIDGE_STREAM_WINDOW_BYTES,
+        destination_ip: String::new(),
         intercept_decision: Vec::new(),
     }
 }
@@ -502,4 +504,240 @@ async fn an_openai_api_websocket_crosses_the_front_door_session_end_to_end() {
     .unwrap()
     .unwrap();
     assert_eq!(&got, b"pong");
+}
+
+fn provider_handshake(
+    slot: &str,
+    route: &str,
+    host: &str,
+    path: &str,
+    query: &str,
+    cred_header: Option<(&str, String)>,
+) -> v1::CredentialBridgeUpgrade {
+    let mut headers = vec![
+        v1::CredentialHttpHeader {
+            name: "sec-websocket-key".into(),
+            value: b"test-nonce".to_vec(),
+        },
+        v1::CredentialHttpHeader {
+            name: "sec-websocket-version".into(),
+            value: b"13".to_vec(),
+        },
+    ];
+    if let Some((name, value)) = cred_header {
+        headers.push(v1::CredentialHttpHeader {
+            name: name.into(),
+            value: value.into_bytes(),
+        });
+    }
+    v1::CredentialBridgeUpgrade {
+        request_id: Uuid::new_v4().to_string(),
+        method: "GET".into(),
+        path: path.into(),
+        query: query.into(),
+        headers,
+        capability_slot: slot.into(),
+        route: route.into(),
+        intercepted_host: host.into(),
+        initial_credit_bytes: codewire_daemon_proto::CREDENTIAL_BRIDGE_STREAM_WINDOW_BYTES,
+        destination_ip: String::new(),
+        intercept_decision: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn anthropic_gemini_amp_kimi_and_zai_upgrades_swap_clean_101_and_renew_grant() {
+    let cases = [
+        (
+            "anthropic",
+            "anthropic-api",
+            "api.anthropic.com",
+            "/v1/messages",
+            "x-api-key",
+            OURS.to_owned(),
+            "https://api.anthropic.com/v1/messages",
+            "x-api-key",
+        ),
+        (
+            "gemini",
+            "gemini-api",
+            "generativelanguage.googleapis.com",
+            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+            "x-goog-api-key",
+            OURS.to_owned(),
+            "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+            "x-goog-api-key",
+        ),
+        (
+            "amp",
+            "amp-api",
+            "ampcode.com",
+            "/api/provider/stream",
+            "authorization",
+            format!("Bearer {OURS}"),
+            "https://ampcode.com/api/provider/stream",
+            "authorization",
+        ),
+        (
+            "kimi",
+            "kimi-api",
+            "api.moonshot.ai",
+            "/v1/responses",
+            "authorization",
+            format!("Bearer {OURS}"),
+            "https://api.moonshot.ai/v1/responses",
+            "authorization",
+        ),
+        (
+            "kimi",
+            "kimi-api",
+            "api.kimi.com",
+            "/coding/v1/messages",
+            "authorization",
+            format!("Bearer {OURS}"),
+            "https://api.kimi.com/coding/v1/messages",
+            "authorization",
+        ),
+        (
+            "zai",
+            "zai-api",
+            "api.z.ai",
+            "/api/paas/v4/realtime",
+            "authorization",
+            format!("Bearer {OURS}"),
+            "https://api.z.ai/api/paas/v4/realtime",
+            "authorization",
+        ),
+    ];
+
+    for (slot, route, host, path, req_header, req_val, expected_url, out_header) in cases {
+        let recorded = openai_api_key();
+        let broker = recorded.broker();
+        let outcome = broker
+            .execute_front_door_upgrade(provider_handshake(
+                slot,
+                route,
+                host,
+                path,
+                "",
+                Some((req_header, req_val.clone())),
+            ))
+            .await;
+        let Ok(BrokerUpgradeOutcome::Switched {
+            headers,
+            grant: Some(grant),
+            ..
+        }) = outcome
+        else {
+            panic!(
+                "{slot} ({host}{path}) upgrade should switch with a grant, got {:?}",
+                outcome.err()
+            );
+        };
+        assert_eq!(headers["sec-websocket-accept"], "test-accept");
+        for gone in ["set-cookie", "connection", "upgrade"] {
+            assert!(headers.get(gone).is_none(), "{slot}: {gone} leaked");
+        }
+        let outbound = recorded.outbound();
+        let sent = &outbound[0];
+        assert_eq!(sent.1, expected_url);
+        assert!(
+            !header(sent, out_header).is_empty(),
+            "{slot}: missing injected {out_header}"
+        );
+        assert!(
+            sent.2.iter().all(|(_, value)| !contains(value, OURS)),
+            "{slot}: placeholder leaked"
+        );
+        assert!(broker.socket_grant_holds(&grant).await);
+
+        // Echoing the injected credential in the 101 must fail closed.
+        let echoing = Recorded {
+            echo_credential: true,
+            ..openai_api_key()
+        };
+        let echoed = echoing
+            .broker()
+            .execute_front_door_upgrade(provider_handshake(
+                slot,
+                route,
+                host,
+                path,
+                "",
+                Some((req_header, req_val)),
+            ))
+            .await;
+        assert!(
+            matches!(echoed, Err(BrokerRequestError::UpstreamFailed)),
+            "{slot}: 101 echo must fail closed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gemini_query_conflict_and_token_endpoints_are_refused_on_upgrade() {
+    let recorded = openai_api_key();
+    let broker = recorded.broker();
+
+    let conflict = broker
+        .execute_front_door_upgrade(provider_handshake(
+            "gemini",
+            "gemini-api",
+            "generativelanguage.googleapis.com",
+            "/ws/live",
+            "key=other-key",
+            Some(("x-goog-api-key", OURS.to_owned())),
+        ))
+        .await;
+    let Ok(BrokerUpgradeOutcome::Response(response)) = conflict else {
+        panic!("gemini query conflict should return 400 response");
+    };
+    assert_eq!(response.into_parts().0, StatusCode::BAD_REQUEST);
+
+    for (slot, route, host, path) in [
+        (
+            "anthropic",
+            "claude-oauth-token",
+            "platform.claude.com",
+            "/v1/oauth/token",
+        ),
+        (
+            "gemini",
+            "gemini-api",
+            "generativelanguage.googleapis.com",
+            "/v1beta/models",
+        ),
+        (
+            "antigravity",
+            "antigravity-oauth-token",
+            "oauth2.googleapis.com",
+            "/token",
+        ),
+        (
+            "antigravity",
+            "antigravity-api",
+            "www.googleapis.com",
+            "/oauth2/v2/userinfo",
+        ),
+        ("amp", "amp-api", "ampcode.com", "/auth/token"),
+        ("kimi", "kimi-api", "api.moonshot.ai", "/oauth/token"),
+        ("zai", "zai-api", "api.z.ai", "/oauth/token"),
+    ] {
+        let refused = broker
+            .execute_front_door_upgrade(provider_handshake(
+                slot,
+                route,
+                host,
+                path,
+                "",
+                Some(("authorization", format!("Bearer {OURS}"))),
+            ))
+            .await;
+        assert!(
+            matches!(refused, Err(BrokerRequestError::InvalidRequest)),
+            "expected ({slot}, {host}{path}) to be refused"
+        );
+    }
+    assert_eq!(recorded.leases(), 0);
+    assert!(recorded.outbound().is_empty());
 }

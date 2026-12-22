@@ -336,7 +336,7 @@ class CredentialBridgeRequestCredit(_message.Message):
     def __init__(self, request_id: _Optional[str] = ..., frames: _Optional[int] = ...) -> None: ...
 
 class CredentialBridgeUpgrade(_message.Message):
-    __slots__ = ("request_id", "method", "path", "query", "headers", "capability_slot", "route", "intercepted_host", "initial_credit_bytes", "intercept_decision")
+    __slots__ = ("request_id", "method", "path", "query", "headers", "capability_slot", "route", "intercepted_host", "initial_credit_bytes", "destination_ip", "intercept_decision")
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
     METHOD_FIELD_NUMBER: _ClassVar[int]
     PATH_FIELD_NUMBER: _ClassVar[int]
@@ -346,6 +346,7 @@ class CredentialBridgeUpgrade(_message.Message):
     ROUTE_FIELD_NUMBER: _ClassVar[int]
     INTERCEPTED_HOST_FIELD_NUMBER: _ClassVar[int]
     INITIAL_CREDIT_BYTES_FIELD_NUMBER: _ClassVar[int]
+    DESTINATION_IP_FIELD_NUMBER: _ClassVar[int]
     INTERCEPT_DECISION_FIELD_NUMBER: _ClassVar[int]
     request_id: str
     method: str
@@ -356,8 +357,9 @@ class CredentialBridgeUpgrade(_message.Message):
     route: str
     intercepted_host: str
     initial_credit_bytes: int
+    destination_ip: str
     intercept_decision: bytes
-    def __init__(self, request_id: _Optional[str] = ..., method: _Optional[str] = ..., path: _Optional[str] = ..., query: _Optional[str] = ..., headers: _Optional[_Iterable[_Union[CredentialHttpHeader, _Mapping]]] = ..., capability_slot: _Optional[str] = ..., route: _Optional[str] = ..., intercepted_host: _Optional[str] = ..., initial_credit_bytes: _Optional[int] = ..., intercept_decision: _Optional[bytes] = ...) -> None: ...
+    def __init__(self, request_id: _Optional[str] = ..., method: _Optional[str] = ..., path: _Optional[str] = ..., query: _Optional[str] = ..., headers: _Optional[_Iterable[_Union[CredentialHttpHeader, _Mapping]]] = ..., capability_slot: _Optional[str] = ..., route: _Optional[str] = ..., intercepted_host: _Optional[str] = ..., initial_credit_bytes: _Optional[int] = ..., destination_ip: _Optional[str] = ..., intercept_decision: _Optional[bytes] = ...) -> None: ...
 
 class CredentialBridgeCancel(_message.Message):
     __slots__ = ("request_id",)

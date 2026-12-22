@@ -333,6 +333,9 @@ message CredentialBridgeUpgrade {
   string route = 7;
   string intercepted_host = 8;
   uint32 initial_credit_bytes = 9;
+  // As CredentialBridgeRequest.destination_ip: the address the egress broker
+  // admitted for the dial, used for host-bound credentials and secrets.
+  string destination_ip = 10;
   // As CredentialBridgeRequest.intercept_decision, for the stream this
   // upgrade arrived on. Nothing sets it yet.
   bytes intercept_decision = 11;

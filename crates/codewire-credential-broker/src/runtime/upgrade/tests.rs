@@ -80,13 +80,118 @@ fn the_injected_credential_is_found_wherever_a_reply_echoes_it() {
 }
 
 #[test]
-fn only_allowed_codex_and_openai_endpoints_may_upgrade() {
-    assert_eq!(
-        UPGRADABLE,
-        [
-            ("codex", "chatgpt.com", "/backend-api/codex/responses"),
-            ("openai", "api.openai.com", "/responses"),
-            ("openai", "api.openai.com", "/realtime"),
-        ]
-    );
+fn only_allowlisted_provider_endpoints_may_upgrade() {
+    let allowed = [
+        (
+            "codex",
+            RouteHost::ChatGpt,
+            "openai-api",
+            "/backend-api/codex/responses",
+        ),
+        ("openai", RouteHost::OpenAiApi, "openai-api", "/responses"),
+        ("openai", RouteHost::OpenAiApi, "openai-api", "/realtime"),
+        (
+            "anthropic",
+            RouteHost::AnthropicApi,
+            "anthropic-api",
+            "/v1/messages",
+        ),
+        (
+            "gemini",
+            RouteHost::GeminiApi,
+            "gemini-api",
+            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        ),
+        (
+            "antigravity",
+            RouteHost::AntigravityDaily,
+            "antigravity-api",
+            "/v1internal:streamGenerateContent",
+        ),
+        (
+            "antigravity",
+            RouteHost::AntigravityProd,
+            "antigravity-api",
+            "/v1internal:streamGenerateContent",
+        ),
+        ("amp", RouteHost::AmpApi, "amp-api", "/api/provider/stream"),
+        ("kimi", RouteHost::KimiApi, "kimi-api", "/v1/responses"),
+        (
+            "kimi",
+            RouteHost::KimiCoding,
+            "kimi-api",
+            "/coding/v1/messages",
+        ),
+        ("kimi", RouteHost::KimiCnApi, "kimi-api", "/v1/realtime"),
+        ("zai", RouteHost::ZaiApi, "zai-api", "/api/paas/v4/realtime"),
+        (
+            "zai",
+            RouteHost::BigModelApi,
+            "zai-api",
+            "/api/coding/paas/v4/realtime",
+        ),
+    ];
+    for (slot, host, route, path) in allowed {
+        assert!(
+            is_upgradable_provider_path(slot, host, route, path),
+            "expected ({slot}, {host:?}, {route}, {path}) to be allowed"
+        );
+    }
+
+    let refused = [
+        (
+            "codex",
+            RouteHost::ChatGpt,
+            "openai-api",
+            "/backend-api/codex/models",
+        ),
+        ("codex", RouteHost::CodexToken, "openai-api", "/oauth/token"),
+        ("openai", RouteHost::OpenAiApi, "openai-api", "/models"),
+        (
+            "anthropic",
+            RouteHost::AnthropicApi,
+            CLAUDE_TOKEN_ROUTE,
+            "/v1/oauth/token",
+        ),
+        (
+            "anthropic",
+            RouteHost::AnthropicApi,
+            "anthropic-api",
+            "/api/oauth/usage",
+        ),
+        (
+            "gemini",
+            RouteHost::GeminiApi,
+            "gemini-api",
+            "/v1beta/models",
+        ),
+        (
+            "antigravity",
+            RouteHost::AntigravityOAuth,
+            "antigravity-oauth-token",
+            "/token",
+        ),
+        (
+            "antigravity",
+            RouteHost::AntigravityUserinfo,
+            "antigravity-api",
+            "/oauth2/v2/userinfo",
+        ),
+        (
+            "antigravity",
+            RouteHost::AntigravityProd,
+            "antigravity-api",
+            "/v1/models",
+        ),
+        ("amp", RouteHost::AmpApi, "amp-api", "/auth/token"),
+        ("kimi", RouteHost::KimiApi, "kimi-api", "/oauth/token"),
+        ("zai", RouteHost::ZaiApi, "zai-api", "/oauth/token"),
+        ("github", RouteHost::GitHubApi, "github-api", "/user"),
+    ];
+    for (slot, host, route, path) in refused {
+        assert!(
+            !is_upgradable_provider_path(slot, host, route, path),
+            "expected ({slot}, {host:?}, {route}, {path}) to be refused"
+        );
+    }
 }

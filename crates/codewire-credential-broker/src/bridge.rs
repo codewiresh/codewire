@@ -1942,6 +1942,7 @@ pub(crate) mod tests {
                 route: "openai-api".into(),
                 intercepted_host: "chatgpt.com".into(),
                 initial_credit_bytes: 65_536,
+                destination_ip: String::new(),
                 intercept_decision: Vec::new(),
             }),
             Payload::StreamData(v1::CredentialBridgeStreamData {

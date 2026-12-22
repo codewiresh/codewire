@@ -58,6 +58,13 @@ impl ValidatedGuestRequest {
                     | ("github", "github-api" | "github-https")
                     | ("gemini", "gemini-api")
                     | ("antigravity", "antigravity-api" | "antigravity-oauth-token")
+                    | ("amp", "amp-api")
+                    | ("kimi", "kimi-api")
+                    | ("zai", "zai-api")
+                    | ("gmail", "gmail-api")
+                    | ("slack", "slack-api")
+                    | ("messaging", "linq-api" | "blooio-api" | "sendblue-api")
+                    | ("notion", "notion-api")
             ))
             || request.body.len() > codewire_daemon_proto::CREDENTIAL_BRIDGE_MAX_REQUEST_BYTES
             || request.headers.len() > codewire_daemon_proto::CREDENTIAL_BRIDGE_MAX_HEADERS

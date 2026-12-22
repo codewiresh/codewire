@@ -32,11 +32,11 @@ use crate::claude_oauth::ClaudeOAuthCredential;
 
 /// What sends a Claude sign-in's request once more after the provider
 /// rejected the token it was sent with.
-struct SignInRetry {
+pub(super) struct SignInRetry {
     request: ValidatedAnthropicRequest,
     rejected: RefreshCredentialGeneration,
     /// When the sign-in the request was sent with was last refreshed.
-    rejected_refreshed_at_unix: u64,
+    pub(super) rejected_refreshed_at_unix: u64,
     admitted_grant: DerivedGrant,
     purpose: OAuthPurpose,
 }
@@ -203,7 +203,7 @@ where
 {
     /// `validated` with the lease's sign-in, refreshed first when its access
     /// token is about to expire, and what a retry of it needs.
-    async fn prepare_sign_in(
+    pub(super) async fn prepare_sign_in(
         &self,
         request_id: Uuid,
         purpose: OAuthPurpose,
@@ -252,7 +252,7 @@ where
     /// The rejected request with the sign-in refreshed past the generation
     /// the provider refused. A generation another request already replaced
     /// is used as it is, with no second exchange.
-    async fn prepare_sign_in_retry(
+    pub(super) async fn prepare_sign_in_retry(
         &self,
         request_id: Uuid,
         retry: SignInRetry,

@@ -1,22 +1,31 @@
-//! A front door's WebSocket handshake (#3999).
+//! A front door's WebSocket handshake (#3999, #8472).
 //!
-//! Only the paths in [`UPGRADABLE`] may upgrade; any other is refused before
-//! a lease. The handshake is an ordinary front-door request under the swap
-//! rule: with this environment's placeholder its credential is swapped, a
-//! 401 is refreshed and retried once, and a refusal's reply is redacted.
-//! Without one it is forwarded untouched. The swap applies to the handshake
-//! only: once the provider answers `101`, the socket's bytes are never read.
-//! The `101`'s headers pass the route's response policy, keep only what a
-//! client needs to finish its handshake, and fail the upgrade if any echoes
-//! the injected credential. A swapped socket carries a [`SocketGrant`] that
-//! the bridge leases again while the socket is open.
+//! Only allowlisted intercepted provider endpoints and host-bound
+//! credentials/secrets may upgrade; any other path, token endpoint, GitHub, or
+//! OCI registry is refused before a lease. The handshake is an ordinary
+//! front-door request under each route's swap rule: with this environment's
+//! placeholder its credential is swapped, a 401 on an OAuth sign-in (Codex,
+//! Claude, Antigravity) is refreshed and retried once, and a refusal's reply is
+//! redacted. Without one it follows `untouched_forward_allowed`. The swap
+//! applies to the handshake only: once the provider answers `101`, the socket's
+//! bytes are never read. The `101`'s headers pass the route's response policy,
+//! keep only what a client needs to finish its handshake, and fail the upgrade
+//! if any echoes the injected credential. A swapped socket carries a
+//! [`SocketGrant`] that the bridge leases again while the socket is open.
+
+mod bound;
+mod providers;
 
 use bytes::Bytes;
-use codewire_access::{BrokerOperationId, BrokerRouteId, CapabilitySlot, CredentialId};
+use codewire_access::{
+    BrokerOperationId, BrokerRouteId, CapabilitySlot, CredentialId, FirstBindSecret,
+};
 use codewire_daemon_proto::codewire::bridge::v1;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use url::Url;
 use uuid::Uuid;
 
+use super::claude_token::CLAUDE_TOKEN_ROUTE;
 use super::openai_serve::redacted_openai;
 use super::swap::{Presented, SwapCarrier, credential_conflict_response, forwarded_body};
 use super::{
@@ -26,19 +35,10 @@ use super::{
     map_lease_error, map_upstream_error, timing, validate_http_lease_coordinates,
 };
 use crate::bridge::BridgeEntry;
+use crate::network::RouteHost;
 use crate::openai::{ForwardedOpenAiRequest, ValidatedOpenAiRequest};
 use crate::transparent::without_framing;
 use crate::{BrokerCredentialLease as _, PreparedOpenAiRequest, PreparedOpenAiResponse};
-
-/// The slot, host and path of every handshake that may upgrade: Codex's
-/// model call on `chatgpt.com` and OpenAI's WebSocket endpoints on
-/// `api.openai.com` (`/v1/responses`, `/v1/realtime`). Token endpoints never
-/// upgrade.
-const UPGRADABLE: [(&str, &str, &str); 3] = [
-    ("codex", "chatgpt.com", "/backend-api/codex/responses"),
-    ("openai", "api.openai.com", "/responses"),
-    ("openai", "api.openai.com", "/realtime"),
-];
 
 /// The handshake headers the client sends and the provider must see. The
 /// broker frames the request itself: `Connection` and `Upgrade` are its own.
@@ -57,22 +57,64 @@ const HANDSHAKE_RESPONSE_HEADERS: [HeaderName; 3] = [
     header::SEC_WEBSOCKET_EXTENSIONS,
 ];
 
+/// Headers a built-in provider adapter may inject its credential into, checked
+/// for credential echo on a `101` reply.
+const INJECTED_CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
+
+/// Whether `(slot, host, path)` is an allowlisted built-in provider WebSocket
+/// endpoint. Token endpoints, userinfo, GitHub, and non-API paths are always
+/// refused before any lease.
+pub(super) fn is_upgradable_provider_path(
+    slot: &str,
+    host: RouteHost,
+    route: &str,
+    path: &str,
+) -> bool {
+    match (slot, host) {
+        ("codex", RouteHost::ChatGpt) => path == "/backend-api/codex/responses",
+        ("openai", RouteHost::OpenAiApi) => matches!(path, "/responses" | "/realtime"),
+        ("anthropic", RouteHost::AnthropicApi) if route != CLAUDE_TOKEN_ROUTE => {
+            path.starts_with("/v1/")
+        }
+        ("gemini", RouteHost::GeminiApi) => path.starts_with("/ws/"),
+        ("antigravity", RouteHost::AntigravityDaily | RouteHost::AntigravityProd) => {
+            path.starts_with("/v1internal:")
+        }
+        ("amp", RouteHost::AmpApi) => path.starts_with("/api/"),
+        ("kimi", RouteHost::KimiApi | RouteHost::KimiCoding | RouteHost::KimiCnApi) => {
+            path.starts_with("/v1/") || path.starts_with("/coding/v1/")
+        }
+        ("zai", RouteHost::ZaiApi | RouteHost::BigModelApi) => path.starts_with("/api/"),
+        _ => false,
+    }
+}
+
 /// Whose credential a swapped socket was opened with. While the socket is
 /// open the bridge leases it again; a refusal, another credential or a newer
 /// revocation ends it.
-pub(crate) struct SocketGrant {
-    slot: CapabilitySlot,
-    operation: BrokerOperationId,
-    route: BrokerRouteId,
-    credential: CredentialId,
-    revocation_generation: u64,
+pub(crate) enum SocketGrant {
+    Slot {
+        slot: CapabilitySlot,
+        operation: BrokerOperationId,
+        route: BrokerRouteId,
+        credential: CredentialId,
+        revocation_generation: u64,
+    },
+    BoundCredential {
+        credential_id: CredentialId,
+        host: String,
+    },
+    BoundSecret {
+        record: FirstBindSecret,
+        host: String,
+    },
 }
 
 #[cfg(test)]
 impl SocketGrant {
     /// A Codex grant, for tests of the bridge that renews it.
     pub(crate) fn for_tests() -> Self {
-        Self {
+        Self::Slot {
             slot: CapabilitySlot::codex(),
             operation: BrokerOperationId::parse(OPENAI_OPERATION).expect("operation"),
             route: BrokerRouteId::parse(OPENAI_ROUTE).expect("route"),
@@ -96,13 +138,13 @@ pub(crate) enum BrokerUpgradeOutcome {
     Response(BrokerHttpResponse),
 }
 
-/// A swapped handshake as the provider answered it.
+/// A swapped OpenAI/Codex handshake as the provider answered it.
 enum Sent {
     Switched {
         headers: HeaderMap,
         stream: BrokerUpgradedStream,
         policy: PreparedOpenAiResponse,
-        injected: Option<HeaderValue>,
+        injected: Vec<HeaderValue>,
     },
     Refused(BrokerUpstreamResponse, PreparedOpenAiResponse),
 }
@@ -118,13 +160,7 @@ where
         &self,
         upgrade: v1::CredentialBridgeUpgrade,
     ) -> Result<BrokerUpgradeOutcome, BrokerRequestError> {
-        let upgradable = upgrade.method == "GET"
-            && UPGRADABLE.iter().any(|(slot, host, path)| {
-                upgrade.capability_slot == *slot
-                    && upgrade.intercepted_host == *host
-                    && upgrade.path == *path
-            });
-        if !upgradable {
+        if upgrade.method != "GET" {
             return Err(BrokerRequestError::InvalidRequest);
         }
         let mut request = ValidatedGuestRequest::parse(
@@ -139,8 +175,7 @@ where
                 capability_slot: upgrade.capability_slot,
                 route: upgrade.route,
                 intercepted_host: upgrade.intercepted_host,
-                // An upgrade frame names no admitted address (#3999).
-                destination_ip: String::new(),
+                destination_ip: upgrade.destination_ip,
                 streamed_body: false,
                 intercept_decision: upgrade.intercept_decision,
             },
@@ -151,6 +186,76 @@ where
             return Err(BrokerRequestError::UpstreamFailed);
         }
         let handshake = take_handshake(&mut request.headers)?;
+
+        // Host-bound credentials and secrets take their own pinned-IP path.
+        if let Some(dial) = request.bound.clone() {
+            return self.execute_bound_upgrade(dial, request, &handshake).await;
+        }
+
+        let Some(host) = request.intercepted_host else {
+            return Err(BrokerRequestError::InvalidRequest);
+        };
+        if !is_upgradable_provider_path(
+            request.slot.as_str(),
+            host,
+            request.route.as_str(),
+            &request.path,
+        ) {
+            return Err(BrokerRequestError::InvalidRequest);
+        }
+
+        // A generic host-bound credential placeholder replayed on any built-in
+        // provider host fails closed with `credential_not_bound_to_host`.
+        let bound_grants = self
+            .leases
+            .bound_credentials()
+            .map_err(|_| BrokerRequestError::AuthorityUnavailable)?;
+        if !bound_grants.is_empty() {
+            let target_host = request
+                .routed
+                .as_ref()
+                .map_or(host.as_str(), |dial| dial.host.as_str());
+            if let Some(refusal) = self.check_bound_credential_replay_on_provider_host(
+                &request,
+                target_host,
+                bound_grants,
+            ) {
+                return Ok(BrokerUpgradeOutcome::Response(refusal));
+            }
+        }
+
+        match (request.slot.as_str(), host) {
+            ("codex", RouteHost::ChatGpt) | ("openai", RouteHost::OpenAiApi) => {
+                self.execute_openai_or_codex_upgrade(request, &handshake)
+                    .await
+            }
+            ("anthropic", RouteHost::AnthropicApi) => {
+                self.execute_anthropic_upgrade(request, &handshake).await
+            }
+            ("gemini", RouteHost::GeminiApi) => {
+                self.execute_gemini_upgrade(request, &handshake).await
+            }
+            ("antigravity", host @ (RouteHost::AntigravityDaily | RouteHost::AntigravityProd)) => {
+                self.execute_antigravity_upgrade(host, request, &handshake)
+                    .await
+            }
+            ("amp", RouteHost::AmpApi) => self.execute_amp_upgrade(request, &handshake).await,
+            (
+                "kimi",
+                host @ (RouteHost::KimiApi | RouteHost::KimiCoding | RouteHost::KimiCnApi),
+            ) => self.execute_kimi_upgrade(host, request, &handshake).await,
+            ("zai", host @ (RouteHost::ZaiApi | RouteHost::BigModelApi)) => {
+                self.execute_zai_upgrade(host, request, &handshake).await
+            }
+            _ => Err(BrokerRequestError::InvalidRequest),
+        }
+    }
+
+    async fn execute_openai_or_codex_upgrade(
+        &self,
+        request: ValidatedGuestRequest,
+        handshake: &HeaderMap,
+    ) -> Result<BrokerUpgradeOutcome, BrokerRequestError> {
         let is_openai_api = request.slot == CapabilitySlot::openai();
         if is_openai_api && super::entry::carries_openai_stand_in(&request.headers) {
             return Err(BrokerRequestError::SelectedCredentialOnly);
@@ -190,12 +295,12 @@ where
         .map_err(map_adapter_error)?;
         let Some(presented) = presented else {
             return self
-                .forward_upgrade(provider_request, &handshake, is_openai_api)
+                .forward_upgrade(provider_request, handshake, is_openai_api)
                 .await;
         };
         if self.placeholders.known_foreign(&request.slot, &presented) {
             return self
-                .forward_upgrade(provider_request, &handshake, is_openai_api)
+                .forward_upgrade(provider_request, handshake, is_openai_api)
                 .await;
         }
         let operation = BrokerOperationId::parse(OPENAI_OPERATION)
@@ -225,7 +330,7 @@ where
         {
             drop(lease);
             return self
-                .forward_upgrade(provider_request, &handshake, is_openai_api)
+                .forward_upgrade(provider_request, handshake, is_openai_api)
                 .await;
         }
         let expected_auth_kind = if is_openai_api {
@@ -248,7 +353,7 @@ where
                 provider_request,
             )
             .await?;
-        let mut sent = self.upgrade_prepared(prepared, &handshake).await?;
+        let mut sent = self.upgrade_prepared(prepared, handshake).await?;
         if let Some(retry) = retry {
             sent = match sent {
                 Sent::Refused(upstream, policy)
@@ -264,7 +369,7 @@ where
                         )
                         .await?
                     {
-                        (_, Some(prepared)) => self.upgrade_prepared(prepared, &handshake).await?,
+                        (_, Some(prepared)) => self.upgrade_prepared(prepared, handshake).await?,
                         (upstream, None) => Sent::Refused(upstream, policy),
                     }
                 }
@@ -278,9 +383,9 @@ where
                 policy,
                 injected,
             } => Ok(BrokerUpgradeOutcome::Switched {
-                headers: switched_headers(&headers, policy, injected.as_ref())?,
+                headers: switched_headers(&headers, policy, &injected)?,
                 stream,
-                grant: Some(SocketGrant {
+                grant: Some(SocketGrant::Slot {
                     slot: request.slot,
                     operation,
                     route,
@@ -298,35 +403,55 @@ where
     /// with. Any doubt is a no: a refused lease, an error, another credential,
     /// or a revocation since.
     pub(crate) async fn socket_grant_holds(&self, grant: &SocketGrant) -> bool {
-        match self
-            .leases
-            .lease_operation(
-                Uuid::new_v4(),
-                grant.slot.clone(),
-                grant.operation.clone(),
-                grant.route.clone(),
-            )
-            .await
-        {
-            Ok(lease) => {
-                validate_http_lease_coordinates(&lease, &grant.slot, &grant.operation, &grant.route)
-                    .is_ok()
-                    && lease.credential_metadata().id == grant.credential
-                    && lease.credential_metadata().revocation_generation
-                        == grant.revocation_generation
-            }
-            Err(_) => false,
+        match grant {
+            SocketGrant::Slot {
+                slot,
+                operation,
+                route,
+                credential,
+                revocation_generation,
+            } => match self
+                .leases
+                .lease_operation(
+                    Uuid::new_v4(),
+                    slot.clone(),
+                    operation.clone(),
+                    route.clone(),
+                )
+                .await
+            {
+                Ok(lease) => {
+                    validate_http_lease_coordinates(&lease, slot, operation, route).is_ok()
+                        && lease.credential_metadata().id == *credential
+                        && lease.credential_metadata().revocation_generation
+                            == *revocation_generation
+                }
+                Err(_) => false,
+            },
+            SocketGrant::BoundCredential {
+                credential_id,
+                host,
+            } => self
+                .leases
+                .lease_bound_credential_value(credential_id, host)
+                .await
+                .is_ok(),
+            SocketGrant::BoundSecret { record, host } => self
+                .leases
+                .lease_bound_secret_row(record, host)
+                .await
+                .is_ok(),
         }
     }
 
-    /// A swapped handshake sent to the provider.
+    /// A swapped OpenAI/Codex handshake sent to the provider.
     async fn upgrade_prepared(
         &self,
         prepared: PreparedOpenAiRequest,
         handshake: &HeaderMap,
     ) -> Result<Sent, BrokerRequestError> {
         let (method, target, headers, _body, policy) = prepared.into_parts();
-        let injected = headers.get(header::AUTHORIZATION).cloned();
+        let injected = injected_credentials(&headers);
         let upgraded = timing::timed(
             Phase::Provider,
             self.upstream.upgrade(BrokerUpstreamRequest {
@@ -360,8 +485,6 @@ where
         handshake: &HeaderMap,
         is_openai_api: bool,
     ) -> Result<BrokerUpgradeOutcome, BrokerRequestError> {
-        // A handshake names no admitted address, so it is never pinned; the
-        // transport refuses a routed name it would have to resolve (#3999).
         let ForwardedOpenAiRequest {
             method,
             target,
@@ -374,13 +497,35 @@ where
             provider_request.into_forwarded()
         }
         .map_err(map_adapter_error)?;
+        self.forward_raw_upgrade(
+            method,
+            target,
+            &headers,
+            pinned,
+            handshake,
+            crate::openai::MAX_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    /// Send an untouched provider upgrade (carrying no placeholder of ours)
+    /// once `untouched_forward_allowed` permits it.
+    pub(super) async fn forward_raw_upgrade(
+        &self,
+        method: http::Method,
+        target: Url,
+        headers: &HeaderMap,
+        pinned: Option<std::net::SocketAddr>,
+        handshake: &HeaderMap,
+        max_response_bytes: usize,
+    ) -> Result<BrokerUpgradeOutcome, BrokerRequestError> {
         self.untouched_forward_allowed(&target, false)?;
         let upgraded = timing::timed(
             Phase::Provider,
             self.upstream.upgrade(BrokerUpstreamRequest {
                 method,
                 target,
-                headers: handshake_request(&headers, handshake),
+                headers: handshake_request(headers, handshake),
                 body: Vec::new(),
                 body_stream: None,
                 pinned,
@@ -399,7 +544,7 @@ where
                 BrokerUpgradeOutcome::Response(BrokerHttpResponse::new(
                     status,
                     without_framing(&headers),
-                    forwarded_body(body, crate::openai::MAX_RESPONSE_BYTES),
+                    forwarded_body(body, max_response_bytes),
                 ))
             }
         })
@@ -426,7 +571,7 @@ fn take_handshake(headers: &mut HeaderMap) -> Result<HeaderMap, BrokerRequestErr
 
 /// The provider request for a handshake: `prepared` without framing, plus
 /// the broker's own `Connection` and `Upgrade` and the client's handshake.
-fn handshake_request(prepared: &HeaderMap, handshake: &HeaderMap) -> HeaderMap {
+pub(super) fn handshake_request(prepared: &HeaderMap, handshake: &HeaderMap) -> HeaderMap {
     let mut headers = without_framing(prepared);
     for name in [header::HOST, header::CONTENT_LENGTH, header::CONTENT_TYPE] {
         headers.remove(name);
@@ -439,24 +584,41 @@ fn handshake_request(prepared: &HeaderMap, handshake: &HeaderMap) -> HeaderMap {
     headers
 }
 
-/// The `101` headers sent to the front door for a swapped socket: the
-/// route's response policy, then the handshake's own headers. A `101` that echoes the
-/// injected credential fails the upgrade rather than reach the environment.
-fn switched_headers(
+/// Every injected credential value in `headers` on a built-in provider route.
+pub(super) fn injected_credentials(headers: &HeaderMap) -> Vec<HeaderValue> {
+    INJECTED_CREDENTIAL_HEADERS
+        .iter()
+        .flat_map(|name| headers.get_all(*name).iter().cloned())
+        .collect()
+}
+
+/// Refuse a `101` whose headers echo any injected credential value.
+pub(super) fn check_no_credential_echo(
+    raw: &HeaderMap,
+    injected: &[HeaderValue],
+) -> Result<(), BrokerRequestError> {
+    for value in injected {
+        let secret = credential_value(value);
+        if !secret.is_empty()
+            && raw
+                .values()
+                .any(|candidate| contains(candidate.as_bytes(), &secret))
+        {
+            return Err(BrokerRequestError::UpstreamFailed);
+        }
+    }
+    Ok(())
+}
+
+/// The `101` headers sent to the front door for a swapped socket: echo check,
+/// then the route's response policy, then the handshake's own headers.
+pub(super) fn switched_headers(
     raw: &HeaderMap,
     policy: PreparedOpenAiResponse,
-    injected: Option<&HeaderValue>,
+    injected: &[HeaderValue],
 ) -> Result<HeaderMap, BrokerRequestError> {
-    if let Some(secret) = injected.map(credential_value)
-        && !secret.is_empty()
-        && raw
-            .values()
-            .any(|value| contains(value.as_bytes(), &secret))
-    {
-        return Err(BrokerRequestError::UpstreamFailed);
-    }
-    let (headers, _redactor) = policy.begin(raw).map_err(map_adapter_error)?;
-    let mut headers = headers;
+    check_no_credential_echo(raw, injected)?;
+    let (mut headers, _redactor) = policy.begin(raw).map_err(map_adapter_error)?;
     headers.remove(header::SET_COOKIE);
     Ok(with_handshake(headers, raw))
 }
@@ -464,7 +626,7 @@ fn switched_headers(
 /// `headers` with the provider's handshake headers from `raw`. `Connection`
 /// and `Upgrade` never cross the bridge: the front door frames the client's
 /// `101` itself.
-fn with_handshake(mut headers: HeaderMap, raw: &HeaderMap) -> HeaderMap {
+pub(super) fn with_handshake(mut headers: HeaderMap, raw: &HeaderMap) -> HeaderMap {
     headers.remove(header::CONNECTION);
     headers.remove(header::UPGRADE);
     for name in HANDSHAKE_RESPONSE_HEADERS {
@@ -476,7 +638,8 @@ fn with_handshake(mut headers: HeaderMap, raw: &HeaderMap) -> HeaderMap {
     headers
 }
 
-/// The credential in an `authorization` value, without its scheme.
+/// The credential in an `authorization` or API-key header value, without its
+/// scheme prefix if any.
 fn credential_value(value: &HeaderValue) -> Bytes {
     let bytes = value.as_bytes();
     let token = bytes

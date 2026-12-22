@@ -218,14 +218,18 @@ where
 }
 
 /// The audit line of one request that named a secret.
-struct Audit<'a, P: BrokerLeaseProvider> {
+pub(super) struct Audit<'a, P: BrokerLeaseProvider> {
     leases: &'a P,
     record: &'a FirstBindSecret,
     host: &'a str,
 }
 
 impl<'a, P: BrokerLeaseProvider> Audit<'a, P> {
-    fn new(leases: &'a std::sync::Arc<P>, record: &'a FirstBindSecret, host: &'a str) -> Self {
+    pub(super) fn new(
+        leases: &'a std::sync::Arc<P>,
+        record: &'a FirstBindSecret,
+        host: &'a str,
+    ) -> Self {
         Self {
             leases: leases.as_ref(),
             record,
@@ -233,7 +237,7 @@ impl<'a, P: BrokerLeaseProvider> Audit<'a, P> {
         }
     }
 
-    fn write(&self, presentation: &'static str, outcome: &'static str) {
+    pub(super) fn write(&self, presentation: &'static str, outcome: &'static str) {
         self.leases.audit_bound_secret(BoundSecretSwap {
             key: &self.record.key,
             scope: kind(self.record).as_str(),
@@ -243,7 +247,7 @@ impl<'a, P: BrokerLeaseProvider> Audit<'a, P> {
         });
     }
 
-    fn refused(
+    pub(super) fn refused(
         &self,
         refusal: BoundSecretRefusal,
         presentation: &'static str,
@@ -254,7 +258,7 @@ impl<'a, P: BrokerLeaseProvider> Audit<'a, P> {
 
     /// A lease that failed: a named refusal, or the failure every lease
     /// answers with.
-    fn lease_failed(
+    pub(super) fn lease_failed(
         &self,
         error: BoundSecretLeaseError,
         host: &str,
@@ -286,7 +290,7 @@ impl<'a, P: BrokerLeaseProvider> Audit<'a, P> {
     }
 }
 
-fn not_bound(record: &FirstBindSecret, host: &str) -> BoundSecretRefusal {
+pub(super) fn not_bound(record: &FirstBindSecret, host: &str) -> BoundSecretRefusal {
     BoundSecretRefusal::NotBoundToHost {
         key: record.key.clone(),
         kind: kind(record),
@@ -296,11 +300,11 @@ fn not_bound(record: &FirstBindSecret, host: &str) -> BoundSecretRefusal {
 
 /// A record's set kind. A record whose path has no slot derived no
 /// placeholder, so it is never a grant; `User` is only its fallback.
-fn kind(record: &FirstBindSecret) -> SecretKind {
+pub(super) fn kind(record: &FirstBindSecret) -> SecretKind {
     record.kind().unwrap_or(SecretKind::User)
 }
 
-fn presentation_name(presentation: &Presentation) -> &'static str {
+pub(super) fn presentation_name(presentation: &Presentation) -> &'static str {
     match presentation {
         Presentation::Header { .. } => "header",
         Presentation::Basic { .. } => "basic",
@@ -310,7 +314,7 @@ fn presentation_name(presentation: &Presentation) -> &'static str {
 
 /// The header a binding sends its value in, as the user wrote it: the first
 /// of two.
-fn bound_header_name(binding: &HostBinding) -> String {
+pub(super) fn bound_header_name(binding: &HostBinding) -> String {
     match binding.presentation() {
         Presentation::Header { headers, .. } => headers.first().map_or_else(
             || "Authorization".to_owned(),
@@ -322,7 +326,7 @@ fn bound_header_name(binding: &HostBinding) -> String {
 
 /// The bound header's value the provider receives: `<scheme> <value>` or
 /// the value alone; `Basic` of `username:value`, or of `value:`.
-fn presented_value(
+pub(super) fn presented_value(
     presentation: &Presentation,
     value: &[u8],
 ) -> Result<HeaderValue, BrokerRequestError> {

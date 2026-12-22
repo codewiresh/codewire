@@ -365,6 +365,9 @@ impl BrokerLeaseProvider for Authority {
             "codex" | "openai" => ("openai", CredentialAuthKind::ApiKey),
             "anthropic" => ("anthropic", CredentialAuthKind::ApiKey),
             "gemini" => ("google", CredentialAuthKind::ApiKey),
+            "amp" => ("amp", CredentialAuthKind::ApiKey),
+            "kimi" => ("kimi", CredentialAuthKind::ApiKey),
+            "zai" => ("zai", CredentialAuthKind::ApiKey),
             "github" => ("github", CredentialAuthKind::OAuth),
             _ => return Err(BrokerLeaseError::Denied),
         };
@@ -635,6 +638,8 @@ impl BrokerUpstreamTransport for Upstream {
         let (method, target, headers, body) = request.into_parts();
         let received = headers
             .get("authorization")
+            .or_else(|| headers.get("x-api-key"))
+            .or_else(|| headers.get("x-goog-api-key"))
             .map(|value| value.as_bytes().to_vec())
             .unwrap_or_default();
         self.outbound.lock().unwrap().push((

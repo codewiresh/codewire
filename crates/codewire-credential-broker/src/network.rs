@@ -556,6 +556,37 @@ impl BrokerUpstreamTransport for ProviderHttpsTransport {
         upstream_response(response)
     }
 
+    async fn upgrade_bound_secret(
+        &self,
+        mut request: BrokerUpstreamRequest,
+    ) -> Result<BrokerUpstreamUpgrade, BrokerUpstreamError> {
+        if request.take_body_stream().is_some() {
+            return Err(BrokerUpstreamError::Protocol);
+        }
+        let pinned = request
+            .pinned()
+            .ok_or(BrokerUpstreamError::DestinationDenied)?;
+        let (method, target, headers, body) = request.into_parts();
+        if method != Method::GET {
+            return Err(BrokerUpstreamError::DestinationDenied);
+        }
+        let host = validate_bound_secret_target(&target, &method)?;
+        if !body.is_empty()
+            || !websocket_handshake(&headers)
+            || UPGRADE_FRAMING_HEADERS
+                .iter()
+                .any(|name| headers.contains_key(name))
+        {
+            return Err(BrokerUpstreamError::Protocol);
+        }
+        let client = pinned_client(upgrade_client_builder(), host, admit_pinned(pinned.ip())?)?;
+        let response = send_upgrade(&client, &target, headers).await?;
+        if response.url() != &target {
+            return Err(BrokerUpstreamError::DestinationDenied);
+        }
+        switched_or_response(response).await
+    }
+
     async fn upgrade(
         &self,
         mut request: BrokerUpstreamRequest,
