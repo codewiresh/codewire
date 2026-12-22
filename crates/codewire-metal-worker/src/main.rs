@@ -190,6 +190,9 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .init();
 
+    #[cfg(target_os = "linux")]
+    spawn_pid1_orphan_zombie_reaper();
+
     let cli = Cli::parse();
     let node_name = env_or(
         cli.node_name,
@@ -513,4 +516,105 @@ fn opt_env_path(cli_value: Option<PathBuf>, env_key: &str) -> Option<PathBuf> {
 async fn shutdown_signal() {
     // Ctrl-C listener returns Err only if signal handler registration fails.
     let _ = tokio::signal::ctrl_c().await;
+}
+
+/// When `cw-metal-worker` runs as container PID 1, reparented orphan
+/// grandchildren (`cloud-hypervisor`, `cw` network-worker) are never waited on
+/// by `tokio::process::Child` (which only reaps direct `cw-metal-worker`
+/// supervisor children). Periodically reap only reparented non-supervisor
+/// zombies (`ppid == 1`, `state == 'Z'`, `comm != "cw-metal-worker"`) so
+/// `pid_max` is never exhausted under sustained soak (#8109).
+#[cfg(target_os = "linux")]
+fn spawn_pid1_orphan_zombie_reaper() {
+    if std::process::id() != 1 {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let _ = tokio::task::spawn_blocking(reap_reparented_orphan_zombies).await;
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn reap_reparented_orphan_zombies() {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some(pid) = parse_proc_stat_reparented_zombie(&stat) {
+            let mut status: libc::c_int = 0;
+            // SAFETY: `waitpid` with `WNOHANG` on a specific zombie child PID
+            // is memory-safe and non-blocking; `status` is a valid stack pointer.
+            unsafe {
+                libc::waitpid(pid, &mut status, libc::WNOHANG);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat_reparented_zombie(stat: &str) -> Option<libc::pid_t> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let pid: libc::pid_t = stat[..open].trim().parse().ok()?;
+    let comm = &stat[open + 1..close];
+    // Never reap direct `cw-metal-worker` supervisor children managed by
+    // `tokio::process::Child`.
+    if pid <= 1 || comm == "cw-metal-worker" {
+        return None;
+    }
+    let mut rest = stat[close + 1..].split_whitespace();
+    let state = rest.next()?;
+    let ppid: libc::pid_t = rest.next()?.parse().ok()?;
+    if state == "Z" && ppid == 1 {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::parse_proc_stat_reparented_zombie;
+
+    #[test]
+    fn reaps_only_reparented_non_supervisor_zombies() {
+        assert_eq!(
+            parse_proc_stat_reparented_zombie("4242 (cloud-hyperviso) Z 1 42 42 0 -1"),
+            Some(4242)
+        );
+        assert_eq!(
+            parse_proc_stat_reparented_zombie("4243 (cw) Z 1 42 42 0 -1"),
+            Some(4243)
+        );
+        assert_eq!(
+            parse_proc_stat_reparented_zombie("4244 (cw-metal-worker) Z 1 42 42 0 -1"),
+            None
+        );
+        assert_eq!(
+            parse_proc_stat_reparented_zombie("4245 (cloud-hyperviso) S 1 42 42 0 -1"),
+            None
+        );
+        assert_eq!(
+            parse_proc_stat_reparented_zombie("4246 (cloud-hyperviso) Z 99 42 42 0 -1"),
+            None
+        );
+    }
 }

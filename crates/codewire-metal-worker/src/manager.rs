@@ -550,8 +550,16 @@ impl MetalVmManager {
     }
 
     fn release_compute(&self, vcpus: u32, memory_mib: u32) {
-        self.used_memory_mib.fetch_sub(memory_mib, Ordering::AcqRel);
-        self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
+        let _ = self
+            .used_memory_mib
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(memory_mib))
+            });
+        let _ = self
+            .used_vcpus
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(vcpus))
+            });
     }
 
     fn reserve_capacity(&self, vcpus: u32, memory_mib: u32) -> Result<(), WorkerError> {
@@ -1184,13 +1192,21 @@ impl MetalVmManager {
             .shard_for(vm_id)
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id) {
+        let released_here = if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id) {
             vm.record.incarnation_uid = previous_incarnation_uid;
             if vm.record.phase == VmPhase::Creating {
                 vm.record.phase = VmPhase::Stopped;
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        drop(shard);
+        if released_here {
+            self.release_compute(reserved_resources.vcpus, reserved_resources.memory_mib);
         }
-        self.release_compute(reserved_resources.vcpus, reserved_resources.memory_mib);
     }
 
     async fn finish_start_vm(&self, job: StartVmJob) -> Result<VmRecord, WorkerError> {
@@ -1282,12 +1298,10 @@ impl MetalVmManager {
                         job.previous_incarnation_uid,
                         &job.previous_pod_uid,
                     );
-                } else {
-                    self.release_compute(
-                        job.reserved_resources.vcpus,
-                        job.reserved_resources.memory_mib,
-                    );
                 }
+                // When `!should_rollback_record` (`NotFound`), `destroy_vm`
+                // already removed the `Creating` VM and released its compute;
+                // do not double-release.
                 Err(err)
             }
         }

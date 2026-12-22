@@ -71,6 +71,14 @@ pub(super) fn is_direct_pod(member: &MemberFacts) -> bool {
 /// non-terminating direct Pod with zero controllers, sandbox service account,
 /// and workspace type label.
 pub(super) fn direct_bindable_pod(member: &MemberFacts, identity: &VerifiedPodIdentity) -> bool {
+    let running_or_metal_restore = member.is_running()
+        || (is_metal_v2_member(member)
+            && member.phase.as_deref() == Some("Pending")
+            && member
+                .spec_json
+                .get("restoreGeneration")
+                .and_then(serde_json::Value::as_u64)
+                .is_some());
     is_direct_pod(member)
         && member.name.as_deref() == Some(identity.pod_name())
         && member.namespace.as_deref() == Some(identity.namespace())
@@ -78,7 +86,7 @@ pub(super) fn direct_bindable_pod(member: &MemberFacts, identity: &VerifiedPodId
         && !member.terminating
         && member.service_account.as_deref() == Some(SANDBOX_SERVICE_ACCOUNT)
         && label(member, LABEL_TYPE) == Some("workspace")
-        && member.is_running()
+        && running_or_metal_restore
 }
 
 /// Direct warm-pool equivalent of [`bound_pod`] (#7060): after the wait the
