@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use buffa_types::Timestamp;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::__buffa::oneof::{network_policy_selector, network_policy_usage};
 use codewire_proto::codewire::v1::{
     CreateNetworkPolicyRequest, CreateNetworkPolicyResponse, DeleteNetworkPolicyRequest,
@@ -19,6 +18,7 @@ use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
 use codewire_server_core::{AppError, AppResult};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::api::network_policies::{
     EnvironmentPolicyView, NetworkPolicyFlags, PolicyUsage, PolicyView, Reselection, RuleInput,
@@ -259,8 +259,8 @@ fn rules(values: &[NetworkPolicyRule]) -> Vec<RuleInput<'_>> {
         .collect()
 }
 
-fn proto_timestamp(value: DateTime<Utc>) -> Timestamp {
-    Timestamp::from_unix(value.timestamp(), value.timestamp_subsec_nanos() as i32)
+fn proto_timestamp(value: OffsetDateTime) -> Timestamp {
+    Timestamp::from_unix(value.unix_timestamp(), value.nanosecond() as i32)
 }
 
 fn proto_policy(view: PolicyView) -> NetworkPolicy {
@@ -473,7 +473,7 @@ mod tests {
             current_revision: 1,
             digest: policy.compile().digest().to_hex(),
             policy,
-            created_at: chrono::DateTime::UNIX_EPOCH,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
             created_by: None,
         }
     }
@@ -504,7 +504,7 @@ mod tests {
         let enforced = EnforcementView::Enforced(EnforcedRevision {
             revision: 2,
             digest: "aa".into(),
-            at: chrono::DateTime::UNIX_EPOCH,
+            at: time::OffsetDateTime::UNIX_EPOCH,
         });
         for (enforcement, hosted_egress, expected) in [
             (

@@ -117,13 +117,13 @@ pub(crate) struct Candidate {
     pub id: String,
     pub namespace: String,
     pub idle_stop_seconds: i32,
-    pub last_activity_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_activity_at: Option<time::OffsetDateTime>,
     /// `COALESCE(last_activity_at, started_at, created_at)`: the baseline clock
     /// orchestration has when the daemon reports no activity since boot.
-    pub effective_last_activity_at: chrono::DateTime<chrono::Utc>,
+    pub effective_last_activity_at: time::OffsetDateTime,
     /// Projected stop time already recorded for the current idle stretch, if
     /// warned.
-    pub idle_stop_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub idle_stop_at: Option<time::OffsetDateTime>,
     /// Its VM is paused (`docs/dev/IDLE-STOP.md`, "Suspend"): its daemon is
     /// never asked, since the call would wake it, and nothing runs, so its
     /// time counts toward the stop.
@@ -161,11 +161,11 @@ pub(crate) enum Decision {
     /// In use (outside the pre-stop warning window): record this as its
     /// activity and clear any warning, so the check skips it until its warning
     /// window comes around again.
-    Active(chrono::DateTime<chrono::Utc>),
+    Active(time::OffsetDateTime),
     /// Inside the pre-stop warning window: record `stop_at` and warn attached
     /// sessions once per idle stretch.
     Warn {
-        stop_at: chrono::DateTime<chrono::Utc>,
+        stop_at: time::OffsetDateTime,
         remaining_seconds: u32,
     },
     /// Its daemon has not answered for less than a timeout: ask again.
@@ -178,21 +178,21 @@ pub(crate) enum Decision {
 /// and its warning window.
 fn decide_from_last_active(
     idle_stop_seconds: i32,
-    last_active: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
+    last_active: time::OffsetDateTime,
+    now: time::OffsetDateTime,
 ) -> Decision {
     let seen = last_active.min(now);
     let timeout = Duration::from_secs(u64::try_from(idle_stop_seconds).unwrap_or(0));
     let lead =
         Duration::from_secs(u64::try_from(warning_lead_seconds(idle_stop_seconds)).unwrap_or(0));
     let warn_after = timeout.saturating_sub(lead);
-    let idle_for = now.signed_duration_since(seen).to_std().unwrap_or_default();
+    let idle_for = codewire_orchestration_core::time_util::non_negative_std_duration(now - seen);
     if idle_for >= timeout {
         Decision::Stop
     } else if idle_for >= warn_after {
         let remaining = timeout.saturating_sub(idle_for);
         let remaining_seconds = u32::try_from(remaining.as_secs().max(1)).unwrap_or(u32::MAX);
-        let stop_at = seen + chrono::Duration::seconds(i64::from(idle_stop_seconds));
+        let stop_at = seen + time::Duration::seconds(i64::from(idle_stop_seconds));
         Decision::Warn {
             stop_at,
             remaining_seconds,
@@ -208,16 +208,18 @@ fn decide_from_last_active(
 /// answer, as this worker remembers it.
 pub(crate) fn decide(
     idle_stop_seconds: i32,
-    effective_last_activity_at: chrono::DateTime<chrono::Utc>,
+    effective_last_activity_at: time::OffsetDateTime,
     answer: &Result<DaemonActivity, String>,
     silent_since: Option<Instant>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
     now_instant: Instant,
 ) -> Decision {
     let timeout = Duration::from_secs(u64::try_from(idle_stop_seconds).unwrap_or(0));
     match answer {
         Ok(DaemonActivity::LastActive(Some(seconds))) => {
-            let daemon_seen = chrono::DateTime::from_timestamp(*seconds, 0).unwrap_or(now);
+            let daemon_seen =
+                codewire_orchestration_core::time_util::from_unix_timestamp_parts(*seconds, 0)
+                    .unwrap_or(now);
             let latest = daemon_seen.max(effective_last_activity_at);
             decide_from_last_active(idle_stop_seconds, latest, now)
         }
@@ -339,14 +341,14 @@ pub(crate) async fn stop_idle_environments(ctx: &WorkerContext) {
             None => decide_from_last_active(
                 candidate.idle_stop_seconds,
                 candidate.effective_last_activity_at,
-                chrono::Utc::now(),
+                time::OffsetDateTime::now_utc(),
             ),
             Some(answer) => decide(
                 candidate.idle_stop_seconds,
                 candidate.effective_last_activity_at,
                 answer,
                 silent_since,
-                chrono::Utc::now(),
+                time::OffsetDateTime::now_utc(),
                 Instant::now(),
             ),
         };
@@ -466,8 +468,8 @@ pub(crate) async fn stop_idle_environments(ctx: &WorkerContext) {
 pub(crate) async fn record_idle_stop_warning(
     pool: &PgPool,
     environment_id: &str,
-    seen_activity: Option<chrono::DateTime<chrono::Utc>>,
-    stop_at: chrono::DateTime<chrono::Utc>,
+    seen_activity: Option<time::OffsetDateTime>,
+    stop_at: time::OffsetDateTime,
 ) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"UPDATE environments e
@@ -492,7 +494,7 @@ pub(crate) async fn record_idle_stop_warning(
 pub(crate) async fn record_activity(
     pool: &PgPool,
     environment_id: &str,
-    seen: chrono::DateTime<chrono::Utc>,
+    seen: time::OffsetDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE environments SET last_activity_at = $2, idle_stop_at = NULL \
@@ -528,7 +530,9 @@ pub fn note_activity(pool: &PgPool, environment_id: &str) {
     let pool = pool.clone();
     let environment_id = environment_id.to_owned();
     tokio::spawn(async move {
-        if let Err(error) = record_activity(&pool, &environment_id, chrono::Utc::now()).await {
+        if let Err(error) =
+            record_activity(&pool, &environment_id, time::OffsetDateTime::now_utc()).await
+        {
             tracing::warn!(environment_id, error = %error, "record activity");
         }
     });

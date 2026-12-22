@@ -509,7 +509,7 @@ pub trait BindingStore: Send + Sync {
     async fn record_direct_slot_parked(
         &self,
         _pod_uid: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, BindingStoreUnavailable> {
+    ) -> Result<Option<time::OffsetDateTime>, BindingStoreUnavailable> {
         Ok(None)
     }
 
@@ -518,7 +518,7 @@ pub trait BindingStore: Send + Sync {
     async fn clear_direct_slot_parked(
         &self,
         _pod_uid: &str,
-        _parked_at: Option<chrono::DateTime<chrono::Utc>>,
+        _parked_at: Option<time::OffsetDateTime>,
     ) -> Result<(), BindingStoreUnavailable> {
         Ok(())
     }
@@ -709,7 +709,7 @@ impl BindingStore for PgBindingStore {
     async fn record_direct_slot_parked(
         &self,
         pod_uid: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, BindingStoreUnavailable> {
+    ) -> Result<Option<time::OffsetDateTime>, BindingStoreUnavailable> {
         crate::sandbox::direct_pool::store::record_daemon_parked(&self.pool, pod_uid)
             .await
             .map_err(|error| {
@@ -721,7 +721,7 @@ impl BindingStore for PgBindingStore {
     async fn clear_direct_slot_parked(
         &self,
         pod_uid: &str,
-        parked_at: Option<chrono::DateTime<chrono::Utc>>,
+        parked_at: Option<time::OffsetDateTime>,
     ) -> Result<(), BindingStoreUnavailable> {
         crate::sandbox::direct_pool::store::clear_daemon_parked(&self.pool, pod_uid, parked_at)
             .await
@@ -1090,7 +1090,7 @@ impl BindingStore for PgBindingStore {
             );
             BindingStoreUnavailable
         })?;
-        let restarted: Option<(String, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+        let restarted: Option<(String, Option<time::OffsetDateTime>)> = sqlx::query_as(
             "UPDATE environments \
                 SET error_code = 'sandbox_restarted', \
                     error_reason = 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI') \

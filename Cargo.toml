@@ -170,8 +170,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 prometheus = "0.14"
 
 # Time
-chrono = { version = "0.4", default-features = false, features = ["now", "serde", "std"] }
-# Certificate validity times: rcgen takes them as time::OffsetDateTime.
 time = { version = "0.3", default-features = false, features = ["std"] }
 
 # UUID
@@ -267,7 +265,7 @@ hyper-timeout = "=0.5.2"
 
 # Database. sqlx-postgres + tokio runtime mirrors what pgx/pgxpool gives
 # Go services. macros + json so we can use query!/query_as! at compile time.
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "json", "uuid", "chrono", "time"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "json", "uuid", "time"] }
 
 # NATS (replaces nats-io/nats.go).
 async-nats = "0.53"

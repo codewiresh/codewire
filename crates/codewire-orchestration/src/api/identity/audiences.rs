@@ -8,11 +8,11 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_server_core::AppResult;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org_deletion::run_organization_database_mutation;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use super::{audit, require_org_admin};
 use crate::api::environments::{coded, coded_owned};
@@ -50,7 +50,7 @@ pub struct AudienceView {
     pub file_name: Option<String>,
     pub version: i64,
     pub created_by: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
 
 const COLUMNS: &str = "org_id, audience, visible_groups, lifetime_seconds, claim_created_by, \

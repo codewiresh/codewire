@@ -103,7 +103,7 @@ async fn db_the_sweep_deletes_only_listed_gone_pods() -> anyhow::Result<()> {
     let result = async {
         record(&db.pool, POD, true).await?;
         record(&db.pool, OTHER_POD, false).await?;
-        let listed_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+        let listed_at: time::OffsetDateTime = sqlx::query_scalar("SELECT now()")
             .fetch_one(&db.pool)
             .await?;
         // Admitted after the list began, so missing from it.

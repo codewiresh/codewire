@@ -16,7 +16,6 @@
 //! by default.
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_egress_policy::reference::{
     PolicyName, PolicyPlacement, PolicyReference, PolicyReferenceError,
 };
@@ -27,6 +26,7 @@ use codewire_server_core::org::{can_admin, user_assignments, user_org_role};
 use codewire_server_core::{AppError, AppResult};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
+use time::OffsetDateTime;
 
 use crate::egress::reports::FailureCode;
 use crate::errors::{coded, host_network_policy_unsupported};
@@ -114,7 +114,7 @@ pub struct PolicyView {
     pub policy: TypedPolicy,
     /// Lowercase hex.
     pub digest: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
     pub created_by: Option<String>,
 }
 
@@ -210,7 +210,7 @@ pub struct EnforcedRevision {
     pub revision: u32,
     /// Lowercase hex.
     pub digest: String,
-    pub at: DateTime<Utc>,
+    pub at: OffsetDateTime,
 }
 
 /// Raw columns from `sandbox_egress_enforcement` plus the fresh-bind grace flag
@@ -225,7 +225,7 @@ pub struct RawEgressEnforcement {
     pub detail: Option<String>,
     pub revision: Option<i32>,
     pub digest: Option<Vec<u8>>,
-    pub reported_at: Option<DateTime<Utc>>,
+    pub reported_at: Option<OffsetDateTime>,
 }
 
 impl EnforcementView {
@@ -1142,7 +1142,7 @@ mod tests {
         let enforced = |digest: &str| EnforcedRevision {
             revision: 2,
             digest: digest.into(),
-            at: chrono::DateTime::UNIX_EPOCH,
+            at: time::OffsetDateTime::UNIX_EPOCH,
         };
         // A freshly bound warm-pool Pod whose prior paused stream disconnected
         // (fresh or aged) or that has not reported yet reads as Enforcing(None).

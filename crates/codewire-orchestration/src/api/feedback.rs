@@ -18,13 +18,13 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::internal_hmac::derive_internal_hmac_secret;
 use codewire_server_core::{AppError, AppResult, ValidationIssue};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use sqlx::{PgPool, Postgres, Row, Transaction};
+use time::OffsetDateTime;
 
 #[cfg(test)]
 mod database_tests;
@@ -147,7 +147,7 @@ impl std::fmt::Debug for NewFeedback<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredFeedback {
     pub id: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
     pub signed_in: bool,
 }
 
@@ -476,7 +476,7 @@ pub enum SenderFilter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeedbackRow {
     pub id: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
     pub user_id: Option<String>,
     pub user_email: Option<String>,
     pub organization_id: Option<String>,
@@ -498,10 +498,14 @@ pub struct FeedbackPage {
 
 /// A page token: the last row's `created_at` in microseconds and its id.
 fn encode_page_token(row: &FeedbackRow) -> String {
-    format!("{}.{}", row.created_at.timestamp_micros(), row.id)
+    format!(
+        "{}.{}",
+        codewire_orchestration_core::time_util::unix_timestamp_micros(row.created_at),
+        row.id
+    )
 }
 
-fn parse_page_token(token: &str) -> AppResult<Option<(DateTime<Utc>, String)>> {
+fn parse_page_token(token: &str) -> AppResult<Option<(OffsetDateTime, String)>> {
     if token.is_empty() {
         return Ok(None);
     }
@@ -510,7 +514,7 @@ fn parse_page_token(token: &str) -> AppResult<Option<(DateTime<Utc>, String)>> {
     let created_at = micros
         .parse::<i64>()
         .ok()
-        .and_then(DateTime::from_timestamp_micros)
+        .and_then(codewire_orchestration_core::time_util::from_unix_timestamp_micros)
         .ok_or_else(invalid)?;
     if id.is_empty() {
         return Err(invalid());
@@ -707,7 +711,10 @@ mod tests {
     fn page_tokens_round_trip_and_refuse_garbage() {
         let row = FeedbackRow {
             id: "abc".into(),
-            created_at: DateTime::from_timestamp_micros(1_793_712_000_123_456).unwrap(),
+            created_at: codewire_orchestration_core::time_util::from_unix_timestamp_micros(
+                1_793_712_000_123_456,
+            )
+            .unwrap(),
             user_id: None,
             user_email: None,
             organization_id: None,

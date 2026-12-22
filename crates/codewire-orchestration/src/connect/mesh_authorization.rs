@@ -915,7 +915,7 @@ mod tests {
         .bind(hash_api_key(&key))
         .bind(api_key_prefix(&key))
         .bind(permissions)
-        .bind(revoked.then(chrono::Utc::now))
+        .bind(revoked.then(time::OffsetDateTime::now_utc))
         .execute(pool)
         .await
         .expect("seed API key");

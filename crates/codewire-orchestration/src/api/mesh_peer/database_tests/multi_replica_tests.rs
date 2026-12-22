@@ -339,7 +339,7 @@ async fn verify_standby_settlement_preserves_local_reply_delivery(
     OrchestrationMeshReplyNotifier::new(state_standby.clone())
         .notify_sender(&settled, "completed", "cloud reply", "")
         .await;
-    let delivered_after_standby: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+    let delivered_after_standby: Option<time::OffsetDateTime> = sqlx::query_scalar(
         "SELECT reply_delivered_at FROM mesh_agent_messages WHERE message_id = $1",
     )
     .bind(&local_to_cloud_msg_id)
@@ -354,7 +354,7 @@ async fn verify_standby_settlement_preserves_local_reply_delivery(
     OrchestrationMeshReplyNotifier::new(state_leader.clone())
         .notify_sender(&settled, "completed", "cloud reply", "")
         .await;
-    let delivered_after_leader: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+    let delivered_after_leader: Option<time::OffsetDateTime> = sqlx::query_scalar(
         "SELECT reply_delivered_at FROM mesh_agent_messages WHERE message_id = $1",
     )
     .bind(&local_to_cloud_msg_id)

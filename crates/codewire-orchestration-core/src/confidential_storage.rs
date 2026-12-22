@@ -1397,7 +1397,7 @@ impl TrusteeAuthSource {
     fn bearer_token(&self, scope: AuthScope) -> Result<Zeroizing<String>, ProviderError> {
         match self {
             Self::ShortLivedScoped(signer) => signer
-                .mint(scope, chrono::Utc::now().timestamp())
+                .mint(scope, time::OffsetDateTime::now_utc().unix_timestamp())
                 .map_err(|_| ProviderError::new("KBS scoped JWT signing", None)),
             Self::StaticTokenFile(path) => {
                 let value = Zeroizing::new(

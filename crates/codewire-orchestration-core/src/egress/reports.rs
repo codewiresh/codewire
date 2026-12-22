@@ -286,7 +286,7 @@ pub async fn record_records(
         return Ok(false);
     };
     // A reporter's clock never puts a record in the future.
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     if let Some(event) = audit::refused_dropped(&org, &environment, dropped, now) {
         crate::audit::record(&mut tx, &event).await?;
     }
@@ -402,9 +402,9 @@ pub async fn sweep(pool: &PgPool) -> Result<u64, sqlx::Error> {
     .rows_affected())
 }
 
-fn unix_ms(ms: u64) -> Result<chrono::DateTime<chrono::Utc>, ReportError> {
+fn unix_ms(ms: u64) -> Result<time::OffsetDateTime, ReportError> {
     let ms = i64::try_from(ms).map_err(|_| ReportError::InvalidRecord)?;
-    chrono::DateTime::from_timestamp_millis(ms).ok_or(ReportError::InvalidRecord)
+    crate::time_util::from_unix_timestamp_millis(ms).ok_or(ReportError::InvalidRecord)
 }
 
 mod audit;

@@ -10,9 +10,9 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, NaiveDateTime, Utc};
 use codewire_server_core::{AppError, AppResult, ValidationIssue, rate_limit};
 use sqlx::PgPool;
+use time::{OffsetDateTime, PrimitiveDateTime};
 
 pub const DEFAULT_ACTIVE_WINDOW_LIMIT: i32 = 100;
 pub const MAX_ACTIVE_WINDOW_LIMIT: i32 = 500;
@@ -28,7 +28,7 @@ pub struct AdminGlobalRateLimit {
     pub per_user: bool,
     pub override_max: Option<i32>,
     pub updated_by: Option<String>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +39,7 @@ pub struct AdminUserRateLimitOverride {
     pub name: String,
     pub max_requests: i32,
     pub updated_by: String,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +85,7 @@ pub struct AdminActiveRateLimitWindow {
     pub effective_cap: Option<i32>,
     pub cap_source: EffectiveCapSource,
     pub window_secs: i64,
-    pub resets_at: DateTime<Utc>,
+    pub resets_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +101,7 @@ struct GlobalSettingRow {
     name: String,
     max_requests: i32,
     updated_by: String,
-    updated_at: NaiveDateTime,
+    updated_at: PrimitiveDateTime,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -112,7 +112,7 @@ struct UserOverrideRow {
     name: String,
     max_requests: i32,
     updated_by: String,
-    updated_at: NaiveDateTime,
+    updated_at: PrimitiveDateTime,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -295,7 +295,7 @@ pub async fn get_rate_limits_core(
                 per_user: limit.per_user,
                 override_max: setting.map(|row| row.max_requests),
                 updated_by: setting.map(|row| row.updated_by.clone()),
-                updated_at: setting.map(|row| row.updated_at.and_utc()),
+                updated_at: setting.map(|row| row.updated_at.assume_utc()),
             }
         })
         .collect();
@@ -331,7 +331,7 @@ pub async fn get_rate_limits_core(
             name: row.name,
             max_requests: row.max_requests,
             updated_by: row.updated_by,
-            updated_at: row.updated_at.and_utc(),
+            updated_at: row.updated_at.assume_utc(),
         })
         .collect();
 
@@ -377,11 +377,11 @@ async fn load_active_windows(
     settings_by_name: &HashMap<&str, &GlobalSettingRow>,
     limit: usize,
 ) -> AppResult<Vec<AdminActiveRateLimitWindow>> {
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+    let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(pool)
         .await
         .map_err(db_failure("read database clock"))?;
-    let now_ms = now.timestamp_millis();
+    let now_ms = codewire_orchestration_core::time_util::unix_timestamp_millis(now);
 
     let counter_rows: Vec<RateLimitCounterRow> =
         sqlx::query_as("SELECT key, count, last_request FROM rate_limit")
@@ -396,7 +396,7 @@ async fn load_active_windows(
         limit: Option<(&'static rate_limit::Limit, bool)>,
         count: i32,
         window_secs: i64,
-        resets_at: DateTime<Utc>,
+        resets_at: OffsetDateTime,
     }
 
     let mut raw_windows = Vec::new();
@@ -411,7 +411,9 @@ async fn load_active_windows(
         if resets_at_ms <= now_ms {
             continue;
         }
-        let resets_at = DateTime::<Utc>::from_timestamp_millis(resets_at_ms).unwrap_or(now);
+        let resets_at =
+            codewire_orchestration_core::time_util::from_unix_timestamp_millis(resets_at_ms)
+                .unwrap_or(now);
         if let Some((def, _)) = matched
             && def.per_user
             && !subject.is_empty()
@@ -781,7 +783,7 @@ pub async fn set_global_rate_limit_core(
         per_user: limit.per_user,
         override_max: Some(saved.max_requests),
         updated_by: Some(saved.updated_by),
-        updated_at: Some(saved.updated_at.and_utc()),
+        updated_at: Some(saved.updated_at.assume_utc()),
     })
 }
 
@@ -917,7 +919,7 @@ pub async fn set_user_rate_limit_override_core(
         name: saved.name,
         max_requests: saved.max_requests,
         updated_by: saved.updated_by,
-        updated_at: saved.updated_at.and_utc(),
+        updated_at: saved.updated_at.assume_utc(),
     })
 }
 

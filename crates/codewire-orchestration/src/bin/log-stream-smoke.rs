@@ -7,7 +7,6 @@
 use std::time::Duration;
 
 use anyhow::Context as _;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::{
     EnvironmentServiceClient, StreamLogsRequest, StreamLogsResponse,
     stream_logs_response::EventView,
@@ -16,6 +15,7 @@ use connectrpc::client::{ClientConfig, HttpClient};
 use reqwest::header::COOKIE;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 struct FixtureRows {
@@ -23,7 +23,7 @@ struct FixtureRows {
     tied: String,
     live: String,
     terminal: String,
-    tied_at: DateTime<Utc>,
+    tied_at: OffsetDateTime,
 }
 
 enum Observation {
@@ -83,7 +83,7 @@ impl FixtureRows {
             tied: format!("log_stream_smoke_{nonce}_01_tied"),
             live: format!("log_stream_smoke_{nonce}_02_live"),
             terminal: format!("log_stream_smoke_{nonce}_03_terminal"),
-            tied_at: Utc::now() + chrono::Duration::hours(1),
+            tied_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
         }
     }
 
@@ -186,7 +186,7 @@ async fn run_stream(
         "provision",
         "running",
         "late live row",
-        rows.tied_at + chrono::Duration::seconds(1),
+        rows.tied_at + time::Duration::seconds(1),
     )
     .await?;
     loop {
@@ -204,7 +204,7 @@ async fn run_stream(
         "complete",
         "completed",
         "terminal row",
-        rows.tied_at + chrono::Duration::seconds(2),
+        rows.tied_at + time::Duration::seconds(2),
     )
     .await?;
     loop {
@@ -275,7 +275,7 @@ async fn insert_and_notify(
     phase: &str,
     status: &str,
     message: &str,
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
 ) -> anyhow::Result<()> {
     let mut transaction = pool.begin().await.context("begin live log transaction")?;
     sqlx::query(

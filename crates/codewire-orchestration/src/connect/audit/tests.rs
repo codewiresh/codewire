@@ -1,7 +1,6 @@
 //! The read's answer: each stored kind as its typed proto, the actor as it
 //! was, and a row this build can't read left out.
 
-use chrono::{TimeZone, Utc};
 use serde_json::json;
 
 use super::*;
@@ -11,9 +10,7 @@ fn stored(kind: &str, action: &str, detail: serde_json::Value) -> StoredEvent {
         id: "aud-1".into(),
         kind: kind.into(),
         action: action.into(),
-        first_at: Utc
-            .with_ymd_and_hms(2026, 11, 23, 14, 2, 7)
-            .single()
+        first_at: codewire_orchestration_core::time_util::parse_rfc3339_utc("2026-11-23T14:02:07Z")
             .expect("a time"),
         last_at: None,
         count: 1,

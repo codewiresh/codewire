@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use time::{Duration, OffsetDateTime};
 
 /// How long a version is published before it signs, and how long it stays
 /// published after it stops.
@@ -71,7 +71,7 @@ struct KeyReadVersion {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeyVersion {
     pub(crate) version: u32,
-    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) created_at: OffsetDateTime,
     x: [u8; P256_COORDINATE_BYTES],
     y: [u8; P256_COORDINATE_BYTES],
 }
@@ -188,7 +188,7 @@ impl KeySet {
     /// verifier has had the version before it sees a token signed with it.
     pub(crate) fn signing_version(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<&KeyVersion, NotYetPublished> {
         self.versions
             .values()
@@ -197,7 +197,7 @@ impl KeySet {
             .ok_or(NotYetPublished)
     }
 
-    pub(crate) fn rotation_plan(&self, now: DateTime<Utc>) -> RotationPlan {
+    pub(crate) fn rotation_plan(&self, now: OffsetDateTime) -> RotationPlan {
         // A new key's first version has nothing to retire and is not due.
         let Ok(signing) = self.signing_version(now) else {
             return RotationPlan::default();
@@ -248,7 +248,7 @@ pub(crate) enum SigningRefusal {
 impl KeySet {
     /// The version that signs at `now`, from [`Self::signing_version`] and
     /// never a younger one, on a key whose custody is still pinned.
-    pub(crate) fn signing_key(&self, now: DateTime<Utc>) -> Result<SigningKey, SigningRefusal> {
+    pub(crate) fn signing_key(&self, now: OffsetDateTime) -> Result<SigningKey, SigningRefusal> {
         if !self.custody.is_pinned() {
             return Err(SigningRefusal::Drift);
         }
@@ -274,9 +274,7 @@ fn parse_version(number: &str, version: &KeyReadVersion) -> Option<KeyVersion> {
     if !number.bytes().all(|byte| byte.is_ascii_digit()) || number.starts_with('0') {
         return None;
     }
-    let created_at = DateTime::parse_from_rfc3339(&version.creation_time)
-        .ok()?
-        .with_timezone(&Utc);
+    let created_at = crate::time_util::parse_rfc3339_utc(&version.creation_time).ok()?;
     let (x, y) = p256_point_from_pem(&version.public_key)?;
     Some(KeyVersion {
         version: number.parse().ok()?,

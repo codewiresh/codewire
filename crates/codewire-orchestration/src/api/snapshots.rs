@@ -7,7 +7,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::credit_enforcement::CreditEnforcement;
 use codewire_server_core::org_deletion::{
@@ -16,6 +15,7 @@ use codewire_server_core::org_deletion::{
 };
 use codewire_server_core::{AppError, AppResult};
 use sqlx::{FromRow, PgPool};
+use time::OffsetDateTime;
 
 use super::ApiState;
 use super::environments::{
@@ -56,8 +56,8 @@ pub struct SnapshotRow {
     pub live_checkpoint_record: Option<serde_json::Value>,
     pub region: String,
     pub cell_id: String,
-    pub created_at: DateTime<Utc>,
-    pub last_used_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub last_used_at: OffsetDateTime,
 }
 
 /// A name is one visible token, so a command line and a later `--snapshot` can

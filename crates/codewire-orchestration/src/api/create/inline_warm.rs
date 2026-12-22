@@ -335,8 +335,13 @@ impl PendingCreatedAudit {
             from_snapshot: None,
             forked_from_environment: None,
         });
-        let event =
-            crate::audit::Event::once(&env.org_id, &env.id, self.actor, chrono::Utc::now(), what);
+        let event = crate::audit::Event::once(
+            &env.org_id,
+            &env.id,
+            self.actor,
+            time::OffsetDateTime::now_utc(),
+            what,
+        );
         Some(InlineCreatedAudit::new(event, self.recorded))
     }
 }
@@ -986,19 +991,19 @@ mod tests {
         use crate::api::network_policies::{
             EnforcedRevision, FailedClosedReason, RawEgressEnforcement,
         };
-        use chrono::{DateTime, NaiveDate, Utc};
         use codewire_egress_policy::BuiltinPolicy;
 
         let env = sample_plain_environment();
-        let state_changed_at = NaiveDate::from_ymd_opt(2026, 12, 8)
-            .unwrap()
-            .and_hms_opt(8, 1, 2)
+        let state_changed_at =
+            codewire_orchestration_core::time_util::parse_primitive_iso_or_space(
+                "2026-12-08T08:01:02",
+            )
             .unwrap();
         let started_at = state_changed_at;
-        let shutdown_at = NaiveDate::from_ymd_opt(2026, 12, 8)
-            .unwrap()
-            .and_hms_micro_opt(9, 1, 2, 123456)
-            .unwrap();
+        let shutdown_at = codewire_orchestration_core::time_util::parse_primitive_iso_or_space(
+            "2026-12-08T09:01:02.123456",
+        )
+        .unwrap();
 
         // 1. Fresh bind grace with no enforcement row yet -> Enforcing(None).
         let snap_pending = DirectCreateApiSnapshot {
@@ -1041,7 +1046,7 @@ mod tests {
 
         // 2. Fresh matching enforcement report -> Enforced(EnforcedRevision).
         let open_digest = BuiltinPolicy::Open.compile().digest().as_bytes().to_vec();
-        let reported_at = DateTime::<Utc>::from_naive_utc_and_offset(started_at, Utc);
+        let reported_at = started_at.assume_utc();
         let snap_enforced = DirectCreateApiSnapshot {
             egress_enforcement: RawEgressEnforcement {
                 lockdown_refused: Some(false),

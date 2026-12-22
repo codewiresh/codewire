@@ -10,13 +10,13 @@ use std::time::Duration as StdDuration;
 
 use buffa::EnumValue;
 use buffa_types::{Duration, Struct, Timestamp};
-use chrono::{DateTime, NaiveDateTime};
 use codewire_daemon_bridge::drain::{Restart, end_at, end_on, restart_end};
 use codewire_proto::codewire::v1 as proto;
 use codewire_server_core::connect::{auth_context, auth_user, is_synthetic, wire_error};
 use codewire_server_core::connect_error::ConnectError as RenderedConnectError;
 use codewire_server_core::{AppError, AppResult, ValidationIssue};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult, ServiceStream};
+use time::PrimitiveDateTime;
 
 use super::sandbox_self::{
     resolve_descendant_caller, resolve_self_or_descendant_caller, sandbox_acting_user,
@@ -1527,8 +1527,8 @@ fn proto_log_event(event: LogStreamEvent) -> AppResult<proto::StreamLogsResponse
         LogStreamEvent::Log(log) => Event::Log(Box::new(proto_environment_log(log)?)),
         LogStreamEvent::Heartbeat(sent_at) => Event::Heartbeat(Box::new(proto::StreamHeartbeat {
             sent_at: Some(Timestamp::from_unix(
-                sent_at.timestamp(),
-                sent_at.timestamp_subsec_nanos() as i32,
+                sent_at.unix_timestamp(),
+                sent_at.nanosecond() as i32,
             ))
             .into(),
             ..Default::default()
@@ -1888,31 +1888,33 @@ fn proto_access_grant(grant: AccessGrant) -> AppResult<proto::AccessGrant> {
 }
 
 fn proto_timestamp(value: &str) -> AppResult<Timestamp> {
-    let value = DateTime::parse_from_rfc3339(value).map_err(|error| {
-        tracing::error!(%error, timestamp = value, "environment timestamp invalid");
-        AppError::InternalMsg("failed to map environment timestamp".into())
-    })?;
+    let value =
+        codewire_orchestration_core::time_util::parse_rfc3339_utc(value).map_err(|error| {
+            tracing::error!(%error, timestamp = value, "environment timestamp invalid");
+            AppError::InternalMsg("failed to map environment timestamp".into())
+        })?;
     Ok(Timestamp::from_unix(
-        value.timestamp(),
-        value.timestamp_subsec_nanos() as i32,
+        value.unix_timestamp(),
+        value.nanosecond() as i32,
     ))
 }
 
 fn proto_postgres_timestamp(value: &str) -> AppResult<Timestamp> {
-    let value = NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").map_err(|error| {
-        tracing::error!(%error, timestamp = value, "environment access timestamp invalid");
-        AppError::InternalMsg("failed to map environment access timestamp".into())
-    })?;
-    let value = value.and_utc();
+    let value = codewire_orchestration_core::time_util::parse_primitive_iso_or_space(value)
+        .map_err(|error| {
+            tracing::error!(%error, timestamp = value, "environment access timestamp invalid");
+            AppError::InternalMsg("failed to map environment access timestamp".into())
+        })?;
+    let value = value.assume_utc();
     Ok(Timestamp::from_unix(
-        value.timestamp(),
-        value.timestamp_subsec_nanos() as i32,
+        value.unix_timestamp(),
+        value.nanosecond() as i32,
     ))
 }
 
-fn proto_naive_timestamp(value: NaiveDateTime) -> Timestamp {
-    let value = value.and_utc();
-    Timestamp::from_unix(value.timestamp(), value.timestamp_subsec_nanos() as i32)
+fn proto_naive_timestamp(value: PrimitiveDateTime) -> Timestamp {
+    let value = value.assume_utc();
+    Timestamp::from_unix(value.unix_timestamp(), value.nanosecond() as i32)
 }
 
 fn optional_timestamp(

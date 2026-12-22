@@ -16,11 +16,11 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org_deletion::run_organization_database_mutation;
 use codewire_server_core::{AppError, AppResult};
 use sqlx::{PgConnection, PgPool};
+use time::OffsetDateTime;
 
 use super::{audit, environment_in_org, is_org_admin, member_role, require_org_admin};
 use crate::api::environments::{coded, coded_owned, require_environment_access};
@@ -30,9 +30,9 @@ use crate::identity::groups::{GroupError, GroupGrantTtl, GroupName, GroupSet, MA
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupGrantView {
     pub group: String,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<OffsetDateTime>,
     pub granted_by: String,
-    pub granted_at: Option<DateTime<Utc>>,
+    pub granted_at: Option<OffsetDateTime>,
 }
 
 /// A Sandbox's active groups, sorted.
@@ -43,7 +43,7 @@ pub struct GroupsView {
     pub grants: Vec<GroupGrantView>,
     /// Zero, with no `updated_at`, for a Sandbox whose groups were never set.
     pub version: i64,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<OffsetDateTime>,
 }
 
 /// Why someone can run code in a Sandbox.
@@ -92,15 +92,15 @@ struct GroupsRow {
     groups: Vec<String>,
     version: i64,
     updated_by: String,
-    updated_at: DateTime<Utc>,
+    updated_at: OffsetDateTime,
 }
 
 #[derive(Clone, sqlx::FromRow)]
 struct ExpiringGrantRow {
     group_name: String,
     granted_by: String,
-    granted_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    granted_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
 }
 
 #[derive(sqlx::FromRow)]
@@ -110,9 +110,10 @@ struct CodeRunnerRow {
     reason: String,
 }
 
-fn whole_second_now() -> DateTime<Utc> {
-    let now = Utc::now();
-    DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now)
+fn whole_second_now() -> OffsetDateTime {
+    let now = OffsetDateTime::now_utc();
+    codewire_orchestration_core::time_util::from_unix_timestamp_parts(now.unix_timestamp(), 0)
+        .unwrap_or(now)
 }
 
 fn invalid_groups(error: GroupError) -> AppError {
@@ -140,7 +141,7 @@ async fn stored(
 async fn active_expiring_grants(
     connection: &mut PgConnection,
     environment_id: &str,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> AppResult<Vec<ExpiringGrantRow>> {
     Ok(sqlx::query_as(
         "SELECT group_name, granted_by, granted_at, expires_at \
@@ -157,7 +158,7 @@ async fn active_expiring_grants(
 async fn purge_expired_grants(
     connection: &mut PgConnection,
     environment_id: &str,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> AppResult<()> {
     sqlx::query(
         "DELETE FROM environment_identity_group_grants \
@@ -175,7 +176,7 @@ async fn upsert_groups_row(
     environment_id: &str,
     permanent_groups: &[String],
     actor_user_id: &str,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> AppResult<GroupsRow> {
     Ok(sqlx::query_as(
         "INSERT INTO environment_identity_groups \
@@ -263,7 +264,8 @@ pub async fn get_groups(
     let mut connection = pool.acquire().await?;
     environment_in_org(&mut connection, org_id, environment_id, "").await?;
     let row = stored(&mut connection, environment_id, "").await?;
-    let expiring = active_expiring_grants(&mut connection, environment_id, Utc::now()).await?;
+    let expiring =
+        active_expiring_grants(&mut connection, environment_id, OffsetDateTime::now_utc()).await?;
     Ok(build_view(environment_id, row, expiring))
 }
 
@@ -367,7 +369,7 @@ pub async fn grant_group(
             .any(|grant| grant.group_name == group.as_str());
         let (grant_view, changed, after_row, after_expiring) = match ttl {
             Some(ttl) => {
-                let expires_at = now + chrono::Duration::seconds(i64::from(ttl.seconds()));
+                let expires_at = now + time::Duration::seconds(i64::from(ttl.seconds()));
                 permanent.retain(|name| name != group.as_str());
                 let row =
                     upsert_groups_row(&mut tx, environment_id, &permanent, &user.user_id, now)
@@ -455,7 +457,7 @@ pub async fn grant_group(
                 "environment_id": environment_id,
                 "operation": "grant",
                 "group": group.as_str(),
-                "expires_at": grant_view.expires_at.map(|ts| ts.to_rfc3339()),
+                "expires_at": grant_view.expires_at.map(codewire_orchestration_core::time_util::format_rfc3339),
                 "ttl_seconds": ttl.map(GroupGrantTtl::seconds),
                 "granted_by": user.user_id,
                 "before": before_view.groups,
@@ -532,7 +534,7 @@ pub async fn revoke_group(
                 "environment_id": environment_id,
                 "operation": "revoke",
                 "group": group.as_str(),
-                "expires_at": previous_expires_at.map(|ts| ts.to_rfc3339()),
+                "expires_at": previous_expires_at.map(codewire_orchestration_core::time_util::format_rfc3339),
                 "granted_by": user.user_id,
                 "before": before_view.groups,
                 "after": after_view.groups,

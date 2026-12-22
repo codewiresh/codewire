@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, bail};
-use chrono::Utc;
 use codewire_metal_worker::migration::{
     AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse,
     DEFAULT_EPOCH_CERT_TTL_SECS, EpochCertificate, EpochIssueParams, EpochVerifier,
@@ -33,6 +32,7 @@ use codewire_metal_worker::overlay::{
 };
 use codewire_metal_worker::session::SessionRegistry;
 use codewire_metal_worker::types::{LaunchMode, VmRecord};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::MetalDriver;
@@ -94,7 +94,7 @@ impl MetalDriver {
         record: &VmRecord,
         node_idx: usize,
     ) -> anyhow::Result<OverlayRouteUpdate> {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let cert = self
             .epoch_authority
             .issue_certificate(EpochIssueParams {
@@ -126,7 +126,7 @@ impl MetalDriver {
 
     pub(super) async fn remove_overlay_route_for_vm(&self, record: &VmRecord) {
         self.sessions.close_vm_sessions(&record.vm_id);
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let Ok(cert) = self.epoch_authority.issue_certificate(EpochIssueParams {
             vm_id: record.vm_id.clone(),
             organization_id: record.organization_id.clone(),
@@ -265,7 +265,7 @@ impl MetalDriver {
         // Step 4 (Guardrail #4): Mint Ed25519 EpochCertificate(epoch + 1),
         // flip control-plane overlay route, and sync every worker's local
         // overlay table BEFORE unpausing target.
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let cert = self
             .epoch_authority
             .issue_certificate(EpochIssueParams {

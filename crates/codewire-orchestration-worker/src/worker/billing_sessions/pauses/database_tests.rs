@@ -4,8 +4,8 @@
 //! isolated test database are used.
 
 use anyhow::{Result, ensure};
-use chrono::{DateTime, Duration, SubsecRound, Utc};
 use sqlx::PgPool;
+use time::{Duration, OffsetDateTime};
 
 use super::super::database_tests::{ENV, SANDBOX, bind, member, seed_profile};
 use super::super::{Phase, reconcile};
@@ -16,7 +16,10 @@ const POD_NAME: &str = "cw-pool-1000m-4096mi-10gi-78909fe3-x7k2p";
 
 /// A bound `standard` Sandbox with an open running session last observed
 /// ten minutes ago; returns that time.
-async fn standard_session(db: &TestDatabase, runtime: &FakeRuntimeDriver) -> Result<DateTime<Utc>> {
+async fn standard_session(
+    db: &TestDatabase,
+    runtime: &FakeRuntimeDriver,
+) -> Result<OffsetDateTime> {
     seed_profile(db, "standard").await?;
     bind(&db.pool).await?;
     sqlx::query("UPDATE sandbox_environment_backend SET pod_name = $2 WHERE environment_id = $1")
@@ -26,7 +29,9 @@ async fn standard_session(db: &TestDatabase, runtime: &FakeRuntimeDriver) -> Res
         .await?;
     // No open session yet: it opens running at bind, unread.
     reconcile(&db.pool, runtime, &member(Phase::Running, "")).await;
-    let observed = (Utc::now() - Duration::minutes(10)).trunc_subsecs(3);
+    let observed = codewire_orchestration_core::time_util::truncate_to_millis(
+        OffsetDateTime::now_utc() - Duration::minutes(10),
+    );
     sqlx::query(
         "UPDATE sandbox_running_sessions SET started_at = $2 - interval '1 minute', \
                 last_observed_at = $2 \
@@ -43,31 +48,31 @@ async fn standard_session(db: &TestDatabase, runtime: &FakeRuntimeDriver) -> Res
     Ok(observed)
 }
 
-fn line(logged: DateTime<Utc>, text: &str) -> String {
+fn line(logged: OffsetDateTime, text: &str) -> String {
     format!(
         "{} {text}\n",
-        logged.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        codewire_orchestration_core::time_util::format_rfc3339_nanos(logged)
     )
 }
 
-fn pause(logged: DateTime<Utc>, event: &str, sequence: u64) -> String {
+fn pause(logged: OffsetDateTime, event: &str, sequence: u64) -> String {
     line(
         logged,
         &format!(
             "standard runtime: vm-pause-record {{\"event\":\"{event}\",\"generation\":1,\
              \"sequence\":{sequence},\"at_unix_ms\":{}}}",
-            logged.timestamp_millis()
+            codewire_orchestration_core::time_util::unix_timestamp_millis(logged)
         ),
     )
 }
 
-fn state(logged: DateTime<Utc>, state: &str, sequence: u64, since: DateTime<Utc>) -> String {
+fn state(logged: OffsetDateTime, state: &str, sequence: u64, since: OffsetDateTime) -> String {
     line(
         logged,
         &format!(
             "standard runtime: vm-pause-state {{\"generation\":1,\"sequence\":{sequence},\
              \"state\":\"{state}\",\"since_unix_ms\":{}}}",
-            since.timestamp_millis()
+            codewire_orchestration_core::time_util::unix_timestamp_millis(since)
         ),
     )
 }
@@ -80,9 +85,9 @@ fn script(runtime: &FakeRuntimeDriver, lines: &[String]) {
 /// review_reason, pause_sequence) of each session, oldest first.
 type Row = (
     String,
-    DateTime<Utc>,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
+    OffsetDateTime,
+    OffsetDateTime,
+    Option<OffsetDateTime>,
     Option<String>,
     Option<String>,
     Option<i64>,

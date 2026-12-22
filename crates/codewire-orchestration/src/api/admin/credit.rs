@@ -19,7 +19,7 @@ pub struct AdminCreditEntry {
     /// grant, usage, top_up or adjustment.
     pub kind: String,
     pub amount_nano_eur: i64,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: time::OffsetDateTime,
     pub reason: String,
     pub actor_user_id: String,
 }
@@ -126,7 +126,7 @@ pub(crate) async fn organization_credit(
         (
             String,
             i64,
-            chrono::DateTime<chrono::Utc>,
+            time::OffsetDateTime,
             Option<String>,
             Option<String>,
         ),

@@ -18,7 +18,7 @@ pub struct EnvironmentRow {
     pub env_type: String,
     pub state: String,
     pub desired_state: String,
-    pub external_cleanup_completed_at: Option<chrono::NaiveDateTime>,
+    pub external_cleanup_completed_at: Option<time::PrimitiveDateTime>,
     pub cpu_millicores: i32,
     pub memory_mb: i32,
     pub disk_gb: i32,

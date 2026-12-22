@@ -7,8 +7,8 @@
 //! lifecycle journal, and environment startup timing/summary port here, with
 //! the audited writes of one organization's environment quota.
 
-use chrono::{DateTime, Datelike, TimeZone, Utc};
 use std::borrow::Cow;
+use time::OffsetDateTime;
 
 use codewire_server_core::AppError;
 use codewire_server_core::AppResult;
@@ -111,11 +111,8 @@ pub(crate) async fn get_admin_stats_core(state: &ApiState) -> AppResult<AdminSta
         AppError::InternalMsg("failed to count active environments".into())
     })?;
 
-    let now = Utc::now();
-    let month_start = Utc
-        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
-        .single()
-        .ok_or_else(|| AppError::InternalMsg("failed to compute month start".into()))?;
+    let now = OffsetDateTime::now_utc();
+    let month_start = codewire_orchestration_core::time_util::month_start_utc(now);
 
     let (monthly_cpu_hours, monthly_memory_gb_hours, monthly_usage_nano_eur) =
         monthly_usage(&state.pool, month_start).await?;
@@ -133,7 +130,7 @@ pub(crate) async fn get_admin_stats_core(state: &ApiState) -> AppResult<AdminSta
 /// organization, from `month_start`.
 pub(crate) async fn monthly_usage(
     pool: &PgPool,
-    month_start: DateTime<Utc>,
+    month_start: OffsetDateTime,
 ) -> AppResult<(f64, f64, i64)> {
     // The records an organization's own Billing page reads (#5318), summed over
     // every organization: the hours from its running sessions, as billing's
@@ -218,7 +215,8 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
 
     let mut orgs = Vec::with_capacity(rows.len());
     for r in &rows {
-        let created_at: chrono::NaiveDateTime = r.try_get("created_at").map_err(AppError::from)?;
+        let created_at: time::PrimitiveDateTime =
+            r.try_get("created_at").map_err(AppError::from)?;
         orgs.push(AdminOrg {
             id: r.try_get("id").map_err(AppError::from)?,
             name: r.try_get("name").map_err(AppError::from)?,
@@ -334,7 +332,7 @@ pub(crate) async fn list_audit_logs_core(
 
     let mut entries = Vec::with_capacity(rows.len());
     for r in &rows {
-        let ts: chrono::NaiveDateTime = r.try_get("timestamp").map_err(AppError::from)?;
+        let ts: time::PrimitiveDateTime = r.try_get("timestamp").map_err(AppError::from)?;
         entries.push(AuditLogEntry {
             id: r.try_get("id").map_err(AppError::from)?,
             timestamp: format_time(ts),
@@ -430,8 +428,7 @@ pub(crate) async fn list_admin_environment_lifecycle_journal_core(
 
     let mut entries = Vec::with_capacity(rows.len());
     for r in &rows {
-        let created_at: chrono::DateTime<chrono::Utc> =
-            r.try_get("created_at").map_err(AppError::from)?;
+        let created_at: time::OffsetDateTime = r.try_get("created_at").map_err(AppError::from)?;
         let metadata: Option<serde_json::Value> = r.try_get("metadata").map_err(AppError::from)?;
         entries.push(AdminEnvironmentLifecycleJournalEntry {
             id: r.try_get("id").map_err(AppError::from)?,
@@ -445,7 +442,9 @@ pub(crate) async fn list_admin_environment_lifecycle_journal_core(
             checkpoint: r.try_get("checkpoint").map_err(AppError::from)?,
             reason: r.try_get("reason").map_err(AppError::from)?,
             metadata: metadata.unwrap_or(serde_json::Value::Null),
-            created_at: format_time(created_at.naive_utc()),
+            created_at: format_time(codewire_orchestration_core::time_util::to_primitive_utc(
+                created_at,
+            )),
         });
     }
 
@@ -644,7 +643,7 @@ async fn startup_summary(
         .collect();
 
     Ok(AdminEnvironmentStartupSummary {
-        generated_at: format_time(Utc::now().naive_utc()),
+        generated_at: format_time(codewire_orchestration_core::time_util::utc_naive_now()),
         window_minutes,
         starting_backlog_count: row
             .try_get("starting_backlog_count")
@@ -693,7 +692,7 @@ async fn startup_timings(
     pool: &sqlx::PgPool,
     environment_id: &str,
 ) -> AppResult<AdminEnvironmentStartupTimings> {
-    let created_at: chrono::NaiveDateTime =
+    let created_at: time::PrimitiveDateTime =
         sqlx::query_scalar(r#"SELECT created_at FROM environments WHERE id = $1"#)
             .bind(environment_id)
             .fetch_optional(pool)
@@ -725,7 +724,7 @@ async fn startup_timings(
         std::collections::HashMap::with_capacity(STARTUP_PHASES.len());
     for r in &rows {
         let phase: String = r.try_get("phase").map_err(AppError::from)?;
-        let phase_created_at: chrono::DateTime<Utc> =
+        let phase_created_at: time::OffsetDateTime =
             r.try_get("created_at").map_err(AppError::from)?;
         let metadata: Option<serde_json::Value> = r.try_get("metadata").map_err(AppError::from)?;
         let metadata = metadata.unwrap_or(serde_json::Value::Null);
@@ -738,7 +737,9 @@ async fn startup_timings(
                 message: r.try_get("message").map_err(AppError::from)?,
                 duration_ms,
                 metadata,
-                created_at: format_time(phase_created_at.naive_utc()),
+                created_at: format_time(codewire_orchestration_core::time_util::to_primitive_utc(
+                    phase_created_at,
+                )),
             },
         );
     }
@@ -1030,7 +1031,7 @@ pub(crate) async fn set_organization_automations_core(
         crate::api::automations::scheduler::advance_stale_schedules_in(
             &mut transaction,
             organization_id,
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
         )
         .await?;
     }
@@ -1583,7 +1584,7 @@ pub struct AdminOrganizationMember {
     pub user_id: String,
     pub email: String,
     pub role: String,
-    pub joined_at: Option<chrono::NaiveDateTime>,
+    pub joined_at: Option<time::PrimitiveDateTime>,
 }
 
 /// A live (active, trialing or past_due) subscription.
@@ -1593,7 +1594,7 @@ pub struct AdminOrganizationSubscription {
     pub kind: &'static str,
     pub plan: String,
     pub status: String,
-    pub updated_at: Option<chrono::NaiveDateTime>,
+    pub updated_at: Option<time::PrimitiveDateTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1617,10 +1618,10 @@ pub struct AdminOrganizationUsage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminOrganizationApiKey {
     pub name: String,
-    pub created_at: Option<chrono::NaiveDateTime>,
-    pub last_used_at: Option<chrono::NaiveDateTime>,
+    pub created_at: Option<time::PrimitiveDateTime>,
+    pub last_used_at: Option<time::PrimitiveDateTime>,
     pub disabled: bool,
-    pub expires_at: Option<chrono::NaiveDateTime>,
+    pub expires_at: Option<time::PrimitiveDateTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1628,7 +1629,7 @@ pub struct AdminOrganizationOverview {
     pub id: String,
     pub name: String,
     pub slug: String,
-    pub created_at: Option<chrono::NaiveDateTime>,
+    pub created_at: Option<time::PrimitiveDateTime>,
     pub dedicated_cpu: bool,
     pub agent_chat: bool,
     pub automations: bool,
@@ -1660,7 +1661,7 @@ pub(crate) async fn get_organization_overview_core(
         id: String,
         name: String,
         slug: String,
-        created_at: Option<chrono::NaiveDateTime>,
+        created_at: Option<time::PrimitiveDateTime>,
         billing_plan: String,
         billing_status: String,
         billing_exempt: bool,
@@ -1709,7 +1710,7 @@ pub(crate) async fn get_organization_overview_core(
         return Err(AppError::NotFound("organization not found".into()));
     };
 
-    let members = sqlx::query_as::<_, (String, String, String, Option<chrono::NaiveDateTime>)>(
+    let members = sqlx::query_as::<_, (String, String, String, Option<time::PrimitiveDateTime>)>(
         r#"SELECT m.user_id, COALESCE(u.email, ''), m.role, m.created_at
            FROM org_members m LEFT JOIN users u ON u.id = m.user_id
            WHERE m.org_id = $1
@@ -1731,7 +1732,7 @@ pub(crate) async fn get_organization_overview_core(
     .collect();
 
     let subscriptions =
-        sqlx::query_as::<_, (String, String, String, Option<chrono::NaiveDateTime>)>(
+        sqlx::query_as::<_, (String, String, String, Option<time::PrimitiveDateTime>)>(
             r#"SELECT 'environment', plan, status, updated_at FROM environment_subscriptions
              WHERE org_id = $1 AND status IN ('active', 'trialing', 'past_due')
            UNION ALL
@@ -1766,10 +1767,10 @@ pub(crate) async fn get_organization_overview_core(
         _,
         (
             String,
-            Option<chrono::NaiveDateTime>,
-            Option<chrono::NaiveDateTime>,
+            Option<time::PrimitiveDateTime>,
+            Option<time::PrimitiveDateTime>,
             bool,
-            Option<chrono::NaiveDateTime>,
+            Option<time::PrimitiveDateTime>,
         ),
     >(
         r#"SELECT name, created_at, last_used_at, disabled_at IS NOT NULL, expires_at

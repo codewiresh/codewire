@@ -178,8 +178,8 @@ async fn main() -> anyhow::Result<()> {
     let terminal: (
         String,
         String,
-        Option<chrono::NaiveDateTime>,
-        Option<chrono::NaiveDateTime>,
+        Option<time::PrimitiveDateTime>,
+        Option<time::PrimitiveDateTime>,
     ) = sqlx::query_as(
         "SELECT state, desired_state, destroyed_at, external_cleanup_completed_at
                FROM environments WHERE id = $1",

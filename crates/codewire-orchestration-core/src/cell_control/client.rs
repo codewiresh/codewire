@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use buffa_types::google::protobuf::Timestamp;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::internal::v1::{
     CellControlServiceClient, CellUsageSample, LookupEnvironmentExistenceRequest,
     ReportCheckpointMetadataRequest, ReportEnvironmentStateRequest, ReportSnapshotMetadataRequest,
@@ -20,6 +19,7 @@ use codewire_proto::codewire::internal::v1::{
 use codewire_tls::ConnectOriginTransport;
 use connectrpc::client::ClientConfig;
 use connectrpc::{ConnectError, ErrorCode};
+use time::OffsetDateTime;
 
 use super::{
     CellControlError, CellEnvironmentExistence, CellEnvironmentState, CheckpointMetadataReport,
@@ -107,10 +107,10 @@ impl ConnectCellControlClient {
     }
 }
 
-fn utc_to_timestamp(ts: DateTime<Utc>) -> Timestamp {
+fn utc_to_timestamp(ts: OffsetDateTime) -> Timestamp {
     Timestamp {
-        seconds: ts.timestamp(),
-        nanos: i32::try_from(ts.timestamp_subsec_nanos()).unwrap_or(0),
+        seconds: ts.unix_timestamp(),
+        nanos: i32::try_from(ts.nanosecond()).unwrap_or(0),
         ..Default::default()
     }
 }

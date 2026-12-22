@@ -981,16 +981,16 @@ fn proto_node_maintenance_run(
         state: run.state.as_str().to_owned(),
         estimated_minutes: run.estimated_minutes,
         created_at: Some(Timestamp {
-            seconds: run.created_at.timestamp(),
-            nanos: i32::try_from(run.created_at.timestamp_subsec_nanos()).unwrap_or(0),
+            seconds: run.created_at.unix_timestamp(),
+            nanos: i32::try_from(run.created_at.nanosecond()).unwrap_or(0),
             ..Default::default()
         })
         .into(),
         completed_at: run
             .completed_at
             .map(|at| Timestamp {
-                seconds: at.timestamp(),
-                nanos: i32::try_from(at.timestamp_subsec_nanos()).unwrap_or(0),
+                seconds: at.unix_timestamp(),
+                nanos: i32::try_from(at.nanosecond()).unwrap_or(0),
                 ..Default::default()
             })
             .into(),
@@ -1184,9 +1184,9 @@ fn proto_cluster_capacity(
     }
 }
 
-fn proto_naive_timestamp(value: chrono::NaiveDateTime) -> Timestamp {
-    let value = value.and_utc();
-    Timestamp::from_unix(value.timestamp(), value.timestamp_subsec_nanos() as i32)
+fn proto_naive_timestamp(value: time::PrimitiveDateTime) -> Timestamp {
+    let value = value.assume_utc();
+    Timestamp::from_unix(value.unix_timestamp(), value.nanosecond() as i32)
 }
 
 fn proto_organization_overview(
@@ -1254,7 +1254,10 @@ fn proto_organization_overview(
                 .map(|entry| ProtoCreditLedgerEntry {
                     kind: entry.kind,
                     amount_nano_eur: entry.amount_nano_eur,
-                    created_at: Some(proto_naive_timestamp(entry.created_at.naive_utc())).into(),
+                    created_at: Some(proto_naive_timestamp(
+                        codewire_orchestration_core::time_util::to_primitive_utc(entry.created_at),
+                    ))
+                    .into(),
                     reason: entry.reason,
                     actor_user_id: entry.actor_user_id,
                     ..Default::default()
@@ -1292,8 +1295,8 @@ fn proto_feedback(value: feedback::FeedbackRow) -> ProtoFeedbackEntry {
     ProtoFeedbackEntry {
         id: value.id,
         created_at: Some(Timestamp::from_unix(
-            value.created_at.timestamp(),
-            value.created_at.timestamp_subsec_nanos() as i32,
+            value.created_at.unix_timestamp(),
+            value.created_at.nanosecond() as i32,
         ))
         .into(),
         user_id: value.user_id,
@@ -1424,13 +1427,14 @@ fn request_window_minutes(window: Option<(i64, i32)>) -> AppResult<i32> {
 }
 
 fn proto_timestamp(value: &str) -> AppResult<Timestamp> {
-    let value = chrono::DateTime::parse_from_rfc3339(value).map_err(|error| {
-        tracing::error!(%error, value, "admin: map timestamp into protobuf");
-        AppError::InternalMsg("failed to map admin timestamp".into())
-    })?;
+    let value =
+        codewire_orchestration_core::time_util::parse_rfc3339_utc(value).map_err(|error| {
+            tracing::error!(%error, value, "admin: map timestamp into protobuf");
+            AppError::InternalMsg("failed to map admin timestamp".into())
+        })?;
     Ok(Timestamp::from_unix(
-        value.timestamp(),
-        value.timestamp_subsec_nanos() as i32,
+        value.unix_timestamp(),
+        value.nanosecond() as i32,
     ))
 }
 

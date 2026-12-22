@@ -8,11 +8,11 @@
 //! organization.
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::{AppError, AppResult};
 use sha2::{Digest as _, Sha256};
 use sqlx::{FromRow, PgPool};
+use time::{Duration, OffsetDateTime};
 
 use super::ApiState;
 use super::environments::{coded, require_org_member};
@@ -46,9 +46,9 @@ pub struct EnvironmentImportRow {
     pub include_home: bool,
     pub source_arch: String,
     pub failure_code: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
 }
 
 /// Normalized, validated import admission parameters.
@@ -200,7 +200,7 @@ pub async fn insert_import_in(
         ));
     }
 
-    let expires_at = Utc::now() + Duration::seconds(IMPORT_IDLE_TIMEOUT_SECONDS);
+    let expires_at = OffsetDateTime::now_utc() + Duration::seconds(IMPORT_IDLE_TIMEOUT_SECONDS);
     let row = sqlx::query_as::<_, EnvironmentImportRow>(
         "INSERT INTO environment_imports
              (environment_id, org_id, created_by, state, archive_sha256,
@@ -299,7 +299,7 @@ pub async fn upload_import_part_core(
     }
 
     let next_i64 = i64::try_from(next).unwrap_or(i64::MAX);
-    let expires_at = Utc::now() + Duration::seconds(IMPORT_IDLE_TIMEOUT_SECONDS);
+    let expires_at = OffsetDateTime::now_utc() + Duration::seconds(IMPORT_IDLE_TIMEOUT_SECONDS);
     let updated = sqlx::query_as::<_, EnvironmentImportRow>(
         "UPDATE environment_imports
             SET state = 'uploading',

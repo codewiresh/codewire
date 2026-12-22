@@ -322,7 +322,7 @@ async fn a_session_open_at_the_destroy_ends_at_its_last_observation() {
 async fn historical_destroyed_row_is_verified_not_backfilled_by_assumption() {
     let Some(pool) = pool().await else { return };
     let fixture = seed(&pool, "destroyed").await;
-    let before: Option<chrono::NaiveDateTime> =
+    let before: Option<time::PrimitiveDateTime> =
         sqlx::query_scalar("SELECT external_cleanup_completed_at FROM environments WHERE id = $1")
             .bind(&fixture.env_id)
             .fetch_one(&pool)
@@ -334,7 +334,7 @@ async fn historical_destroyed_row_is_verified_not_backfilled_by_assumption() {
         .complete_external_cleanup(&fixture.env_id, true, proof(&pool).await)
         .await
         .unwrap();
-    let after: Option<chrono::NaiveDateTime> =
+    let after: Option<time::PrimitiveDateTime> =
         sqlx::query_scalar("SELECT external_cleanup_completed_at FROM environments WHERE id = $1")
             .bind(&fixture.env_id)
             .fetch_one(&pool)

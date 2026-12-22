@@ -130,8 +130,8 @@ struct TrustReportRow {
 
 #[derive(Debug, Clone)]
 struct PersistedAttestationRow {
-    attested_at: chrono::DateTime<chrono::Utc>,
-    verified_at: chrono::DateTime<chrono::Utc>,
+    attested_at: time::OffsetDateTime,
+    verified_at: time::OffsetDateTime,
     tee: String,
     report_version: i32,
     vmpl: i32,
@@ -492,13 +492,11 @@ fn trust_sections(
         let mut metadata = BTreeMap::from([
             (
                 "attested_at".to_string(),
-                row.attested_at
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                codewire_orchestration_core::time_util::format_rfc3339_secs(row.attested_at),
             ),
             (
                 "verified_at".to_string(),
-                row.verified_at
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                codewire_orchestration_core::time_util::format_rfc3339_secs(row.verified_at),
             ),
             ("report_version".to_string(), row.report_version.to_string()),
             ("vmpl".to_string(), row.vmpl.to_string()),
@@ -866,8 +864,16 @@ mod tests {
         // With a cryptographically verified per-Pod EAR row, real sanitized
         // hardware/TCB/Trustee evidence and provenance are returned.
         let persisted = PersistedAttestationRow {
-            attested_at: chrono::DateTime::from_timestamp(1_797_000_000, 0).unwrap(),
-            verified_at: chrono::DateTime::from_timestamp(1_797_000_002, 0).unwrap(),
+            attested_at: codewire_orchestration_core::time_util::from_unix_timestamp_parts(
+                1_797_000_000,
+                0,
+            )
+            .unwrap(),
+            verified_at: codewire_orchestration_core::time_util::from_unix_timestamp_parts(
+                1_797_000_002,
+                0,
+            )
+            .unwrap(),
             tee: "sev-snp".to_string(),
             report_version: 5,
             vmpl: 0,

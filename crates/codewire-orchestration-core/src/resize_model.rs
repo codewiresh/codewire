@@ -2,11 +2,11 @@
 //! scanner shared between the API handlers, resize worker, and metrics.
 
 use axum::http::StatusCode;
-use chrono::NaiveDateTime;
 use codewire_server_core::AppResult;
 use serde::Serialize;
 use sqlx::Row;
 use sqlx::postgres::PgRow;
+use time::PrimitiveDateTime;
 
 use crate::errors::coded_owned;
 use crate::runtime::ResizeState;
@@ -118,9 +118,12 @@ pub struct EnvironmentResizeOperation {
     pub reserved_memory_mb: i32,
     pub failure: Option<EnvironmentResizeFailure>,
     pub previous_pod_uid: Option<String>,
-    pub created_at: NaiveDateTime,
-    pub updated_at: NaiveDateTime,
-    pub completed_at: Option<NaiveDateTime>,
+    #[serde(serialize_with = "crate::time_util::serialize_primitive_iso")]
+    pub created_at: PrimitiveDateTime,
+    #[serde(serialize_with = "crate::time_util::serialize_primitive_iso")]
+    pub updated_at: PrimitiveDateTime,
+    #[serde(serialize_with = "crate::time_util::serialize_primitive_iso_option")]
+    pub completed_at: Option<PrimitiveDateTime>,
 }
 
 impl EnvironmentResizeOperation {

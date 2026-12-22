@@ -203,14 +203,14 @@ async fn db_rewriting_the_same_pod_is_idempotent() -> Result<()> {
     let result = async {
         seed(&db).await?;
         ensure!(fenced_write(&db.pool, &record(ENV_A, POD_1)).await? == WriteOutcome::Recorded);
-        let first: (chrono::DateTime<chrono::Utc>,) = sqlx::query_as(
+        let first: (time::OffsetDateTime,) = sqlx::query_as(
             "SELECT bound_at FROM sandbox_environment_backend WHERE environment_id = $1",
         )
         .bind(ENV_A)
         .fetch_one(&db.pool)
         .await?;
         ensure!(fenced_write(&db.pool, &record(ENV_A, POD_1)).await? == WriteOutcome::Unchanged);
-        let second: (chrono::DateTime<chrono::Utc>,) = sqlx::query_as(
+        let second: (time::OffsetDateTime,) = sqlx::query_as(
             "SELECT bound_at FROM sandbox_environment_backend WHERE environment_id = $1",
         )
         .bind(ENV_A)

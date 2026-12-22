@@ -14,10 +14,10 @@
 //! The check and the write hold one transaction-scoped lock per Sandbox,
 //! kind and hour, so two writers can't both take the last place.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sqlx::PgConnection;
+use time::OffsetDateTime;
 
 use super::event::{Columns, RefusalOverflow, What};
 use super::store::{AuditError, Event};
@@ -83,7 +83,7 @@ pub(super) async fn overflowed(
     connection: &mut PgConnection,
     event: &Event,
     columns: &Columns,
-    hour: DateTime<Utc>,
+    hour: OffsetDateTime,
     pending_key: &str,
 ) -> Result<bool, AuditError> {
     // The overflow and dropped rows name no destination subject, so they are
@@ -96,7 +96,7 @@ pub(super) async fn overflowed(
     if columns.action == read.action || columns.action == "dropped" {
         return Ok(false);
     }
-    let hour_key = hour.to_rfc3339();
+    let hour_key = crate::time_util::format_rfc3339(hour);
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!(
             "sandbox-audit-bound|{}|{}|{hour_key}",

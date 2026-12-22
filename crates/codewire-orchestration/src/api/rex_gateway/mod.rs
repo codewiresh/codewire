@@ -662,7 +662,8 @@ async fn handle_control(
     let client_id = format!("client:{}", uuid::Uuid::new_v4());
     let host_id = host_id_for_mesh(&org_id, &network_id);
     let instance_id = uuid::Uuid::new_v4().to_string();
-    let started_at = chrono::Utc::now().to_rfc3339();
+    let started_at =
+        codewire_orchestration_core::time_util::format_rfc3339(time::OffsetDateTime::now_utc());
 
     let Some(Ok(Message::Text(hello_text))) = ws.next().await else {
         return;

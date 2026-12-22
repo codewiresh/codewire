@@ -226,13 +226,13 @@ async fn db_running_again_clears_any_old_reason_and_another_failure_replaces_the
 }
 
 /// A running sandbox as liveness reads it, `running_for` after it got there.
-fn liveness_row(generation: i64, running_for: chrono::Duration) -> LivenessRow {
+fn liveness_row(generation: i64, running_for: time::Duration) -> LivenessRow {
     LivenessRow {
         id: ENVIRONMENT.into(),
         state: "running".into(),
         desired_state: "started".into(),
         operation_generation: generation,
-        state_changed_at: chrono::Utc::now() - running_for,
+        state_changed_at: time::OffsetDateTime::now_utc() - running_for,
         restarted_at: None,
         restart_cause: None,
         namespace: "stopped-sandboxes".into(),
@@ -281,9 +281,9 @@ async fn db_a_failed_pod_asks_for_recovery_once_it_is_marked() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
+        let row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
         let failed = runtime_reporting(false, "PodFailed", "Failed");
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
 
         // Nothing else would look at it for five minutes (#3851).
         let asked = observe_sandbox_liveness(&db.pool, &failed, now, &row).await;
@@ -310,10 +310,12 @@ async fn db_a_sandbox_that_fails_soon_after_starting_waits_for_the_sweep() -> Re
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let row = liveness_row(generation(&db.pool).await?, chrono::Duration::seconds(10));
+        let row = liveness_row(generation(&db.pool).await?, time::Duration::seconds(10));
         let failed = runtime_reporting(false, "PodFailed", "Failed");
 
-        let asked = observe_sandbox_liveness(&db.pool, &failed, chrono::Utc::now(), &row).await;
+        let asked =
+            observe_sandbox_liveness(&db.pool, &failed, time::OffsetDateTime::now_utc(), &row)
+                .await;
         ensure!(asked.is_none(), "{asked:?}");
         // It is still marked, so the user is told and the sweep can find it.
         let (state, code, _) = self::row(&db.pool).await?;
@@ -334,8 +336,8 @@ async fn db_a_healthy_runtime_marks_nothing_and_a_replaced_one_is_starting() -> 
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
-        let now = chrono::Utc::now();
+        let row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
+        let now = time::OffsetDateTime::now_utc();
 
         let healthy = runtime_reporting(true, "", "Running");
         let asked = observe_sandbox_liveness(&db.pool, &healthy, now, &row).await;
@@ -379,10 +381,11 @@ async fn db_a_moved_address_on_the_same_pod_stays_running() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
+        let row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
         let mut moved = runtime_reporting(true, "", "Running");
         moved.probe.pod_ip = "10.0.0.2".into();
-        let asked = observe_sandbox_liveness(&db.pool, &moved, chrono::Utc::now(), &row).await;
+        let asked =
+            observe_sandbox_liveness(&db.pool, &moved, time::OffsetDateTime::now_utc(), &row).await;
         ensure!(asked.is_some(), "no reconcile asked for");
         let (state, code, _) = self::row(&db.pool).await?;
         ensure!(state == "running" && code.is_none(), "{state} {code:?}");
@@ -392,8 +395,8 @@ async fn db_a_moved_address_on_the_same_pod_stays_running() -> Result<()> {
     db.finish(result).await
 }
 
-fn deleting_at(at: chrono::DateTime<chrono::Utc>) -> k8s_openapi::jiff::Timestamp {
-    k8s_openapi::jiff::Timestamp::from_second(at.timestamp()).unwrap()
+fn deleting_at(at: time::OffsetDateTime) -> k8s_openapi::jiff::Timestamp {
+    k8s_openapi::jiff::Timestamp::from_second(at.unix_timestamp()).unwrap()
 }
 
 /// #3944: a daemon repair deletes the Pod, whose containers then exit. On the
@@ -405,9 +408,9 @@ async fn db_a_pod_a_repair_is_deleting_marks_nothing_however_it_exited() -> Resu
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let mut row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
+        let mut row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
         row.runtime_mutation_active = true;
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
 
         for (reason, phase) in [("PodSucceeded", "Succeeded"), ("PodFailed", "Failed")] {
             let mut leaving = runtime_reporting(false, reason, phase);
@@ -434,8 +437,8 @@ async fn db_the_gap_before_a_replacement_asks_for_a_start_and_marks_no_error() -
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
-        let now = chrono::Utc::now();
+        let row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
+        let now = time::OffsetDateTime::now_utc();
 
         let mut gone = runtime_reporting(false, "PodSucceeded", "");
         gone.probe.pod_exists = false;
@@ -467,8 +470,8 @@ async fn db_a_claim_still_reporting_the_old_pods_failure_is_a_replacement() -> R
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
-        let now = chrono::Utc::now();
+        let row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
+        let now = time::OffsetDateTime::now_utc();
 
         for phase in ["Pending", "Running"] {
             set_state(&db.pool, "running").await?;
@@ -491,10 +494,10 @@ async fn db_a_pod_that_really_finished_still_marks_an_error() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
+        let row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
         let finished = runtime_reporting(false, "PodSucceeded", "Succeeded");
 
-        observe_sandbox_liveness(&db.pool, &finished, chrono::Utc::now(), &row).await;
+        observe_sandbox_liveness(&db.pool, &finished, time::OffsetDateTime::now_utc(), &row).await;
         let (state, _, reason) = self::row(&db.pool).await?;
         ensure!(state == "error", "{state}");
         ensure!(
@@ -514,19 +517,19 @@ async fn db_a_pod_stuck_being_deleted_marks_an_error_after_the_grace() -> Result
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let mut row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
+        let mut row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
         row.runtime_mutation_active = true;
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let mut stuck = runtime_reporting(false, "PodSucceeded", "Succeeded");
 
-        stuck.probe.pod_deleting_at = Some(deleting_at(now - chrono::Duration::seconds(59)));
+        stuck.probe.pod_deleting_at = Some(deleting_at(now - time::Duration::seconds(59)));
         observe_sandbox_liveness(&db.pool, &stuck, now, &row).await;
         ensure!(
             self::row(&db.pool).await?.0 == "running",
             "marked inside the grace"
         );
 
-        stuck.probe.pod_deleting_at = Some(deleting_at(now - chrono::Duration::seconds(61)));
+        stuck.probe.pod_deleting_at = Some(deleting_at(now - time::Duration::seconds(61)));
         observe_sandbox_liveness(&db.pool, &stuck, now, &row).await;
         ensure!(
             self::row(&db.pool).await?.0 == "error",
@@ -546,8 +549,8 @@ async fn db_a_pod_deleted_from_outside_is_starting_at_once() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
-        let now = chrono::Utc::now();
+        let row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
+        let now = time::OffsetDateTime::now_utc();
         let mut leaving = runtime_reporting(false, "PodSucceeded", "Succeeded");
         leaving.probe.pod_deleting_at = Some(deleting_at(now));
 
@@ -571,12 +574,14 @@ async fn db_a_pod_a_repair_replaced_stays_running() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let mut row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
+        let mut row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
         row.runtime_mutation_active = true;
         let mut replaced = runtime_reporting(false, "SandboxNotReady", "Pending");
         replaced.probe.pod_uid = "new-pod-uid".into();
 
-        let asked = observe_sandbox_liveness(&db.pool, &replaced, chrono::Utc::now(), &row).await;
+        let asked =
+            observe_sandbox_liveness(&db.pool, &replaced, time::OffsetDateTime::now_utc(), &row)
+                .await;
         ensure!(asked.is_some(), "no reconcile asked for");
         let (state, code, _) = self::row(&db.pool).await?;
         ensure!(state == "running" && code.is_none(), "{state} {code:?}");
@@ -593,13 +598,15 @@ async fn db_a_pod_replaced_under_setup_stays_running() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let mut row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
+        let mut row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
         row.setup_owner_generation = Some(row.operation_generation);
         row.setup_owner_status = "running".into();
         let mut replaced = runtime_reporting(false, "SandboxNotReady", "Pending");
         replaced.probe.pod_uid = "new-pod-uid".into();
 
-        let asked = observe_sandbox_liveness(&db.pool, &replaced, chrono::Utc::now(), &row).await;
+        let asked =
+            observe_sandbox_liveness(&db.pool, &replaced, time::OffsetDateTime::now_utc(), &row)
+                .await;
         ensure!(asked.is_none(), "{asked:?}");
         let (state, code, _) = self::row(&db.pool).await?;
         ensure!(state == "running" && code.is_none(), "{state} {code:?}");
@@ -831,8 +838,8 @@ async fn db_a_running_pod_being_deleted_is_starting_at_once() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
-        let now = chrono::Utc::now();
+        let row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
+        let now = time::OffsetDateTime::now_utc();
         let mut terminating = runtime_reporting(true, "", "Running");
         terminating.probe.pod_deleting_at = Some(deleting_at(now));
 
@@ -852,9 +859,9 @@ async fn db_a_running_pod_a_repair_is_deleting_stays_running() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed(&db, "running").await?;
-        let mut row = liveness_row(generation(&db.pool).await?, chrono::Duration::minutes(10));
+        let mut row = liveness_row(generation(&db.pool).await?, time::Duration::minutes(10));
         row.runtime_mutation_active = true;
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let mut terminating = runtime_reporting(true, "", "Running");
         terminating.probe.pod_deleting_at = Some(deleting_at(now));
 
@@ -1383,7 +1390,7 @@ async fn db_direct_warm_pod_deleted_triggers_auto_recovery_and_runtime_replaced_
         // Pod deleted -> probe has no claim and no pod.
         let deleted_runtime = FakeRuntimeDriver::default();
         let asked =
-            observe_sandbox_liveness(pool, &deleted_runtime, chrono::Utc::now(), &rows[0]).await;
+            observe_sandbox_liveness(pool, &deleted_runtime, time::OffsetDateTime::now_utc(), &rows[0]).await;
         ensure!(
             asked == Some("workspace runtime is being replaced"),
             "deleted direct Pod must trigger immediate recovery reconcile, got {asked:?}"
@@ -1798,10 +1805,11 @@ async fn db_a_lost_node_records_node_lost_once_it_runs_again() -> Result<()> {
     let result = async {
         seed(&db, "running").await?;
         let pool = &db.pool;
-        let row = liveness_row(generation(pool).await?, chrono::Duration::minutes(10));
+        let row = liveness_row(generation(pool).await?, time::Duration::minutes(10));
         let lost = runtime_reporting(false, "NodeLost", "Running");
 
-        let asked = observe_sandbox_liveness(pool, &lost, chrono::Utc::now(), &row).await;
+        let asked =
+            observe_sandbox_liveness(pool, &lost, time::OffsetDateTime::now_utc(), &row).await;
         ensure!(asked.is_none(), "{asked:?}");
         let (state, code, _) = self::row(pool).await?;
         ensure!(state == "error" && code.is_none(), "{state} {code:?}");
@@ -1849,12 +1857,12 @@ async fn db_a_running_sandbox_marked_error_or_reconcile_failed_records_its_resta
         seed(&db, "running").await?;
         let pool = &db.pool;
         let svc = Service::for_pool(pool.clone());
-        let row = liveness_row(generation(pool).await?, chrono::Duration::minutes(10));
+        let row = liveness_row(generation(pool).await?, time::Duration::minutes(10));
         let mut gone = runtime_reporting(true, "", "Running");
         gone.probe.claim_exists = false;
 
         // 1. Missing claim in liveness -> error -> running records runtime_replaced.
-        let asked = observe_sandbox_liveness(pool, &gone, chrono::Utc::now(), &row).await;
+        let asked = observe_sandbox_liveness(pool, &gone, time::OffsetDateTime::now_utc(), &row).await;
         ensure!(asked.is_none(), "{asked:?}");
         ensure!(self::row(pool).await?.0 == "error", "not marked");
         set_state(pool, "running").await?;
@@ -2081,10 +2089,10 @@ async fn db_replacement_fuse_trips_on_second_failure_and_resets_on_explicit_star
         .await?;
         let svc = Service::for_pool(pool.clone());
         let failed = runtime_reporting(false, "PodFailed", "Failed");
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
 
         // 1. First failure after >=60s uptime: allowed to recover once.
-        let mut first_row = liveness_row(op_gen, chrono::Duration::seconds(120));
+        let mut first_row = liveness_row(op_gen, time::Duration::seconds(120));
         first_row.restarted_at = None;
         first_row.restart_cause = None;
         let reason = observe_sandbox_liveness(pool, &failed, now, &first_row).await;
@@ -2107,7 +2115,7 @@ async fn db_replacement_fuse_trips_on_second_failure_and_resets_on_explicit_star
         ensure!(rows[0].restarted_at.is_some());
         ensure!(rows[0].restart_cause.as_deref() == Some("pod_failed"));
         let second_reason =
-            observe_sandbox_liveness(pool, &failed, chrono::Utc::now(), &rows[0]).await;
+            observe_sandbox_liveness(pool, &failed, time::OffsetDateTime::now_utc(), &rows[0]).await;
         ensure!(
             second_reason.is_none(),
             "second terminal pod within 10 minutes must not enqueue replacement: {second_reason:?}"
@@ -2150,7 +2158,7 @@ async fn db_replacement_fuse_trips_on_second_failure_and_resets_on_explicit_star
             state: String,
             desired_state: String,
             error_code: Option<String>,
-            restarted_at: Option<chrono::DateTime<chrono::Utc>>,
+            restarted_at: Option<time::OffsetDateTime>,
             restart_cause: Option<String>,
             retry_count: i32,
         }

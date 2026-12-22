@@ -132,7 +132,7 @@ signature = { version = "2.2.0", default-features = false, features = ["digest",
 simdutf8 = { version = "0.1.5", default-features = false, features = ["aarch64_neon", "std"] }
 slab = { version = "0.4.12" }
 smallvec = { version = "1.15.1", default-features = false, features = ["const_new", "serde"] }
-sqlx-core = { version = "0.9.1", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "chrono", "json", "migrate", "offline", "time", "uuid"] }
+sqlx-core = { version = "0.9.1", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "json", "migrate", "offline", "time", "uuid"] }
 ssh-encoding = { version = "0.3.0", default-features = false, features = ["bigint", "bytes", "ctutils", "digest", "pem"] }
 ssh-key = { version = "0.7.0-rc.12", features = ["ed25519", "encryption", "p256", "p384", "p521", "ppk", "rsa", "sha1"] }
 subtle = { version = "2.6.1", features = ["const-generics"] }
@@ -280,7 +280,7 @@ signature = { version = "2.2.0", default-features = false, features = ["digest",
 simdutf8 = { version = "0.1.5", default-features = false, features = ["aarch64_neon", "std"] }
 slab = { version = "0.4.12" }
 smallvec = { version = "1.15.1", default-features = false, features = ["const_new", "serde"] }
-sqlx-core = { version = "0.9.1", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "chrono", "json", "migrate", "offline", "time", "uuid"] }
+sqlx-core = { version = "0.9.1", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "json", "migrate", "offline", "time", "uuid"] }
 ssh-encoding = { version = "0.3.0", default-features = false, features = ["bigint", "bytes", "ctutils", "digest", "pem"] }
 ssh-key = { version = "0.7.0-rc.12", features = ["ed25519", "encryption", "p256", "p384", "p521", "ppk", "rsa", "sha1"] }
 subtle = { version = "2.6.1", features = ["const-generics"] }

@@ -1266,8 +1266,8 @@ pub(super) struct LivenessRow {
     pub(super) state: String,
     pub(super) desired_state: String,
     pub(super) operation_generation: i64,
-    pub(super) state_changed_at: chrono::DateTime<chrono::Utc>,
-    pub(super) restarted_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) state_changed_at: time::OffsetDateTime,
+    pub(super) restarted_at: Option<time::OffsetDateTime>,
     pub(super) restart_cause: Option<String>,
     pub(super) namespace: String,
     pub(super) claim_name: String,
@@ -1323,7 +1323,7 @@ async fn reconcile_sandbox_liveness(ctx: &WorkerContext) {
             return;
         }
     };
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     for row in rows {
         reconcile_single_sandbox_liveness(ctx, now, row).await;
     }
@@ -1377,7 +1377,7 @@ pub(super) async fn sandbox_liveness_rows_for_cell(
     {
         // state_changed_at is timestamp WITHOUT time zone — read naive
         // and interpret as UTC like pgx does.
-        let state_changed_at: chrono::NaiveDateTime = match row.try_get("state_changed_at") {
+        let state_changed_at: time::PrimitiveDateTime = match row.try_get("state_changed_at") {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(error = %e, "sandbox liveness: scan row failed");
@@ -1391,7 +1391,7 @@ pub(super) async fn sandbox_liveness_rows_for_cell(
             operation_generation: row
                 .try_get("environment_operation_generation")
                 .unwrap_or_default(),
-            state_changed_at: state_changed_at.and_utc(),
+            state_changed_at: state_changed_at.assume_utc(),
             restarted_at: row.try_get("restarted_at").unwrap_or(None),
             restart_cause: row.try_get("restart_cause").unwrap_or(None),
             namespace: row.try_get("namespace").unwrap_or_default(),
@@ -1410,7 +1410,7 @@ pub(super) async fn sandbox_liveness_rows_for_cell(
 
 async fn reconcile_single_sandbox_liveness(
     ctx: &WorkerContext,
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
     row: LivenessRow,
 ) {
     let Some(runtime) = &ctx.runtime else { return };
@@ -1434,7 +1434,7 @@ async fn reconcile_single_sandbox_liveness(
 pub(super) async fn observe_sandbox_liveness(
     pool: &PgPool,
     runtime: &dyn RuntimeDriver,
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
     row: &LivenessRow,
 ) -> Option<&'static str> {
     if row.desired_state != "started" {
@@ -1455,7 +1455,7 @@ pub(super) async fn observe_sandbox_liveness(
         );
         return None;
     }
-    let grace = chrono::Duration::from_std(SANDBOX_TRANSITIONAL_LIVENESS_GRACE).unwrap();
+    let grace = time::Duration::try_from(SANDBOX_TRANSITIONAL_LIVENESS_GRACE).unwrap();
     if row.namespace.is_empty() {
         if row.state != "running" && now - row.state_changed_at < grace {
             return None;
@@ -1575,8 +1575,8 @@ pub(super) async fn observe_sandbox_liveness(
 
 /// Whether a sandbox that just stopped had been running long enough to restart
 /// at once.
-fn crash_recovery_due(now: chrono::DateTime<chrono::Utc>, row: &LivenessRow) -> bool {
-    now - row.state_changed_at >= chrono::Duration::from_std(CRASH_RECOVERY_MIN_RUNNING).unwrap()
+fn crash_recovery_due(now: time::OffsetDateTime, row: &LivenessRow) -> bool {
+    now - row.state_changed_at >= time::Duration::try_from(CRASH_RECOVERY_MIN_RUNNING).unwrap()
 }
 
 /// A deleted Pod's containers exit as it goes, and it can show `Succeeded` or
@@ -1585,14 +1585,14 @@ fn crash_recovery_due(now: chrono::DateTime<chrono::Utc>, row: &LivenessRow) -> 
 /// holds the mark, so this survives a restart and needs no agreement between
 /// workers. The grace bounds it: a Pod stuck going counts as failed again.
 fn running_pod_is_leaving(
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
     row: &LivenessRow,
     probe: &RuntimeProbe,
 ) -> bool {
     row.state == "running"
         && matches!(probe.pod_phase.as_str(), "Failed" | "Succeeded")
         && probe.pod_deleting_at.is_some_and(|deleting_at| {
-            now.timestamp() - deleting_at.as_second()
+            now.unix_timestamp() - deleting_at.as_second()
                 < SANDBOX_TRANSITIONAL_LIVENESS_GRACE.as_secs() as i64
         })
 }
@@ -1680,14 +1680,14 @@ fn is_terminal_claim_reason(reason: &str) -> bool {
 
 /// Mirrors `sandboxLivenessReason`.
 fn sandbox_liveness_reason(
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
     row: &LivenessRow,
     probe: &RuntimeProbe,
 ) -> Option<String> {
     if row.desired_state != "started" {
         return None;
     }
-    let grace = chrono::Duration::from_std(SANDBOX_TRANSITIONAL_LIVENESS_GRACE).unwrap();
+    let grace = time::Duration::try_from(SANDBOX_TRANSITIONAL_LIVENESS_GRACE).unwrap();
     match row.state.as_str() {
         "running" => {
             if !probe.claim_exists {
@@ -1719,7 +1719,7 @@ fn sandbox_liveness_reason(
         }
         state @ ("creating" | "starting") => {
             let grace = if row.is_prebinding_workspace_pvc() {
-                chrono::Duration::from_std(SANDBOX_PVC_PREBIND_LIVENESS_GRACE).unwrap()
+                time::Duration::try_from(SANDBOX_PVC_PREBIND_LIVENESS_GRACE).unwrap()
             } else {
                 grace
             };
@@ -2000,7 +2000,7 @@ mod tests {
             state: state.into(),
             desired_state: "started".into(),
             operation_generation: 1,
-            state_changed_at: chrono::Utc::now() - chrono::Duration::seconds(age_secs),
+            state_changed_at: time::OffsetDateTime::now_utc() - time::Duration::seconds(age_secs),
             restarted_at: None,
             restart_cause: None,
             namespace: "ns".into(),
@@ -2018,11 +2018,11 @@ mod tests {
     #[test]
     fn only_a_sandbox_that_stayed_up_restarts_at_once() {
         let running = row("running", 0);
-        let minimum = chrono::Duration::from_std(CRASH_RECOVERY_MIN_RUNNING).unwrap();
+        let minimum = time::Duration::try_from(CRASH_RECOVERY_MIN_RUNNING).unwrap();
         let at = running.state_changed_at + minimum;
         assert!(crash_recovery_due(at, &running));
         assert!(!crash_recovery_due(
-            at - chrono::Duration::seconds(1),
+            at - time::Duration::seconds(1),
             &running
         ));
     }
@@ -2084,7 +2084,7 @@ mod tests {
     /// recover the runtime; the Pod checks still apply.
     #[test]
     fn sandbox_update_pending_is_transient() {
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let mut running = row("running", 300);
         running.pod_name = "pod".into();
         running.pod_ip = "10.1.1.1".into();
@@ -2135,9 +2135,9 @@ mod tests {
     /// #3944: what a daemon repair's deleted Pod looks like, and what doesn't.
     #[test]
     fn only_a_finished_pod_being_deleted_is_leaving() {
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let seconds_ago = |seconds: i64| {
-            k8s_openapi::jiff::Timestamp::from_second(now.timestamp() - seconds).unwrap()
+            k8s_openapi::jiff::Timestamp::from_second(now.unix_timestamp() - seconds).unwrap()
         };
         let observed = |state: &str, phase: &str, deleting: Option<i64>| {
             let mut observed = probe(true, false, "PodSucceeded", true, phase, "");
@@ -2216,7 +2216,7 @@ mod tests {
 
     #[test]
     fn liveness_reasons_mirror_go() {
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         // Running: every failure branch.
         assert_eq!(
             sandbox_liveness_reason(
@@ -2355,7 +2355,7 @@ mod tests {
 
     #[test]
     fn direct_warm_liveness_recovers_deleted_pod_instead_of_sandbox_claim_missing() {
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let mut direct_running = row("running", 300);
         direct_running.claim_name = crate::sandbox::direct_pool::direct_claim_name("env-1");
         direct_running.pod_name = "cw-dpool-2000m-8192mi-120gi-44f0fd83-1dcea65b".into();

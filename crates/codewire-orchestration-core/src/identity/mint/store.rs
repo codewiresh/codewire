@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 const MINT_POOL_CONNECTIONS: u32 = 4;
 const MINT_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -30,7 +30,7 @@ pub(crate) enum OrgStanding {
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub(crate) struct ExpiringGroupGrant {
     pub(crate) group_name: String,
-    pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) expires_at: OffsetDateTime,
 }
 
 /// The Sandbox as one mint reads it.
@@ -85,7 +85,7 @@ pub(crate) struct MintRecord {
     pub(crate) kid: String,
     pub(crate) groups_version: i64,
     pub(crate) audience_version: i64,
-    pub(crate) minted_at: DateTime<Utc>,
+    pub(crate) minted_at: OffsetDateTime,
 }
 
 #[async_trait]
@@ -93,7 +93,7 @@ pub(crate) trait MintStore: Send + Sync {
     async fn subject(
         &self,
         environment_id: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<MintSubject>, MintStoreUnavailable>;
 
     async fn local_subject(
@@ -173,7 +173,7 @@ impl MintStore for PgMintStore {
     async fn subject(
         &self,
         environment_id: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<MintSubject>, MintStoreUnavailable> {
         let row: Option<SubjectRow> = sqlx::query_as(
             r#"SELECT e.org_id,

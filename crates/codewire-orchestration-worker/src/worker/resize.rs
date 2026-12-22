@@ -281,7 +281,7 @@ async fn complete_resize(
         .execute(&mut *tx)
         .await?;
     }
-    let terminal: Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)> = sqlx::query_as(
+    let terminal: Option<(time::PrimitiveDateTime, time::PrimitiveDateTime)> = sqlx::query_as(
         "UPDATE environment_resize_operations
             SET last_applied_cpu_millicores = desired_cpu_millicores,
                 last_applied_memory_mb = desired_memory_mb,
@@ -1043,7 +1043,7 @@ pub async fn record_failed_resize(
     .bind(&operation.environment_id)
     .execute(&mut *tx)
     .await?;
-    let terminal: Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)> = sqlx::query_as(
+    let terminal: Option<(time::PrimitiveDateTime, time::PrimitiveDateTime)> = sqlx::query_as(
         "UPDATE environment_resize_operations
             SET state = 'failed', failure_code = $1, failure_message = $2,
                 last_applied_cpu_millicores = $4, last_applied_memory_mb = $5,
@@ -1111,8 +1111,12 @@ mod tests {
             reserved_memory_mb: 0,
             failure: None,
             previous_pod_uid: pod_uid.map(str::to_owned),
-            created_at: chrono::NaiveDateTime::default(),
-            updated_at: chrono::NaiveDateTime::default(),
+            created_at: codewire_orchestration_core::time_util::to_primitive_utc(
+                time::OffsetDateTime::UNIX_EPOCH,
+            ),
+            updated_at: codewire_orchestration_core::time_util::to_primitive_utc(
+                time::OffsetDateTime::UNIX_EPOCH,
+            ),
             completed_at: None,
         }
     }

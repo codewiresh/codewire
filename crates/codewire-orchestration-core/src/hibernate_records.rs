@@ -234,9 +234,9 @@ pub fn read(log: &[u8]) -> Read {
 }
 
 fn kubelet_time(time: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(time)
+    crate::time_util::parse_rfc3339_utc(time)
         .ok()
-        .map(|time| time.timestamp_millis())
+        .map(crate::time_util::unix_timestamp_millis)
 }
 
 fn is_lowercase_hex(value: &str, length: usize) -> bool {

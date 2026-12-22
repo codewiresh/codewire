@@ -74,7 +74,7 @@ pub(super) fn direct_pod_runtime_member(
     let stopped_at = (phase == Phase::Terminated)
         .then(|| {
             pod.metadata.deletion_timestamp.as_ref().and_then(|ts| {
-                chrono::DateTime::from_timestamp(
+                crate::time_util::from_unix_timestamp_parts(
                     ts.0.as_second(),
                     ts.0.subsec_nanosecond().cast_unsigned(),
                 )
@@ -405,12 +405,11 @@ fn classify(sb: &Value) -> (Phase, String) {
 /// condition's last transition while Ready isn't True, or its deletion
 /// timestamp, whichever is earlier. A suspended Sandbox whose controller
 /// hasn't yet turned Ready off records neither.
-fn stopped_at(sb: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+fn stopped_at(sb: &Value) -> Option<time::OffsetDateTime> {
     let time = |value: Option<&Value>| {
         value
             .and_then(Value::as_str)
-            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-            .map(|time| time.with_timezone(&chrono::Utc))
+            .and_then(|text| crate::time_util::parse_rfc3339_utc(text).ok())
     };
     let not_ready_since = sb
         .pointer("/status/conditions")
@@ -779,8 +778,8 @@ mod tests {
         );
     }
 
-    fn at(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-        Some(text.parse().unwrap())
+    fn at(text: &str) -> Option<time::OffsetDateTime> {
+        Some(crate::time_util::parse_rfc3339_utc(text).unwrap())
     }
 
     #[test]

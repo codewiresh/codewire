@@ -264,10 +264,10 @@ async fn orphan_blob_gc_sweeps_expired_deleting_and_missing_env_blobs() -> anyho
         .execute(pool)
         .await?;
 
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let active_key = RamBlobObjectKey::new("org-gc", "env-live", Uuid::new_v4(), 1)?;
         let active_id =
-            register_ram_blob_upload(pool, &active_key, "vault:v1:active", now + chrono::Duration::minutes(10))
+            register_ram_blob_upload(pool, &active_key, "vault:v1:active", now + time::Duration::minutes(10))
                 .await?;
         assert!(mark_ram_blob_ready(pool, active_id, 2048, 2000).await?);
 
@@ -277,7 +277,7 @@ async fn orphan_blob_gc_sweeps_expired_deleting_and_missing_env_blobs() -> anyho
             pool,
             &expired_key,
             "vault:v1:expired",
-            now - chrono::Duration::minutes(6),
+            now - time::Duration::minutes(6),
         )
         .await?;
 
@@ -287,7 +287,7 @@ async fn orphan_blob_gc_sweeps_expired_deleting_and_missing_env_blobs() -> anyho
             pool,
             &grace_key,
             "vault:v1:in-grace",
-            now - chrono::Duration::seconds(5),
+            now - time::Duration::seconds(5),
         )
         .await?;
 
@@ -295,7 +295,7 @@ async fn orphan_blob_gc_sweeps_expired_deleting_and_missing_env_blobs() -> anyho
         let del_ckpt = Uuid::new_v4();
         let deleting_key = RamBlobObjectKey::new("org-gc", "env-live", del_ckpt, 3)?;
         let deleting_id =
-            register_ram_blob_upload(pool, &deleting_key, "vault:v1:deleting", now + chrono::Duration::minutes(10))
+            register_ram_blob_upload(pool, &deleting_key, "vault:v1:deleting", now + time::Duration::minutes(10))
                 .await?;
         assert!(mark_ram_blob_ready(pool, deleting_id, 4096, 4000).await?);
         assert_eq!(mark_checkpoint_ram_blobs_deleting(pool, "org-gc", "env-live", del_ckpt).await?, 1);
@@ -303,7 +303,7 @@ async fn orphan_blob_gc_sweeps_expired_deleting_and_missing_env_blobs() -> anyho
         // 3. Blob whose environment no longer exists and is not referenced by a snapshot
         let orphan_env_key = RamBlobObjectKey::new("org-gc", "env-gone", Uuid::new_v4(), 1)?;
         let orphan_env_id =
-            register_ram_blob_upload(pool, &orphan_env_key, "vault:v1:orphan", now + chrono::Duration::minutes(10))
+            register_ram_blob_upload(pool, &orphan_env_key, "vault:v1:orphan", now + time::Duration::minutes(10))
                 .await?;
         assert!(mark_ram_blob_ready(pool, orphan_env_id, 1024, 1000).await?);
 
@@ -322,7 +322,7 @@ async fn orphan_blob_gc_sweeps_expired_deleting_and_missing_env_blobs() -> anyho
             &snap_key,
             RamBlobPurpose::Snapshot,
             "vault:v1:snap",
-            now + chrono::Duration::minutes(10),
+            now + time::Duration::minutes(10),
         )
         .await?;
         assert!(mark_ram_blob_ready(pool, snap_blob_id, 4096, 4000).await?);
@@ -342,7 +342,7 @@ async fn orphan_blob_gc_sweeps_expired_deleting_and_missing_env_blobs() -> anyho
             &live_snap_key,
             RamBlobPurpose::Snapshot,
             "vault:v1:live-snap",
-            now + chrono::Duration::minutes(10),
+            now + time::Duration::minutes(10),
         )
         .await?;
         assert!(mark_ram_blob_ready(pool, live_snap_blob_id, 4096, 4000).await?);
@@ -398,7 +398,7 @@ async fn sweep_orphan_ram_blobs_backs_off_failing_blob_without_head_of_line_stal
     let db = crate::test_database_support::TestDatabase::create().await?;
     let result = async {
         let pool = &db.pool;
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
 
         // Insert an older failing blob and a newer healthy blob, both orphaned
         // (no environment row). With limit = 1, a failing blob without backoff
@@ -408,7 +408,7 @@ async fn sweep_orphan_ram_blobs_backs_off_failing_blob_without_head_of_line_stal
             pool,
             &failing_key,
             "vault:v1:fail",
-            now + chrono::Duration::minutes(10),
+            now + time::Duration::minutes(10),
         )
         .await?;
         assert!(mark_ram_blob_ready(pool, failing_id, 4096, 4000).await?);
@@ -424,7 +424,7 @@ async fn sweep_orphan_ram_blobs_backs_off_failing_blob_without_head_of_line_stal
             pool,
             &healthy_key,
             "vault:v1:ok",
-            now + chrono::Duration::minutes(10),
+            now + time::Duration::minutes(10),
         )
         .await?;
         assert!(mark_ram_blob_ready(pool, healthy_id, 4096, 4000).await?);

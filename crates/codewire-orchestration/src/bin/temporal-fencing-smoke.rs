@@ -1061,7 +1061,7 @@ mod enabled {
                     .sandbox
                     .environment_residue(&env_id, &backend.pod_name, Some(&template_name), false)
                     .await?;
-                let marker: Option<chrono::NaiveDateTime> = sqlx::query_scalar(
+                let marker: Option<time::PrimitiveDateTime> = sqlx::query_scalar(
                     "SELECT external_cleanup_completed_at FROM environments WHERE id = $1",
                 )
                 .bind(&env_id)
@@ -1088,7 +1088,7 @@ mod enabled {
             .bind(&env_id)
             .fetch_one(&self.pool)
             .await?;
-            let session_before_retry: (Option<chrono::DateTime<chrono::Utc>>, Option<String>) =
+            let session_before_retry: (Option<time::OffsetDateTime>, Option<String>) =
                 sqlx::query_as(
                     "SELECT ended_at, end_reason FROM sandbox_running_sessions WHERE id = $1",
                 )
@@ -1108,7 +1108,7 @@ mod enabled {
 
             let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             loop {
-                let marker: Option<chrono::NaiveDateTime> = sqlx::query_scalar(
+                let marker: Option<time::PrimitiveDateTime> = sqlx::query_scalar(
                     "SELECT external_cleanup_completed_at FROM environments WHERE id = $1",
                 )
                 .bind(&env_id)
@@ -1148,7 +1148,7 @@ mod enabled {
             .await
             .map_err(|_| anyhow::anyhow!("external-cleanup retry workflow timed out"))??;
 
-            let final_state: (String, Option<chrono::NaiveDateTime>) = sqlx::query_as(
+            let final_state: (String, Option<time::PrimitiveDateTime>) = sqlx::query_as(
                 "SELECT state, external_cleanup_completed_at FROM environments WHERE id = $1",
             )
             .bind(&env_id)
@@ -1171,7 +1171,7 @@ mod enabled {
                 "external cleanup marker committed with residue: {:?}",
                 final_residue.resources
             );
-            let final_db: (bool, Option<chrono::DateTime<chrono::Utc>>, Option<String>) =
+            let final_db: (bool, Option<time::OffsetDateTime>, Option<String>) =
                 sqlx::query_as(
                     "SELECT EXISTS(SELECT 1 FROM sandbox_environment_backend WHERE environment_id = $1),
                             ended_at, end_reason

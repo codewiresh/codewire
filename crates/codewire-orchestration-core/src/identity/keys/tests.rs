@@ -7,10 +7,8 @@ use super::*;
 pub(crate) const PEM_1: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEg4tPUaiDWhxczk51f4VKfnJTczec\nN+6mSYSviVNo8CWuBC883s6UqB6z4m2exA0lTYzvXqdZB1pxh4RuJRueaA==\n-----END PUBLIC KEY-----\n";
 pub(crate) const PEM_2: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEc9L0JHUYUrZZcLCOSJHlSmeiS/3d\nAMiCr7NbEKXP1+07TwFgfOAqHhvN+is1wSCKvFI2fwI2uEPxBtelm/JqRw==\n-----END PUBLIC KEY-----\n";
 
-pub(crate) fn at(rfc3339: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(rfc3339)
-        .unwrap()
-        .with_timezone(&Utc)
+pub(crate) fn at(rfc3339: &str) -> OffsetDateTime {
+    crate::time_util::parse_rfc3339_utc(rfc3339).unwrap()
 }
 
 /// A key read as OpenBao returns it, with the given (version, creation

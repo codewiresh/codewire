@@ -1871,14 +1871,14 @@ pub struct CwRuntimeLiveBinding {
     pub environment_type: String,
     pub isolation_tier: String,
     pub environment_generation: i64,
-    pub deletion_requested_at: Option<chrono::NaiveDateTime>,
+    pub deletion_requested_at: Option<time::PrimitiveDateTime>,
     pub backend_namespace: String,
     pub backend_pod_name: String,
     pub backend_pod_ip: String,
     pub backend_pod_uid: String,
     pub backend_claim_uid: Option<String>,
     pub backend_pvc_uid: Option<String>,
-    pub backend_bound_at: chrono::DateTime<chrono::Utc>,
+    pub backend_bound_at: time::OffsetDateTime,
     pub setup_complete: bool,
     pub setup_owner_status: Option<String>,
     pub pod_uid: String,
@@ -1891,7 +1891,7 @@ pub struct CwRuntimeLiveBinding {
     pub projection_selection_sha256: Option<String>,
     pub managed_credential_clients: String,
     pub credential_scope: String,
-    pub binding_bound_at: chrono::DateTime<chrono::Utc>,
+    pub binding_bound_at: time::OffsetDateTime,
 }
 
 const LIVE_CW_RUNTIME_BINDING: &str = "SELECT

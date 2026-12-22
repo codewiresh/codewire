@@ -2,11 +2,11 @@
 //!
 //! Gated per organization behind `organizations.rex_hub_enabled`.
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org::user_org_role;
 use codewire_server_core::{AppError, AppResult};
 use sqlx::{PgPool, Row};
+use time::OffsetDateTime;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeshRexConfigView {
@@ -20,8 +20,8 @@ pub struct MeshRexConfigView {
     pub default_credential_profile_id: Option<String>,
     pub default_visibility: String,
     pub updated_by_user_id: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Clone, Debug)]
@@ -186,7 +186,7 @@ pub async fn get_mesh_rex_config(
         return row_to_view(&row);
     }
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     Ok(MeshRexConfigView {
         org_id: org_id.to_owned(),
         network_id: network_id.to_owned(),

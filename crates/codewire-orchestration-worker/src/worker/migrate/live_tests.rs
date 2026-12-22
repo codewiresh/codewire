@@ -5,10 +5,10 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::{TimeZone, Utc};
 use codewire_orchestration_core::sandbox::template::{
     RUNTIME_PROFILE_STANDARD, StandardStorageLayout,
 };
+use time::OffsetDateTime;
 
 use super::audit::{MigrationOutcome, SandboxMigratedAuditEvent};
 use super::engine::{MigrationEnvironmentSnapshot, TargetNodePreflight};
@@ -173,7 +173,7 @@ impl StorageReplicaSyncClient for MockLiveHarness {
             namespace: namespace.to_owned(),
             pvc_name: pvc_name.to_owned(),
             operation_generation,
-            expires_at: Utc::now() + chrono::Duration::seconds(ttl.as_secs() as i64),
+            expires_at: OffsetDateTime::now_utc() + time::Duration::seconds(ttl.as_secs() as i64),
         };
         Box::pin(async move {
             match err {
@@ -398,11 +398,12 @@ fn dual_primary_lease_tracker_enforces_hard_ttl_and_reconciles_expired_leases() 
     );
 
     let tracker = DualPrimaryLeaseTracker::new();
-    let t0 = Utc.with_ymd_and_hms(2026, 12, 17, 6, 0, 0).unwrap();
+    let t0 =
+        codewire_orchestration_core::time_util::parse_rfc3339_utc("2026-12-17T06:00:00Z").unwrap();
     let lease = tracker
         .grant("prod-sandboxes", "pvc-1", 7, Duration::from_secs(60), t0)
         .expect("grant lease");
-    assert_eq!(lease.expires_at, t0 + chrono::Duration::seconds(60));
+    assert_eq!(lease.expires_at, t0 + time::Duration::seconds(60));
     assert_eq!(tracker.active_len(), 1);
 
     // Conflicting generation while lease is active is refused fail-closed.
@@ -413,7 +414,7 @@ fn dual_primary_lease_tracker_enforces_hard_ttl_and_reconciles_expired_leases() 
                 "pvc-1",
                 8,
                 Duration::from_secs(60),
-                t0 + chrono::Duration::seconds(10)
+                t0 + time::Duration::seconds(10)
             )
             .is_err()
     );
@@ -422,7 +423,7 @@ fn dual_primary_lease_tracker_enforces_hard_ttl_and_reconciles_expired_leases() 
     tracker
         .grant("prod-sandboxes", "pvc-2", 3, Duration::from_secs(180), t0)
         .expect("grant second lease");
-    let expired = tracker.drain_expired(t0 + chrono::Duration::seconds(61));
+    let expired = tracker.drain_expired(t0 + time::Duration::seconds(61));
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].pvc_name, "pvc-1");
     assert_eq!(tracker.active_len(), 1);

@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_daemon_bridge::client::{
     DaemonClientError, DaemonRunInput, DaemonRunOutput, DaemonRunStart,
 };
@@ -27,6 +26,7 @@ use codewire_server_core::org_deletion::{
 };
 use codewire_server_core::{AppError, AppResult};
 use sqlx::{PgPool, Postgres, Transaction};
+use time::OffsetDateTime;
 
 use super::validation::{load_visible_preset_spec_in, validate_sandbox_references_in};
 use super::{
@@ -139,13 +139,13 @@ impl SandboxPollState {
 struct OrgGateRow {
     automations_enabled: bool,
     deletion_state: String,
-    suspended_at: Option<DateTime<Utc>>,
+    suspended_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
 struct OwnerAuthorityRow {
     enabled: bool,
-    suspended_at: Option<DateTime<Utc>>,
+    suspended_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, sqlx::FromRow)]

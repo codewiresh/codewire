@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::daemon_rpc::{DaemonHibernate, environment_daemon_hibernate_for_worker};
 use crate::env_data::EnvironmentRow;
@@ -46,7 +46,7 @@ const RESTORE_ALLOW_WINDOW_DAYS: i64 = 30;
 #[derive(Debug, Clone)]
 pub(crate) struct StoredHibernateState {
     pub(crate) stop_reason: Option<String>,
-    pub(crate) hibernated_at: Option<DateTime<Utc>>,
+    pub(crate) hibernated_at: Option<OffsetDateTime>,
     pub(crate) hibernate_record: Option<serde_json::Value>,
 }
 
@@ -56,7 +56,7 @@ pub(crate) async fn load_hibernate_state(
 ) -> Result<StoredHibernateState, sqlx::Error> {
     let row: (
         Option<String>,
-        Option<DateTime<Utc>>,
+        Option<OffsetDateTime>,
         Option<serde_json::Value>,
     ) = sqlx::query_as(
         "SELECT stop_reason, hibernated_at, hibernate_record FROM environments WHERE id = $1",
@@ -436,10 +436,12 @@ pub(super) async fn mark_hibernated(
     reason: &str,
     record: &HibernatedRecord,
 ) -> anyhow::Result<()> {
-    let at = DateTime::from_timestamp_millis(
-        i64::try_from(record.at_unix_ms).unwrap_or_else(|_| Utc::now().timestamp_millis()),
+    let at = codewire_orchestration_core::time_util::from_unix_timestamp_millis(
+        i64::try_from(record.at_unix_ms).unwrap_or_else(|_| {
+            codewire_orchestration_core::time_util::unix_timestamp_millis(OffsetDateTime::now_utc())
+        }),
     )
-    .unwrap_or_else(Utc::now);
+    .unwrap_or_else(OffsetDateTime::now_utc);
     authority
         .execute_for_states(
             &["stopping", "stopped"],
@@ -790,7 +792,7 @@ pub(crate) fn plan_start_restore(
     runtime_profile: &str,
     state: &StoredHibernateState,
     current_runtime_image_digest: Option<&str>,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> StartRestorePlan {
     if !supports_vm_sleep(runtime_profile) {
         return StartRestorePlan::ColdStart;
@@ -798,8 +800,7 @@ pub(crate) fn plan_start_restore(
     let Some(hibernated_at) = state.hibernated_at else {
         return StartRestorePlan::ColdStart;
     };
-    if now.signed_duration_since(hibernated_at) > chrono::Duration::days(RESTORE_ALLOW_WINDOW_DAYS)
-    {
+    if now - hibernated_at > time::Duration::days(RESTORE_ALLOW_WINDOW_DAYS) {
         return StartRestorePlan::ExpiredFallback {
             reason: "runtime-image-expired",
         };
@@ -982,12 +983,12 @@ mod tests {
 
     #[test]
     fn plan_start_restore_honors_30_day_window_current_digest_and_validates_record() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let current_digest = format!("sha256:{}", "b".repeat(64));
         let newer_digest = format!("sha256:{}", "e".repeat(64));
         let fresh = StoredHibernateState {
             stop_reason: Some("hibernate_user".into()),
-            hibernated_at: Some(now - chrono::Duration::days(5)),
+            hibernated_at: Some(now - time::Duration::days(5)),
             hibernate_record: Some(sample_record(7)),
         };
         assert_eq!(
@@ -1019,7 +1020,7 @@ mod tests {
         );
 
         let expired = StoredHibernateState {
-            hibernated_at: Some(now - chrono::Duration::days(31)),
+            hibernated_at: Some(now - time::Duration::days(31)),
             ..fresh.clone()
         };
         assert_eq!(
@@ -1175,7 +1176,7 @@ mod tests {
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             ),
             wrapped_dek: "vault:v1:wrapped".to_owned(),
-            expires_at: Utc::now() + chrono::Duration::minutes(10),
+            expires_at: OffsetDateTime::now_utc() + time::Duration::minutes(10),
             multipart: Some(
                 codewire_orchestration_core::ram_blob::RamBlobMultipartUploadGrant {
                     upload_id: "upload-1".to_owned(),

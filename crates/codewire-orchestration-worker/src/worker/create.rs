@@ -2040,9 +2040,9 @@ impl ReconciledRuntime {
 /// `LEFT JOIN` reload (#7140).
 #[derive(Debug, Clone)]
 pub struct DirectCreateApiSnapshot {
-    pub state_changed_at: chrono::NaiveDateTime,
-    pub started_at: Option<chrono::NaiveDateTime>,
-    pub shutdown_at: Option<chrono::NaiveDateTime>,
+    pub state_changed_at: time::PrimitiveDateTime,
+    pub started_at: Option<time::PrimitiveDateTime>,
+    pub shutdown_at: Option<time::PrimitiveDateTime>,
     pub operation_generation: i64,
     pub setup_phase: i32,
     pub setup_complete: bool,

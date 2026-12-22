@@ -3,20 +3,20 @@
 //! events, a page at a time or grouped by subject.
 
 use axum::http::StatusCode;
-use chrono::{DateTime, TimeDelta, Utc};
 use codewire_server_core::auth::{AuthUser, CredentialContext};
 use codewire_server_core::org::user_org_role;
 use codewire_server_core::rate_limit;
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
+use time::{Duration, OffsetDateTime};
 
 use crate::api::environments::{coded, require_environment_access, take_user_rate_limit};
 use crate::audit::Kind;
 
 /// The range a read covers when it names none.
-pub const DEFAULT_RANGE: TimeDelta = TimeDelta::days(7);
+pub const DEFAULT_RANGE: Duration = Duration::days(7);
 /// How far back any read reaches: the events kept.
-const OLDEST: TimeDelta = TimeDelta::days(90);
+const OLDEST: Duration = Duration::days(90);
 const DEFAULT_LIMIT: u32 = 100;
 const MAX_LIMIT: u32 = 1_000;
 /// Subjects a grouped answer holds.
@@ -37,8 +37,8 @@ pub struct Query {
     pub org_id: String,
     pub environment: EnvironmentRef,
     pub kinds: Vec<Kind>,
-    pub since: Option<DateTime<Utc>>,
-    pub until: Option<DateTime<Utc>>,
+    pub since: Option<OffsetDateTime>,
+    pub until: Option<OffsetDateTime>,
     pub limit: u32,
     pub cursor: Option<String>,
     pub grouped: bool,
@@ -57,8 +57,8 @@ pub struct StoredEvent {
     pub id: String,
     pub kind: String,
     pub action: String,
-    pub first_at: DateTime<Utc>,
-    pub last_at: Option<DateTime<Utc>>,
+    pub first_at: OffsetDateTime,
+    pub last_at: Option<OffsetDateTime>,
     pub count: i64,
     pub actor_type: String,
     pub actor_id: Option<String>,
@@ -162,11 +162,12 @@ pub async fn authorize(pool: &PgPool, user: &AuthUser, query: &Query) -> AppResu
 
 /// A cursor names the last event of a page: when it began, in
 /// microseconds, and its id.
-fn parse_cursor(cursor: &str) -> AppResult<(DateTime<Utc>, String)> {
+fn parse_cursor(cursor: &str) -> AppResult<(OffsetDateTime, String)> {
     let invalid = || AppError::BadRequest("cursor is not one this read returned".into());
     let (micros, id) = cursor.split_once('.').ok_or_else(invalid)?;
     let micros: i64 = micros.parse().map_err(|_| invalid())?;
-    let at = DateTime::from_timestamp_micros(micros).ok_or_else(invalid)?;
+    let at = codewire_orchestration_core::time_util::from_unix_timestamp_micros(micros)
+        .ok_or_else(invalid)?;
     if id.is_empty()
         || !id
             .bytes()
@@ -178,7 +179,11 @@ fn parse_cursor(cursor: &str) -> AppResult<(DateTime<Utc>, String)> {
 }
 
 fn cursor_after(event: &StoredEvent) -> String {
-    format!("{}.{}", event.first_at.timestamp_micros(), event.id)
+    format!(
+        "{}.{}",
+        codewire_orchestration_core::time_util::unix_timestamp_micros(event.first_at),
+        event.id
+    )
 }
 
 /// The columns both tables share, in the order [`StoredEvent`] reads them.
@@ -217,7 +222,7 @@ pub async fn read(
     query: &Query,
     environment: Environment,
 ) -> AppResult<Page> {
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let until = query.until.unwrap_or(now);
     let since = query
         .since
@@ -294,8 +299,8 @@ async fn grouped(
     pool: &PgPool,
     environment_id: &str,
     kinds: Option<Vec<&str>>,
-    since: DateTime<Utc>,
-    until: DateTime<Utc>,
+    since: OffsetDateTime,
+    until: OffsetDateTime,
 ) -> AppResult<(Vec<StoredEvent>, u64)> {
     #[derive(sqlx::FromRow)]
     struct Group {

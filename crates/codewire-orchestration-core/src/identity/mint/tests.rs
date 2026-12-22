@@ -110,7 +110,7 @@ impl MintStore for FakeStore {
     async fn subject(
         &self,
         environment_id: &str,
-        _now: DateTime<Utc>,
+        _now: OffsetDateTime,
     ) -> Result<Option<MintSubject>, MintStoreUnavailable> {
         assert_eq!(environment_id, self.environment_id);
         self.subject_reads.fetch_add(1, Ordering::SeqCst);
@@ -218,8 +218,8 @@ fn header(token: &str) -> Value {
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).unwrap()).unwrap()
 }
 
-fn later(seconds: i64) -> DateTime<Utc> {
-    at(NOW) + chrono::Duration::seconds(seconds)
+fn later(seconds: i64) -> OffsetDateTime {
+    at(NOW) + time::Duration::seconds(seconds)
 }
 
 #[tokio::test]
@@ -238,7 +238,7 @@ async fn a_mint_signs_logs_one_row_without_the_token_and_returns_it() {
         claims["groups"],
         json!([format!("{ORG}:all"), format!("{ORG}:data-readers")])
     );
-    assert_eq!(issued.expires_at, at(NOW).timestamp() + 600);
+    assert_eq!(issued.expires_at, at(NOW).unix_timestamp() + 600);
     assert_eq!(header(&issued.token)["kid"], json!("sandbox-identity-4"));
 
     let records = store.records();
@@ -307,7 +307,7 @@ async fn a_change_to_the_groups_or_the_registration_misses_the_cache() {
     // different token still misses.
     store.register(|registration| registration.lifetime_seconds = 60);
     let issued = minting.mint(SANDBOX, AUDIENCE, later(3)).await.unwrap();
-    assert_eq!(issued.expires_at, later(3).timestamp() + 60);
+    assert_eq!(issued.expires_at, later(3).unix_timestamp() + 60);
     assert_eq!(signer.signs(), 4);
     assert_eq!(store.records().len(), 4);
 }
@@ -543,7 +543,7 @@ async fn a_new_key_signs_nothing_until_it_is_24_hours_old_and_never_falls_back()
 #[tokio::test]
 async fn a_version_created_just_now_never_signs_while_an_older_one_can() {
     let now = at(NOW);
-    let older = (now - chrono::Duration::hours(25)).to_rfc3339();
+    let older = crate::time_util::format_rfc3339(now - time::Duration::hours(25));
     let (address, recorded) = fake_openbao_with(
         "cluster-dev",
         key_read(&[(1, older.as_str()), (2, NOW)], 1, 1),
@@ -660,7 +660,7 @@ async fn local_vm_mint_issues_300s_token_with_local_placement_and_records_mint()
         )
         .await
         .unwrap();
-    assert_eq!(issued.expires_at, now.timestamp() + 300);
+    assert_eq!(issued.expires_at, now.unix_timestamp() + 300);
 
     let decoded = claims(&issued.token);
     assert_eq!(
@@ -702,7 +702,7 @@ async fn local_vm_mint_issues_300s_token_with_local_placement_and_records_mint()
                 resource: AUDIENCE,
                 environment_name: Some("dev-local"),
             },
-            now + chrono::Duration::seconds(149),
+            now + time::Duration::seconds(149),
         )
         .await
         .unwrap();
@@ -876,8 +876,8 @@ async fn expiring_group_grant_is_included_before_expiry_clamps_exp_and_is_exclud
             format!("{ORG}:k8s-dev-admin")
         ])
     );
-    assert_eq!(before.expires_at, grant_expiry.timestamp());
-    assert_eq!(before_claims["exp"], json!(grant_expiry.timestamp()));
+    assert_eq!(before.expires_at, grant_expiry.unix_timestamp());
+    assert_eq!(before_claims["exp"], json!(grant_expiry.unix_timestamp()));
 
     // Minting 1 second before expiry still includes it and clamps `exp` to the
     // grant's exact expiry timestamp.
@@ -891,7 +891,7 @@ async fn expiring_group_grant_is_included_before_expiry_clamps_exp_and_is_exclud
             format!("{ORG}:k8s-dev-admin")
         ])
     );
-    assert_eq!(near.expires_at, grant_expiry.timestamp());
+    assert_eq!(near.expires_at, grant_expiry.unix_timestamp());
 
     // At/after expiry, even without a groups_version bump, the expired grant
     // is excluded automatically and the token reverts to full 600s lifetime.
@@ -901,7 +901,7 @@ async fn expiring_group_grant_is_included_before_expiry_clamps_exp_and_is_exclud
         after_claims["groups"],
         json!([format!("{ORG}:all"), format!("{ORG}:data-readers")])
     );
-    assert_eq!(after.expires_at, later(180).timestamp() + 600);
+    assert_eq!(after.expires_at, later(180).unix_timestamp() + 600);
 }
 
 #[tokio::test]
@@ -924,7 +924,7 @@ async fn expiring_grant_hidden_from_audience_does_not_clamp_token_exp() {
         decoded["groups"],
         json!([format!("{ORG}:all"), format!("{ORG}:data-readers")])
     );
-    assert_eq!(issued.expires_at, at(NOW).timestamp() + 600);
+    assert_eq!(issued.expires_at, at(NOW).unix_timestamp() + 600);
 }
 
 #[tokio::test]
@@ -947,7 +947,7 @@ async fn early_revocation_of_expiring_grant_excludes_group_immediately() {
             format!("{ORG}:k8s-dev-admin")
         ])
     );
-    assert_eq!(active.expires_at, at(NOW).timestamp() + 600);
+    assert_eq!(active.expires_at, at(NOW).unix_timestamp() + 600);
 
     // Revoking early clears the expiring grant and bumps groups_version.
     store.change(|sandbox| {

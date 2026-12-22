@@ -8,9 +8,9 @@
 
 use std::net::IpAddr;
 
-use chrono::{DateTime, Utc};
 use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 /// VolumeSnapshot and builder prefix pinned by `direct-warm-pool-authz.yaml`.
 pub const OCI_CACHE_PREFIX: &str = "cw-ocicache-";
@@ -88,17 +88,17 @@ pub struct OciCacheEntryRow {
     pub builder_pod_name: Option<String>,
     pub builder_pvc_name: Option<String>,
     pub state: String,
-    pub last_used_at: DateTime<Utc>,
-    pub built_at: Option<DateTime<Utc>>,
+    pub last_used_at: OffsetDateTime,
+    pub built_at: Option<OffsetDateTime>,
     pub failure_count: i32,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
     pub refresh_state: Option<String>,
     pub refresh_snapshot_name: Option<String>,
     pub refresh_storage_node: Option<String>,
     pub refresh_pod_name: Option<String>,
     pub refresh_pvc_name: Option<String>,
-    pub refresh_started_at: Option<DateTime<Utc>>,
+    pub refresh_started_at: Option<OffsetDateTime>,
     pub retiring_snapshot_name: Option<String>,
 }
 

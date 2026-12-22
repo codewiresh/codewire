@@ -104,10 +104,14 @@ pub(crate) async fn hibernate_idle_environments(ctx: &WorkerContext) {
                     .await;
                     sleep_lock.release().await;
                     let timeout = i64::from(candidate.idle_hibernate_seconds);
-                    let now = chrono::Utc::now();
+                    let now = time::OffsetDateTime::now_utc();
                     let seen = match activity {
                         Ok(DaemonActivity::LastActive(seen)) => seen
-                            .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                            .and_then(|seconds| {
+                                codewire_orchestration_core::time_util::from_unix_timestamp_parts(
+                                    seconds, 0,
+                                )
+                            })
                             .map(|seen| seen.min(now)),
                         Ok(DaemonActivity::Unsupported) => return,
                         Err(error) => {
@@ -129,7 +133,7 @@ pub(crate) async fn hibernate_idle_environments(ctx: &WorkerContext) {
                                 "reconciler: record daemon activity for idle hibernate"
                             );
                         }
-                        if now.signed_duration_since(seen).num_seconds() < timeout {
+                        if (now - seen).whole_seconds() < timeout {
                             return;
                         }
                     }

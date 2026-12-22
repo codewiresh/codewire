@@ -12,11 +12,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 #[cfg(test)]
 use codewire_server_core::credit_enforcement::CreditEnforcement;
 use codewire_server_core::{AppError, AppResult};
 use sqlx::{PgConnection, PgPool};
+use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 
 #[cfg(test)]
@@ -44,7 +44,7 @@ struct DueAutomationRow {
     weekday: Option<i16>,
     local_time: String,
     timezone: String,
-    next_run_at: DateTime<Utc>,
+    next_run_at: OffsetDateTime,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -61,10 +61,10 @@ pub(crate) struct SchedulePollSummary {
 
 /// Deterministic occurrence key carrying only the scheduled wall-clock
 /// timestamp (no secrets or user data).
-pub(crate) fn scheduled_occurrence_key(scheduled_at: DateTime<Utc>) -> String {
+pub(crate) fn scheduled_occurrence_key(scheduled_at: OffsetDateTime) -> String {
     format!(
         "scheduled:{}",
-        scheduled_at.to_rfc3339_opts(SecondsFormat::Secs, true)
+        codewire_orchestration_core::time_util::format_rfc3339_secs(scheduled_at)
     )
 }
 
@@ -80,8 +80,8 @@ pub async fn automations_loop(state: ApiState, leadership: Arc<Leadership>) {
             continue;
         };
 
-        let now = Utc::now();
-        let abandon_cutoff = now - chrono::Duration::seconds(ABANDONED_RUN_MAX_AGE_SECS);
+        let now = OffsetDateTime::now_utc();
+        let abandon_cutoff = now - time::Duration::seconds(ABANDONED_RUN_MAX_AGE_SECS);
         match fail_abandoned_runs_once(&state.pool, abandon_cutoff).await {
             Ok(0) => {}
             Ok(settled) => tracing::warn!(
@@ -159,7 +159,7 @@ fn spawn_bounded_run(
 /// on refusal so disabled or unauthorized intervals are never replayed.
 pub(crate) async fn poll_due_automations_core(
     state: &ApiState,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
     batch_limit: i64,
 ) -> AppResult<SchedulePollSummary> {
     let due_rows = fetch_due_automations(&state.pool, now, batch_limit).await?;
@@ -194,7 +194,7 @@ pub(crate) async fn poll_due_automations_core(
 pub(crate) async fn poll_due_automations_in_pool(
     pool: &PgPool,
     credit_enforcement: CreditEnforcement,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
     batch_limit: i64,
 ) -> AppResult<SchedulePollSummary> {
     let due_rows = fetch_due_automations(pool, now, batch_limit).await?;
@@ -248,7 +248,7 @@ pub(crate) async fn dispatch_pending_runs_once<B: AutomationSandboxBackend>(
 pub(crate) async fn advance_stale_schedules_in(
     conn: &mut PgConnection,
     org_id: &str,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> AppResult<usize> {
     let stale: Vec<DueAutomationRow> = sqlx::query_as(
         r#"SELECT id, org_id, weekday, local_time, timezone, next_run_at
@@ -291,7 +291,7 @@ pub(crate) async fn advance_stale_schedules_in(
 /// `failed` so a replica crash never leaves a run stuck forever.
 pub(crate) async fn fail_abandoned_runs_once(
     pool: &PgPool,
-    cutoff: DateTime<Utc>,
+    cutoff: OffsetDateTime,
 ) -> AppResult<usize> {
     let result = sqlx::query(
         r#"UPDATE automation_runs
@@ -314,7 +314,7 @@ pub(crate) async fn fail_abandoned_runs_once(
 
 async fn fetch_due_automations(
     pool: &PgPool,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
     batch_limit: i64,
 ) -> AppResult<Vec<DueAutomationRow>> {
     sqlx::query_as(
@@ -351,7 +351,7 @@ async fn list_pending_runs(pool: &PgPool, batch_limit: i64) -> AppResult<Vec<Pen
 async fn advance_skipped_schedule(
     pool: &PgPool,
     due: &DueAutomationRow,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> AppResult<()> {
     let (_, hour, minute) = parse_local_time(&due.local_time)?;
     let mut tx = pool.begin().await.map_err(AppError::from)?;

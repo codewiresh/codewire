@@ -4,10 +4,10 @@ use super::{
     owner::RuntimeRequest,
     wire,
 };
-use chrono::{DateTime, Utc};
 use codewire_cw_release::{build_record::BuildRecord, identity::CwPayloadIdentity};
 use codewire_proto::codewire::v1 as proto;
 use sha2::{Digest as _, Sha256};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub(super) fn identity(tag: char) -> CwPayloadIdentity {
@@ -50,7 +50,8 @@ pub(super) fn payload(extra: &[u8]) -> (CwPayloadIdentity, Vec<u8>) {
 }
 
 pub(super) fn binding() -> CapturedBindingFacts {
-    let bound = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+    let bound = codewire_orchestration_core::time_util::from_unix_timestamp_parts(1_790_000_000, 0)
+        .unwrap();
     let org = "runtime-service-org";
     let env = "550e8400-e29b-41d4-a716-446655440000";
     let ns = "runtime-sandboxes";
@@ -110,7 +111,7 @@ pub(super) fn request(action: RuntimeAction, generation: u64) -> RuntimeRequest 
         effect: None,
         acknowledgements: vec![],
         error_code: None,
-        admitted_at: Utc::now(),
+        admitted_at: OffsetDateTime::now_utc(),
         issued_at: None,
         terminal_at: None,
     }

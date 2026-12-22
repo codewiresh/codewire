@@ -18,10 +18,10 @@ mod tests;
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use k8s_openapi::api::core::v1::{Node, PersistentVolume, PersistentVolumeClaim, Pod};
 use kube::Api;
 use sqlx::FromRow;
+use time::OffsetDateTime;
 
 use crate::lifecycle::Service;
 use crate::runtime::Placement;
@@ -74,7 +74,7 @@ struct PreflightEnvRow {
     isolation_tier: String,
     state: String,
     desired_state: String,
-    deletion_requested_at: Option<chrono::DateTime<Utc>>,
+    deletion_requested_at: Option<time::OffsetDateTime>,
     cpu_millicores: i32,
     memory_mb: i32,
     operation_generation: i64,
@@ -426,7 +426,7 @@ impl<'a> Phase1MigrationBackend<'a> {
                     .standard_runtime
                     .as_ref()
                     .and_then(|rt| rt.runtime_image_digest()),
-                Utc::now(),
+                OffsetDateTime::now_utc(),
             );
             let vm_restore_generation = match plan {
                 hibernate::StartRestorePlan::Restore {
@@ -466,7 +466,7 @@ impl<'a> Phase1MigrationBackend<'a> {
                 .standard_runtime
                 .as_ref()
                 .and_then(|rt| rt.runtime_image_digest()),
-            Utc::now(),
+            OffsetDateTime::now_utc(),
         );
         match plan {
             hibernate::StartRestorePlan::Restore {

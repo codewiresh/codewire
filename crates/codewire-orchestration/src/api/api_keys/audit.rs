@@ -5,9 +5,9 @@
 //! mutation and its audit row commit or roll back together. No row ever
 //! records a key's secret value, hash, or prefix.
 
-use chrono::NaiveDateTime;
 use serde_json::json;
 use sqlx::PgConnection;
+use time::PrimitiveDateTime;
 
 /// Lifecycle mutation audited for an existing API key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,13 +31,13 @@ fn created_metadata(
     key_id: &str,
     org_id: &str,
     permissions: &[&str],
-    expires_at: Option<NaiveDateTime>,
+    expires_at: Option<PrimitiveDateTime>,
 ) -> serde_json::Value {
     json!({
         "api_key_id": key_id,
         "org_id": org_id,
         "permissions": permissions,
-        "expires_at": expires_at.map(|timestamp| timestamp.and_utc()),
+        "expires_at": expires_at.map(codewire_orchestration_core::time_util::format_primitive_utc_rfc3339),
     })
 }
 
@@ -62,7 +62,7 @@ pub(crate) async fn record_created(
     key_id: &str,
     org_id: &str,
     permissions: &[&str],
-    expires_at: Option<NaiveDateTime>,
+    expires_at: Option<PrimitiveDateTime>,
 ) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO audit_logs \
@@ -103,16 +103,14 @@ pub(crate) async fn record_lifecycle(
 
 #[cfg(test)]
 mod tests {
-    use chrono::NaiveDate;
-
     use super::*;
 
     #[test]
     fn created_metadata_records_id_org_permissions_and_utc_expiry() {
-        let expires = NaiveDate::from_ymd_opt(2027, 1, 15)
-            .unwrap()
-            .and_hms_opt(8, 30, 0)
-            .unwrap();
+        let expires = codewire_orchestration_core::time_util::parse_primitive_iso_or_space(
+            "2027-01-15T08:30:00",
+        )
+        .unwrap();
         let meta = created_metadata(
             "ak_1",
             "org_1",

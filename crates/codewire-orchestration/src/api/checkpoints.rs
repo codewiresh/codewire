@@ -9,7 +9,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::credit_enforcement::CreditEnforcement;
 use codewire_server_core::org_deletion::{
@@ -18,6 +17,7 @@ use codewire_server_core::org_deletion::{
 };
 use codewire_server_core::{AppError, AppResult, rate_limit};
 use sqlx::{FromRow, PgPool};
+use time::OffsetDateTime;
 
 use super::ApiState;
 use super::environments::{
@@ -53,9 +53,9 @@ pub struct CheckpointRestoreOperationRow {
     pub fallback_reason: Option<String>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    pub completed_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, FromRow)]
@@ -105,8 +105,8 @@ pub struct CheckpointRow {
     pub failure_code: Option<String>,
     pub size_bytes: Option<i64>,
     pub live_checkpoint_record: Option<serde_json::Value>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
 }
 
 fn not_found() -> AppError {

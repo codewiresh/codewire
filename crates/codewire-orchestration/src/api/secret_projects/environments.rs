@@ -44,8 +44,8 @@ struct ProjectEnvironmentRow {
     secret_project_id: String,
     org_id: String,
     name: String,
-    created_at: chrono::NaiveDateTime,
-    updated_at: chrono::NaiveDateTime,
+    created_at: time::PrimitiveDateTime,
+    updated_at: time::PrimitiveDateTime,
 }
 
 #[derive(FromRow)]

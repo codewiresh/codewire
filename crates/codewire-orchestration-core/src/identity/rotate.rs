@@ -3,7 +3,7 @@
 //! nothing due changes nothing, and a stalled job only means signing stays on
 //! the current version longer.
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 
 use super::keys::{KeySet, RotationPlan};
 use super::transit::{TransitError, TransitKeyClient};
@@ -50,7 +50,7 @@ impl RotatableKey for TransitKeyClient {
 
 pub async fn run(
     key: &dyn RotatableKey,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<RotationOutcome, RotateError> {
     let key_set = key.read_key().await?;
     if !key_set.custody.is_pinned() {

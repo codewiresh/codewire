@@ -1,9 +1,9 @@
 //! Structured `sandbox.migrated` audit event recording (#8021).
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Action name recorded in `audit_logs` for every cross-node Sandbox migration
@@ -86,7 +86,7 @@ pub async fn record_sandbox_migrated_audit(
            VALUES ($1, $2, $3, $4, $5, $6)"#,
     )
     .bind(id)
-    .bind(Utc::now())
+    .bind(OffsetDateTime::now_utc())
     .bind(SANDBOX_MIGRATED_AUDIT_ACTION)
     .bind(event.actor_user_id.as_deref())
     .bind(metadata)

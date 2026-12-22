@@ -9,9 +9,9 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use anyhow::{Result, ensure};
-use chrono::{DateTime, DurationRound as _, TimeDelta, Utc};
 use codewire_egress_policy::lease::RefusalReason;
 use sqlx::PgPool;
+use time::{Duration, OffsetDateTime};
 
 use super::store::{self, Event};
 use super::*;
@@ -31,8 +31,8 @@ fn ana() -> Actor {
     }
 }
 
-fn ago(seconds: i64) -> DateTime<Utc> {
-    Utc::now() - TimeDelta::seconds(seconds)
+fn ago(seconds: i64) -> OffsetDateTime {
+    OffsetDateTime::now_utc() - Duration::seconds(seconds)
 }
 
 fn refusal(destination: &str) -> What {
@@ -147,7 +147,13 @@ database_case!(db_a_fold_adds_to_its_subjects_row_for_the_hour, pool, {
     // the ended hour's two and keeps it.
     record(
         pool,
-        &Event::once(ORG, ENV, Actor::Sandbox, Utc::now(), refusal("crates.io")),
+        &Event::once(
+            ORG,
+            ENV,
+            Actor::Sandbox,
+            OffsetDateTime::now_utc(),
+            refusal("crates.io"),
+        ),
     )
     .await?;
     ensure!(store::flush(pool, INCARNATION_GRACE).await? == 2);
@@ -163,7 +169,7 @@ database_case!(
         // The current hour's start: a fold from an ended hour moves at the
         // flush, so a time a little before now fails in an hour's first
         // minutes.
-        let this_hour = Utc::now().duration_trunc(TimeDelta::hours(1))?;
+        let this_hour = crate::time_util::truncate_to_hour_utc(OffsetDateTime::now_utc());
         let exec = Event::once(ORG, ENV, ana(), this_hour, What::Access(Surface::Exec))
             .from_address(ADDRESS);
         ensure!(store::open_session(pool, HOLDER, &exec).await?.is_none());
@@ -200,7 +206,7 @@ database_case!(
         // Open and its holder alive: it stays.
         store::flush(pool, INCARNATION_GRACE).await?;
         ensure!(rows(pool, "sandbox_audit_events").await?.is_empty());
-        store::close_session(pool, &session, Utc::now()).await?;
+        store::close_session(pool, &session, OffsetDateTime::now_utc()).await?;
         ensure!(store::flush(pool, INCARNATION_GRACE).await? == 1);
         let events = rows(pool, "sandbox_audit_events").await?;
         ensure!(events.len() == 1 && events[0].action == "terminal" && events[0].closed);
@@ -216,13 +222,13 @@ database_case!(
             .from_address(ADDRESS);
         store::open_session(pool, HOLDER, &desktop).await?;
         ensure!(store::flush(pool, INCARNATION_GRACE).await? == 1);
-        let closed_at: DateTime<Utc> =
+        let closed_at: OffsetDateTime =
             sqlx::query_scalar("SELECT last_at FROM sandbox_audit_events")
                 .fetch_one(pool)
                 .await?;
-        let since = Utc::now() - closed_at;
+        let since = OffsetDateTime::now_utc() - closed_at;
         ensure!(
-            since >= TimeDelta::seconds(305) && since <= TimeDelta::seconds(330),
+            since >= Duration::seconds(305) && since <= Duration::seconds(330),
             "closed {since} ago, not at the heartbeat"
         );
     }
@@ -230,7 +236,8 @@ database_case!(
 
 database_case!(db_a_fold_keeps_the_latest_events_fields, pool, {
     // Three refusals inside one hour that has ended, `seconds` before its end.
-    let hour = (Utc::now() - TimeDelta::hours(2)).duration_trunc(TimeDelta::hours(1))?;
+    let hour =
+        crate::time_util::truncate_to_hour_utc(OffsetDateTime::now_utc() - Duration::hours(2));
     let at_address = |address: &str, seconds: i64| {
         let mut what = refusal("crates.io");
         if let What::Refused(refusal) = &mut what {
@@ -240,7 +247,7 @@ database_case!(db_a_fold_keeps_the_latest_events_fields, pool, {
             ORG,
             ENV,
             Actor::Sandbox,
-            hour + TimeDelta::hours(1) - TimeDelta::seconds(seconds),
+            hour + Duration::hours(1) - Duration::seconds(seconds),
             what,
         )
     };

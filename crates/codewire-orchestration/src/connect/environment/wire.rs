@@ -8,7 +8,8 @@ pub(super) fn proto_environment(
     network_policies: NetworkPolicyFlags,
     idle_stop: crate::worker::idle_stop::IdleStop,
 ) -> AppResult<proto::Environment> {
-    let (error_code, error_reason) = visible_environment_error(&environment, chrono::Utc::now());
+    let (error_code, error_reason) =
+        visible_environment_error(&environment, time::OffsetDateTime::now_utc());
     // Unset while the deployment's platform network policies are off (#4000),
     // and on a host, whose own network applies (#6397).
     let on_host = environment.host.is_some();
@@ -119,16 +120,15 @@ pub(super) fn proto_environment(
 /// reconciler sweep (#6994).
 pub(super) fn visible_environment_error(
     environment: &Environment,
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
 ) -> (String, String) {
-    let state_changed_at = chrono::DateTime::parse_from_rfc3339(&environment.state_changed_at)
-        .ok()
-        .map(|ts| ts.with_timezone(&chrono::Utc));
+    let state_changed_at =
+        codewire_orchestration_core::time_util::parse_rfc3339_utc(&environment.state_changed_at)
+            .ok();
     let stopped_at = environment
         .stopped_at
         .as_deref()
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .map(|ts| ts.with_timezone(&chrono::Utc));
+        .and_then(|value| codewire_orchestration_core::time_util::parse_rfc3339_utc(value).ok());
     if let Some(changed) = state_changed_at
         && crate::lifecycle::transient_scheduling_error_expired(
             &environment.state,
@@ -159,14 +159,14 @@ pub(super) fn labels_from_view(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Duration as ChronoDuration;
+    use time::Duration as ChronoDuration;
 
     use super::*;
 
     fn stopped_env(
         code: Option<&str>,
         reason: Option<&str>,
-        changed_at: chrono::DateTime<chrono::Utc>,
+        changed_at: time::OffsetDateTime,
     ) -> Environment {
         Environment {
             id: "env-1".into(),
@@ -192,7 +192,7 @@ mod tests {
             restart_cause: None,
             host: None,
             recoverable: true,
-            state_changed_at: changed_at.to_rfc3339(),
+            state_changed_at: codewire_orchestration_core::time_util::format_rfc3339(changed_at),
             retry_count: 0,
             setup_phase: 0,
             setup_complete: true,
@@ -208,9 +208,11 @@ mod tests {
             desktop_wallpaper: Default::default(),
             cache_scope: None,
             total_running_seconds: 0,
-            created_at: changed_at.to_rfc3339(),
+            created_at: codewire_orchestration_core::time_util::format_rfc3339(changed_at),
             started_at: None,
-            stopped_at: Some(changed_at.to_rfc3339()),
+            stopped_at: Some(codewire_orchestration_core::time_util::format_rfc3339(
+                changed_at,
+            )),
             destroyed_at: None,
             protected: false,
             deletion_requested_at: None,
@@ -238,8 +240,8 @@ mod tests {
 
     #[test]
     fn wire_suppresses_aged_out_transient_scheduling_errors_on_stopped_sandboxes() {
-        let now = chrono::Utc::now();
-        let ttl = ChronoDuration::from_std(crate::lifecycle::TRANSIENT_SCHEDULING_ERROR_TTL)
+        let now = time::OffsetDateTime::now_utc();
+        let ttl = ChronoDuration::try_from(crate::lifecycle::TRANSIENT_SCHEDULING_ERROR_TTL)
             .expect("valid ttl");
         let fresh = now - ChronoDuration::minutes(2);
         let stale = now - ttl - ChronoDuration::minutes(1);

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use buffa_types::Timestamp;
-use chrono::{DateTime, Utc};
 use codewire_orchestration_core::snapshot_records::LiveCheckpointMetadata;
 use codewire_proto::codewire::v1::{
     Checkpoint, CheckpointRestoreOperation, CheckpointRestoreState, CheckpointService,
@@ -15,6 +14,7 @@ use codewire_proto::codewire::v1::{
 };
 use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
+use time::OffsetDateTime;
 
 use crate::api::ApiState;
 use crate::api::checkpoints::{
@@ -200,10 +200,10 @@ fn proto_state(state: &str) -> CheckpointState {
     }
 }
 
-fn proto_timestamp(value: DateTime<Utc>) -> Timestamp {
+fn proto_timestamp(value: OffsetDateTime) -> Timestamp {
     Timestamp::from_unix(
-        value.timestamp(),
-        i32::try_from(value.timestamp_subsec_nanos()).unwrap_or(0),
+        value.unix_timestamp(),
+        i32::try_from(value.nanosecond()).unwrap_or(0),
     )
 }
 
@@ -280,7 +280,7 @@ mod tests {
     use super::*;
 
     fn sample_row(live_checkpoint_record: Option<serde_json::Value>) -> CheckpointRow {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         CheckpointRow {
             id: "ckpt-1".to_owned(),
             org_id: "org-1".to_owned(),
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn proto_restore_operation_maps_states_and_optional_outcomes() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let op = proto_restore_operation(CheckpointRestoreOperationRow {
             id: "op-1".to_owned(),
             org_id: "org-1".to_owned(),

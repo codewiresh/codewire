@@ -489,7 +489,7 @@ pub(super) async fn dispatch_to_local_peer(
         )
     };
 
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let settled_at = is_terminal_state(initial_state).then_some(now);
     let record = LocalTargetMessage {
         message_id: message_id_str.clone(),

@@ -20,11 +20,11 @@ pub mod store;
 
 use std::fmt;
 
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::internal::v1::{
     CellArtifactState as ProtoArtifactState, CellEnvironmentExistence as ProtoExistence,
     CellEnvironmentState as ProtoEnvironmentState,
 };
+use time::OffsetDateTime;
 
 pub use client::{CellControlClient, ConnectCellControlClient};
 pub use config::{
@@ -336,7 +336,7 @@ pub struct EnvironmentStateReport {
     pub state: CellEnvironmentState,
     pub error_reason: Option<String>,
     pub recoverable: bool,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: OffsetDateTime,
 }
 
 /// Result of applying (or fencing) an [`EnvironmentStateReport`].
@@ -363,7 +363,7 @@ pub struct SnapshotMetadataReport {
     pub state: CellArtifactState,
     pub size_bytes: Option<i64>,
     pub failure_code: Option<String>,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: OffsetDateTime,
 }
 
 /// Domain payload for `ReportCheckpointMetadata`.
@@ -374,7 +374,7 @@ pub struct CheckpointMetadataReport {
     pub size_bytes: Option<i64>,
     pub failure_code: Option<String>,
     pub live_checkpoint_record_json: Option<String>,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: OffsetDateTime,
 }
 
 impl fmt::Debug for CheckpointMetadataReport {
@@ -401,7 +401,7 @@ impl fmt::Debug for CheckpointMetadataReport {
 pub struct UsageLedgerSample {
     pub environment_id: String,
     pub running_seconds_delta: i64,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: OffsetDateTime,
     pub idempotency_key: String,
 }
 

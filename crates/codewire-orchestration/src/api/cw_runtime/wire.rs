@@ -1,9 +1,9 @@
 //! Closed private role framing and lossless public contract conversion.
-use chrono::{DateTime, Utc};
 use codewire_cw_release::identity::{CwPayloadIdentity, canonical_json, is_sha256_hex};
 use codewire_proto::codewire::v1 as proto;
 use codewire_server_core::AppResult;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::PlatformCwRuntimeIncarnation;
@@ -343,8 +343,11 @@ pub(crate) fn incarnation(
             .map_err(|_| invalid_request())?,
         projection_selection_sha256: value.projection_selection_sha256.clone(),
         managed_credential_clients: value.managed_credential_clients.clone(),
-        binding_bound_at: DateTime::from_timestamp(time.seconds, time.nanos as u32)
-            .ok_or_else(invalid_request)?,
+        binding_bound_at: codewire_orchestration_core::time_util::from_unix_timestamp_parts(
+            time.seconds,
+            time.nanos as u32,
+        )
+        .ok_or_else(invalid_request)?,
     };
     super::validate_expected(&result)?;
     Ok(result)
@@ -489,8 +492,8 @@ pub(super) fn proto_operation(
 #[path = "wire_tests.rs"]
 mod tests;
 
-fn timestamp(value: DateTime<Utc>) -> buffa_types::Timestamp {
-    buffa_types::Timestamp::from_unix(value.timestamp(), value.timestamp_subsec_nanos() as i32)
+fn timestamp(value: OffsetDateTime) -> buffa_types::Timestamp {
+    buffa_types::Timestamp::from_unix(value.unix_timestamp(), value.nanosecond() as i32)
 }
 
 pub(super) fn mutation(

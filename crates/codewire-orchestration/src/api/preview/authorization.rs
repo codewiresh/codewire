@@ -84,7 +84,7 @@ struct Start {
 fn decode_start(state: &PreviewContext<'_>, token: &str) -> Result<Start, ValidationError> {
     let start: Start =
         open_start(state.session_secret, token).map_err(|_| ValidationError::Invalid)?;
-    let now = chrono::Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     if start.expires_at <= now
         || start.expires_at > now + CHALLENGE_SECONDS
         || uuid::Uuid::parse_str(&start.challenge.id).is_err()
@@ -513,7 +513,7 @@ pub(super) async fn start(
             return_path: path.to_owned(),
         },
         nonce_hash: token_hash(&nonce),
-        expires_at: chrono::Utc::now().timestamp() + CHALLENGE_SECONDS,
+        expires_at: time::OffsetDateTime::now_utc().unix_timestamp() + CHALLENGE_SECONDS,
     };
     // No anonymous database allocation. The encrypted continuation is only a
     // request to confirm, without any account or preview-access authority.

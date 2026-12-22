@@ -5,12 +5,12 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_protected_store::secret_envelope::EncryptedTenantSecret;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::error::{AppError, AppResult};
 use codewire_server_core::org::user_org_role;
 use sqlx::{PgPool, Postgres, Transaction};
+use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use super::exporter::CircuitBreakerState;
@@ -45,21 +45,21 @@ pub enum OrgOtelDeliveryStateValue {
 pub struct OrgOtelHeaderMetadataView {
     pub name: String,
     pub is_set: bool,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: OffsetDateTime,
 }
 
 /// Delivery health snapshot for an organization's OTLP export configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OrgOtelDeliveryStatusView {
     pub state: OrgOtelDeliveryStateValue,
-    pub last_delivery_at: Option<DateTime<Utc>>,
-    pub last_success_at: Option<DateTime<Utc>>,
-    pub last_error_at: Option<DateTime<Utc>>,
+    pub last_delivery_at: Option<OffsetDateTime>,
+    pub last_success_at: Option<OffsetDateTime>,
+    pub last_error_at: Option<OffsetDateTime>,
     pub last_http_status: Option<i32>,
     pub last_error_code: String,
     pub last_error_summary: String,
     pub consecutive_failures: i32,
-    pub circuit_open_until: Option<DateTime<Utc>>,
+    pub circuit_open_until: Option<OffsetDateTime>,
 }
 
 /// Read view of an organization's OTLP export configuration (header values never present).
@@ -73,8 +73,8 @@ pub struct OrgOtelConfigView {
     pub logs_enabled: bool,
     pub headers: Vec<OrgOtelHeaderMetadataView>,
     pub updated_by_user_id: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
 }
 
 /// Result of `GetOrgOtelConfig`.
@@ -189,23 +189,23 @@ struct OrgOtelConfigRow {
     metrics_enabled: bool,
     traces_enabled: bool,
     logs_enabled: bool,
-    last_delivery_at: Option<DateTime<Utc>>,
-    last_success_at: Option<DateTime<Utc>>,
-    last_error_at: Option<DateTime<Utc>>,
+    last_delivery_at: Option<OffsetDateTime>,
+    last_success_at: Option<OffsetDateTime>,
+    last_error_at: Option<OffsetDateTime>,
     last_http_status: Option<i32>,
     last_error_code: Option<String>,
     last_error_summary: Option<String>,
     consecutive_failures: i32,
-    circuit_open_until: Option<DateTime<Utc>>,
+    circuit_open_until: Option<OffsetDateTime>,
     updated_by: Option<String>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, sqlx::FromRow)]
 struct OrgOtelHeaderMetaRow {
     header_name: String,
-    updated_at: DateTime<Utc>,
+    updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -282,7 +282,7 @@ async fn require_org_otel_enabled(pool: &PgPool, org_id: &str) -> AppResult<()> 
 fn build_delivery_status(
     row: Option<&OrgOtelConfigRow>,
     eligibility: &OrgOtelPlanEligibility,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> OrgOtelDeliveryStatusView {
     let Some(row) = row else {
         return OrgOtelDeliveryStatusView {
@@ -413,7 +413,8 @@ pub async fn get_org_otel_config_core(
     require_org_otel_enabled(&state.pool, org_id).await?;
     let eligibility = resolve_org_otel_plan_eligibility(&state.pool, org_id).await?;
     let row = fetch_config_row(&state.pool, org_id).await?;
-    let delivery_status = build_delivery_status(row.as_ref(), &eligibility, Utc::now());
+    let delivery_status =
+        build_delivery_status(row.as_ref(), &eligibility, OffsetDateTime::now_utc());
     let config = match row {
         Some(row) => {
             let headers = fetch_header_metadata(&state.pool, org_id).await?;
@@ -692,7 +693,8 @@ pub async fn update_org_otel_config_core(
 
     tx.commit().await.map_err(AppError::from)?;
 
-    let delivery_status = build_delivery_status(Some(&saved_row), &eligibility, Utc::now());
+    let delivery_status =
+        build_delivery_status(Some(&saved_row), &eligibility, OffsetDateTime::now_utc());
     let headers = header_rows
         .into_iter()
         .map(|row| OrgOtelHeaderMetadataView {
@@ -830,7 +832,7 @@ pub(crate) async fn test_org_otel_connection_with_client(
         deployment_env: std::env::var("CODEWIRE_DEPLOYMENT_ENV")
             .unwrap_or_else(|_| "cloud".to_owned()),
     };
-    let now_nanos = u64::try_from(Utc::now().timestamp_nanos_opt().unwrap_or(0)).unwrap_or(0);
+    let now_nanos = u64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap_or(0);
 
     let mut results = Vec::with_capacity(signals.len());
     let mut last_failure: Option<OtelSendOutcome> = None;
@@ -865,7 +867,7 @@ pub(crate) async fn test_org_otel_connection_with_client(
     }
 
     let all_ok = last_failure.is_none();
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let mut breaker = CircuitBreakerState {
         consecutive_failures: config.consecutive_failures,
         circuit_open_until: config.circuit_open_until,

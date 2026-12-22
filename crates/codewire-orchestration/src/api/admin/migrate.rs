@@ -30,7 +30,7 @@ struct EnvMigratePreflightRow {
     storage_layout: String,
     state: String,
     desired_state: String,
-    deletion_requested_at: Option<chrono::DateTime<chrono::Utc>>,
+    deletion_requested_at: Option<time::OffsetDateTime>,
 }
 
 fn should_use_live_migration(row: &EnvMigratePreflightRow) -> bool {
@@ -363,7 +363,7 @@ mod tests {
             .is_err()
         );
         let mut deleting = row("standard", "default", "running", "running");
-        deleting.deletion_requested_at = Some(chrono::Utc::now());
+        deleting.deletion_requested_at = Some(time::OffsetDateTime::now_utc());
         assert!(check_env_migratable(&deleting, true, true).is_err());
     }
 }

@@ -253,7 +253,7 @@ pub async fn refusal(pool: &PgPool, pod_uid: &str) -> Result<Option<RecordedRefu
 /// of every row for a Pod the list doesn't name, reported before it began.
 /// A list that fails deletes nothing.
 pub async fn sweep_once(pool: &PgPool, pods: &Api<Pod>) -> anyhow::Result<u64> {
-    let listed_at: chrono::DateTime<chrono::Utc> =
+    let listed_at: time::OffsetDateTime =
         sqlx::query_scalar("SELECT now()").fetch_one(pool).await?;
     let live = live_pod_uids(pods).await?;
     let live: Vec<&str> = live.iter().map(String::as_str).collect();

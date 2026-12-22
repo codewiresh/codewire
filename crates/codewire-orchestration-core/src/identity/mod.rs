@@ -123,7 +123,7 @@ pub async fn rotate_command() -> anyhow::Result<()> {
     let SignerConfig::OpenBaoTransit(transit) = &settings.signer;
     let kube = codewire_server_core::span_free::kube_client_default().await?;
     let client = transit_key_client(transit, kube)?;
-    let outcome = rotate::run(&client, chrono::Utc::now()).await?;
+    let outcome = rotate::run(&client, time::OffsetDateTime::now_utc()).await?;
     println!(
         "sandbox identity key: version {} signs; retired below {}; rotated: {}",
         outcome

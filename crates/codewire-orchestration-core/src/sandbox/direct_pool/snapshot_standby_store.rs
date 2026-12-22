@@ -5,8 +5,8 @@
 //! Restores atomically lease a `'ready'` (Bound) or in-flight `'warming'`
 //! standby PVC via `FOR UPDATE SKIP LOCKED` and attach it 1:1 to `<slot_name>`.
 
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 /// Closed lifecycle state of one row in `public.snapshot_standby_pvcs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,9 +53,9 @@ pub struct SnapshotStandbyPvcRow {
     pub size_gib: i32,
     pub state: String,
     pub leased_environment_id: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
     pub snapshot_ready: bool,
 }
 

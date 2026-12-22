@@ -16,12 +16,12 @@
 use std::borrow::Cow;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org::{can_admin, user_assignments, user_org_role};
 use codewire_server_core::{AppError, AppResult, ValidationIssue};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sqlx::{FromRow, PgPool};
+use time::OffsetDateTime;
 
 use super::environments::coded;
 
@@ -104,9 +104,9 @@ pub struct HostRow {
     pub max_memory_mib: Option<i64>,
     pub max_disk_gib: Option<i64>,
     pub organization_grant: bool,
-    pub created_at: DateTime<Utc>,
-    pub last_seen_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: OffsetDateTime,
+    pub last_seen_at: Option<OffsetDateTime>,
+    pub revoked_at: Option<OffsetDateTime>,
     state: String,
 }
 

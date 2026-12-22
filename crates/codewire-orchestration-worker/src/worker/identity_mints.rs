@@ -6,12 +6,12 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use super::WorkerContext;
 
-pub const RETENTION: chrono::Duration = chrono::Duration::days(30);
+pub const RETENTION: time::Duration = time::Duration::days(30);
 /// The reconciler runs every 30 s; this sweep is due once an hour.
 const INTERVAL: Duration = Duration::from_secs(60 * 60);
 const BATCH: i64 = 10_000;
@@ -34,7 +34,7 @@ pub(super) async fn delete_expired_identity_mints(ctx: &WorkerContext) {
     if !due(Instant::now()) {
         return;
     }
-    match delete_minted_before(&ctx.pool, Utc::now() - RETENTION).await {
+    match delete_minted_before(&ctx.pool, OffsetDateTime::now_utc() - RETENTION).await {
         Ok(0) => {}
         Ok(deleted) => tracing::info!(
             deleted,
@@ -51,7 +51,7 @@ pub(super) async fn delete_expired_identity_mints(ctx: &WorkerContext) {
 /// `cutoff`, oldest first, and returns how many went.
 pub(crate) async fn delete_minted_before(
     pool: &PgPool,
-    cutoff: DateTime<Utc>,
+    cutoff: OffsetDateTime,
 ) -> Result<u64, sqlx::Error> {
     let full_batch = u64::try_from(BATCH).unwrap_or(u64::MAX);
     let mut deleted = 0_u64;

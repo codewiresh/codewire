@@ -13,8 +13,8 @@ use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use thiserror::Error;
+use time::OffsetDateTime;
 
 /// Default bounded timeout for a background DRBD replica to reach `UpToDate`.
 pub const DEFAULT_REPLICA_SYNC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -38,7 +38,7 @@ pub struct DualPrimaryLease {
     pub namespace: String,
     pub pvc_name: String,
     pub operation_generation: u64,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: OffsetDateTime,
 }
 
 /// Boxed future alias for async trait methods on [`StorageReplicaSyncClient`].
@@ -312,12 +312,12 @@ impl DualPrimaryLeaseTracker {
         pvc_name: &str,
         operation_generation: u64,
         ttl: Duration,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<DualPrimaryLease, StorageSyncError> {
         validate_dual_primary_ttl(namespace, pvc_name, operation_generation, ttl)?;
         let key = (namespace.to_owned(), pvc_name.to_owned());
         let expires_at = now
-            + chrono::Duration::from_std(ttl).map_err(|_| {
+            + time::Duration::try_from(ttl).map_err(|_| {
                 StorageSyncError::InvalidInput("dual-primary TTL out of range".to_owned())
             })?;
         let mut guard = self.active.lock().expect("dual-primary tracker mutex");
@@ -354,7 +354,7 @@ impl DualPrimaryLeaseTracker {
     }
 
     /// Drain and return every lease whose hard TTL has expired at or before `now`.
-    pub fn drain_expired(&self, now: DateTime<Utc>) -> Vec<DualPrimaryLease> {
+    pub fn drain_expired(&self, now: OffsetDateTime) -> Vec<DualPrimaryLease> {
         let mut guard = self.active.lock().expect("dual-primary tracker mutex");
         let expired_keys: Vec<(String, String)> = guard
             .iter()

@@ -58,7 +58,7 @@ pub struct PlatformCwRuntimeIncarnation {
     pub binding_generation: i64,
     pub projection_selection_sha256: Option<String>,
     pub managed_credential_clients: String,
-    pub binding_bound_at: chrono::DateTime<chrono::Utc>,
+    pub binding_bound_at: time::OffsetDateTime,
 }
 
 /// A channel authenticated only for the captured Pod. Its credential is never

@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -66,8 +66,8 @@ struct SecretRow {
     ciphertext: Vec<u8>,
     nonce: Vec<u8>,
     format: i16,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 #[derive(sqlx::FromRow)]
@@ -75,8 +75,8 @@ struct SecretMetadataRow {
     key: String,
     scope: String,
     scope_id: String,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
     binding: Option<sqlx::types::Json<codewire_access::StoredBinding>>,
     binding_generation: i64,
 }
@@ -86,7 +86,7 @@ struct RenameRow {
     ciphertext: Vec<u8>,
     nonce: Vec<u8>,
     format: i16,
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
     bound: bool,
 }
 
@@ -418,8 +418,12 @@ impl PostgresSecretStore {
                 Ok(StoredSecret {
                     key: row.key,
                     value,
-                    created_at: row.created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-                    updated_at: row.updated_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+                    created_at: codewire_orchestration_core::time_util::format_rfc3339_secs(
+                        row.created_at,
+                    ),
+                    updated_at: codewire_orchestration_core::time_util::format_rfc3339_secs(
+                        row.updated_at,
+                    ),
                 })
             })
             .collect()
@@ -477,8 +481,12 @@ impl PostgresSecretStore {
                     .map_err(|_| store_error("invalid-persisted-secret-binding"))?;
                 Ok(StoredSecretMetadata {
                     key: row.key,
-                    created_at: row.created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-                    updated_at: row.updated_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+                    created_at: codewire_orchestration_core::time_util::format_rfc3339_secs(
+                        row.created_at,
+                    ),
+                    updated_at: codewire_orchestration_core::time_util::format_rfc3339_secs(
+                        row.updated_at,
+                    ),
                     binding: row.binding.map(|sqlx::types::Json(binding)| binding),
                     binding_generation,
                 })

@@ -78,7 +78,8 @@ pub(crate) async fn list_members_core(
 
     let mut members = Vec::with_capacity(rows.len());
     for r in &rows {
-        let created_at: chrono::NaiveDateTime = r.try_get("created_at").map_err(AppError::from)?;
+        let created_at: time::PrimitiveDateTime =
+            r.try_get("created_at").map_err(AppError::from)?;
         members.push(OrgMember {
             id: r.try_get("id").map_err(AppError::from)?,
             org_id: r.try_get("org_id").map_err(AppError::from)?,
@@ -179,9 +180,9 @@ pub(crate) async fn get_organization_core(
     })?
     .ok_or_else(|| AppError::NotFound("organization not found".into()))?;
 
-    let created_at: chrono::NaiveDateTime =
+    let created_at: time::PrimitiveDateTime =
         org_row.try_get("created_at").map_err(AppError::from)?;
-    let updated_at: chrono::NaiveDateTime =
+    let updated_at: time::PrimitiveDateTime =
         org_row.try_get("updated_at").map_err(AppError::from)?;
 
     let member_rows = sqlx::query(
@@ -201,7 +202,7 @@ pub(crate) async fn get_organization_core(
 
     let mut members = Vec::with_capacity(member_rows.len());
     for r in &member_rows {
-        let member_created_at: chrono::NaiveDateTime =
+        let member_created_at: time::PrimitiveDateTime =
             r.try_get("created_at").map_err(AppError::from)?;
         members.push(OrgMember {
             id: r.try_get("id").map_err(AppError::from)?,
@@ -664,9 +665,9 @@ async fn require_org_admin(
 }
 
 fn invitation_row(r: &sqlx::postgres::PgRow) -> Result<OrgInvitation, AppError> {
-    let expires_at: chrono::NaiveDateTime = r.try_get("expires_at").map_err(AppError::from)?;
-    let created_at: chrono::NaiveDateTime = r.try_get("created_at").map_err(AppError::from)?;
-    let accepted_at: Option<chrono::NaiveDateTime> =
+    let expires_at: time::PrimitiveDateTime = r.try_get("expires_at").map_err(AppError::from)?;
+    let created_at: time::PrimitiveDateTime = r.try_get("created_at").map_err(AppError::from)?;
+    let accepted_at: Option<time::PrimitiveDateTime> =
         r.try_get("accepted_at").map_err(AppError::from)?;
     Ok(OrgInvitation {
         id: r.try_get("id").map_err(AppError::from)?,
@@ -762,7 +763,7 @@ async fn invitation_by_token(
     })?
     .ok_or_else(|| AppError::NotFound("invitation not found".into()))?;
     let email: String = row.try_get("email").map_err(AppError::from)?;
-    let expires_at: chrono::NaiveDateTime = row.try_get("expires_at").map_err(AppError::from)?;
+    let expires_at: time::PrimitiveDateTime = row.try_get("expires_at").map_err(AppError::from)?;
     Ok(OrgInvitation {
         id: String::new(),
         org_id: String::new(),
@@ -1119,8 +1120,8 @@ pub(crate) async fn create_invitation(
     let inv_id = uuid::Uuid::new_v4().simple().to_string();
     let token = uuid::Uuid::new_v4().simple().to_string();
     let token_hash = hash_oauth_token(&token);
-    let now = chrono::Utc::now().naive_utc();
-    let expires_at = now + chrono::Duration::days(7);
+    let now = codewire_orchestration_core::time_util::utc_naive_now();
+    let expires_at = now + time::Duration::days(7);
 
     #[cfg(test)]
     invitation_refusals::fail_if_refused(&mut tx, invitation_refusals::Step::Invitation, email)
@@ -1380,11 +1381,13 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
 
     let mut result = Vec::with_capacity(rows.len());
     for r in &rows {
-        let created_at: chrono::NaiveDateTime = r.try_get("created_at").map_err(AppError::from)?;
-        let updated_at: chrono::NaiveDateTime = r.try_get("updated_at").map_err(AppError::from)?;
-        let trial_ends_at: Option<chrono::NaiveDateTime> =
+        let created_at: time::PrimitiveDateTime =
+            r.try_get("created_at").map_err(AppError::from)?;
+        let updated_at: time::PrimitiveDateTime =
+            r.try_get("updated_at").map_err(AppError::from)?;
+        let trial_ends_at: Option<time::PrimitiveDateTime> =
             r.try_get("trial_ends_at").map_err(AppError::from)?;
-        let joined_at: Option<chrono::NaiveDateTime> =
+        let joined_at: Option<time::PrimitiveDateTime> =
             r.try_get("joined_at").map_err(AppError::from)?;
         result.push(OrgWithRole {
             id: r.try_get("id").map_err(AppError::from)?,

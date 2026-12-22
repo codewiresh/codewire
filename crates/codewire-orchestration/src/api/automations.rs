@@ -13,7 +13,6 @@
 //! quota checks.
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_project::ProjectSpec;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::credit_enforcement::CreditEnforcement;
@@ -21,6 +20,7 @@ use codewire_server_core::org::user_org_role;
 use codewire_server_core::org_deletion::run_organization_database_mutation;
 use codewire_server_core::{AppError, AppResult};
 use sqlx::{PgConnection, PgPool, Row};
+use time::OffsetDateTime;
 
 use super::ApiState;
 use super::environments::{QuotaRequest, admission_quota, check_quota_in, coded};
@@ -184,9 +184,9 @@ pub struct AutomationRecord {
     pub local_time: String,
     pub timezone: String,
     pub paused: bool,
-    pub next_run_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub next_run_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
     pub latest_run: Option<AutomationRunRecord>,
 }
 
@@ -203,9 +203,9 @@ pub struct AutomationRunRecord {
     pub output: String,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    pub started_at: OffsetDateTime,
+    pub finished_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone)]
@@ -517,8 +517,15 @@ pub(crate) async fn create_automation_in_pool(
             )
         })?;
 
-        let next_run_at =
-            compute_next_run_at_in(&mut tx, Utc::now(), hour, minute, &timezone, weekday).await?;
+        let next_run_at = compute_next_run_at_in(
+            &mut tx,
+            OffsetDateTime::now_utc(),
+            hour,
+            minute,
+            &timezone,
+            weekday,
+        )
+        .await?;
 
         let row = sqlx::query(
             r#"INSERT INTO automations (
@@ -697,8 +704,15 @@ pub(crate) async fn update_automation_in_pool(
             None
         } else {
             Some(
-                compute_next_run_at_in(&mut tx, Utc::now(), hour, minute, &timezone, weekday)
-                    .await?,
+                compute_next_run_at_in(
+                    &mut tx,
+                    OffsetDateTime::now_utc(),
+                    hour,
+                    minute,
+                    &timezone,
+                    weekday,
+                )
+                .await?,
             )
         };
 
@@ -951,7 +965,7 @@ pub(crate) async fn admit_automation_run_in_pool(
     if deletion_state != "active" {
         return Err(codewire_server_core::org::organization_deleting_error());
     }
-    let org_suspended_at: Option<DateTime<Utc>> =
+    let org_suspended_at: Option<OffsetDateTime> =
         org_row.try_get("suspended_at").map_err(AppError::from)?;
     if org_suspended_at.is_some() {
         return Err(coded(
@@ -1046,7 +1060,7 @@ pub(crate) async fn admit_automation_run_in_pool(
         ));
     };
     let owner_enabled: bool = owner_row.try_get("enabled").map_err(AppError::from)?;
-    let owner_suspended_at: Option<DateTime<Utc>> =
+    let owner_suspended_at: Option<OffsetDateTime> =
         owner_row.try_get("suspended_at").map_err(AppError::from)?;
     if !owner_enabled || owner_suspended_at.is_some() {
         return Err(coded(
@@ -1143,7 +1157,7 @@ pub(crate) async fn admit_automation_run_in_pool(
         let (_, hour, minute) = parse_local_time(&automation.local_time)?;
         let next_run = compute_next_run_at_in(
             &mut tx,
-            Utc::now(),
+            OffsetDateTime::now_utc(),
             hour,
             minute,
             &automation.timezone,

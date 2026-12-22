@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use buffa_types::{Duration, Timestamp};
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::{
     EnvironmentIdentityGroupGrant, EnvironmentIdentityGroups, GetEnvironmentIdentityGroupsRequest,
     GetEnvironmentIdentityGroupsResponse, GrantEnvironmentIdentityGroupRequest,
@@ -23,6 +22,7 @@ use codewire_server_core::connect::{auth_user, rpc_app_error};
 use codewire_server_core::{AppError, AppResult};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::api::identity::audiences::{
     AudienceRequest, AudienceView, list_audiences, register_audience, remove_audience,
@@ -344,7 +344,7 @@ async fn mint_local_for_user(
                 resource,
                 environment_name,
             },
-            Utc::now(),
+            OffsetDateTime::now_utc(),
         )
         .await
         .map_err(MintRefusal::connect)?;
@@ -395,10 +395,10 @@ fn grant_ttl(value: &Duration) -> AppResult<std::time::Duration> {
         .map_err(|_| invalid())
 }
 
-fn proto_timestamp(value: DateTime<Utc>) -> Timestamp {
+fn proto_timestamp(value: OffsetDateTime) -> Timestamp {
     Timestamp::from_unix(
-        value.timestamp(),
-        i32::try_from(value.timestamp_subsec_nanos()).unwrap_or_default(),
+        value.unix_timestamp(),
+        i32::try_from(value.nanosecond()).unwrap_or_default(),
     )
 }
 

@@ -38,7 +38,7 @@ const SUSPEND_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 struct SuspendTarget {
     state: String,
     runtime_profile: String,
-    suspended_at: Option<chrono::DateTime<chrono::Utc>>,
+    suspended_at: Option<time::OffsetDateTime>,
     namespace: Option<String>,
 }
 
@@ -136,7 +136,7 @@ async fn fetch_suspend_target(
 async fn clear_suspended_mark(
     pool: &PgPool,
     env_id: &str,
-    suspended_at: chrono::DateTime<chrono::Utc>,
+    suspended_at: time::OffsetDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "WITH updated AS ( \
@@ -267,10 +267,8 @@ pub(crate) async fn suspend_environment_core(
     outcome
 }
 
-fn remaining_to_settle(marked_at: chrono::DateTime<chrono::Utc>) -> Duration {
-    let elapsed_ms = chrono::Utc::now()
-        .signed_duration_since(marked_at)
-        .num_milliseconds();
+fn remaining_to_settle(marked_at: time::OffsetDateTime) -> Duration {
+    let elapsed_ms = (time::OffsetDateTime::now_utc() - marked_at).whole_milliseconds();
     // Clamp negative clock skew to 0 elapsed so we still wait the full settle
     // window rather than trusting a pre-`ANSWER_LEAD` probe.
     let elapsed = Duration::from_millis(u64::try_from(elapsed_ms.max(0)).unwrap_or(u64::MAX));
@@ -497,7 +495,7 @@ mod tests {
         SuspendTarget {
             state: state.to_owned(),
             runtime_profile: runtime_profile.to_owned(),
-            suspended_at: suspended.then(chrono::Utc::now),
+            suspended_at: suspended.then(time::OffsetDateTime::now_utc),
             namespace: Some("dev-sandboxes".to_owned()),
         }
     }

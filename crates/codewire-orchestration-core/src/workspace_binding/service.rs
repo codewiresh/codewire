@@ -1655,7 +1655,7 @@ impl WorkspaceBindingState {
 struct ParkedSlotGuard {
     store: Arc<dyn BindingStore>,
     pod_uid: String,
-    parked_at: Option<chrono::DateTime<chrono::Utc>>,
+    parked_at: Option<time::OffsetDateTime>,
     last_refresh: Option<Instant>,
     disarmed: bool,
 }
@@ -2228,7 +2228,7 @@ impl WorkspaceBindingState {
                     init_data_sha256: &init_data_sha256,
                 },
                 self.confidential_provenance.clone(),
-                chrono::Utc::now(),
+                time::OffsetDateTime::now_utc(),
             )
             .map_err(|error| {
                 tracing::warn!(

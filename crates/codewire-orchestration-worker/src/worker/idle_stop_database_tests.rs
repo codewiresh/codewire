@@ -113,7 +113,7 @@ async fn candidate_ids(pool: &PgPool) -> Result<Vec<String>> {
         .collect())
 }
 
-async fn set_activity(pool: &PgPool, seconds_ago: i64) -> Result<chrono::DateTime<chrono::Utc>> {
+async fn set_activity(pool: &PgPool, seconds_ago: i64) -> Result<time::OffsetDateTime> {
     set_activity_of(pool, ENVIRONMENT, seconds_ago).await
 }
 
@@ -121,7 +121,7 @@ async fn set_activity_of(
     pool: &PgPool,
     environment: &str,
     seconds_ago: i64,
-) -> Result<chrono::DateTime<chrono::Utc>> {
+) -> Result<time::OffsetDateTime> {
     Ok(sqlx::query_scalar(
         "UPDATE environments SET last_activity_at = NOW() - make_interval(secs => $2) \
          WHERE id = $1 RETURNING last_activity_at",
@@ -397,7 +397,7 @@ async fn db_idle_suspend_finds_marks_and_clears_the_right_sandboxes() -> Result<
         ensure!(idle_suspend::candidates(pool).await?.is_empty());
 
         // Clearing a mark other than the one in force changes nothing.
-        idle_suspend::clear_mark(pool, STANDARD, first - chrono::Duration::seconds(1)).await?;
+        idle_suspend::clear_mark(pool, STANDARD, first - time::Duration::seconds(1)).await?;
         ensure!(idle_suspend::marked(pool).await?.len() == 1);
         idle_suspend::clear_mark(pool, STANDARD, first).await?;
         ensure!(idle_suspend::marked(pool).await?.is_empty());
@@ -482,7 +482,7 @@ async fn db_idle_stop_warning_records_once_and_clears_on_activity_or_stop() -> R
         let found = crate::worker::idle_stop::candidates(pool).await?;
         ensure!(found.len() == 1 && found[0].id == ENVIRONMENT && found[0].idle_stop_at.is_none());
 
-        let stop_at = seen + chrono::Duration::seconds(300);
+        let stop_at = seen + time::Duration::seconds(300);
         // Records once per idle stretch; a second call is a no-op.
         ensure!(
             crate::worker::idle_stop::record_idle_stop_warning(
@@ -502,7 +502,7 @@ async fn db_idle_stop_warning_records_once_and_clears_on_activity_or_stop() -> R
             )
             .await?
         );
-        let warned_at: Option<chrono::DateTime<chrono::Utc>> =
+        let warned_at: Option<time::OffsetDateTime> =
             sqlx::query_scalar("SELECT idle_stop_at FROM environments WHERE id = $1")
                 .bind(ENVIRONMENT)
                 .fetch_one(pool)
@@ -510,8 +510,13 @@ async fn db_idle_stop_warning_records_once_and_clears_on_activity_or_stop() -> R
         ensure!(warned_at.is_some());
 
         // Activity clears the warning and removes it from candidates.
-        crate::worker::idle_stop::record_activity(pool, ENVIRONMENT, chrono::Utc::now()).await?;
-        let cleared: Option<chrono::DateTime<chrono::Utc>> =
+        crate::worker::idle_stop::record_activity(
+            pool,
+            ENVIRONMENT,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await?;
+        let cleared: Option<time::OffsetDateTime> =
             sqlx::query_scalar("SELECT idle_stop_at FROM environments WHERE id = $1")
                 .bind(ENVIRONMENT)
                 .fetch_one(pool)
@@ -527,12 +532,12 @@ async fn db_idle_stop_warning_records_once_and_clears_on_activity_or_stop() -> R
                 pool,
                 ENVIRONMENT,
                 Some(seen2),
-                seen2 + chrono::Duration::seconds(300),
+                seen2 + time::Duration::seconds(300),
             )
             .await?
         );
         ensure!(svc.request_idle_stop(ENVIRONMENT, Some(seen2)).await?);
-        let after_stop: Option<chrono::DateTime<chrono::Utc>> =
+        let after_stop: Option<time::OffsetDateTime> =
             sqlx::query_scalar("SELECT idle_stop_at FROM environments WHERE id = $1")
                 .bind(ENVIRONMENT)
                 .fetch_one(pool)

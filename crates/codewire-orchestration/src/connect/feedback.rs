@@ -89,8 +89,8 @@ impl FeedbackService for FeedbackConnectService {
         connectrpc::Response::ok(SubmitFeedbackResponse {
             id: stored.id,
             created_at: Some(Timestamp::from_unix(
-                stored.created_at.timestamp(),
-                stored.created_at.timestamp_subsec_nanos() as i32,
+                stored.created_at.unix_timestamp(),
+                stored.created_at.nanosecond() as i32,
             ))
             .into(),
             signed_in: stored.signed_in,

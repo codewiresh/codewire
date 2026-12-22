@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use axum::extract::ConnectInfo;
 use buffa_types::google::protobuf::Timestamp;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::internal::v1::{
     CellControlService, CellEnvironmentExistenceResult, CellEnvironmentState as ProtoEnvState,
     LookupEnvironmentExistenceRequest, LookupEnvironmentExistenceResponse,
@@ -22,6 +21,7 @@ use codewire_proto::codewire::internal::v1::{
 };
 use codewire_tls::TlsPeer;
 use connectrpc::{ConnectError, RequestContext, ServiceRequest, ServiceResult};
+use time::OffsetDateTime;
 
 use super::identity::CellIdentityAuthorizer;
 use super::store::{CellControlStore, validate_artifact_metadata};
@@ -91,13 +91,13 @@ fn to_connect_error(error: CellControlError) -> ConnectError {
     }
 }
 
-fn timestamp_to_utc(ts: Option<&Timestamp>) -> Result<DateTime<Utc>, ConnectError> {
+fn timestamp_to_utc(ts: Option<&Timestamp>) -> Result<OffsetDateTime, ConnectError> {
     match ts {
-        None => Ok(Utc::now()),
+        None => Ok(OffsetDateTime::now_utc()),
         Some(ts) => {
             let nanos = u32::try_from(ts.nanos)
                 .map_err(|_| ConnectError::invalid_argument("observed_at nanos out of range"))?;
-            DateTime::<Utc>::from_timestamp(ts.seconds, nanos)
+            crate::time_util::from_unix_timestamp_parts(ts.seconds, nanos)
                 .ok_or_else(|| ConnectError::invalid_argument("observed_at timestamp is invalid"))
         }
     }

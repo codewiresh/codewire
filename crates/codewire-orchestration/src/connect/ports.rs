@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use buffa::EnumValue;
 use buffa_types::Timestamp;
-use chrono::DateTime;
 use codewire_proto::codewire::v1::{
     CreatePortRequest, CreatePortResponse, DeletePortRequest, DeletePortResponse, ListPortsRequest,
     ListPortsResponse, Port as ProtoPort, PortAccess, PortService,
@@ -168,13 +167,14 @@ fn proto_access(access: &str) -> AppResult<PortAccess> {
 }
 
 fn proto_timestamp(value: &str) -> AppResult<Timestamp> {
-    let value = DateTime::parse_from_rfc3339(value).map_err(|error| {
-        tracing::error!(%error, created_at = value, "port timestamp invalid");
-        AppError::InternalMsg("failed to map port timestamp".into())
-    })?;
+    let value =
+        codewire_orchestration_core::time_util::parse_rfc3339_utc(value).map_err(|error| {
+            tracing::error!(%error, created_at = value, "port timestamp invalid");
+            AppError::InternalMsg("failed to map port timestamp".into())
+        })?;
     Ok(Timestamp::from_unix(
-        value.timestamp(),
-        value.timestamp_subsec_nanos() as i32,
+        value.unix_timestamp(),
+        value.nanosecond() as i32,
     ))
 }
 

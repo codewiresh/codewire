@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use buffa_types::Timestamp;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::{
     Automation, AutomationActionKind as ProtoActionKind, AutomationCadence as ProtoCadence,
     AutomationRun, AutomationRunStatus as ProtoRunStatus, AutomationRunTrigger as ProtoRunTrigger,
@@ -16,6 +15,7 @@ use codewire_proto::codewire::v1::{
 use codewire_server_core::AppResult;
 use codewire_server_core::connect::{auth_user, rpc_app_error};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
+use time::OffsetDateTime;
 
 use crate::api::ApiState;
 use crate::api::automations::{
@@ -282,8 +282,8 @@ fn update_body(request: UpdateAutomationRequest) -> AppResult<UpdateAutomationBo
     })
 }
 
-fn proto_timestamp(value: DateTime<Utc>) -> Timestamp {
-    Timestamp::from_unix(value.timestamp(), value.timestamp_subsec_nanos() as i32)
+fn proto_timestamp(value: OffsetDateTime) -> Timestamp {
+    Timestamp::from_unix(value.unix_timestamp(), value.nanosecond() as i32)
 }
 
 fn proto_run(run: AutomationRunRecord) -> AutomationRun {

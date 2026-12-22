@@ -824,7 +824,7 @@ pub async fn handle_environment_start(
                 &env.runtime_profile,
                 &stored,
                 current_runtime_image_digest,
-                chrono::Utc::now(),
+                time::OffsetDateTime::now_utc(),
             )
         }
         Err(_) => hibernate::StartRestorePlan::ColdStart,

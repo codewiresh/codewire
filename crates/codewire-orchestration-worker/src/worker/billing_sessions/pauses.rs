@@ -10,9 +10,9 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use prometheus::{IntCounter, register_int_counter};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use super::Identity;
 use super::pause_split::{self, Kind, Mark, PAUSE_RECORDS_GAP, Session, Split};
@@ -41,7 +41,7 @@ pub(super) enum Records {
     /// Not `standard`: it is billed running, as before.
     NotStandard,
     /// Read and applied: observe its open session up to this time.
-    Observed(DateTime<Utc>),
+    Observed(OffsetDateTime),
     /// Not read, or not written: its open session's last observation stays.
     Unread,
 }
@@ -50,7 +50,7 @@ pub(super) enum Records {
 struct Open {
     id: String,
     session: Session,
-    last_observed_at: DateTime<Utc>,
+    last_observed_at: OffsetDateTime,
 }
 
 /// Reads `id`'s new pause records and splits its open session at each one.
@@ -58,7 +58,7 @@ pub(super) async fn advance(
     pool: &PgPool,
     runtime: &dyn RuntimeDriver,
     id: &Identity,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Records {
     let pod = match standard_pod(pool, &id.environment_id).await {
         Ok(None) => return Records::NotStandard,
@@ -88,7 +88,9 @@ pub(super) async fn advance(
             }
         },
     };
-    let since = (now - open.last_observed_at).to_std().unwrap_or_default() + READ_OVERLAP;
+    let since = codewire_orchestration_core::time_util::non_negative_std_duration(
+        now - open.last_observed_at,
+    ) + READ_OVERLAP;
     let log = match runtime
         .runtime_log_since(
             &placement,
@@ -153,12 +155,15 @@ pub(super) async fn advance(
 pub(super) async fn settle_end(
     pool: &PgPool,
     runtime_uid: &str,
-    ended_at: DateTime<Utc>,
+    ended_at: OffsetDateTime,
 ) -> anyhow::Result<()> {
     let Some(open) = open_session(pool, runtime_uid).await? else {
         return Ok(());
     };
-    let splits = pause_split::end(open.session, ended_at.timestamp_millis());
+    let splits = pause_split::end(
+        open.session,
+        codewire_orchestration_core::time_util::unix_timestamp_millis(ended_at),
+    );
     let Some(last) = splits.last() else {
         return Ok(());
     };
@@ -200,9 +205,9 @@ async fn open_session(pool: &PgPool, runtime_uid: &str) -> Result<Option<Open>, 
         String,
         Option<i64>,
         Option<i64>,
-        Option<DateTime<Utc>>,
-        DateTime<Utc>,
-        DateTime<Utc>,
+        Option<OffsetDateTime>,
+        OffsetDateTime,
+        OffsetDateTime,
     );
     let row: Option<Row> = sqlx::query_as(
         "SELECT id, rate_kind, pause_generation, pause_sequence, paused_seen_at, \
@@ -226,8 +231,11 @@ async fn open_session(pool: &PgPool, runtime_uid: &str) -> Result<Option<Open>, 
                     generation: generation.unsigned_abs(),
                     sequence: sequence.unsigned_abs(),
                 }),
-                paused_seen_ms: paused_seen_at.map(|at| at.timestamp_millis()),
-                started_at_ms: Some(started_at.timestamp_millis()),
+                paused_seen_ms: paused_seen_at
+                    .map(codewire_orchestration_core::time_util::unix_timestamp_millis),
+                started_at_ms: Some(
+                    codewire_orchestration_core::time_util::unix_timestamp_millis(started_at),
+                ),
             },
             last_observed_at,
         },
@@ -236,8 +244,8 @@ async fn open_session(pool: &PgPool, runtime_uid: &str) -> Result<Option<Open>, 
 
 /// Where `split` falls: never before the session's last observation, which
 /// may already be drawn.
-fn at(split: &Split, open: &Open) -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(split.at_ms)
+fn at(split: &Split, open: &Open) -> OffsetDateTime {
+    codewire_orchestration_core::time_util::from_unix_timestamp_millis(split.at_ms)
         .unwrap_or(open.last_observed_at)
         .max(open.last_observed_at)
 }
@@ -257,7 +265,7 @@ async fn apply(
     open: &Open,
     splits: &[Split],
     session: Session,
-) -> anyhow::Result<DateTime<Utc>> {
+) -> anyhow::Result<OffsetDateTime> {
     let mut transaction = pool.begin().await?;
     // Only the open row this read started from is split.
     let still_open: Option<String> = sqlx::query_scalar(
@@ -301,7 +309,7 @@ async fn apply(
     }
     let paused_seen_at = session
         .paused_seen_ms
-        .and_then(DateTime::from_timestamp_millis);
+        .and_then(codewire_orchestration_core::time_util::from_unix_timestamp_millis);
     sqlx::query(
         "UPDATE sandbox_running_sessions \
             SET pause_generation = $2, pause_sequence = $3, paused_seen_at = $4 \

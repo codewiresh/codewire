@@ -13,10 +13,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use chrono::Utc;
 use k8s_openapi::api::core::v1::PersistentVolumeClaim;
 use kube::api::{Api, DeleteParams, ListParams, PostParams, Preconditions};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use super::snapshot_prebind::annotate_pvc_selected_node;
 use super::snapshot_standby_store::{
@@ -310,7 +310,7 @@ pub async fn reconcile_snapshot_standby_pvcs(
         .filter_map(|p| Some((p.metadata.name.clone()?, p)))
         .collect();
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let disabled = configured_snapshot_standby_pvc_config().is_none();
     let mut wrote = false;
     let mut to_teardown: Vec<&SnapshotStandbyPvcRow> = Vec::new();
@@ -327,8 +327,7 @@ pub async fn reconcile_snapshot_standby_pvcs(
                 to_teardown.push(row);
             }
             SnapshotStandbyPvcState::Warming => {
-                let stuck = (now - row.created_at)
-                    .to_std()
+                let stuck = std::time::Duration::try_from(now - row.created_at)
                     .is_ok_and(|age| age > WARMING_STUCK_AGE);
                 let should_drain = draining_cluster
                     || disabled

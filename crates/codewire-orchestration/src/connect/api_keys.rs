@@ -7,7 +7,6 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use buffa_types::Timestamp;
-use chrono::NaiveDateTime;
 use codewire_proto::codewire::v1::{
     ApiKey, ApiKeyService, CreateApiKeyRequest, CreateApiKeyResponse, DeleteApiKeyRequest,
     DeleteApiKeyResponse, ListApiKeysRequest, ListApiKeysResponse, UpdateApiKeyRequest,
@@ -18,6 +17,7 @@ use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
 use codewire_server_core::{AppError, ValidationIssue};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use sqlx::PgPool;
+use time::PrimitiveDateTime;
 
 use crate::api::api_keys::service::{
     self, ApiKeyRecord, CreateApiKeyParams, MAX_API_KEY_EXPIRES_IN_DAYS, UpdateApiKeyParams,
@@ -217,13 +217,13 @@ fn validation_result(errors: Vec<ValidationIssue>) -> Result<(), AppError> {
     }
 }
 
-fn proto_timestamp(value: NaiveDateTime) -> Timestamp {
-    let value = value.and_utc();
-    Timestamp::from_unix(value.timestamp(), value.timestamp_subsec_nanos() as i32)
+fn proto_timestamp(value: PrimitiveDateTime) -> Timestamp {
+    let value = value.assume_utc();
+    Timestamp::from_unix(value.unix_timestamp(), value.nanosecond() as i32)
 }
 
 fn optional_proto_timestamp(
-    value: Option<NaiveDateTime>,
+    value: Option<PrimitiveDateTime>,
 ) -> buffa::MessageField<Timestamp, buffa::Inline<Timestamp>> {
     value.map(proto_timestamp).into()
 }
@@ -253,7 +253,6 @@ fn proto_api_key(record: ApiKeyRecord) -> ApiKey {
 
 #[cfg(test)]
 mod tests {
-    use chrono::NaiveDate;
     use codewire_server_core::connect_error::ConnectErrorDetail;
     use codewire_server_core::{ConnectCode, ConnectError};
 
@@ -356,13 +355,13 @@ mod tests {
 
     #[test]
     fn timestamp_mapping_preserves_database_microseconds() {
-        let value = NaiveDate::from_ymd_opt(2026, 7, 11)
-            .unwrap()
-            .and_hms_micro_opt(12, 34, 56, 123_456)
-            .unwrap();
+        let value = codewire_orchestration_core::time_util::parse_primitive_iso_or_space(
+            "2026-07-11T12:34:56.123456",
+        )
+        .unwrap();
         let timestamp = proto_timestamp(value);
         assert_eq!(timestamp.nanos, 123_456_000);
-        assert_eq!(timestamp.seconds, value.and_utc().timestamp());
+        assert_eq!(timestamp.seconds, value.assume_utc().unix_timestamp());
     }
 
     #[test]

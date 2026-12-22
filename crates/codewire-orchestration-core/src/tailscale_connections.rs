@@ -8,13 +8,13 @@
 //! of the 8 projected-file slots.
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org::{can_admin, user_assignments, user_org_role};
 use codewire_server_core::org_deletion::run_organization_database_mutation;
 use codewire_server_core::{AppError, AppResult, ValidationIssue};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
+use time::OffsetDateTime;
 
 use crate::errors::{coded, coded_owned};
 use crate::identity::audience::{AudienceDenylist, CanonicalAudience};
@@ -171,7 +171,7 @@ pub struct TailscaleConnectionView {
     pub required_group: Option<String>,
     pub accept_routes: bool,
     pub environments_using: u32,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
     pub created_by: Option<String>,
 }
 
@@ -195,7 +195,7 @@ pub struct EnvironmentTailscaleView {
     pub transport: Option<String>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: OffsetDateTime,
 }
 
 /// Non-secret desired userspace Tailscale settings delivered in `WorkspaceAccess`.
@@ -486,7 +486,7 @@ struct ConnectionRow {
     required_group: Option<String>,
     accept_routes: bool,
     environments_using: i64,
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
     created_by: Option<String>,
 }
 
@@ -1052,7 +1052,7 @@ pub async fn update_environment_tailscale(
                     transport: None,
                     error_code: None,
                     error_message: None,
-                    updated_at: Utc::now(),
+                    updated_at: OffsetDateTime::now_utc(),
                 });
             }
         }

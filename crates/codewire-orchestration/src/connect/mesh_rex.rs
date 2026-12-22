@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use buffa_types::Timestamp;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::{
     GetMeshRexConfigRequest, GetMeshRexConfigResponse, ListMeshRexConfigsRequest,
     ListMeshRexConfigsResponse, MeshRexConfig as ProtoMeshRexConfig, MeshRexService,
@@ -11,6 +10,7 @@ use codewire_proto::codewire::v1::{
 };
 use codewire_server_core::connect::{auth_user, rpc_app_error};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
+use time::OffsetDateTime;
 
 use crate::api::ApiState;
 use crate::api::mesh_rex::{
@@ -100,10 +100,10 @@ fn non_empty(value: String) -> Option<String> {
     }
 }
 
-fn to_timestamp(dt: DateTime<Utc>) -> Timestamp {
+fn to_timestamp(dt: OffsetDateTime) -> Timestamp {
     Timestamp {
-        seconds: dt.timestamp(),
-        nanos: dt.timestamp_subsec_nanos() as i32,
+        seconds: dt.unix_timestamp(),
+        nanos: dt.nanosecond() as i32,
         ..Default::default()
     }
 }

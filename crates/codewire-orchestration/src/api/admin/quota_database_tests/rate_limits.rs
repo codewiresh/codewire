@@ -3,9 +3,9 @@
 //! windows) (#7540).
 
 use anyhow::{Result, ensure};
-use chrono::Utc;
 use codewire_server_core::rate_limit;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use super::super::rate_limits::{
     EffectiveCapSource, clear_global_rate_limit_core, clear_user_rate_limit_override_core,
@@ -265,7 +265,9 @@ async fn db_live_active_windows_resolve_caps_filter_expired_and_sort_by_utilizat
             .await
             .map_err(app_error)?;
 
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = codewire_orchestration_core::time_util::unix_timestamp_millis(
+            OffsetDateTime::now_utc(),
+        );
         let active_ms = now_ms - 5_000;
         let expired_ms = now_ms - 120_000; // > 60s window for env_create
 

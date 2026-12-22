@@ -44,7 +44,7 @@ pub(super) fn secret_project_path(org_id: &str, project_id: &str) -> String {
 // ── DB helpers (mirror secret_groups_db.go) ──────────────────────────────
 
 fn row_to_project(r: &sqlx::postgres::PgRow) -> Result<SecretProject, AppError> {
-    let created_at: chrono::NaiveDateTime = r.try_get("created_at").map_err(AppError::from)?;
+    let created_at: time::PrimitiveDateTime = r.try_get("created_at").map_err(AppError::from)?;
     let environment_count: i64 = r.try_get("environment_count").unwrap_or(0);
     Ok(SecretProject {
         id: r.try_get("id").map_err(AppError::from)?,

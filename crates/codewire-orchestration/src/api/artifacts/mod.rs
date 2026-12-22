@@ -16,7 +16,6 @@ pub mod storage;
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use codewire_daemon_proto::daemon::v1 as daemon_v1;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org::user_org_role;
@@ -24,6 +23,7 @@ use codewire_server_core::sandbox_api_token::SandboxPrincipal;
 use codewire_server_core::{AppError, AppResult};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+use time::OffsetDateTime;
 
 use crate::api::ApiState;
 use crate::api::environment_daemon::environment_daemon_bridge_client_core;
@@ -91,8 +91,8 @@ pub struct ArtifactSummaryRecord {
     pub latest_publisher_label: String,
     pub source_environment_id: String,
     pub source_environment_name: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Clone, Debug)]
@@ -112,8 +112,8 @@ pub struct ArtifactVersionRecord {
     pub publisher_label: String,
     pub created_by_user_id: String,
     pub created_by_display_name: String,
-    pub created_at: DateTime<Utc>,
-    pub committed_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub committed_at: OffsetDateTime,
 }
 
 impl ArtifactVersionRecord {
@@ -807,7 +807,7 @@ async fn authorize_artifact_read(
     let org_id: String = row.try_get("org_id").map_err(AppError::from)?;
     let artifacts_enabled: bool = row.try_get("artifacts_enabled").map_err(AppError::from)?;
     let deletion_state: String = row.try_get("deletion_state").map_err(AppError::from)?;
-    let suspended_at: Option<chrono::NaiveDateTime> =
+    let suspended_at: Option<time::PrimitiveDateTime> =
         row.try_get("suspended_at").map_err(AppError::from)?;
     if !artifacts_enabled || deletion_state != "active" || suspended_at.is_some() {
         return Err(AppError::NotFound("artifact not found".into()));
@@ -1374,9 +1374,9 @@ fn row_to_version(row: sqlx::postgres::PgRow) -> AppResult<ArtifactVersionRecord
     let render_kind_raw: String = row.try_get("render_kind").map_err(AppError::from)?;
     let render_kind = ArtifactRenderKind::from_db(&render_kind_raw)
         .ok_or_else(|| AppError::InternalMsg("invalid artifact render_kind".into()))?;
-    let committed_at: Option<DateTime<Utc>> =
+    let committed_at: Option<OffsetDateTime> =
         row.try_get("committed_at").map_err(AppError::from)?;
-    let created_at: DateTime<Utc> = row.try_get("created_at").map_err(AppError::from)?;
+    let created_at: OffsetDateTime = row.try_get("created_at").map_err(AppError::from)?;
     Ok(ArtifactVersionRecord {
         id: row.try_get("id").map_err(AppError::from)?,
         artifact_id: row.try_get("artifact_id").map_err(AppError::from)?,

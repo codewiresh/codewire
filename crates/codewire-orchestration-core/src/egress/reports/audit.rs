@@ -14,11 +14,11 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
 use codewire_egress_policy::reference::{
     PolicyId, PolicyReference, PolicyReferenceError, PolicyStore,
 };
 use sqlx::PgConnection;
+use time::OffsetDateTime;
 
 use super::{ReportedDestination, ReportedRecord, Transport};
 use crate::audit::{Actor, Event, Protocol, Refusal, RefusalSource, What};
@@ -85,8 +85,8 @@ pub(super) fn refused(
     environment_id: &str,
     record: &ReportedRecord,
     policy: Option<String>,
-    first: DateTime<Utc>,
-    last: DateTime<Utc>,
+    first: OffsetDateTime,
+    last: OffsetDateTime,
 ) -> Option<Event> {
     let reason = record.outcome?;
     let (protocol, port) = match record.transport {
@@ -128,7 +128,7 @@ pub(super) fn refused_dropped(
     org_id: &str,
     environment_id: &str,
     dropped: u64,
-    at: DateTime<Utc>,
+    at: OffsetDateTime,
 ) -> Option<Event> {
     (dropped > 0).then(|| Event {
         org_id: org_id.to_owned(),
@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn a_refusal_is_the_sandboxs_event_with_its_delta_and_labels() {
-        let at = Utc::now();
+        let at = OffsetDateTime::now_utc();
         let event = refused(
             "org",
             "env",
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn a_withheld_name_has_no_text_a_lookup_no_port_and_a_pass_no_event() {
-        let at = Utc::now();
+        let at = OffsetDateTime::now_utc();
         let event = refused(
             "org",
             "env",
@@ -258,7 +258,7 @@ mod tests {
         use buffa::Message as _;
         use codewire_proto::codewire::internal::v1::ReportRecordsRequest;
 
-        let at = Utc::now();
+        let at = OffsetDateTime::now_utc();
         let unset = ReportRecordsRequest {
             pod_uid: "pod-uid".into(),
             pod_name: "workspace".into(),

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
@@ -37,12 +37,12 @@ pub const DEFAULT_MAX_TRANSIENT_RETRIES: usize = 1;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CircuitBreakerState {
     pub consecutive_failures: i32,
-    pub circuit_open_until: Option<DateTime<Utc>>,
+    pub circuit_open_until: Option<OffsetDateTime>,
 }
 
 impl CircuitBreakerState {
     /// Returns `true` when delivery is permitted (closed or half-open probe).
-    pub fn should_attempt(&self, now: DateTime<Utc>) -> bool {
+    pub fn should_attempt(&self, now: OffsetDateTime) -> bool {
         match self.circuit_open_until {
             Some(until) => now >= until,
             None => true,
@@ -57,7 +57,7 @@ impl CircuitBreakerState {
 
     /// Increments failure count and opens/extends the circuit once the threshold
     /// (5 consecutive failures) is reached, using exponential backoff 30 s .. 15 m.
-    pub fn record_failure(&mut self, now: DateTime<Utc>) {
+    pub fn record_failure(&mut self, now: OffsetDateTime) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         if self.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
             let exponent = u32::try_from(self.consecutive_failures - CIRCUIT_BREAKER_THRESHOLD)
@@ -67,7 +67,7 @@ impl CircuitBreakerState {
             let backoff_secs = CIRCUIT_BREAKER_BASE_BACKOFF_SECS
                 .saturating_mul(factor)
                 .min(CIRCUIT_BREAKER_MAX_BACKOFF_SECS);
-            self.circuit_open_until = Some(now + chrono::Duration::seconds(backoff_secs));
+            self.circuit_open_until = Some(now + time::Duration::seconds(backoff_secs));
         }
     }
 }
@@ -266,7 +266,7 @@ where
     }
 
     async fn deliver_with_breaker(&mut self, signal: OtelSignal, body: Vec<u8>) {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         if !self.breaker.should_attempt(now) {
             return;
         }
@@ -297,7 +297,7 @@ where
         if outcome.ok {
             self.breaker.record_success();
         } else {
-            self.breaker.record_failure(Utc::now());
+            self.breaker.record_failure(OffsetDateTime::now_utc());
         }
         (self.on_delivery)(signal, &outcome, &self.breaker);
     }

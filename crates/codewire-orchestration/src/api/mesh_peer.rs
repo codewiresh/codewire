@@ -285,10 +285,10 @@ pub(super) fn require_agent_mesh_enabled(state: &ApiState) -> AppResult<()> {
     Ok(())
 }
 
-pub(super) fn timestamp_from_dt(dt: chrono::DateTime<chrono::Utc>) -> buffa_types::Timestamp {
+pub(super) fn timestamp_from_dt(dt: time::OffsetDateTime) -> buffa_types::Timestamp {
     buffa_types::Timestamp {
-        seconds: dt.timestamp(),
-        nanos: i32::try_from(dt.timestamp_subsec_nanos()).unwrap_or(0),
+        seconds: dt.unix_timestamp(),
+        nanos: i32::try_from(dt.nanosecond()).unwrap_or(0),
         ..Default::default()
     }
 }

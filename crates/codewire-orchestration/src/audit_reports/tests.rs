@@ -111,7 +111,12 @@ fn app(client: kube::Client) -> axum::Router {
 }
 
 fn now_ms() -> u64 {
-    u64::try_from(Utc::now().timestamp_millis()).unwrap()
+    u64::try_from(
+        codewire_orchestration_core::time_util::unix_timestamp_millis(
+            time::OffsetDateTime::now_utc(),
+        ),
+    )
+    .unwrap()
 }
 
 fn report() -> Value {
@@ -202,9 +207,10 @@ fn wire_use(host: &str, withheld: bool, first: u64, last: u64, count: u64) -> Cr
 
 #[test]
 fn a_report_parses_into_a_provider_a_checked_host_and_counts() {
-    let now = Utc::now();
-    let ms = u64::try_from(now.timestamp_millis()).unwrap();
-    let hour_start = u64::try_from(now.timestamp().div_euclid(3600) * 3600 * 1000).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let ms =
+        u64::try_from(codewire_orchestration_core::time_util::unix_timestamp_millis(now)).unwrap();
+    let hour_start = u64::try_from(now.unix_timestamp().div_euclid(3600) * 3600 * 1000).unwrap();
     let parsed = parse_uses(
         &[
             wire_use("api.openai.com", false, hour_start, ms, 4),
@@ -227,7 +233,7 @@ fn a_report_parses_into_a_provider_a_checked_host_and_counts() {
     assert_eq!(parsed[0].provider.as_str(), "openai");
     assert_eq!(parsed[0].count, 4);
     assert_eq!(
-        parsed[0].first.timestamp_millis(),
+        codewire_orchestration_core::time_util::unix_timestamp_millis(parsed[0].first),
         i64::try_from(hour_start).unwrap()
     );
 
@@ -270,8 +276,9 @@ fn a_report_parses_into_a_provider_a_checked_host_and_counts() {
 /// body can be named by it (SPEC.md "Never recorded").
 #[test]
 fn a_credential_use_event_carries_only_its_allowed_fields() {
-    let now = Utc::now();
-    let ms = u64::try_from(now.timestamp_millis()).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let ms =
+        u64::try_from(codewire_orchestration_core::time_util::unix_timestamp_millis(now)).unwrap();
     let held = HeldCredential {
         name: "Team OpenAI".into(),
         provider: "openai".into(),
@@ -444,8 +451,9 @@ async fn only_the_coordinator_in_this_namespace_reports_coordinator_access() {
 #[test]
 fn coordinator_access_reports_parse_valid_shapes_and_reject_malformed() {
     use codewire_proto::codewire::internal::v1::CoordinatorAccessUser;
-    let now = Utc::now();
-    let ms = u64::try_from(now.timestamp_millis()).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let ms =
+        u64::try_from(codewire_orchestration_core::time_util::unix_timestamp_millis(now)).unwrap();
     let base = ReportCoordinatorAccessOpenedRequest {
         environment_id: POD.into(),
         surface: CoordinatorAccessSurface::COORDINATOR_ACCESS_SURFACE_TERMINAL.into(),

@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use buffa::EnumValue;
 use buffa_types::Timestamp;
-use chrono::DateTime;
 use codewire_proto::codewire::v1::{
     AcceptInvitationRequest, AcceptInvitationResponse, CreateInvitationRequest,
     CreateInvitationResponse, CreateOrganizationRequest, CreateOrganizationResponse,
@@ -452,13 +451,14 @@ fn proto_deletion_state(state: OrganizationDeletionState) -> ProtoOrganizationDe
 }
 
 fn proto_timestamp(value: &str) -> AppResult<Timestamp> {
-    let value = DateTime::parse_from_rfc3339(value).map_err(|error| {
-        tracing::error!(%error, timestamp = value, "organization timestamp invalid");
-        AppError::InternalMsg("failed to map organization timestamp".into())
-    })?;
+    let value =
+        codewire_orchestration_core::time_util::parse_rfc3339_utc(value).map_err(|error| {
+            tracing::error!(%error, timestamp = value, "organization timestamp invalid");
+            AppError::InternalMsg("failed to map organization timestamp".into())
+        })?;
     Ok(Timestamp::from_unix(
-        value.timestamp(),
-        value.timestamp_subsec_nanos() as i32,
+        value.unix_timestamp(),
+        value.nanosecond() as i32,
     ))
 }
 

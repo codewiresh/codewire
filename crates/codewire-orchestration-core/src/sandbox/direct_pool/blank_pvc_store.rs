@@ -6,8 +6,8 @@
 //! lease an already-`Bound` PVC via `FOR UPDATE SKIP LOCKED` and skip on-demand
 //! CSI provisioning latency.
 
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 /// Closed lifecycle state of one row in `public.blank_pvc_slots`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,8 +51,8 @@ pub struct BlankPvcSlotRow {
     pub state: String,
     pub claimed_environment_id: Option<String>,
     pub claimed_environment_terminal: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
 }
 
 impl BlankPvcSlotRow {

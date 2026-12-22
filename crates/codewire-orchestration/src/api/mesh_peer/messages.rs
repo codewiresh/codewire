@@ -61,9 +61,9 @@ pub(super) struct MeshMessageRow {
     pub(super) fingerprint_sha256: String,
     pub(super) hop_count: i32,
     pub(super) notify_sender_session: String,
-    pub(super) created_at: chrono::DateTime<chrono::Utc>,
-    pub(super) settled_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub(super) reply_delivered_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) created_at: time::OffsetDateTime,
+    pub(super) settled_at: Option<time::OffsetDateTime>,
+    pub(super) reply_delivered_at: Option<time::OffsetDateTime>,
 }
 
 fn row_to_proto_message(
@@ -778,7 +778,7 @@ pub async fn send_mesh_message(
         (sid, sname, del, st, 0)
     };
 
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     notify_mesh_live(&state.pool, &resolved.org_id).await;
     Ok(proto::SendMeshMessageResponse {
         message: Some(proto::MeshPeerMessage {

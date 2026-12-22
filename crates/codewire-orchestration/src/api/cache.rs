@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org::{can_admin, user_assignments, user_org_role};
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use url::{Host, Url};
 
 use super::environments::{coded, coded_owned};
@@ -36,7 +36,7 @@ pub struct CacheOrgConfigRow {
     pub protected_reserve_pct: i32,
     pub default_ttl_days: i32,
     pub policy_version: i64,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -52,7 +52,7 @@ pub struct CacheOidcRuleRow {
     pub allowed_protocols: Vec<String>,
     pub max_ttl_secs: i32,
     pub created_by: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -90,7 +90,7 @@ pub struct CacheUsageSummaryData {
     pub plan_key: String,
     pub rate_card: String,
     pub has_usage_sample: bool,
-    pub last_sampled_at: Option<DateTime<Utc>>,
+    pub last_sampled_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -100,7 +100,7 @@ struct CacheUsageQueryRow {
     included_cache_storage_gib: i32,
     cache_storage_nano_eur_per_gib_hour: i64,
     last_active_bytes: Option<i64>,
-    last_sampled_at: Option<DateTime<Utc>>,
+    last_sampled_at: Option<OffsetDateTime>,
 }
 
 fn invalid(code: &'static str, message: impl Into<String>) -> AppError {
@@ -313,7 +313,7 @@ pub async fn get_cache_config(
         protected_reserve_pct: DEFAULT_PROTECTED_RESERVE_PCT,
         default_ttl_days: DEFAULT_TTL_DAYS,
         policy_version: 1,
-        updated_at: Utc::now(),
+        updated_at: OffsetDateTime::now_utc(),
     }))
 }
 

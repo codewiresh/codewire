@@ -55,7 +55,7 @@ struct MintRow {
     kid: String,
     groups_version: i64,
     audience_version: i64,
-    minted_at: chrono::DateTime<chrono::Utc>,
+    minted_at: time::OffsetDateTime,
 }
 
 async fn execute(db: &TestDatabase, statement: &str) -> Result<()> {
@@ -72,7 +72,7 @@ async fn db_the_subject_reads_the_sandboxs_standing_groups_and_kill_switches() -
     let result = async {
         seed(&db).await?;
         let store = PgMintStore::from_pool(db.pool.clone());
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let subject = || store.subject(ENV, now);
 
         ensure!(store.subject("no-such-environment", now).await?.is_none());
@@ -204,7 +204,7 @@ async fn db_a_registration_is_its_organizations_and_a_mint_row_holds_no_token() 
         );
         ensure!(store.registration(ORG, "https://k8s.walk.example/").await?.is_none());
 
-        let minted_at = chrono::DateTime::parse_from_rfc3339("2026-11-21T12:00:00Z")?.to_utc();
+        let minted_at = crate::time_util::parse_rfc3339_utc("2026-11-21T12:00:00Z")?;
         let record = MintRecord {
             jti: "Rk0xMjM0NTY3ODkwYWJjZA".into(),
             environment_id: ENV.into(),
@@ -269,8 +269,8 @@ async fn db_expiring_group_grants_are_included_before_expiry_and_excluded_after(
     let result = async {
         seed(&db).await?;
         let store = PgMintStore::from_pool(db.pool.clone());
-        let granted_at = chrono::DateTime::parse_from_rfc3339("2026-12-13T10:00:00Z")?.to_utc();
-        let expires_at = chrono::DateTime::parse_from_rfc3339("2026-12-13T10:02:00Z")?.to_utc();
+        let granted_at = crate::time_util::parse_rfc3339_utc("2026-12-13T10:00:00Z")?;
+        let expires_at = crate::time_util::parse_rfc3339_utc("2026-12-13T10:02:00Z")?;
 
         execute(
             &db,
@@ -293,7 +293,7 @@ async fn db_expiring_group_grants_are_included_before_expiry_and_excluded_after(
         .await?;
 
         let before = store
-            .subject(ENV, granted_at + chrono::Duration::seconds(30))
+            .subject(ENV, granted_at + time::Duration::seconds(30))
             .await?
             .ok_or_else(|| anyhow::anyhow!("no subject before expiry"))?;
         ensure!(before.groups == ["data-readers"]);

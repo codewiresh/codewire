@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use buffa_types::Timestamp;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::{
     CacheOidcRule, CacheOrgConfig, CacheService, CacheUsageSummary, CreateCacheOidcRuleRequest,
     CreateCacheOidcRuleResponse, DeleteCacheOidcRuleRequest, DeleteCacheOidcRuleResponse,
@@ -15,6 +14,7 @@ use codewire_proto::codewire::v1::{
 use codewire_server_core::connect::{auth_user, rpc_app_error};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use crate::api::cache::{
     CacheOidcRuleRow, CacheOrgConfigRow, CacheUsageSummaryData, CreateCacheOidcRuleInput,
@@ -30,10 +30,10 @@ struct CacheConnectService {
     pool: PgPool,
 }
 
-fn timestamp(at: DateTime<Utc>) -> Timestamp {
+fn timestamp(at: OffsetDateTime) -> Timestamp {
     Timestamp {
-        seconds: at.timestamp(),
-        nanos: i32::try_from(at.timestamp_subsec_nanos()).unwrap_or(0),
+        seconds: at.unix_timestamp(),
+        nanos: i32::try_from(at.nanosecond()).unwrap_or(0),
         ..Default::default()
     }
 }

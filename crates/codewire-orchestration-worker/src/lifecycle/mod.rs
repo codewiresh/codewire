@@ -51,7 +51,7 @@ pub const STATE_NOT_TRANSITIONED: &str = "environment state did not transition";
 /// new attempt. Lease expiry is never part of this decision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuntimeAbsenceProof {
-    started_at: chrono::NaiveDateTime,
+    started_at: time::PrimitiveDateTime,
 }
 
 impl RuntimeAbsenceProof {
@@ -120,7 +120,7 @@ pub trait LifecycleStore {
     fn request_idle_stop(
         &self,
         env_id: &str,
-        seen_activity: Option<chrono::DateTime<chrono::Utc>>,
+        seen_activity: Option<time::OffsetDateTime>,
     ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
     fn clear_deletion_grace(
         &self,
@@ -505,7 +505,7 @@ impl<S: LifecycleStore> Service<S> {
     pub async fn request_idle_stop(
         &self,
         env_id: &str,
-        seen_activity: Option<chrono::DateTime<chrono::Utc>>,
+        seen_activity: Option<time::OffsetDateTime>,
     ) -> anyhow::Result<bool> {
         self.store
             .request_idle_stop(env_id, seen_activity)
@@ -1026,7 +1026,7 @@ impl PgLifecycleStore {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         org_id: &str,
         env_id: &str,
-        stopped_at: chrono::DateTime<chrono::Utc>,
+        stopped_at: time::OffsetDateTime,
     ) {
         if let Err(error) = sqlx::query("SAVEPOINT sandbox_suspension_notice_enqueue")
             .execute(&mut **tx)
@@ -1284,7 +1284,7 @@ impl LifecycleStore for PgLifecycleStore {
     async fn request_idle_stop(
         &self,
         env_id: &str,
-        seen_activity: Option<chrono::DateTime<chrono::Utc>>,
+        seen_activity: Option<time::OffsetDateTime>,
     ) -> anyhow::Result<bool> {
         let reason = StopReason::Idle.as_str();
         let rows = self
@@ -1316,7 +1316,7 @@ impl LifecycleStore for PgLifecycleStore {
         let reason_str = reason.as_str();
         if reason == StopReason::Suspended {
             let mut tx = self.pool.begin().await?;
-            let updated: Option<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            let updated: Option<(String, time::OffsetDateTime)> = sqlx::query_as(
                 r#"UPDATE environments
                    SET desired_state = 'stopped', stop_reason = $2, state_changed_at = NOW()
                    WHERE id = $1 AND desired_state = 'started'
@@ -1881,7 +1881,7 @@ mod tests {
         async fn request_idle_stop(
             &self,
             _: &str,
-            _: Option<chrono::DateTime<chrono::Utc>>,
+            _: Option<time::OffsetDateTime>,
         ) -> anyhow::Result<bool> {
             Ok(false)
         }

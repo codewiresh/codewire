@@ -72,7 +72,7 @@ pub async fn live_pod_uids(pods: &Api<Pod>) -> Result<HashSet<String>, kube::Err
 pub async fn sweep(
     pool: &PgPool,
     live: &HashSet<String>,
-    listed_at: chrono::DateTime<chrono::Utc>,
+    listed_at: time::OffsetDateTime,
 ) -> Result<u64, sqlx::Error> {
     let live: Vec<&str> = live.iter().map(String::as_str).collect();
     Ok(sqlx::query(

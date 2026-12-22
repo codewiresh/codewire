@@ -9,7 +9,7 @@ fn source(
     desired_state: &str,
     isolation_tier: &str,
     runtime_profile: &str,
-    suspended_at: Option<DateTime<Utc>>,
+    suspended_at: Option<OffsetDateTime>,
 ) -> CaptureSourceRow {
     CaptureSourceRow {
         state: state.to_owned(),
@@ -25,7 +25,7 @@ fn source(
 
 #[test]
 fn classify_capture_source_handles_stopped_running_paused_and_refused_states() {
-    let paused_at = Utc::now();
+    let paused_at = OffsetDateTime::now_utc();
     assert_eq!(
         classify_capture_source(&source("stopped", "stopped", "standard", "standard", None)),
         Some(CaptureMode::Stopped)
@@ -127,7 +127,8 @@ fn observed_fresh_pause_requires_paused_state_strictly_after_baseline() {
 
 #[test]
 fn observed_existing_pause_accepts_periodic_state_records_and_rejects_resumed() {
-    let marked_at = DateTime::from_timestamp_millis(100_000).unwrap();
+    let marked_at =
+        codewire_orchestration_core::time_util::from_unix_timestamp_millis(100_000).unwrap();
     // Periodic `vm-pause-state` hours later still reports `since_unix_ms`
     // at the pause start (within CLOCK_SLACK_MS of `suspended_at`).
     let state_paused = Record::State(StateRecord {

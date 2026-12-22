@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -41,7 +41,7 @@ pub(in crate::worker) enum CaptureMode {
     /// Source is a running `standard` Sandbox already VM-paused
     /// (`suspended_at` set); verify the host-observed pause record and capture
     /// without waking it.
-    RunningAlreadyPaused { suspended_at: DateTime<Utc> },
+    RunningAlreadyPaused { suspended_at: OffsetDateTime },
     /// Source is an active running `standard` Sandbox; quiesce (freeze +
     /// `syncfs` + VM pause), capture the raw VolumeSnapshot, and always
     /// resume/thaw it afterwards.
@@ -55,7 +55,7 @@ pub(in crate::worker) struct CaptureSourceRow {
     pub(in crate::worker) desired_state: String,
     pub(in crate::worker) isolation_tier: String,
     pub(in crate::worker) runtime_profile: String,
-    pub(in crate::worker) suspended_at: Option<DateTime<Utc>>,
+    pub(in crate::worker) suspended_at: Option<OffsetDateTime>,
     pub(in crate::worker) cpu_millicores: i32,
     pub(in crate::worker) memory_mb: i32,
     pub(in crate::worker) disk_gb: i32,
@@ -172,11 +172,11 @@ pub(super) fn observed_fresh_pause(
 
 /// Whether `records` prove an already-suspended Sandbox (marked at
 /// `suspended_at`) is currently VM-paused on the host.
-pub(super) fn observed_existing_pause(records: &[Record], suspended_at: DateTime<Utc>) -> bool {
+pub(super) fn observed_existing_pause(records: &[Record], suspended_at: OffsetDateTime) -> bool {
     let Some(latest) = latest_pause_state(records) else {
         return false;
     };
-    let marked_ms = suspended_at.timestamp_millis();
+    let marked_ms = codewire_orchestration_core::time_util::unix_timestamp_millis(suspended_at);
     latest.state == VmState::Paused
         && latest.since_unix_ms >= marked_ms.saturating_sub(CLOCK_SLACK_MS)
 }
@@ -472,7 +472,7 @@ pub(super) async fn wait_for_existing_pause(
     quiescer: &dyn LiveQuiescer,
     namespace: &str,
     pod_name: &str,
-    suspended_at: DateTime<Utc>,
+    suspended_at: OffsetDateTime,
     cfg: QuiesceConfig,
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + cfg.pause_wait_timeout;

@@ -10,11 +10,11 @@ use std::future::Future;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::{AppError, AppResult};
 use serde::Serialize;
 use sqlx::{PgPool, Row};
+use time::OffsetDateTime;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::ApiState;
@@ -42,14 +42,14 @@ pub struct EnvironmentLog {
 #[derive(Debug, Clone)]
 pub(crate) enum LogStreamEvent {
     Log(EnvironmentLog),
-    Heartbeat(DateTime<Utc>),
+    Heartbeat(OffsetDateTime),
 }
 
 /// A log row's time, to the microsecond the database keeps. Cut to the
 /// second, a quick retry's rows read as written before it was asked for, and
 /// a Sandbox page that follows the retry from that time missed it (#4767).
-fn log_time(created_at: chrono::DateTime<chrono::Utc>) -> String {
-    created_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+fn log_time(created_at: time::OffsetDateTime) -> String {
+    codewire_orchestration_core::time_util::format_rfc3339_micros(created_at)
 }
 
 /// Mirrors Go's `json.Compact` as applied to embedded RawMessage:
@@ -122,7 +122,7 @@ async fn query_environment_logs(
 
     rows.iter()
         .map(|r| {
-            let created_at: chrono::DateTime<chrono::Utc> = r.try_get("created_at")?;
+            let created_at: time::OffsetDateTime = r.try_get("created_at")?;
             let meta_text: String = r.try_get("metadata")?;
             Ok(EnvironmentLog {
                 id: r.try_get("id")?,
@@ -271,7 +271,7 @@ pub(crate) fn start_environment_log_stream<R: LogRows>(
             let reread = tokio::select! {
                 () = tx.closed() => return,
                 _ = heartbeat.tick() => {
-                    if tx.send(Ok(LogStreamEvent::Heartbeat(Utc::now()))).is_err() {
+                    if tx.send(Ok(LogStreamEvent::Heartbeat(OffsetDateTime::now_utc()))).is_err() {
                         return;
                     }
                     true
@@ -324,12 +324,13 @@ mod tests {
     /// as after that time, so the row keeps the database's fraction.
     #[test]
     fn a_log_time_keeps_its_fraction_of_a_second() {
-        let at = chrono::DateTime::parse_from_rfc3339("2026-11-22T16:37:06.912345Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let at = codewire_orchestration_core::time_util::parse_rfc3339_utc(
+            "2026-11-22T16:37:06.912345Z",
+        )
+        .unwrap();
         assert_eq!(log_time(at), "2026-11-22T16:37:06.912345Z");
         assert_eq!(
-            chrono::DateTime::parse_from_rfc3339(&log_time(at)).unwrap(),
+            codewire_orchestration_core::time_util::parse_rfc3339_utc(&log_time(at)).unwrap(),
             at
         );
     }

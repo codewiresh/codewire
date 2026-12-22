@@ -119,7 +119,7 @@ fn unbillable_running_metric() -> &'static IntGauge {
 struct OpenSession {
     id: String,
     runtime_uid: String,
-    last_observed_at: chrono::DateTime<chrono::Utc>,
+    last_observed_at: time::OffsetDateTime,
 }
 
 // ── resources.go ───────────────────────────────────────────────────────
@@ -346,7 +346,7 @@ pub(crate) async fn open_or_heartbeat(
     pool: &PgPool,
     id: &Identity,
     res: &Resources,
-    observed_at: chrono::DateTime<chrono::Utc>,
+    observed_at: time::OffsetDateTime,
 ) -> anyhow::Result<SessionWrite> {
     let refreshed = sqlx::query(
         r#"UPDATE sandbox_running_sessions s SET
@@ -460,7 +460,7 @@ async fn close_by_uid(
     pool: &PgPool,
     runtime_uid: &str,
     reason: &str,
-    ended_at: chrono::DateTime<chrono::Utc>,
+    ended_at: time::OffsetDateTime,
 ) -> anyhow::Result<()> {
     if runtime_uid.is_empty() {
         return Ok(());
@@ -530,7 +530,7 @@ async fn list_open(pool: &PgPool, namespace: &str) -> anyhow::Result<Vec<OpenSes
             runtime_uid: r.try_get("runtime_uid").unwrap_or_default(),
             last_observed_at: r
                 .try_get("last_observed_at")
-                .unwrap_or_else(|_| chrono::Utc::now()),
+                .unwrap_or_else(|_| time::OffsetDateTime::now_utc()),
         })
         .collect())
 }
@@ -603,7 +603,7 @@ async fn reconcile(
         }
         return Reconciled::default();
     }
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     match phase {
         Phase::Running => {
             // A `standard` Sandbox's session splits at its pause records
@@ -725,7 +725,7 @@ async fn run_cycle(pool: &PgPool, runtime: &dyn RuntimeDriver, namespace: &str) 
         }
     }
 
-    reconcile_hibernated_sessions(pool, namespace, chrono::Utc::now()).await;
+    reconcile_hibernated_sessions(pool, namespace, time::OffsetDateTime::now_utc()).await;
 }
 
 /// Reconciles `rate_kind = 'hibernated'` billing sessions for `standard`
@@ -733,18 +733,14 @@ async fn run_cycle(pool: &PgPool, runtime: &dyn RuntimeDriver, namespace: &str) 
 /// set (#6647, `docs/dev/BILLING.md`, "A hibernated stretch"). Uses
 /// `runtime_type = 'sandbox_hibernate'` so hibernated storage sessions never
 /// collide with live Sandbox CR sessions (`runtime_type = 'sandbox'`).
-async fn reconcile_hibernated_sessions(
-    pool: &PgPool,
-    namespace: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) {
+async fn reconcile_hibernated_sessions(pool: &PgPool, namespace: &str, now: time::OffsetDateTime) {
     #[derive(sqlx::FromRow)]
     struct HibernatedEnv {
         id: String,
         org_id: String,
         isolation_tier: String,
         disk_gb: i32,
-        hibernated_at: chrono::DateTime<chrono::Utc>,
+        hibernated_at: time::OffsetDateTime,
         namespace: String,
     }
     let hibernated: Vec<HibernatedEnv> = match sqlx::query_as(
@@ -770,7 +766,11 @@ async fn reconcile_hibernated_sessions(
 
     let mut active_uids = std::collections::HashSet::with_capacity(hibernated.len());
     for env in hibernated {
-        let uid = format!("hib:{}:{}", env.id, env.hibernated_at.timestamp_millis());
+        let uid = format!(
+            "hib:{}:{}",
+            env.id,
+            codewire_orchestration_core::time_util::unix_timestamp_millis(env.hibernated_at)
+        );
         active_uids.insert(uid.clone());
         let started_at = env.hibernated_at.min(now);
         if let Err(error) = sqlx::query(

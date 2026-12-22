@@ -19,7 +19,8 @@ const NAMESPACE: &str = "runtime-sandboxes";
 const SYNTHETIC_SECRET: &str = "runtime-capture-synthetic-key";
 
 fn row() -> CwRuntimeLiveBinding {
-    let bound = chrono::DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+    let bound = codewire_orchestration_core::time_util::from_unix_timestamp_parts(1_790_000_000, 0)
+        .unwrap();
     CwRuntimeLiveBinding {
         organization_id: ORGANIZATION.into(),
         organization_deletion_state: "active".into(),
@@ -322,7 +323,7 @@ async fn each_expected_immutable_identity_member_must_match_the_joined_row() {
         |r| r.binding_generation += 1,
         |r| r.projection_selection_sha256 = Some("b".repeat(64)),
         |r| r.managed_credential_clients = "v2:01".into(),
-        |r| r.binding_bound_at += chrono::Duration::seconds(1),
+        |r| r.binding_bound_at += time::Duration::seconds(1),
     ];
     for (index, change) in changes.into_iter().enumerate() {
         let backend = FixtureBackend::new(original.clone());
@@ -410,7 +411,11 @@ async fn running_desired_started_sandbox_nondeleting_and_setup_idle_are_mandator
         |r| r.environment_type = "host".into(),
         |r| r.organization_deletion_state = "deleting".into(),
         |r| r.organization_deletion_state = "delete_failed".into(),
-        |r| r.deletion_requested_at = Some(r.binding_bound_at.naive_utc()),
+        |r| {
+            r.deletion_requested_at = Some(
+                codewire_orchestration_core::time_util::to_primitive_utc(r.binding_bound_at),
+            )
+        },
         |r| r.setup_complete = false,
         |r| r.setup_owner_status = Some("running".into()),
     ];
@@ -531,7 +536,7 @@ async fn complete_row_reread_refuses_mutable_gate_and_pointer_changes() {
             r.backend_pod_uid = POD_B.into();
         },
         |r| r.backend_pod_ip = "10.12.3.5".into(),
-        |r| r.backend_bound_at += chrono::Duration::seconds(1),
+        |r| r.backend_bound_at += time::Duration::seconds(1),
         |r| r.environment_generation += 1,
         |r| r.setup_owner_status = Some("claimed".into()),
         |r| r.isolation_tier = "confidential".into(),
@@ -624,7 +629,7 @@ async fn recheck_compares_full_capture_even_when_public_incarnation_is_unchanged
         .await
         .unwrap();
     let mut changed = original;
-    changed.backend_bound_at += chrono::Duration::seconds(1);
+    changed.backend_bound_at += time::Duration::seconds(1);
     assert_eq!(incarnation(&changed), expected);
     backend.replace_rows([Some(changed.clone()), Some(changed)]);
     assert!(matches!(

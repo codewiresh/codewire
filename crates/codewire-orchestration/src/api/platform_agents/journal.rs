@@ -9,7 +9,6 @@ use crate::api::cw_runtime::model::CapturedBindingFacts;
 use crate::api::cw_runtime::owner::lock_binding_in;
 use crate::api::environments::lock_cw_runtime_operator_in;
 use crate::confidential_storage::FeatureFlags;
-use chrono::{DateTime, Utc};
 use codewire_server_core::org_deletion::{
     EnvironmentRuntimeLeaseSettlement, acquire_environment_runtime_mutation_lease_in,
     bound_environment_runtime_transaction, settle_environment_runtime_mutation_lease_in,
@@ -18,6 +17,7 @@ use codewire_server_core::{AppResult, auth::AuthUser};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{future::Future, time::Duration};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -40,9 +40,12 @@ pub struct ManagedRequest {
     pub receipt: Option<ManagedReceipt>,
     pub cleanup_of: Option<Uuid>,
     pub reason_code: String,
-    pub admitted_at: DateTime<Utc>,
-    pub issued_at: Option<DateTime<Utc>>,
-    pub terminal_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub admitted_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub issued_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub terminal_at: Option<OffsetDateTime>,
 }
 pub enum Admission {
     Owned {
@@ -94,9 +97,9 @@ struct Saved {
     phase: String,
     receipt_json: Option<serde_json::Value>,
     reason_code: String,
-    admitted_at: DateTime<Utc>,
-    issued_at: Option<DateTime<Utc>>,
-    terminal_at: Option<DateTime<Utc>>,
+    admitted_at: OffsetDateTime,
+    issued_at: Option<OffsetDateTime>,
+    terminal_at: Option<OffsetDateTime>,
 }
 impl Saved {
     fn decode(&self) -> AppResult<ManagedRequest> {
@@ -1139,7 +1142,7 @@ async fn resume_predecessor_in(
              this conversation started; start a new conversation",
         ));
     }
-    let released: Option<(Option<chrono::DateTime<Utc>>,)> = sqlx::query_as(
+    let released: Option<(Option<time::OffsetDateTime>,)> = sqlx::query_as(
         "SELECT released_at FROM sandbox_workspace_bindings WHERE environment_id=$1 AND pod_uid=$2",
     )
     .bind(&b.environment_id)

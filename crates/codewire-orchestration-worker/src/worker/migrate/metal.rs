@@ -6,7 +6,6 @@
 //! (`MetalDriver::live_migrate_vm`), keeping existing `standard` Kubernetes
 //! Phase 1/Phase 2 migration paths completely untouched.
 
-use chrono::Utc;
 use codewire_orchestration_core::runtime::metal::LiveMigrationReceipt;
 use codewire_orchestration_core::sandbox::claim_name;
 use codewire_orchestration_core::sandbox::direct_pool::is_valid_target_node_name;
@@ -221,7 +220,7 @@ struct MetalEnvPreflightRow {
     isolation_tier: String,
     state: String,
     desired_state: String,
-    deletion_requested_at: Option<chrono::DateTime<Utc>>,
+    deletion_requested_at: Option<time::OffsetDateTime>,
 }
 
 struct WorkerMetalLiveMigrationBackend<'a> {

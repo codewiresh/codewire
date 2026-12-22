@@ -4,8 +4,8 @@
 //! `standard` and `gvisor` warm pools for the exact same shape coexist cleanly
 //! and multi-replica creates lease disjoint slots via `FOR UPDATE SKIP LOCKED`.
 
-use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
+use time::OffsetDateTime;
 
 use crate::sandbox::template::StandardStorageLayout;
 
@@ -55,7 +55,7 @@ pub struct WarmPoolSlotRow {
     pub workspace_pvc_uid: String,
     pub storage_layout: String,
     pub state: String,
-    pub daemon_parked_at: Option<DateTime<Utc>>,
+    pub daemon_parked_at: Option<OffsetDateTime>,
     pub leased_environment_id: Option<String>,
 }
 
@@ -141,8 +141,8 @@ pub async fn promote_slot_ready(
 pub async fn record_daemon_parked(
     pool: &PgPool,
     pod_uid: &str,
-) -> anyhow::Result<Option<DateTime<Utc>>> {
-    let parked_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+) -> anyhow::Result<Option<OffsetDateTime>> {
+    let parked_at: Option<OffsetDateTime> = sqlx::query_scalar(
         r#"UPDATE warm_pool_slots
               SET daemon_parked_at = now(), updated_at = now()
             WHERE pod_uid = $1 AND state IN ('warming', 'ready')
@@ -163,7 +163,7 @@ pub async fn record_daemon_parked(
 pub async fn clear_daemon_parked(
     pool: &PgPool,
     pod_uid: &str,
-    parked_at: Option<DateTime<Utc>>,
+    parked_at: Option<OffsetDateTime>,
 ) -> anyhow::Result<bool> {
     let rows = sqlx::query(
         r#"UPDATE warm_pool_slots

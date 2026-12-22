@@ -965,7 +965,7 @@ async fn record_restore_audit(
             op.org_id.clone(),
             &op.environment_id,
             actor,
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
             What::Lifecycle(Lifecycle::Restored {
                 checkpoint: checkpoint_name.to_owned(),
                 restored_live: Some(restored_live),

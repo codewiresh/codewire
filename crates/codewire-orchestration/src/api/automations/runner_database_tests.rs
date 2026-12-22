@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::credit_enforcement::CreditEnforcement;
 use sqlx::PgPool;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::super::runner::{
@@ -597,14 +597,14 @@ async fn scheduler_drives_due_runs_stops_when_disabled_or_paused_and_never_repla
         .await?;
 
         // 1. Make the schedule due in the past while org is enabled -> admitted & executed.
-        let due_at = Utc::now() - Duration::minutes(2);
+        let due_at = OffsetDateTime::now_utc() - Duration::minutes(2);
         sqlx::query("UPDATE automations SET next_run_at = $2 WHERE id = $1")
             .bind(&auto.id)
             .bind(due_at)
             .execute(&db.pool)
             .await?;
 
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let summary =
             poll_due_automations_in_pool(&db.pool, CreditEnforcement::Off, now, 32).await?;
         ensure!(summary.admitted.len() == 1);
@@ -635,15 +635,20 @@ async fn scheduler_drives_due_runs_stops_when_disabled_or_paused_and_never_repla
         set_organization_automations_core(&db.pool, admin, org, false)
             .await
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let disabled_due = Utc::now() - Duration::minutes(1);
+        let disabled_due = OffsetDateTime::now_utc() - Duration::minutes(1);
         sqlx::query("UPDATE automations SET next_run_at = $2 WHERE id = $1")
             .bind(&auto.id)
             .bind(disabled_due)
             .execute(&db.pool)
             .await?;
 
-        let while_disabled =
-            poll_due_automations_in_pool(&db.pool, CreditEnforcement::Off, Utc::now(), 32).await?;
+        let while_disabled = poll_due_automations_in_pool(
+            &db.pool,
+            CreditEnforcement::Off,
+            OffsetDateTime::now_utc(),
+            32,
+        )
+        .await?;
         ensure!(while_disabled.admitted.is_empty());
         ensure!(while_disabled.skipped == 1);
         ensure!(backend.launched_count() == 1);
@@ -651,7 +656,7 @@ async fn scheduler_drives_due_runs_stops_when_disabled_or_paused_and_never_repla
         // 3. Even if another occurrence fell due while disabled WITHOUT a scheduler tick,
         //    re-enabling the organization advances stale next_run_at so the disabled interval
         //    is never replayed.
-        let missed_without_tick = Utc::now() - Duration::minutes(5);
+        let missed_without_tick = OffsetDateTime::now_utc() - Duration::minutes(5);
         sqlx::query("UPDATE automations SET next_run_at = $2 WHERE id = $1")
             .bind(&auto.id)
             .bind(missed_without_tick)
@@ -661,8 +666,13 @@ async fn scheduler_drives_due_runs_stops_when_disabled_or_paused_and_never_repla
             .await
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
-        let after_reenable =
-            poll_due_automations_in_pool(&db.pool, CreditEnforcement::Off, Utc::now(), 32).await?;
+        let after_reenable = poll_due_automations_in_pool(
+            &db.pool,
+            CreditEnforcement::Off,
+            OffsetDateTime::now_utc(),
+            32,
+        )
+        .await?;
         ensure!(
             after_reenable.admitted.is_empty(),
             "disabled interval must never be replayed on re-enable"
@@ -684,8 +694,13 @@ async fn scheduler_drives_due_runs_stops_when_disabled_or_paused_and_never_repla
         .await?;
         ensure!(paused.paused);
         ensure!(paused.next_run_at.is_none());
-        let while_paused =
-            poll_due_automations_in_pool(&db.pool, CreditEnforcement::Off, Utc::now(), 32).await?;
+        let while_paused = poll_due_automations_in_pool(
+            &db.pool,
+            CreditEnforcement::Off,
+            OffsetDateTime::now_utc(),
+            32,
+        )
+        .await?;
         ensure!(while_paused.admitted.is_empty());
 
         // 5. Abandoned in-flight runs past cutoff are settled as failed.
@@ -694,11 +709,12 @@ async fn scheduler_drives_due_runs_stops_when_disabled_or_paused_and_never_repla
                 .await?;
         sqlx::query("UPDATE automation_runs SET status = 'running', started_at = $2 WHERE id = $1")
             .bind(&stuck_run.id)
-            .bind(Utc::now() - Duration::hours(2))
+            .bind(OffsetDateTime::now_utc() - Duration::hours(2))
             .execute(&db.pool)
             .await?;
         let settled =
-            fail_abandoned_runs_once(&db.pool, Utc::now() - Duration::minutes(30)).await?;
+            fail_abandoned_runs_once(&db.pool, OffsetDateTime::now_utc() - Duration::minutes(30))
+                .await?;
         ensure!(settled == 1);
         let stuck_after =
             get_automation_run_in_pool(&db.pool, &owner_user, org, &auto.id, &stuck_run.id).await?;

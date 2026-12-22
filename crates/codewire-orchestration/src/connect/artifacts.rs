@@ -55,8 +55,8 @@ fn publish_caller(ctx: &RequestContext) -> Result<PublishCaller, ConnectError> {
     }
 }
 
-fn proto_timestamp(dt: chrono::DateTime<chrono::Utc>) -> Timestamp {
-    Timestamp::from_unix(dt.timestamp(), dt.timestamp_subsec_nanos() as i32)
+fn proto_timestamp(dt: time::OffsetDateTime) -> Timestamp {
+    Timestamp::from_unix(dt.unix_timestamp(), dt.nanosecond() as i32)
 }
 
 fn proto_visibility(value: ArtifactVisibility) -> ProtoVisibility {

@@ -1,13 +1,13 @@
 //! Minting authenticated `cwb_` CDP WebSocket connect URLs for a running
 //! Sandbox (`docs/dev/SANDBOX-BROWSER.md`, #7566).
 
-use chrono::{DateTime, NaiveDateTime, Utc};
 use codewire_server_core::auth::{AuthUser, CredentialContext, OAuthBearerAuthority};
 use codewire_server_core::browser_cdp_token::{
     BrowserCdpTokenClaims, clamped_expiry, credential_ref_from_context, mint_browser_cdp_token,
     unix_now_secs,
 };
 use codewire_server_core::{AppError, AppResult};
+use time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::api::ApiState;
 
@@ -15,7 +15,7 @@ use crate::api::ApiState;
 #[derive(Clone, Debug)]
 pub(crate) struct MintedConnectUrl {
     pub(crate) url: String,
-    pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) expires_at: OffsetDateTime,
 }
 
 #[derive(sqlx::FromRow)]
@@ -23,7 +23,7 @@ struct LiveBrowserTargetRow {
     pod_uid: String,
     namespace: String,
     environment_operation_generation: i64,
-    shutdown_at: Option<NaiveDateTime>,
+    shutdown_at: Option<PrimitiveDateTime>,
 }
 
 /// Converts the configured `FRONTEND_URL` (e.g. `https://codewire.sh` or
@@ -111,7 +111,10 @@ pub(crate) async fn mint_browser_connect_url_for_environment(
     })?;
 
     let iat = unix_now_secs();
-    let exp = clamped_expiry(iat, row.shutdown_at.map(|ts| ts.and_utc().timestamp()));
+    let exp = clamped_expiry(
+        iat,
+        row.shutdown_at.map(|ts| ts.assume_utc().unix_timestamp()),
+    );
     let claims = BrowserCdpTokenClaims {
         v: 1,
         org: org_id.to_owned(),
@@ -128,7 +131,7 @@ pub(crate) async fn mint_browser_connect_url_for_environment(
     let token = mint_browser_cdp_token(&state.session_secret, &claims)
         .map_err(|_| AppError::InternalMsg("failed to mint browser connect token".into()))?;
     let ws_origin = websocket_origin(&state.frontend_url)?;
-    let expires_at = DateTime::from_timestamp(exp, 0)
+    let expires_at = codewire_orchestration_core::time_util::from_unix_timestamp_parts(exp, 0)
         .ok_or_else(|| AppError::InternalMsg("browser connect token expiry out of range".into()))?;
 
     super::cdp_stream::spawn_ws_path_warm_seed(

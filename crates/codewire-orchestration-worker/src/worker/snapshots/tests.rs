@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use time::OffsetDateTime;
 use tokio::sync::oneshot;
 
 use super::quiesce::{
@@ -651,7 +651,7 @@ async fn seed_source(
     desired_state: &str,
     isolation_tier: &str,
     runtime_profile: &str,
-    suspended_at: Option<DateTime<Utc>>,
+    suspended_at: Option<OffsetDateTime>,
 ) -> SeededSource {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let user_id = format!("user_live_snap_{suffix}");
@@ -900,7 +900,7 @@ async fn db_live_snapshot_quiesces_locks_captures_and_resumes_running_standard_s
             format!("notify-relay {}", seeded.env_id),
         ]
     );
-    let suspended_at: Option<DateTime<Utc>> =
+    let suspended_at: Option<OffsetDateTime> =
         sqlx::query_scalar("SELECT suspended_at FROM environments WHERE id = $1")
             .bind(&seeded.env_id)
             .fetch_one(&pool)
@@ -1016,7 +1016,9 @@ async fn db_live_snapshot_preserves_already_paused_state_and_refuses_ineligible_
 
     // 1. Already VM-paused `standard` Sandbox -> verified paused, never woken,
     // `suspended_at` preserved intact.
-    let paused_at = DateTime::from_timestamp_millis(1_764_500_000_000).unwrap();
+    let paused_at =
+        codewire_orchestration_core::time_util::from_unix_timestamp_millis(1_764_500_000_000)
+            .unwrap();
     let seeded_paused = seed_source(
         &pool,
         "running",
@@ -1067,7 +1069,7 @@ async fn db_live_snapshot_preserves_already_paused_state_and_refuses_ineligible_
             format!("wait {} Raw", seeded_paused.snapshot_id),
         ]
     );
-    let kept_suspended_at: Option<DateTime<Utc>> =
+    let kept_suspended_at: Option<OffsetDateTime> =
         sqlx::query_scalar("SELECT suspended_at FROM environments WHERE id = $1")
             .bind(&seeded_paused.env_id)
             .fetch_one(&pool)
@@ -1749,7 +1751,9 @@ async fn db_live_snapshot_suspended_intercepted_standard_captures_live_checkpoin
 
     let pool = connect_test_db().await;
     let placement = Placement::new("sandboxes");
-    let paused_at = DateTime::from_timestamp_millis(1_764_500_000_000).unwrap();
+    let paused_at =
+        codewire_orchestration_core::time_util::from_unix_timestamp_millis(1_764_500_000_000)
+            .unwrap();
     let seeded = seed_source(
         &pool,
         "running",
@@ -1866,7 +1870,7 @@ async fn db_live_snapshot_suspended_intercepted_standard_captures_live_checkpoin
     assert_eq!(parsed.restore_generation, 1);
     assert_eq!(parsed.memory_bytes, 4_294_967_296);
 
-    let kept_suspended_at: Option<DateTime<Utc>> =
+    let kept_suspended_at: Option<OffsetDateTime> =
         sqlx::query_scalar("SELECT suspended_at FROM environments WHERE id = $1")
             .bind(&seeded.env_id)
             .fetch_one(&pool)
@@ -1884,7 +1888,9 @@ async fn db_live_snapshot_suspended_intercepted_standard_captures_live_checkpoin
 async fn quiesce_source_reparks_suspended_source_when_live_capture_suspend_fails() {
     use crate::pause_records::StateRecord;
 
-    let paused_at = DateTime::from_timestamp_millis(1_764_500_000_000).unwrap();
+    let paused_at =
+        codewire_orchestration_core::time_util::from_unix_timestamp_millis(1_764_500_000_000)
+            .unwrap();
     let prior_paused = Record::State(StateRecord {
         generation: 1,
         sequence: 3,
@@ -1952,7 +1958,9 @@ async fn quiesce_source_reparks_suspended_source_when_live_capture_suspend_fails
 async fn quiesce_suspended_falls_back_to_disk_only_when_pause_baseline_is_missing() {
     use crate::pause_records::StateRecord;
 
-    let paused_at = DateTime::from_timestamp_millis(1_764_500_000_000).unwrap();
+    let paused_at =
+        codewire_orchestration_core::time_util::from_unix_timestamp_millis(1_764_500_000_000)
+            .unwrap();
     let prior_paused = Record::State(StateRecord {
         generation: 1,
         sequence: 3,
@@ -2021,7 +2029,9 @@ async fn db_live_snapshot_suspended_reparks_vm_outside_capture_timeout_on_timeou
     use crate::pause_records::StateRecord;
 
     let pool = connect_test_db().await;
-    let paused_at = DateTime::from_timestamp_millis(1_764_500_000_000).unwrap();
+    let paused_at =
+        codewire_orchestration_core::time_util::from_unix_timestamp_millis(1_764_500_000_000)
+            .unwrap();
     let seeded = seed_source(
         &pool,
         "running",
@@ -2101,7 +2111,7 @@ async fn db_live_snapshot_suspended_reparks_vm_outside_capture_timeout_on_timeou
         wake_idx < live_suspend_idx && live_suspend_idx < repark_idx,
         "repark must run after wake and live suspend timeout: {calls:?}"
     );
-    let kept_suspended_at: Option<DateTime<Utc>> =
+    let kept_suspended_at: Option<OffsetDateTime> =
         sqlx::query_scalar("SELECT suspended_at FROM environments WHERE id = $1")
             .bind(&seeded.env_id)
             .fetch_one(&pool)
@@ -2124,7 +2134,7 @@ async fn db_check_marked_skips_sandbox_while_sleep_lock_is_held() {
     };
 
     let pool = connect_test_db().await;
-    let paused_at = Utc::now() - chrono::Duration::minutes(10);
+    let paused_at = OffsetDateTime::now_utc() - time::Duration::minutes(10);
     let seeded = seed_source(
         &pool,
         "running",
@@ -2137,9 +2147,11 @@ async fn db_check_marked_skips_sandbox_while_sleep_lock_is_held() {
 
     // Emit a resumed record 90 s ago (> WAKE_DEADLINE = 60 s) so an unlocked
     // check transitions the Sandbox to state = 'error' (WAKE_NOT_REPORTED).
-    let resumed_at = Utc::now() - chrono::Duration::seconds(90);
-    let resumed_at_ms = u64::try_from(resumed_at.timestamp_millis()).expect("positive unix ms");
-    let resumed_at_rfc3339 = resumed_at.to_rfc3339();
+    let resumed_at = OffsetDateTime::now_utc() - time::Duration::seconds(90);
+    let resumed_at_ms =
+        u64::try_from(codewire_orchestration_core::time_util::unix_timestamp_millis(resumed_at))
+            .expect("positive unix ms");
+    let resumed_at_rfc3339 = codewire_orchestration_core::time_util::format_rfc3339(resumed_at);
     let runtime = FakeRuntimeDriver::default();
     *runtime.runtime_log.lock().expect("lock runtime_log") = Some(Ok(format!(
         "{resumed_at_rfc3339} {}{{\"event\":\"resumed\",\"generation\":1,\"sequence\":2,\"at_unix_ms\":{resumed_at_ms}}}\n",
@@ -2811,7 +2823,7 @@ async fn db_checkpoint_restore_commits_staged_incarnation_and_rolls_back_without
         workspace_pvc_uid: Option<String>,
         pod_uid: Option<String>,
         pod_ip: Option<String>,
-        bound_at: Option<chrono::DateTime<chrono::Utc>>,
+        bound_at: Option<time::OffsetDateTime>,
     }
     let restored: RestoredBackendCheck = sqlx::query_as(
         "SELECT sandbox_claim_name, workspace_pvc_uid, pod_uid, pod_ip, bound_at

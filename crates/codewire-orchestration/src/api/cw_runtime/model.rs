@@ -1,11 +1,11 @@
 //! Closed, nonsecret journal facts. These are not provider credentials,
 //! commands, launch values or evidence that any remote executable has run.
 
-use chrono::{DateTime, NaiveDateTime, Utc};
 use codewire_cw_release::identity::{CwPayloadIdentity, Os, canonical_json, is_sha256_hex};
 use codewire_server_core::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use time::{OffsetDateTime, PrimitiveDateTime};
 use uuid::Uuid;
 
 use super::{PlatformCwRuntimeIncarnation, validate_expected};
@@ -151,14 +151,16 @@ pub struct CapturedBindingFacts {
     pub environment_type: String,
     pub isolation_tier: String,
     pub environment_generation: i64,
-    pub deletion_requested_at: Option<NaiveDateTime>,
+    #[serde(with = "codewire_orchestration_core::time_util::serde_primitive_iso_option")]
+    pub deletion_requested_at: Option<PrimitiveDateTime>,
     pub backend_namespace: String,
     pub backend_pod_name: String,
     pub backend_pod_ip: String,
     pub backend_pod_uid: String,
     pub backend_claim_uid: Option<String>,
     pub backend_pvc_uid: Option<String>,
-    pub backend_bound_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub backend_bound_at: OffsetDateTime,
     pub setup_complete: bool,
     pub setup_owner_status: Option<String>,
     pub pod_uid: String,
@@ -171,7 +173,8 @@ pub struct CapturedBindingFacts {
     pub projection_selection_sha256: Option<String>,
     pub managed_credential_clients: String,
     pub credential_scope: String,
-    pub binding_bound_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub binding_bound_at: OffsetDateTime,
 }
 
 impl CapturedBindingFacts {

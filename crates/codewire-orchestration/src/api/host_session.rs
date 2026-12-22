@@ -7,9 +7,9 @@
 //! while the host is not revoked, so a revocation is noticed at the host's
 //! next message.
 
-use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use super::hosts::HostPlatform;
 
@@ -58,11 +58,11 @@ pub struct AttachingHost {
     pub id: String,
     pub public_key: VerifyingKey,
     pub platform: Option<HostPlatform>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<OffsetDateTime>,
 }
 
 /// A host row as the session reads it: ID, key, platform and revocation.
-type AttachingRow = (String, Vec<u8>, String, Option<DateTime<Utc>>);
+type AttachingRow = (String, Vec<u8>, String, Option<OffsetDateTime>);
 
 /// The host a session names, if one exists. A malformed ID names none.
 pub async fn attaching_host(pool: &PgPool, host_id: &str) -> sqlx::Result<Option<AttachingHost>> {

@@ -81,7 +81,7 @@ pub(super) struct Marked {
     pub(super) id: String,
     namespace: String,
     pod_name: Option<String>,
-    pub(super) suspended_at: chrono::DateTime<chrono::Utc>,
+    pub(super) suspended_at: time::OffsetDateTime,
 }
 
 pub(super) async fn marked(pool: &PgPool) -> Result<Vec<Marked>, sqlx::Error> {
@@ -205,10 +205,10 @@ async fn ask(ctx: &WorkerContext, runtime: &dyn RuntimeDriver, candidates: Vec<C
                 )
                 .await;
                 let timeout = i64::from(candidate.idle_suspend_seconds);
-                let now = chrono::Utc::now();
+                let now = time::OffsetDateTime::now_utc();
                 let seen = match activity {
                     Ok(DaemonActivity::LastActive(seen)) => seen
-                        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                        .and_then(|seconds| codewire_orchestration_core::time_util::from_unix_timestamp_parts(seconds, 0))
                         .map(|seen| seen.min(now)),
                     Ok(DaemonActivity::Unsupported) => {
                         cant_suspend().insert(key);
@@ -223,7 +223,7 @@ async fn ask(ctx: &WorkerContext, runtime: &dyn RuntimeDriver, candidates: Vec<C
                     if let Err(error) = super::idle_stop::record_activity(&ctx.pool, &candidate.id, seen).await {
                         tracing::warn!(environment_id = candidate.id, error = %error, "reconciler: record daemon activity");
                     }
-                    if now.signed_duration_since(seen).num_seconds() < timeout {
+                    if (now - seen).whole_seconds() < timeout {
                         return;
                     }
                 }
@@ -342,8 +342,10 @@ async fn check_one_marked(
     }
     match check(
         &read.records(),
-        sandbox.suspended_at.timestamp_millis(),
-        chrono::Utc::now().timestamp_millis(),
+        codewire_orchestration_core::time_util::unix_timestamp_millis(sandbox.suspended_at),
+        codewire_orchestration_core::time_util::unix_timestamp_millis(
+            time::OffsetDateTime::now_utc(),
+        ),
     ) {
         MarkCheck::Paused | MarkCheck::Waiting => {}
         MarkCheck::PauseFailed => match clear_mark(pool, &sandbox.id, sandbox.suspended_at).await {
@@ -419,7 +421,7 @@ pub(super) async fn mark(pool: &PgPool, environment_id: &str) -> Result<(), sqlx
 pub(super) async fn clear_mark(
     pool: &PgPool,
     environment_id: &str,
-    suspended_at: chrono::DateTime<chrono::Utc>,
+    suspended_at: time::OffsetDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "WITH updated AS ( \

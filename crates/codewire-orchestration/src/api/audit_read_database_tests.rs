@@ -5,11 +5,11 @@
 //! page; a grouped read sums a subject across hours and is rate limited.
 
 use anyhow::{Result, ensure};
-use chrono::{DurationRound as _, TimeDelta, Utc};
 use codewire_egress_policy::lease::RefusalReason;
 use codewire_server_core::AppError;
 use codewire_server_core::auth::AuthUser;
 use sqlx::PgPool;
+use time::{Duration, OffsetDateTime};
 
 use super::audit_read as read;
 use super::audit_read::{EnvironmentRef, Page, Query};
@@ -125,7 +125,7 @@ database_case!(
     database,
     pool,
     {
-        let at = |minutes| Utc::now() - TimeDelta::minutes(minutes);
+        let at = |minutes| OffsetDateTime::now_utc() - Duration::minutes(minutes);
         record(
             pool,
             &Event::once(
@@ -265,13 +265,15 @@ database_case!(
     database,
     pool,
     {
-        let hour = (Utc::now() - TimeDelta::hours(3)).duration_trunc(TimeDelta::hours(1))?;
+        let hour = codewire_orchestration_core::time_util::truncate_to_hour_utc(
+            OffsetDateTime::now_utc() - Duration::hours(3),
+        );
         for (offset, count) in [(0, 5), (1, 7)] {
             let mut event = Event::once(
                 ORG,
                 ENV,
                 Actor::Sandbox,
-                hour + TimeDelta::hours(offset) + TimeDelta::minutes(5),
+                hour + Duration::hours(offset) + Duration::minutes(5),
                 refusal("crates.io"),
             );
             event.count = count;
@@ -292,7 +294,7 @@ database_case!(
         let crates = &answer.events[0];
         ensure!(crates.count == 12, "summed across hours: {}", crates.count);
         ensure!(
-            crates.first_at < hour + TimeDelta::hours(1),
+            crates.first_at < hour + Duration::hours(1),
             "the earliest start"
         );
 
@@ -304,7 +306,7 @@ database_case!(
         )
         .bind(ORG)
         .bind(ENV)
-        .bind(hour + TimeDelta::minutes(30))
+        .bind(hour + Duration::minutes(30))
         .execute(pool)
         .await?;
         let answer = page(pool, OWNER, &grouped).await?;
@@ -554,7 +556,9 @@ database_case!(
     _database,
     pool,
     {
-        let at = Utc::now().duration_trunc(TimeDelta::hours(1))? - TimeDelta::minutes(50);
+        let at =
+            codewire_orchestration_core::time_util::truncate_to_hour_utc(OffsetDateTime::now_utc())
+                - Duration::minutes(50);
         let bound = crate::audit::SUBJECT_BOUND;
         let mut connection = pool.acquire().await?;
         for n in 0..bound {

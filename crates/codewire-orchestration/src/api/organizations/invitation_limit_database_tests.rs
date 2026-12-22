@@ -124,7 +124,11 @@ impl<'a> Limits<'a> {
         )
         .bind(key)
         .bind(count)
-        .bind(chrono::Utc::now().timestamp_millis() - ago_secs * 1000)
+        .bind(
+            codewire_orchestration_core::time_util::unix_timestamp_millis(
+                time::OffsetDateTime::now_utc(),
+            ) - ago_secs * 1000,
+        )
         .execute(self.pool())
         .await
         .unwrap();

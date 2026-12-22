@@ -398,10 +398,10 @@ fn proto_browser(browser: daemon::Browser) -> proto::EnvironmentBrowser {
     }
 }
 
-pub(crate) fn datetime_to_timestamp(at: chrono::DateTime<chrono::Utc>) -> Timestamp {
+pub(crate) fn datetime_to_timestamp(at: time::OffsetDateTime) -> Timestamp {
     Timestamp::from_unix(
-        at.timestamp(),
-        i32::try_from(at.timestamp_subsec_nanos()).unwrap_or(0),
+        at.unix_timestamp(),
+        i32::try_from(at.nanosecond()).unwrap_or(0),
     )
 }
 

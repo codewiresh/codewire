@@ -1,6 +1,5 @@
 //! Self-inbox reading for in-sandbox Mesh callers (`MeshPeerService`, #7478).
 
-use chrono::DateTime;
 use codewire_proto::codewire::v1 as proto;
 use codewire_server_core::connect::{AuthenticatedCaller, sandbox_permission_denied};
 use codewire_server_core::{AppError, AppResult};
@@ -318,8 +317,8 @@ fn parse_rfc3339_timestamp(raw: Option<&str>) -> Option<buffa_types::Timestamp> 
     if raw.is_empty() {
         return None;
     }
-    let parsed = DateTime::parse_from_rfc3339(raw).ok()?;
-    Some(timestamp_from_dt(parsed.with_timezone(&chrono::Utc)))
+    let parsed = codewire_orchestration_core::time_util::parse_rfc3339_utc(raw).ok()?;
+    Some(timestamp_from_dt(parsed))
 }
 
 pub(super) fn parse_inbox_entries(record_json: &[u8], limit: usize) -> Vec<proto::MeshInboxEntry> {

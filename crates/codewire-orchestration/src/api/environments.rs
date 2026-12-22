@@ -186,18 +186,18 @@ pub struct EnvironmentPort {
 pub(crate) use crate::errors::{coded, coded_owned};
 
 /// Mirrors `formatTime`: RFC3339 UTC at seconds precision.
-pub(crate) fn format_time(t: chrono::NaiveDateTime) -> String {
-    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+pub(crate) fn format_time(t: time::PrimitiveDateTime) -> String {
+    codewire_orchestration_core::time_util::format_primitive_utc_rfc3339_secs(t)
 }
 
-fn format_time_opt(t: Option<chrono::NaiveDateTime>) -> Option<String> {
+fn format_time_opt(t: Option<time::PrimitiveDateTime>) -> Option<String> {
     t.map(format_time)
 }
 
 /// A deletion deadline is a source value, not a seconds-rounded event label.
 /// Keep RFC3339 UTC compatibility while preserving its database precision.
-pub(crate) fn shutdown_deadline_string(t: Option<chrono::NaiveDateTime>) -> Option<String> {
-    t.map(|deadline| deadline.format("%Y-%m-%dT%H:%M:%S%.fZ").to_string())
+pub(crate) fn shutdown_deadline_string(t: Option<time::PrimitiveDateTime>) -> Option<String> {
+    t.map(codewire_orchestration_core::time_util::format_primitive_utc_rfc3339)
 }
 
 /// Mirrors `computePreviewURL`.
@@ -320,28 +320,28 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
         stop_reason: row.try_get("stop_reason")?,
         idle_stop_seconds: row.try_get("idle_stop_seconds")?,
         idle_stop_at: format_time_opt(
-            row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("idle_stop_at")?
-                .map(|at| at.naive_utc()),
+            row.try_get::<Option<time::OffsetDateTime>, _>("idle_stop_at")?
+                .map(codewire_orchestration_core::time_util::to_primitive_utc),
         ),
         labels: row
             .try_get::<sqlx::types::Json<super::environment_labels::Labels>, _>("labels")?
             .0,
         idle_suspend_seconds: row.try_get("idle_suspend_seconds")?,
         suspended_at: format_time_opt(
-            row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("suspended_at")?
-                .map(|at| at.naive_utc()),
+            row.try_get::<Option<time::OffsetDateTime>, _>("suspended_at")?
+                .map(codewire_orchestration_core::time_util::to_primitive_utc),
         ),
         idle_hibernate_seconds: row.try_get("idle_hibernate_seconds")?,
         hibernated_at: format_time_opt(
-            row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("hibernated_at")?
-                .map(|at| at.naive_utc()),
+            row.try_get::<Option<time::OffsetDateTime>, _>("hibernated_at")?
+                .map(codewire_orchestration_core::time_util::to_primitive_utc),
         ),
         hibernate_reason: row.try_get("hibernate_reason")?,
         hibernate_fallback_reason: row.try_get("hibernate_fallback_reason")?,
         // TIMESTAMPTZ, unlike the older timestamps.
         restarted_at: format_time_opt(
-            row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("restarted_at")?
-                .map(|at| at.naive_utc()),
+            row.try_get::<Option<time::OffsetDateTime>, _>("restarted_at")?
+                .map(codewire_orchestration_core::time_util::to_primitive_utc),
         ),
         restart_cause: row.try_get("restart_cause")?,
         host: match (
@@ -1937,9 +1937,9 @@ mod tests {
     fn shutdown_deadline_preserves_source_precision_and_legacy_absence() {
         assert_eq!(shutdown_deadline_string(None), None);
         for expected in ["2026-09-17T00:43:17Z", "2026-09-17T00:43:17.753549Z"] {
-            let source = chrono::DateTime::parse_from_rfc3339(expected)
-                .unwrap()
-                .naive_utc();
+            let source = codewire_orchestration_core::time_util::to_primitive_utc(
+                codewire_orchestration_core::time_util::parse_rfc3339_utc(expected).unwrap(),
+            );
             assert_eq!(
                 shutdown_deadline_string(Some(source)).as_deref(),
                 Some(expected)

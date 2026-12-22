@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use buffa::MessageField;
 use buffa_types::Timestamp;
-use chrono::DateTime;
 use codewire_proto::codewire::v1::{
     CreateSecretProjectEnvironmentRequest, CreateSecretProjectEnvironmentResponse,
     CreateSecretProjectRequest, CreateSecretProjectResponse, DeleteProjectEnvironmentSecretRequest,
@@ -675,20 +674,21 @@ fn optional_proto_timestamp(value: &str) -> MessageField<Timestamp, buffa::Inlin
     if value.is_empty() {
         return None.into();
     }
-    DateTime::parse_from_rfc3339(value)
+    codewire_orchestration_core::time_util::parse_rfc3339_utc(value)
         .ok()
-        .map(|value| Timestamp::from_unix(value.timestamp(), value.timestamp_subsec_nanos() as i32))
+        .map(|value| Timestamp::from_unix(value.unix_timestamp(), value.nanosecond() as i32))
         .into()
 }
 
 fn required_proto_timestamp(value: &str) -> AppResult<Timestamp> {
-    let value = DateTime::parse_from_rfc3339(value).map_err(|error| {
-        tracing::error!(%error, created_at = value, "secret-project timestamp invalid");
-        AppError::InternalMsg("failed to map secret project timestamp".into())
-    })?;
+    let value =
+        codewire_orchestration_core::time_util::parse_rfc3339_utc(value).map_err(|error| {
+            tracing::error!(%error, created_at = value, "secret-project timestamp invalid");
+            AppError::InternalMsg("failed to map secret project timestamp".into())
+        })?;
     Ok(Timestamp::from_unix(
-        value.timestamp(),
-        value.timestamp_subsec_nanos() as i32,
+        value.unix_timestamp(),
+        value.nanosecond() as i32,
     ))
 }
 

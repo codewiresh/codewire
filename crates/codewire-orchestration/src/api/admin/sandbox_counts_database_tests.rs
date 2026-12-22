@@ -102,7 +102,13 @@ async fn db_each_organization_s_sandboxes_are_counted_by_state_with_totals() -> 
             "{busy:?}"
         );
         ensure!(
-            busy.last_created_at.map(|at| at.to_string()).as_deref() == Some("2026-11-20 09:30:00"),
+            busy.last_created_at
+                == Some(
+                    codewire_orchestration_core::time_util::parse_primitive_iso_or_space(
+                        "2026-11-20 09:30:00",
+                    )
+                    .map_err(anyhow::Error::msg)?
+                ),
             "the newest Sandbox, deleted or not: {busy:?}"
         );
 

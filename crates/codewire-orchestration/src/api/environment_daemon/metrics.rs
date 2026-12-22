@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use buffa::EnumValue;
 use buffa_types::Timestamp;
-use chrono::Utc;
 use codewire_daemon_proto::daemon::v1 as daemon_v1;
 use codewire_proto::codewire::v1 as proto;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::{AppError, AppResult};
+use time::OffsetDateTime;
 use tokio::sync::mpsc;
 
 use super::session_client::daemon_channel;
@@ -127,13 +127,13 @@ fn status_response(state: &str) -> proto::StreamEnvironmentMetricsResponse {
 }
 
 fn heartbeat_response() -> proto::StreamEnvironmentMetricsResponse {
-    let now = Utc::now();
-    let nanos = i32::try_from(now.timestamp_subsec_nanos()).unwrap_or(0);
+    let now = OffsetDateTime::now_utc();
+    let nanos = i32::try_from(now.nanosecond()).unwrap_or(0);
     proto::StreamEnvironmentMetricsResponse {
         event: Some(
             proto::stream_environment_metrics_response::Event::Heartbeat(Box::new(
                 proto::StreamHeartbeat {
-                    sent_at: Some(Timestamp::from_unix(now.timestamp(), nanos)).into(),
+                    sent_at: Some(Timestamp::from_unix(now.unix_timestamp(), nanos)).into(),
                     ..Default::default()
                 },
             )),

@@ -516,9 +516,9 @@ async fn otel_http_client_refuses_redirects_never_echoes_error_bodies_and_sends_
 
 #[test]
 fn circuit_breaker_opens_after_five_failures_backs_off_exponentially_and_resets_on_success() {
-    use chrono::{Duration, Utc};
+    use time::{Duration, OffsetDateTime};
 
-    let t0 = Utc::now();
+    let t0 = OffsetDateTime::now_utc();
     let mut breaker = exporter::CircuitBreakerState::default();
     assert!(breaker.should_attempt(t0));
 

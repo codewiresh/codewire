@@ -456,13 +456,17 @@ async fn environment_replacement_fuse_active(
     pool: &sqlx::PgPool,
     env_id: &str,
 ) -> anyhow::Result<bool> {
-    let row: Option<(Option<chrono::DateTime<chrono::Utc>>, Option<String>)> =
+    let row: Option<(Option<time::OffsetDateTime>, Option<String>)> =
         sqlx::query_as("SELECT restarted_at, restart_cause FROM environments WHERE id = $1")
             .bind(env_id)
             .fetch_optional(pool)
             .await?;
     Ok(row.is_some_and(|(restarted_at, restart_cause)| {
-        replacement_fuse_active(restarted_at, restart_cause.as_deref(), chrono::Utc::now())
+        replacement_fuse_active(
+            restarted_at,
+            restart_cause.as_deref(),
+            time::OffsetDateTime::now_utc(),
+        )
     }))
 }
 
@@ -532,8 +536,8 @@ pub(crate) async fn reconcile_direct_running_runtime(
             // Read `state_changed_at` and replacement-fuse state before
             // `mark_sandbox_stopped` or `trip_replacement_fuse` overwrites it.
             let state_row: Option<(
-                chrono::NaiveDateTime,
-                Option<chrono::DateTime<chrono::Utc>>,
+                time::PrimitiveDateTime,
+                Option<time::OffsetDateTime>,
                 Option<String>,
             )> = sqlx::query_as(
                 "SELECT state_changed_at, restarted_at, restart_cause FROM environments WHERE id = $1",
@@ -541,7 +545,7 @@ pub(crate) async fn reconcile_direct_running_runtime(
             .bind(&env.id)
             .fetch_optional(pool)
             .await?;
-            let now = chrono::Utc::now();
+            let now = time::OffsetDateTime::now_utc();
             if state_row
                 .as_ref()
                 .is_some_and(|(_, restarted_at, restart_cause)| {
@@ -559,8 +563,8 @@ pub(crate) async fn reconcile_direct_running_runtime(
                 return Ok(DirectRunningOutcome::Continue);
             }
             let recover_now = state_row.is_some_and(|(changed, _, _)| {
-                now - changed.and_utc()
-                    >= chrono::Duration::from_std(CRASH_RECOVERY_MIN_RUNNING).unwrap()
+                now - changed.assume_utc()
+                    >= time::Duration::try_from(CRASH_RECOVERY_MIN_RUNNING).unwrap()
             });
             if !svc.mark_sandbox_stopped(&env.id).await? {
                 return Ok(DirectRunningOutcome::Continue);

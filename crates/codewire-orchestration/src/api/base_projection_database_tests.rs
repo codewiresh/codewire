@@ -207,7 +207,7 @@ async fn db_api_environment_projection_reads_host_setup_restart_idle_and_mesh() 
         ensure!(
             env.restarted_at
                 .as_deref()
-                .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok()),
+                .is_some_and(|at| codewire_orchestration_core::time_util::parse_rfc3339_utc(at).is_ok()),
             "{:?}",
             env.restarted_at
         );

@@ -18,8 +18,8 @@
 use std::{collections::BTreeMap, path::Path};
 
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use x509_parser::{
     oid_registry::{OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_NIST_EC_P384},
     prelude::{FromDer as _, X509Certificate},
@@ -176,7 +176,7 @@ pub struct ConfidentialProvenanceSnapshot {
 /// zero raw tokens, zero launch measurements, and zero chip IDs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedConfidentialAttestation {
-    pub attested_at: DateTime<Utc>,
+    pub attested_at: OffsetDateTime,
     pub tee: String,
     pub report_version: i32,
     pub vmpl: i32,
@@ -224,7 +224,7 @@ impl TrusteeTokenVerifier {
             Ok(pem) => Ok(Some(Self::from_pem_chain(
                 &pem,
                 trust_root_tier,
-                Utc::now(),
+                OffsetDateTime::now_utc(),
             )?)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(anyhow::Error::new(err).context(format!(
@@ -239,7 +239,7 @@ impl TrusteeTokenVerifier {
     pub fn from_pem_chain(
         pem_bytes: &[u8],
         trust_root_tier: TrustRootTier,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             !pem_bytes.is_empty() && pem_bytes.len() <= MAX_CERT_CHAIN_BYTES,
@@ -258,7 +258,7 @@ impl TrusteeTokenVerifier {
                 rest.is_empty(),
                 "trailing bytes after DER certificate in Trustee AS chain"
             );
-            let now_asn1 = x509_parser::time::ASN1Time::from_timestamp(now.timestamp())
+            let now_asn1 = x509_parser::time::ASN1Time::from_timestamp(now.unix_timestamp())
                 .map_err(|_| anyhow::anyhow!("invalid current timestamp"))?;
             anyhow::ensure!(
                 cert.validity().is_valid_at(now_asn1),
@@ -320,7 +320,7 @@ impl TrusteeTokenVerifier {
         metadata: &SubmittedSnpMetadata,
         expected: ExpectedAttestationBinding<'_>,
         provenance: ConfidentialProvenanceSnapshot,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<VerifiedConfidentialAttestation, AttestationVerifyError> {
         let token = ear_token.trim();
         if token.is_empty() || token.len() > MAX_EAR_TOKEN_BYTES {
@@ -383,7 +383,7 @@ impl TrusteeTokenVerifier {
         let claims: EarClaims = serde_json::from_slice(&payload_bytes)
             .map_err(|_| AttestationVerifyError::InvalidInput("ear claims json"))?;
 
-        let now_ts = now.timestamp();
+        let now_ts = now.unix_timestamp();
         let iat = claims
             .iat
             .ok_or(AttestationVerifyError::VerificationFailed("missing iat"))?;
@@ -407,7 +407,7 @@ impl TrusteeTokenVerifier {
                 "ear token expired",
             ));
         }
-        let attested_at = DateTime::<Utc>::from_timestamp(iat, 0)
+        let attested_at = crate::time_util::from_unix_timestamp_parts(iat, 0)
             .ok_or(AttestationVerifyError::VerificationFailed("invalid iat"))?;
 
         if claims.submods.is_empty() {
@@ -774,10 +774,10 @@ mod tests {
         )
     }
 
-    fn sample_ear_payload(now: DateTime<Utc>) -> serde_json::Value {
+    fn sample_ear_payload(now: OffsetDateTime) -> serde_json::Value {
         serde_json::json!({
-            "iat": now.timestamp() - 5,
-            "exp": now.timestamp() + 300,
+            "iat": now.unix_timestamp() - 5,
+            "exp": now.unix_timestamp() + 300,
             "submods": {
                 "cpu0": {
                     "ear.status": "affirming",
@@ -816,7 +816,7 @@ mod tests {
 
     #[test]
     fn valid_es256_ear_jwt_verifies_and_strips_sensitive_fields() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let (verifier, keypair) = test_verifier_and_key();
         let payload = sample_ear_payload(now);
         let jwt = sign_es256_jwt(&keypair, &serde_json::json!({"alg": "ES256"}), &payload);
@@ -848,7 +848,7 @@ mod tests {
 
     #[test]
     fn tampered_signature_or_wrong_key_is_refused() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let (verifier, _) = test_verifier_and_key();
         let (_, other_key) = test_verifier_and_key();
         let jwt = sign_es256_jwt(
@@ -874,7 +874,7 @@ mod tests {
 
     #[test]
     fn mismatched_environment_or_policy_or_tcb_is_refused() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let (verifier, keypair) = test_verifier_and_key();
         let jwt = sign_es256_jwt(
             &keypair,
@@ -954,7 +954,7 @@ mod tests {
 
     #[test]
     fn from_pem_chain_accepts_both_leaf_first_and_root_first_ordering() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let pki = codewire_tls::test_support::SyntheticPki::new("trustee-as.example.test");
         let root_pem = std::fs::read_to_string(&pki.roots).expect("read root CA PEM");
         let (leaf_cert_path, leaf_key_path) = pki.client_identity("coco-as.example.test");

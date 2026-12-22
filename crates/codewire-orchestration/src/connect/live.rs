@@ -117,8 +117,8 @@ fn proto_watch_event(event: LiveEvent) -> WatchResponse {
         LiveEvent::Resync => Event::Resync(Box::default()),
         LiveEvent::Heartbeat(sent_at) => Event::Heartbeat(Box::new(LiveHeartbeat {
             sent_at: Some(Timestamp::from_unix(
-                sent_at.timestamp(),
-                sent_at.timestamp_subsec_nanos() as i32,
+                sent_at.unix_timestamp(),
+                sent_at.nanosecond() as i32,
             ))
             .into(),
             ..Default::default()

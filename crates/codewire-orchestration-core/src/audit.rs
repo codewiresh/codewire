@@ -48,7 +48,7 @@ pub async fn record_platform(pool: &sqlx::PgPool, environment_id: &str, what: Wh
             org_id,
             environment_id,
             Actor::Platform,
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
             what,
         );
         record(&mut connection, &event).await

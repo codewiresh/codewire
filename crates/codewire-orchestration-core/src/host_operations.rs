@@ -13,8 +13,8 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgExecutor, PgPool};
+use time::OffsetDateTime;
 
 /// The channel an inserted operation is notified on, with its host's ID.
 pub const OPERATION_CHANNEL: &str = "host_operation";
@@ -101,7 +101,7 @@ pub struct HostOperation {
     pub kind: HostOperationKind,
     pub payload: Vec<u8>,
     pub state: HostOperationState,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
 
 /// How the host answered an operation.
@@ -170,7 +170,7 @@ struct OperationRow {
     session_generation: Option<i64>,
     result: Option<Vec<u8>>,
     failure: Option<String>,
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
 }
 
 const COLUMNS: &str = "operation_id, host_id, environment_id, expected_generation, kind, \
@@ -391,9 +391,9 @@ pub async fn wait_finished(
                 waited: timeout,
             });
         }
-        let age = (Utc::now() - operation.created_at)
-            .to_std()
-            .unwrap_or_default();
+        let age = crate::time_util::non_negative_std_duration(
+            OffsetDateTime::now_utc() - operation.created_at,
+        );
         tokio::time::sleep(poll_interval(age).min(deadline - now)).await;
     }
 }
@@ -600,7 +600,7 @@ struct ObservationRow {
     memory_mib: i32,
     disk_bytes: i64,
     ssh_host_key: Option<String>,
-    observed_at: DateTime<Utc>,
+    observed_at: OffsetDateTime,
 }
 
 /// The host's last report of an environment, and when it came.
@@ -608,7 +608,7 @@ pub async fn latest_observation(
     pool: &PgPool,
     host_id: &str,
     environment_id: &str,
-) -> Result<Option<(HostEnvironmentObservation, DateTime<Utc>)>, HostOperationError> {
+) -> Result<Option<(HostEnvironmentObservation, OffsetDateTime)>, HostOperationError> {
     let row: Option<ObservationRow> = sqlx::query_as(
         "SELECT environment_id, local_environment_id, generation, state, error_code, vcpus, \
                 memory_mib, disk_bytes, ssh_host_key, observed_at \

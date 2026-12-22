@@ -127,7 +127,7 @@ impl CellControlStore for PgCellControlStore {
             });
         }
 
-        let observed_naive = report.observed_at.naive_utc();
+        let observed_naive = crate::time_util::to_primitive_utc(report.observed_at);
         let state_str = report.state.as_db_str();
         sqlx::query(
             r#"
@@ -388,7 +388,7 @@ impl CellControlStore for PgCellControlStore {
                 "#,
             )
             .bind(delta)
-            .bind(sample.observed_at.naive_utc())
+            .bind(crate::time_util::to_primitive_utc(sample.observed_at))
             .bind(&sample.environment_id)
             .bind(caller_cell.as_str())
             .execute(&mut *tx)

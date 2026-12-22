@@ -4,10 +4,10 @@
 //! Only organization owners and admins (`can_admin`) read these records.
 
 use axum::http::StatusCode;
-use chrono::{DateTime, NaiveDateTime, Utc};
 use codewire_server_core::AppResult;
 use codewire_server_core::auth::AuthUser;
 use sqlx::PgPool;
+use time::{OffsetDateTime, PrimitiveDateTime};
 
 use super::require_org_admin;
 use crate::api::environments::coded;
@@ -26,21 +26,21 @@ pub struct ListIdentityAuditParams<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityAuditEntry {
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: OffsetDateTime,
     pub action: String,
     pub actor_user_id: String,
     pub actor_email: String,
     pub environment_id: String,
     pub group: String,
     pub operation: String,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<OffsetDateTime>,
     pub metadata_json: String,
 }
 
 #[derive(sqlx::FromRow)]
 struct AuditRow {
     id: String,
-    timestamp: NaiveDateTime,
+    timestamp: PrimitiveDateTime,
     action: String,
     user_id: Option<String>,
     actor_email: Option<String>,
@@ -101,8 +101,7 @@ fn row_to_entry(row: AuditRow) -> IdentityAuditEntry {
     let expires_at = metadata
         .get("expires_at")
         .and_then(serde_json::Value::as_str)
-        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-        .map(|ts| ts.to_utc());
+        .and_then(|raw| codewire_orchestration_core::time_util::parse_rfc3339_utc(raw).ok());
     let metadata_json = if metadata.is_null() {
         String::new()
     } else {
@@ -110,7 +109,7 @@ fn row_to_entry(row: AuditRow) -> IdentityAuditEntry {
     };
     IdentityAuditEntry {
         id: row.id,
-        timestamp: row.timestamp.and_utc(),
+        timestamp: row.timestamp.assume_utc(),
         action: row.action,
         actor_user_id: row.user_id.unwrap_or_default(),
         actor_email: row.actor_email.unwrap_or_default(),

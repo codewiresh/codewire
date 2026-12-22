@@ -180,9 +180,9 @@ async fn another_cluster_is_refused_before_any_login() {
 
 #[tokio::test]
 async fn a_sign_names_the_version_that_signs_now_in_jws_marshaling() {
-    let now = chrono::Utc::now();
-    let older = (now - chrono::Duration::hours(25)).to_rfc3339();
-    let created = now.to_rfc3339();
+    let now = time::OffsetDateTime::now_utc();
+    let older = crate::time_util::format_rfc3339(now - time::Duration::hours(25));
+    let created = crate::time_util::format_rfc3339(now);
     let (address, recorded) = fake_openbao_with(
         "cluster-dev",
         key_read(&[(1, older.as_str()), (2, created.as_str())], 1, 1),

@@ -446,7 +446,7 @@ async fn single_connection_roundtrip_is_stateless_until_confirmation_and_replay_
         let login = accepted(authorize_page_inner(&f.context(), &anonymous, &continuation).await)?;
         anyhow::ensure!(login.status() == StatusCode::SEE_OTHER && login.headers()[header::LOCATION].to_str()?.starts_with(&format!("{FRONTEND}/login?return_to=")));
         anyhow::ensure!(f.counts().await? == (0, 0));
-        let expiry: chrono::NaiveDateTime = sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id='preview-session'").fetch_one(&f.pool).await?;
+        let expiry: time::PrimitiveDateTime = sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id='preview-session'").fetch_one(&f.pool).await?;
         let code = f.approve(&continuation).await?;
         anyhow::ensure!(f.counts().await? == (1, 0));
         let token = f.finish(&code, &nonce).await?;
@@ -456,7 +456,7 @@ async fn single_connection_roundtrip_is_stateless_until_confirmation_and_replay_
         anyhow::ensure!(sqlx::query_scalar::<_, String>("SELECT token_hash FROM preview_browser_grants").fetch_one(&f.pool).await? == token_hash(&token));
         let serialized: String = sqlx::query_scalar("SELECT jsonb_build_array((SELECT jsonb_agg(c) FROM preview_auth_challenges c),(SELECT jsonb_agg(g) FROM preview_browser_grants g))::text").fetch_one(&f.pool).await?;
         for raw in [nonce_parts(&nonce).1, code.as_str(), token.as_str(), ACCOUNT_TOKEN] { anyhow::ensure!(!serialized.contains(raw)); }
-        anyhow::ensure!(sqlx::query_scalar::<_, chrono::NaiveDateTime>("SELECT expires_at FROM sessions WHERE id='preview-session'").fetch_one(&f.pool).await? == expiry);
+        anyhow::ensure!(sqlx::query_scalar::<_, time::PrimitiveDateTime>("SELECT expires_at FROM sessions WHERE id='preview-session'").fetch_one(&f.pool).await? == expiry);
         rejected(callback(&f.context(), callback_request(&code, &nonce), HOST).await, StatusCode::BAD_REQUEST)?;
         let decoded = decode_start(&f.context(), &continuation).map_err(|_| anyhow::anyhow!("continuation decode"))?;
         rejected(authorize_inner(&f.context(), &account_headers(), Approval { challenge: continuation, csrf: confirmation_token(SECRET, "preview-session", &decoded.challenge.id) }).await, StatusCode::BAD_REQUEST)?;
@@ -478,7 +478,7 @@ async fn confirmation_rejects_tamper_expiry_wrong_host_origin_csrf_and_session_c
         let csrf = confirmation_token(SECRET, "preview-session", &decoded.challenge.id);
         let mut expired =
             decode_start(&f.context(), &continuation).map_err(|_| anyhow::anyhow!("decode"))?;
-        expired.expires_at = chrono::Utc::now().timestamp() - 1;
+        expired.expires_at = time::OffsetDateTime::now_utc().unix_timestamp() - 1;
         let expired = seal_start(SECRET, &expired).map_err(|_| anyhow::anyhow!("seal"))?;
         for token in [format!("x{continuation}"), expired] {
             rejected(

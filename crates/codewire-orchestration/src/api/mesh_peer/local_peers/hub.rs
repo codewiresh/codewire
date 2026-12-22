@@ -82,8 +82,8 @@ pub(in crate::api::mesh_peer) struct LocalTargetMessage {
     pub(in crate::api::mesh_peer) fingerprint_sha256: String,
     pub(in crate::api::mesh_peer) hop_count: i32,
     pub(in crate::api::mesh_peer) reply_delivered: bool,
-    pub(in crate::api::mesh_peer) created_at: chrono::DateTime<chrono::Utc>,
-    pub(in crate::api::mesh_peer) settled_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(in crate::api::mesh_peer) created_at: time::OffsetDateTime,
+    pub(in crate::api::mesh_peer) settled_at: Option<time::OffsetDateTime>,
     pub(in crate::api::mesh_peer) wake: Arc<Notify>,
 }
 
@@ -780,7 +780,7 @@ impl LocalMeshPeerHub {
         let already_delivered = msg.reply_delivered;
         if !is_terminal_state(&msg.state) {
             msg.state = terminal.as_db_str().to_owned();
-            msg.settled_at = Some(chrono::Utc::now());
+            msg.settled_at = Some(time::OffsetDateTime::now_utc());
         }
         msg.reply_delivered = true;
         msg.wake.notify_waiters();

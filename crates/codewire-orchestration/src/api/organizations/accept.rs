@@ -136,7 +136,7 @@ pub(super) async fn accept_invitation_transaction(
     })?;
 
     let Some(claimed) = claimed else {
-        let state_row: Option<(String, chrono::NaiveDateTime, String)> =
+        let state_row: Option<(String, time::PrimitiveDateTime, String)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 r#"SELECT status, expires_at, email
                    FROM org_invitations
@@ -159,7 +159,9 @@ pub(super) async fn accept_invitation_transaction(
         if !caller_address(&mut tx, user_id, &email).await?.matches {
             return Err(invitation_not_found());
         }
-        if status == "pending" && chrono::Utc::now().naive_utc() > expires_at {
+        if status == "pending"
+            && codewire_orchestration_core::time_util::utc_naive_now() > expires_at
+        {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"UPDATE org_invitations
                    SET status = 'expired'
@@ -224,7 +226,7 @@ pub(super) async fn accept_invitation_transaction(
     }
 
     let member_id = uuid::Uuid::new_v4().simple().to_string();
-    let now = chrono::Utc::now().naive_utc();
+    let now = codewire_orchestration_core::time_util::utc_naive_now();
 
     let member = sqlx::query(
         r#"INSERT INTO org_members (id, org_id, user_id, role, created_at, updated_at)

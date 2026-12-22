@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use buffa_types::Timestamp;
-use chrono::{DateTime, Utc};
 use codewire_orchestration_core::snapshot_records::LiveCheckpointMetadata;
 use codewire_proto::codewire::v1::{
     CreateSnapshotRequest, CreateSnapshotResponse, DeleteSnapshotRequest, DeleteSnapshotResponse,
@@ -13,6 +12,7 @@ use codewire_proto::codewire::v1::{
 };
 use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
+use time::OffsetDateTime;
 
 use crate::api::ApiState;
 use crate::api::snapshots::{
@@ -160,8 +160,8 @@ fn proto_state(state: &str) -> SnapshotState {
     }
 }
 
-fn proto_timestamp(value: DateTime<Utc>) -> Timestamp {
-    Timestamp::from_unix(value.timestamp(), value.timestamp_subsec_nanos() as i32)
+fn proto_timestamp(value: OffsetDateTime) -> Timestamp {
+    Timestamp::from_unix(value.unix_timestamp(), value.nanosecond() as i32)
 }
 
 fn proto_snapshot(row: SnapshotRow, current_runtime_digest: Option<&str>) -> Snapshot {
@@ -207,7 +207,7 @@ mod tests {
     use super::*;
 
     fn sample_row(live_checkpoint_record: Option<serde_json::Value>) -> SnapshotRow {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         SnapshotRow {
             id: "snap-1".to_owned(),
             org_id: "org-1".to_owned(),

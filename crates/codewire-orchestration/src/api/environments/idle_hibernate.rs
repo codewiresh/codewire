@@ -123,7 +123,7 @@ pub(crate) async fn hibernate_environment_core(
     require_org_member(&state.pool, user, org_id).await?;
     require_environment_access(&state.pool, user, env_id, org_id, "owner", "access denied").await?;
 
-    let row: Option<(String, String, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+    let row: Option<(String, String, Option<time::OffsetDateTime>)> = sqlx::query_as(
         "SELECT state, runtime_profile, hibernated_at FROM environments WHERE id = $1 AND org_id = $2",
     )
     .bind(env_id)

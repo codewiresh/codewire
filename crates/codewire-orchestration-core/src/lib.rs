@@ -48,5 +48,6 @@ pub(crate) mod test_database_support;
 /// The sandbox rendering goldens and their bless mode.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_golden;
+pub mod time_util;
 pub mod worker_config;
 pub mod workspace_binding;

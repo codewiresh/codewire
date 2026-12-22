@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use buffa_types::Timestamp;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::__buffa::oneof::{audit_actor, list_audit_events_request};
 use codewire_proto::codewire::v1::{
     AuditAccess, AuditActor, AuditApiKey, AuditCredentials, AuditEnvironment, AuditEvent,
@@ -18,6 +17,7 @@ use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
 use codewire_server_core::{AppError, AppResult};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use std::collections::HashMap;
 
@@ -172,14 +172,17 @@ async fn selected_policy(pool: &PgPool, environment_id: &str) -> AppResult<Optio
     }))
 }
 
-fn from_timestamp(value: &Timestamp) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp(value.seconds, u32::try_from(value.nanos).ok()?)
+fn from_timestamp(value: &Timestamp) -> Option<OffsetDateTime> {
+    codewire_orchestration_core::time_util::from_unix_timestamp_parts(
+        value.seconds,
+        u32::try_from(value.nanos).ok()?,
+    )
 }
 
-fn timestamp(value: DateTime<Utc>) -> Timestamp {
+fn timestamp(value: OffsetDateTime) -> Timestamp {
     Timestamp::from_unix(
-        value.timestamp(),
-        i32::try_from(value.timestamp_subsec_nanos()).unwrap_or(0),
+        value.unix_timestamp(),
+        i32::try_from(value.nanosecond()).unwrap_or(0),
     )
 }
 
@@ -475,7 +478,13 @@ pub(crate) async fn record_action(
     what: What,
 ) {
     let actor = crate::audit::actor(pool, user, credential, org_id).await;
-    let event = crate::audit::Event::once(org_id, environment_id, actor, Utc::now(), what);
+    let event = crate::audit::Event::once(
+        org_id,
+        environment_id,
+        actor,
+        OffsetDateTime::now_utc(),
+        what,
+    );
     let written = async {
         let mut connection = pool.acquire().await?;
         crate::audit::record(&mut connection, &event).await
@@ -634,7 +643,7 @@ impl Drop for AccessGuard {
             return;
         };
         let pool = self.pool.clone();
-        let closed = Utc::now();
+        let closed = OffsetDateTime::now_utc();
         tokio::spawn(async move {
             if let Err(error) = crate::audit::close_session(&pool, &session, closed).await {
                 tracing::warn!(%error, "audit log: closing a session failed");
@@ -705,7 +714,7 @@ pub(crate) async fn open_access_for_org(
             org_id,
             environment_id,
             actor,
-            Utc::now(),
+            OffsetDateTime::now_utc(),
             What::Access(surface),
         );
         if let Some(address) = codewire_server_core::client_address::forwarded_client_ip(headers) {

@@ -298,12 +298,9 @@ pub(crate) fn pvc_matches_layout(
 pub(crate) fn should_sweep_claimed_blank_pvc(
     row: &BlankPvcSlotRow,
     backend_uid_set: &BTreeSet<String>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
 ) -> bool {
-    let updated_age = now
-        .signed_duration_since(row.updated_at)
-        .to_std()
-        .unwrap_or_default();
+    let updated_age = crate::time_util::non_negative_std_duration(now - row.updated_at);
     if updated_age < ORPHAN_GRACE {
         return false;
     }
@@ -377,7 +374,7 @@ pub async fn reconcile_blank_pvc_pool(
         .collect();
     let fit_node_set: BTreeSet<&str> = fit_nodes.iter().map(String::as_str).collect();
 
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let mut kept_per_size: BTreeMap<i32, usize> = BTreeMap::new();
     let mut ready_per_size: BTreeMap<i32, usize> = BTreeMap::new();
     let mut provisioning_per_size: BTreeMap<i32, usize> = BTreeMap::new();
@@ -389,10 +386,7 @@ pub async fn reconcile_blank_pvc_pool(
         recorded_uids.insert(row.pvc_uid.clone());
         let state = row.slot_state()?;
         let live = live_by_uid.get(&row.pvc_uid).copied();
-        let age = now
-            .signed_duration_since(row.created_at)
-            .to_std()
-            .unwrap_or_default();
+        let age = crate::time_util::non_negative_std_duration(now - row.created_at);
 
         match state {
             BlankPvcState::Provisioning => {
@@ -985,9 +979,9 @@ mod tests {
 
     #[test]
     fn should_sweep_claimed_blank_pvc_handles_soft_deleted_and_unrecorded_claims() {
-        use chrono::TimeDelta;
+        use time::Duration;
 
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let make_row =
             |pvc_uid: &str, env_id: Option<&str>, terminal: bool, age_secs: i64| BlankPvcSlotRow {
                 pvc_uid: pvc_uid.to_owned(),
@@ -999,8 +993,8 @@ mod tests {
                 state: BlankPvcState::Claimed.as_str().to_owned(),
                 claimed_environment_id: env_id.map(str::to_owned),
                 claimed_environment_terminal: terminal,
-                created_at: now - TimeDelta::seconds(age_secs + 10),
-                updated_at: now - TimeDelta::seconds(age_secs),
+                created_at: now - Duration::seconds(age_secs + 10),
+                updated_at: now - Duration::seconds(age_secs),
             };
 
         let mut backend_uids = BTreeSet::new();

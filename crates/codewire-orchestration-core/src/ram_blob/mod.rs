@@ -936,7 +936,7 @@ pub async fn register_ram_blob_upload(
     pool: &PgPool,
     key: &RamBlobObjectKey,
     wrapped_dek: &str,
-    expires_at: chrono::DateTime<chrono::Utc>,
+    expires_at: time::OffsetDateTime,
 ) -> Result<Uuid, RamBlobStoreError> {
     register_ram_blob_upload_with_purpose(
         pool,
@@ -954,7 +954,7 @@ pub async fn register_ram_blob_upload_with_purpose(
     key: &RamBlobObjectKey,
     purpose: RamBlobPurpose,
     wrapped_dek: &str,
-    expires_at: chrono::DateTime<chrono::Utc>,
+    expires_at: time::OffsetDateTime,
 ) -> Result<Uuid, RamBlobStoreError> {
     let op_gen = i64::try_from(key.operation_generation)
         .map_err(|_| RamBlobStoreError::InvalidKey("operation_generation exceeds i64"))?;
@@ -1165,7 +1165,7 @@ pub struct RamBlobUploadGrant {
     pub presigned_put_url: Url,
     pub dek_b64: Zeroizing<String>,
     pub wrapped_dek: String,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: time::OffsetDateTime,
     pub multipart: Option<RamBlobMultipartUploadGrant>,
 }
 
@@ -1191,7 +1191,7 @@ pub struct RamBlobDownloadGrant {
     pub presigned_get_url: Url,
     pub dek_b64: Zeroizing<String>,
     pub wrapped_dek: String,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: time::OffsetDateTime,
 }
 
 impl fmt::Debug for RamBlobDownloadGrant {
@@ -1310,8 +1310,8 @@ impl RamBlobRuntimeStore {
             }
             _ => None,
         };
-        let expires_at = chrono::Utc::now()
-            + chrono::Duration::from_std(ttl).map_err(|_| RamBlobStoreError::InvalidTtl(ttl))?;
+        let expires_at = time::OffsetDateTime::now_utc()
+            + time::Duration::try_from(ttl).map_err(|_| RamBlobStoreError::InvalidTtl(ttl))?;
         let blob_id =
             register_ram_blob_upload_with_purpose(pool, key, purpose, &wrapped_dek, expires_at)
                 .await?;
@@ -1368,8 +1368,8 @@ impl RamBlobRuntimeStore {
             .unwrap_dek(&wrapped_dek, &key.transit_context())
             .await?;
         let presigned_get_url = self.presigner.presign_get(key, ttl)?;
-        let expires_at = chrono::Utc::now()
-            + chrono::Duration::from_std(ttl).map_err(|_| RamBlobStoreError::InvalidTtl(ttl))?;
+        let expires_at = time::OffsetDateTime::now_utc()
+            + time::Duration::try_from(ttl).map_err(|_| RamBlobStoreError::InvalidTtl(ttl))?;
         let dek_b64 =
             Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(dek.as_ref()));
         Ok(Some(RamBlobDownloadGrant {

@@ -5,8 +5,8 @@
 
 use std::net::IpAddr;
 
-use chrono::{DateTime, DurationRound as _, TimeDelta, Utc};
 use sqlx::{Connection as _, PgConnection, PgPool};
+use time::OffsetDateTime;
 
 use super::event::{Actor, Columns, Kind, What};
 
@@ -19,7 +19,7 @@ pub enum AuditError {
     #[error("only an access event opens a session")]
     NotASession,
     #[error("the hour of {0} is out of range")]
-    Hour(DateTime<Utc>),
+    Hour(OffsetDateTime),
 }
 
 /// One thing that happened to a Sandbox, `count` times between `first` and
@@ -31,8 +31,8 @@ pub struct Event {
     pub actor: Actor,
     /// The address of the request that opened a session; access only.
     pub client_ip: Option<IpAddr>,
-    pub first: DateTime<Utc>,
-    pub last: DateTime<Utc>,
+    pub first: OffsetDateTime,
+    pub last: OffsetDateTime,
     pub count: u64,
     pub what: What,
 }
@@ -43,7 +43,7 @@ impl Event {
         org_id: impl Into<String>,
         environment_id: impl Into<String>,
         actor: Actor,
-        at: DateTime<Utc>,
+        at: OffsetDateTime,
         what: What,
     ) -> Self {
         Self {
@@ -193,11 +193,12 @@ async fn add_to_fold_and_notify(
     event: &Event,
     columns: &Columns,
 ) -> Result<(), AuditError> {
-    let hour = event
-        .first
-        .duration_trunc(TimeDelta::hours(1))
-        .map_err(|_| AuditError::Hour(event.first))?;
-    let pending_key = format!("{}|{}", columns.subject, hour.to_rfc3339());
+    let hour = crate::time_util::truncate_to_hour_utc(event.first);
+    let pending_key = format!(
+        "{}|{}",
+        columns.subject,
+        crate::time_util::format_rfc3339(hour)
+    );
     let notify_payload = format!("{}:{}", event.org_id, event.environment_id);
     if columns.kind == Kind::Refused {
         let mut tx = connection.begin().await?;
@@ -332,7 +333,7 @@ pub async fn open_session_with_key(
 pub async fn close_session(
     pool: &PgPool,
     session: &OpenSession,
-    at: DateTime<Utc>,
+    at: OffsetDateTime,
 ) -> Result<(), AuditError> {
     let _ = close_session_by_key(pool, &session.environment_id, &session.key, at).await?;
     Ok(())
@@ -345,7 +346,7 @@ pub async fn close_session_by_key(
     pool: &PgPool,
     environment_id: &str,
     key: &str,
-    at: DateTime<Utc>,
+    at: OffsetDateTime,
 ) -> Result<bool, AuditError> {
     let mut connection = pool.acquire().await?;
     let org_id: Option<String> = sqlx::query_scalar(

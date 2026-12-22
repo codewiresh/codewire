@@ -23,11 +23,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
+use time::OffsetDateTime;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::mpsc::{self, error::TrySendError};
 
@@ -170,7 +170,7 @@ fn valid_id(value: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LiveEvent {
     Resync,
-    Heartbeat(DateTime<Utc>),
+    Heartbeat(OffsetDateTime),
     Sandbox {
         org: Arc<str>,
         environment: Arc<str>,
@@ -549,7 +549,7 @@ pub(crate) fn start_live_watch(
             let event = tokio::select! {
                 () = tx.closed() => return,
                 () = &mut ends => return,
-                _ = beat.tick() => LiveEvent::Heartbeat(Utc::now()),
+                _ = beat.tick() => LiveEvent::Heartbeat(OffsetDateTime::now_utc()),
                 signal = signals.recv() => match signal {
                     Ok(signal) => {
                         if !audience.passes(&signal) {

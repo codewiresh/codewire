@@ -284,7 +284,7 @@ pub(super) async fn reconcile_managed_mesh_message(
                     *row = updated;
                 } else {
                     row.state = terminal.as_db_str().to_owned();
-                    row.settled_at = Some(chrono::Utc::now());
+                    row.settled_at = Some(time::OffsetDateTime::now_utc());
                 }
             }
             _ => {}

@@ -76,7 +76,7 @@ impl TerminalTicketReplayCache {
     /// Returns `false` when the nonce was already redeemed and its entry has
     /// not expired — the replay case.
     pub(crate) fn record(&self, nonce_digest: [u8; 32], expires_at: i64) -> bool {
-        let now = chrono::Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let mut seen = self.seen.lock().expect("replay cache poisoned");
         // Opportunistic sweep: entries are tiny and TTL-bounded (≤30s), so
         // sweeping on insert keeps the map proportional to live tickets.
@@ -927,7 +927,7 @@ fn issue_ticket(secret: &str, user_id: &str, session_id: &str) -> anyhow::Result
     let claims = TerminalTicketClaims {
         user_id: user_id.to_string(),
         session_id: session_id.to_string(),
-        exp: chrono::Utc::now().timestamp() + TERMINAL_TICKET_TTL_SECS,
+        exp: time::OffsetDateTime::now_utc().unix_timestamp() + TERMINAL_TICKET_TTL_SECS,
         nonce: hex_lower(&nonce),
     };
     let payload = serde_json::to_vec(&claims)?;
@@ -945,7 +945,7 @@ fn redeem_ticket(secret: &str, token: &str) -> Option<TerminalTicketClaims> {
         return None;
     }
     let claims: TerminalTicketClaims = serde_json::from_slice(&payload).ok()?;
-    if claims.user_id.is_empty() || chrono::Utc::now().timestamp() > claims.exp {
+    if claims.user_id.is_empty() || time::OffsetDateTime::now_utc().unix_timestamp() > claims.exp {
         return None;
     }
     Some(claims)
@@ -1159,7 +1159,7 @@ mod tests {
     #[test]
     fn ticket_replay_cache_is_single_use_per_nonce() {
         let cache = TerminalTicketReplayCache::default();
-        let now = chrono::Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let digest_of = |n: u8| {
             let mut digest = [0u8; 32];
             digest.copy_from_slice(&Sha256::digest([n]));
@@ -1191,7 +1191,7 @@ mod tests {
         let payload = serde_json::to_vec(&TerminalTicketClaims {
             user_id: "user".to_string(),
             session_id: "session".to_string(),
-            exp: chrono::Utc::now().timestamp() - 1,
+            exp: time::OffsetDateTime::now_utc().unix_timestamp() - 1,
             nonce: "expired".to_string(),
         })
         .unwrap();

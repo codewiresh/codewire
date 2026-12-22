@@ -2111,14 +2111,14 @@ fn stale_ready_drain_count(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+    use time::OffsetDateTime;
 
     use super::*;
 
     fn test_slot(
         runtime_profile: &str,
-        daemon_parked_at: Option<chrono::DateTime<Utc>>,
+        daemon_parked_at: Option<time::OffsetDateTime>,
     ) -> WarmPoolSlotRow {
         WarmPoolSlotRow {
             pod_uid: "11111111-1111-1111-1111-111111111111".to_owned(),
@@ -2166,7 +2166,7 @@ mod tests {
             now
         ));
         assert!(!ready_standard_slot_unparked_stuck(
-            &test_slot(RUNTIME_PROFILE_STANDARD, Some(Utc::now())),
+            &test_slot(RUNTIME_PROFILE_STANDARD, Some(OffsetDateTime::now_utc())),
             &old_pod,
             now
         ));
@@ -3071,7 +3071,7 @@ mod tests {
 
     #[test]
     fn seeded_oci_warm_pools_fall_back_to_ready_prior_storage_class_during_block_cutover() {
-        use chrono::Utc;
+        use time::OffsetDateTime;
 
         use crate::egress::own_mode::HostedEgress;
         use crate::sandbox::canonical_workspace_runtime_image;
@@ -3126,7 +3126,7 @@ mod tests {
             disk_gib: 120,
         };
         let seed_image = "docker.io/library/python:3.12-slim".to_owned();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let make_entry =
             |cache_key: &str, storage_class: &str, state: &str, snap: &str| OciCacheEntryRow {
                 cache_key: cache_key.to_owned(),

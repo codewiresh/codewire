@@ -15,9 +15,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::Utc;
 use codewire_protected_store::openbao_workload_identity::static_workload_identity;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use url::Url;
 
 use super::{RotateError, RotationOutcome, run};
@@ -208,7 +208,7 @@ impl DevServer {
     /// A Pod-bound-style token with both audiences, signed ES256 by the
     /// server's own transit key, as a TokenRequest would return.
     async fn service_account_jwt(&self) -> String {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let header = URL_SAFE_NO_PAD.encode(json!({"alg": "ES256", "typ": "JWT"}).to_string());
         let claims = URL_SAFE_NO_PAD.encode(
             json!({
@@ -306,7 +306,7 @@ async fn drifted_custody_on_a_real_openbao_fails_the_run_and_leaves_the_key_unch
     server.configure_login(&mounts).await;
     let cluster_id = server.cluster_id().await;
     let jwt = server.service_account_jwt().await;
-    let due = Utc::now() + chrono::Duration::days(31);
+    let due = OffsetDateTime::now_utc() + time::Duration::days(31);
 
     // The control: the same login and grant rotate a pinned key.
     server.fresh_key(CONTROL).await;

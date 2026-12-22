@@ -37,9 +37,9 @@ pub const REPLACEMENT_FUSE_WINDOW: std::time::Duration = std::time::Duration::fr
 /// Platform-driven restarts (`node_lost`, `configuration_changed`) do not arm
 /// the fuse.
 pub fn replacement_fuse_active(
-    restarted_at: Option<chrono::DateTime<chrono::Utc>>,
+    restarted_at: Option<time::OffsetDateTime>,
     restart_cause: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
 ) -> bool {
     let Some(restarted_at) = restarted_at else {
         return false;
@@ -47,7 +47,7 @@ pub fn replacement_fuse_active(
     if !matches!(restart_cause, Some("pod_failed" | "runtime_replaced")) {
         return false;
     }
-    let window = chrono::Duration::from_std(REPLACEMENT_FUSE_WINDOW).expect("10 minutes fits");
+    let window = time::Duration::try_from(REPLACEMENT_FUSE_WINDOW).expect("10 minutes fits");
     now - restarted_at < window
 }
 
@@ -208,9 +208,9 @@ pub fn transient_scheduling_error_expired(
     state: &str,
     desired_state: &str,
     error_code: Option<&str>,
-    stopped_at: Option<chrono::DateTime<chrono::Utc>>,
-    state_changed_at: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
+    stopped_at: Option<time::OffsetDateTime>,
+    state_changed_at: time::OffsetDateTime,
+    now: time::OffsetDateTime,
 ) -> bool {
     if state != "stopped" || desired_state != "stopped" {
         return false;
@@ -221,15 +221,15 @@ pub fn transient_scheduling_error_expired(
     let recorded_at = stopped_at
         .map(|stopped| stopped.max(state_changed_at))
         .unwrap_or(state_changed_at);
-    let Ok(ttl) = chrono::Duration::from_std(TRANSIENT_SCHEDULING_ERROR_TTL) else {
+    let Ok(ttl) = time::Duration::try_from(TRANSIENT_SCHEDULING_ERROR_TTL) else {
         return false;
     };
-    now.signed_duration_since(recorded_at) >= ttl
+    now - recorded_at >= ttl
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::Duration as ChronoDuration;
+    use time::Duration as ChronoDuration;
 
     use super::*;
     use crate::sandbox::client::SchedulingRefusalKind;
@@ -257,8 +257,8 @@ mod tests {
 
     #[test]
     fn transient_scheduling_error_expiry_applies_only_to_aged_stopped_sandboxes() {
-        let now = chrono::Utc::now();
-        let ttl = ChronoDuration::from_std(TRANSIENT_SCHEDULING_ERROR_TTL).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let ttl = ChronoDuration::try_from(TRANSIENT_SCHEDULING_ERROR_TTL).unwrap();
         let recent = now - ttl + ChronoDuration::seconds(30);
         let expired = now - ttl - ChronoDuration::seconds(1);
 
@@ -337,10 +337,10 @@ mod tests {
 
     #[test]
     fn replacement_fuse_arms_only_for_unrequested_replacements_within_window() {
-        let now = chrono::Utc::now();
-        let recent = now - chrono::Duration::seconds(60);
-        let just_before_expiry = now - chrono::Duration::seconds(599);
-        let at_expiry = now - chrono::Duration::seconds(600);
+        let now = time::OffsetDateTime::now_utc();
+        let recent = now - time::Duration::seconds(60);
+        let just_before_expiry = now - time::Duration::seconds(599);
+        let at_expiry = now - time::Duration::seconds(600);
 
         // No prior restart -> not armed.
         assert!(!replacement_fuse_active(None, Some("pod_failed"), now));

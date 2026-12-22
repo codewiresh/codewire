@@ -6,9 +6,9 @@
 //! as left out. Each case owns a disposable database.
 
 use anyhow::{Result, ensure};
-use chrono::{DateTime, DurationRound as _, TimeDelta, Utc};
 use codewire_egress_policy::lease::RefusalReason;
 use sqlx::PgPool;
+use time::{Duration, OffsetDateTime};
 
 use super::bound::SUBJECT_BOUND;
 use super::store::{self, Event};
@@ -34,11 +34,11 @@ fn refused(destination: &str) -> What {
 }
 
 /// Ten minutes into the hour before this one: a whole hour that has ended.
-fn last_hour() -> Result<DateTime<Utc>> {
-    Ok(Utc::now().duration_trunc(TimeDelta::hours(1))? - TimeDelta::minutes(50))
+fn last_hour() -> Result<OffsetDateTime> {
+    Ok(crate::time_util::truncate_to_hour_utc(OffsetDateTime::now_utc()) - Duration::minutes(50))
 }
 
-async fn refuse(pool: &PgPool, destination: &str, at: DateTime<Utc>, count: u64) -> Result<()> {
+async fn refuse(pool: &PgPool, destination: &str, at: OffsetDateTime, count: u64) -> Result<()> {
     let mut event = Event::once(ORG, ENV, Actor::Sandbox, at, refused(destination));
     event.count = count;
     let mut connection = pool.acquire().await?;
@@ -78,7 +78,7 @@ async fn overflow(pool: &PgPool, table: &str) -> Result<Vec<Overflow>> {
 }
 
 /// Folds the bound's full set of subjects in the hour of `at`.
-async fn fill(pool: &PgPool, at: DateTime<Utc>) -> Result<()> {
+async fn fill(pool: &PgPool, at: OffsetDateTime) -> Result<()> {
     for index in 0..SUBJECT_BOUND {
         refuse(pool, &format!("h{index}.example.com"), at, 1).await?;
     }
@@ -116,7 +116,7 @@ database_case!(
 
         // The 1,001st subject, then again: its events add, it counts once.
         refuse(pool, "past.example.com", at, 3).await?;
-        refuse(pool, "past.example.com", at + TimeDelta::minutes(1), 2).await?;
+        refuse(pool, "past.example.com", at + Duration::minutes(1), 2).await?;
         // A subject that already folds this hour keeps folding.
         refuse(pool, "h7.example.com", at, 4).await?;
         ensure!(folds(pool).await? == bound, "no row past the bound");
@@ -138,7 +138,7 @@ database_case!(
         ensure!(h7 == 5, "{h7}");
 
         // This hour starts fresh: the same subject folds as its own row.
-        refuse(pool, "past.example.com", Utc::now(), 1).await?;
+        refuse(pool, "past.example.com", OffsetDateTime::now_utc(), 1).await?;
         ensure!(folds(pool).await? == bound + 1);
         ensure!(overflow(pool, "sandbox_audit_pending").await?.len() == 1);
 

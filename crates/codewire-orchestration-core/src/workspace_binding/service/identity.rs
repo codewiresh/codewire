@@ -126,7 +126,7 @@ impl WorkspaceBindingState {
             .mint(
                 &bound.binding.environment_id,
                 audience.as_str(),
-                chrono::Utc::now(),
+                time::OffsetDateTime::now_utc(),
             )
             .await?;
         Ok(IssueIdentityTokenResponse {

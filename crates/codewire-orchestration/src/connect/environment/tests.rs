@@ -542,9 +542,9 @@ fn log_events_map_metadata_timestamp_and_typed_heartbeat() {
     assert_eq!(json["log"]["metadata"]["nested"]["ok"], true);
     assert_eq!(json["log"]["createdAt"], "2026-07-18T21:00:00Z");
 
-    let sent_at = DateTime::parse_from_rfc3339("2026-07-18T21:00:15.123456Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let sent_at =
+        codewire_orchestration_core::time_util::parse_rfc3339_utc("2026-07-18T21:00:15.123456Z")
+            .unwrap();
     let heartbeat = proto_log_event(LogStreamEvent::Heartbeat(sent_at)).unwrap();
     let json = serde_json::to_value(heartbeat).unwrap();
     assert_eq!(json["heartbeat"]["sentAt"], "2026-07-18T21:00:15.123456Z");
@@ -568,9 +568,9 @@ fn shutdown_deadline_round_trips_source_precision_through_environment_mapping() 
         ("2026-09-17T00:43:17Z", 0),
         ("2026-09-17T00:43:17.753549Z", 753_549_000),
     ] {
-        let source = chrono::DateTime::parse_from_rfc3339(value)
-            .unwrap()
-            .naive_utc();
+        let source = codewire_orchestration_core::time_util::to_primitive_utc(
+            codewire_orchestration_core::time_util::parse_rfc3339_utc(value).unwrap(),
+        );
         let mut environment = test_environment("running", true);
         environment.shutdown_at = crate::api::environments::shutdown_deadline_string(Some(source));
         let mapped = proto_environment(
@@ -580,7 +580,7 @@ fn shutdown_deadline_round_trips_source_precision_through_environment_mapping() 
         )
         .unwrap();
         let timestamp = mapped.shutdown_at.as_option().unwrap();
-        assert_eq!(timestamp.seconds, source.and_utc().timestamp());
+        assert_eq!(timestamp.seconds, source.assume_utc().unix_timestamp());
         assert_eq!(timestamp.nanos, expected_nanos);
         let json = serde_json::to_value(&mapped).unwrap();
         assert_eq!(json["shutdownAt"], value);
@@ -627,9 +627,9 @@ fn an_unplanned_restart_carries_when_and_why() {
     let restarted_at = wire.restarted_at.as_option().unwrap();
     assert_eq!(
         restarted_at.seconds,
-        chrono::DateTime::parse_from_rfc3339("2026-11-22T12:00:00Z")
+        codewire_orchestration_core::time_util::parse_rfc3339_utc("2026-11-22T12:00:00Z")
             .unwrap()
-            .timestamp()
+            .unix_timestamp()
     );
     assert_eq!(wire.restart_cause, "runtime_replaced");
 

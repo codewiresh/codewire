@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use buffa::MessageField;
 use buffa_types::Timestamp;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::{
     DeleteOrgOtelConfigRequest, DeleteOrgOtelConfigResponse, GetOrgOtelConfigRequest,
     GetOrgOtelConfigResponse, OrgOtelConfig, OrgOtelDeliveryState, OrgOtelDeliveryStatus,
@@ -14,6 +13,7 @@ use codewire_proto::codewire::v1::{
 };
 use codewire_server_core::connect::{auth_user, rpc_app_error};
 use connectrpc::{ConnectError, RequestContext, ServiceRequest, ServiceResult};
+use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use crate::api::ApiState;
@@ -148,15 +148,15 @@ impl OrgOtelService for OrgOtelConnectService {
     }
 }
 
-fn proto_timestamp(value: DateTime<Utc>) -> Timestamp {
+fn proto_timestamp(value: OffsetDateTime) -> Timestamp {
     Timestamp::from_unix(
-        value.timestamp(),
-        i32::try_from(value.timestamp_subsec_nanos()).unwrap_or(0),
+        value.unix_timestamp(),
+        i32::try_from(value.nanosecond()).unwrap_or(0),
     )
 }
 
 fn opt_timestamp(
-    value: Option<DateTime<Utc>>,
+    value: Option<OffsetDateTime>,
 ) -> MessageField<Timestamp, buffa::Inline<Timestamp>> {
     value.map(proto_timestamp).into()
 }

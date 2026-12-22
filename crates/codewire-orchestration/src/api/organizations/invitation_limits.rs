@@ -6,9 +6,9 @@
 //! back with it.
 
 use axum::http::StatusCode;
-use chrono::{DateTime, NaiveDateTime, Utc};
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgConnection;
+use time::{OffsetDateTime, PrimitiveDateTime};
 
 use super::super::environments::coded_owned;
 use super::address_proof;
@@ -49,7 +49,8 @@ pub(super) async fn check(conn: &mut PgConnection, user_id: &str, org_id: &str) 
     // organization's count, then the inviter's, so two invitations cannot
     // deadlock. Holding the organization's count until commit makes the
     // pending count below see every invitation committed before this one.
-    let now = Utc::now().timestamp_millis();
+    let now =
+        codewire_orchestration_core::time_util::unix_timestamp_millis(OffsetDateTime::now_utc());
     take_one(
         conn,
         &format!("org_invite_org:{org_id}"),
@@ -77,7 +78,7 @@ pub(super) async fn check(conn: &mut PgConnection, user_id: &str, org_id: &str) 
         ))
     })?;
 
-    let (pending, next_expiry): (i64, Option<NaiveDateTime>) = sqlx::query_as(
+    let (pending, next_expiry): (i64, Option<PrimitiveDateTime>) = sqlx::query_as(
         r#"SELECT COUNT(*), MIN(expires_at) FROM org_invitations
            WHERE org_id = $1 AND status = 'pending' AND expires_at > NOW()"#,
     )
@@ -87,7 +88,7 @@ pub(super) async fn check(conn: &mut PgConnection, user_id: &str, org_id: &str) 
     .map_err(failed)?;
     if pending >= PENDING_PER_ORGANIZATION {
         let next = next_expiry.map_or_else(String::new, |at| {
-            format!(" (the next expires {})", reset_time(at.and_utc()))
+            format!(" (the next expires {})", reset_time(at.assume_utc()))
         });
         return Err(refused(format!(
             "invitation limit reached: an organization can hold at most \
@@ -129,13 +130,15 @@ async fn take_one(
     if count <= max {
         return Ok(Ok(()));
     }
-    let reset = DateTime::<Utc>::from_timestamp_millis(window_start + WINDOW_MILLIS)
-        .unwrap_or_else(Utc::now);
+    let reset = codewire_orchestration_core::time_util::from_unix_timestamp_millis(
+        window_start + WINDOW_MILLIS,
+    )
+    .unwrap_or_else(OffsetDateTime::now_utc);
     Ok(Err(reset_time(reset)))
 }
 
-fn reset_time(at: DateTime<Utc>) -> String {
-    at.format("%b %-d %H:%M UTC").to_string()
+fn reset_time(at: OffsetDateTime) -> String {
+    codewire_orchestration_core::time_util::format_short_month_day_hm_utc(at)
 }
 
 fn refused(detail: String) -> AppError {
@@ -155,7 +158,9 @@ mod tests {
 
     #[test]
     fn reset_times_name_the_day_and_minute_in_utc() {
-        let at = DateTime::<Utc>::from_timestamp(1_794_578_700, 0).unwrap();
+        let at =
+            codewire_orchestration_core::time_util::from_unix_timestamp_parts(1_794_578_700, 0)
+                .unwrap();
         assert_eq!(reset_time(at), "Nov 13 14:05 UTC");
     }
 

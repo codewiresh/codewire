@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use codewire_tls::test_support::SyntheticPki;
 use codewire_tls::{ConnectOriginTransport, PeerTlsListener, TlsPeer};
+use time::OffsetDateTime;
 
 use super::client::{CellControlClient, ConnectCellControlClient, DEFAULT_CELL_CONTROL_TIMEOUT};
 use super::identity::CellIdentityAuthorizer;
@@ -324,7 +324,7 @@ fn checkpoint_metadata_report_debug_redacts_live_record_json() {
         size_bytes: Some(4096),
         failure_code: None,
         live_checkpoint_record_json: Some(r#"{"canary":"secret-checkpoint-payload"}"#.to_owned()),
-        observed_at: Utc::now(),
+        observed_at: OffsetDateTime::now_utc(),
     };
     let rendered = format!("{report:?}");
     assert!(rendered.contains("[REDACTED]"));
@@ -365,7 +365,7 @@ async fn mtls_cell_control_enforces_caller_cell_id_across_all_rpcs() {
             state: CellEnvironmentState::Running,
             error_reason: None,
             recoverable: true,
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
         })
         .await
         .expect("us-1 report_environment_state");
@@ -381,7 +381,7 @@ async fn mtls_cell_control_enforces_caller_cell_id_across_all_rpcs() {
             state: CellEnvironmentState::Stopped,
             error_reason: None,
             recoverable: true,
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
         })
         .await
         .expect("stale report fenced cleanly");
@@ -397,7 +397,7 @@ async fn mtls_cell_control_enforces_caller_cell_id_across_all_rpcs() {
             state: CellEnvironmentState::Destroyed,
             error_reason: None,
             recoverable: false,
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
         })
         .await;
     assert!(matches!(cross_env, Err(CellControlError::PermissionDenied)));
@@ -434,7 +434,7 @@ async fn mtls_cell_control_enforces_caller_cell_id_across_all_rpcs() {
             state: CellArtifactState::Ready,
             size_bytes: Some(1_048_576),
             failure_code: None,
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
         })
         .await
         .expect("us-1 snapshot metadata");
@@ -449,7 +449,7 @@ async fn mtls_cell_control_enforces_caller_cell_id_across_all_rpcs() {
             state: CellArtifactState::Ready,
             size_bytes: Some(100),
             failure_code: None,
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
         })
         .await;
     assert!(matches!(
@@ -465,7 +465,7 @@ async fn mtls_cell_control_enforces_caller_cell_id_across_all_rpcs() {
             size_bytes: Some(2_097_152),
             failure_code: None,
             live_checkpoint_record_json: Some(r#"{"version":1,"vcpu":2}"#.to_owned()),
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
         })
         .await
         .expect("us-1 checkpoint metadata");
@@ -484,7 +484,7 @@ async fn mtls_cell_control_enforces_caller_cell_id_across_all_rpcs() {
             size_bytes: None,
             failure_code: Some("disk_full".to_owned()),
             live_checkpoint_record_json: None,
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
         })
         .await;
     assert!(matches!(cross_cp, Err(CellControlError::PermissionDenied)));
@@ -494,7 +494,7 @@ async fn mtls_cell_control_enforces_caller_cell_id_across_all_rpcs() {
         .report_usage_ledger(&[UsageLedgerSample {
             environment_id: "env-us-1".to_owned(),
             running_seconds_delta: 60,
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
             idempotency_key: "us-1:env-us-1:1".to_owned(),
         }])
         .await
@@ -513,7 +513,7 @@ async fn mtls_cell_control_enforces_caller_cell_id_across_all_rpcs() {
         .report_usage_ledger(&[UsageLedgerSample {
             environment_id: "env-us-1".to_owned(),
             running_seconds_delta: 60,
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
             idempotency_key: "us-1:env-us-1:1".to_owned(),
         }])
         .await
@@ -531,7 +531,7 @@ async fn mtls_cell_control_enforces_caller_cell_id_across_all_rpcs() {
         .report_usage_ledger(&[UsageLedgerSample {
             environment_id: "env-eu-1".to_owned(),
             running_seconds_delta: 60,
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
             idempotency_key: "us-1:env-eu-1:1".to_owned(),
         }])
         .await;
@@ -693,7 +693,7 @@ async fn validation_and_terminal_existence_verdicts_are_enforced() {
                 state: CellArtifactState::Failed,
                 size_bytes: None,
                 failure_code: None,
-                observed_at: Utc::now(),
+                observed_at: OffsetDateTime::now_utc(),
             })
             .await,
         Err(CellControlError::InvalidArgument(_))
@@ -708,7 +708,7 @@ async fn validation_and_terminal_existence_verdicts_are_enforced() {
                 size_bytes: Some(128),
                 failure_code: None,
                 live_checkpoint_record_json: Some("[1, 2, 3]".to_owned()),
-                observed_at: Utc::now(),
+                observed_at: OffsetDateTime::now_utc(),
             })
             .await,
         Err(CellControlError::InvalidArgument(_))
@@ -720,7 +720,7 @@ async fn validation_and_terminal_existence_verdicts_are_enforced() {
             .report_usage_ledger(&[UsageLedgerSample {
                 environment_id: "env-destroyed".to_owned(),
                 running_seconds_delta: -5,
-                observed_at: Utc::now(),
+                observed_at: OffsetDateTime::now_utc(),
                 idempotency_key: "neg-1".to_owned(),
             }])
             .await,
@@ -730,7 +730,7 @@ async fn validation_and_terminal_existence_verdicts_are_enforced() {
         .map(|i| UsageLedgerSample {
             environment_id: "env-destroyed".to_owned(),
             running_seconds_delta: 1,
-            observed_at: Utc::now(),
+            observed_at: OffsetDateTime::now_utc(),
             idempotency_key: format!("k-{i}"),
         })
         .collect();

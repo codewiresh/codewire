@@ -92,9 +92,9 @@ fn proto_active_window(item: AdminActiveRateLimitWindow) -> ActiveRateLimitWindo
     }
 }
 
-fn proto_timestamp(value: chrono::DateTime<chrono::Utc>) -> Timestamp {
+fn proto_timestamp(value: time::OffsetDateTime) -> Timestamp {
     Timestamp::from_unix(
-        value.timestamp(),
-        i32::try_from(value.timestamp_subsec_nanos()).unwrap_or(0),
+        value.unix_timestamp(),
+        i32::try_from(value.nanosecond()).unwrap_or(0),
     )
 }

@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDateTime, Utc};
 use codewire_daemon_bridge::desktop::DesktopCall;
 use codewire_daemon_proto::DAEMON_CAPABILITY_DESKTOP_VNC;
 use codewire_daemon_proto::daemon::v1 as daemon;
@@ -22,6 +21,7 @@ use codewire_server_core::{AppError, AppResult};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use prometheus::{IntCounterVec, Opts, register_int_counter_vec};
 use sqlx::PgPool;
+use time::{OffsetDateTime, PrimitiveDateTime};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::api::ApiState;
@@ -164,9 +164,9 @@ struct BrowserSessionRow {
     headless: bool,
     viewport_width: i32,
     viewport_height: i32,
-    created_at: Option<NaiveDateTime>,
-    shutdown_at: Option<NaiveDateTime>,
-    ended_at: Option<DateTime<Utc>>,
+    created_at: Option<PrimitiveDateTime>,
+    shutdown_at: Option<PrimitiveDateTime>,
+    ended_at: Option<OffsetDateTime>,
     end_reason: Option<String>,
     labels: sqlx::types::Json<Labels>,
 }
@@ -340,7 +340,7 @@ impl proto::BrowserSessionService for BrowserSessionConnectService {
             }
 
             if existing.ended_at.is_none() {
-                existing.ended_at = Some(Utc::now());
+                existing.ended_at = Some(OffsetDateTime::now_utc());
             }
             if existing.end_reason.is_none() {
                 existing.end_reason = Some("destroyed".into());
@@ -764,11 +764,11 @@ fn proto_browser_session(row: BrowserSessionRow) -> proto::BrowserSession {
         viewport_height: row.viewport_height,
         created_at: row
             .created_at
-            .map(|ts| datetime_to_timestamp(ts.and_utc()))
+            .map(|ts| datetime_to_timestamp(ts.assume_utc()))
             .into(),
         expires_at: row
             .shutdown_at
-            .map(|ts| datetime_to_timestamp(ts.and_utc()))
+            .map(|ts| datetime_to_timestamp(ts.assume_utc()))
             .into(),
         ended_at: row.ended_at.map(datetime_to_timestamp).into(),
         labels: row.labels.0.into_iter().collect(),

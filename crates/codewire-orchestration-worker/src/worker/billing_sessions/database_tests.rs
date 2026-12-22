@@ -3,8 +3,9 @@
 //! database are used.
 
 use anyhow::{Result, ensure};
-use chrono::{DateTime, Duration, SubsecRound, Utc};
+use codewire_orchestration_core::time_util::truncate_to_micros;
 use sqlx::PgPool;
+use time::{Duration, OffsetDateTime};
 
 use super::*;
 use crate::runtime::fake::FakeRuntimeDriver;
@@ -91,7 +92,7 @@ fn resources() -> Resources {
 }
 
 /// The recorder's fenced write of a Pod-scope binding of `SANDBOX`.
-pub(super) async fn bind(pool: &PgPool) -> Result<DateTime<Utc>> {
+pub(super) async fn bind(pool: &PgPool) -> Result<OffsetDateTime> {
     let authority = ActivityAuthority::capture(pool, ENV, GENERATION).await?;
     let mut guard = authority.begin_external_mutation(&["creating"]).await?;
     write_binding(
@@ -144,7 +145,7 @@ async fn release(pool: &PgPool) -> Result<()> {
 }
 
 /// (started_at, last_observed_at, ended_at) of each session, oldest first.
-type SessionTimes = (DateTime<Utc>, DateTime<Utc>, Option<DateTime<Utc>>);
+type SessionTimes = (OffsetDateTime, OffsetDateTime, Option<OffsetDateTime>);
 
 async fn sessions(pool: &PgPool) -> Result<Vec<SessionTimes>> {
     Ok(sqlx::query_as(
@@ -163,7 +164,7 @@ async fn db_billing_opens_at_bind_and_never_before() -> Result<()> {
     let result = async {
         seed(&db).await?;
         // A Ready, adopted but unbound Sandbox is not billed.
-        let observed = Utc::now();
+        let observed = OffsetDateTime::now_utc();
         let write = open_or_heartbeat(&db.pool, &identity(SANDBOX), &resources(), observed).await?;
         ensure!(write == SessionWrite::AwaitingBind, "{write:?}");
         ensure!(sessions(&db.pool).await?.is_empty());
@@ -211,14 +212,24 @@ async fn db_billing_needs_a_live_binding_of_this_exact_sandbox() -> Result<()> {
         bind(&db.pool).await?;
         // Another Sandbox of the same environment (a stale member, a racing
         // cold create) is never billed through this binding.
-        let write =
-            open_or_heartbeat(&db.pool, &identity(OTHER_SANDBOX), &resources(), Utc::now()).await?;
+        let write = open_or_heartbeat(
+            &db.pool,
+            &identity(OTHER_SANDBOX),
+            &resources(),
+            OffsetDateTime::now_utc(),
+        )
+        .await?;
         ensure!(write == SessionWrite::AwaitingBind, "{write:?}");
 
         // A released binding opens nothing.
         release(&db.pool).await?;
-        let write =
-            open_or_heartbeat(&db.pool, &identity(SANDBOX), &resources(), Utc::now()).await?;
+        let write = open_or_heartbeat(
+            &db.pool,
+            &identity(SANDBOX),
+            &resources(),
+            OffsetDateTime::now_utc(),
+        )
+        .await?;
         ensure!(write == SessionWrite::AwaitingBind, "{write:?}");
         ensure!(sessions(&db.pool).await?.is_empty());
         Ok(())
@@ -272,7 +283,7 @@ async fn db_an_open_session_keeps_its_heartbeat_across_a_rebind() -> Result<()> 
         // A session opened before this release (no binding yet) is not
         // dropped: it keeps its heartbeat, so a Pod replaced while running
         // is billed without a gap.
-        let started = (Utc::now() - Duration::minutes(10)).trunc_subsecs(6);
+        let started = truncate_to_micros(OffsetDateTime::now_utc() - Duration::minutes(10));
         sqlx::query(
             "INSERT INTO sandbox_running_sessions \
              (environment_id, organization_id, runtime_type, runtime_uid, runtime_name, \
@@ -288,7 +299,7 @@ async fn db_an_open_session_keeps_its_heartbeat_across_a_rebind() -> Result<()> 
         .bind(started)
         .execute(&db.pool)
         .await?;
-        let now = Utc::now().trunc_subsecs(6);
+        let now = truncate_to_micros(OffsetDateTime::now_utc());
         ensure!(
             open_or_heartbeat(&db.pool, &identity(SANDBOX), &resources(), now).await?
                 == SessionWrite::Heartbeat
@@ -333,9 +344,9 @@ fn runtime_listing(members: Vec<RuntimeMember>) -> FakeRuntimeDriver {
 
 /// The session's times, billed resources and organization.
 type SessionRow = (
-    DateTime<Utc>,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
+    OffsetDateTime,
+    OffsetDateTime,
+    Option<OffsetDateTime>,
     i32,
     i32,
     i32,
@@ -471,7 +482,7 @@ async fn db_a_terminated_member_closes_with_its_reason() -> Result<()> {
 
         // A terminated member that records no stop closes when it is seen.
         *runtime.members.lock().unwrap() = vec![member(Phase::Terminated, "PodFailed")];
-        let before_close = Utc::now().trunc_subsecs(6);
+        let before_close = truncate_to_micros(OffsetDateTime::now_utc());
         run_cycle(&db.pool, &runtime, NAMESPACE).await;
 
         ensure!(sessions(&db.pool).await?[0].2 >= Some(before_close));
@@ -486,9 +497,9 @@ async fn db_a_terminated_member_closes_with_its_reason() -> Result<()> {
 /// lists the member stopped at `stopped_at` and returns the session's end.
 async fn end_after_stop(
     db: &TestDatabase,
-    last_observed_at: DateTime<Utc>,
-    stopped_at: DateTime<Utc>,
-) -> Result<Option<DateTime<Utc>>> {
+    last_observed_at: OffsetDateTime,
+    stopped_at: OffsetDateTime,
+) -> Result<Option<OffsetDateTime>> {
     let runtime = runtime_listing(vec![member(Phase::Running, "")]);
     run_cycle(&db.pool, &runtime, NAMESPACE).await;
     sqlx::query(
@@ -516,7 +527,7 @@ async fn db_a_stopped_member_is_billed_until_it_stopped() -> Result<()> {
     let result = async {
         seed(&db).await?;
         bind(&db.pool).await?;
-        let observed = Utc::now().trunc_subsecs(6) - Duration::seconds(60);
+        let observed = truncate_to_micros(OffsetDateTime::now_utc()) - Duration::seconds(60);
         let stopped = observed + Duration::seconds(1);
         let ended = end_after_stop(&db, observed, stopped).await?;
         ensure!(ended == Some(stopped), "ended at {ended:?}, not {stopped}");
@@ -535,7 +546,7 @@ async fn db_a_stop_never_ends_a_session_before_its_last_observation() -> Result<
         bind(&db.pool).await?;
         // The runtime's clock, or its one-second timestamps, can put the stop
         // before the last observation that saw it running.
-        let observed = Utc::now().trunc_subsecs(6) - Duration::seconds(60);
+        let observed = truncate_to_micros(OffsetDateTime::now_utc()) - Duration::seconds(60);
         let ended = end_after_stop(&db, observed, observed - Duration::seconds(5)).await?;
         ensure!(
             ended == Some(observed),
@@ -554,10 +565,10 @@ async fn db_a_stop_in_the_future_ends_a_session_now() -> Result<()> {
     let result = async {
         seed(&db).await?;
         bind(&db.pool).await?;
-        let observed = Utc::now().trunc_subsecs(6) - Duration::seconds(60);
-        let before_close = Utc::now().trunc_subsecs(6);
+        let observed = truncate_to_micros(OffsetDateTime::now_utc()) - Duration::seconds(60);
+        let before_close = truncate_to_micros(OffsetDateTime::now_utc());
         let ended = end_after_stop(&db, observed, before_close + Duration::hours(1)).await?;
-        let after_close = Utc::now();
+        let after_close = OffsetDateTime::now_utc();
         ensure!(
             ended.is_some_and(|ended| ended >= before_close && ended <= after_close),
             "ended at {ended:?}"
@@ -885,7 +896,7 @@ async fn db_destroying_environment_closes_open_session_and_never_bills_running_p
 
         let rows = sessions(&db.pool).await?;
         ensure!(rows.len() == 1, "{rows:?}");
-        ensure!(rows[0].2 == Some(t1.trunc_subsecs(6)), "{rows:?}");
+        ensure!(rows[0].2 == Some(truncate_to_micros(t1)), "{rows:?}");
         let end_reason: Option<String> = sqlx::query_scalar(
             "SELECT end_reason FROM sandbox_running_sessions WHERE environment_id = $1",
         )
@@ -909,7 +920,7 @@ async fn db_destroying_environment_closes_open_session_and_never_bills_running_p
         );
         let after = sessions(&db.pool).await?;
         ensure!(after.len() == 1, "{after:?}");
-        ensure!(after[0].2 == Some(t1.trunc_subsecs(6)), "{after:?}");
+        ensure!(after[0].2 == Some(truncate_to_micros(t1)), "{after:?}");
 
         // If an open session somehow lingers on a `destroying` row (e.g.
         // predating this fix), `reconcile` closes it at `last_observed_at`
@@ -925,7 +936,7 @@ async fn db_destroying_environment_closes_open_session_and_never_bills_running_p
         reconcile(&db.pool, &FakeRuntimeDriver::default(), &running).await;
         let closed = sessions(&db.pool).await?;
         ensure!(closed.len() == 1, "{closed:?}");
-        ensure!(closed[0].2 == Some(t1.trunc_subsecs(6)), "{closed:?}");
+        ensure!(closed[0].2 == Some(truncate_to_micros(t1)), "{closed:?}");
         let closed_reason: Option<String> = sqlx::query_scalar(
             "SELECT end_reason FROM sandbox_running_sessions WHERE environment_id = $1",
         )
@@ -952,7 +963,7 @@ async fn db_destroying_hibernated_or_failed_create_never_bills() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
         seed_profile(&db, "standard").await?;
-        let t0 = Utc::now().trunc_subsecs(6) - Duration::minutes(30);
+        let t0 = truncate_to_micros(OffsetDateTime::now_utc()) - Duration::minutes(30);
         let t1 = t0 + Duration::minutes(5);
         let t2 = t1 + Duration::minutes(10);
         let t3 = t2 + Duration::minutes(10);
@@ -1039,7 +1050,7 @@ async fn db_destroying_hibernated_or_failed_create_never_bills() -> Result<()> {
         let after_fail = sessions(&db.pool).await?;
         ensure!(after_fail.len() == 1, "{after_fail:?}");
         ensure!(
-            after_fail[0].2 == Some(obs.trunc_subsecs(6)),
+            after_fail[0].2 == Some(truncate_to_micros(obs)),
             "{after_fail:?}"
         );
         Ok(())

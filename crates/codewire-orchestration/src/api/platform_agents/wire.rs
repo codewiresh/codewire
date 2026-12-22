@@ -392,7 +392,11 @@ mod tests {
                     .unwrap()
                     .encode()
                     .to_owned(),
-            binding_bound_at: chrono::DateTime::from_timestamp(1_760_000_000, 0).unwrap(),
+            binding_bound_at: codewire_orchestration_core::time_util::from_unix_timestamp_parts(
+                1_760_000_000,
+                0,
+            )
+            .unwrap(),
         };
         // A launch names whatever version its Sandbox's client reports, so
         // the same request is valid for Codex and Claude and only the kind

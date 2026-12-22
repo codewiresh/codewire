@@ -304,7 +304,7 @@ pub async fn report_cell_environment_state_with(
                 operation_generation,
                 error_reason,
                 recoverable,
-                observed_at: chrono::Utc::now(),
+                observed_at: time::OffsetDateTime::now_utc(),
             },
         )
         .await?;

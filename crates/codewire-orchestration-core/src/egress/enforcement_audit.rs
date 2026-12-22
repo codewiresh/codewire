@@ -82,7 +82,7 @@ pub(super) async fn record_change(
             org_id,
             environment_id,
             Actor::Platform,
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
             what,
         );
         audit::record(&mut savepoint, &event).await?;

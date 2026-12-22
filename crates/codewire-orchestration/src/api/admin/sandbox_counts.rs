@@ -49,7 +49,7 @@ impl SandboxCounts {
 pub struct OrganizationSandboxCounts {
     pub organization_id: String,
     pub counts: SandboxCounts,
-    pub last_created_at: Option<chrono::NaiveDateTime>,
+    pub last_created_at: Option<time::PrimitiveDateTime>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

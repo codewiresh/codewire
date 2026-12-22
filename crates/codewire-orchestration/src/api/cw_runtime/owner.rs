@@ -12,7 +12,6 @@
 use std::future::Future;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use codewire_server_core::AppResult;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org_deletion::{
@@ -22,6 +21,7 @@ use codewire_server_core::org_deletion::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::CapturedPlatformCwRuntime;
@@ -63,9 +63,12 @@ pub struct RuntimeRequest {
     pub effect: Option<RuntimeEffect>,
     pub acknowledgements: Vec<CheckpointAcknowledgement>,
     pub error_code: Option<String>,
-    pub admitted_at: DateTime<Utc>,
-    pub issued_at: Option<DateTime<Utc>>,
-    pub terminal_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub admitted_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub issued_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub terminal_at: Option<OffsetDateTime>,
 }
 
 pub enum Admission {
@@ -142,9 +145,9 @@ struct SavedRequest {
     effect: Option<String>,
     acknowledgements: serde_json::Value,
     error_code: Option<String>,
-    admitted_at: DateTime<Utc>,
-    issued_at: Option<DateTime<Utc>>,
-    terminal_at: Option<DateTime<Utc>>,
+    admitted_at: OffsetDateTime,
+    issued_at: Option<OffsetDateTime>,
+    terminal_at: Option<OffsetDateTime>,
 }
 
 impl SavedRequest {

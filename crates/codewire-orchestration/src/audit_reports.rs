@@ -21,7 +21,6 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, TimeDelta, Utc};
 use codewire_access::{CredentialId, ProviderId};
 use codewire_egress_policy::record::Destination;
 use codewire_proto::codewire::internal::v1::__buffa::oneof::report_coordinator_access_opened_request;
@@ -34,6 +33,7 @@ use codewire_proto::codewire::internal::v1::{
 use codewire_server_core::pod_identity::PodIdentityError;
 use connectrpc::{ConnectError, RequestContext, ServiceRequest, ServiceResult};
 use sqlx::{PgConnection, PgPool};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::audit::{self, Actor, Credentials, Event, Role, Surface, What};
@@ -46,8 +46,8 @@ pub const MAX_USES_PER_REPORT: usize = codewire_daemon_proto::CREDENTIAL_USES_PE
 /// How far a use or access timestamp may be from now. Services report
 /// immediately or every few seconds and drop what they can't send, so an
 /// older or later timestamp is a wrong clock, not a late report.
-const MAX_AGE: TimeDelta = TimeDelta::hours(2);
-const MAX_AHEAD: TimeDelta = TimeDelta::minutes(10);
+const MAX_AGE: Duration = Duration::hours(2);
+const MAX_AHEAD: Duration = Duration::minutes(10);
 
 pub struct AuditReportState {
     pub attestation: Arc<dyn RuntimeAttestation>,
@@ -104,8 +104,8 @@ pub(crate) struct ReportedUse {
     pub(crate) provider: ProviderId,
     /// A checked host; `None` when withheld.
     pub(crate) host: Option<String>,
-    pub(crate) first: DateTime<Utc>,
-    pub(crate) last: DateTime<Utc>,
+    pub(crate) first: OffsetDateTime,
+    pub(crate) last: OffsetDateTime,
     pub(crate) count: u64,
 }
 
@@ -178,7 +178,8 @@ impl SandboxAuditService for AuditReportService {
         self.state.credential_service(&ctx).await?;
         let request = request.to_owned_message();
         let pod_uid = canonical_pod_uid(&request.pod_uid).ok_or_else(invalid_report)?;
-        let uses = parse_uses(&request.uses, Utc::now()).ok_or_else(invalid_report)?;
+        let uses =
+            parse_uses(&request.uses, OffsetDateTime::now_utc()).ok_or_else(invalid_report)?;
         let mut tx = self.state.pool.begin().await.map_err(store_unavailable)?;
         let filed = file_uses(&mut tx, &pod_uid, &uses)
             .await
@@ -214,7 +215,7 @@ impl SandboxAuditService for AuditReportService {
     ) -> ServiceResult<ReportCoordinatorAccessOpenedResponse> {
         self.state.coordinator(&ctx).await?;
         let request = request.to_owned_message();
-        let opened = parse_coordinator_access_opened(&request, Utc::now())
+        let opened = parse_coordinator_access_opened(&request, OffsetDateTime::now_utc())
             .ok_or_else(invalid_access_report)?;
         let filed =
             file_coordinator_access_opened(&self.state.pool, self.state.lease_owner.key(), &opened)
@@ -237,7 +238,7 @@ impl SandboxAuditService for AuditReportService {
     ) -> ServiceResult<ReportCoordinatorAccessClosedResponse> {
         self.state.coordinator(&ctx).await?;
         let request = request.to_owned_message();
-        let closed = parse_coordinator_access_closed(&request, Utc::now())
+        let closed = parse_coordinator_access_closed(&request, OffsetDateTime::now_utc())
             .ok_or_else(invalid_access_report)?;
         file_coordinator_access_closed(&self.state.pool, &closed)
             .await
@@ -264,19 +265,23 @@ fn canonical_pod_uid(value: &str) -> Option<String> {
 
 /// Every use, or `None` when one is not well formed: an unknown shape, a
 /// count of zero, times out of order, in two hours, or far from `now`.
-pub(crate) fn parse_uses(uses: &[CredentialUse], now: DateTime<Utc>) -> Option<Vec<ReportedUse>> {
+pub(crate) fn parse_uses(uses: &[CredentialUse], now: OffsetDateTime) -> Option<Vec<ReportedUse>> {
     if uses.is_empty() || uses.len() > MAX_USES_PER_REPORT {
         return None;
     }
     uses.iter().map(|used| parse_use(used, now)).collect()
 }
 
-fn parse_use(used: &CredentialUse, now: DateTime<Utc>) -> Option<ReportedUse> {
+fn parse_use(used: &CredentialUse, now: OffsetDateTime) -> Option<ReportedUse> {
     let credential = CredentialId::parse(used.credential_id.clone()).ok()?;
     let provider = ProviderId::parse(used.provider.clone()).ok()?;
-    let time = |unix_ms: u64| DateTime::from_timestamp_millis(i64::try_from(unix_ms).ok()?);
+    let time = |unix_ms: u64| {
+        codewire_orchestration_core::time_util::from_unix_timestamp_millis(
+            i64::try_from(unix_ms).ok()?,
+        )
+    };
     let (first, last) = (time(used.first_unix_ms)?, time(used.last_unix_ms)?);
-    let hour = |at: DateTime<Utc>| at.timestamp().div_euclid(3600);
+    let hour = |at: OffsetDateTime| at.unix_timestamp().div_euclid(3600);
     if used.count == 0
         || first > last
         || hour(first) != hour(last)
@@ -423,7 +428,7 @@ pub(crate) struct ReportedAccessOpened {
     pub(crate) surface: Surface,
     pub(crate) actor: ReportedAccessActor,
     pub(crate) client_ip: Option<IpAddr>,
-    pub(crate) opened_at: DateTime<Utc>,
+    pub(crate) opened_at: OffsetDateTime,
     pub(crate) session_key: Option<String>,
 }
 
@@ -432,7 +437,7 @@ pub(crate) struct ReportedAccessOpened {
 pub(crate) struct ReportedAccessClosed {
     pub(crate) environment_id: String,
     pub(crate) session_key: String,
-    pub(crate) closed_at: DateTime<Utc>,
+    pub(crate) closed_at: OffsetDateTime,
 }
 
 /// What filing a coordinator access report did.
@@ -453,14 +458,16 @@ fn valid_actor_id(value: &str) -> Option<String> {
     Some(value.to_owned())
 }
 
-fn parse_recent_unix_ms(unix_ms: u64, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let time = DateTime::from_timestamp_millis(i64::try_from(unix_ms).ok()?)?;
+fn parse_recent_unix_ms(unix_ms: u64, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let time = codewire_orchestration_core::time_util::from_unix_timestamp_millis(
+        i64::try_from(unix_ms).ok()?,
+    )?;
     (time >= now - MAX_AGE && time <= now + MAX_AHEAD).then_some(time)
 }
 
 pub(crate) fn parse_coordinator_access_opened(
     request: &ReportCoordinatorAccessOpenedRequest,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Option<ReportedAccessOpened> {
     let environment_id = canonical_pod_uid(&request.environment_id)?;
     let surface = match request.surface.as_known()? {
@@ -510,7 +517,7 @@ pub(crate) fn parse_coordinator_access_opened(
 
 pub(crate) fn parse_coordinator_access_closed(
     request: &ReportCoordinatorAccessClosedRequest,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Option<ReportedAccessClosed> {
     Some(ReportedAccessClosed {
         environment_id: canonical_pod_uid(&request.environment_id)?,

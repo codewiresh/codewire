@@ -2,11 +2,11 @@
 //! organization-gated automations (#6750).
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use codewire_egress_policy::reference::{PolicyReference, PolicyStore};
 use codewire_project::{ProjectSpec, StoragePlacement};
 use codewire_server_core::{AppError, AppResult};
 use sqlx::{PgConnection, Row};
+use time::OffsetDateTime;
 
 use super::{AutomationActionKind, AutomationCadence};
 use crate::api::create::{ensure_no_secret_delivery, preset_is_visible_to_org};
@@ -204,13 +204,13 @@ pub(super) async fn validate_timezone_in(conn: &mut PgConnection, timezone: &str
 
 pub(super) async fn compute_next_run_at_in(
     conn: &mut PgConnection,
-    after: DateTime<Utc>,
+    after: OffsetDateTime,
     hour: i32,
     minute: i32,
     timezone: &str,
     weekday: Option<i16>,
-) -> AppResult<DateTime<Utc>> {
-    let next: Option<DateTime<Utc>> = sqlx::query_scalar(
+) -> AppResult<OffsetDateTime> {
+    let next: Option<OffsetDateTime> = sqlx::query_scalar(
         r#"SELECT MIN((d + make_time($2, $3, 0)) AT TIME ZONE $4)
            FROM (
                SELECT ((($1 AT TIME ZONE $4)::date) + offs) AS d

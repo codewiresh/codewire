@@ -912,7 +912,7 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
                 id: "key-1".into(),
                 name: "ci-runner".into(),
             },
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
             crate::audit::What::Lifecycle(crate::audit::Lifecycle::Created {
                 preset: None,
                 from_snapshot: None,
@@ -990,7 +990,7 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
                 id: "key-1".into(),
                 name: "ci-runner".into(),
             },
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
             crate::audit::What::Lifecycle(crate::audit::Lifecycle::Created {
                 preset: None,
                 from_snapshot: None,
@@ -1050,9 +1050,9 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
             codewire_project::ProjectSpec::default(),
         )
         .await?;
-        let unpartitioned_time = chrono::DateTime::parse_from_rfc3339("2099-01-15T00:00:00Z")
+        let unpartitioned_time = codewire_orchestration_core::time_util::parse_rfc3339_utc("2099-01-15T00:00:00Z")
             .unwrap()
-            .with_timezone(&chrono::Utc);
+            ;
         let bad_audit = crate::audit::Event::once(
             ORGANIZATION,
             env_soft,

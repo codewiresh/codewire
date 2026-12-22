@@ -8,12 +8,12 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use chrono::NaiveDateTime;
 use prometheus::{
     HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts,
     register_histogram_vec, register_int_counter_vec, register_int_gauge, register_int_gauge_vec,
 };
 use sqlx::PgPool;
+use time::PrimitiveDateTime;
 
 use crate::resize_model::EnvironmentResizeExecutionMode;
 
@@ -132,18 +132,14 @@ pub fn record_request(outcome: RequestOutcome) {
 fn record_terminal(
     state: &'static str,
     mode: EnvironmentResizeExecutionMode,
-    created_at: NaiveDateTime,
-    completed_at: NaiveDateTime,
+    created_at: PrimitiveDateTime,
+    completed_at: PrimitiveDateTime,
 ) {
     let execution_mode = mode.as_str();
     terminal_operations_metric()
         .with_label_values(&[state, execution_mode])
         .inc();
-    let duration = completed_at
-        .signed_duration_since(created_at)
-        .num_milliseconds()
-        .max(0) as f64
-        / 1_000.0;
+    let duration = (completed_at - created_at).whole_milliseconds().max(0) as f64 / 1_000.0;
     terminal_durations_metric()
         .with_label_values(&[state, execution_mode])
         .observe(duration);
@@ -155,7 +151,7 @@ fn record_terminal(
 pub fn record_terminal_after_commit(
     state: &'static str,
     mode: EnvironmentResizeExecutionMode,
-    transition: Option<(NaiveDateTime, NaiveDateTime)>,
+    transition: Option<(PrimitiveDateTime, PrimitiveDateTime)>,
 ) {
     let Some((created_at, completed_at)) = transition else {
         return;
@@ -276,12 +272,12 @@ mod tests {
     #[test]
     fn terminal_accounting_only_advances_for_a_committed_transition() {
         let before = terminal_count("completed", "in_place");
-        let created_at = chrono::DateTime::from_timestamp(1_000, 0)
-            .unwrap()
-            .naive_utc();
-        let completed_at = chrono::DateTime::from_timestamp(1_005, 0)
-            .unwrap()
-            .naive_utc();
+        let created_at = crate::time_util::to_primitive_utc(
+            crate::time_util::from_unix_timestamp_parts(1_000, 0).unwrap(),
+        );
+        let completed_at = crate::time_util::to_primitive_utc(
+            crate::time_util::from_unix_timestamp_parts(1_005, 0).unwrap(),
+        );
         record_terminal_after_commit(
             "completed",
             EnvironmentResizeExecutionMode::InPlace,

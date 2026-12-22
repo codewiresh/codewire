@@ -4,13 +4,13 @@
 //! while these operations still reject invalid direct calls defensively.
 
 use axum::http::StatusCode;
-use chrono::{Duration, NaiveDateTime, Utc};
 use codewire_server_core::auth::{
     ApiKeyPermission, ApiKeyPermissions, AuthUser, api_key_prefix, generate_api_key, hash_api_key,
 };
 use codewire_server_core::org::{can_admin, user_assignments, user_org_role};
 use codewire_server_core::org_deletion::run_organization_database_mutation;
 use codewire_server_core::{AppError, AppResult};
+use time::{Duration, OffsetDateTime, PrimitiveDateTime};
 
 use super::audit::{self, KeyLifecycleEvent};
 use super::permissions::permissions_for_creator;
@@ -39,10 +39,10 @@ pub(crate) struct ApiKeyRecord {
     /// Every permission the key holds; all of them for a key stored with
     /// none recorded.
     pub(crate) permissions: Vec<ApiKeyPermission>,
-    pub(crate) last_used_at: Option<NaiveDateTime>,
-    pub(crate) expires_at: Option<NaiveDateTime>,
-    pub(crate) disabled_at: Option<NaiveDateTime>,
-    pub(crate) created_at: NaiveDateTime,
+    pub(crate) last_used_at: Option<PrimitiveDateTime>,
+    pub(crate) expires_at: Option<PrimitiveDateTime>,
+    pub(crate) disabled_at: Option<PrimitiveDateTime>,
+    pub(crate) created_at: PrimitiveDateTime,
     pub(crate) created_by_name: String,
     pub(crate) created_by_email: String,
 }
@@ -113,7 +113,9 @@ fn forbidden(detail: &'static str) -> AppError {
     }
 }
 
-pub(crate) fn api_key_expires_at(expires_in_days: Option<i32>) -> AppResult<Option<NaiveDateTime>> {
+pub(crate) fn api_key_expires_at(
+    expires_in_days: Option<i32>,
+) -> AppResult<Option<PrimitiveDateTime>> {
     if !expires_in_days_is_valid(expires_in_days) {
         return Err(AppError::BadRequest(
             format!("expires_in_days must be between 1 and {MAX_API_KEY_EXPIRES_IN_DAYS}").into(),
@@ -122,9 +124,9 @@ pub(crate) fn api_key_expires_at(expires_in_days: Option<i32>) -> AppResult<Opti
     let Some(days) = expires_in_days else {
         return Ok(None);
     };
-    Utc::now()
-        .checked_add_signed(Duration::days(i64::from(days)))
-        .map(|t| Some(t.naive_utc()))
+    OffsetDateTime::now_utc()
+        .checked_add(Duration::days(i64::from(days)))
+        .map(|t| Some(codewire_orchestration_core::time_util::to_primitive_utc(t)))
         .ok_or_else(|| AppError::BadRequest("expires_in_days is out of range".into()))
 }
 
@@ -205,8 +207,8 @@ pub(crate) async fn create(
         })?;
 
         let id: String = row.try_get("id").map_err(AppError::from)?;
-        let created_at: NaiveDateTime = row.try_get("created_at").map_err(AppError::from)?;
-        let stored_expires: Option<NaiveDateTime> =
+        let created_at: PrimitiveDateTime = row.try_get("created_at").map_err(AppError::from)?;
+        let stored_expires: Option<PrimitiveDateTime> =
             row.try_get("expires_at").map_err(AppError::from)?;
 
         audit::record_created(
@@ -302,7 +304,8 @@ pub(crate) async fn update(
     let disabled = params
         .disabled
         .expect("disabled presence checked by shared invariant");
-    let disabled_at: Option<NaiveDateTime> = disabled.then(|| Utc::now().naive_utc());
+    let disabled_at: Option<PrimitiveDateTime> =
+        disabled.then(codewire_orchestration_core::time_util::utc_naive_now);
 
     run_organization_database_mutation(pool, org_id, async {
         let mut tx = pool.begin().await.map_err(AppError::from)?;
@@ -497,7 +500,7 @@ mod tests {
                 last_used_at: None,
                 expires_at: None,
                 disabled_at: None,
-                created_at: Utc::now().naive_utc(),
+                created_at: codewire_orchestration_core::time_util::utc_naive_now(),
                 created_by_name: "Synthetic User".into(),
                 created_by_email: "synthetic@example.test".into(),
             },

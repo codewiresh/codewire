@@ -377,7 +377,8 @@ async fn db_the_month_figures_sum_every_organization_s_draw_and_sessions() -> Re
             .execute(pool)
             .await?;
         }
-        let month_start = chrono::DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")?.to_utc();
+        let month_start =
+            codewire_orchestration_core::time_util::parse_rfc3339_utc("2026-11-01T00:00:00Z")?;
         ensure!(monthly_usage(pool, month_start).await.map_err(app_error)? == (0.0, 0.0, 0));
 
         usage(pool, ORGANIZATION, 30_000_000, "2026-11-03T10:00:00Z").await?;

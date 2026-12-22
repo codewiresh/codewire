@@ -323,7 +323,10 @@ pub(super) fn daemon_entry_to_proto(
     let created_at = entry
         .created_at
         .and_then(|ts| {
-            chrono::DateTime::from_timestamp(ts.seconds, u32::try_from(ts.nanos).unwrap_or(0))
+            codewire_orchestration_core::time_util::from_unix_timestamp_parts(
+                ts.seconds,
+                u32::try_from(ts.nanos).unwrap_or(0),
+            )
         })
         .map(timestamp_from_dt);
     let metadata = entry.metadata.into_iter().collect();

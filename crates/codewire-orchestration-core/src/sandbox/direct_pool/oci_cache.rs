@@ -18,7 +18,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use chrono::Utc;
 use codewire_daemon_proto::POD_RUNTIME_OCI_PULL_ONLY_ENV;
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -27,6 +26,7 @@ use kube::api::{Api, DeleteParams, DynamicObject, GroupVersionKind, ListParams, 
 use kube::discovery::ApiResource;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
 use super::oci_cache_store::{
     OCI_CACHE_PREFIX, OciCacheEntryRow, OciCacheRefreshState, OciCacheState, ReadyOciCacheHit,
@@ -99,14 +99,12 @@ pub fn oci_cache_refresh_ttl(refresh_hours: u64, cache_key: &str) -> Duration {
 pub fn is_oci_cache_entry_stale(
     row: &OciCacheEntryRow,
     refresh_hours: u64,
-    now: chrono::DateTime<Utc>,
+    now: time::OffsetDateTime,
 ) -> bool {
     !row.is_digest_pinned()
         && refresh_hours > 0
         && row.built_at.is_some_and(|built| {
-            now.signed_duration_since(built)
-                .to_std()
-                .unwrap_or_default()
+            crate::time_util::non_negative_std_duration(now - built)
                 > oci_cache_refresh_ttl(refresh_hours, &row.cache_key)
         })
 }
@@ -555,7 +553,7 @@ pub(crate) enum ReadyRefreshAction {
 pub(crate) fn plan_ready_entry_refresh(
     row: &OciCacheEntryRow,
     refresh_hours: u64,
-    now: chrono::DateTime<Utc>,
+    now: time::OffsetDateTime,
 ) -> anyhow::Result<ReadyRefreshAction> {
     match row.refresh_entry_state()? {
         Some(OciCacheRefreshState::Building) => Ok(ReadyRefreshAction::AdvanceRefreshBuilding),
@@ -823,7 +821,7 @@ pub async fn reconcile_oci_image_cache(
     }
 
     let mut wrote = false;
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
 
     // 1. Seed configured public images when not draining.
     // OCI image cache builder Pods run in `oci-pull` mode, which always uses
@@ -867,10 +865,7 @@ pub async fn reconcile_oci_image_cache(
                     .as_ref()
                     .and_then(|p| p.status.as_ref())
                     .and_then(|s| s.phase.as_deref());
-                let age = now
-                    .signed_duration_since(row.updated_at)
-                    .to_std()
-                    .unwrap_or_default();
+                let age = crate::time_util::non_negative_std_duration(now - row.updated_at);
                 if phase == Some("Succeeded") {
                     if let Some(pvc_name) = row.builder_pvc_name.as_deref() {
                         let storage_node =
@@ -926,10 +921,7 @@ pub async fn reconcile_oci_image_cache(
             OciCacheState::Snapshotting => {
                 active_builds += 1;
                 let snap = snaps_api.get_opt(&row.snapshot_name).await?;
-                let age = now
-                    .signed_duration_since(row.updated_at)
-                    .to_std()
-                    .unwrap_or_default();
+                let age = crate::time_util::non_negative_std_duration(now - row.updated_at);
                 if snap.as_ref().is_some_and(snapshot_ready_to_use) {
                     if let Some(pvc_name) = row.builder_pvc_name.as_deref() {
                         delete_if_present(&pvcs_api, pvc_name).await?;
@@ -1011,10 +1003,7 @@ pub async fn reconcile_oci_image_cache(
                             .and_then(|p| p.status.as_ref())
                             .and_then(|s| s.phase.as_deref());
                         let started = row.refresh_started_at.unwrap_or(row.updated_at);
-                        let age = now
-                            .signed_duration_since(started)
-                            .to_std()
-                            .unwrap_or_default();
+                        let age = crate::time_util::non_negative_std_duration(now - started);
                         if phase == Some("Succeeded") {
                             if let (Some(pvc_name), Some(refresh_snap_name)) = (
                                 row.refresh_pvc_name.as_deref(),
@@ -1092,10 +1081,7 @@ pub async fn reconcile_oci_image_cache(
                         };
                         let snap = snaps_api.get_opt(refresh_snap_name).await?;
                         let started = row.refresh_started_at.unwrap_or(row.updated_at);
-                        let age = now
-                            .signed_duration_since(started)
-                            .to_std()
-                            .unwrap_or_default();
+                        let age = crate::time_util::non_negative_std_duration(now - started);
                         if snap.as_ref().is_some_and(snapshot_ready_to_use) {
                             if let Some(pvc_name) = row.refresh_pvc_name.as_deref() {
                                 delete_if_present(&pvcs_api, pvc_name).await?;
@@ -1822,7 +1808,7 @@ mod tests {
     fn ready_row_fixture(
         cache_key: &str,
         canonical_image: &str,
-        built_at: chrono::DateTime<Utc>,
+        built_at: time::OffsetDateTime,
     ) -> OciCacheEntryRow {
         OciCacheEntryRow {
             cache_key: cache_key.to_owned(),
@@ -1852,16 +1838,16 @@ mod tests {
 
     #[test]
     fn blue_green_refresh_plan_keeps_ready_entry_active_across_all_phases() {
-        use chrono::TimeDelta;
+        use time::Duration;
 
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let cache_key = "0000000000000001";
         let ttl_secs = i64::try_from(oci_cache_refresh_ttl(6, cache_key).as_secs()).unwrap();
 
         let fresh = ready_row_fixture(
             cache_key,
             "docker.io/library/ubuntu:24.04",
-            now - TimeDelta::seconds(ttl_secs - 1),
+            now - Duration::seconds(ttl_secs - 1),
         );
         assert!(!is_oci_cache_entry_stale(&fresh, 6, now));
         assert_eq!(
@@ -1873,7 +1859,7 @@ mod tests {
         let mut stale = ready_row_fixture(
             cache_key,
             "docker.io/library/ubuntu:24.04",
-            now - TimeDelta::seconds(ttl_secs + 1),
+            now - Duration::seconds(ttl_secs + 1),
         );
         assert!(is_oci_cache_entry_stale(&stale, 6, now));
         assert_eq!(
@@ -1914,7 +1900,7 @@ mod tests {
         let digest_pinned = ready_row_fixture(
             "0000000000000002",
             &format!("docker.io/library/ubuntu@sha256:{}", "a".repeat(64)),
-            now - chrono::Duration::hours(24),
+            now - time::Duration::hours(24),
         );
         assert_eq!(
             plan_ready_entry_refresh(&digest_pinned, 6, now).unwrap(),
@@ -1924,7 +1910,7 @@ mod tests {
 
     #[test]
     fn collect_recorded_names_and_unrecorded_orphan_predicate() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut row = ready_row_fixture("0000000000000001", "docker.io/library/ubuntu:24.04", now);
         row.builder_pod_name = Some("cw-ocicache-0000000000000001-build-aaaaaaaa".to_owned());
         row.builder_pvc_name =

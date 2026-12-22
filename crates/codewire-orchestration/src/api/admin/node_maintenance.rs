@@ -24,12 +24,12 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use codewire_server_core::{AppError, AppResult, ValidationIssue};
 use k8s_openapi::api::core::v1::Pod;
 use kube::Api;
 use kube::api::ListParams;
 use sqlx::{FromRow, PgPool};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use self::evacuation::{EvacuationPlanner, PeerClusterSnapshot, inspect_peer_nodes};
@@ -170,8 +170,8 @@ pub struct NodeMaintenanceRunView {
     pub node_name: String,
     pub state: MaintenanceRunState,
     pub estimated_minutes: i32,
-    pub created_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: OffsetDateTime,
+    pub completed_at: Option<OffsetDateTime>,
     pub sandboxes: Vec<NodeMaintenanceSandboxView>,
     pub remaining_node_pods: i64,
     pub remaining_warm_pool_pods: i64,
@@ -184,8 +184,8 @@ struct RunRow {
     state: String,
     estimated_minutes: i32,
     started_by: String,
-    created_at: DateTime<Utc>,
-    completed_at: Option<DateTime<Utc>>,
+    created_at: OffsetDateTime,
+    completed_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, FromRow)]
@@ -197,7 +197,7 @@ struct SandboxRow {
     runtime_profile: String,
     action: String,
     phase: String,
-    post_notified_at: Option<DateTime<Utc>>,
+    post_notified_at: Option<OffsetDateTime>,
     error_message: Option<String>,
     target_node: Option<String>,
 }
@@ -224,7 +224,7 @@ struct MigrationAuditRow {
 #[derive(Debug, FromRow)]
 struct EnvProgressRow {
     state: String,
-    hibernated_at: Option<DateTime<Utc>>,
+    hibernated_at: Option<OffsetDateTime>,
     hibernate_fallback_reason: Option<String>,
 }
 

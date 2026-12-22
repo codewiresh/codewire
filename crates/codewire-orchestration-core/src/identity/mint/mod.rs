@@ -24,7 +24,7 @@ mod store;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use super::audience::CanonicalAudience;
@@ -184,7 +184,7 @@ impl IdentityMinting {
         environment_id: &str,
     ) -> Option<(String, String, String, Vec<String>)> {
         let origin = self.cache_origin.as_ref()?;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let subject = self.store.subject(environment_id, now).await.ok()??;
         if subject.stopped || subject.access_suspended {
             return None;
@@ -266,7 +266,7 @@ impl IdentityMinting {
         &self,
         environment_id: &str,
         audience: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<IssuedToken, MintRefusal> {
         if !self.breaker.allows(std::time::Instant::now()) {
             return Err(MintRefusal::IdentityUnavailable);
@@ -290,11 +290,11 @@ impl IdentityMinting {
             return Err(MintRefusal::IdentityStopped);
         }
         let registration = self.resolve_registration(&sandbox.org_id, audience).await?;
-        let issued_at = now.timestamp();
+        let issued_at = now.unix_timestamp();
         let mut active_groups = sandbox.groups.clone();
         let mut max_expires_at: Option<i64> = None;
         for grant in &sandbox.expiring_grants {
-            let grant_exp = grant.expires_at.timestamp();
+            let grant_exp = grant.expires_at.unix_timestamp();
             if grant_exp <= issued_at {
                 continue;
             }
@@ -405,7 +405,7 @@ impl IdentityMinting {
     pub async fn mint_local(
         &self,
         request: LocalMintRequest<'_>,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<IssuedToken, MintRefusal> {
         if !self.breaker.allows(std::time::Instant::now()) {
             return Err(MintRefusal::IdentityUnavailable);
@@ -467,7 +467,7 @@ impl IdentityMinting {
             groups_version: 0,
             audience_version: registration.version,
         };
-        let issued_at = now.timestamp();
+        let issued_at = now.unix_timestamp();
         if let Some(cached) = self.cache.get(&key, &subject, issued_at, None) {
             return Ok(IssuedToken {
                 token: cached.token,
@@ -528,7 +528,7 @@ impl IdentityMinting {
     }
 
     /// The key version that signs at `now`, read from OpenBao for this mint.
-    async fn signing_key(&self, now: DateTime<Utc>) -> Result<SigningKey, MintRefusal> {
+    async fn signing_key(&self, now: OffsetDateTime) -> Result<SigningKey, MintRefusal> {
         let key_set = match self.signer.read_key().await {
             Ok(key_set) => key_set,
             Err(error) => {

@@ -1,8 +1,8 @@
 //! Unit tests for the Automations execution runner and scheduler helpers (#6750).
 
-use chrono::{TimeZone, Utc};
 use codewire_platform_credentials::ConfirmedWith;
 use codewire_project::{CredentialBinding, NetworkBinding, ProjectSpec};
+use time::OffsetDateTime;
 
 use super::runner::{
     OutputBuffer, SandboxPollState, automation_create_request_id, automation_sandbox_name,
@@ -120,7 +120,8 @@ fn sandbox_name_request_id_and_occurrence_key_are_deterministic_and_bounded() {
         short_req_id.len()
     );
 
-    let ts = Utc.with_ymd_and_hms(2026, 11, 29, 14, 30, 0).unwrap();
+    let ts =
+        codewire_orchestration_core::time_util::parse_rfc3339_utc("2026-11-29T14:30:00Z").unwrap();
     assert_eq!(
         scheduled_occurrence_key(ts),
         "scheduled:2026-11-29T14:30:00Z"
@@ -130,7 +131,7 @@ fn sandbox_name_request_id_and_occurrence_key_are_deterministic_and_bounded() {
 
 #[test]
 fn build_sandbox_create_body_forwards_network_policy_defaults_image_and_never_remerges_preset() {
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let base = AutomationRecord {
         id: "auto-1".to_owned(),
         org_id: "org-1".to_owned(),

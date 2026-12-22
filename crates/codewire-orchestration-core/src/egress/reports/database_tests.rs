@@ -187,19 +187,19 @@ async fn db_records_fold_into_the_bound_environment_and_stay_bounded() -> anyhow
             0,
         )
         .await?;
-        let (count, first, last): (
-            i64,
-            chrono::DateTime<chrono::Utc>,
-            chrono::DateTime<chrono::Utc>,
-        ) = sqlx::query_as(
-            "SELECT count, first_seen, last_seen FROM environment_egress_records \
+        let (count, first, last): (i64, time::OffsetDateTime, time::OffsetDateTime) =
+            sqlx::query_as(
+                "SELECT count, first_seen, last_seen FROM environment_egress_records \
                  WHERE environment_id = $1 AND destination = 'example.com'",
-        )
-        .bind(ENV)
-        .fetch_one(&db.pool)
-        .await?;
+            )
+            .bind(ENV)
+            .fetch_one(&db.pool)
+            .await?;
         anyhow::ensure!(count == 5, "{count}");
-        anyhow::ensure!(first.timestamp_millis() == 1_000 && last.timestamp_millis() == 5_000);
+        anyhow::ensure!(
+            crate::time_util::unix_timestamp_millis(first) == 1_000
+                && crate::time_util::unix_timestamp_millis(last) == 5_000
+        );
 
         // The bound holds, the least recently seen go first.
         let limit = u64::try_from(EGRESS_RECORD_LIMIT)?;
@@ -261,8 +261,8 @@ async fn audit_rows(db: &TestDatabase) -> anyhow::Result<Vec<AuditRow>> {
     .await?)
 }
 
-fn ms(at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<u64> {
-    Ok(u64::try_from(at.timestamp_millis())?)
+fn ms(at: time::OffsetDateTime) -> anyhow::Result<u64> {
+    Ok(u64::try_from(crate::time_util::unix_timestamp_millis(at))?)
 }
 
 /// SPEC.md "The refusal path": each refused record is a `refused` event of
@@ -277,8 +277,8 @@ async fn db_refused_records_are_the_sandboxs_refused_events_folded_per_hour() ->
     let db = TestDatabase::create().await?;
     let result = async {
         environment(&db).await?;
-        let now = chrono::Utc::now();
-        let earlier = now - chrono::TimeDelta::hours(2);
+        let now = time::OffsetDateTime::now_utc();
+        let earlier = now - time::Duration::hours(2);
 
         // A warm member's refusals go nowhere.
         record_enforcement(&db.pool, POD, "runtime-a", &Enforcement::Disconnected).await?;
@@ -380,7 +380,9 @@ async fn db_a_refusal_under_a_stored_policy_id_names_the_organizations_policy() 
             .await?;
         }
         bind(&db, POD).await?;
-        let at = u64::try_from(chrono::Utc::now().timestamp_millis())?;
+        let at = u64::try_from(crate::time_util::unix_timestamp_millis(
+            time::OffsetDateTime::now_utc(),
+        ))?;
         let under = |destination: &str, id: &str| ReportedRecord {
             policy_reference: format!("platform:id:{id}"),
             ..refused(destination, 443, at, at, 1)

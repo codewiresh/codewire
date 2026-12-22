@@ -702,8 +702,9 @@ pub async fn start_sendblue_pairing_core(
     let pairing_id = generate_sendblue_pairing_id();
     let code = generate_sendblue_pairing_code();
     let code_hash = hash_sendblue_pairing_code(&code);
-    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(SENDBLUE_PAIRING_TTL_SECS);
-    let expires_at_unix = u64::try_from(expires_at.timestamp()).unwrap_or(0);
+    let expires_at =
+        time::OffsetDateTime::now_utc() + time::Duration::seconds(SENDBLUE_PAIRING_TTL_SECS);
+    let expires_at_unix = u64::try_from(expires_at.unix_timestamp()).unwrap_or(0);
 
     // Expire any previous pending pairing for this user + org so only the
     // latest code is active.
@@ -775,13 +776,13 @@ pub async fn check_sendblue_pairing_core(
     };
     let phone_number: String = row.get("phone_number");
     let raw_status: String = row.get("status");
-    let expires_at: chrono::DateTime<chrono::Utc> = row.get("expires_at");
-    let status = if raw_status == "pending" && expires_at <= chrono::Utc::now() {
+    let expires_at: time::OffsetDateTime = row.get("expires_at");
+    let status = if raw_status == "pending" && expires_at <= time::OffsetDateTime::now_utc() {
         "expired".to_owned()
     } else {
         raw_status
     };
-    let expires_at_unix = u64::try_from(expires_at.timestamp()).unwrap_or(0);
+    let expires_at_unix = u64::try_from(expires_at.unix_timestamp()).unwrap_or(0);
     Ok(SendbluePairingStatus {
         status,
         phone_number,

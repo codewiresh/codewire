@@ -101,7 +101,7 @@ async fn create_organization_with_credit(
 
     let org_id = uuid::Uuid::new_v4().simple().to_string();
     let member_id = uuid::Uuid::new_v4().simple().to_string();
-    let now = chrono::Utc::now().naive_utc();
+    let now = codewire_orchestration_core::time_util::utc_naive_now();
 
     let mut tx = pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "organizations: create begin tx failed");

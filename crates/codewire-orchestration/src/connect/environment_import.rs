@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use buffa_types::Timestamp;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1::{
     AbortImportRequest, AbortImportResponse, CompleteImportRequest, CompleteImportResponse,
     EnvironmentImportService, EnvironmentImportState, EnvironmentImportStatus,
@@ -13,6 +12,7 @@ use codewire_proto::codewire::v1::{
 };
 use codewire_server_core::connect::{auth_user, rpc_app_error};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
+use time::OffsetDateTime;
 
 use crate::api::ApiState;
 use crate::api::environment_import::{
@@ -116,10 +116,10 @@ fn proto_state(state: &str) -> EnvironmentImportState {
     }
 }
 
-fn proto_timestamp(ts: DateTime<Utc>) -> Timestamp {
+fn proto_timestamp(ts: OffsetDateTime) -> Timestamp {
     Timestamp {
-        seconds: ts.timestamp(),
-        nanos: ts.timestamp_subsec_nanos() as i32,
+        seconds: ts.unix_timestamp(),
+        nanos: ts.nanosecond() as i32,
         ..Default::default()
     }
 }

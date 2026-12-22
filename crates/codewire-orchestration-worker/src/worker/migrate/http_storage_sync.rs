@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -381,13 +380,16 @@ impl HttpStorageReplicaSyncClient {
                 "enable_dual_primary returned dual_primary_enabled=false".to_owned(),
             ));
         }
-        let expires_at =
-            DateTime::from_timestamp(body.expires_at_unix_secs, 0).ok_or_else(|| {
-                StorageSyncError::Transport(format!(
-                    "invalid expires_at_unix_secs {} in enable_dual_primary response",
-                    body.expires_at_unix_secs
-                ))
-            })?;
+        let expires_at = codewire_orchestration_core::time_util::from_unix_timestamp_parts(
+            body.expires_at_unix_secs,
+            0,
+        )
+        .ok_or_else(|| {
+            StorageSyncError::Transport(format!(
+                "invalid expires_at_unix_secs {} in enable_dual_primary response",
+                body.expires_at_unix_secs
+            ))
+        })?;
         Ok(DualPrimaryLease {
             namespace: namespace.to_owned(),
             pvc_name: pvc_name.to_owned(),
@@ -965,7 +967,7 @@ mod tests {
         assert_eq!(lease.namespace, "dev-sandboxes");
         assert_eq!(lease.pvc_name, "cw-dpool-1-workspace");
         assert_eq!(lease.operation_generation, 7);
-        assert_eq!(lease.expires_at.timestamp(), 1_766_000_090);
+        assert_eq!(lease.expires_at.unix_timestamp(), 1_766_000_090);
 
         let err = client
             .enable_dual_primary(

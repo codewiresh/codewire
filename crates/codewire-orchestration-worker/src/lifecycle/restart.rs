@@ -77,14 +77,14 @@ impl RestartCause {
 #[derive(sqlx::FromRow)]
 struct StartedRow {
     org_id: String,
-    restarted_at: Option<chrono::DateTime<chrono::Utc>>,
+    restarted_at: Option<time::OffsetDateTime>,
     new_cause: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
 struct RestartedRow {
     org_id: String,
-    restarted_at: Option<chrono::DateTime<chrono::Utc>>,
+    restarted_at: Option<time::OffsetDateTime>,
 }
 
 impl PgLifecycleStore {
@@ -93,7 +93,7 @@ impl PgLifecycleStore {
         org_id: &str,
         env_id: &str,
         cause: &str,
-        restarted_at: chrono::DateTime<chrono::Utc>,
+        restarted_at: time::OffsetDateTime,
     ) {
         if let Err(error) = sqlx::query("SAVEPOINT sandbox_restart_notice_enqueue")
             .execute(&mut **tx)
