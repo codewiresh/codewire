@@ -917,6 +917,127 @@
     let initial = network?.querySelector('[name="network_policy"]:checked')?.value;
     const networkForm = network?.querySelector("#workspace-network-policy");
     const networkStatus = network?.querySelector("[data-workspace-network-status]");
+    const networkRefusals = network?.querySelector("[data-workspace-network-refusals]");
+    let networkRefusalsInFlight = false;
+    const refreshNetworkRefusals = async (statusNotice = null) => {
+      if (!networkRefusals || !networkRefusals.isConnected || networkRefusalsInFlight) return;
+      const rawUrl = networkRefusals.dataset.refusalsUrl;
+      if (!rawUrl) return;
+      let url;
+      try {
+        url = new URL(rawUrl, window.location.origin);
+      } catch {
+        return;
+      }
+      if (url.origin !== window.location.origin) return;
+      networkRefusalsInFlight = true;
+      try {
+        const response = await fetch(url.href, {
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: { Accept: "text/html" },
+        });
+        if (!response.ok) return;
+        const contentType = (response.headers.get("content-type") || "").toLowerCase();
+        if (!contentType.includes("text/html")) return;
+        const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+        const next = doc.body.firstElementChild;
+        if (!next || next.querySelector("script") || !networkRefusals.isConnected) return;
+        networkRefusals.replaceChildren(next);
+        if (statusNotice) {
+          const statusEl = networkRefusals.querySelector("[data-workspace-network-refusals-status]");
+          if (statusEl) {
+            statusEl.className = statusNotice.error ? "cw-alert cw-alert--error" : "cw-alert";
+            statusEl.setAttribute("role", statusNotice.error ? "alert" : "status");
+            statusEl.textContent = statusNotice.text;
+            statusEl.hidden = false;
+          }
+        }
+      } catch {
+        // The next live event or resync tries again.
+      } finally {
+        networkRefusalsInFlight = false;
+      }
+    };
+    if (networkRefusals) {
+      const orgId = networkRefusals.dataset.organizationId || "";
+      const envId = networkRefusals.dataset.environmentId || "";
+      document.body.addEventListener("codewire:live:audit", (event) => {
+        if (!networkRefusals.isConnected) return;
+        const { organization, environment } = event.detail || {};
+        if (organization === orgId && environment === envId) void refreshNetworkRefusals();
+      });
+      document.body.addEventListener("codewire:live:network_policy", (event) => {
+        if (!networkRefusals.isConnected) return;
+        const { organization } = event.detail || {};
+        if (organization && organization === orgId) void refreshNetworkRefusals();
+      });
+      document.body.addEventListener("codewire:live:resync", () => {
+        if (networkRefusals.isConnected) void refreshNetworkRefusals();
+      });
+      networkRefusals.addEventListener("submit", async (event) => {
+        const form = event.target instanceof HTMLFormElement ? event.target : null;
+        if (!form || !form.matches("[data-workspace-network-refusal-allow]")) return;
+        event.preventDefault();
+        const button = form.querySelector('button[type="submit"]');
+        if (button?.getAttribute("aria-disabled") === "true") return;
+        let endpoint;
+        try {
+          endpoint = new URL(form.action, window.location.origin);
+        } catch {
+          return;
+        }
+        if (endpoint.origin !== window.location.origin) return;
+        const showStatus = (text, error) => {
+          const statusEl = networkRefusals.querySelector("[data-workspace-network-refusals-status]");
+          if (!statusEl) return;
+          statusEl.className = error ? "cw-alert cw-alert--error" : "cw-alert";
+          statusEl.setAttribute("role", error ? "alert" : "status");
+          statusEl.textContent = text;
+          statusEl.hidden = false;
+        };
+        if (button) button.setAttribute("aria-disabled", "true");
+        try {
+          const body = new URLSearchParams();
+          for (const [key, value] of new FormData(form).entries()) {
+            if (typeof value === "string") body.append(key, value);
+          }
+          const response = await fetch(endpoint.href, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              Accept: "application/json",
+              "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+            },
+            body,
+          });
+          if (response.status === 401) {
+            const target = new URL("/login", window.location.origin);
+            target.searchParams.set("return_to", `${window.location.pathname}${window.location.search}`);
+            window.location.replace(target.href);
+            return;
+          }
+          let payload = null;
+          try {
+            payload = await response.json();
+          } catch {
+            payload = null;
+          }
+          if (response.ok && payload?.ok) {
+            await refreshNetworkRefusals({
+              text: payload.message || "Allowed. New refusals of it stop once the Sandbox enforces the new revision.",
+              error: false,
+            });
+            return;
+          }
+          showStatus(payload?.error || "The policy could not be changed. Try again.", true);
+        } catch {
+          showStatus("The policy could not be changed. Try again.", true);
+        } finally {
+          button?.removeAttribute("aria-disabled");
+        }
+      });
+    }
     const opener = (key) => overview.querySelector(`[data-workspace-detail-open="${key}"]`);
     const resizeDialog = document.getElementById("sandbox-resize");
     const resizeSlot = content.querySelector("[data-workspace-resize-slot]");
@@ -1191,6 +1312,7 @@
             networkStatus.textContent = copy.saved;
             networkStatus.hidden = false;
           }
+          void refreshNetworkRefusals();
           return;
         }
         if (networkStatus) {

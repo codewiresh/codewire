@@ -1325,6 +1325,14 @@ fn sandbox_routes() -> Router<AppState> {
             post(sandbox_settings::update_network_policy).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
+            "/{slug}/{environment_id}/_fragments/network-refusals",
+            get(sandbox_settings::network_refusals_fragment),
+        )
+        .route(
+            "/{slug}/{environment_id}/_actions/network-refusals/allow",
+            post(sandbox_settings::allow_network_refusal).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/{slug}/{environment_id}/_fragments/tailscale-indicator",
             get(tailscale::workspace_indicator_fragment),
         )

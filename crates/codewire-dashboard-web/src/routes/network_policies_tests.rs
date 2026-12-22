@@ -163,6 +163,7 @@ fn policy_page(policy: PolicyRow, hosted_policies_enforced: bool) -> String {
         check_input: String::new(),
         check: None,
         check_error: "",
+        refusals: Vec::new(),
     };
     NetworkPolicyTemplate {
         view: &DashboardView::default(),
@@ -251,6 +252,7 @@ fn the_policy_page_shows_the_check_in_the_cli_words_and_keeps_a_refused_edit() {
             within: String::new(),
         }),
         check_error: "",
+        refusals: Vec::new(),
     };
     let html = NetworkPolicyTemplate {
         view: &DashboardView::default(),
@@ -328,4 +330,121 @@ fn list_page_and_fragment_wire_live_network_policy_refresh_outside_the_create_di
     assert!(fragment.contains("rev 3"));
     assert!(fragment.contains("docs.rs (443)"));
     assert!(!fragment.contains("create-network-policy-form"));
+}
+
+#[test]
+fn policy_page_renders_recent_refusals_with_one_step_allow_for_admin_and_ask_for_member() {
+    use crate::routes::sandbox_audit::view::{Fragment, Offer, PolicyRefusalRow, Row};
+
+    let refusal_row = |offer: Offer| PolicyRefusalRow {
+        environment_id: "11111111-1111-1111-1111-111111111111".into(),
+        environment_name: "walk-docs".into(),
+        sort_seconds: 1_795_392_000,
+        row: Row {
+            id: "aud_1".into(),
+            kind: "refused",
+            label: "Refused",
+            tone: "warning",
+            time: Fragment::Time {
+                iso: "2026-11-23T00:00:00Z".into(),
+                text: "00:00".into(),
+            },
+            sentence: vec![
+                Fragment::Text("Refused ".into()),
+                Fragment::Code("pypi.org:443".into()),
+                Fragment::Text(" (tcp)".into()),
+            ],
+            details: vec![vec![Fragment::Text("name not allowed".into())]],
+            offer,
+        },
+    };
+
+    let admin_page = PolicyPageView {
+        policy: policy(
+            "docs-and-crates",
+            &[("docs.rs", &[443])],
+            usage(1, &["walk-docs"]),
+        ),
+        hosted_policies_enforced: true,
+        csrf_token: "csrf".into(),
+        message: "",
+        error: String::new(),
+        allow: AllowForm::default(),
+        check_input: String::new(),
+        check: None,
+        check_error: "",
+        refusals: vec![
+            refusal_row(Offer::Allow {
+                policy: "docs-and-crates".into(),
+                revision: 3,
+                target: "pypi.org:443".into(),
+                host: "pypi.org".into(),
+                port: "443".into(),
+            }),
+            refusal_row(Offer::AllowedSince(3)),
+        ],
+    };
+    let admin_html = NetworkPolicyTemplate {
+        view: &DashboardView::default(),
+        organization: &organization(true),
+        page: &admin_page,
+        active_tab: "network-policies",
+    }
+    .render()
+    .expect("render policy with refusals");
+    assert!(admin_html.contains("Recent refusals"));
+    assert!(admin_html.contains("pypi.org:443"));
+    assert!(admin_html.contains(
+        r#"href="/acme/11111111-1111-1111-1111-111111111111/audit/?kind=refused">walk-docs</a>"#
+    ));
+    assert!(
+        admin_html.contains(r#"action="/acme/network-policies/docs-and-crates/_actions/allow""#)
+    );
+    assert!(admin_html.contains(r#"<input type="hidden" name="target" value="pypi.org">"#));
+    assert!(admin_html.contains(r#"<input type="hidden" name="ports" value="443">"#));
+    assert!(admin_html.contains("Allowed since rev 3"));
+
+    let member_page = PolicyPageView {
+        refusals: vec![refusal_row(Offer::Ask {
+            target: "pypi.org:443".into(),
+        })],
+        ..admin_page
+    };
+    let member_html = NetworkPolicyTemplate {
+        view: &DashboardView::default(),
+        organization: &organization(false),
+        page: &member_page,
+        active_tab: "network-policies",
+    }
+    .render()
+    .expect("render member policy refusals");
+    assert!(member_html.contains("Ask an owner or admin to allow pypi.org:443"));
+    assert!(!member_html.contains(r#"aria-label="Allow pypi.org:443"#));
+}
+
+#[test]
+fn create_dialog_prefills_target_and_ports_when_opened_from_locked_refusal() {
+    let html = NetworkPoliciesTemplate {
+        view: &DashboardView::default(),
+        organization: &organization(true),
+        page: &ListPageView {
+            store: StoreState::Ready,
+            list: PolicyList::default(),
+            csrf_token: "csrf".into(),
+            message: "",
+            error: "",
+            create: CreateForm {
+                open: true,
+                target: "pypi.org".into(),
+                ports: "443".into(),
+                ..Default::default()
+            },
+        },
+        active_tab: "network-policies",
+    }
+    .render()
+    .expect("render prefilled create dialog");
+    assert!(html.contains("data-dialog-auto-open"));
+    assert!(html.contains(r#"id="network-policy-target" name="target" value="pypi.org""#));
+    assert!(html.contains(r#"id="network-policy-ports" name="ports" value="443""#));
 }

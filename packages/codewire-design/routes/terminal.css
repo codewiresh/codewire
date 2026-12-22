@@ -675,6 +675,21 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
 .cw-agent-menu-row-right { display: inline-flex; align-items: center; gap: var(--space-1-5); color: var(--fg-tertiary); font-size: var(--text-secondary); }
 .cw-agent-menu-check { display: inline-grid; width: var(--icon-size); height: var(--icon-size); place-items: center; color: var(--accent-text); }
 
+/* Sandbox Network access subpage: recent egress refusals with one-step Allow. */
+.cw-network-refusals { padding-top: var(--space-3); border-top: var(--border-width) solid var(--border-subtle); }
+.cw-network-refusals-body { display: grid; gap: var(--space-2); }
+.cw-network-refusals-header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.cw-network-refusals-header h4 { margin: 0; }
+.cw-network-refusal-list { margin: 0; padding: 0; list-style: none; }
+.cw-network-refusal-row { align-items: start; gap: var(--space-3); }
+.cw-network-refusal-copy { display: grid; min-width: 0; gap: var(--space-0-5); }
+.cw-network-refusal-copy p { margin: 0; overflow-wrap: anywhere; font-size: var(--text-secondary); }
+.cw-network-refusal-copy code { font-size: var(--text-code); }
+.cw-network-refusal-meta,
+.cw-network-refusal-note { color: var(--fg-tertiary); font-size: var(--text-small); }
+.cw-network-refusal-action { flex: none; }
+.cw-network-refusal-action form { margin: 0; }
+
 @media (max-width: 48rem) {
   .cw-tab-home-grid { grid-template-columns: minmax(0, 1fr); }
   .cw-tab-home { padding: var(--space-5) var(--space-3); }

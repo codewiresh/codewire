@@ -9,14 +9,19 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use codewire_proto::codewire::v1::AuditEventKind;
 use connectrpc::{ConnectError, ErrorCode};
 use serde::Deserialize;
 
 use crate::{
+    audit_connect::{self, AuditRead},
     network_policies_connect::{self, CheckError, PolicyList, PolicyRow, RuleInput},
     response::{render_page, render_template},
-    routes::organization_governance::{
-        action_context, connect_page_error, get_context_without_rail, mutation_redirect,
+    routes::{
+        organization_governance::{
+            action_context, connect_page_error, get_context_without_rail, mutation_redirect,
+        },
+        sandbox_audit::view::{PolicyRefusalRow, policy_refusal_rows},
     },
     security::{csrf_cookie, page_csrf_token, with_csrf_cookie},
     state::AppState,
@@ -36,6 +41,13 @@ pub(super) struct PolicyQuery {
     /// A destination to check, from the policy page's check form.
     #[serde(default)]
     check: String,
+    /// Pre-open the create dialog (e.g. "make a policy from locked with this").
+    #[serde(default)]
+    create: String,
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    ports: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +159,7 @@ pub(crate) struct PolicyPageView {
     pub(crate) check_input: String,
     pub(crate) check: Option<network_policies_connect::CheckAnswer>,
     pub(crate) check_error: &'static str,
+    pub(crate) refusals: Vec<PolicyRefusalRow>,
 }
 
 fn list_path(slug: &str) -> String {
@@ -279,6 +292,16 @@ pub(super) async fn list_page(
             Ok(context) => context,
             Err(response) => return response,
         };
+    let create = if organization.can_admin && !query.create.is_empty() {
+        CreateForm {
+            open: true,
+            target: query.target.trim().to_owned(),
+            ports: query.ports.trim().to_owned(),
+            ..Default::default()
+        }
+    } else {
+        CreateForm::default()
+    };
     render_list(
         &state,
         &headers,
@@ -286,7 +309,7 @@ pub(super) async fn list_page(
         &organization,
         cookie,
         (&query.message, &query.error),
-        CreateForm::default(),
+        create,
     )
     .await
 }
@@ -420,6 +443,61 @@ struct PolicyFeedback<'a> {
     check_input: &'a str,
 }
 
+const POLICY_REFUSALS_WINDOW_SECONDS: i64 = 7 * 86_400;
+const POLICY_REFUSALS_PER_SANDBOX: u32 = 20;
+const POLICY_REFUSALS_SHOWN: usize = 20;
+
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+async fn recent_policy_refusals(
+    state: &AppState,
+    cookie: axum::http::HeaderValue,
+    org_id: &str,
+    policy: &PolicyRow,
+    can_admin: bool,
+) -> Vec<PolicyRefusalRow> {
+    if policy.usage.names.is_empty() {
+        return Vec::new();
+    }
+    let read = AuditRead {
+        kinds: vec![AuditEventKind::AUDIT_EVENT_KIND_REFUSED],
+        since_seconds: now_seconds().saturating_sub(POLICY_REFUSALS_WINDOW_SECONDS),
+        limit: POLICY_REFUSALS_PER_SANDBOX,
+        cursor: String::new(),
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for env_name in policy.usage.names.iter().take(10) {
+        let state = state.clone();
+        let cookie = cookie.clone();
+        let org_id = org_id.to_owned();
+        let env_name = env_name.clone();
+        let read = read.clone();
+        tasks.spawn(async move {
+            audit_connect::list_by_name(&state, cookie, &org_id, &env_name, &read).await
+        });
+    }
+    let mut refusals = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok(Ok(response)) = joined {
+            refusals.extend(policy_refusal_rows(
+                &response,
+                &policy.name,
+                policy.revision,
+                can_admin,
+            ));
+        }
+    }
+    refusals.sort_by_key(|a| std::cmp::Reverse(a.sort_seconds));
+    refusals.truncate(POLICY_REFUSALS_SHOWN);
+    refusals
+}
+
 async fn render_policy(
     state: &AppState,
     headers: &HeaderMap,
@@ -439,10 +517,19 @@ async fn render_policy(
         check_input,
     } = feedback;
     let continuation = policy_path(&organization.slug, name);
-    let detail = match network_policies_connect::get(state, cookie, &organization.id, name).await {
-        Ok(detail) => detail,
-        Err(error) => return connect_page_error(error, &continuation, headers),
-    };
+    let detail =
+        match network_policies_connect::get(state, cookie.clone(), &organization.id, name).await {
+            Ok(detail) => detail,
+            Err(error) => return connect_page_error(error, &continuation, headers),
+        };
+    let refusals = recent_policy_refusals(
+        state,
+        cookie,
+        &organization.id,
+        &detail.policy,
+        organization.can_admin,
+    )
+    .await;
     let (check, check_error) = if check_input.trim().is_empty() {
         (None, "")
     } else {
@@ -471,6 +558,7 @@ async fn render_policy(
         check_input: check_input.trim().to_owned(),
         check,
         check_error,
+        refusals,
     };
     let response = render_page(NetworkPolicyTemplate {
         view: dashboard,

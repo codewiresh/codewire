@@ -61,6 +61,29 @@
           <ul class="cw-list cw-network-policy-list">{% for name in page.policy.usage.names %}<li class="cw-list-row">{{ name }}</li>{% endfor %}</ul>
           {% if page.policy.usage.more() > 0 %}<p class="cw-network-policy-none">and {{ page.policy.usage.more() }} more</p>{% endif %}{% endif %}
         </section>
+        <section class="cw-section" aria-labelledby="network-policy-refusals-title">
+          <div class="cw-section-header"><div><h2 id="network-policy-refusals-title" class="cw-section-title">Recent refusals</h2></div></div>
+          {% if page.refusals.is_empty() %}<p class="cw-network-policy-none">No recent refusals in the last 7 days.</p>{% else %}
+          <ul class="cw-list cw-network-policy-list">
+            {% for refusal in page.refusals %}
+            <li class="cw-list-row cw-network-policy-refusal-row">
+              <div class="cw-network-policy-copy">
+                <p>{% for fragment in refusal.row.sentence %}{% include "sandbox-audit-fragment.html" %}{% endfor %}</p>
+                <p>{% if !refusal.environment_id.is_empty() %}<a class="cw-mono" href="/{{ organization.slug }}/{{ refusal.environment_id }}/audit/?kind=refused">{{ refusal.environment_name }}</a>{% else %}<span class="cw-mono">{{ refusal.environment_name }}</span>{% endif %}{% for detail in refusal.row.details %} · {% for fragment in detail %}{% include "sandbox-audit-fragment.html" %}{% endfor %}{% endfor %}</p>
+              </div>
+              {% match refusal.row.offer %}
+              {% when crate::routes::sandbox_audit::view::Offer::Allow with { revision, target, host, port, .. } %}
+              <form method="post" action="/{{ organization.slug }}/network-policies/{{ page.policy.name }}/_actions/allow"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="target" value="{{ host }}"><input type="hidden" name="ports" value="{{ port }}"><button class="cw-button cw-button--outline cw-button--small" type="submit" aria-label="Allow {{ target }} in {{ page.policy.name }}">Allow</button></form>
+              {% when crate::routes::sandbox_audit::view::Offer::Ask with { target } %}
+              <span class="cw-network-policy-used">Ask an owner or admin to allow {{ target }}</span>
+              {% when crate::routes::sandbox_audit::view::Offer::AllowedSince with (revision) %}
+              <span class="cw-network-policy-used">Allowed since rev {{ revision }}</span>
+              {% else %}
+              {% endmatch %}
+            </li>
+            {% endfor %}
+          </ul>{% endif %}
+        </section>
         <details class="cw-disclosure"><summary>Revision details</summary><dl class="cw-network-policy-details"><div><dt>Revision</dt><dd>{{ page.policy.revision }}</dd></div><div><dt>Digest</dt><dd><code>{{ page.policy.digest }}</code></dd></div></dl></details>
         {% if organization.can_admin %}
         <dialog class="cw-dialog" data-dialog id="delete-network-policy" aria-labelledby="delete-network-policy-title"><header class="cw-dialog-header"><h2 id="delete-network-policy-title">Delete {{ page.policy.name }}?</h2></header><div class="cw-dialog-body"><p>The policy and all its revisions are deleted. A policy that a Sandbox still selects can't be deleted.</p></div><footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button><form method="post" action="/{{ organization.slug }}/network-policies/{{ page.policy.name }}/_actions/delete"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><button class="cw-button cw-danger-button" type="submit">Delete</button></form></footer></dialog>

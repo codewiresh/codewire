@@ -243,3 +243,14 @@ pub(crate) struct SandboxInboundChannelsTemplate<'a> {
     pub(crate) channels: &'a crate::assistant_channels_connect::InboundChannelsView,
     pub(crate) csrf_token: &'a str,
 }
+
+#[derive(Template)]
+#[template(path = "sandbox-network-refusals.html")]
+pub(crate) struct SandboxNetworkRefusalsTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) environment_id: &'a str,
+    pub(crate) unavailable: bool,
+    pub(crate) error: &'a str,
+    pub(crate) rows: &'a [crate::routes::sandbox_audit::view::Row],
+    pub(crate) csrf_token: &'a str,
+}

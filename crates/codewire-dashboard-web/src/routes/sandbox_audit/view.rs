@@ -144,6 +144,20 @@ pub(crate) enum Fragment {
     },
 }
 
+/// Splits `pypi.org:443`, `[2001:db8::1]:8443`, or `203.0.113.9` into
+/// `(host, port)`, defaulting to port 443 when no port is present.
+pub(crate) fn split_target(target: &str) -> Option<(String, u32)> {
+    // An IPv6 address with a port is bracketed; a bare one has no port.
+    let (host, port) = match target.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') || host.starts_with('[') => {
+            (host, port.parse::<u32>().ok()?)
+        }
+        _ => (target, 443),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    (!host.is_empty() && (1..=65_535).contains(&port)).then(|| (host.to_owned(), port))
+}
+
 /// What a refused event offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Offer {
@@ -153,6 +167,15 @@ pub(crate) enum Offer {
         policy: String,
         revision: u32,
         target: String,
+        host: String,
+        port: String,
+    },
+    /// The Sandbox selects `locked` (a built-in that cannot be edited): offer
+    /// creating a new policy from `locked` with this destination.
+    CreateFromLocked {
+        target: String,
+        host: String,
+        port: String,
     },
     /// A member can't edit the policy.
     Ask {
@@ -252,16 +275,105 @@ fn offer(line: &Line, selected: Option<(&str, u32)>, can_edit: bool) -> Offer {
         return Offer::AllowedSince(revision);
     }
     match line.step(selected) {
-        Some(Step::Allow { policy, target }) if can_edit => Offer::Allow {
-            revision: selected.map_or(0, |(_, revision)| revision),
-            policy,
-            target,
-        },
+        Some(Step::Allow { policy, target }) if can_edit => {
+            let (host, port) = split_target(&target)
+                .map(|(h, p)| (h, p.to_string()))
+                .unwrap_or_else(|| (target.clone(), String::new()));
+            Offer::Allow {
+                revision: selected.map_or(0, |(_, revision)| revision),
+                policy,
+                target,
+                host,
+                port,
+            }
+        }
         Some(Step::Allow { target, .. }) => Offer::Ask { target },
-        // A new policy from `locked` is more than one step; Network
-        // policies makes it.
-        _ => Offer::None,
+        Some(Step::CreateFromLocked { target }) if can_edit => {
+            let (host, port) = split_target(&target)
+                .map(|(h, p)| (h, p.to_string()))
+                .unwrap_or_else(|| (target.clone(), String::new()));
+            Offer::CreateFromLocked { target, host, port }
+        }
+        Some(Step::CreateFromLocked { target }) => Offer::Ask { target },
+        None => Offer::None,
     }
+}
+
+/// Recent refusal rows for a Sandbox (Network access dialog), newest first.
+pub(crate) fn refusal_rows(
+    response: &ListAuditEventsResponse,
+    can_edit: bool,
+    limit: usize,
+) -> Vec<Row> {
+    let policy = response.policy.as_option();
+    let selected = policy.map(|policy| (policy.name.as_str(), policy.revision));
+    response
+        .events
+        .iter()
+        .filter(|event| event.kind.as_known() == Some(AuditEventKind::AUDIT_EVENT_KIND_REFUSED))
+        .take(limit)
+        .map(|event| {
+            let first = event.first.as_option().map_or(0, |time| time.seconds);
+            row(
+                &event.id,
+                codewire_audit_text::render(event),
+                first,
+                selected,
+                can_edit,
+                false,
+            )
+        })
+        .collect()
+}
+
+/// One refusal row attributed to a Sandbox on a policy's detail page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PolicyRefusalRow {
+    pub(crate) environment_id: String,
+    pub(crate) environment_name: String,
+    pub(crate) sort_seconds: i64,
+    pub(crate) row: Row,
+}
+
+/// Recent refusal rows for one Sandbox that were refused under `policy_name`.
+pub(crate) fn policy_refusal_rows(
+    response: &ListAuditEventsResponse,
+    policy_name: &str,
+    policy_revision: u32,
+    can_edit: bool,
+) -> Vec<PolicyRefusalRow> {
+    let environment = response.environment.as_option();
+    let environment_id = environment.map(|env| env.id.clone()).unwrap_or_default();
+    let environment_name = environment
+        .map(|env| {
+            if env.name.is_empty() {
+                env.id.clone()
+            } else {
+                env.name.clone()
+            }
+        })
+        .unwrap_or_default();
+    let selected = Some((policy_name, policy_revision));
+    response
+        .events
+        .iter()
+        .filter(|event| event.kind.as_known() == Some(AuditEventKind::AUDIT_EVENT_KIND_REFUSED))
+        .filter_map(|event| {
+            let line = codewire_audit_text::render(event);
+            let refusal = line.refusal.as_ref()?;
+            if refusal.policy != policy_name {
+                return None;
+            }
+            let first = event.first.as_option().map_or(0, |time| time.seconds);
+            let last = event.last.as_option().map_or(first, |time| time.seconds);
+            Some(PolicyRefusalRow {
+                environment_id: environment_id.clone(),
+                environment_name: environment_name.clone(),
+                sort_seconds: last.max(first),
+                row: row(&event.id, line, first, selected, can_edit, false),
+            })
+        })
+        .collect()
 }
 
 fn row(

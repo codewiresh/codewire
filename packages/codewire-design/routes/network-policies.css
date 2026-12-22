@@ -26,6 +26,9 @@
 .cw-network-policy-details div { display: grid; grid-template-columns: var(--control-width-sm) minmax(0, 1fr); gap: var(--space-2); }
 .cw-network-policy-details dt { color: var(--fg-tertiary); }
 .cw-network-policy-details dd { margin: 0; overflow-wrap: anywhere; }
+.cw-network-policy-refusal-row { align-items: center; gap: var(--space-3); }
+.cw-network-policy-refusal-row form { flex: none; margin: 0; }
+.cw-network-policy-refusal-row code { font-size: var(--text-code); }
 
 @media (max-width: 48rem) {
   .cw-network-policy-rule-row { grid-template-columns: minmax(0, 1fr) auto; }

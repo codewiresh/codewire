@@ -1,0 +1,46 @@
+<div class="cw-network-refusals-body">
+  <div class="cw-network-refusals-header">
+    <h4 id="sandbox-network-refusals-title" class="cw-label">Recent refusals</h4>
+    <a class="cw-text-action" href="/{{ organization.slug }}/{{ environment_id }}/audit/?kind=refused">Audit log</a>
+  </div>
+  <p class="cw-alert" role="status" data-workspace-network-refusals-status hidden></p>
+  {% if unavailable %}
+  <p class="cw-field-help">Recent refusals aren't available on this server yet.</p>
+  {% else if !error.is_empty() %}
+  <p class="cw-alert cw-alert--error" role="alert">{{ error }}</p>
+  {% else if rows.is_empty() %}
+  <p class="cw-field-help">Nothing refused in the last 7 days.</p>
+  {% else %}
+  <ul class="cw-list cw-network-refusal-list" aria-label="Recent egress refusals">
+    {% for row in rows %}
+    <li class="cw-list-row cw-network-refusal-row" data-event-id="{{ row.id }}">
+      <div class="cw-network-refusal-copy">
+        <p>{% for fragment in row.sentence %}{% include "sandbox-audit-fragment.html" %}{% endfor %}</p>
+        {% if !row.details.is_empty() %}<p class="cw-network-refusal-meta">{% for detail in row.details %}{% if !loop.first %} · {% endif %}{% for fragment in detail %}{% include "sandbox-audit-fragment.html" %}{% endfor %}{% endfor %}</p>{% endif %}
+      </div>
+      {% match row.offer %}
+      {% when crate::routes::sandbox_audit::view::Offer::Allow with { policy, revision, target, .. } %}
+      <div class="cw-network-refusal-action">
+        <form method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/network-refusals/allow" data-workspace-network-refusal-allow>
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <input type="hidden" name="policy" value="{{ policy }}">
+          <input type="hidden" name="revision" value="{{ revision }}">
+          <input type="hidden" name="target" value="{{ target }}">
+          <button class="cw-button cw-button--outline cw-button--small" type="submit" aria-label="Allow {{ target }} in {{ policy }}">Allow</button>
+        </form>
+      </div>
+      {% when crate::routes::sandbox_audit::view::Offer::CreateFromLocked with { target, host, port } %}
+      <div class="cw-network-refusal-action">
+        <a class="cw-button cw-button--outline cw-button--small" href="/{{ organization.slug }}/network-policies/?create=1&amp;target={{ host }}&amp;ports={{ port }}">Make a policy from locked with {{ target }}</a>
+      </div>
+      {% when crate::routes::sandbox_audit::view::Offer::Ask with { target } %}
+      <div class="cw-network-refusal-action"><span class="cw-network-refusal-note">Ask an owner or admin to allow {{ target }}</span></div>
+      {% when crate::routes::sandbox_audit::view::Offer::AllowedSince with (revision) %}
+      <div class="cw-network-refusal-action"><span class="cw-network-refusal-note">Allowed since rev {{ revision }}</span></div>
+      {% else %}
+      {% endmatch %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</div>

@@ -215,7 +215,9 @@ fn only_the_refusal_a_rule_can_allow_now_offers_allow_and_only_to_an_admin() {
             &Offer::Allow {
                 policy: "walk-docs".into(),
                 revision: 2,
-                target: "pypi.org:443".into()
+                target: "pypi.org:443".into(),
+                host: "pypi.org".into(),
+                port: "443".into(),
             },
             &Offer::None,
             &Offer::AllowedSince(2),
@@ -346,4 +348,65 @@ fn allow_targets_become_one_rule_on_one_port() {
     assert_eq!(rule_of("pypi.org:0"), None);
     assert_eq!(rule_of("pypi.org:x"), None);
     assert_eq!(rule_of(""), None);
+}
+
+#[test]
+fn locked_builtin_refusal_offers_create_policy_for_admin_and_ask_for_member() {
+    let mut response = walk_docs("");
+    response.policy = AuditPolicyRevision {
+        name: "locked".into(),
+        revision: 0,
+        ..Default::default()
+    }
+    .into();
+    response.events = vec![AuditEvent {
+        id: "aud_locked".into(),
+        kind: AuditEventKind::AUDIT_EVENT_KIND_REFUSED.into(),
+        first: time(TODAY + 14 * 3_600).into(),
+        last: time(TODAY + 14 * 3_600 + 60).into(),
+        count: 2,
+        actor: AuditActor {
+            actor: Some(AuditSandbox::default().into()),
+            ..Default::default()
+        }
+        .into(),
+        detail: Some(
+            AuditRefusal {
+                destination: "pypi.org".into(),
+                port: Some(443),
+                protocol: AuditProtocol::AUDIT_PROTOCOL_TCP.into(),
+                reason: "name_not_allowed".into(),
+                source: "network".into(),
+                policy: "locked".into(),
+                revision: 0,
+                ..Default::default()
+            }
+            .into(),
+        ),
+        ..Default::default()
+    }];
+    let filters = Filters::parse("");
+    let admin = view::page(&response, &filters, NOW, true);
+    assert_eq!(
+        admin.days[0].rows[0].offer,
+        Offer::CreateFromLocked {
+            target: "pypi.org:443".into(),
+            host: "pypi.org".into(),
+            port: "443".into(),
+        }
+    );
+    let admin_html = render(admin, filters.clone(), true);
+    assert!(admin_html.contains(
+        r#"href="/acme/network-policies/?create=1&amp;target=pypi.org&amp;ports=443">Make a policy from locked with pypi.org:443</a>"#
+    ));
+    let member = view::page(&response, &filters, NOW, false);
+    assert_eq!(
+        member.days[0].rows[0].offer,
+        Offer::Ask {
+            target: "pypi.org:443".into(),
+        }
+    );
+    let member_html = render(member, filters, false);
+    assert!(!member_html.contains("Make a policy from locked"));
+    assert!(member_html.contains("Ask an owner or admin to allow pypi.org:443"));
 }

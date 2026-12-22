@@ -5,7 +5,8 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use codewire_proto::codewire::v1::{
-    EnvironmentDesktopWallpaper, EnvironmentVisibility, UpdateEnvironmentNetworkPolicyRequest,
+    AuditEventKind, EnvironmentDesktopWallpaper, EnvironmentVisibility,
+    UpdateEnvironmentNetworkPolicyRequest,
 };
 use connectrpc::ErrorCode;
 use serde::Deserialize;
@@ -22,13 +23,16 @@ use super::{
 };
 use crate::{
     assistant_channels_connect::{self, InboundChannelsView},
+    audit_connect::{self, AuditRead},
     environment_connect, environment_sources,
     error::WebError,
     network_policies_connect,
     response::{error_page, login_redirect, render_template},
     security::csrf_cookie_value,
     state::AppState,
-    templates::{SandboxInboundChannelsTemplate, SandboxSettingsTemplate},
+    templates::{
+        SandboxInboundChannelsTemplate, SandboxNetworkRefusalsTemplate, SandboxSettingsTemplate,
+    },
 };
 
 pub(super) async fn fragment(
@@ -227,6 +231,228 @@ pub(super) async fn update_network_policy(
         )
             .into_response(),
         Err(_) => mutation_redirect(path, "", "network-policy-change-failed", &headers),
+    }
+}
+
+const RECENT_REFUSALS_WINDOW_SECONDS: i64 = 7 * 86_400;
+const RECENT_REFUSALS_LIMIT: u32 = 20;
+const RECENT_REFUSALS_SHOWN: usize = 10;
+
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+pub(super) async fn network_refusals_fragment(
+    State(state): State<AppState>,
+    Path((slug, environment_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !canonical_environment_id(&environment_id)
+        || !codewire_server_core::organization_slug::valid_organization_slug(&slug)
+    {
+        return error_page(WebError::NotFound);
+    }
+    let path = terminal_path(&slug, &environment_id);
+    let (_, organization, cookie) =
+        match get_context_without_rail(&state, &headers, &slug, &path).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
+    let read = AuditRead {
+        kinds: vec![AuditEventKind::AUDIT_EVENT_KIND_REFUSED],
+        since_seconds: now_seconds().saturating_sub(RECENT_REFUSALS_WINDOW_SECONDS),
+        limit: RECENT_REFUSALS_LIMIT,
+        cursor: String::new(),
+    };
+    let (unavailable, error, rows) =
+        match audit_connect::list(&state, cookie, &organization.id, &environment_id, &read).await {
+            Ok(response) => (
+                false,
+                "",
+                super::sandbox_audit::view::refusal_rows(
+                    &response,
+                    organization.can_admin,
+                    RECENT_REFUSALS_SHOWN,
+                ),
+            ),
+            Err(error) if error.code == ErrorCode::Unimplemented => (true, "", Vec::new()),
+            Err(error) if error.code == ErrorCode::DeadlineExceeded => {
+                (false, "Reading recent refusals took too long.", Vec::new())
+            }
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::Unauthenticated | ErrorCode::NotFound | ErrorCode::PermissionDenied
+                ) =>
+            {
+                return connect_page_error(error, &path, &headers);
+            }
+            Err(_) => (false, "Recent refusals could not be loaded.", Vec::new()),
+        };
+    render_template(
+        StatusCode::OK,
+        SandboxNetworkRefusalsTemplate {
+            organization: &organization,
+            environment_id: &environment_id,
+            unavailable,
+            error,
+            rows: &rows,
+            csrf_token: csrf_cookie_value(&headers).unwrap_or_default(),
+        },
+    )
+}
+
+#[derive(Deserialize)]
+pub(super) struct AllowRefusalSubmission {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    policy: String,
+    revision: u32,
+    target: String,
+}
+
+pub(super) async fn allow_network_refusal(
+    State(state): State<AppState>,
+    Path((slug, environment_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(form): Form<AllowRefusalSubmission>,
+) -> Response {
+    let want_json = accepts_json(&headers);
+    if !canonical_environment_id(&environment_id)
+        || !codewire_server_core::organization_slug::valid_organization_slug(&slug)
+    {
+        return if want_json {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "ok": false, "error": "Sandbox not found." })),
+            )
+                .into_response()
+        } else {
+            error_page(WebError::NotFound)
+        };
+    }
+    let path = terminal_path(&slug, &environment_id);
+    let (_, organization, cookie) = match action_context_without_rail(
+        &state,
+        &headers,
+        &slug,
+        &form.csrf,
+        path.clone(),
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => {
+            if want_json {
+                let status = if response.status().is_redirection() {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    response.status()
+                };
+                let error = if status == StatusCode::UNAUTHORIZED {
+                    "unauthenticated"
+                } else {
+                    "The policy could not be changed. Try again."
+                };
+                return (
+                    status,
+                    Json(serde_json::json!({ "ok": false, "error": error })),
+                )
+                    .into_response();
+            }
+            return response;
+        }
+    };
+    if !organization.can_admin {
+        return if want_json {
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Only an organization owner or admin can change network policies.",
+                })),
+            )
+                .into_response()
+        } else {
+            mutation_redirect(path, "", "not-authorized", &headers)
+        };
+    }
+    let Some(rule) = super::sandbox_audit::rule(&form.target) else {
+        return if want_json {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "The policy could not be changed. Try again.",
+                })),
+            )
+                .into_response()
+        } else {
+            mutation_redirect(path, "", "network-policy-change-failed", &headers)
+        };
+    };
+    let result = network_policies_connect::update(
+        &state,
+        cookie.clone(),
+        &organization.id,
+        &form.policy,
+        &[rule],
+        &[],
+        form.revision,
+    )
+    .await;
+    match result {
+        Ok(()) if want_json => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "message": "Allowed. New refusals of it stop once the Sandbox enforces the new revision.",
+            })),
+        )
+            .into_response(),
+        Ok(()) => mutation_redirect(path, "network-policy-updated", "", &headers),
+        Err(error) if error.code == ErrorCode::Unauthenticated && want_json => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "unauthenticated" })),
+        )
+            .into_response(),
+        Err(error) if error.code == ErrorCode::Unauthenticated => login_redirect(&path, &headers),
+        Err(_) => {
+            let current =
+                network_policies_connect::get(&state, cookie, &organization.id, &form.policy)
+                    .await
+                    .map(|detail| detail.policy.revision);
+            let conflict = current.is_ok_and(|current| current != form.revision);
+            if want_json {
+                let (status, error) = if conflict {
+                    (
+                        StatusCode::CONFLICT,
+                        "The policy changed since this list was read. Look again before allowing.",
+                    )
+                } else {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "The policy could not be changed. Try again.",
+                    )
+                };
+                (status, Json(serde_json::json!({ "ok": false, "error": error }))).into_response()
+            } else {
+                mutation_redirect(
+                    path,
+                    "",
+                    if conflict {
+                        "revision"
+                    } else {
+                        "network-policy-change-failed"
+                    },
+                    &headers,
+                )
+            }
+        }
     }
 }
 
@@ -1354,5 +1580,297 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some(format!("/synthetic/{ENV_ID}/?message=identity-group-revoked").as_str())
         );
+    }
+
+    #[test]
+    fn sandbox_network_refusals_template_renders_allow_create_from_locked_ask_and_empty_states() {
+        use crate::routes::sandbox_audit::view::{Fragment, Offer, Row};
+        use crate::templates::SandboxNetworkRefusalsTemplate;
+
+        let organization = OrganizationContext::from_row(&crate::view::OrganizationRow {
+            id: ORG.into(),
+            name: "Synthetic".into(),
+            slug: "synthetic".into(),
+            billing_plan: "none".into(),
+            role: "Admin",
+            can_admin: true,
+            url: "/synthetic/".into(),
+            joined: String::new(),
+            only_owner: false,
+            agent_chat: false,
+            automations: false,
+            gvisor_environments: false,
+            tailscale: false,
+            cloud_activation_pending: false,
+            assistant_channels: false,
+            artifacts: false,
+            mesh_inbox: false,
+            otel_export: false,
+        });
+        let row = |id: &str, offer: Offer| Row {
+            id: id.into(),
+            kind: "refused",
+            label: "Refused",
+            tone: "warning",
+            time: Fragment::Time {
+                iso: "2026-11-23T14:38:00Z".into(),
+                text: "14:38".into(),
+            },
+            sentence: vec![
+                Fragment::Text("Refused ".into()),
+                Fragment::Code("pypi.org:443".into()),
+                Fragment::Text(" (tcp)".into()),
+            ],
+            details: vec![vec![Fragment::Text("name not allowed".into())]],
+            offer,
+        };
+
+        let rows = vec![
+            row(
+                "aud_allow",
+                Offer::Allow {
+                    policy: "docs".into(),
+                    revision: 2,
+                    target: "pypi.org:443".into(),
+                    host: "pypi.org".into(),
+                    port: "443".into(),
+                },
+            ),
+            row(
+                "aud_locked",
+                Offer::CreateFromLocked {
+                    target: "crates.io:443".into(),
+                    host: "crates.io".into(),
+                    port: "443".into(),
+                },
+            ),
+            row(
+                "aud_ask",
+                Offer::Ask {
+                    target: "docs.rs:443".into(),
+                },
+            ),
+            row("aud_done", Offer::AllowedSince(3)),
+        ];
+        let html = SandboxNetworkRefusalsTemplate {
+            organization: &organization,
+            environment_id: ENV_ID,
+            unavailable: false,
+            error: "",
+            rows: &rows,
+            csrf_token: CSRF,
+        }
+        .render()
+        .expect("render refusals fragment");
+        assert!(html.contains("Recent refusals"));
+        assert!(html.contains(&format!(
+            r#"action="/synthetic/{ENV_ID}/_actions/network-refusals/allow""#
+        )));
+        assert!(html.contains("data-workspace-network-refusal-allow"));
+        assert!(html.contains(
+            r#"href="/synthetic/network-policies/?create=1&amp;target=crates.io&amp;ports=443">Make a policy from locked with crates.io:443</a>"#
+        ));
+        assert!(html.contains("Ask an owner or admin to allow docs.rs:443"));
+        assert!(html.contains("Allowed since rev 3"));
+
+        let empty_html = SandboxNetworkRefusalsTemplate {
+            organization: &organization,
+            environment_id: ENV_ID,
+            unavailable: false,
+            error: "",
+            rows: &[],
+            csrf_token: CSRF,
+        }
+        .render()
+        .expect("render empty refusals");
+        assert!(empty_html.contains("Nothing refused in the last 7 days."));
+
+        let unavailable_html = SandboxNetworkRefusalsTemplate {
+            organization: &organization,
+            environment_id: ENV_ID,
+            unavailable: true,
+            error: "",
+            rows: &[],
+            csrf_token: CSRF,
+        }
+        .render()
+        .expect("render unavailable refusals");
+        assert!(unavailable_html.contains("Recent refusals aren't available on this server yet."));
+    }
+
+    #[tokio::test]
+    async fn allow_network_refusal_enforces_csrf_origin_admin_role_and_returns_json() {
+        use codewire_proto::codewire::v1::{GetNetworkPolicyResponse, NetworkPolicy};
+        let role = std::sync::Arc::new(std::sync::Mutex::new(OrgRole::Member));
+        let fail_conflict = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let role_for_server = role.clone();
+        let conflict_for_server = fail_conflict.clone();
+        let upstream = serve(Router::new().fallback(any(move |request: axum::extract::Request| {
+            let role = role_for_server.clone();
+            let fail_conflict = conflict_for_server.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                if path == "/api/auth/get-session" {
+                    return Json(serde_json::json!({"user": {"id": "synthetic-account", "email": "synthetic@example.test", "two_factor_enabled": true}})).into_response();
+                }
+                if path.ends_with("/ListOrganizations") {
+                    let current_role = *role.lock().unwrap();
+                    let bytes = ListOrganizationsResponse {
+                        organizations: vec![OrganizationMembership {
+                            organization: Some(Organization {
+                                id: ORG.into(),
+                                name: "Synthetic".into(),
+                                slug: "synthetic".into(),
+                                ..Default::default()
+                            })
+                            .into(),
+                            role: current_role.into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }
+                    .encode_to_vec();
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/proto")],
+                        bytes,
+                    )
+                        .into_response();
+                }
+                if path.ends_with("/UpdateNetworkPolicy") {
+                    if fail_conflict.load(std::sync::atomic::Ordering::SeqCst) {
+                        return (
+                            StatusCode::PRECONDITION_FAILED,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"code":"failed_precondition","message":"stale revision"}"#,
+                        )
+                            .into_response();
+                    }
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/proto")],
+                        Vec::<u8>::new(),
+                    )
+                        .into_response();
+                }
+                if path.ends_with("/GetNetworkPolicy") {
+                    let bytes = GetNetworkPolicyResponse {
+                        policy: Some(NetworkPolicy {
+                            id: "pol-1".into(),
+                            name: "docs".into(),
+                            revision: 5,
+                            ..Default::default()
+                        })
+                        .into(),
+                        hosted_policies_enforced: true,
+                        ..Default::default()
+                    }
+                    .encode_to_vec();
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/proto")],
+                        bytes,
+                    )
+                        .into_response();
+                }
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+        })))
+        .await;
+
+        let dashboard = serve(crate::app(config(&upstream.origin))).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+            .build()
+            .unwrap();
+        let url = format!(
+            "{}/synthetic/{ENV_ID}/_actions/network-refusals/allow",
+            dashboard.origin
+        );
+
+        // Wrong Origin is refused before touching upstream.
+        let bad_origin = client
+            .post(&url)
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::ACCEPT, "application/json")
+            .header(
+                header::COOKIE,
+                format!("codewire.session_token=synthetic; codewire_ssr_csrf={CSRF}"),
+            )
+            .form(&[
+                ("_csrf", CSRF),
+                ("policy", "docs"),
+                ("revision", "2"),
+                ("target", "pypi.org:443"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // Member cannot edit policies.
+        let member = client
+            .post(&url)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::ACCEPT, "application/json")
+            .header(
+                header::COOKIE,
+                format!("codewire.session_token=synthetic; codewire_ssr_csrf={CSRF}"),
+            )
+            .form(&[
+                ("_csrf", CSRF),
+                ("policy", "docs"),
+                ("revision", "2"),
+                ("target", "pypi.org:443"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member.status(), StatusCode::FORBIDDEN);
+
+        // Admin succeeds and gets JSON without reload.
+        *role.lock().unwrap() = OrgRole::Admin;
+        let allowed = client
+            .post(&url)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::ACCEPT, "application/json")
+            .header(
+                header::COOKIE,
+                format!("codewire.session_token=synthetic; codewire_ssr_csrf={CSRF}"),
+            )
+            .form(&[
+                ("_csrf", CSRF),
+                ("policy", "docs"),
+                ("revision", "2"),
+                ("target", "pypi.org:443"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        let body: serde_json::Value = allowed.json().await.unwrap();
+        assert_eq!(body["ok"], serde_json::json!(true));
+
+        // Stale revision returns 409 Conflict.
+        fail_conflict.store(true, std::sync::atomic::Ordering::SeqCst);
+        let conflict = client
+            .post(&url)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::ACCEPT, "application/json")
+            .header(
+                header::COOKIE,
+                format!("codewire.session_token=synthetic; codewire_ssr_csrf={CSRF}"),
+            )
+            .form(&[
+                ("_csrf", CSRF),
+                ("policy", "docs"),
+                ("revision", "2"),
+                ("target", "pypi.org:443"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
     }
 }

@@ -96,6 +96,7 @@ pub(super) async fn page(
     let read = AuditRead {
         kinds: filters.proto_kinds(),
         since_seconds: now() - filters.range_seconds(),
+        limit: 0,
         cursor: filters.cursor.clone(),
     };
     let mut page =
@@ -141,17 +142,10 @@ pub(super) async fn page(
 }
 
 /// `pypi.org:443` as the policy's rule: a target and its one port.
-fn rule(target: &str) -> Option<RuleInput> {
-    // An IPv6 address with a port is bracketed; a bare one has no port.
-    let (host, port) = match target.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') || host.starts_with('[') => {
-            (host, port.parse::<u32>().ok()?)
-        }
-        _ => (target, 443),
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    (!host.is_empty() && (1..=65_535).contains(&port)).then(|| RuleInput {
-        target: host.to_owned(),
+pub(crate) fn rule(target: &str) -> Option<RuleInput> {
+    let (host, port) = view::split_target(target)?;
+    Some(RuleInput {
+        target: host,
         ports: vec![port],
     })
 }

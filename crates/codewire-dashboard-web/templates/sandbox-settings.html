@@ -151,6 +151,9 @@
     <input type="hidden" name="_csrf" value="{{ csrf_token }}">
     <button class="cw-button cw-button--accent cw-button--pill" type="submit" hidden data-workspace-network-save>Save network policy</button>
   </form>
+  <section class="cw-sandbox-inline cw-network-refusals" aria-labelledby="sandbox-network-refusals-title" data-workspace-network-refusals data-refusals-url="/{{ organization.slug }}/{{ environment_id }}/_fragments/network-refusals" data-organization-id="{{ organization.id }}" data-environment-id="{{ environment_id }}" hx-get="/{{ organization.slug }}/{{ environment_id }}/_fragments/network-refusals" hx-trigger="load" hx-target="this">
+    <p class="cw-field-help" role="status">Loading recent refusals…</p>
+  </section>
 </section>
 <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-ports" data-workspace-detail="ports" hidden>
   <header class="cw-create-section-label cw-sandbox-subpage-header">
