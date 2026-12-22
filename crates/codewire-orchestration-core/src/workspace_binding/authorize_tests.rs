@@ -390,3 +390,76 @@ async fn direct_confidential_pod_binds_without_warm_pool_label_and_requires_slot
     assert!(!authorize::is_direct_confidential_pod(&controlled));
     assert!(!authorize::direct_bindable_pod(&controlled, &identity));
 }
+
+#[tokio::test]
+async fn metal_v2_resumed_vm_with_rotated_pod_uid_is_authorized_and_fails_closed_on_mismatch() {
+    let vm_name = "sandbox-env-metal-resume";
+    let persistent_uid = "11111111-1111-4111-8111-111111111111";
+    let rotated_pod_uid = "22222222-2222-4222-8222-222222222222";
+    let metal_ns = crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
+
+    let make_identity = |ns: &'static str| async move {
+        let mut review = valid_review();
+        let user = review.user.as_mut().unwrap();
+        user.username = Some(format!("system:serviceaccount:{ns}:codewire-sandbox"));
+        let extra = user.extra.as_mut().unwrap();
+        extra.insert(
+            "authentication.kubernetes.io/pod-name".into(),
+            vec![vm_name.into()],
+        );
+        extra.insert(
+            "authentication.kubernetes.io/pod-uid".into(),
+            vec![rotated_pod_uid.into()],
+        );
+        let cluster = FakeCluster::new(review, Vec::new(), Vec::new());
+        let driver = crate::runtime::kubernetes::KubernetesDriver::shared(
+            cluster.client(),
+            Default::default(),
+        );
+        driver
+            .review_member_credential(&valid_bearer())
+            .await
+            .unwrap()
+    };
+
+    let identity = make_identity(metal_ns).await;
+    let mut pod = workspace_pod();
+    pod.metadata.name = Some(vm_name.into());
+    pod.metadata.namespace = Some(metal_ns.into());
+    pod.metadata.uid = Some(rotated_pod_uid.into());
+    pod.metadata.owner_references = None;
+    pod.metadata
+        .labels
+        .get_or_insert_with(Default::default)
+        .insert(
+            crate::sandbox::RUNTIME_PROFILE_LABEL.into(),
+            metal_ns.into(),
+        );
+    let mut member = member_facts(&pod).unwrap();
+    let mut binding = binding(WorkspaceCredentialScope::Pod);
+    binding.namespace = metal_ns.into();
+    binding.pod_name = vm_name.into();
+    binding.pod_uid = rotated_pod_uid.into();
+    binding.claim_uid = persistent_uid.into();
+    binding.sandbox_uid = persistent_uid.into();
+
+    assert!(authorize::direct_bound_pod(&member, &identity, &binding));
+
+    // Mismatched claim_uid vs sandbox_uid must still fail closed.
+    let mut mismatched = binding.clone();
+    mismatched.sandbox_uid = "33333333-3333-4333-8333-333333333333".into();
+    assert!(!authorize::direct_bound_pod(
+        &member,
+        &identity,
+        &mismatched
+    ));
+
+    // Non-metal-v2 namespaces must still require claim_uid == sandbox_uid == pod_uid.
+    member.namespace = Some("dev".into());
+    let k8s_identity = make_identity("dev").await;
+    assert!(!authorize::direct_bound_pod(
+        &member,
+        &k8s_identity,
+        &binding
+    ));
+}

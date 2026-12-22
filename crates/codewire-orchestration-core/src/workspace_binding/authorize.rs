@@ -89,10 +89,16 @@ pub(super) fn direct_bound_pod(
     identity: &VerifiedPodIdentity,
     binding: &LiveBinding,
 ) -> bool {
+    let uids_match = if is_metal_v2_member(member) {
+        // Resumed metal-v2 VMs keep their persistent claim_uid/sandbox_uid
+        // across stop_vm -> start_vm while rotating per-boot pod_uid (#8109).
+        binding.claim_uid == binding.sandbox_uid && !binding.claim_uid.is_empty()
+    } else {
+        binding.claim_uid == identity.pod_uid() && binding.sandbox_uid == identity.pod_uid()
+    };
     direct_bindable_pod(member, identity)
         && label(member, LABEL_ENV_ID) == Some(binding.environment_id.as_str())
-        && binding.claim_uid == identity.pod_uid()
-        && binding.sandbox_uid == identity.pod_uid()
+        && uids_match
         && binding.credential_scope == crate::environment_auth::WorkspaceCredentialScope::Pod
 }
 

@@ -52,10 +52,12 @@ use crate::start_metrics::{CreateMilestone, StartPath, StartStage};
 use crate::worker::{JobPayload, WorkerContext};
 
 /// Total budget for the post-bind `cw-daemon` readiness probe on `metal-v2`.
-const METAL_DAEMON_STATUS_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// Sized to cover cold/golden-restore boots under sustained churn when the
+/// warm pool is refilling (fast warm hits still return in ~100ms).
+const METAL_DAEMON_STATUS_TIMEOUT: Duration = Duration::from_millis(8_000);
 /// Retry window while `cw-daemon` finishes `BindWorkspace` and flips
 /// `Starting -> Ready` with `WORKSPACE_DEFAULTS_DIAGNOSTIC`.
-const METAL_DAEMON_RETRY_WINDOW: Duration = Duration::from_millis(1_500);
+const METAL_DAEMON_RETRY_WINDOW: Duration = Duration::from_millis(7_500);
 /// Tight poll cadence once `host_key_notifications` signals the guest bound.
 const METAL_DAEMON_RETRY_POLL: Duration = Duration::from_millis(3);
 /// Fallback wait before first tunnel probe when `host_key_notifications` is

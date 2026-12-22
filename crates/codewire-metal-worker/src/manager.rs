@@ -76,6 +76,15 @@ pub(crate) struct StagedMigration {
     pub(crate) receive_task: Option<TargetReceiveTask>,
 }
 
+enum StopVmAcquisition {
+    AlreadyStopped(VmRecord),
+    AlreadyStopping(VmRecord),
+    Acquired {
+        record: VmRecord,
+        handle: Option<VmmHandle>,
+    },
+}
+
 pub(crate) struct ManagedVm {
     pub(crate) record: VmRecord,
     pub(crate) uid_slot: UidSlot,
@@ -88,6 +97,7 @@ pub(crate) struct ManagedVm {
     pub(crate) pending_migration: Option<StagedMigration>,
     pub(crate) uffd_session: Option<Arc<ActiveUffdSession>>,
     pub(crate) restore_generation: Option<u64>,
+    pub(crate) stopping: bool,
 }
 
 pub(crate) struct LaunchingVm {
@@ -891,6 +901,7 @@ impl MetalVmManager {
             pending_migration: None,
             uffd_session,
             restore_generation: None,
+            stopping: false,
         };
 
         {
@@ -929,26 +940,48 @@ impl MetalVmManager {
         records
     }
 
-    pub async fn stop_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
-        let handle = {
+    fn begin_stop_vm(&self, vm_id: &str) -> Result<StopVmAcquisition, WorkerError> {
+        let mut shard = self
+            .shard_for(vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let vm = match shard.get_mut(vm_id) {
+            Some(ShardSlot::Ready(vm)) => vm,
+            _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+        };
+        if vm.record.phase == VmPhase::Stopped {
+            return Ok(StopVmAcquisition::AlreadyStopped(vm.record.clone()));
+        }
+        if vm.stopping {
+            return Ok(StopVmAcquisition::AlreadyStopping(vm.record.clone()));
+        }
+        vm.stopping = true;
+        if let Some(session) = vm.uffd_session.take() {
+            session.cancel_and_abort();
+        }
+        let handle = vm.vmm.take();
+        Ok(StopVmAcquisition::Acquired {
+            record: vm.record.clone(),
+            handle,
+        })
+    }
+
+    async fn finish_stop_vm(
+        &self,
+        vm_id: &str,
+        handle: Option<VmmHandle>,
+    ) -> Result<VmRecord, WorkerError> {
+        if let Some(handle) = handle
+            && let Err(err) = self.vmm.stop(vm_id, &handle).await
+        {
             let mut shard = self
                 .shard_for(vm_id)
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let vm = match shard.get_mut(vm_id) {
-                Some(ShardSlot::Ready(vm)) => vm,
-                _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
-            };
-            if vm.record.phase == VmPhase::Stopped {
-                return Ok(vm.record.clone());
+            if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id) {
+                vm.stopping = false;
             }
-            if let Some(session) = vm.uffd_session.take() {
-                session.cancel_and_abort();
-            }
-            vm.vmm.take()
-        };
-        if let Some(handle) = handle {
-            self.vmm.stop(vm_id, &handle).await?;
+            return Err(err);
         }
         let mut shard = self
             .shard_for(vm_id)
@@ -958,6 +991,7 @@ impl MetalVmManager {
             Some(ShardSlot::Ready(vm)) => vm,
             _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
         };
+        vm.stopping = false;
         let was_stopped = vm.record.phase == VmPhase::Stopped;
         vm.record.phase = VmPhase::Stopped;
         vm.record.stopped_at = Some(OffsetDateTime::now_utc());
@@ -965,6 +999,42 @@ impl MetalVmManager {
             self.release_compute(vm.record.resources.vcpus, vm.record.resources.memory_mib);
         }
         Ok(vm.record.clone())
+    }
+
+    pub async fn stop_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
+        match self.begin_stop_vm(vm_id)? {
+            StopVmAcquisition::AlreadyStopped(record) => Ok(record),
+            StopVmAcquisition::AlreadyStopping(_) => Err(WorkerError::InvalidStateTransition {
+                from: "stopping",
+                action: "stop",
+            }),
+            StopVmAcquisition::Acquired { handle, .. } => self.finish_stop_vm(vm_id, handle).await,
+        }
+    }
+
+    /// Initiate `stop_vm` asynchronously and return the current `VmRecord`
+    /// immediately so orchestration `scale_down` never trips its 30s
+    /// external-mutation timeout during large-RAM hibernate captures (#8109).
+    /// Callers poll `GET /v1/vms/{vm_id}` until `phase == VmPhase::Stopped`.
+    pub fn start_stop_vm_async(self: &Arc<Self>, vm_id: &str) -> Result<VmRecord, WorkerError> {
+        match self.begin_stop_vm(vm_id)? {
+            StopVmAcquisition::AlreadyStopped(record)
+            | StopVmAcquisition::AlreadyStopping(record) => Ok(record),
+            StopVmAcquisition::Acquired { record, handle } => {
+                let manager = Arc::clone(self);
+                let vm_id = vm_id.to_owned();
+                tokio::spawn(async move {
+                    if let Err(err) = manager.finish_stop_vm(&vm_id, handle).await {
+                        tracing::warn!(
+                            vm_id = %vm_id,
+                            error = %err,
+                            "async stop_vm failed"
+                        );
+                    }
+                });
+                Ok(record)
+            }
+        }
     }
 
     pub async fn start_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
@@ -989,6 +1059,12 @@ impl MetalVmManager {
                 return Err(WorkerError::EpochFencingViolation(format!(
                     "VM {vm_id} is staged for live migration and cannot unpause without a verified EpochCertificate"
                 )));
+            }
+            if vm.stopping {
+                return Err(WorkerError::InvalidStateTransition {
+                    from: "stopping",
+                    action: "start",
+                });
             }
             if vm.record.phase == VmPhase::Running {
                 return Ok(vm.record.clone());
@@ -1184,6 +1260,12 @@ impl MetalVmManager {
                 return Err(WorkerError::EpochFencingViolation(format!(
                     "VM {vm_id} is staged for live migration and cannot unpause without a verified EpochCertificate"
                 )));
+            }
+            if vm.stopping {
+                return Err(WorkerError::InvalidStateTransition {
+                    from: "stopping",
+                    action: "resume",
+                });
             }
             if vm.record.phase == VmPhase::Running {
                 return Ok(vm.record.clone());
@@ -2740,5 +2822,75 @@ mod tests {
             ),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn start_stop_vm_async_transitions_to_stopped_and_releases_compute() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(
+            MetalVmManager::new(
+                WorkerConfig {
+                    node_name: "metal-async-stop-test".into(),
+                    state_root: dir.path().join("state"),
+                    snapshot_root: dir.path().join("snaps"),
+                    kernel_path: dir.path().join("vmlinux"),
+                    total_vcpus: 8,
+                    total_memory_mib: 16384,
+                    max_vms: 4,
+                    uid_base: 200_000,
+                },
+                Arc::new(InMemoryCgroupManager::default()),
+                Arc::new(InMemoryNetnsManager::default()),
+                Arc::new(crate::vmm::InProcessVmmBackend::default()),
+            )
+            .unwrap(),
+        );
+        manager
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-async-stop-1".into(),
+                environment_id: "env-async-stop-1".into(),
+                organization_id: "org-1".into(),
+                claim_uid: "33333333-3333-4333-8333-333333333333".into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 2,
+                    memory_mib: 2048,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "cwmv2.daemon.sandbox-async-stop-1.secret".into(),
+                egress_token: "cwmv2.egress.sandbox-async-stop-1.secret".into(),
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: None,
+            })
+            .await
+            .unwrap();
+
+        let _ = manager
+            .start_stop_vm_async("sandbox-async-stop-1")
+            .expect("first async stop succeeds");
+        let _ = manager
+            .start_stop_vm_async("sandbox-async-stop-1")
+            .expect("idempotent repeat async stop succeeds");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let rec = manager.get_vm("sandbox-async-stop-1").unwrap();
+            if rec.phase == VmPhase::Stopped {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "async stop did not reach Stopped"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(manager.used_vcpus.load(Ordering::Acquire), 0);
+        assert_eq!(manager.used_memory_mib.load(Ordering::Acquire), 0);
     }
 }

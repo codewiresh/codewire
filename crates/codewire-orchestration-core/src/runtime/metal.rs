@@ -848,6 +848,9 @@ impl RuntimeLifecycle for MetalDriver {
         let Some((_, rec)) = self.find_vm(&vm_id).await? else {
             return Ok(Vec::new());
         };
+        if matches!(rec.phase, VmPhase::Stopped | VmPhase::Terminated) {
+            return Ok(Vec::new());
+        }
         let uid = rec.pod_uid().to_owned();
         Ok(vec![Incarnation {
             name: rec.vm_id,
@@ -857,7 +860,11 @@ impl RuntimeLifecycle for MetalDriver {
 
     async fn scale_down(&self, claim: &ClaimRef) -> anyhow::Result<()> {
         let _ = self
-            .post_vm_action_with_timeout(&claim.name, "stop", sleep::HIBERNATE_STOP_HTTP_TIMEOUT)
+            .post_vm_action_with_timeout(
+                &claim.name,
+                "stop?async=true",
+                sleep::HIBERNATE_STOP_HTTP_TIMEOUT,
+            )
             .await?;
         Ok(())
     }
@@ -995,7 +1002,11 @@ impl RuntimeLifecycle for MetalDriver {
     ) -> anyhow::Result<()> {
         let vm_id = Self::vm_id_for_env(environment_id);
         let _ = self
-            .post_vm_action_with_timeout(&vm_id, "stop", sleep::HIBERNATE_STOP_HTTP_TIMEOUT)
+            .post_vm_action_with_timeout(
+                &vm_id,
+                "stop?async=true",
+                sleep::HIBERNATE_STOP_HTTP_TIMEOUT,
+            )
             .await?;
         Ok(())
     }
