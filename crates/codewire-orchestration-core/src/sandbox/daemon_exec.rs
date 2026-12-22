@@ -27,7 +27,6 @@ use super::client::SandboxClient;
 use super::exec::{
     StderrTap, WORKSPACE_EXEC_CAPTURE_BYTES, WorkspaceExecHandle, WorkspaceExecResult,
 };
-use super::sidecar::PortForwardedStream;
 use super::template::{
     RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_STANDARD, SEV_SNP_DEVICE_RESOURCE,
 };
@@ -117,31 +116,50 @@ impl SandboxClient {
             .port_forward_pod_stream(pod_name, WORKSPACE_DAEMON_PORT)
             .await
             .map_err(|error| anyhow::anyhow!("workspace exec: {error}"))?;
-        let client = DaemonClient::from_channel(channel_over(stream).await?, &*credential.0)
-            .map_err(|error| anyhow::anyhow!("workspace exec: {}", described(&error)))?;
-        let session = client
-            .start_run(DaemonRunStart {
-                command: command.to_vec(),
-                working_dir: work_dir.to_owned(),
-                env: env
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .collect(),
-                user: String::new(),
-                allocate_tty: false,
-                term: String::new(),
-                columns: 0,
-                rows: 0,
-            })
-            .await
-            .map_err(|error| anyhow::anyhow!("workspace exec: {}", described(&error)))?;
-        let (input, output) = session.into_split();
-        input
-            .send_input(DaemonRunInput::CloseStdin)
-            .await
-            .map_err(|error| anyhow::anyhow!("workspace exec: {}", described(&error)))?;
-        Ok(WorkspaceExecHandle::daemon(DaemonExec { input, output }))
+        start_daemon_exec_on_stream(stream, credential, command, work_dir, env).await
     }
+}
+
+/// Starts `command` on a workspace daemon reachable over `stream` (Kubernetes
+/// port-forward or `metal-v2` HTTP/1.1 upgrade tunnel), without waiting for it
+/// to exit.
+pub(crate) async fn start_daemon_exec_on_stream<S>(
+    stream: S,
+    credential: &WorkspaceExecCredential,
+    command: &[String],
+    work_dir: &str,
+    env: &BTreeMap<String, String>,
+) -> anyhow::Result<WorkspaceExecHandle>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    if command.is_empty() {
+        anyhow::bail!("workspace exec: command is required");
+    }
+    let client = DaemonClient::from_channel(channel_over(stream).await?, &*credential.0)
+        .map_err(|error| anyhow::anyhow!("workspace exec: {}", described(&error)))?;
+    let session = client
+        .start_run(DaemonRunStart {
+            command: command.to_vec(),
+            working_dir: work_dir.to_owned(),
+            env: env
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect(),
+            user: String::new(),
+            allocate_tty: false,
+            term: String::new(),
+            columns: 0,
+            rows: 0,
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("workspace exec: {}", described(&error)))?;
+    let (input, output) = session.into_split();
+    input
+        .send_input(DaemonRunInput::CloseStdin)
+        .await
+        .map_err(|error| anyhow::anyhow!("workspace exec: {}", described(&error)))?;
+    Ok(WorkspaceExecHandle::daemon(DaemonExec { input, output }))
 }
 
 impl DaemonExec {
@@ -215,8 +233,11 @@ fn described(error: &DaemonClientError) -> String {
     }
 }
 
-/// A tonic channel over the one stream to the Pod's daemon port.
-async fn channel_over(stream: PortForwardedStream) -> anyhow::Result<Channel> {
+/// A tonic channel over a single stream to the workspace daemon port.
+async fn channel_over<S>(stream: S) -> anyhow::Result<Channel>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let stream = Arc::new(Mutex::new(Some(stream)));
     let connector = service_fn(move |_| {
         let stream = Arc::clone(&stream);

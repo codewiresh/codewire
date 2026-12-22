@@ -164,7 +164,22 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref()
         == Some(codewire_metal_worker::hosted_guest::HOSTED_SUPERVISOR_ARG)
     {
-        return codewire_metal_worker::hosted_guest::run_hosted_supervisor_from_stdin().await;
+        use std::io::Write as _;
+
+        let result = codewire_metal_worker::hosted_guest::run_hosted_supervisor_from_stdin().await;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // Exit explicitly after vm.stop() / hibernate completes so Tokio's
+        // runtime Drop never blocks waiting on `tokio::io::stdin()`'s
+        // spawn_blocking reader thread until the parent's SIGKILL timeout (#8109).
+        match result {
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                eprintln!("hosted guest supervisor failed: {err:#}");
+                let _ = std::io::stderr().flush();
+                std::process::exit(1);
+            }
+        }
     }
 
     tracing_subscriber::fmt()

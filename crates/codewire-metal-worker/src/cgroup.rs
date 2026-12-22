@@ -267,13 +267,16 @@ impl CgroupManager for LinuxCgroupV2Manager {
             let _ = fs::write(&kill_path, "1\n");
         }
         // Kernel thread teardown after `cgroup.kill` is asynchronous, so retry
-        // briefly on EBUSY before failing.
-        for attempt in 0..20 {
+        // briefly on EBUSY (re-issuing `cgroup.kill` periodically) before failing.
+        for attempt in 0..50 {
             match fs::remove_dir(&handle.path) {
                 Ok(()) => return Ok(()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(err) if err.raw_os_error() == Some(16) && attempt < 19 => {
-                    thread::sleep(Duration::from_millis(10));
+                Err(err) if err.raw_os_error() == Some(16) && attempt < 49 => {
+                    if attempt % 10 == 9 && kill_path.exists() {
+                        let _ = fs::write(&kill_path, "1\n");
+                    }
+                    thread::sleep(Duration::from_millis(20));
                 }
                 Err(err) => {
                     return Err(WorkerError::Cgroup(format!(

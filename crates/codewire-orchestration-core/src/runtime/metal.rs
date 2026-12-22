@@ -1702,12 +1702,19 @@ impl RuntimeAccess for MetalDriver {
     async fn start_exec(
         &self,
         _placement: &Placement,
-        _target: &ExecTarget<'_>,
-        _command: &[String],
-        _work_dir: &str,
-        _env: &BTreeMap<String, String>,
+        target: &ExecTarget<'_>,
+        command: &[String],
+        work_dir: &str,
+        env: &BTreeMap<String, String>,
     ) -> anyhow::Result<super::RuntimeExec> {
-        bail!("start_exec via K8s pod exec is not used on metal-v2")
+        let credential = target
+            .daemon_credential
+            .ok_or_else(|| anyhow!("workspace exec: no daemon credential for the metal-v2 VM"))?;
+        let stream = self.open_vm_tunnel(target.member_name, "daemon").await?;
+        crate::sandbox::daemon_exec::start_daemon_exec_on_stream(
+            stream, credential, command, work_dir, env,
+        )
+        .await
     }
 
     async fn workspace_logs(
