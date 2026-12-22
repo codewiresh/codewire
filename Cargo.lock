@@ -3072,6 +3072,8 @@ dependencies = [
  "libc",
  "p256",
  "rand 0.8.6",
+ "rcgen",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3084,6 +3086,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
  "zeroize",
 ]
 
@@ -3343,6 +3346,7 @@ dependencies = [
  "rsa",
  "rustix",
  "rustls",
+ "rustls-pki-types",
  "rustls-webpki",
  "sec1",
  "security-framework-sys",

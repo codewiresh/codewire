@@ -120,6 +120,7 @@ ring = { version = "0.17.14" }
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "pipe", "process", "rand", "thread"] }
 rustls = { version = "0.23.46", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.14.1", features = ["std"] }
 rustls-webpki = { version = "0.103.16", default-features = false, features = ["ring", "std"] }
 sec1 = { version = "0.8.1", features = ["ctutils", "pem", "std", "subtle"] }
 serde = { version = "1.0.229", features = ["alloc", "derive", "rc"] }
@@ -268,6 +269,7 @@ ring = { version = "0.17.14" }
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "pipe", "process", "rand", "thread"] }
 rustls = { version = "0.23.46", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.14.1", features = ["std"] }
 rustls-webpki = { version = "0.103.16", default-features = false, features = ["ring", "std"] }
 sec1 = { version = "0.8.1", features = ["ctutils", "pem", "std", "subtle"] }
 serde = { version = "1.0.229", features = ["alloc", "derive", "rc"] }

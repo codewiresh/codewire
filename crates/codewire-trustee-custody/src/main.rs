@@ -20,6 +20,7 @@ use codewire_trustee_custody::sealing::{
 };
 use codewire_trustee_custody::server::{CustodyState, external_router, loopback_internal_router};
 use codewire_trustee_custody::tmwk::Tmwk;
+use codewire_trustee_custody::vcek::OfflineStoreVcekVerifier;
 use codewire_vmm_guest_probe::confidential::sev_guest::{SNP_REPORT_LEN, SnpAttestationReport};
 
 /// Placeholder verifier that refuses peer join until an AMD VCEK trust bundle
@@ -63,11 +64,29 @@ async fn main() -> anyhow::Result<()> {
     let jwt_verifier = Arc::new(ScopedJwtVerifier::new(pubkey_bytes, issuer, audience)?);
 
     let initial_tmwk = load_or_genesis_tmwk(&measurement_hex)?;
+    let vcek_verifier: Arc<dyn SnpVcekVerifier> = match std::env::var("TRUSTEE_VCEK_STORE_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => {
+            let store = OfflineStoreVcekVerifier::from_dir(std::path::Path::new(dir.trim()))
+                .with_context(|| {
+                    format!("failed to load AMD VCEK trust store from {}", dir.trim())
+                })?;
+            tracing::info!(
+                vcek_count = store.vcek_count(),
+                store_dir = %dir.trim(),
+                "loaded offline AMD VCEK trust store"
+            );
+            Arc::new(store)
+        }
+        _ => {
+            tracing::warn!("TRUSTEE_VCEK_STORE_DIR not set; RA-TLS peer join will fail closed");
+            Arc::new(FailClosedVcekVerifier)
+        }
+    };
     let state = Arc::new(CustodyState::new(
         measurement_hex,
         initial_tmwk,
         jwt_verifier,
-        Arc::new(FailClosedVcekVerifier),
+        vcek_verifier,
         UpgradeTrustPolicy {
             maintainer_pubkeys: BTreeMap::new(),
             threshold: 0,

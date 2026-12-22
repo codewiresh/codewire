@@ -7,3 +7,4 @@ pub mod peer_sync;
 pub mod sealing;
 pub mod server;
 pub mod tmwk;
+pub mod vcek;
