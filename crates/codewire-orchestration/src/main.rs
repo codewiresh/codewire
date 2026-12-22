@@ -1306,13 +1306,15 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         },
     );
     let identity_enabled = identity_minting.is_some();
+    let cache_index_pool =
+        codewire_orchestration::api::cache::connect_cache_index_pool_from_env().await?;
     let app = AppBuilder::new("codewire-orchestration")
         .with_unary_connect_routes_auth(
             sandbox_identity_router(&api_state, identity.as_ref(), identity_minting),
             connect_auth.clone(),
         )
         .with_unary_connect_routes_auth(
-            codewire_orchestration::connect::cache::router(pool.clone()),
+            codewire_orchestration::connect::cache::router(pool.clone(), cache_index_pool),
             connect_auth.clone(),
         )
         .with_unary_connect_routes_auth(

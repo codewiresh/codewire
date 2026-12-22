@@ -800,7 +800,8 @@ database_build_orchestration() {
     cargo test --locked -p codewire-orchestration-worker --lib --no-run
   TEST_DATABASE_URL="$DATABASE_URL_RUST" \
     cargo test --locked -p codewire-orchestration --lib --test access_profiles \
-      --test credentials --test environment_external_cleanup --test environment_sources --no-run
+      --test cache_purge --test credentials --test environment_external_cleanup \
+      --test environment_sources --no-run
 }
 database_build_credential_service_enrollment() {
   TEST_DATABASE_URL="$DATABASE_URL_RUST" \
@@ -1132,6 +1133,11 @@ database_lane_orchestration_journals() {
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test -p codewire-cache --lib 'index::tests::' \
       -- --ignored --nocapture
+
+  counted_suite "Cache scope purge matrix" cache-scope-purge \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --test cache_purge \
+      -- --ignored --nocapture --test-threads=1
 
   # One thread: the race test times a wake-up on the shared channel.
   counted_suite "server-core revocation fence matrix" server-core-revocation \

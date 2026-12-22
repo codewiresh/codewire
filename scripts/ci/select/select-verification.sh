@@ -2223,6 +2223,7 @@ if [ "$event_selected" = false ]; then
       crates/codewire-orchestration-core/src/sandbox/template.rs|\
       crates/codewire-orchestration-core/src/sandbox/template/*|\
       crates/codewire-orchestration-core/src/runtime/*|\
+      crates/codewire-orchestration/tests/cache_purge.rs|\
       crates/codewire-orchestration/tests/environment_external_cleanup.rs|\
       crates/codewire-orchestration/tests/environment_sources.rs)
         # The workspace binding, its Sandbox reads and the pool rendering it

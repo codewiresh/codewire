@@ -22,12 +22,16 @@ use crate::api::cache::{
     get_cache_usage_summary, list_cache_oidc_rules, purge_cache_scope, update_cache_config,
 };
 
-pub fn router(pool: PgPool) -> connectrpc::Router {
-    connectrpc::Router::new().add_service(Arc::new(CacheConnectService { pool }))
+pub fn router(pool: PgPool, cache_index_pool: Option<PgPool>) -> connectrpc::Router {
+    connectrpc::Router::new().add_service(Arc::new(CacheConnectService {
+        pool,
+        cache_index_pool,
+    }))
 }
 
 struct CacheConnectService {
     pool: PgPool,
+    cache_index_pool: Option<PgPool>,
 }
 
 fn timestamp(at: OffsetDateTime) -> Timestamp {
@@ -202,9 +206,16 @@ impl CacheService for CacheConnectService {
     ) -> ServiceResult<PurgeCacheScopeResponse> {
         let user = auth_user(&ctx)?.clone();
         let req = request.view();
-        let result = purge_cache_scope(&self.pool, &user, req.org_id, req.scope, req.prefix)
-            .await
-            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let result = purge_cache_scope(
+            &self.pool,
+            self.cache_index_pool.as_ref(),
+            &user,
+            req.org_id,
+            req.scope,
+            req.prefix,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
         connectrpc::Response::ok(PurgeCacheScopeResponse {
             deleted_objects: result.deleted_objects,
             policy_version: result.policy_version,

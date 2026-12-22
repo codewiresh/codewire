@@ -13,6 +13,10 @@ use url::{Host, Url};
 
 use super::environments::{coded, coded_owned};
 
+/// Environment variable pointing to the dedicated `codewire-cache-db`
+/// PostgreSQL database (same name as `codewire-cache` and `codewire-billing`).
+pub const CACHE_INDEX_DATABASE_URL_ENV: &str = "CACHE_INDEX_DATABASE_URL";
+
 const DEFAULT_QUOTA_BYTES: i64 = 25 * 1024 * 1024 * 1024;
 const BYTES_PER_GIB: i64 = 1_073_741_824;
 const DEFAULT_INCLUDED_CACHE_STORAGE_GIB: i32 = 10;
@@ -562,15 +566,129 @@ pub async fn delete_cache_oidc_rule(
     Ok(affected > 0)
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct PurgeCountRow {
+    count: i64,
+}
+
+fn escape_like_prefix(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 1);
+    for ch in prefix.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+/// Connect to the dedicated `codewire-cache-db` pool when
+/// `CACHE_INDEX_DATABASE_URL` is configured.
+pub async fn connect_cache_index_pool_from_env() -> anyhow::Result<Option<PgPool>> {
+    match std::env::var(CACHE_INDEX_DATABASE_URL_ENV)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        Some(cache_url) => Ok(Some(
+            codewire_server_core::db::connect_published(&cache_url, "cache_index").await?,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Atomically delete matching `cache_objects` rows in `codewire-cache-db` and
+/// enqueue their immutable `blob_key`s in `cache_blob_deletions` with
+/// `reason = 'purged'` for async sweeper GC.
+pub async fn purge_cache_index_scope(
+    cache_pool: &PgPool,
+    org_id: &str,
+    scope: &str,
+    prefix: &str,
+    now: OffsetDateTime,
+) -> Result<i64, sqlx::Error> {
+    let row: PurgeCountRow = if prefix.is_empty() {
+        sqlx::query_as(
+            r#"WITH purged AS (
+                   DELETE FROM cache_objects
+                    WHERE org_id = $1 AND scope = $2
+                   RETURNING org_id, blob_key, size_bytes
+               ),
+               enqueued AS (
+                   INSERT INTO cache_blob_deletions
+                       (org_id, blob_key, size_bytes, reason, enqueued_at, next_attempt_at)
+                   SELECT DISTINCT ON (blob_key) org_id, blob_key, size_bytes, 'purged', $3, $3
+                     FROM purged
+                   ON CONFLICT (blob_key) DO NOTHING
+               )
+               SELECT COUNT(*)::BIGINT AS count FROM purged"#,
+        )
+        .bind(org_id)
+        .bind(scope)
+        .bind(now)
+        .fetch_one(cache_pool)
+        .await?
+    } else {
+        let pattern = escape_like_prefix(prefix);
+        sqlx::query_as(
+            r#"WITH purged AS (
+                   DELETE FROM cache_objects
+                    WHERE org_id = $1 AND scope = $2 AND cache_key LIKE $3 ESCAPE '\'
+                   RETURNING org_id, blob_key, size_bytes
+               ),
+               enqueued AS (
+                   INSERT INTO cache_blob_deletions
+                       (org_id, blob_key, size_bytes, reason, enqueued_at, next_attempt_at)
+                   SELECT DISTINCT ON (blob_key) org_id, blob_key, size_bytes, 'purged', $4, $4
+                     FROM purged
+                   ON CONFLICT (blob_key) DO NOTHING
+               )
+               SELECT COUNT(*)::BIGINT AS count FROM purged"#,
+        )
+        .bind(org_id)
+        .bind(scope)
+        .bind(pattern)
+        .bind(now)
+        .fetch_one(cache_pool)
+        .await?
+    };
+
+    Ok(row.count)
+}
+
 pub async fn purge_cache_scope(
     pool: &PgPool,
+    cache_index_pool: Option<&PgPool>,
     user: &AuthUser,
     org_id: &str,
     scope: &str,
-    _prefix: &str,
+    prefix: &str,
 ) -> AppResult<PurgeCacheScopeResult> {
     require_org_admin(pool, user, org_id).await?;
     validate_scope_name(scope).map_err(|message| invalid("invalid_scope", message))?;
+    if prefix.contains('\0') {
+        return Err(invalid(
+            "invalid_prefix",
+            "prefix must not contain NUL bytes",
+        ));
+    }
+
+    let deleted_objects = match cache_index_pool {
+        Some(cache_pool) => {
+            purge_cache_index_scope(cache_pool, org_id, scope, prefix, OffsetDateTime::now_utc())
+                .await?
+        }
+        None => {
+            tracing::warn!(
+                org_id,
+                scope,
+                env = CACHE_INDEX_DATABASE_URL_ENV,
+                "cache index database not configured; PurgeCacheScope bumped policy_version without deleting cache_objects"
+            );
+            0
+        }
+    };
 
     let policy_version: i64 = sqlx::query_scalar(
         r#"INSERT INTO cache_org_configs (org_id, policy_version, updated_at)
@@ -585,7 +703,7 @@ pub async fn purge_cache_scope(
     .await?;
 
     Ok(PurgeCacheScopeResult {
-        deleted_objects: 0,
+        deleted_objects,
         policy_version,
     })
 }
@@ -651,5 +769,12 @@ mod tests {
         let mut no_ref = base_rule();
         no_ref.match_claims.remove("ref");
         assert!(validate_oidc_rule(&no_ref).is_err());
+    }
+
+    #[test]
+    fn escape_like_prefix_escapes_sql_wildcards() {
+        assert_eq!(escape_like_prefix("cargo-"), "cargo-%");
+        assert_eq!(escape_like_prefix("a_b%c\\d"), "a\\_b\\%c\\\\d%");
+        assert_eq!(escape_like_prefix("%_\\"), "\\%\\_\\\\%");
     }
 }

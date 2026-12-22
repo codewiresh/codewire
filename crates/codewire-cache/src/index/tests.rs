@@ -315,6 +315,124 @@ async fn pg_cache_index_migrations_overwrite_expiry_and_gc_roundtrip() -> anyhow
         store.complete_blob_deletion(claimed[0].id).await?;
         assert_eq!(store.pending_deletion_count().await?, 0);
 
+        // Exercise purge_scope (prefix + whole scope) and verify org/scope isolation.
+        let purge_org_a = format!("test-purge-a-{}", uuid::Uuid::new_v4());
+        let purge_org_b = format!("test-purge-b-{}", uuid::Uuid::new_v4());
+        let blob_a_cargo1 = format!("orgs/{purge_org_a}/blobs/01purge0000000000000000001");
+        let blob_a_cargo2 = format!("orgs/{purge_org_a}/blobs/01purge0000000000000000002");
+        let blob_a_other = format!("orgs/{purge_org_a}/blobs/01purge0000000000000000003");
+        let blob_a_main = format!("orgs/{purge_org_a}/blobs/01purge0000000000000000004");
+        let blob_b_pr = format!("orgs/{purge_org_b}/blobs/01purge0000000000000000005");
+
+        for (org_id, scope, protocol, cache_key, blob_key, size_bytes) in [
+            (
+                &purge_org_a,
+                "pr/42",
+                "webdav",
+                "cargo_1/a",
+                &blob_a_cargo1,
+                111u64,
+            ),
+            (
+                &purge_org_a,
+                "pr/42",
+                "gha",
+                "cargo_1/b",
+                &blob_a_cargo2,
+                222u64,
+            ),
+            (
+                &purge_org_a,
+                "pr/42",
+                "turbo",
+                "cargoX1/c",
+                &blob_a_other,
+                333u64,
+            ),
+            (
+                &purge_org_a,
+                "main",
+                "webdav",
+                "cargo_1/a",
+                &blob_a_main,
+                444u64,
+            ),
+            (
+                &purge_org_b,
+                "pr/42",
+                "webdav",
+                "cargo_1/a",
+                &blob_b_pr,
+                555u64,
+            ),
+        ] {
+            store
+                .put_object(PutObjectInput {
+                    org_id: org_id.clone(),
+                    scope: scope.to_owned(),
+                    protocol: protocol.to_owned(),
+                    cache_key: cache_key.to_owned(),
+                    blob_key: blob_key.clone(),
+                    size_bytes,
+                    artifact_tag: None,
+                    artifact_duration_ms: None,
+                    now,
+                    expires_at: Some(future),
+                })
+                .await?;
+        }
+
+        // Prefix containing '_' must match literally, not as a SQL single-char wildcard.
+        let purged_prefix = store
+            .purge_scope(&purge_org_a, "pr/42", "cargo_1/", now)
+            .await?;
+        assert_eq!(purged_prefix, 2);
+        assert!(
+            store
+                .get_object(&purge_org_a, "pr/42", "webdav", "cargo_1/a", now)
+                .await?
+                .is_none()
+        );
+        assert!(
+            store
+                .get_object(&purge_org_a, "pr/42", "gha", "cargo_1/b", now)
+                .await?
+                .is_none()
+        );
+        assert!(
+            store
+                .get_object(&purge_org_a, "pr/42", "turbo", "cargoX1/c", now)
+                .await?
+                .is_some()
+        );
+
+        let purged_rest = store.purge_scope(&purge_org_a, "pr/42", "", now).await?;
+        assert_eq!(purged_rest, 1);
+        assert_eq!(store.purge_scope(&purge_org_a, "pr/42", "", now).await?, 0);
+
+        // Other scopes and other orgs must remain untouched.
+        assert!(
+            store
+                .get_object(&purge_org_a, "main", "webdav", "cargo_1/a", now)
+                .await?
+                .is_some()
+        );
+        assert!(
+            store
+                .get_object(&purge_org_b, "pr/42", "webdav", "cargo_1/a", now)
+                .await?
+                .is_some()
+        );
+
+        let purged_tombstones = store.claim_pending_deletions(now, 10).await?;
+        assert_eq!(purged_tombstones.len(), 3);
+        for item in &purged_tombstones {
+            assert_eq!(item.org_id, purge_org_a);
+            assert_eq!(item.reason, "purged");
+            store.complete_blob_deletion(item.id).await?;
+        }
+        assert_eq!(store.pending_deletion_count().await?, 0);
+
         pool.close().await;
         Ok(())
     }
@@ -323,4 +441,134 @@ async fn pg_cache_index_migrations_overwrite_expiry_and_gc_roundtrip() -> anyhow
     let cleanup = test_db.drop().await;
     result?;
     cleanup
+}
+
+#[tokio::test]
+async fn memory_index_purge_scope_deletes_rows_enqueues_tombstones_and_preserves_isolation() {
+    let store = MemoryCacheIndexStore::new();
+    let now = OffsetDateTime::now_utc();
+    let future = now + time::Duration::hours(1);
+
+    for (org_id, scope, protocol, cache_key, blob_key, size_bytes) in [
+        (
+            "org-a",
+            "pr/7",
+            "webdav",
+            "rust/crate-a",
+            "orgs/org-a/blobs/b1",
+            100u64,
+        ),
+        (
+            "org-a",
+            "pr/7",
+            "turbo",
+            "rust/crate-b",
+            "orgs/org-a/blobs/b2",
+            200u64,
+        ),
+        (
+            "org-a",
+            "pr/7",
+            "cas",
+            "node/pkg-a",
+            "orgs/org-a/blobs/b3",
+            300u64,
+        ),
+        (
+            "org-a",
+            "main",
+            "webdav",
+            "rust/crate-a",
+            "orgs/org-a/blobs/b4",
+            400u64,
+        ),
+        (
+            "org-b",
+            "pr/7",
+            "webdav",
+            "rust/crate-a",
+            "orgs/org-b/blobs/b5",
+            500u64,
+        ),
+    ] {
+        store
+            .put_object(PutObjectInput {
+                org_id: org_id.to_owned(),
+                scope: scope.to_owned(),
+                protocol: protocol.to_owned(),
+                cache_key: cache_key.to_owned(),
+                blob_key: blob_key.to_owned(),
+                size_bytes,
+                artifact_tag: None,
+                artifact_duration_ms: None,
+                now,
+                expires_at: Some(future),
+            })
+            .await
+            .expect("put object");
+    }
+
+    let deleted_prefix = store
+        .purge_scope("org-a", "pr/7", "rust/", now)
+        .await
+        .expect("purge prefix");
+    assert_eq!(deleted_prefix, 2);
+    assert!(
+        store
+            .get_object("org-a", "pr/7", "webdav", "rust/crate-a", now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_object("org-a", "pr/7", "cas", "node/pkg-a", now)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let deleted_rest = store
+        .purge_scope("org-a", "pr/7", "", now)
+        .await
+        .expect("purge whole scope");
+    assert_eq!(deleted_rest, 1);
+    assert_eq!(
+        store.purge_scope("org-a", "pr/7", "", now).await.unwrap(),
+        0
+    );
+
+    // Other scopes and orgs are preserved.
+    assert!(
+        store
+            .get_object("org-a", "main", "webdav", "rust/crate-a", now)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_object("org-b", "pr/7", "webdav", "rust/crate-a", now)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let pending = store.pending_deletions();
+    assert_eq!(pending.len(), 3);
+    assert!(
+        pending
+            .iter()
+            .all(|d| d.org_id == "org-a" && d.reason == "purged")
+    );
+    let mut keys: Vec<&str> = pending.iter().map(|d| d.blob_key.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "orgs/org-a/blobs/b1",
+            "orgs/org-a/blobs/b2",
+            "orgs/org-a/blobs/b3",
+        ]
+    );
 }

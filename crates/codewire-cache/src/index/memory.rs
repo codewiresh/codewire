@@ -279,6 +279,45 @@ impl CacheIndexStore for MemoryCacheIndexStore {
         Ok(evicted)
     }
 
+    async fn purge_scope(
+        &self,
+        org_id: &str,
+        scope: &str,
+        prefix: &str,
+        now: OffsetDateTime,
+    ) -> Result<u64, IndexError> {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matching_keys: Vec<ObjectKey> = guard
+            .objects
+            .keys()
+            .filter(|k| {
+                k.org_id == org_id
+                    && k.scope == scope
+                    && (prefix.is_empty() || k.cache_key.starts_with(prefix))
+            })
+            .cloned()
+            .collect();
+
+        let mut purged = 0u64;
+        for key in matching_keys {
+            if let Some(rec) = guard.objects.remove(&key) {
+                enqueue_memory_deletion(
+                    &mut guard,
+                    &rec.org_id,
+                    &rec.blob_key,
+                    rec.size_bytes,
+                    DeletionReason::Purged,
+                    now,
+                );
+                purged = purged.saturating_add(1);
+            }
+        }
+        Ok(purged)
+    }
+
     async fn org_usage_bytes(&self, org_id: &str, now: OffsetDateTime) -> Result<u64, IndexError> {
         let guard = self
             .inner

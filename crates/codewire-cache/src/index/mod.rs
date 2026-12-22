@@ -254,6 +254,14 @@ pub trait CacheIndexStore: Send + Sync {
 
     async fn evict_expired(&self, now: OffsetDateTime, limit: i64) -> Result<u64, IndexError>;
 
+    async fn purge_scope(
+        &self,
+        org_id: &str,
+        scope: &str,
+        prefix: &str,
+        now: OffsetDateTime,
+    ) -> Result<u64, IndexError>;
+
     async fn org_usage_bytes(&self, org_id: &str, now: OffsetDateTime) -> Result<u64, IndexError>;
 
     async fn org_usage_breakdown(
@@ -727,6 +735,66 @@ impl CacheIndexStore for PgCacheIndexStore {
         .await
         .map_err(|e| IndexError::Backend(e.to_string()))?;
         Ok(result.rows_affected())
+    }
+
+    async fn purge_scope(
+        &self,
+        org_id: &str,
+        scope: &str,
+        prefix: &str,
+        now: OffsetDateTime,
+    ) -> Result<u64, IndexError> {
+        let row: CountRow = if prefix.is_empty() {
+            sqlx::query_as(
+                "WITH purged AS ( \
+                     DELETE FROM cache_objects \
+                      WHERE org_id = $1 AND scope = $2 \
+                     RETURNING org_id, blob_key, size_bytes \
+                 ), \
+                 enqueued AS ( \
+                     INSERT INTO cache_blob_deletions \
+                         (org_id, blob_key, size_bytes, reason, enqueued_at, next_attempt_at) \
+                     SELECT DISTINCT ON (blob_key) org_id, blob_key, size_bytes, $3, $4, $4 \
+                       FROM purged \
+                     ON CONFLICT (blob_key) DO NOTHING \
+                 ) \
+                 SELECT COUNT(*)::BIGINT AS count FROM purged",
+            )
+            .bind(org_id)
+            .bind(scope)
+            .bind(DeletionReason::Purged.as_str())
+            .bind(now)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| IndexError::Backend(e.to_string()))?
+        } else {
+            let pattern = escape_like_prefix(prefix);
+            sqlx::query_as(
+                "WITH purged AS ( \
+                     DELETE FROM cache_objects \
+                      WHERE org_id = $1 AND scope = $2 AND cache_key LIKE $3 ESCAPE '\\' \
+                     RETURNING org_id, blob_key, size_bytes \
+                 ), \
+                 enqueued AS ( \
+                     INSERT INTO cache_blob_deletions \
+                         (org_id, blob_key, size_bytes, reason, enqueued_at, next_attempt_at) \
+                     SELECT DISTINCT ON (blob_key) org_id, blob_key, size_bytes, $4, $5, $5 \
+                       FROM purged \
+                     ON CONFLICT (blob_key) DO NOTHING \
+                 ) \
+                 SELECT COUNT(*)::BIGINT AS count FROM purged",
+            )
+            .bind(org_id)
+            .bind(scope)
+            .bind(pattern)
+            .bind(DeletionReason::Purged.as_str())
+            .bind(now)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| IndexError::Backend(e.to_string()))?
+        };
+        u64::try_from(row.count)
+            .map_err(|_| IndexError::InvalidValue("negative count in cache_objects purge"))
     }
 
     async fn org_usage_bytes(&self, org_id: &str, now: OffsetDateTime) -> Result<u64, IndexError> {
