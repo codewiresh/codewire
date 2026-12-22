@@ -34,6 +34,9 @@ mod live_events;
 pub(crate) mod mesh_messages;
 mod mesh_networks;
 mod my_invitations;
+mod native_sign_ins;
+#[cfg(test)]
+mod native_sign_ins_tests;
 pub(crate) mod network_policies;
 pub(crate) mod onboarding;
 pub(crate) mod org_cache;
@@ -294,6 +297,14 @@ fn admin_routes() -> Router<AppState> {
             post(admin::account_delete::delete).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/admin/accounts/{user_id}/sign-ins",
+            get(admin::account_sign_ins::page),
+        )
+        .route(
+            "/admin/accounts/_actions/sign-ins/revoke",
+            post(admin::account_sign_ins::revoke).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/admin/accounts/_actions/suspend",
             post(admin::suspend_account),
         )
@@ -487,6 +498,10 @@ fn settings_routes() -> Router<AppState> {
         .route(
             "/settings/_actions/sessions/revoke",
             post(settings::revoke_session_action).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/settings/_actions/sign-ins/revoke",
+            post(native_sign_ins::revoke_action).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
             "/settings/_actions/two-factor/replace/start",

@@ -15,6 +15,7 @@ use crate::routes::admin::table_query::{FilterTabView, SortHeaderView, TablePagi
 use crate::view::AccountAccessView;
 use crate::view::AccountRateLimitOverrideView;
 use crate::view::AdminAccountDeletionView;
+use crate::view::AdminAccountSignInsView;
 use crate::view::DashboardView;
 use askama::Template;
 
@@ -112,6 +113,13 @@ pub(crate) struct AdminAccountsTemplate<'a> {
 pub(crate) struct AdminAccountDeleteTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) page: &'a AdminAccountDeletionView,
+}
+
+#[derive(Template)]
+#[template(path = "admin-account-sign-ins.html")]
+pub(crate) struct AdminAccountSignInsTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) page: &'a AdminAccountSignInsView,
 }
 
 #[derive(Template)]

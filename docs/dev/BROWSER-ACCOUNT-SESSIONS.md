@@ -72,6 +72,20 @@ counts and never a token). All four routes are registered individually in the
 permanent raw identity policy, return `Cache-Control: no-store`, and serialize
 no token, digest, user agent, or IP address.
 
+The dashboard exposes both surfaces through the metadata-only
+`account_native_sign_ins` adapter (redirect-free, 64 KiB streamed JSON limit,
+closed DTOs, unique session cookie, no `Authorization` header):
+
+- Account Settings (`/settings/#sign-ins`) lists active native sign-ins in
+  parallel with browser sessions (keyset-paginated via `sign_in_cursor`) and
+  ends an individual sign-in through `POST /settings/_actions/sign-ins/revoke`
+  with exact `Origin`, CSRF token, fresh identity, and `account_id` match.
+- Admin Accounts links each row to `/admin/accounts/{user_id}/sign-ins`, which
+  lists the target account's active native sign-ins and ends one exact sign-in
+  with an optional audit reason through
+  `POST /admin/accounts/_actions/sign-ins/revoke`, displaying only the revoked
+  token counts and never a token.
+
 ## Signing in for a native app
 
 A native app that signs in through the browser, the desktop app or the iOS

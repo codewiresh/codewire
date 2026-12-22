@@ -130,11 +130,11 @@
                       <td class="cw-table-actions">
                         <div class="cw-access-actions-row">
                           {% if !account.suspended && !account.deletion.is_deleting() && account.enabled && !account.cloud_activated %}<form class="cw-access-action" method="post" action="/admin/accounts/_actions/activate"><input type="hidden" name="_csrf" value="{{ csrf_token }}"><input type="hidden" name="user_id" value="{{ account.id }}"><button class="cw-button cw-button--accent cw-button--pill cw-button--small" type="submit"{% if !account.email_verified %} disabled title="Email verification is required first"{% endif %}>Enable</button></form>{% else if !account.suspended && !account.deletion.is_deleting() && !account.enabled %}<form class="cw-access-action" method="post" action="/admin/accounts/_actions/enabled"><input type="hidden" name="_csrf" value="{{ csrf_token }}"><input type="hidden" name="user_id" value="{{ account.id }}"><input type="hidden" name="enabled" value="true"><button class="cw-button cw-button--accent cw-button--pill cw-button--small" type="submit"{% if !account.email_verified %} disabled title="Email verification is required first"{% endif %}>Enable</button></form>{% endif %}
-                          {% if !account.email_verified || account.suspended || (!account.deletion.is_deleting() && account.enabled && account.cloud_activated) || (!account.own && !account.deletion.is_deleting()) || account.deletion.is_offered() %}
                           <details class="cw-menu">
                             <summary class="cw-icon-button" aria-label="Actions for {{ account.email }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-more"/></svg></summary>
                             <div class="cw-menu-panel cw-menu-panel--end">
                               <ul>
+                                <li><a class="cw-menu-item" href="/admin/accounts/{{ account.id }}/sign-ins"><span>Native sign-ins</span><span class="cw-sr-only"> for {{ account.email }}</span></a></li>
                                 {% if !account.email_verified %}<li><form method="post" action="/admin/accounts/_actions/resend-verification"><input type="hidden" name="_csrf" value="{{ csrf_token }}"><input type="hidden" name="user_id" value="{{ account.id }}"><button class="cw-menu-item" type="submit">Resend verification email</button></form></li>{% endif %}
                                 {% if account.suspended %}<li><button class="cw-menu-item" type="button" data-dialog-open="account-{{ loop.index }}-unsuspend" aria-haspopup="dialog" aria-controls="account-{{ loop.index }}-unsuspend"><span>Unsuspend</span><span class="cw-sr-only"> {{ account.email }}</span></button></li>{% else if !account.deletion.is_deleting() && account.enabled && account.cloud_activated %}<li><form method="post" action="/admin/accounts/_actions/enabled"><input type="hidden" name="_csrf" value="{{ csrf_token }}"><input type="hidden" name="user_id" value="{{ account.id }}"><input type="hidden" name="enabled" value="false"><button class="cw-menu-item" type="submit">Disable</button></form></li>{% endif %}
                                 {% if !account.suspended && !account.own && !account.deletion.is_deleting() %}<li><button class="cw-menu-item cw-menu-danger" type="button" data-dialog-open="account-{{ loop.index }}-suspend" aria-haspopup="dialog" aria-controls="account-{{ loop.index }}-suspend"><span>Suspend</span><span class="cw-sr-only"> {{ account.email }}</span></button></li>{% endif %}
@@ -142,7 +142,6 @@
                               </ul>
                             </div>
                           </details>
-                          {% endif %}
                         </div>
                       </td>
                     </tr>

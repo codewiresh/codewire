@@ -5,6 +5,7 @@
 //! services. Only the canonical browser session cookie crosses those bounds.
 
 mod account_home;
+mod account_native_sign_ins;
 mod account_sessions;
 mod account_sign_in_methods;
 mod account_two_factor;

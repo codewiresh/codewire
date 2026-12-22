@@ -745,9 +745,12 @@ Issue: #6180. The rules are in
 and revocation". Not yet observed.
 
 - **Entry points:**
-  - User: `GET /api/auth/sign-ins?account_id=…` and `POST /api/auth/sign-ins/revoke`
-    (and Settings once wired to them).
-  - Operator: `GET /api/admin/accounts/{user_id}/sign-ins` and
+  - User: Account Settings (`/settings/#sign-ins`,
+    `POST /settings/_actions/sign-ins/revoke`), backed by
+    `GET /api/auth/sign-ins?account_id=…` and `POST /api/auth/sign-ins/revoke`.
+  - Operator: Admin Accounts (`/admin/accounts/{user_id}/sign-ins`,
+    `POST /admin/accounts/_actions/sign-ins/revoke`), backed by
+    `GET /api/admin/accounts/{user_id}/sign-ins` and
     `POST /api/admin/accounts/{user_id}/sign-ins/revoke`.
 - **States to exercise:**
   - an account with two distinct `codewire-cli` sign-ins (A and B) and a live

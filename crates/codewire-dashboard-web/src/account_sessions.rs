@@ -42,6 +42,7 @@ pub(crate) struct Revoked {
     pub(crate) current_session_revoked: bool,
 }
 
+#[derive(Debug)]
 pub(crate) enum Failure {
     Unauthorized,
     Forbidden,

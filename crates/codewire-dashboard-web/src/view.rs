@@ -334,6 +334,7 @@ pub(crate) struct SettingsPageView {
     pub(crate) sessions_replaced: bool,
     pub(crate) two_factor: TwoFactorDialogView,
     pub(crate) sign_in_methods: SignInMethodsView,
+    pub(crate) native_sign_ins: NativeSignInsView,
     /// The organizations the account belongs to (#4519), and whether they
     /// could be read; with the outcome of leaving one.
     pub(crate) organizations: Vec<OrganizationRow>,
@@ -447,6 +448,40 @@ pub(crate) struct AccountSessionRowView {
     pub(crate) created: String,
     pub(crate) expires: String,
     pub(crate) current: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct NativeSignInsView {
+    pub(crate) available: bool,
+    pub(crate) sign_ins: Vec<AccountNativeSignInRowView>,
+    pub(crate) later_page: bool,
+    pub(crate) first_page_url: String,
+    pub(crate) next_page_url: String,
+    pub(crate) message: String,
+    pub(crate) error: String,
+}
+
+#[derive(Default)]
+pub(crate) struct AccountNativeSignInRowView {
+    pub(crate) id: String,
+    pub(crate) client_label: String,
+    pub(crate) created: String,
+    pub(crate) last_used: String,
+    pub(crate) expires: String,
+    pub(crate) active_user_tokens: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct AdminAccountSignInsView {
+    pub(crate) user_id: String,
+    pub(crate) available: bool,
+    pub(crate) sign_ins: Vec<AccountNativeSignInRowView>,
+    pub(crate) later_page: bool,
+    pub(crate) first_page_url: String,
+    pub(crate) next_page_url: String,
+    pub(crate) csrf_token: String,
+    pub(crate) message: String,
+    pub(crate) error: String,
 }
 
 #[derive(Clone, Debug)]

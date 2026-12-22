@@ -308,7 +308,11 @@ async fn personal_settings_pages_overlap_page_reads_without_listing_environments
     let cases: &[(&str, &[&str])] = &[
         (
             "/settings/",
-            &["/api/auth/oauth/identities", "/api/auth/sessions"],
+            &[
+                "/api/auth/oauth/identities",
+                "/api/auth/sessions",
+                "/api/auth/sign-ins",
+            ],
         ),
         (
             "/settings/api-keys/",
@@ -367,6 +371,14 @@ async fn personal_settings_pages_overlap_page_reads_without_listing_environments
                             "expires_at": "2026-12-07T00:00:00Z",
                             "created_at": "2026-12-06T00:00:00Z"
                         }],
+                        "next_cursor": null
+                    }))
+                    .into_response();
+                }
+                if req_path == "/api/auth/sign-ins" {
+                    return Json(serde_json::json!({
+                        "account_id": "synthetic-account",
+                        "sign_ins": [],
                         "next_cursor": null
                     }))
                     .into_response();

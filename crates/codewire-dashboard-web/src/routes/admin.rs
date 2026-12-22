@@ -34,6 +34,7 @@ pub(super) use account_activation::activate_account;
 #[cfg(test)]
 mod account_actions_tests;
 pub(super) mod account_delete;
+pub(super) mod account_sign_ins;
 mod account_suspension;
 pub(super) use account_suspension::{suspend_account, unsuspend_account};
 pub(super) mod account_list;

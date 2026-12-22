@@ -1024,6 +1024,12 @@ administrator has an audited equivalent (#6180; journey
   digest. Deleting live access and user tokens triggers `credential_revocations`
   (`oauth_token`, `user_token`), ending admitted streams within seconds while
   leaving the account's other sign-ins and browser sessions intact.
+- **Dashboard surfaces:** Settings (`/settings/#sign-ins`,
+  `POST /settings/_actions/sign-ins/revoke`) and Admin Accounts
+  (`/admin/accounts/{user_id}/sign-ins`,
+  `POST /admin/accounts/_actions/sign-ins/revoke`) wire the user and operator
+  routes through the bounded, redirect-free dashboard adapter with exact
+  `Origin` and CSRF checks, displaying only metadata and revoked counts.
 
 ### CLI multi-server sign-ins
 

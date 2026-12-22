@@ -8,7 +8,7 @@ use connectrpc::ErrorCode;
 use serde::Deserialize;
 
 use crate::{
-    account_sessions,
+    account_native_sign_ins, account_sessions,
     account_two_factor::{self, Failure},
     auth::{IdentityUser, authenticated_identity, enforce_two_factor},
     error::WebError,
@@ -57,6 +57,7 @@ pub(super) struct SettingsQuery {
     #[serde(default)]
     provider: String,
     cursor: Option<String>,
+    sign_in_cursor: Option<String>,
 }
 
 struct AccountPage {
@@ -99,6 +100,7 @@ pub(super) async fn settings(
         organizations,
         &query.org,
         query.cursor.as_deref(),
+        query.sign_in_cursor.as_deref(),
     )
     .await
     {
@@ -107,6 +109,11 @@ pub(super) async fn settings(
     };
     page.settings.message = approved_message(&query.message).to_owned();
     page.settings.error = approved_error(&query.error).to_owned();
+    super::native_sign_ins::apply_notice(
+        &mut page.settings.native_sign_ins,
+        &query.message,
+        &query.error,
+    );
     page.settings.account_message = approved_account_message(&query.message).to_owned();
     page.settings.account_error = approved_account_error(&query.error).to_owned();
     page.settings.email_preferences_message =
@@ -134,6 +141,10 @@ pub(super) async fn settings(
 /// they mutate: a confirmed replacement revokes the session the request
 /// arrived with, so nothing can be read with it afterwards.
 #[expect(clippy::result_large_err, reason = "the error is the HTTP response")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "settings page reads take both session and native sign-in cursors"
+)]
 async fn account_page(
     state: &AppState,
     headers: &HeaderMap,
@@ -142,6 +153,7 @@ async fn account_page(
     organizations: Result<Vec<OrganizationRow>, WebError>,
     selected_org: &str,
     cursor: Option<&str>,
+    sign_in_cursor: Option<&str>,
 ) -> Result<AccountPage, Response> {
     let account_organizations = organizations.as_ref().ok().cloned();
     let (organizations, unavailable) =
@@ -156,8 +168,15 @@ async fn account_page(
     if cursor.is_some_and(|cursor| !account_sessions::valid_id(cursor)) {
         return Err(settings_redirect("invalid-session-page", true, headers));
     }
-    // The optional sidebar rail, sign-in methods and session inventory are independent.
-    let (dashboard, sign_in_methods, inventory) = tokio::join!(
+    if sign_in_cursor.is_some_and(|cursor| !account_sessions::valid_id(cursor)) {
+        return Err(super::native_sign_ins::sign_ins_redirect(
+            "invalid-sign-in-page",
+            true,
+            headers,
+        ));
+    }
+    // The optional sidebar rail, sign-in methods, browser sessions and native sign-ins are independent.
+    let (dashboard, sign_in_methods, inventory, native_inventory) = tokio::join!(
         super::dashboard::personal_settings_shell_view_from_organizations(
             state,
             headers,
@@ -168,7 +187,8 @@ async fn account_page(
             unavailable,
         ),
         super::sign_in_methods::view(state, cookie.clone(), &identity.id),
-        account_sessions::inventory(state, cookie, &identity.id, cursor),
+        account_sessions::inventory(state, cookie.clone(), &identity.id, cursor),
+        account_native_sign_ins::inventory(state, cookie, &identity.id, sign_in_cursor),
     );
     let dashboard = match dashboard {
         Ok(view) => view,
@@ -185,6 +205,15 @@ async fn account_page(
         }
         Err(_) => None,
     };
+    let native_inventory = match native_inventory {
+        Ok(inventory) => Some(inventory),
+        Err(account_sessions::Failure::Unauthorized) => {
+            return Err(login_redirect(SETTINGS_PATH, headers));
+        }
+        Err(_) => None,
+    };
+    let native_sign_ins =
+        super::native_sign_ins::build_view(native_inventory, sign_in_cursor, cursor);
     let mut settings = SettingsPageView {
         account_id: identity.id.clone(),
         account_name: identity.display_name().into(),
@@ -196,6 +225,7 @@ async fn account_page(
         first_sessions_url: format!("{}#sessions", SETTINGS_PATH.to_owned()),
         csrf_token: page_csrf_token(headers),
         sign_in_methods,
+        native_sign_ins,
         organizations_available: account_organizations.is_some(),
         organizations: account_organizations.unwrap_or_default(),
         ..Default::default()
@@ -334,6 +364,7 @@ async fn factor_change_page(
         cookie.clone(),
         organizations,
         "",
+        None,
         None,
     )
     .await

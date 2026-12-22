@@ -211,6 +211,32 @@
             {% else %}<p class="cw-alert cw-alert--warning" role="status">{{ view.i18n.t("settings.sessions.unavailable") }}</p>{% endif %}
             {% if !settings.current_session_listed %}<form id="sign-out" method="post" action="/settings/_actions/sign-out"><input type="hidden" name="_csrf" value="{{ settings.csrf_token }}"><button class="cw-text-action" type="submit">{{ view.i18n.t("settings.sessions.sign_out_this") }}</button></form>{% endif %}
         </section>
+        {% let sign_ins = settings.native_sign_ins %}
+        <section id="sign-ins" class="cw-section" aria-labelledby="sign-ins-title">
+          <header class="cw-section-header"><div><h2 id="sign-ins-title" class="cw-section-title">{{ view.i18n.t("settings.sign_ins.title") }}</h2><p class="cw-section-description">{{ view.i18n.t("settings.sign_ins.summary") }}</p></div></header>
+            {% if !sign_ins.message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ sign_ins.message }}</p>{% endif %}
+            {% if !sign_ins.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ sign_ins.error }}</p>{% endif %}
+            {% if sign_ins.available %}
+            {% if sign_ins.sign_ins.is_empty() %}<p class="cw-muted">{{ view.i18n.t("settings.sign_ins.empty") }}</p>
+            {% else %}
+            <ul class="cw-row-list cw-account-sessions">
+              {% for sign_in in sign_ins.sign_ins %}<li class="cw-account-session">
+                <header><h3>{{ sign_in.client_label }}</h3><code>{{ sign_in.id }}</code><p>{{ view.i18n.t2("settings.sign_ins.meta", "created", sign_in.created, "last_used", sign_in.last_used) }} · {{ view.i18n.t1("settings.sign_ins.expires", "expires", sign_in.expires) }}{% if sign_in.active_user_tokens > 0 %} · {{ sign_in.active_user_tokens }} {{ view.i18n.t("settings.sign_ins.user_tokens") }}{% endif %}</p></header>
+                <button class="cw-text-action" type="button" data-dialog-open="revoke-sign-in-{{ sign_in.id }}" aria-haspopup="dialog" aria-controls="revoke-sign-in-{{ sign_in.id }}">{{ view.i18n.t("settings.sign_ins.revoke_action") }}</button>
+                <dialog class="cw-dialog" data-dialog id="revoke-sign-in-{{ sign_in.id }}" aria-labelledby="revoke-sign-in-title-{{ sign_in.id }}">
+                  <header class="cw-dialog-header"><h2 id="revoke-sign-in-title-{{ sign_in.id }}">{{ view.i18n.t("settings.sign_ins.revoke_title") }}</h2></header>
+                  <div class="cw-dialog-body"><p>{{ view.i18n.t2("settings.sign_ins.revoke_body", "client", sign_in.client_label, "id", sign_in.id) }}</p></div>
+                  <form method="post" action="/settings/_actions/sign-ins/revoke">
+                    <input type="hidden" name="_csrf" value="{{ settings.csrf_token }}"><input type="hidden" name="account_id" value="{{ settings.account_id }}"><input type="hidden" name="sign_in_id" value="{{ sign_in.id }}">
+                    <footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>{{ view.i18n.t("common.cancel") }}</button><button class="cw-button" type="submit">{{ view.i18n.t("settings.sign_ins.revoke_action") }}</button></footer>
+                  </form>
+                </dialog>
+              </li>{% endfor %}
+            </ul>
+            {% endif %}
+            {% if sign_ins.later_page || !sign_ins.next_page_url.is_empty() %}<nav class="cw-session-pagination" aria-label="{{ view.i18n.t("settings.sign_ins.pages_label") }}">{% if sign_ins.later_page %}<a href="{{ sign_ins.first_page_url }}">{{ view.i18n.t("settings.sessions.first_page") }}</a>{% endif %}{% if !sign_ins.next_page_url.is_empty() %}<a href="{{ sign_ins.next_page_url }}">{{ view.i18n.t("settings.sessions.next_page") }}</a>{% endif %}</nav>{% endif %}
+            {% else %}<p class="cw-alert cw-alert--warning" role="status">{{ view.i18n.t("settings.sign_ins.unavailable") }}</p>{% endif %}
+        </section>
         <section id="delete-account" class="cw-section cw-section--danger" aria-labelledby="delete-account-title">
           <header class="cw-section-header"><div><h2 id="delete-account-title" class="cw-section-title">{{ view.i18n.t("settings.delete.title") }}</h2><p class="cw-section-description">{{ view.i18n.t("settings.delete.summary") }}</p></div></header>
           <a class="cw-text-action cw-text-action--danger" href="/settings/delete-account/">{{ view.i18n.t("settings.delete.title") }}</a>
