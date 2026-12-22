@@ -183,7 +183,7 @@ async fn get_vm(
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-struct StopVmQuery {
+struct AsyncActionQuery {
     #[serde(default, rename = "async")]
     async_mode: bool,
 }
@@ -192,7 +192,7 @@ async fn stop_vm(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(vm_id): Path<String>,
-    Query(query): Query<StopVmQuery>,
+    Query(query): Query<AsyncActionQuery>,
 ) -> Result<Json<VmRecord>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     if query.async_mode {
@@ -206,9 +206,14 @@ async fn start_vm(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(vm_id): Path<String>,
+    Query(query): Query<AsyncActionQuery>,
 ) -> Result<Json<VmRecord>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
-    Ok(Json(state.manager.start_vm(&vm_id).await?))
+    if query.async_mode {
+        Ok(Json(state.manager.start_vm_async(&vm_id)?))
+    } else {
+        Ok(Json(state.manager.start_vm(&vm_id).await?))
+    }
 }
 
 async fn suspend_vm(

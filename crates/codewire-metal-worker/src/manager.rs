@@ -85,6 +85,21 @@ enum StopVmAcquisition {
     },
 }
 
+struct StartVmJob {
+    record: VmRecord,
+    launch_spec: VmmLaunchSpec,
+    organization_id: String,
+    reserved_resources: crate::types::VmResources,
+    previous_incarnation_uid: Option<String>,
+    previous_pod_uid: String,
+}
+
+enum StartVmAcquisition {
+    AlreadyRunning(VmRecord),
+    AlreadyStarting(VmRecord),
+    Acquired(Box<StartVmJob>),
+}
+
 pub(crate) struct ManagedVm {
     pub(crate) record: VmRecord,
     pub(crate) uid_slot: UidSlot,
@@ -830,6 +845,7 @@ impl MetalVmManager {
             stopped_at: None,
             inline_bound: false,
             host_public_key_openssh: None,
+            restore_generation: None,
         };
 
         {
@@ -1037,9 +1053,10 @@ impl MetalVmManager {
         }
     }
 
-    pub async fn start_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
+    fn begin_start_vm(&self, vm_id: &str) -> Result<StartVmAcquisition, WorkerError> {
         let next_incarnation_uid = uuid::Uuid::new_v4().to_string();
         let (
+            record,
             launch_spec,
             organization_id,
             cgroup,
@@ -1067,7 +1084,10 @@ impl MetalVmManager {
                 });
             }
             if vm.record.phase == VmPhase::Running {
-                return Ok(vm.record.clone());
+                return Ok(StartVmAcquisition::AlreadyRunning(vm.record.clone()));
+            }
+            if vm.record.phase == VmPhase::Creating {
+                return Ok(StartVmAcquisition::AlreadyStarting(vm.record.clone()));
             }
             if vm.record.phase != VmPhase::Stopped {
                 return Err(WorkerError::InvalidStateTransition {
@@ -1087,13 +1107,17 @@ impl MetalVmManager {
                 vcpus: vm.record.burst_vcpus.unwrap_or(vm.record.resources.vcpus),
                 ..vm.record.resources
             };
-            // Rotate the per-boot `incarnation_uid` (`pod_uid`) BEFORE launch so
-            // `/v1/attest` returns the new incarnation immediately while keeping
-            // `claim_uid` (`sandbox_uid`) constant across stop/start (#8109).
+            // Rotate the per-boot `incarnation_uid` (`pod_uid`) and mark
+            // `Creating` BEFORE launch so `/v1/attest` and `members()` expose
+            // the new incarnation immediately while hibernate restore waits
+            // for `BindWorkspace` + `EgressService/Admit` (#8109).
             let previous_incarnation_uid = vm.record.incarnation_uid.clone();
             let previous_pod_uid = vm.record.pod_uid().to_owned();
             vm.record.incarnation_uid = Some(next_incarnation_uid.clone());
+            vm.record.phase = VmPhase::Creating;
+            vm.record.restore_generation = vm.restore_generation;
             (
+                vm.record.clone(),
                 VmmLaunchSpec {
                     vm_id: vm_id.to_owned(),
                     vm_state_dir: vm.vm_state_dir.clone(),
@@ -1116,21 +1140,6 @@ impl MetalVmManager {
             )
         };
 
-        let rollback_start = |previous_incarnation_uid: Option<String>, previous_pod_uid: &str| {
-            let _ = fs::write(
-                launch_spec.vm_state_dir.join("claim.uid"),
-                previous_pod_uid.as_bytes(),
-            );
-            let mut shard = self
-                .shard_for(vm_id)
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id) {
-                vm.record.incarnation_uid = previous_incarnation_uid;
-            }
-            self.release_compute(reserved_resources.vcpus, reserved_resources.memory_mib);
-        };
-
         let admission_req = VmAdmissionRequest::for_launch(
             &self.config.node_name,
             &organization_id,
@@ -1139,75 +1148,184 @@ impl MetalVmManager {
             DiskIoLimits::default(),
         );
         if let Err(err) = self.admission.admit(&admission_req) {
-            rollback_start(previous_incarnation_uid, &previous_pod_uid);
+            self.rollback_start_vm(
+                vm_id,
+                &launch_spec.vm_state_dir,
+                reserved_resources,
+                previous_incarnation_uid,
+                &previous_pod_uid,
+            );
             return Err(err);
         }
 
         let claim_uid_path = launch_spec.vm_state_dir.join("claim.uid");
         let _ = fs::write(&claim_uid_path, next_incarnation_uid.as_bytes());
 
+        Ok(StartVmAcquisition::Acquired(Box::new(StartVmJob {
+            record,
+            launch_spec,
+            organization_id,
+            reserved_resources,
+            previous_incarnation_uid,
+            previous_pod_uid,
+        })))
+    }
+
+    fn rollback_start_vm(
+        &self,
+        vm_id: &str,
+        vm_state_dir: &Path,
+        reserved_resources: crate::types::VmResources,
+        previous_incarnation_uid: Option<String>,
+        previous_pod_uid: &str,
+    ) {
+        let _ = fs::write(vm_state_dir.join("claim.uid"), previous_pod_uid.as_bytes());
+        let mut shard = self
+            .shard_for(vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id) {
+            vm.record.incarnation_uid = previous_incarnation_uid;
+            if vm.record.phase == VmPhase::Creating {
+                vm.record.phase = VmPhase::Stopped;
+            }
+        }
+        self.release_compute(reserved_resources.vcpus, reserved_resources.memory_mib);
+    }
+
+    async fn finish_start_vm(&self, job: StartVmJob) -> Result<VmRecord, WorkerError> {
+        let vm_id = job.launch_spec.vm_id.as_str();
         let uffd_session = match self
-            .prepare_uffd_session(&organization_id, &launch_spec.launch_mode)
+            .prepare_uffd_session(&job.organization_id, &job.launch_spec.launch_mode)
             .await
         {
             Ok(session) => session,
             Err(err) => {
-                rollback_start(previous_incarnation_uid, &previous_pod_uid);
+                self.rollback_start_vm(
+                    vm_id,
+                    &job.launch_spec.vm_state_dir,
+                    job.reserved_resources,
+                    job.previous_incarnation_uid,
+                    &job.previous_pod_uid,
+                );
                 return Err(err);
             }
         };
-        let handle = match self.vmm.launch(&launch_spec).await {
+        let handle = match self.vmm.launch(&job.launch_spec).await {
             Ok(handle) => handle,
             Err(err) => {
                 if let Some(session) = &uffd_session {
                     session.cancel_and_abort();
                 }
-                rollback_start(previous_incarnation_uid, &previous_pod_uid);
+                self.rollback_start_vm(
+                    vm_id,
+                    &job.launch_spec.vm_state_dir,
+                    job.reserved_resources,
+                    job.previous_incarnation_uid,
+                    &job.previous_pod_uid,
+                );
                 return Err(err);
             }
         };
-        let mut shard = self
-            .shard_for(vm_id)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let vm = match shard.get_mut(vm_id) {
-            Some(ShardSlot::Ready(vm)) => vm,
-            _ => {
-                if let Some(session) = &uffd_session {
-                    session.cancel_and_abort();
+        let mut uffd_session = uffd_session;
+        let commit_result: Result<VmRecord, (WorkerError, bool)> = {
+            let mut shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match shard.get_mut(vm_id) {
+                Some(ShardSlot::Ready(vm)) => {
+                    #[cfg(target_os = "linux")]
+                    let uid_check = if crate::fs_guard::is_effective_root()
+                        && self.vmm.requires_existing_artifact_paths()
+                    {
+                        let expected_uid = self
+                            .vmm
+                            .vsock_socket(vm_id)
+                            .map_or(vm.uid_slot.uid, |(_, _, uid)| uid);
+                        crate::fs_guard::verify_pid_uid(handle.pid, expected_uid)
+                    } else {
+                        Ok(())
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let uid_check: Result<(), WorkerError> = Ok(());
+
+                    if let Err(err) = uid_check {
+                        Err((err, true))
+                    } else if let Err(err) = self.cgroups.attach_pid(&vm.cgroup, handle.pid) {
+                        Err((err, true))
+                    } else {
+                        vm.uffd_session = uffd_session.take();
+                        vm.vmm = Some(handle.clone());
+                        vm.record.phase = VmPhase::Running;
+                        vm.record.stopped_at = None;
+                        vm.record.restore_generation = None;
+                        Ok(vm.record.clone())
+                    }
                 }
-                self.release_compute(reserved_resources.vcpus, reserved_resources.memory_mib);
-                return Err(WorkerError::NotFound(vm_id.to_owned()));
+                _ => Err((WorkerError::NotFound(vm_id.to_owned()), false)),
             }
         };
-        #[cfg(target_os = "linux")]
-        if crate::fs_guard::is_effective_root() && self.vmm.requires_existing_artifact_paths() {
-            let expected_uid = self
-                .vmm
-                .vsock_socket(vm_id)
-                .map_or(vm.uid_slot.uid, |(_, _, uid)| uid);
-            if let Err(err) = crate::fs_guard::verify_pid_uid(handle.pid, expected_uid) {
+
+        match commit_result {
+            Ok(record) => Ok(record),
+            Err((err, should_rollback_record)) => {
                 if let Some(session) = &uffd_session {
                     session.cancel_and_abort();
                 }
-                drop(shard);
-                rollback_start(previous_incarnation_uid, &previous_pod_uid);
-                return Err(err);
+                let _ = self.vmm.stop(vm_id, &handle).await;
+                if should_rollback_record {
+                    self.rollback_start_vm(
+                        vm_id,
+                        &job.launch_spec.vm_state_dir,
+                        job.reserved_resources,
+                        job.previous_incarnation_uid,
+                        &job.previous_pod_uid,
+                    );
+                } else {
+                    self.release_compute(
+                        job.reserved_resources.vcpus,
+                        job.reserved_resources.memory_mib,
+                    );
+                }
+                Err(err)
             }
         }
-        if let Err(err) = self.cgroups.attach_pid(&vm.cgroup, handle.pid) {
-            if let Some(session) = &uffd_session {
-                session.cancel_and_abort();
-            }
-            drop(shard);
-            rollback_start(previous_incarnation_uid, &previous_pod_uid);
-            return Err(err);
+    }
+
+    pub async fn start_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
+        match self.begin_start_vm(vm_id)? {
+            StartVmAcquisition::AlreadyRunning(record)
+            | StartVmAcquisition::AlreadyStarting(record) => Ok(record),
+            StartVmAcquisition::Acquired(job) => self.finish_start_vm(*job).await,
         }
-        vm.uffd_session = uffd_session;
-        vm.vmm = Some(handle);
-        vm.record.phase = VmPhase::Running;
-        vm.record.stopped_at = None;
-        Ok(vm.record.clone())
+    }
+
+    /// Starts a stopped VM asynchronously, rotating `incarnation_uid` and
+    /// transitioning `phase` to `Creating` before spawning `finish_start_vm`.
+    /// This breaks the hibernate-restore deadlock where `try_restore` waits
+    /// for `BindWorkspace` + `EgressService/Admit` while orchestration waits
+    /// for `scale_up` to return before writing `workspace_bindings` (#8109).
+    pub fn start_vm_async(self: &Arc<Self>, vm_id: &str) -> Result<VmRecord, WorkerError> {
+        match self.begin_start_vm(vm_id)? {
+            StartVmAcquisition::AlreadyRunning(record)
+            | StartVmAcquisition::AlreadyStarting(record) => Ok(record),
+            StartVmAcquisition::Acquired(job) => {
+                let record = job.record.clone();
+                let manager = Arc::clone(self);
+                let vm_id_owned = vm_id.to_owned();
+                tokio::spawn(async move {
+                    if let Err(err) = manager.finish_start_vm(*job).await {
+                        tracing::warn!(
+                            vm_id = %vm_id_owned,
+                            error = %err,
+                            "async start_vm failed"
+                        );
+                    }
+                });
+                Ok(record)
+            }
+        }
     }
 
     pub async fn suspend_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {

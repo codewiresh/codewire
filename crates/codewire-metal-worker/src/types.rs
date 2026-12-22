@@ -264,6 +264,11 @@ pub struct VmRecord {
     /// during inline vsock workspace binding (#8109).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_public_key_openssh: Option<String>,
+    /// Hibernate restore generation active for an in-flight `start_vm` restore
+    /// (`VmPhase::Creating`), cleared once the VM transitions to `Running`
+    /// (#8109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_generation: Option<u64>,
 }
 
 impl VmRecord {

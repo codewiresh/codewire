@@ -160,15 +160,24 @@ pub fn guest_on_node_for_stream(
     }
     let allowed_type = label(guest, LABEL_TYPE) == Some("workspace")
         || (allow_oci_cache_build && label(guest, LABEL_TYPE) == Some(OCI_CACHE_BUILD_TYPE));
-    // A `metal-v2` VM stays in `VmPhase::Creating` (`phase == "Pending"`) while
-    // its isolated Phase 1 OCI pull VM unpacks the requested image before Phase
-    // 2 boots. Admit that `Pending` state strictly for image-pull streams whose
-    // attested `metal-v2` facts pass `admit_image_pull`.
+    // A `metal-v2` VM stays in `VmPhase::Creating` (`phase == "Pending"`) in
+    // two narrow cases:
+    // 1. Phase 1 OCI pull (admitted strictly for `image_pull` streams whose
+    //    attested facts pass `admit_image_pull`).
+    // 2. Hibernate restore (admitted strictly for workload streams when the
+    //    worker attests a non-null `restoreGeneration` while awaiting
+    //    `rebind-ok` before transitioning to `VmPhase::Running`, #8109).
+    let is_metal_v2_pending = is_metal_v2 && guest.phase.as_deref() == Some("Pending");
+    let is_metal_v2_hibernate_restore = !allow_oci_cache_build
+        && is_metal_v2_pending
+        && guest
+            .spec_json
+            .get("restoreGeneration")
+            .and_then(serde_json::Value::as_u64)
+            .is_some();
     let live_for_stream = is_live_egress_pod(guest)
-        || (allow_oci_cache_build
-            && is_metal_v2
-            && guest.phase.as_deref() == Some("Pending")
-            && admit_image_pull(guest).is_ok());
+        || (allow_oci_cache_build && is_metal_v2_pending && admit_image_pull(guest).is_ok())
+        || is_metal_v2_hibernate_restore;
     if guest.service_account.as_deref() != Some(SANDBOX_SERVICE_ACCOUNT)
         || !allowed_type
         || !live_for_stream

@@ -20,14 +20,50 @@ use std::time::{Duration, Instant};
 
 /// Stream starts allowed per peer address within [`START_WINDOW`].
 pub const STARTS_PER_WINDOW: usize = 10;
+/// Upper bound for [`starts_per_window_from_env`] so a misconfigured override
+/// can never make stream-start admission unbounded.
+pub const MAX_STARTS_PER_WINDOW: usize = 1_000;
+/// Optional env var raising the per-peer-IP start limit on nodes where one
+/// host worker (`cw-metal-worker`) multiplexes many VMs over a single Pod IP
+/// (#8109). Unset defaults to [`STARTS_PER_WINDOW`] (10).
+pub const STARTS_PER_WINDOW_ENV: &str = "CW_EGRESS_STARTS_PER_WINDOW";
 pub const START_WINDOW: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Default)]
+/// Reads [`STARTS_PER_WINDOW_ENV`], defaulting to [`STARTS_PER_WINDOW`] and
+/// clamping to `STARTS_PER_WINDOW..=MAX_STARTS_PER_WINDOW`.
+#[must_use]
+pub fn starts_per_window_from_env() -> usize {
+    parse_starts_per_window(std::env::var(STARTS_PER_WINDOW_ENV).ok().as_deref())
+}
+
+fn parse_starts_per_window(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(STARTS_PER_WINDOW, |v| {
+            v.clamp(STARTS_PER_WINDOW, MAX_STARTS_PER_WINDOW)
+        })
+}
+
+#[derive(Debug)]
 pub struct StartLimiter {
+    limit: usize,
     recent: HashMap<IpAddr, Vec<Instant>>,
 }
 
+impl Default for StartLimiter {
+    fn default() -> Self {
+        Self::with_limit(STARTS_PER_WINDOW)
+    }
+}
+
 impl StartLimiter {
+    #[must_use]
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            recent: HashMap::new(),
+        }
+    }
+
     /// Records a start from `peer` and says whether it may go on. Peers with
     /// no start inside the window are forgotten, so the map holds only peers
     /// that streamed recently.
@@ -37,7 +73,7 @@ impl StartLimiter {
             !starts.is_empty()
         });
         let starts = self.recent.entry(peer).or_default();
-        if starts.len() >= STARTS_PER_WINDOW {
+        if starts.len() >= self.limit {
             return false;
         }
         starts.push(now);
@@ -89,5 +125,24 @@ mod tests {
         assert!(!limiter.allow(peer(2), busy));
         assert!(!limiter.recent.contains_key(&peer(1)));
         assert!(limiter.recent.contains_key(&peer(2)));
+    }
+
+    #[test]
+    fn custom_limit_and_env_parsing_are_bounded() {
+        assert_eq!(parse_starts_per_window(None), STARTS_PER_WINDOW);
+        assert_eq!(parse_starts_per_window(Some("invalid")), STARTS_PER_WINDOW);
+        assert_eq!(parse_starts_per_window(Some("1")), STARTS_PER_WINDOW);
+        assert_eq!(parse_starts_per_window(Some("300")), 300);
+        assert_eq!(
+            parse_starts_per_window(Some("999999")),
+            MAX_STARTS_PER_WINDOW
+        );
+
+        let mut limiter = StartLimiter::with_limit(25);
+        let now = Instant::now();
+        for _ in 0..25 {
+            assert!(limiter.allow(peer(9), now));
+        }
+        assert!(!limiter.allow(peer(9), now));
     }
 }

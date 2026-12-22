@@ -236,10 +236,18 @@ fn binding_intercepts(
         .map_err(|error| unavailable("select the binding's interception hosts", error))
 }
 
-/// Whether `facts` belongs to a `standard` Pod restoring a VM from hibernate
-/// or a live snapshot checkpoint (`CODEWIRE_VM_RESTORE_GENERATION` set on the
-/// `workspace` container).
+/// Whether `facts` belongs to a `standard` Pod or `metal-v2` VM restoring from
+/// hibernate or a live snapshot checkpoint (`CODEWIRE_VM_RESTORE_GENERATION`
+/// on K8s `standard`, or `restoreGeneration` on `metal-v2`).
 fn is_vm_restore_pod(facts: &crate::runtime::MemberFacts) -> bool {
+    if facts
+        .spec_json
+        .get("restoreGeneration")
+        .and_then(serde_json::Value::as_u64)
+        .is_some()
+    {
+        return true;
+    }
     facts
         .spec_json
         .get("containers")
@@ -329,11 +337,12 @@ impl EgressServiceState {
     }
 
     fn allow_start(&self, node: &str, peer: IpAddr) -> bool {
+        let limit = codewire_egress_node::replacement::starts_per_window_from_env();
         self.starts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(node.to_owned())
-            .or_default()
+            .or_insert_with(|| StartLimiter::with_limit(limit))
             .allow(peer, std::time::Instant::now())
     }
 

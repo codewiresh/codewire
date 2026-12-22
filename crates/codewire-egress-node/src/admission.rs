@@ -84,7 +84,9 @@ pub async fn serve<A: Admits>(
     admitted: mpsc::Sender<AdmittedStream>,
     stop: CancellationToken,
 ) {
-    let limiter = Arc::new(Mutex::new(StartLimiter::default()));
+    let limiter = Arc::new(Mutex::new(StartLimiter::with_limit(
+        crate::replacement::starts_per_window_from_env(),
+    )));
     loop {
         tokio::select! {
             biased;

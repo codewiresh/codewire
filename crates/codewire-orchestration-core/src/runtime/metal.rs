@@ -465,6 +465,7 @@ impl MetalDriver {
                 "netnsName": rec.netns_name,
                 "tenantVni": rec.tenant_vni,
                 "migrationEpoch": rec.migration_epoch,
+                "restoreGeneration": rec.restore_generation,
             }),
         }
     }
@@ -911,7 +912,11 @@ impl RuntimeLifecycle for MetalDriver {
         _support_image: &str,
     ) -> anyhow::Result<()> {
         let _ = self
-            .post_vm_action_with_timeout(&claim.name, "start", sleep::RESTORE_START_HTTP_TIMEOUT)
+            .post_vm_action_with_timeout(
+                &claim.name,
+                "start?async=true",
+                sleep::RESTORE_START_HTTP_TIMEOUT,
+            )
             .await?;
         Ok(())
     }
@@ -1019,7 +1024,11 @@ impl RuntimeLifecycle for MetalDriver {
     ) -> anyhow::Result<()> {
         let vm_id = Self::vm_id_for_env(environment_id);
         let _ = self
-            .post_vm_action_with_timeout(&vm_id, "start", sleep::RESTORE_START_HTTP_TIMEOUT)
+            .post_vm_action_with_timeout(
+                &vm_id,
+                "start?async=true",
+                sleep::RESTORE_START_HTTP_TIMEOUT,
+            )
             .await?;
         Ok(())
     }

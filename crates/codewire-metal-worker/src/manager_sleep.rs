@@ -24,6 +24,7 @@ impl MetalVmManager {
             _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
         };
         vm.restore_generation = generation;
+        vm.record.restore_generation = generation;
         Ok(())
     }
 

@@ -608,4 +608,18 @@ fn pending_metal_v2_oci_pull_vm_admitted_only_for_image_pull_streams() {
         admit_guest_for_stream(identity, &terminating, node, peer(), "dev-sandboxes", true),
         Err(GuestRefusal::PodTerminating)
     );
+
+    // Pending metal-v2 VM with restoreGeneration attested is admitted for
+    // workload streams (hibernate restore awaiting rebind-ok) and refused for
+    // image-pull streams.
+    let mut restoring = baked.clone();
+    restoring.spec_json["restoreGeneration"] = serde_json::json!(1);
+    assert_eq!(
+        admit_guest_for_stream(identity, &restoring, node, peer(), "dev-sandboxes", false),
+        Ok(())
+    );
+    assert_eq!(
+        admit_guest_for_stream(identity, &restoring, node, peer(), "dev-sandboxes", true),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
 }
