@@ -283,6 +283,19 @@ fn default_migration_epoch() -> u64 {
     INITIAL_MIGRATION_EPOCH
 }
 
+/// Ready pre-booted warm-pool standby count for a single `(shape, image_ref)` key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarmPoolSlotHint {
+    pub vcpus: u32,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+    /// `None` for the baked default workspace image; `Some(ref)` for a cached
+    /// custom OCI image reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_ref: Option<String>,
+    pub ready_count: u32,
+}
+
 /// Node capacity and security posture reported by `GET /v1/capacity`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeCapacity {
@@ -298,6 +311,13 @@ pub struct NodeCapacity {
     pub uffd_available: bool,
     pub shared_memory_disabled: bool,
     pub custom_kernel_modules: bool,
+    /// Ready pre-booted warm-pool standby counts on this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warm_pool: Vec<WarmPoolSlotHint>,
+    /// OCI image references currently cached locally on this node for warm
+    /// standby or fast restore affinity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_oci_images: Vec<String>,
 }
 
 /// HTTP Upgrade protocol token used for authenticated `MetalDriver` <->

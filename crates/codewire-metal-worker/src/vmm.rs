@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ch_api::{self, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::error::WorkerError;
-use crate::types::{LaunchMode, VmResources};
+use crate::types::{LaunchMode, VmResources, WarmPoolSlotHint};
 use crate::uid_pool::UidSlot;
 
 /// Default Cloud Hypervisor disk bandwidth ceiling per VM (150 MiB/s),
@@ -437,6 +437,11 @@ pub trait VmmBackend: Send + Sync {
     ) -> Vec<u8> {
         Vec::new()
     }
+    /// Cheap in-memory snapshot of ready warm-pool standby slots and cached
+    /// OCI image references for scheduler affinity (`GET /v1/capacity`).
+    fn scheduler_hints(&self) -> (Vec<WarmPoolSlotHint>, Vec<String>) {
+        (Vec::new(), Vec::new())
+    }
 }
 
 /// Real Linux Cloud Hypervisor `v55.0` backend using `codewire-confinement`.
@@ -700,6 +705,8 @@ pub struct InProcessVmmBackend {
     next_pid: AtomicU32,
     fail_send_migration: AtomicBool,
     fail_receive_migration: AtomicBool,
+    warm_pool_hints: Mutex<Vec<WarmPoolSlotHint>>,
+    cached_oci_images: Mutex<Vec<String>>,
 }
 
 impl InProcessVmmBackend {
@@ -708,7 +715,26 @@ impl InProcessVmmBackend {
             next_pid: AtomicU32::new(10_000),
             fail_send_migration: AtomicBool::new(false),
             fail_receive_migration: AtomicBool::new(false),
+            warm_pool_hints: Mutex::new(Vec::new()),
+            cached_oci_images: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Configure synthetic warm-pool and cached-OCI hints reported by
+    /// `GET /v1/capacity` for deterministic multi-node scheduler tests.
+    pub fn set_scheduler_hints(
+        &self,
+        warm_pool: Vec<WarmPoolSlotHint>,
+        cached_oci_images: Vec<String>,
+    ) {
+        *self
+            .warm_pool_hints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = warm_pool;
+        *self
+            .cached_oci_images
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = cached_oci_images;
     }
 
     /// Inject a synthetic `vm.send-migration` failure to verify pre-cutover
@@ -729,6 +755,19 @@ impl VmmBackend for InProcessVmmBackend {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
         let built = CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), spec)?;
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+        let mut hints = self
+            .warm_pool_hints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = hints.iter_mut().find(|slot| {
+            slot.ready_count > 0
+                && slot.vcpus == spec.resources.vcpus
+                && slot.memory_mib == spec.resources.memory_mib
+                && slot.disk_gib == spec.resources.disk_gib
+                && slot.image_ref.as_deref() == spec.image_ref.as_deref()
+        }) {
+            slot.ready_count -= 1;
+        }
         Ok(VmmHandle {
             pid,
             api_socket: built.api_socket,
@@ -840,6 +879,20 @@ impl VmmBackend for InProcessVmmBackend {
 
     fn uses_stream_transport(&self) -> bool {
         false
+    }
+
+    fn scheduler_hints(&self) -> (Vec<WarmPoolSlotHint>, Vec<String>) {
+        let warm = self
+            .warm_pool_hints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let oci = self
+            .cached_oci_images
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        (warm, oci)
     }
 }
 

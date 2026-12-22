@@ -1,0 +1,518 @@
+//! Capacity- and warm-pool-aware multi-node scheduler with automatic
+//! `503`/unreachable failover for [`super::MetalDriver`] (#8109).
+
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, anyhow};
+use codewire_metal_worker::types::{CreateVmRequest, NodeCapacity, VmRecord, VmResources};
+use futures_util::future::join_all;
+use reqwest::StatusCode;
+
+use super::MetalDriver;
+use super::config::MetalDriverConfig;
+
+/// Short TTL for cached `GET /v1/capacity` snapshots across worker nodes.
+pub(super) const DEFAULT_CAPACITY_CACHE_TTL: Duration = Duration::from_millis(1_500);
+/// Per-node cap on `/v1/capacity` probe latency so an unreachable node cannot
+/// stall scheduling for the full `request_timeout`.
+const CAPACITY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Brief cooldown applied to a node that just returned `503` or failed with a
+/// transport error during `create_vm`.
+const UNHEALTHY_NODE_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WarmAffinityTier {
+    Cold = 0,
+    CachedOci = 1,
+    WarmStandby = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CandidateScore {
+    warm_tier: WarmAffinityTier,
+    headroom_bps: u64,
+    free_memory_mib: u32,
+    free_vcpus: u32,
+    rotation_rank: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct NodeSnapshot {
+    capacity: Option<NodeCapacity>,
+    reserved_vcpus: u32,
+    reserved_memory_mib: u32,
+    reserved_vms: u32,
+    unhealthy_until: Option<Instant>,
+}
+
+struct SchedulerState {
+    last_refresh: Option<Instant>,
+    nodes: Vec<NodeSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReservationReceipt {
+    idx: usize,
+    vcpus: u32,
+    memory_mib: u32,
+    warm_slot_idx: Option<usize>,
+}
+
+/// Multi-node capacity cache and scoring state owned by [`MetalDriver`].
+pub(super) struct MetalScheduler {
+    capacity_ttl: Duration,
+    refresh_lock: tokio::sync::Mutex<()>,
+    state: Mutex<SchedulerState>,
+}
+
+impl MetalScheduler {
+    pub(super) fn new(endpoint_count: usize, capacity_ttl: Duration) -> Self {
+        Self {
+            capacity_ttl,
+            refresh_lock: tokio::sync::Mutex::new(()),
+            state: Mutex::new(SchedulerState {
+                last_refresh: None,
+                nodes: vec![NodeSnapshot::default(); endpoint_count],
+            }),
+        }
+    }
+
+    /// Return ordered endpoint indices for placing a VM of `resources` and
+    /// optional `image_ref`.
+    pub(super) async fn rank_candidates(
+        &self,
+        client: &reqwest::Client,
+        config: &MetalDriverConfig,
+        resources: VmResources,
+        image_ref: Option<&str>,
+        tie_break_cursor: usize,
+    ) -> Vec<usize> {
+        let len = config.endpoints.len();
+        if len <= 1 {
+            return (0..len).collect();
+        }
+
+        let refreshed_now = self.refresh_if_stale(client, config, false).await;
+
+        let mut ranked = self.score_eligible(resources, image_ref, tie_break_cursor);
+        if ranked.is_empty() && !refreshed_now {
+            self.refresh_if_stale(client, config, true).await;
+            ranked = self.score_eligible(resources, image_ref, tie_break_cursor);
+        }
+
+        if ranked.is_empty() {
+            // Fall back to rotated endpoint order so the worker returns the
+            // authoritative capacity/connectivity error if every node is full
+            // or momentarily failed `/v1/capacity`.
+            let start = tie_break_cursor % len;
+            return (0..len).map(|offset| (start + offset) % len).collect();
+        }
+
+        ranked
+    }
+
+    async fn refresh_if_stale(
+        &self,
+        client: &reqwest::Client,
+        config: &MetalDriverConfig,
+        force: bool,
+    ) -> bool {
+        if !force && !self.is_stale() {
+            return false;
+        }
+        let _guard = self.refresh_lock.lock().await;
+        if !force && !self.is_stale() {
+            return false;
+        }
+
+        let probe_timeout = config.request_timeout.min(CAPACITY_PROBE_TIMEOUT);
+        let auth_token = config.auth_token.as_str();
+        let fetches = config
+            .endpoints
+            .iter()
+            .enumerate()
+            .map(|(idx, ep)| async move {
+                let url = format!("{}/v1/capacity", ep.base_url.trim_end_matches('/'));
+                let result = fetch_node_capacity(client, &url, auth_token, probe_timeout).await;
+                (idx, result)
+            });
+        let results = join_all(fetches).await;
+
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for (idx, result) in results {
+            let Some(slot) = state.nodes.get_mut(idx) else {
+                continue;
+            };
+            slot.reserved_vcpus = 0;
+            slot.reserved_memory_mib = 0;
+            slot.reserved_vms = 0;
+            match result {
+                Ok(cap) => {
+                    slot.capacity = Some(cap);
+                    slot.unhealthy_until = None;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        node = %config.endpoints[idx].node_name,
+                        error = %err,
+                        "metal worker /v1/capacity poll failed"
+                    );
+                    slot.capacity = None;
+                }
+            }
+        }
+        state.last_refresh = Some(now);
+        true
+    }
+
+    fn is_stale(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.last_refresh {
+            Some(at) => at.elapsed() >= self.capacity_ttl,
+            None => true,
+        }
+    }
+
+    fn score_eligible(
+        &self,
+        resources: VmResources,
+        image_ref: Option<&str>,
+        tie_break_cursor: usize,
+    ) -> Vec<usize> {
+        let now = Instant::now();
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let len = state.nodes.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let start = tie_break_cursor % len;
+
+        let mut scored: Vec<(CandidateScore, usize)> = Vec::with_capacity(len);
+
+        for (idx, snapshot) in state.nodes.iter().enumerate() {
+            if snapshot.unhealthy_until.is_some_and(|until| now < until) {
+                continue;
+            }
+            let Some(cap) = snapshot.capacity.as_ref() else {
+                continue;
+            };
+            let used_vcpus = cap.used_vcpus.saturating_add(snapshot.reserved_vcpus);
+            let used_memory_mib = cap
+                .used_memory_mib
+                .saturating_add(snapshot.reserved_memory_mib);
+            let active_vms = cap.active_vms.saturating_add(snapshot.reserved_vms);
+
+            let free_vcpus = cap.total_vcpus.saturating_sub(used_vcpus);
+            let free_memory_mib = cap.total_memory_mib.saturating_sub(used_memory_mib);
+            let free_vm_slots = cap.max_vms.saturating_sub(active_vms);
+
+            if free_vcpus < resources.vcpus
+                || free_memory_mib < resources.memory_mib
+                || free_vm_slots == 0
+            {
+                continue;
+            }
+
+            let warm_tier = warm_affinity_tier(cap, resources, image_ref);
+            let headroom_bps = headroom_score_bps(cap, free_vcpus, free_memory_mib);
+            // Reverse distance from rotating cursor so ties spread evenly
+            // rather than pinning to node 0.
+            let rotation_rank = len - ((idx + len - start) % len);
+
+            scored.push((
+                CandidateScore {
+                    warm_tier,
+                    headroom_bps,
+                    free_memory_mib,
+                    free_vcpus,
+                    rotation_rank,
+                },
+                idx,
+            ));
+        }
+
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+        scored.into_iter().map(|(_, idx)| idx).collect()
+    }
+
+    pub(super) fn reserve(
+        &self,
+        idx: usize,
+        resources: VmResources,
+        image_ref: Option<&str>,
+    ) -> ReservationReceipt {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut warm_slot_idx = None;
+        if let Some(slot) = state.nodes.get_mut(idx) {
+            slot.reserved_vcpus = slot.reserved_vcpus.saturating_add(resources.vcpus);
+            slot.reserved_memory_mib = slot
+                .reserved_memory_mib
+                .saturating_add(resources.memory_mib);
+            slot.reserved_vms = slot.reserved_vms.saturating_add(1);
+            if let Some(cap) = slot.capacity.as_mut()
+                && let Some((pos, hint)) = cap
+                    .warm_pool
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, h)| warm_slot_matches(h, resources, image_ref))
+            {
+                hint.ready_count = hint.ready_count.saturating_sub(1);
+                warm_slot_idx = Some(pos);
+            }
+        }
+        ReservationReceipt {
+            idx,
+            vcpus: resources.vcpus,
+            memory_mib: resources.memory_mib,
+            warm_slot_idx,
+        }
+    }
+
+    pub(super) fn release_reservation(&self, receipt: ReservationReceipt) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = state.nodes.get_mut(receipt.idx) {
+            slot.reserved_vcpus = slot.reserved_vcpus.saturating_sub(receipt.vcpus);
+            slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_sub(receipt.memory_mib);
+            slot.reserved_vms = slot.reserved_vms.saturating_sub(1);
+            if let Some(pos) = receipt.warm_slot_idx
+                && let Some(cap) = slot.capacity.as_mut()
+                && let Some(hint) = cap.warm_pool.get_mut(pos)
+            {
+                hint.ready_count = hint.ready_count.saturating_add(1);
+            }
+        }
+    }
+
+    pub(super) fn mark_node_degraded(&self, idx: usize) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = state.nodes.get_mut(idx) {
+            slot.capacity = None;
+            slot.unhealthy_until = Some(Instant::now() + UNHEALTHY_NODE_COOLDOWN);
+        }
+    }
+}
+
+async fn fetch_node_capacity(
+    client: &reqwest::Client,
+    url: &str,
+    auth_token: &str,
+    probe_timeout: Duration,
+) -> anyhow::Result<NodeCapacity> {
+    let resp = client
+        .get(url)
+        .timeout(probe_timeout)
+        .bearer_auth(auth_token)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?
+        .error_for_status()
+        .with_context(|| format!("GET {url} status"))?;
+    resp.json().await.with_context(|| format!("decode {url}"))
+}
+
+fn headroom_score_bps(cap: &NodeCapacity, free_vcpus: u32, free_memory_mib: u32) -> u64 {
+    let total_mem = u64::from(cap.total_memory_mib.max(1));
+    let total_vcpu = u64::from(cap.total_vcpus.max(1));
+    let mem_bps = u64::from(free_memory_mib).saturating_mul(10_000) / total_mem;
+    let vcpu_bps = u64::from(free_vcpus).saturating_mul(10_000) / total_vcpu;
+    // Weight RAM headroom slightly higher than vCPU since memory is typically
+    // the tighter bin-packing constraint on bare-metal VM hosts.
+    (mem_bps
+        .saturating_mul(6)
+        .saturating_add(vcpu_bps.saturating_mul(4)))
+        / 10
+}
+
+fn warm_affinity_tier(
+    cap: &NodeCapacity,
+    resources: VmResources,
+    image_ref: Option<&str>,
+) -> WarmAffinityTier {
+    if cap
+        .warm_pool
+        .iter()
+        .any(|slot| warm_slot_matches(slot, resources, image_ref))
+    {
+        return WarmAffinityTier::WarmStandby;
+    }
+    if let Some(req_img) = image_ref
+        && cap
+            .cached_oci_images
+            .iter()
+            .any(|cached| image_refs_match(cached, req_img))
+    {
+        return WarmAffinityTier::CachedOci;
+    }
+    WarmAffinityTier::Cold
+}
+
+fn warm_slot_matches(
+    slot: &codewire_metal_worker::types::WarmPoolSlotHint,
+    resources: VmResources,
+    image_ref: Option<&str>,
+) -> bool {
+    if slot.ready_count == 0
+        || slot.vcpus != resources.vcpus
+        || slot.memory_mib != resources.memory_mib
+        || slot.disk_gib != resources.disk_gib
+    {
+        return false;
+    }
+    match (slot.image_ref.as_deref(), image_ref) {
+        (None, None) => true,
+        (Some(a), Some(b)) => image_refs_match(a, b),
+        _ => false,
+    }
+}
+
+fn canonical_image_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("docker.io/library/")
+        .or_else(|| trimmed.strip_prefix("index.docker.io/library/"))
+    {
+        return rest.to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn image_refs_match(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a == b {
+        return true;
+    }
+    canonical_image_key(a) == canonical_image_key(b)
+}
+
+pub(super) enum CreateVmAttemptOutcome {
+    Created { idx: usize, record: Box<VmRecord> },
+    Conflict,
+}
+
+impl MetalDriver {
+    /// Schedule and execute `POST /v1/vms` across ranked eligible worker nodes,
+    /// automatically failing over to the next candidate on HTTP `503` or
+    /// transport-unreachable errors.
+    pub(super) async fn create_vm_with_failover(
+        &self,
+        req: &CreateVmRequest,
+    ) -> anyhow::Result<CreateVmAttemptOutcome> {
+        let cursor = self.pick_endpoint_index();
+        let candidates = self
+            .scheduler
+            .rank_candidates(
+                &self.client,
+                &self.config,
+                req.resources,
+                req.image_ref.as_deref(),
+                cursor,
+            )
+            .await;
+
+        let mut last_failover_err: Option<anyhow::Error> = None;
+
+        for (attempt, idx) in candidates.iter().copied().enumerate() {
+            let ep = &self.config.endpoints[idx];
+            let receipt = self
+                .scheduler
+                .reserve(idx, req.resources, req.image_ref.as_deref());
+            // Record the target worker before awaiting `POST /v1/vms` so guest
+            // daemon `BindWorkspace` and `EgressService::Admit` attestation
+            // calls that arrive while `vmm.launch()` awaits terminal readiness
+            // hit the owning worker on attempt #1 instead of scanning.
+            self.record_vm_endpoint(&req.vm_id, idx);
+
+            let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
+            let raw_response = match self
+                .client
+                .post(&url)
+                .bearer_auth(&self.config.auth_token)
+                .json(req)
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    self.scheduler.release_reservation(receipt);
+                    self.forget_vm_endpoint(&req.vm_id);
+                    self.scheduler.mark_node_degraded(idx);
+                    tracing::warn!(
+                        vm_id = %req.vm_id,
+                        node = %ep.node_name,
+                        attempt = attempt + 1,
+                        remaining = candidates.len().saturating_sub(attempt + 1),
+                        error = %err,
+                        "metal worker unreachable during create_vm; failing over to next node"
+                    );
+                    last_failover_err = Some(anyhow!(err).context(format!("POST {url}")));
+                    continue;
+                }
+            };
+
+            let status = raw_response.status();
+            if status == StatusCode::CONFLICT {
+                self.scheduler.release_reservation(receipt);
+                return Ok(CreateVmAttemptOutcome::Conflict);
+            }
+
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                let body = raw_response.text().await.unwrap_or_default();
+                self.scheduler.release_reservation(receipt);
+                self.forget_vm_endpoint(&req.vm_id);
+                self.scheduler.mark_node_degraded(idx);
+                tracing::warn!(
+                    vm_id = %req.vm_id,
+                    node = %ep.node_name,
+                    attempt = attempt + 1,
+                    remaining = candidates.len().saturating_sub(attempt + 1),
+                    body = %body,
+                    "metal worker returned 503 during create_vm; failing over to next node"
+                );
+                last_failover_err = Some(anyhow!(
+                    "POST {url} returned 503 Service Unavailable: {body}"
+                ));
+                continue;
+            }
+
+            let response = match raw_response
+                .error_for_status()
+                .with_context(|| format!("POST {url} status"))
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    self.scheduler.release_reservation(receipt);
+                    self.forget_vm_endpoint(&req.vm_id);
+                    return Err(err);
+                }
+            };
+
+            let record: VmRecord = match response
+                .json()
+                .await
+                .with_context(|| format!("decode {url}"))
+            {
+                Ok(record) => record,
+                Err(err) => {
+                    self.scheduler.release_reservation(receipt);
+                    self.forget_vm_endpoint(&req.vm_id);
+                    return Err(err);
+                }
+            };
+
+            return Ok(CreateVmAttemptOutcome::Created {
+                idx,
+                record: Box::new(record),
+            });
+        }
+
+        Err(last_failover_err.unwrap_or_else(|| {
+            anyhow!(
+                "no eligible metal worker node available to create VM {}",
+                req.vm_id
+            )
+        }))
+    }
+}

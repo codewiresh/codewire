@@ -56,6 +56,7 @@ pub use config::{
 };
 mod migration;
 pub use migration::LiveMigrationReceipt;
+mod scheduler;
 mod sleep;
 mod tls;
 pub use tls::{
@@ -65,6 +66,8 @@ pub use tls::{
 mod uffd_wake;
 pub use uffd_wake::{UffdLazyWakeReceipt, UffdLazyWakeRequest};
 
+#[cfg(test)]
+mod scheduler_tests;
 #[cfg(test)]
 mod tests;
 
@@ -122,6 +125,7 @@ pub struct MetalDriver {
     tunnel_client: reqwest::Client,
     config: MetalDriverConfig,
     next_endpoint: AtomicUsize,
+    scheduler: scheduler::MetalScheduler,
     /// Maps `vm_id` -> endpoint index so observe/stop/destroy hit the owning
     /// node in one round trip.
     placement_index: Mutex<HashMap<String, usize>>,
@@ -162,11 +166,16 @@ impl MetalDriver {
         let client = tls::build_metal_http_client(config.request_timeout, config.tls.as_ref())?;
         let tunnel_client =
             tls::build_metal_tunnel_http_client(config.request_timeout, config.tls.as_ref())?;
+        let endpoint_count = config.endpoints.len();
         Ok(Self {
             client,
             tunnel_client,
             config,
             next_endpoint: AtomicUsize::new(0),
+            scheduler: scheduler::MetalScheduler::new(
+                endpoint_count,
+                scheduler::DEFAULT_CAPACITY_CACHE_TTL,
+            ),
             placement_index: Mutex::new(HashMap::new()),
             epoch_authority,
             vip_allocator: VirtualIpAllocator::default(),
@@ -243,18 +252,52 @@ impl MetalDriver {
     }
 
     async fn find_vm(&self, vm_id: &str) -> anyhow::Result<Option<(usize, VmRecord)>> {
-        if let Some(idx) = self.endpoint_for_vm(vm_id)
-            && let Some(rec) = self.fetch_vm_on(idx, vm_id).await?
-        {
-            return Ok(Some((idx, rec)));
-        }
-        for idx in 0..self.config.endpoints.len() {
-            if let Some(rec) = self.fetch_vm_on(idx, vm_id).await? {
-                self.record_vm_endpoint(vm_id, idx);
-                return Ok(Some((idx, rec)));
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut any_reachable = false;
+        let cached_idx = self.endpoint_for_vm(vm_id);
+        if let Some(idx) = cached_idx {
+            match self.fetch_vm_on(idx, vm_id).await {
+                Ok(Some(rec)) => return Ok(Some((idx, rec))),
+                Ok(None) => any_reachable = true,
+                Err(err) => {
+                    tracing::warn!(
+                        vm_id,
+                        node = %self.config.endpoints[idx].node_name,
+                        error = %err,
+                        "metal worker unreachable while looking up cached VM; scanning remaining nodes"
+                    );
+                    last_err = Some(err);
+                }
             }
         }
-        Ok(None)
+        for idx in 0..self.config.endpoints.len() {
+            if cached_idx == Some(idx) {
+                continue;
+            }
+            match self.fetch_vm_on(idx, vm_id).await {
+                Ok(Some(rec)) => {
+                    self.record_vm_endpoint(vm_id, idx);
+                    return Ok(Some((idx, rec)));
+                }
+                Ok(None) => any_reachable = true,
+                Err(err) => {
+                    tracing::warn!(
+                        vm_id,
+                        node = %self.config.endpoints[idx].node_name,
+                        error = %err,
+                        "metal worker unreachable while scanning for VM"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+        if any_reachable {
+            return Ok(None);
+        }
+        match last_err {
+            Some(err) => Err(err),
+            None => Ok(None),
+        }
     }
 
     /// Query capacity and security posture (`shared=off`, `pagemap_verified`)
@@ -576,8 +619,6 @@ impl RuntimeClaims for MetalDriver {
             });
         }
 
-        let idx = self.pick_endpoint_index();
-        let ep = &self.config.endpoints[idx];
         let claim_uid = claim
             .inline_binding
             .as_ref()
@@ -650,66 +691,28 @@ impl RuntimeClaims for MetalDriver {
             inline_binding,
         };
 
-        // Record the target worker before awaiting `POST /v1/vms` so guest
-        // daemon `BindWorkspace` and `EgressService::Admit` attestation calls
-        // that arrive while `vmm.launch()` awaits terminal readiness hit the
-        // owning worker on attempt #1 instead of scanning or retrying.
-        self.record_vm_endpoint(&vm_id, idx);
-        let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
-        let raw_response = match self
-            .client
-            .post(&url)
-            .bearer_auth(&self.config.auth_token)
-            .json(&req)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.forget_vm_endpoint(&vm_id);
-                return Err(err);
-            }
-        };
-        if raw_response.status() == reqwest::StatusCode::CONFLICT
-            && let Some((_, existing)) = self.find_vm(&vm_id).await?
-        {
-            return Ok(ClaimCreated {
-                claim: ClaimRef {
-                    placement: placement.clone(),
-                    environment_id: claim.environment_id.clone(),
-                    organization_id: claim.org_id.clone(),
-                    operation_generation: existing.operation_generation,
-                    name: existing.vm_id,
-                    uid: existing.claim_uid,
-                },
-                resource_version: None,
-                freshly_created: false,
-                member_ip: (!existing.virtual_ip.is_unspecified())
-                    .then(|| existing.virtual_ip.to_string()),
-                inline_bound: existing.inline_bound,
-                host_public_key_openssh: existing.host_public_key_openssh,
-            });
-        }
-        let response = match raw_response
-            .error_for_status()
-            .with_context(|| format!("POST {url} status"))
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.forget_vm_endpoint(&vm_id);
-                return Err(err);
-            }
-        };
-        let record: VmRecord = match response
-            .json()
-            .await
-            .with_context(|| format!("decode {url}"))
-        {
-            Ok(record) => record,
-            Err(err) => {
-                self.forget_vm_endpoint(&vm_id);
-                return Err(err);
+        let (idx, record) = match self.create_vm_with_failover(&req).await? {
+            scheduler::CreateVmAttemptOutcome::Created { idx, record } => (idx, *record),
+            scheduler::CreateVmAttemptOutcome::Conflict => {
+                if let Some((_, existing)) = self.find_vm(&vm_id).await? {
+                    return Ok(ClaimCreated {
+                        claim: ClaimRef {
+                            placement: placement.clone(),
+                            environment_id: claim.environment_id.clone(),
+                            organization_id: claim.org_id.clone(),
+                            operation_generation: existing.operation_generation,
+                            name: existing.vm_id,
+                            uid: existing.claim_uid,
+                        },
+                        resource_version: None,
+                        freshly_created: false,
+                        member_ip: (!existing.virtual_ip.is_unspecified())
+                            .then(|| existing.virtual_ip.to_string()),
+                        inline_bound: existing.inline_bound,
+                        host_public_key_openssh: existing.host_public_key_openssh,
+                    });
+                }
+                bail!("metal VM {vm_id} returned 409 Conflict but was not found on any worker");
             }
         };
 

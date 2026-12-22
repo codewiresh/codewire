@@ -1763,6 +1763,7 @@ impl MetalVmManager {
     }
 
     pub fn capacity(&self) -> NodeCapacity {
+        let (warm_pool, cached_oci_images) = self.vmm.scheduler_hints();
         NodeCapacity {
             node_name: self.config.node_name.clone(),
             total_vcpus: self.config.total_vcpus,
@@ -1775,6 +1776,8 @@ impl MetalVmManager {
             uffd_available: self.uffd_available,
             shared_memory_disabled: true,
             custom_kernel_modules: false,
+            warm_pool,
+            cached_oci_images,
         }
     }
 }

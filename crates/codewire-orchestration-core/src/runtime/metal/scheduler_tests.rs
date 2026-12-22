@@ -1,0 +1,422 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use codewire_metal_worker::cgroup::InMemoryCgroupManager;
+use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
+use codewire_metal_worker::netns::InMemoryNetnsManager;
+use codewire_metal_worker::server::{ServerState, build_router};
+use codewire_metal_worker::types::{CreateVmRequest, LaunchMode, VmResources, WarmPoolSlotHint};
+use codewire_metal_worker::uid_pool::DEFAULT_UID_BASE;
+use codewire_metal_worker::vmm::InProcessVmmBackend;
+use tokio::sync::oneshot;
+
+use super::*;
+
+struct TestWorkerHandle {
+    _dir: tempfile::TempDir,
+    node_name: String,
+    base_url: String,
+    manager: Arc<MetalVmManager>,
+    vmm: Arc<InProcessVmmBackend>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl TestWorkerHandle {
+    fn shutdown(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn spawn_configurable_worker(
+    node_name: &str,
+    auth_token: &str,
+    total_vcpus: u32,
+    total_memory_mib: u32,
+    max_vms: u32,
+) -> TestWorkerHandle {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = WorkerConfig {
+        node_name: node_name.to_owned(),
+        state_root: dir.path().to_path_buf(),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus,
+        total_memory_mib,
+        max_vms,
+        uid_base: DEFAULT_UID_BASE,
+    };
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    let manager = Arc::new(
+        MetalVmManager::new_with_epoch_verifier(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm.clone(),
+            None,
+        )
+        .expect("init MetalVmManager")
+        .with_peer_auth_token(auth_token),
+    );
+    let app = build_router(ServerState {
+        manager: manager.clone(),
+        auth_token: Arc::new(auth_token.to_owned()),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+    TestWorkerHandle {
+        _dir: dir,
+        node_name: node_name.to_owned(),
+        base_url: format!("http://{addr}"),
+        manager,
+        vmm,
+        shutdown_tx: Some(shutdown_tx),
+    }
+}
+
+fn build_two_node_driver(
+    auth_token: &str,
+    node_a_name: &str,
+    node_a_url: String,
+    node_b_name: &str,
+    node_b_url: String,
+) -> MetalDriver {
+    MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![
+            MetalWorkerEndpoint {
+                node_name: node_a_name.to_owned(),
+                base_url: node_a_url,
+            },
+            MetalWorkerEndpoint {
+                node_name: node_b_name.to_owned(),
+                base_url: node_b_url,
+            },
+        ],
+        auth_token: auth_token.to_owned(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-sched").expect("parse gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+    })
+    .expect("construct two-node MetalDriver")
+}
+
+fn claim_opts(env_id: &str, vcpus: i64, memory_mib: i64, image_ref: Option<&str>) -> ClaimOpts {
+    ClaimOpts {
+        environment_id: env_id.to_owned(),
+        org_id: "org-sched".to_owned(),
+        operation_generation: 1,
+        template_ref: String::new(),
+        warm_pool_ref: String::new(),
+        env_overrides: BTreeMap::new(),
+        additional_pod_labels: BTreeMap::new(),
+        cpu_millicores: vcpus * 1_000,
+        memory_mib,
+        disk_gib: 20,
+        dedicated_cpu: false,
+        image_ref: image_ref.map(str::to_owned),
+        claim_name_override: None,
+        inline_binding: None,
+    }
+}
+
+async fn seed_vm_directly(manager: &MetalVmManager, vm_id: &str, vcpus: u32, memory_mib: u32) {
+    manager
+        .create_vm(CreateVmRequest {
+            vm_id: vm_id.to_owned(),
+            environment_id: vm_id.to_owned(),
+            organization_id: "org-sched".to_owned(),
+            claim_uid: format!("claim-{vm_id}"),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus,
+                memory_mib,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: format!("cwmv2.daemon.{vm_id}.seed"),
+            egress_token: format!("cwmv2.egress.{vm_id}.seed"),
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+        })
+        .await
+        .expect("seed VM directly on worker");
+}
+
+#[tokio::test]
+async fn two_node_scheduler_spreads_least_loaded_across_both_nodes() {
+    let token = "sched-spread-token";
+    let node_a = spawn_configurable_worker("metal-node-a", token, 32, 32_768, 64).await;
+    let node_b = spawn_configurable_worker("metal-node-b", token, 32, 32_768, 64).await;
+
+    // Pre-load node-a with 2 heavy VMs so node-b clearly has more free RAM/vCPU.
+    seed_vm_directly(&node_a.manager, "preloaded-a-1", 4, 4_096).await;
+    seed_vm_directly(&node_a.manager, "preloaded-a-2", 4, 4_096).await;
+
+    let driver = build_two_node_driver(
+        token,
+        &node_a.node_name,
+        node_a.base_url.clone(),
+        &node_b.node_name,
+        node_b.base_url.clone(),
+    );
+    let placement = Placement::new("metal-v2");
+
+    // Next 2 creates must both land on the less-loaded node-b until balanced.
+    for i in 0..2 {
+        let env_id = format!("env-rebalance-{i}");
+        driver
+            .claim_with_details(&placement, &claim_opts(&env_id, 4, 4_096, None))
+            .await
+            .expect("claim rebalanced VM");
+        let probe = driver.probe(&placement, &env_id).await.expect("probe");
+        assert_eq!(
+            probe.node_name, "metal-node-b",
+            "expected VM {env_id} to land on less-loaded metal-node-b"
+        );
+    }
+
+    // Now both nodes have 8 vCPU / 8192 MiB used. Four more rapid creates
+    // within the capacity cache TTL must still spread 2-and-2 across both nodes
+    // via optimistic reservation (never pinning everything to node 0).
+    let mut node_a_hits = 0usize;
+    let mut node_b_hits = 0usize;
+    for i in 0..4 {
+        let env_id = format!("env-burst-{i}");
+        driver
+            .claim_with_details(&placement, &claim_opts(&env_id, 2, 2_048, None))
+            .await
+            .expect("claim burst VM");
+        let probe = driver.probe(&placement, &env_id).await.expect("probe");
+        match probe.node_name.as_str() {
+            "metal-node-a" => node_a_hits += 1,
+            "metal-node-b" => node_b_hits += 1,
+            other => panic!("unexpected node {other}"),
+        }
+    }
+    assert_eq!(node_a_hits, 2, "expected 2 burst VMs on metal-node-a");
+    assert_eq!(node_b_hits, 2, "expected 2 burst VMs on metal-node-b");
+}
+
+#[tokio::test]
+async fn two_node_scheduler_prefers_warm_standby_and_cached_oci_hits() {
+    let token = "sched-warm-token";
+    let node_a = spawn_configurable_worker("metal-node-a", token, 32, 32_768, 64).await;
+    let node_b = spawn_configurable_worker("metal-node-b", token, 32, 32_768, 64).await;
+
+    // Make node-b slightly more loaded than node-a, but give node-b a single
+    // ready warm standby for (2 vCPU, 2048 MiB, 20 GiB) and a cached OCI image.
+    seed_vm_directly(&node_b.manager, "preloaded-b-1", 2, 2_048).await;
+    node_b.vmm.set_scheduler_hints(
+        vec![WarmPoolSlotHint {
+            vcpus: 2,
+            memory_mib: 2_048,
+            disk_gib: 20,
+            image_ref: None,
+            ready_count: 1,
+        }],
+        vec!["docker.io/library/ubuntu:24.04".to_owned()],
+    );
+
+    let driver = build_two_node_driver(
+        token,
+        &node_a.node_name,
+        node_a.base_url.clone(),
+        &node_b.node_name,
+        node_b.base_url.clone(),
+    );
+    let placement = Placement::new("metal-v2");
+
+    // 1. Default-image claim matching node-b's warm standby prefers node-b
+    // despite node-a having slightly more free RAM/vCPU.
+    driver
+        .claim_with_details(&placement, &claim_opts("env-warm-hit", 2, 2_048, None))
+        .await
+        .expect("claim warm-hit VM");
+    let warm_probe = driver
+        .probe(&placement, "env-warm-hit")
+        .await
+        .expect("probe warm-hit");
+    assert_eq!(warm_probe.node_name, "metal-node-b");
+
+    // 2. Now node-b's single warm standby is consumed, so the next default
+    // claim falls back to least-loaded node-a.
+    driver
+        .claim_with_details(&placement, &claim_opts("env-post-warm", 2, 2_048, None))
+        .await
+        .expect("claim post-warm VM");
+    let post_probe = driver
+        .probe(&placement, "env-post-warm")
+        .await
+        .expect("probe post-warm");
+    assert_eq!(post_probe.node_name, "metal-node-a");
+
+    // 3. Custom OCI claim matching node-b's cached OCI image prefers node-b
+    // (including Docker Hub short-name normalization `ubuntu:24.04`).
+    driver
+        .claim_with_details(
+            &placement,
+            &claim_opts("env-oci-hit", 2, 2_048, Some("ubuntu:24.04")),
+        )
+        .await
+        .expect("claim cached-OCI VM");
+    let oci_probe = driver
+        .probe(&placement, "env-oci-hit")
+        .await
+        .expect("probe oci-hit");
+    assert_eq!(oci_probe.node_name, "metal-node-b");
+}
+
+#[tokio::test]
+async fn two_node_scheduler_fails_over_on_503_to_healthy_second_node() {
+    let token = "sched-503-token";
+    // node-a has capacity for only 1 VM; node-b has ample headroom.
+    let node_a = spawn_configurable_worker("metal-node-a", token, 4, 4_096, 1).await;
+    let node_b = spawn_configurable_worker("metal-node-b", token, 32, 32_768, 64).await;
+
+    // Give node-a a warm-pool hint so the scheduler ranks node-a first.
+    node_a.vmm.set_scheduler_hints(
+        vec![WarmPoolSlotHint {
+            vcpus: 2,
+            memory_mib: 2_048,
+            disk_gib: 20,
+            image_ref: None,
+            ready_count: 2,
+        }],
+        Vec::new(),
+    );
+
+    let driver = build_two_node_driver(
+        token,
+        &node_a.node_name,
+        node_a.base_url.clone(),
+        &node_b.node_name,
+        node_b.base_url.clone(),
+    );
+    let placement = Placement::new("metal-v2");
+
+    // Prime the scheduler's capacity cache by querying through a small probe
+    // claim on node-b first? Better: trigger an initial capacity poll while
+    // node-a is empty, then fill node-a out-of-band so the cached snapshot
+    // still thinks node-a is free and sends POST /v1/vms to node-a -> 503!
+    driver
+        .claim_with_details(&placement, &claim_opts("env-prime", 4, 8_192, None))
+        .await
+        .expect("prime cache on node-b");
+
+    // Fill node-a out-of-band so its real capacity is exhausted (max_vms=1)
+    // while MetalDriver's 1.5s capacity cache still believes node-a has a warm
+    // slot and free headroom.
+    seed_vm_directly(&node_a.manager, "oob-fill-a", 2, 2_048).await;
+
+    // This claim will try node-a first (warm hint in cache), receive HTTP 503
+    // Service Unavailable (CapacityExhausted), and automatically fail over to
+    // node-b.
+    let created = driver
+        .claim_with_details(&placement, &claim_opts("env-failover-503", 2, 2_048, None))
+        .await
+        .expect("claim must succeed via 503 failover to node-b");
+    assert!(created.freshly_created);
+
+    let probe = driver
+        .probe(&placement, "env-failover-503")
+        .await
+        .expect("probe failover VM");
+    assert_eq!(probe.node_name, "metal-node-b");
+}
+
+#[tokio::test]
+async fn two_node_scheduler_fails_over_when_first_node_is_unreachable() {
+    let token = "sched-unreachable-token";
+
+    // Sub-case 1: node-a is already unreachable (closed loopback port) when
+    // scheduling starts.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let dead_addr = dead_listener.local_addr().expect("dead addr");
+    drop(dead_listener);
+
+    let node_b = spawn_configurable_worker("metal-node-b", token, 32, 32_768, 64).await;
+    let driver = build_two_node_driver(
+        token,
+        "metal-node-dead",
+        format!("http://{dead_addr}"),
+        &node_b.node_name,
+        node_b.base_url.clone(),
+    );
+    let placement = Placement::new("metal-v2");
+
+    let created = driver
+        .claim_with_details(&placement, &claim_opts("env-dead-node-0", 2, 2_048, None))
+        .await
+        .expect("claim must succeed on healthy node-b while node-0 is unreachable");
+    assert!(created.freshly_created);
+    let probe = driver
+        .probe(&placement, "env-dead-node-0")
+        .await
+        .expect("probe on healthy node-b");
+    assert_eq!(probe.node_name, "metal-node-b");
+
+    // Sub-case 2: node-a is alive during capacity polling (and ranked #1 via
+    // warm hint), then goes down before POST /v1/vms arrives.
+    let mut node_a = spawn_configurable_worker("metal-node-a", token, 32, 32_768, 64).await;
+    node_a.vmm.set_scheduler_hints(
+        vec![WarmPoolSlotHint {
+            vcpus: 2,
+            memory_mib: 2_048,
+            disk_gib: 20,
+            image_ref: None,
+            ready_count: 1,
+        }],
+        Vec::new(),
+    );
+    let driver_mid_crash = build_two_node_driver(
+        token,
+        &node_a.node_name,
+        node_a.base_url.clone(),
+        &node_b.node_name,
+        node_b.base_url.clone(),
+    );
+
+    // Prime capacity cache with an unrelated size that doesn't consume node-a's
+    // (2 vCPU, 2048 MiB) warm slot.
+    driver_mid_crash
+        .claim_with_details(&placement, &claim_opts("env-prime-crash", 4, 4_096, None))
+        .await
+        .expect("prime cache");
+
+    // Shut down node-a cleanly so POST /v1/vms hits connection refused.
+    node_a.shutdown();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let created_after_crash = driver_mid_crash
+        .claim_with_details(&placement, &claim_opts("env-mid-crash", 2, 2_048, None))
+        .await
+        .expect("claim must fail over from crashed node-a to healthy node-b");
+    assert!(created_after_crash.freshly_created);
+    let probe_after_crash = driver_mid_crash
+        .probe(&placement, "env-mid-crash")
+        .await
+        .expect("probe after mid-crash failover");
+    assert_eq!(probe_after_crash.node_name, "metal-node-b");
+}

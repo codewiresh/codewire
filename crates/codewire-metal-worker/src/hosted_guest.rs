@@ -3024,6 +3024,53 @@ impl VmmBackend for HostedGuestVmmBackend {
     fn runtime_logs_since(&self, vm_id: &str, since: Duration, limit_bytes: usize) -> Vec<u8> {
         self.runtime_logs.read_since(vm_id, since, limit_bytes)
     }
+
+    fn scheduler_hints(&self) -> (Vec<crate::types::WarmPoolSlotHint>, Vec<String>) {
+        let Some(pool) = self.warm_pool.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut cached_images = BTreeSet::new();
+        let mut oci_ref_by_build = HashMap::new();
+        {
+            let targets = pool
+                .oci_targets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for target in targets.iter() {
+                cached_images.insert(target.image.image_ref.clone());
+                oci_ref_by_build.insert(
+                    target.image.build_id.clone(),
+                    target.image.image_ref.clone(),
+                );
+            }
+        }
+        let mut warm_pool = Vec::new();
+        {
+            let ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+            for (key, queue) in ready.iter() {
+                if queue.is_empty() {
+                    continue;
+                }
+                let image_ref = key.oci_build_id.as_ref().and_then(|build_id| {
+                    queue
+                        .front()
+                        .and_then(|s| s.custom_image.as_ref().map(|c| c.image_ref.clone()))
+                        .or_else(|| oci_ref_by_build.get(build_id).cloned())
+                });
+                if let Some(ref img) = image_ref {
+                    cached_images.insert(img.clone());
+                }
+                warm_pool.push(crate::types::WarmPoolSlotHint {
+                    vcpus: key.shape.vcpus,
+                    memory_mib: key.shape.memory_mib,
+                    disk_gib: key.shape.disk_gib,
+                    image_ref,
+                    ready_count: u32::try_from(queue.len()).unwrap_or(u32::MAX),
+                });
+            }
+        }
+        (warm_pool, cached_images.into_iter().collect())
+    }
 }
 
 /// Ensures `engine_root` is a non-symlink directory with mode `0o700` owned by
