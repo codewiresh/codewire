@@ -19,6 +19,7 @@ pub mod snapshot_standby_store;
 pub mod store;
 #[cfg(test)]
 mod tests;
+mod warming_policy;
 
 use std::collections::BTreeMap;
 
