@@ -1155,6 +1155,7 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
         billing_plan: "<plan>".into(),
         billing_status: "active".into(),
         billing_exempt: true,
+        has_payment_method: false,
         effective_plan: "unlimited".into(),
         subscriptions: vec![AdminSubscriptionRow {
             kind: "environment".into(),
@@ -1528,6 +1529,178 @@ fn admin_organization_shows_active_billing_plan_and_plan_derived_quota_note() {
     assert!(payg_html.contains(
         "Effective cap: Derived from the Pay as you go plan (per-sandbox shape limits and Pay as you go plan rate limits still apply)."
     ));
+    assert!(payg_html.contains("<dt>Card on file</dt><dd>No</dd>"));
+
+    let credit_only_org = AdminOrganizationView {
+        effective_plan: "None".into(),
+        billing_plan: "none".into(),
+        billing_status: "none".into(),
+        has_payment_method: false,
+        credit_balance: "$25.00".into(),
+        credit_negative: false,
+        credit_balance_nano_eur: 25_000_000_000,
+        rate_card: "Regular".into(),
+        has_explicit_quota: false,
+        quota_source: crate::admin_connect::quota_source_label("regular", false, ""),
+        ..unsafe_organization(false)
+    };
+    let credit_only_html = AdminOrganizationTemplate {
+        view: &view,
+        organization: &credit_only_org,
+        csrf_token: "csrf-safe",
+        credit_key: "credit-key-1",
+        credit_confirmation: None,
+        message: "",
+        error: "",
+    }
+    .render()
+    .unwrap();
+    assert!(credit_only_html.contains("Plan: <strong>Pay as you go (credit)</strong>"));
+    assert!(credit_only_html.contains("<dt>Card on file</dt><dd>No</dd>"));
+    assert!(!credit_only_html.contains("No active plan"));
+
+    let card_org = AdminOrganizationView {
+        has_payment_method: true,
+        ..credit_only_org
+    };
+    let card_html = AdminOrganizationTemplate {
+        view: &view,
+        organization: &card_org,
+        csrf_token: "csrf-safe",
+        credit_key: "credit-key-1",
+        credit_confirmation: None,
+        message: "",
+        error: "",
+    }
+    .render()
+    .unwrap();
+    assert!(card_html.contains("Plan: <strong>Pay as you go</strong>"));
+    assert!(card_html.contains("<dt>Card on file</dt><dd>Yes</dd>"));
+}
+
+#[test]
+fn admin_accounts_and_organizations_templates_agree_on_card_and_credit_status() {
+    let view = admin_view();
+
+    // 1. Admin Accounts SSR: org billing clearly belongs to each org,
+    //    never claims Card on file without a payment method, and shows credit.
+    let accounts = vec![
+        crate::view::AccountAccessView {
+            id: "u_synthetic_1".into(),
+            email: "user-one@example.test".into(),
+            name: "User One".into(),
+            email_verified: true,
+            enabled: true,
+            cloud_activated: true,
+            cli_signed_in: false,
+            ready_for_activation: false,
+            suspended: false,
+            mail_suppressed: "",
+            own: false,
+            reason: String::new(),
+            has_reason: false,
+            created_at: "2026-11-01T00:00:00Z".into(),
+            identities: Vec::new(),
+            organizations: vec![crate::view::AccountOrganizationView {
+                url: "/admin/organizations/org_credit_only/".into(),
+                name: "Credit Org".into(),
+                slug: "credit-org".into(),
+                billing_summary: "Pay as you go · $25.00 credit (no card)".into(),
+            }],
+            rate_limit_overrides: Vec::new(),
+            deletion: crate::view::AccountDeletionOffer::Offered,
+        },
+        crate::view::AccountAccessView {
+            id: "u_synthetic_2".into(),
+            email: "user-two@example.test".into(),
+            name: "User Two".into(),
+            email_verified: true,
+            enabled: true,
+            cloud_activated: true,
+            cli_signed_in: false,
+            ready_for_activation: false,
+            suspended: false,
+            mail_suppressed: "",
+            own: false,
+            reason: String::new(),
+            has_reason: false,
+            created_at: "2026-11-01T00:00:00Z".into(),
+            identities: Vec::new(),
+            organizations: vec![crate::view::AccountOrganizationView {
+                url: "/admin/organizations/org_no_card/".into(),
+                name: "No Card Org".into(),
+                slug: "no-card-org".into(),
+                billing_summary: "No plan · No card".into(),
+            }],
+            rate_limit_overrides: Vec::new(),
+            deletion: crate::view::AccountDeletionOffer::Offered,
+        },
+    ];
+    let accounts_table = crate::templates::AdminAccountsTableView::default();
+    let accounts_html = crate::templates::AdminAccountsTemplate {
+        view: &view,
+        accounts: &accounts,
+        table: &accounts_table,
+        one_account: false,
+        account_filter_id: "",
+        rate_limit_overrides: &[],
+        rate_limit_overrides_unavailable: false,
+        filter: "all",
+        total_count: 2,
+        csrf_token: "csrf-safe",
+        message: "",
+        error: "",
+    }
+    .render()
+    .expect("render admin accounts");
+    assert!(accounts_html.contains("Owned organizations &amp; request"));
+    assert!(accounts_html.contains(
+        r#"href="/admin/organizations/org_credit_only/"><strong>Credit Org</strong></a>"#
+    ));
+    assert!(accounts_html.contains("Org billing: Pay as you go · $25.00 credit (no card)"));
+    assert!(accounts_html.contains("Org billing: No plan · No card"));
+    assert!(!accounts_html.contains("Card on file"));
+
+    // 2. Admin Organizations list SSR agrees: Pay as you go (credit), Card on file: No.
+    let organizations = AdminOrganizations {
+        rows: vec![AdminOrganizationRow {
+            name: "Credit Org".into(),
+            slug: "credit-org".into(),
+            billing_plan: "none".into(),
+            billing_status: "none".into(),
+            has_payment_method: false,
+            credit_balance_nano_eur: 25_000_000_000,
+            created: "2026-11-01".into(),
+            created_timestamp: 1_793_145_600,
+            url: "/admin/organizations/org_credit_only/".into(),
+            confidential_environments: Some(false),
+            sandboxes: None,
+        }],
+        sandbox_totals: None,
+    };
+    let defaults = unsafe_organization(false).effective_quota;
+    let orgs_table = crate::templates::AdminOrganizationsTableView::default();
+    let orgs_html = AdminOrganizationsTemplate {
+        view: &view,
+        organizations: &organizations,
+        table: &orgs_table,
+        defaults: &defaults,
+        csrf_token: "csrf-safe",
+        message: "",
+        error: "",
+    }
+    .render()
+    .expect("render admin organizations");
+    assert!(
+        orgs_html.contains(r#"<span class="cw-admin-plan-name">Pay as you go (credit)</span>"#)
+    );
+    assert!(
+        orgs_html.contains(
+            r#"<span class="cw-status cw-status--quiet" data-tone="success">Active</span>"#
+        )
+    );
+    assert!(orgs_html.contains(r#"<td><span class="cw-muted">No</span></td>"#));
+    assert!(orgs_html.contains(r#"<td class="cw-table-num">$25.00</td>"#));
 }
 
 /// The organization's switches are one list of checkboxes saved together

@@ -115,6 +115,7 @@
               <div class="cw-stat"><dt>Effective plan</dt><dd>{{ organization.effective_plan }}</dd></div>
               <div class="cw-stat"><dt>Organization plan</dt><dd>{{ organization.billing_plan }}</dd></div>
               <div class="cw-stat"><dt>Billing status</dt><dd>{{ organization.billing_status }}</dd></div>
+              <div class="cw-stat"><dt>Card on file</dt><dd>{% if organization.has_payment_method %}Yes{% else %}No{% endif %}</dd></div>
               <div class="cw-stat"><dt>Billing exempt</dt><dd>{% if organization.billing_exempt %}Yes{% else %}No{% endif %}</dd></div>
             </dl>
             {% if organization.subscriptions.is_empty() %}<p class="cw-muted">No active, trialing or past-due subscriptions.</p>{% else %}

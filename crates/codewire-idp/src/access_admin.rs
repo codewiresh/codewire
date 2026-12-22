@@ -83,6 +83,8 @@ struct AccountOrganizationRow {
     billing_plan: String,
     billing_status: String,
     has_stripe_customer: bool,
+    has_payment_method: bool,
+    credit_balance_nano_eur: i64,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -266,9 +268,12 @@ async fn list_accounts(
         "SELECT m.user_id, o.id, o.name, o.slug, \
                 o.cloud_activated_at IS NOT NULL AS cloud_activated, \
                 o.pending_plan, o.billing_plan, o.billing_status, \
-                o.stripe_customer_id IS NOT NULL AS has_stripe_customer \
+                o.stripe_customer_id IS NOT NULL AS has_stripe_customer, \
+                o.has_payment_method, \
+                COALESCE(b.balance_nano_eur, 0)::bigint AS credit_balance_nano_eur \
            FROM org_members m \
            JOIN organizations o ON o.id = m.org_id \
+           LEFT JOIN billing_credit_balances b ON b.organization_id = o.id \
           WHERE m.user_id = ANY($1) AND m.role = 'owner' \
             AND o.deletion_state = 'active' \
           ORDER BY o.created_at ASC",

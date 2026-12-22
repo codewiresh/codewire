@@ -1210,6 +1210,8 @@ fn proto_organization_overview(
             rex_hub: value.rex_hub,
             mesh_inbox: value.mesh_inbox,
             otel_export: value.otel_export,
+            has_payment_method: value.has_payment_method,
+            credit_balance_nano_eur: value.credit.balance_nano_eur,
             ..Default::default()
         })
         .into(),
@@ -1519,6 +1521,7 @@ mod tests {
                 rex_hub: enabled,
                 mesh_inbox: enabled,
                 otel_export: enabled,
+                has_payment_method: enabled,
                 members: Vec::new(),
                 billing: admin::AdminOrganizationBilling {
                     billing_plan: "none".into(),
@@ -1529,7 +1532,7 @@ mod tests {
                 },
                 credit: admin::credit::AdminOrganizationCredit {
                     rate_card: "regular".into(),
-                    balance_nano_eur: 0,
+                    balance_nano_eur: if enabled { 25_000_000_000 } else { 0 },
                     auto_top_up_enabled: false,
                     auto_top_up_cents: 0,
                     recent: Vec::new(),
@@ -1561,6 +1564,11 @@ mod tests {
             assert_eq!(org.rex_hub, enabled);
             assert_eq!(org.mesh_inbox, enabled);
             assert_eq!(org.otel_export, enabled);
+            assert_eq!(org.has_payment_method, enabled);
+            assert_eq!(
+                org.credit_balance_nano_eur,
+                if enabled { 25_000_000_000 } else { 0 }
+            );
         }
     }
 }

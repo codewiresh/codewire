@@ -1639,6 +1639,7 @@ pub struct AdminOrganizationOverview {
     pub rex_hub: bool,
     pub mesh_inbox: bool,
     pub otel_export: bool,
+    pub has_payment_method: bool,
     pub members: Vec<AdminOrganizationMember>,
     pub billing: AdminOrganizationBilling,
     /// The rate card, credit balance and newest ledger entries (#3381).
@@ -1672,12 +1673,13 @@ pub(crate) async fn get_organization_overview_core(
         rex_hub_enabled: bool,
         mesh_inbox_enabled: bool,
         otel_export_enabled: bool,
+        has_payment_method: bool,
     }
     let organization: Option<OrganizationOverviewRow> = sqlx::query_as(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, billing_exempt,
                   dedicated_cpu, agent_chat, automations_enabled, gvisor_environments_enabled,
                   assistant_channels_enabled, artifacts_enabled,
-                  rex_hub_enabled, mesh_inbox_enabled, otel_export_enabled
+                  rex_hub_enabled, mesh_inbox_enabled, otel_export_enabled, has_payment_method
            FROM organizations WHERE id = $1"#,
     )
     .bind(organization_id)
@@ -1701,6 +1703,7 @@ pub(crate) async fn get_organization_overview_core(
         rex_hub_enabled: rex_hub,
         mesh_inbox_enabled: mesh_inbox,
         otel_export_enabled: otel_export,
+        has_payment_method,
     }) = organization
     else {
         return Err(AppError::NotFound("organization not found".into()));
@@ -1804,6 +1807,7 @@ pub(crate) async fn get_organization_overview_core(
         rex_hub,
         mesh_inbox,
         otel_export,
+        has_payment_method,
         members,
         billing: AdminOrganizationBilling {
             billing_plan,

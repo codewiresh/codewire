@@ -356,7 +356,9 @@ fn account_access_view(account: &AccountAccessResponse, own_id: &str) -> Account
         org.pending_plan
             .as_deref()
             .is_some_and(|plan| !plan.trim().is_empty())
-            || org.has_stripe_customer
+            || org.has_payment_method
+            || (org.credit_balance_nano_eur > 0
+                && !crate::admin_connect::is_inactive_billing_status(&org.billing_status))
     });
     let waiting = account.enabled && !account.cloud_activated && !account.suspended;
     AccountAccessView {
@@ -394,6 +396,11 @@ fn account_access_view(account: &AccountAccessResponse, own_id: &str) -> Account
             .organizations
             .iter()
             .map(|org| AccountOrganizationView {
+                url: if crate::routes::organization_governance::valid_identifier(&org.id) {
+                    format!("/admin/organizations/{}/", org.id)
+                } else {
+                    String::new()
+                },
                 name: org.name.clone(),
                 slug: org.slug.clone(),
                 billing_summary: account_org_billing_summary(org),
@@ -421,17 +428,41 @@ fn account_org_billing_summary(org: &AccountOrganizationResponse) -> String {
         return format!("{pending} reserved ($0 charged)");
     }
     let plan = org.billing_plan.trim().to_ascii_lowercase();
-    if matches!(plan.as_str(), "pro" | "max" | "ultra" | "payg")
-        && matches!(org.billing_status.as_str(), "active" | "trialing")
-    {
+    let status = org.billing_status.trim().to_ascii_lowercase();
+    let active_status = matches!(status.as_str(), "active" | "trialing");
+    let inactive_status = crate::admin_connect::is_inactive_billing_status(&status);
+    let card_label = if org.has_payment_method {
+        "Card on file"
+    } else {
+        "No card"
+    };
+
+    if matches!(plan.as_str(), "pro" | "max" | "ultra") && active_status {
         let label =
             crate::billing_connect::pending_plan_display(&plan).unwrap_or(&org.billing_plan);
-        return format!("{label} active");
+        return format!("{label} active · {card_label}");
     }
-    if org.has_stripe_customer {
-        "Card on file".to_owned()
+
+    let has_credit = org.credit_balance_nano_eur > 0;
+    if (plan == "payg" && active_status) || (!inactive_status && has_credit) {
+        if org.has_payment_method {
+            if has_credit {
+                let credit = crate::admin_connect::euro_text(org.credit_balance_nano_eur);
+                return format!("Pay as you go · {credit} credit · Card on file");
+            }
+            return "Pay as you go · Card on file".to_owned();
+        }
+        if has_credit {
+            let credit = crate::admin_connect::euro_text(org.credit_balance_nano_eur);
+            return format!("Pay as you go · {credit} credit (no card)");
+        }
+        return "Pay as you go · No card".to_owned();
+    }
+
+    if org.has_payment_method {
+        "No plan · Card on file".to_owned()
     } else {
-        "No card yet".to_owned()
+        "No plan · No card".to_owned()
     }
 }
 
@@ -514,5 +545,124 @@ mod tests {
                 "active"
             ]
         );
+    }
+
+    #[test]
+    fn account_org_billing_summary_uses_payment_method_not_stripe_customer() {
+        let base_org = || AccountOrganizationResponse {
+            id: "org_synthetic_1".into(),
+            name: "Synthetic Org".into(),
+            slug: "synthetic-org".into(),
+            pending_plan: None,
+            billing_plan: "none".into(),
+            billing_status: "none".into(),
+            has_stripe_customer: false,
+            has_payment_method: false,
+            credit_balance_nano_eur: 0,
+        };
+
+        // Stripe customer exists, but no card is attached -> must NOT say "Card on file".
+        let stripe_customer_without_card = AccountOrganizationResponse {
+            has_stripe_customer: true,
+            has_payment_method: false,
+            ..base_org()
+        };
+        let summary = account_org_billing_summary(&stripe_customer_without_card);
+        assert_eq!(summary, "No plan · No card");
+        assert!(!summary.contains("Card on file"));
+
+        // Actual card on file.
+        let with_card = AccountOrganizationResponse {
+            has_stripe_customer: true,
+            has_payment_method: true,
+            ..base_org()
+        };
+        assert_eq!(
+            account_org_billing_summary(&with_card),
+            "No plan · Card on file"
+        );
+
+        // No paid plan, no card, positive credit -> Pay as you go with credit (no card).
+        let credit_no_card = AccountOrganizationResponse {
+            has_stripe_customer: true,
+            has_payment_method: false,
+            credit_balance_nano_eur: 25_000_000_000,
+            ..base_org()
+        };
+        let credit_summary = account_org_billing_summary(&credit_no_card);
+        assert_eq!(credit_summary, "Pay as you go · $25.00 credit (no card)");
+        assert!(!credit_summary.contains("Card on file"));
+
+        // Active payg without card + positive credit matches the same summary.
+        let payg_credit_no_card = AccountOrganizationResponse {
+            billing_plan: "payg".into(),
+            billing_status: "active".into(),
+            has_payment_method: false,
+            credit_balance_nano_eur: 25_000_000_000,
+            ..base_org()
+        };
+        assert_eq!(
+            account_org_billing_summary(&payg_credit_no_card),
+            "Pay as you go · $25.00 credit (no card)"
+        );
+
+        // Inactive status with credit does not advertise Pay as you go.
+        let canceled_with_credit = AccountOrganizationResponse {
+            billing_plan: "pro".into(),
+            billing_status: "canceled".into(),
+            has_payment_method: false,
+            credit_balance_nano_eur: 25_000_000_000,
+            ..base_org()
+        };
+        assert_eq!(
+            account_org_billing_summary(&canceled_with_credit),
+            "No plan · No card"
+        );
+
+        // Active paid plan shows plan and card status accurately.
+        let pro_with_card = AccountOrganizationResponse {
+            billing_plan: "pro".into(),
+            billing_status: "active".into(),
+            has_payment_method: true,
+            ..base_org()
+        };
+        assert_eq!(
+            account_org_billing_summary(&pro_with_card),
+            "Pro active · Card on file"
+        );
+
+        // Waiting account with only has_stripe_customer is NOT marked ready_for_activation.
+        let waiting = AccountAccessResponse {
+            id: "u_synthetic_1".into(),
+            email: "synthetic@example.test".into(),
+            name: Some("Synthetic User".into()),
+            email_verified: true,
+            enabled: true,
+            cloud_activated: false,
+            cli_signed_in: false,
+            is_admin: false,
+            suspended: false,
+            deleting: false,
+            mail_suppressed: None,
+            access_reason: None,
+            created_at: "2026-11-01T00:00:00Z".into(),
+            linked_identities: Vec::new(),
+            organizations: vec![stripe_customer_without_card],
+        };
+        let view = account_access_view(&waiting, "admin_1");
+        assert!(!view.ready_for_activation);
+        assert_eq!(
+            view.organizations[0].url,
+            "/admin/organizations/org_synthetic_1/"
+        );
+        assert_eq!(view.organizations[0].billing_summary, "No plan · No card");
+
+        // Waiting account with positive credit IS ready_for_activation.
+        let waiting_credit = AccountAccessResponse {
+            organizations: vec![credit_no_card],
+            ..waiting
+        };
+        let view_credit = account_access_view(&waiting_credit, "admin_1");
+        assert!(view_credit.ready_for_activation);
     }
 }

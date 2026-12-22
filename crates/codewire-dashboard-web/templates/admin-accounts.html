@@ -76,7 +76,7 @@
                   <thead>
                     <tr>
                       <th scope="col" aria-sort="{{ table.sort_name.aria_sort }}">{% if !one_account %}<a class="cw-sort-link" href="{{ table.sort_name.url }}"><span>Account</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{% if table.sort_name.dir == "asc" %}icon-chevron-up{% else if table.sort_name.dir == "desc" %}icon-chevron-down{% else %}icon-chevrons-up-down{% endif %}"/></svg></a>{% else %}Account{% endif %}</th>
-                      <th scope="col">Organization &amp; request</th>
+                      <th scope="col">Owned organizations &amp; request</th>
                       <th scope="col" aria-sort="{{ table.sort_status.aria_sort }}">{% if !one_account %}<a class="cw-sort-link" href="{{ table.sort_status.url }}"><span>Status</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{% if table.sort_status.dir == "asc" %}icon-chevron-up{% else if table.sort_status.dir == "desc" %}icon-chevron-down{% else %}icon-chevrons-up-down{% endif %}"/></svg></a>{% else %}Status{% endif %}</th>
                       <th scope="col" aria-sort="{{ table.sort_created.aria_sort }}">{% if !one_account %}<a class="cw-sort-link" href="{{ table.sort_created.url }}"><span>Created</span><svg class="cw-icon cw-sort-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{% if table.sort_created.dir == "asc" %}icon-chevron-up{% else if table.sort_created.dir == "desc" %}icon-chevron-down{% else %}icon-chevrons-up-down{% endif %}"/></svg></a>{% else %}Created{% endif %}</th>
                       <th class="cw-table-actions" scope="col"><span class="cw-sr-only">Actions</span></th>
@@ -106,7 +106,7 @@
                         {% if !account.organizations.is_empty() %}
                         <ul class="cw-access-identities">
                           {% for org in account.organizations %}
-                          <li><strong>{{ org.name }}</strong><span class="cw-access-email"><code>/{{ org.slug }}</code> · {{ org.billing_summary }}</span></li>
+                          <li>{% if !org.url.is_empty() %}<a class="cw-text-action" href="{{ org.url }}"><strong>{{ org.name }}</strong></a>{% else %}<strong>{{ org.name }}</strong>{% endif %}<span class="cw-access-email"><code>/{{ org.slug }}</code> · Org billing: {{ org.billing_summary }}</span></li>
                           {% endfor %}
                         </ul>
                         {% endif %}

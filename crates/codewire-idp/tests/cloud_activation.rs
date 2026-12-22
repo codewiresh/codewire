@@ -356,6 +356,8 @@ async fn capacity_gated_signup_and_admin_activation_flow() {
     assert_eq!(listed["cloudActivated"], false);
     assert_eq!(listed["organizations"][0]["id"], user_org_id);
     assert_eq!(listed["organizations"][0]["pendingPlan"], "pro");
+    assert_eq!(listed["organizations"][0]["hasPaymentMethod"], false);
+    assert_eq!(listed["organizations"][0]["creditBalanceNanoEur"], 0);
 
     // 6. Admin activates the account -> user + owned org are activated.
     let (status, act_body, _) = send(

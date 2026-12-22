@@ -37,6 +37,7 @@ impl AccountAccessView {
 
 #[derive(Debug)]
 pub(crate) struct AccountOrganizationView {
+    pub(crate) url: String,
     pub(crate) name: String,
     pub(crate) slug: String,
     pub(crate) billing_summary: String,

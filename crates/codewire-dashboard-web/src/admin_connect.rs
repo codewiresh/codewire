@@ -230,11 +230,42 @@ pub(crate) struct AdminOrganizationRow {
     pub(crate) sandboxes: Option<OrganizationSandboxes>,
 }
 
+pub(crate) fn is_inactive_billing_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "past_due"
+            | "canceled"
+            | "cancelled"
+            | "unpaid"
+            | "incomplete"
+            | "incomplete_expired"
+            | "paused"
+    )
+}
+
 impl AdminOrganizationRow {
+    fn has_usable_credit(&self) -> bool {
+        self.credit_balance_nano_eur > 0 && !is_inactive_billing_status(&self.billing_status)
+    }
+
     pub(crate) fn billing_plan_label(&self) -> String {
         match self.billing_plan.trim().to_ascii_lowercase().as_str() {
-            "" | "none" => "No plan".to_owned(),
-            "payg" => "Pay-as-you-go".to_owned(),
+            "" | "none" => {
+                if !self.has_payment_method && self.has_usable_credit() {
+                    "Pay as you go (credit)".to_owned()
+                } else if self.has_payment_method && self.has_usable_credit() {
+                    "Pay as you go".to_owned()
+                } else {
+                    "No plan".to_owned()
+                }
+            }
+            "payg" => {
+                if !self.has_payment_method && self.has_usable_credit() {
+                    "Pay as you go (credit)".to_owned()
+                } else {
+                    "Pay as you go".to_owned()
+                }
+            }
             "pro" => "Pro".to_owned(),
             "max" => "Max".to_owned(),
             "ultra" => "Ultra".to_owned(),
@@ -259,7 +290,13 @@ impl AdminOrganizationRow {
             "canceled" | "cancelled" => "Canceled",
             "unpaid" => "Unpaid",
             "incomplete" => "Incomplete",
-            "" | "none" => "None",
+            "" | "none" => {
+                if self.has_usable_credit() {
+                    "Active"
+                } else {
+                    "None"
+                }
+            }
             _ => "Other",
         }
     }
@@ -269,6 +306,7 @@ impl AdminOrganizationRow {
             "active" | "trialing" => "success",
             "past_due" | "incomplete" => "warning",
             "canceled" | "cancelled" | "unpaid" => "danger",
+            "" | "none" if self.has_usable_credit() => "success",
             _ => "",
         }
     }
@@ -277,7 +315,7 @@ impl AdminOrganizationRow {
         matches!(
             self.billing_status.trim().to_ascii_lowercase().as_str(),
             "active" | "trialing"
-        )
+        ) || self.has_usable_credit()
     }
 
     pub(crate) fn credit_display(&self) -> String {
@@ -387,6 +425,7 @@ pub(crate) struct AdminOrganizationView {
     pub(crate) billing_plan: String,
     pub(crate) billing_status: String,
     pub(crate) billing_exempt: bool,
+    pub(crate) has_payment_method: bool,
     pub(crate) effective_plan: String,
     pub(crate) subscriptions: Vec<AdminSubscriptionRow>,
     /// Agent chat tabs enabled in the Sandbox view (on by default; can be
@@ -424,6 +463,10 @@ pub(crate) struct AdminOrganizationView {
 }
 
 impl AdminOrganizationView {
+    fn has_usable_credit(&self) -> bool {
+        self.credit_balance_nano_eur > 0 && !is_inactive_billing_status(&self.billing_status)
+    }
+
     pub(crate) fn active_plan_label(&self) -> String {
         let effective = self.effective_plan.trim().to_ascii_lowercase();
         let candidate = if effective.is_empty() || effective == "none" {
@@ -432,7 +475,13 @@ impl AdminOrganizationView {
             effective
         };
         match candidate.as_str() {
-            "payg" => "Pay as you go".to_owned(),
+            "payg" => {
+                if !self.has_payment_method && self.has_usable_credit() {
+                    "Pay as you go (credit)".to_owned()
+                } else {
+                    "Pay as you go".to_owned()
+                }
+            }
             "pro" => "Pro ($40/month)".to_owned(),
             "max" => "Max ($100/month)".to_owned(),
             "ultra" => "Ultra ($500/month)".to_owned(),
@@ -440,6 +489,10 @@ impl AdminOrganizationView {
             "" | "none" => {
                 if self.rate_card.trim().eq_ignore_ascii_case("unlimited") {
                     "Unlimited".to_owned()
+                } else if !self.has_payment_method && self.has_usable_credit() {
+                    "Pay as you go (credit)".to_owned()
+                } else if self.has_payment_method && self.has_usable_credit() {
+                    "Pay as you go".to_owned()
                 } else {
                     "No active plan".to_owned()
                 }
@@ -1094,6 +1147,7 @@ pub(crate) async fn organization(
         billing_plan: billing.billing_plan,
         billing_status: billing.billing_status,
         billing_exempt: billing.billing_exempt,
+        has_payment_method: organization.has_payment_method,
         effective_plan: if billing.effective_plan.is_empty() {
             "None".to_owned()
         } else {
@@ -1868,7 +1922,73 @@ mod tests {
         assert_eq!(org.active_plan_label(), "No active plan");
         assert!(!org.show_billing_status_badge());
 
+        // No paid plan + no card + positive credit -> Pay as you go (credit).
+        org.has_payment_method = false;
+        org.credit_balance_nano_eur = 25_000_000_000;
+        assert_eq!(org.active_plan_label(), "Pay as you go (credit)");
+
+        // Active payg without card + positive credit agrees with the same wording.
+        org.effective_plan = "payg".into();
+        org.billing_plan = "payg".into();
+        org.billing_status = "active".into();
+        assert_eq!(org.active_plan_label(), "Pay as you go (credit)");
+
+        // Once a card is attached, show Pay as you go.
+        org.has_payment_method = true;
+        assert_eq!(org.active_plan_label(), "Pay as you go");
+
+        // Inactive billing status does not advertise Pay as you go even with credit.
+        org.effective_plan = "None".into();
+        org.billing_plan = "none".into();
+        org.billing_status = "canceled".into();
+        org.has_payment_method = false;
+        assert_eq!(org.active_plan_label(), "No active plan");
+
+        org.billing_status = "none".into();
+        org.credit_balance_nano_eur = 0;
         org.rate_card = "Unlimited".into();
         assert_eq!(org.active_plan_label(), "Unlimited");
+    }
+
+    #[test]
+    fn admin_organization_row_reflects_usable_credit_consistently() {
+        let mk = |plan: &str, status: &str, card: bool, credit: i64| AdminOrganizationRow {
+            name: "Synthetic".into(),
+            slug: "synthetic".into(),
+            billing_plan: plan.into(),
+            billing_status: status.into(),
+            has_payment_method: card,
+            credit_balance_nano_eur: credit,
+            created: "Nov 1, 2026".into(),
+            created_timestamp: 1_793_145_600,
+            url: "/admin/organizations/org_synthetic/".into(),
+            confidential_environments: Some(false),
+            sandboxes: None,
+        };
+
+        let credit_only = mk("none", "none", false, 25_000_000_000);
+        assert_eq!(credit_only.billing_plan_label(), "Pay as you go (credit)");
+        assert_eq!(credit_only.billing_status_label(), "Active");
+        assert_eq!(credit_only.billing_status_tone(), "success");
+        assert!(credit_only.is_active_billing());
+
+        let payg_credit_only = mk("payg", "active", false, 25_000_000_000);
+        assert_eq!(
+            payg_credit_only.billing_plan_label(),
+            "Pay as you go (credit)"
+        );
+
+        let payg_with_card = mk("payg", "active", true, 25_000_000_000);
+        assert_eq!(payg_with_card.billing_plan_label(), "Pay as you go");
+
+        let canceled_credit = mk("none", "canceled", false, 25_000_000_000);
+        assert_eq!(canceled_credit.billing_plan_label(), "No plan");
+        assert_eq!(canceled_credit.billing_status_label(), "Canceled");
+        assert!(!canceled_credit.is_active_billing());
+
+        let empty = mk("none", "none", false, 0);
+        assert_eq!(empty.billing_plan_label(), "No plan");
+        assert_eq!(empty.billing_status_label(), "None");
+        assert!(!empty.is_active_billing());
     }
 }

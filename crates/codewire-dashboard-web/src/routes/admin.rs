@@ -146,6 +146,8 @@ fn default_cloud_activated() -> bool {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountOrganizationResponse {
+    #[serde(default)]
+    id: String,
     name: String,
     slug: String,
     #[serde(default)]
@@ -155,7 +157,12 @@ struct AccountOrganizationResponse {
     #[serde(default)]
     billing_status: String,
     #[serde(default)]
+    #[allow(dead_code)]
     has_stripe_customer: bool,
+    #[serde(default)]
+    has_payment_method: bool,
+    #[serde(default)]
+    credit_balance_nano_eur: i64,
 }
 
 #[derive(Debug, Deserialize)]
