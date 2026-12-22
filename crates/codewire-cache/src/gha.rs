@@ -15,9 +15,9 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use chrono::{Duration, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
+use time::{Duration, OffsetDateTime};
 
 use crate::index::{
     CacheIndexStore, CreateGhaUploadSessionInput, DEFAULT_OBJECT_TTL_SECS, DeletionReason,
@@ -246,7 +246,7 @@ pub(crate) async fn handle_create_cache_entry(
         }
     };
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let expires_at = now + Duration::seconds(SIGNED_UPLOAD_TTL_SECS);
     if let Err(e) = index
         .create_gha_upload_session(CreateGhaUploadSessionInput {
@@ -281,8 +281,8 @@ pub(crate) async fn handle_create_cache_entry(
         org_id: claims.org_id,
         session_id: Some(session_id.clone()),
         blob_key: None,
-        iat: now.timestamp(),
-        exp: expires_at.timestamp(),
+        iat: now.unix_timestamp(),
+        exp: expires_at.unix_timestamp(),
     };
     let sig = match state.signer.mint_gha_url(&url_claims) {
         Ok(sig) => sig,
@@ -351,7 +351,7 @@ pub(crate) async fn handle_finalize_cache_entry(
         Err((status, msg)) => return twirp_error(status, "unavailable", msg),
     };
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let session = match index
         .finalize_gha_session(&claims.org_id, write_scope, key, version, now)
         .await
@@ -486,7 +486,7 @@ pub(crate) async fn handle_get_cache_entry_download_url(
         Err((status, msg)) => return twirp_error(status, "unavailable", msg),
     };
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let exact_composite = composite_gha_key(version, key);
 
     // 1. Exact key match across read_scopes in order.
@@ -568,8 +568,8 @@ pub(crate) async fn handle_get_cache_entry_download_url(
         org_id: claims.org_id,
         session_id: None,
         blob_key: Some(rec.blob_key),
-        iat: now.timestamp(),
-        exp: expires_at.timestamp(),
+        iat: now.unix_timestamp(),
+        exp: expires_at.unix_timestamp(),
     };
     let sig = match state.signer.mint_gha_url(&url_claims) {
         Ok(sig) => sig,
@@ -614,7 +614,7 @@ pub(crate) async fn handle_gha_blob_upload(
     let Some(sig) = query.sig.as_deref().filter(|s| !s.is_empty()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let claims = match state.signer.verify_gha_url(sig, now) {
         Ok(c) => c,
         Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
@@ -848,7 +848,7 @@ pub(crate) async fn handle_gha_blob_download(
     let Some(sig) = query.sig.as_deref().filter(|s| !s.is_empty()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let claims = match state.signer.verify_gha_url(sig, Utc::now()) {
+    let claims = match state.signer.verify_gha_url(sig, OffsetDateTime::now_utc()) {
         Ok(c) => c,
         Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
     };

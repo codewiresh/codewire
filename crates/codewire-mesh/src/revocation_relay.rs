@@ -509,7 +509,7 @@ impl RelayClient {
             &self.hmac_key,
             MESH_REVOCATION_CALLER,
             MESH_REVOCATION_METHOD,
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
         )
         .map_err(|_| "HMAC token issuance failed")?;
         let mut value =

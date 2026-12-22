@@ -168,7 +168,7 @@ async fn internal_tls_listener_serves_list_networks_rejects_plaintext_and_reload
             "existing-net",
             ORG,
             &format!("local-owner:{ORG}"),
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
         )
         .await
         .unwrap();
@@ -177,7 +177,7 @@ async fn internal_tls_listener_serves_list_networks_rejects_plaintext_and_reload
             "other-member-net",
             ORG,
             "different-network-owner",
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
         )
         .await
         .unwrap();

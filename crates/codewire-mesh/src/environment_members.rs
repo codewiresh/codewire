@@ -158,7 +158,7 @@ impl EnvironmentMembersClient {
             &self.hmac_key,
             ENVIRONMENT_MESH_CALLER,
             method,
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
         )
         .map_err(|_| EnvironmentMembersError::Unavailable)?;
         let mut value = HeaderValue::from_str(&format!("Bearer {token}"))

@@ -158,7 +158,7 @@ async fn harness() -> Harness {
 
     let store = Arc::new(MemoryStore::new());
     store
-        .network_create_with_owner(NETWORK, ORG, OWNER, chrono::Utc::now())
+        .network_create_with_owner(NETWORK, ORG, OWNER, time::OffsetDateTime::now_utc())
         .await
         .unwrap();
     store

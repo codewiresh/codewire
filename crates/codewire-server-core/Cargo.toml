@@ -66,6 +66,7 @@ jsonschema = { workspace = true }
 
 # Time / IDs
 chrono = { workspace = true }
+time = { workspace = true }
 uuid = { workspace = true }
 
 # Crypto (SHA-256 digests for api_keys.key_hash and the OIDC token_hash columns)

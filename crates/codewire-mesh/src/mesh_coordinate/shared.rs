@@ -62,7 +62,28 @@ use std::time::Duration;
 
 use async_nats::jetstream::kv::{self, CreateErrorKind, Operation};
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
+
+/// UTC-normalized RFC 3339 serde helper for shared coordination records.
+mod utc_rfc3339 {
+    use serde::{Deserializer, Serializer};
+    use time::{OffsetDateTime, UtcOffset};
+
+    pub fn serialize<S: Serializer>(
+        value: &OffsetDateTime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let utc = value.to_offset(UtcOffset::UTC);
+        time::serde::rfc3339::serialize(&utc, serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OffsetDateTime, D::Error> {
+        let dt = time::serde::rfc3339::deserialize(deserializer)?;
+        Ok(dt.to_offset(UtcOffset::UTC))
+    }
+}
 use codewire_tailnet::node::Node;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -192,11 +213,11 @@ pub(crate) struct Shared {
     beat_now: tokio::sync::Notify,
     /// The server's clock as last read from this replica's own live
     /// heartbeat, with the monotonic instant it was read at.
-    server_clock: std::sync::Mutex<Option<(DateTime<Utc>, tokio::time::Instant)>>,
+    server_clock: std::sync::Mutex<Option<(OffsetDateTime, tokio::time::Instant)>>,
     /// Added to [`Shared::server_now`], to model a lagging or stepped server
     /// clock.
     #[cfg(test)]
-    clock_offset: std::sync::Mutex<chrono::Duration>,
+    clock_offset: std::sync::Mutex<time::Duration>,
     /// Ends the current watch at its next entry, as a lost connection would.
     #[cfg(test)]
     restart_watch: AtomicBool,
@@ -265,7 +286,8 @@ pub(super) struct PeerRecord {
     pub replica_id: Uuid,
     pub network_id: String,
     pub node: Option<Node>,
-    pub last_heard: DateTime<Utc>,
+    #[serde(with = "utc_rfc3339")]
+    pub last_heard: OffsetDateTime,
     /// Written once, by a stopping replica (see [`DRAINING_GRACE`]).
     #[serde(default)]
     pub draining: bool,
@@ -280,27 +302,35 @@ pub(super) struct PeerRecord {
 impl PeerRecord {
     /// When the session registered, on the server's clock, given the server
     /// time this record was written at.
-    pub(super) fn registered(&self, written: DateTime<Utc>) -> DateTime<Utc> {
+    pub(super) fn registered(&self, written: OffsetDateTime) -> OffsetDateTime {
         placed(written, self.age_ms)
     }
 }
 
 /// A registration on the server's clock: a server time, less the session's
 /// age then.
-pub(super) fn placed(at: DateTime<Utc>, age_ms: u64) -> DateTime<Utc> {
-    at - chrono::Duration::milliseconds(i64::try_from(age_ms).unwrap_or(i64::MAX))
+pub(super) fn placed(at: OffsetDateTime, age_ms: u64) -> OffsetDateTime {
+    at.saturating_sub(time::Duration::milliseconds(
+        i64::try_from(age_ms).unwrap_or(i64::MAX),
+    ))
 }
 
 /// How long ago a monotonic instant was.
-pub(super) fn age(since: tokio::time::Instant) -> chrono::Duration {
-    chrono::Duration::from_std(since.elapsed()).unwrap_or(chrono::Duration::MAX)
+pub(super) fn age(since: tokio::time::Instant) -> time::Duration {
+    time::Duration::try_from(since.elapsed()).unwrap_or(time::Duration::MAX)
 }
 
 /// An entry's server-set write time. A missing time is the epoch: as a
 /// record's time it counts as stale, never as fresh, and as a registration
 /// it is the oldest, so a record without one never beats a session.
-pub(super) fn server_time(seconds: i64, nanoseconds: u32) -> DateTime<Utc> {
-    DateTime::from_timestamp(seconds, nanoseconds).unwrap_or_default()
+pub(super) fn server_time(seconds: i64, nanoseconds: u32) -> OffsetDateTime {
+    if nanoseconds >= 1_000_000_000 {
+        return OffsetDateTime::UNIX_EPOCH;
+    }
+    OffsetDateTime::from_unix_timestamp_nanos(
+        i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds),
+    )
+    .unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -313,24 +343,23 @@ pub(super) struct EdgeRecord {
 pub(super) struct RemotePeer {
     pub network_id: String,
     pub node: Option<Node>,
-    pub last_heard: DateTime<Utc>,
+    pub last_heard: OffsetDateTime,
     /// The record's server-set write time: the writers' clocks never count.
-    pub written: DateTime<Utc>,
+    pub written: OffsetDateTime,
     pub draining: bool,
 }
 
 impl RemotePeer {
     /// Whether this record may still answer for its node: within its bound
     /// of its last write, and for a draining record never for admission.
-    pub(super) fn fresh(&self, timing: &Timing, now: DateTime<Utc>) -> bool {
+    pub(super) fn fresh(&self, timing: &Timing, now: OffsetDateTime) -> bool {
         let bound = if self.draining {
             timing.draining_grace
         } else {
             timing.record_max_age
         };
-        now.signed_duration_since(self.written)
-            .to_std()
-            .map_or(true, |age| age <= bound)
+        let age = now - self.written;
+        age.is_negative() || age.unsigned_abs() <= bound
     }
 }
 
@@ -353,7 +382,7 @@ pub(super) enum Change {
         peer_id: Uuid,
         revision: u64,
         /// The entry's server-set time.
-        written: DateTime<Utc>,
+        written: OffsetDateTime,
         /// `None` for a delete or an expiry.
         record: Option<Box<PeerRecord>>,
         /// An expiry rather than a delete.
@@ -373,7 +402,7 @@ pub(super) enum Change {
     /// that its watch is live and what the server's clock said.
     Heartbeat {
         replica_id: Uuid,
-        written: DateTime<Utc>,
+        written: OffsetDateTime,
     },
 }
 
@@ -413,7 +442,7 @@ pub(super) fn change(
     operation: Operation,
     value: &[u8],
     revision: u64,
-    written: DateTime<Utc>,
+    written: OffsetDateTime,
 ) -> Option<Change> {
     let live = operation == Operation::Put;
     let mut parts = key.split('.');
@@ -560,7 +589,7 @@ impl Shared {
             beat_now: tokio::sync::Notify::new(),
             server_clock: std::sync::Mutex::new(None),
             #[cfg(test)]
-            clock_offset: std::sync::Mutex::new(chrono::Duration::zero()),
+            clock_offset: std::sync::Mutex::new(time::Duration::ZERO),
             #[cfg(test)]
             restart_watch: AtomicBool::new(false),
             #[cfg(test)]
@@ -699,7 +728,7 @@ impl Shared {
     /// stepped back, or a new leader behind, is followed at once rather than
     /// left with the estimate ahead. Replays never get here (see
     /// `watch_once`).
-    pub(super) fn heard_self(&self, written: DateTime<Utc>) {
+    pub(super) fn heard_self(&self, written: OffsetDateTime) {
         #[cfg(test)]
         self.live_heartbeats.fetch_add(1, Ordering::AcqRel);
         #[cfg(test)]
@@ -724,7 +753,7 @@ impl Shared {
     /// or a new stream leader with another clock, is followed at the next
     /// heartbeat, within one refresh; until then registrations are placed off
     /// by up to the step.
-    pub(super) fn server_now(&self) -> Option<DateTime<Utc>> {
+    pub(super) fn server_now(&self) -> Option<OffsetDateTime> {
         let clock = *self
             .server_clock
             .lock()

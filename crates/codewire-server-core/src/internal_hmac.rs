@@ -6,11 +6,11 @@
 //! method, and a short time window.
 
 use base64::Engine as _;
-use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, Mac as _};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use thiserror::Error;
+use time::{Duration, OffsetDateTime};
 
 /// Lifetime of an internal service-hop credential.
 pub const INTERNAL_HMAC_TOKEN_TTL: Duration = Duration::minutes(5);
@@ -20,7 +20,7 @@ pub const INTERNAL_HMAC_TOKEN_TTL: Duration = Duration::minutes(5);
 pub struct InternalHmacClaims {
     pub service: String,
     pub method: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: OffsetDateTime,
 }
 
 /// All malformed/signature/scope failures stay deliberately value-free.
@@ -53,14 +53,14 @@ pub fn issue_internal_hmac_token(
     secret: &str,
     service: &str,
     method: &str,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<String, InternalHmacError> {
     validate_inputs(secret, service, method)?;
     let claims = SignedClaims {
         version: 1,
         service: service.to_owned(),
         method: method.to_owned(),
-        expires_at: (now + INTERNAL_HMAC_TOKEN_TTL).timestamp(),
+        expires_at: (now + INTERNAL_HMAC_TOKEN_TTL).unix_timestamp(),
     };
     let payload =
         serde_json::to_vec(&claims).map_err(|_| InternalHmacError::InvalidConfiguration)?;
@@ -76,7 +76,7 @@ pub fn verify_internal_hmac_token(
     token: &str,
     expected_service: &str,
     expected_method: &str,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<InternalHmacClaims, InternalHmacError> {
     validate_inputs(secret, expected_service, expected_method)?;
     let (encoded_payload, encoded_signature) = token
@@ -100,14 +100,14 @@ pub fn verify_internal_hmac_token(
     if claims.version != 1 {
         return Err(InternalHmacError::InvalidToken);
     }
-    if claims.expires_at <= now.timestamp() {
+    if claims.expires_at <= now.unix_timestamp() {
         return Err(InternalHmacError::Expired);
     }
     if claims.service != expected_service || claims.method != expected_method {
         return Err(InternalHmacError::ScopeMismatch);
     }
-    let expires_at =
-        DateTime::from_timestamp(claims.expires_at, 0).ok_or(InternalHmacError::InvalidToken)?;
+    let expires_at = OffsetDateTime::from_unix_timestamp(claims.expires_at)
+        .map_err(|_| InternalHmacError::InvalidToken)?;
     Ok(InternalHmacClaims {
         service: claims.service,
         method: claims.method,
@@ -149,7 +149,7 @@ mod tests {
 
     #[test]
     fn hmac_credentials_are_short_lived_and_exactly_scoped() {
-        let now = DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp");
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
         let token = issue_internal_hmac_token("test-secret", "mesh", "service/method", now)
             .expect("issue HMAC");
         let claims =
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn derived_service_keys_do_not_verify_each_other() {
-        let now = DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp");
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
         let first = derive_internal_hmac_secret("root", "codewire/first/v1").expect("derive");
         let second = derive_internal_hmac_secret("root", "codewire/second/v1").expect("derive");
         assert_eq!(first.len(), 64);

@@ -245,7 +245,7 @@ async fn harness() -> Harness {
 
     let store = Arc::new(MemoryStore::new());
     store
-        .network_create_with_owner(NETWORK, ORG, OWNER, chrono::Utc::now())
+        .network_create_with_owner(NETWORK, ORG, OWNER, time::OffsetDateTime::now_utc())
         .await
         .unwrap();
     store
@@ -253,7 +253,7 @@ async fn harness() -> Harness {
             network_id: NETWORK.to_owned(),
             subject: MEMBER.to_owned(),
             role: NETWORK_ROLE_MEMBER.to_owned(),
-            created_at: chrono::Utc::now(),
+            created_at: time::OffsetDateTime::now_utc(),
             created_by: OWNER.to_owned(),
         })
         .await
@@ -491,8 +491,8 @@ async fn refusals_name_why_the_environment_cannot_join() {
             owner_subject: MEMBER.to_owned(),
             authorized_by: MEMBER.to_owned(),
             enrollment_id: String::new(),
-            authorized_at: chrono::Utc::now(),
-            last_seen_at: chrono::Utc::now(),
+            authorized_at: time::OffsetDateTime::now_utc(),
+            last_seen_at: time::OffsetDateTime::now_utc(),
         })
         .await
         .unwrap();
@@ -598,7 +598,7 @@ async fn the_recheck_ends_stale_streams_and_removes_gone_nodes() {
             network_id: NETWORK.to_owned(),
             subject: MEMBER.to_owned(),
             role: "removed".to_owned(),
-            created_at: chrono::Utc::now(),
+            created_at: time::OffsetDateTime::now_utc(),
             created_by: OWNER.to_owned(),
         })
         .await
@@ -744,7 +744,7 @@ async fn members_reach_each_other_and_never_another_networks_node() {
     let harness = harness().await;
     harness
         .store
-        .network_create_with_owner("network-other", ORG, OWNER, chrono::Utc::now())
+        .network_create_with_owner("network-other", ORG, OWNER, time::OffsetDateTime::now_utc())
         .await
         .unwrap();
     harness
@@ -753,7 +753,7 @@ async fn members_reach_each_other_and_never_another_networks_node() {
             network_id: "network-other".to_owned(),
             subject: MEMBER.to_owned(),
             role: NETWORK_ROLE_MEMBER.to_owned(),
-            created_at: chrono::Utc::now(),
+            created_at: time::OffsetDateTime::now_utc(),
             created_by: OWNER.to_owned(),
         })
         .await

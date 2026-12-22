@@ -4,11 +4,11 @@
 //! ownership, policy, and persistence live in `product`.
 
 use buffa_types::google::protobuf::{Duration as ProtoDuration, Timestamp};
-use chrono::{Duration, Utc};
 use codewire_proto::codewire::v1::*;
 use codewire_server_core::connect::rpc_app_error;
 use codewire_server_core::{AppError, AppResult};
 use connectrpc::{RequestContext, ServiceResult, handler_fn};
+use time::{Duration, OffsetDateTime};
 
 use crate::mesh_authorization::{ForwardedMeshCredential, forwarded_mesh_credential};
 use crate::product::{
@@ -796,7 +796,7 @@ fn optional_optional_ttl(value: Option<&ProtoDuration>) -> AppResult<Option<Dura
         .and_then(|seconds| seconds.checked_add(i64::from(value.nanos)))
         .ok_or_else(|| AppError::BadRequest("ttl is invalid".into()))?;
     let ttl = Duration::nanoseconds(nanos);
-    if ttl <= Duration::zero() {
+    if ttl <= Duration::ZERO {
         return Err(AppError::BadRequest("ttl must be positive".into()));
     }
     Ok(Some(ttl))
@@ -817,11 +817,7 @@ fn proto_network(network: Network) -> MeshNetwork {
 /// was heard from recently (#2697). `session` is that session's latest
 /// message and whether it is recent; without a session, the store's
 /// last-seen time stands.
-fn proto_node(
-    org_id: &str,
-    node: NodeRecord,
-    session: Option<(chrono::DateTime<Utc>, bool)>,
-) -> MeshNode {
+fn proto_node(org_id: &str, node: NodeRecord, session: Option<(OffsetDateTime, bool)>) -> MeshNode {
     let (last_seen, connected) = session.unwrap_or((node.last_seen_at, false));
     MeshNode {
         org_id: org_id.to_owned(),
@@ -926,8 +922,8 @@ fn proto_kv(org_id: &str, network_id: &str, namespace: &str, entry: KVEntry) -> 
     }
 }
 
-fn timestamp(value: chrono::DateTime<Utc>) -> Timestamp {
-    Timestamp::from_unix(value.timestamp(), value.timestamp_subsec_nanos() as i32)
+fn timestamp(value: OffsetDateTime) -> Timestamp {
+    Timestamp::from_unix(value.unix_timestamp(), value.nanosecond() as i32)
 }
 
 #[cfg(test)]
@@ -1003,7 +999,7 @@ mod tests {
         id: &str,
         node_name: &str,
         uses_remaining: i32,
-        expires_at: chrono::DateTime<Utc>,
+        expires_at: OffsetDateTime,
     ) {
         store
             .node_enrollment_create(NodeEnrollment {
@@ -1015,7 +1011,7 @@ mod tests {
                 token_hash: format!("{:x}", Sha256::digest(code.as_bytes())),
                 uses_remaining,
                 expires_at,
-                created_at: Utc::now(),
+                created_at: OffsetDateTime::now_utc(),
                 redeemed_at: None,
             })
             .await
@@ -1117,7 +1113,12 @@ mod tests {
     async fn network_deletion_requires_owner_and_empty_nodes_and_retires_name() {
         let store = MemoryStore::new();
         store
-            .network_create_with_owner(NETWORK, ORG, "local-owner:org-mesh-contract", Utc::now())
+            .network_create_with_owner(
+                NETWORK,
+                ORG,
+                "local-owner:org-mesh-contract",
+                OffsetDateTime::now_utc(),
+            )
             .await
             .unwrap();
         let (addr, task) = start(store.clone()).await;
@@ -1161,7 +1162,7 @@ mod tests {
                 network_id: NETWORK.to_owned(),
                 subject: "local-owner:org-mesh-contract".to_owned(),
                 role: NETWORK_ROLE_MEMBER.to_owned(),
-                created_at: Utc::now(),
+                created_at: OffsetDateTime::now_utc(),
                 created_by: String::new(),
             })
             .await
@@ -1178,7 +1179,7 @@ mod tests {
                 network_id: NETWORK.to_owned(),
                 subject: "local-owner:org-mesh-contract".to_owned(),
                 role: crate::store::NETWORK_ROLE_OWNER.to_owned(),
-                created_at: Utc::now(),
+                created_at: OffsetDateTime::now_utc(),
                 created_by: String::new(),
             })
             .await
@@ -1192,8 +1193,8 @@ mod tests {
                 owner_subject: "local-owner:org-mesh-contract".to_owned(),
                 authorized_by: String::new(),
                 enrollment_id: String::new(),
-                authorized_at: Utc::now(),
-                last_seen_at: Utc::now(),
+                authorized_at: OffsetDateTime::now_utc(),
+                last_seen_at: OffsetDateTime::now_utc(),
             })
             .await
             .unwrap();
@@ -1270,8 +1271,8 @@ mod tests {
                 owner_subject: "user-mesh-contract".to_string(),
                 authorized_by: "user-mesh-contract".to_string(),
                 enrollment_id: "enrollment-seed".to_string(),
-                authorized_at: Utc::now(),
-                last_seen_at: Utc::now(),
+                authorized_at: OffsetDateTime::now_utc(),
+                last_seen_at: OffsetDateTime::now_utc(),
             })
             .await
             .unwrap();
@@ -1538,7 +1539,12 @@ mod tests {
     async fn enrollment_redemption_enforces_lifecycle_and_name_contract() {
         let store = MemoryStore::new();
         store
-            .network_create_with_owner(NETWORK, ORG, "local-owner:org-mesh-contract", Utc::now())
+            .network_create_with_owner(
+                NETWORK,
+                ORG,
+                "local-owner:org-mesh-contract",
+                OffsetDateTime::now_utc(),
+            )
             .await
             .unwrap();
         seed_enrollment(
@@ -1547,7 +1553,7 @@ mod tests {
             "enrollment-expired",
             "fixed-expired",
             1,
-            Utc::now() - Duration::seconds(1),
+            OffsetDateTime::now_utc() - Duration::seconds(1),
         )
         .await;
         seed_enrollment(
@@ -1556,7 +1562,7 @@ mod tests {
             "enrollment-exhausted",
             "fixed-exhausted",
             0,
-            Utc::now() + Duration::hours(1),
+            OffsetDateTime::now_utc() + Duration::hours(1),
         )
         .await;
         seed_enrollment(
@@ -1565,7 +1571,7 @@ mod tests {
             "enrollment-fixed",
             "fixed-node",
             1,
-            Utc::now() + Duration::hours(1),
+            OffsetDateTime::now_utc() + Duration::hours(1),
         )
         .await;
         seed_enrollment(
@@ -1574,7 +1580,7 @@ mod tests {
             "enrollment-free",
             "",
             1,
-            Utc::now() + Duration::hours(1),
+            OffsetDateTime::now_utc() + Duration::hours(1),
         )
         .await;
         let (addr, task) = start(store).await;
@@ -1659,7 +1665,12 @@ mod tests {
     async fn same_org_nonmember_is_hidden_and_forbidden_until_atomic_invite_join() {
         let store = MemoryStore::new();
         store
-            .network_create_with_owner(NETWORK, ORG, "different-network-owner", Utc::now())
+            .network_create_with_owner(
+                NETWORK,
+                ORG,
+                "different-network-owner",
+                OffsetDateTime::now_utc(),
+            )
             .await
             .unwrap();
         store
@@ -1667,7 +1678,7 @@ mod tests {
                 "network-cross-org",
                 "org-cross-tenant",
                 "local-owner:org-mesh-contract",
-                Utc::now(),
+                OffsetDateTime::now_utc(),
             )
             .await
             .unwrap();
@@ -1679,8 +1690,8 @@ mod tests {
                 organization_id: ORG.to_owned(),
                 created_by_user_id: "different-network-owner".to_owned(),
                 code_hash: format!("{:x}", Sha256::digest(invite_code.as_bytes())),
-                expires_at: Utc::now() + Duration::hours(1),
-                created_at: Utc::now(),
+                expires_at: OffsetDateTime::now_utc() + Duration::hours(1),
+                created_at: OffsetDateTime::now_utc(),
             })
             .await
             .unwrap();
@@ -1823,7 +1834,12 @@ mod tests {
     async fn retained_services_enforce_canonical_primary_auth_rows() {
         let store = MemoryStore::new();
         store
-            .network_create_with_owner(NETWORK, ORG, "local-owner:org-mesh-contract", Utc::now())
+            .network_create_with_owner(
+                NETWORK,
+                ORG,
+                "local-owner:org-mesh-contract",
+                OffsetDateTime::now_utc(),
+            )
             .await
             .unwrap();
         let (addr, task) = start(store).await;
@@ -1979,7 +1995,12 @@ mod tests {
         let store = MemoryStore::new();
         let caller = format!("local-owner:{ORG}");
         store
-            .network_create_with_owner(NETWORK, ORG, "user-network-owner", Utc::now())
+            .network_create_with_owner(
+                NETWORK,
+                ORG,
+                "user-network-owner",
+                OffsetDateTime::now_utc(),
+            )
             .await
             .unwrap();
         for (name, owner) in [
@@ -1996,8 +2017,8 @@ mod tests {
                     owner_subject: owner.to_owned(),
                     authorized_by: owner.to_owned(),
                     enrollment_id: String::new(),
-                    authorized_at: Utc::now(),
-                    last_seen_at: Utc::now(),
+                    authorized_at: OffsetDateTime::now_utc(),
+                    last_seen_at: OffsetDateTime::now_utc(),
                 })
                 .await
                 .unwrap();
@@ -2019,7 +2040,7 @@ mod tests {
             network_id: NETWORK.to_owned(),
             subject: caller.clone(),
             role: role.to_owned(),
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             created_by: "user-network-owner".to_owned(),
         };
 

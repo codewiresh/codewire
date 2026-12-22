@@ -1528,7 +1528,7 @@ mod tests {
                     axum::routing::post(|| async { StatusCode::OK }),
                 ),
         );
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let token = |service: &str, method: &str, key: &str| {
             crate::internal_hmac::issue_internal_hmac_token(key, service, method, now)
                 .expect("issue")

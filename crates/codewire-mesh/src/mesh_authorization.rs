@@ -312,7 +312,7 @@ impl MeshAuthorizationClient {
             &self.hmac_secret,
             MESH_AUTHORIZATION_CALLER,
             MESH_AUTHORIZATION_METHOD,
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
         )
         .map_err(|_| MeshAuthorizationClientError::Hmac)?;
         let config = ClientConfig::new(
@@ -583,7 +583,7 @@ mod tests {
             hmac,
             MESH_AUTHORIZATION_CALLER,
             MESH_AUTHORIZATION_METHOD,
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
         )
         .expect("generated client must send a valid scoped HMAC");
         let forwarded = headers

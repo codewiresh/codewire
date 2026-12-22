@@ -4,7 +4,6 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::http::header::AUTHORIZATION;
-use chrono::Utc;
 use codewire_proto::codewire::internal::v1::{
     CredentialRevocationKind, MeshRevocationServiceClient, WatchCredentialRevocationsRequest,
     WatchCredentialRevocationsResponse, watch_credential_revocations_response,
@@ -47,7 +46,7 @@ fn valid_hmac() -> String {
         &key,
         MESH_REVOCATION_CALLER,
         MESH_REVOCATION_METHOD,
-        Utc::now(),
+        time::OffsetDateTime::now_utc(),
     )
     .expect("hmac")
 }
@@ -116,7 +115,7 @@ async fn rejects_unauthenticated_or_wrong_hop_hmac() {
         SECRET,
         MESH_REVOCATION_CALLER,
         MESH_REVOCATION_METHOD,
-        Utc::now(),
+        time::OffsetDateTime::now_utc(),
     )
     .expect("raw hmac");
     let client = relay_client(addr, &raw_hmac);

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 
 use codewire_proto::codewire::internal::v1::{
     CoordinateDerpMap, CoordinateNode, CoordinatePeerRemove, CoordinatePeerUpdate, CoordinatePing,
@@ -154,11 +154,9 @@ impl MeshCoordinateState {
     }
 
     /// Whether a node last heard at `last_heard` is online now.
-    pub(crate) fn heard_recently(&self, last_heard: DateTime<Utc>) -> bool {
-        Utc::now()
-            .signed_duration_since(last_heard)
-            .to_std()
-            .map_or(true, |silent| silent <= self.offline_after)
+    pub(crate) fn heard_recently(&self, last_heard: OffsetDateTime) -> bool {
+        let silent = OffsetDateTime::now_utc() - last_heard;
+        silent.is_negative() || silent.unsigned_abs() <= self.offline_after
     }
 
     /// When the live session of this registered node last heard from it, or
@@ -169,7 +167,7 @@ impl MeshCoordinateState {
         &self,
         network_id: &str,
         node_name: &str,
-    ) -> Option<DateTime<Utc>> {
+    ) -> Option<OffsetDateTime> {
         let peer_id = stable_peer_id(network_id, "peer", node_name);
         let registry = self.registry();
         registry
@@ -205,7 +203,7 @@ impl MeshCoordinateState {
         let Some(shared) = self.shared.get().filter(|shared| shared.view_current()) else {
             return false;
         };
-        let (timing, now) = (shared.timing(), Utc::now());
+        let (timing, now) = (shared.timing(), OffsetDateTime::now_utc());
         registry.remote.peers.values().any(|peer| {
             has_key(peer.node.as_ref())
                 && !peer.draining
@@ -384,7 +382,7 @@ impl Registry {
         if !remote_current {
             return None;
         }
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         self.remote
             .peers
             .get(&peer_id)
@@ -405,7 +403,7 @@ struct Peer {
     session_id: Uuid,
     network_id: String,
     /// When this session last received a message.
-    last_heard: DateTime<Utc>,
+    last_heard: OffsetDateTime,
     node: Option<Node>,
     tx: mpsc::Sender<CoordinateEvent>,
     /// Ends this session's stream when it is revoked or replaced.
@@ -655,8 +653,8 @@ async fn run_session(
     peer: &AuthorizedPeer,
     derp_map: JsonValue,
     mut revocation_watch: Option<MeshRevocationWatch>,
-) -> DateTime<Utc> {
-    let mut last_heard = Utc::now();
+) -> OffsetDateTime {
+    let mut last_heard = OffsetDateTime::now_utc();
     let (events_tx, mut events_rx) = mpsc::channel(64);
     let Some((session_id, close)) = register(&state, peer, events_tx) else {
         // Receiver may already have dropped; ignore send failure on teardown.
@@ -698,7 +696,7 @@ async fn run_session(
                 let Some(Ok(message)) = message else {
                     break;
                 };
-                last_heard = Utc::now();
+                last_heard = OffsetDateTime::now_utc();
                 heard(&state, peer.peer_id, session_id, last_heard);
                 if let Some(error) =
                     handle_inbound_message(&state, peer, session_id, message.to_owned_message())
@@ -808,7 +806,7 @@ pub(crate) fn spawn_store_recheck(state: AppState) -> tokio::task::JoinHandle<()
     })
 }
 
-fn heard(state: &MeshCoordinateState, peer_id: Uuid, session_id: Uuid, at: DateTime<Utc>) {
+fn heard(state: &MeshCoordinateState, peer_id: Uuid, session_id: Uuid, at: OffsetDateTime) {
     let mut registry = state.registry();
     if let Some(peer) = registry
         .peers
@@ -837,7 +835,7 @@ fn register(
         Peer {
             session_id,
             network_id: peer.network_id.clone(),
-            last_heard: Utc::now(),
+            last_heard: OffsetDateTime::now_utc(),
             node: None,
             tx,
             close: close.clone(),
@@ -1267,7 +1265,7 @@ mod tests {
                 "network-test",
                 "org-test",
                 "local-owner:org-test",
-                chrono::Utc::now(),
+                OffsetDateTime::now_utc(),
             )
             .await
             .unwrap();
@@ -1308,8 +1306,8 @@ mod tests {
                 node_name: node_name.to_owned(),
                 token_hash: format!("{:x}", Sha256::digest(code.as_bytes())),
                 uses_remaining: 1,
-                expires_at: chrono::Utc::now() + chrono::Duration::minutes(10),
-                created_at: chrono::Utc::now(),
+                expires_at: OffsetDateTime::now_utc() + time::Duration::minutes(10),
+                created_at: OffsetDateTime::now_utc(),
                 redeemed_at: None,
             })
             .await
@@ -1634,7 +1632,7 @@ mod tests {
                 "network-test",
                 "org-test",
                 "local-owner:org-test",
-                chrono::Utc::now(),
+                OffsetDateTime::now_utc(),
             )
             .await
             .unwrap();
@@ -1715,7 +1713,7 @@ mod tests {
                 "network-test",
                 "org-test",
                 "local-owner:org-test",
-                chrono::Utc::now(),
+                OffsetDateTime::now_utc(),
             )
             .await
             .unwrap();
@@ -1804,7 +1802,7 @@ mod tests {
         server.abort();
     }
 
-    async fn stored_last_seen(store: &MemoryStore) -> chrono::DateTime<chrono::Utc> {
+    async fn stored_last_seen(store: &MemoryStore) -> OffsetDateTime {
         store
             .node_get("network-test", "silent")
             .await
@@ -1826,7 +1824,7 @@ mod tests {
                 "network-test",
                 "org-test",
                 "local-owner:org-test",
-                chrono::Utc::now(),
+                OffsetDateTime::now_utc(),
             )
             .await
             .unwrap();
@@ -1856,7 +1854,10 @@ mod tests {
         };
         let listed_last_seen = |node: &codewire_proto::codewire::v1::MeshNode| {
             let listed = node.last_seen_at.as_option().expect("last seen");
-            chrono::DateTime::from_timestamp(listed.seconds, listed.nanos as u32).unwrap()
+            OffsetDateTime::from_unix_timestamp_nanos(
+                i128::from(listed.seconds) * 1_000_000_000 + i128::from(listed.nanos),
+            )
+            .unwrap()
         };
 
         let mut live = client(address, "cw_enr_liveness-live")
@@ -1891,7 +1892,7 @@ mod tests {
             }
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let pinged_at = chrono::Utc::now();
+        let pinged_at = OffsetDateTime::now_utc();
         silent
             .send(request(CoordinatePing::default()))
             .await
@@ -1906,7 +1907,7 @@ mod tests {
         assert!(
             registered < pinged_at
                 && heard >= pinged_at
-                && heard <= pinged_at + chrono::Duration::milliseconds(500),
+                && heard <= pinged_at + time::Duration::milliseconds(500),
             "an offline node lists its last message: {heard} vs {pinged_at}"
         );
         // Silence never ends the session: nothing arrives, and the stream
@@ -1922,7 +1923,7 @@ mod tests {
         );
 
         // Waking, it pings on the same session and lists online again.
-        let woke_at = chrono::Utc::now();
+        let woke_at = OffsetDateTime::now_utc();
         silent
             .send(request(CoordinatePing::default()))
             .await
@@ -1968,7 +1969,7 @@ mod tests {
                 "network-test",
                 "org-test",
                 "local-owner:org-test",
-                chrono::Utc::now(),
+                OffsetDateTime::now_utc(),
             )
             .await
             .unwrap();
@@ -1990,8 +1991,8 @@ mod tests {
                 owner_subject: "different-owner".to_owned(),
                 authorized_by: "different-owner".to_owned(),
                 enrollment_id: "existing-enrollment".to_owned(),
-                authorized_at: chrono::Utc::now(),
-                last_seen_at: chrono::Utc::now(),
+                authorized_at: OffsetDateTime::now_utc(),
+                last_seen_at: OffsetDateTime::now_utc(),
             })
             .await
             .unwrap();
@@ -2158,7 +2159,7 @@ mod tests {
                 "network-test",
                 "org-test",
                 "different-network-owner",
-                chrono::Utc::now(),
+                OffsetDateTime::now_utc(),
             )
             .await
             .unwrap();
@@ -2170,8 +2171,8 @@ mod tests {
                 organization_id: "org-test".to_owned(),
                 created_by_user_id: "different-network-owner".to_owned(),
                 code_hash: format!("{:x}", Sha256::digest(invite_code.as_bytes())),
-                expires_at: chrono::Utc::now() + chrono::Duration::minutes(10),
-                created_at: chrono::Utc::now(),
+                expires_at: OffsetDateTime::now_utc() + time::Duration::minutes(10),
+                created_at: OffsetDateTime::now_utc(),
             })
             .await
             .unwrap();
@@ -2274,7 +2275,7 @@ mod tests {
                 "network-test",
                 "org-test",
                 "local-owner:org-test",
-                chrono::Utc::now(),
+                OffsetDateTime::now_utc(),
             )
             .await
             .unwrap();

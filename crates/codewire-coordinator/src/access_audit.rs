@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::internal::v1::__buffa::oneof::report_coordinator_access_opened_request;
 use codewire_proto::codewire::internal::v1::{
     CoordinateClientSurface, CoordinatorAccessRole, CoordinatorAccessSurface,
@@ -27,6 +26,7 @@ use connectrpc::ErrorCode;
 use connectrpc::client::{CallOptions, ClientConfig};
 use http::HeaderValue;
 use http::header::AUTHORIZATION;
+use time::OffsetDateTime;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -180,7 +180,7 @@ pub struct ClientAccessOpened {
     pub surface: CoordinatorAccessSurface,
     pub actor: ClientAccessActor,
     pub client_ip: Option<IpAddr>,
-    pub opened_at: DateTime<Utc>,
+    pub opened_at: OffsetDateTime,
     pub session_key: Uuid,
 }
 
@@ -189,7 +189,7 @@ pub struct ClientAccessOpened {
 pub struct ClientAccessClosed {
     pub environment_id: Uuid,
     pub session_key: Uuid,
-    pub closed_at: DateTime<Utc>,
+    pub closed_at: OffsetDateTime,
 }
 
 /// Maps `CoordinateHello.surface` onto the audit surface. An older client
@@ -220,8 +220,8 @@ pub(crate) fn role_from_org_role(role: &str) -> CoordinatorAccessRole {
     }
 }
 
-fn unix_ms(at: DateTime<Utc>) -> u64 {
-    u64::try_from(at.timestamp_millis()).unwrap_or(0)
+fn unix_ms(at: OffsetDateTime) -> u64 {
+    u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
 }
 
 pub(crate) fn opened_request(opened: &ClientAccessOpened) -> ReportCoordinatorAccessOpenedRequest {
@@ -295,13 +295,13 @@ impl AccessReports for OrchestrationAccessAudit {
 /// Drops when an admitted client session ends, signalling the background
 /// audit task to report its close strictly after its open completes.
 pub(crate) struct AccessCloseGuard {
-    close_tx: Option<oneshot::Sender<DateTime<Utc>>>,
+    close_tx: Option<oneshot::Sender<OffsetDateTime>>,
 }
 
 impl Drop for AccessCloseGuard {
     fn drop(&mut self) {
         if let Some(tx) = self.close_tx.take() {
-            let _ = tx.send(Utc::now());
+            let _ = tx.send(OffsetDateTime::now_utc());
         }
     }
 }
@@ -327,7 +327,7 @@ pub(crate) fn track_session(
         let opened_ok = tokio::time::timeout(CALL_TIMEOUT, reporter.report_opened(&opened))
             .await
             .is_ok_and(|result| result.is_ok());
-        let closed_at = close_rx.await.unwrap_or_else(|_| Utc::now());
+        let closed_at = close_rx.await.unwrap_or_else(|_| OffsetDateTime::now_utc());
         if opened_ok {
             let closed = ClientAccessClosed {
                 environment_id: opened.environment_id,
@@ -423,7 +423,7 @@ mod tests {
                 role: CoordinatorAccessRole::COORDINATOR_ACCESS_ROLE_ADMIN,
             },
             client_ip: Some("203.0.113.7".parse().unwrap()),
-            opened_at: Utc::now(),
+            opened_at: OffsetDateTime::now_utc(),
             session_key: Uuid::new_v4(),
         };
         let guard = track_session(recorder.clone(), opened.clone());
@@ -452,7 +452,7 @@ mod tests {
                 key_id: "key-1".into(),
             },
             client_ip: Some("198.51.100.4".parse().unwrap()),
-            opened_at: Utc::now(),
+            opened_at: OffsetDateTime::now_utc(),
             session_key: Uuid::new_v4(),
         };
         let guard = track_session(recorder.clone(), opened.clone());

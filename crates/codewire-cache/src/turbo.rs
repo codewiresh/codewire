@@ -8,9 +8,9 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use chrono::{Duration, Utc};
 use serde::Deserialize;
 use serde_json::json;
+use time::{Duration, OffsetDateTime};
 
 use crate::index::{
     CacheIndexStore, CacheObjectRecord, DEFAULT_OBJECT_TTL_SECS, DeletionReason, PutObjectInput,
@@ -272,7 +272,7 @@ async fn handle_turbo_head(
     read_scopes: &[String],
     hash: &str,
 ) -> Response {
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     for scope in read_scopes {
         let rec = match index.get_object(org_id, scope, "turbo", hash, now).await {
             Ok(Some(rec)) => rec,
@@ -315,7 +315,7 @@ async fn handle_turbo_get(
     read_scopes: &[String],
     hash: &str,
 ) -> Response {
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     for scope in read_scopes {
         let rec = match index.get_object(org_id, scope, "turbo", hash, now).await {
             Ok(Some(rec)) => rec,
@@ -386,7 +386,7 @@ async fn handle_turbo_put(
         return StatusCode::BAD_GATEWAY.into_response();
     }
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let expires_at = Some(now + Duration::seconds(DEFAULT_OBJECT_TTL_SECS));
     if let Err(e) = index
         .put_object(PutObjectInput {

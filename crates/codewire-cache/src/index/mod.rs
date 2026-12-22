@@ -11,10 +11,10 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
 use thiserror::Error;
+use time::OffsetDateTime;
 
 use crate::metrics::CacheMetrics;
 use crate::storage::ObjectStore;
@@ -83,8 +83,8 @@ pub struct CacheObjectRecord {
     pub size_bytes: u64,
     pub artifact_tag: Option<String>,
     pub artifact_duration_ms: Option<u64>,
-    pub last_accessed_at: DateTime<Utc>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub last_accessed_at: OffsetDateTime,
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,8 +97,8 @@ pub struct PutObjectInput {
     pub size_bytes: u64,
     pub artifact_tag: Option<String>,
     pub artifact_duration_ms: Option<u64>,
-    pub now: DateTime<Utc>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub now: OffsetDateTime,
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,8 +177,8 @@ pub struct CreateGhaUploadSessionInput {
     pub version: String,
     pub blob_key: String,
     pub s3_upload_id: String,
-    pub now: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub now: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,7 +193,7 @@ pub struct GhaUploadSession {
     pub s3_upload_id: String,
     pub status: GhaUploadStatus,
     pub total_size_bytes: u64,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,7 +220,7 @@ pub trait CacheIndexStore: Send + Sync {
         scope: &str,
         protocol: &str,
         cache_key: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<CacheObjectRecord>, IndexError>;
 
     async fn find_object_by_prefix(
@@ -229,7 +229,7 @@ pub trait CacheIndexStore: Send + Sync {
         scope: &str,
         protocol: &str,
         key_prefix: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<CacheObjectRecord>, IndexError>;
 
     async fn touch_object(
@@ -238,7 +238,7 @@ pub trait CacheIndexStore: Send + Sync {
         scope: &str,
         protocol: &str,
         cache_key: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<(), IndexError>;
 
     async fn put_object(&self, input: PutObjectInput) -> Result<PutObjectOutcome, IndexError>;
@@ -249,16 +249,16 @@ pub trait CacheIndexStore: Send + Sync {
         blob_key: &str,
         size_bytes: u64,
         reason: DeletionReason,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<(), IndexError>;
 
-    async fn evict_expired(&self, now: DateTime<Utc>, limit: i64) -> Result<u64, IndexError>;
+    async fn evict_expired(&self, now: OffsetDateTime, limit: i64) -> Result<u64, IndexError>;
 
-    async fn org_usage_bytes(&self, org_id: &str, now: DateTime<Utc>) -> Result<u64, IndexError>;
+    async fn org_usage_bytes(&self, org_id: &str, now: OffsetDateTime) -> Result<u64, IndexError>;
 
     async fn org_usage_breakdown(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Vec<OrgUsageBreakdown>, IndexError>;
 
     async fn evict_lru_bytes(
@@ -266,13 +266,13 @@ pub trait CacheIndexStore: Send + Sync {
         org_id: &str,
         scope_class: EvictionScopeClass,
         target_bytes: u64,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         row_limit: i64,
     ) -> Result<LruEvictionResult, IndexError>;
 
     async fn claim_pending_deletions(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         limit: i64,
     ) -> Result<Vec<PendingBlobDeletion>, IndexError>;
 
@@ -284,7 +284,7 @@ pub trait CacheIndexStore: Send + Sync {
         &self,
         id: i64,
         error: &str,
-        next_attempt_at: DateTime<Utc>,
+        next_attempt_at: OffsetDateTime,
     ) -> Result<(), IndexError>;
 
     async fn create_gha_upload_session(
@@ -296,7 +296,7 @@ pub trait CacheIndexStore: Send + Sync {
         &self,
         session_id: &str,
         org_id: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<GhaUploadSession>, IndexError>;
 
     async fn allocate_gha_block_part(
@@ -330,7 +330,7 @@ pub trait CacheIndexStore: Send + Sync {
         scope: &str,
         cache_key: &str,
         version: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<GhaUploadSession>, IndexError>;
 
     async fn health_check(&self) -> Result<(), IndexError> {
@@ -367,8 +367,8 @@ struct CacheObjectRow {
     size_bytes: i64,
     artifact_tag: Option<String>,
     artifact_duration_ms: Option<i64>,
-    last_accessed_at: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
+    last_accessed_at: OffsetDateTime,
+    expires_at: Option<OffsetDateTime>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -425,7 +425,7 @@ struct GhaUploadSessionRow {
     s3_upload_id: String,
     status: String,
     total_size_bytes: i64,
-    expires_at: DateTime<Utc>,
+    expires_at: OffsetDateTime,
 }
 
 #[derive(sqlx::FromRow)]
@@ -512,7 +512,7 @@ impl CacheIndexStore for PgCacheIndexStore {
         scope: &str,
         protocol: &str,
         cache_key: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<CacheObjectRecord>, IndexError> {
         let row: Option<CacheObjectRow> = sqlx::query_as(
             "SELECT org_id, scope, protocol, cache_key, blob_key, size_bytes, \
@@ -539,7 +539,7 @@ impl CacheIndexStore for PgCacheIndexStore {
         scope: &str,
         protocol: &str,
         key_prefix: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<CacheObjectRecord>, IndexError> {
         let pattern = escape_like_prefix(key_prefix);
         let row: Option<CacheObjectRow> = sqlx::query_as(
@@ -570,7 +570,7 @@ impl CacheIndexStore for PgCacheIndexStore {
         scope: &str,
         protocol: &str,
         cache_key: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<(), IndexError> {
         sqlx::query(
             "UPDATE cache_objects \
@@ -680,7 +680,7 @@ impl CacheIndexStore for PgCacheIndexStore {
         blob_key: &str,
         size_bytes: u64,
         reason: DeletionReason,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<(), IndexError> {
         let size_i64 = i64::try_from(size_bytes)
             .map_err(|_| IndexError::InvalidValue("size_bytes exceeds i64::MAX"))?;
@@ -701,7 +701,7 @@ impl CacheIndexStore for PgCacheIndexStore {
         Ok(())
     }
 
-    async fn evict_expired(&self, now: DateTime<Utc>, limit: i64) -> Result<u64, IndexError> {
+    async fn evict_expired(&self, now: OffsetDateTime, limit: i64) -> Result<u64, IndexError> {
         let bounded_limit = limit.max(0);
         let result = sqlx::query(
             "WITH expired AS ( \
@@ -729,7 +729,7 @@ impl CacheIndexStore for PgCacheIndexStore {
         Ok(result.rows_affected())
     }
 
-    async fn org_usage_bytes(&self, org_id: &str, now: DateTime<Utc>) -> Result<u64, IndexError> {
+    async fn org_usage_bytes(&self, org_id: &str, now: OffsetDateTime) -> Result<u64, IndexError> {
         let row: UsageRow = sqlx::query_as(
             "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT AS total_bytes \
                FROM cache_objects \
@@ -746,7 +746,7 @@ impl CacheIndexStore for PgCacheIndexStore {
 
     async fn org_usage_breakdown(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Vec<OrgUsageBreakdown>, IndexError> {
         let rows: Vec<OrgUsageBreakdownRow> = sqlx::query_as(
             "SELECT org_id, \
@@ -784,7 +784,7 @@ impl CacheIndexStore for PgCacheIndexStore {
         org_id: &str,
         scope_class: EvictionScopeClass,
         target_bytes: u64,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         row_limit: i64,
     ) -> Result<LruEvictionResult, IndexError> {
         let bounded_limit = row_limit.max(0);
@@ -899,11 +899,11 @@ impl CacheIndexStore for PgCacheIndexStore {
 
     async fn claim_pending_deletions(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         limit: i64,
     ) -> Result<Vec<PendingBlobDeletion>, IndexError> {
         let bounded_limit = limit.max(0);
-        let lease_until = now + chrono::Duration::seconds(DELETION_CLAIM_LEASE_SECS);
+        let lease_until = now + time::Duration::seconds(DELETION_CLAIM_LEASE_SECS);
         let rows: Vec<PendingDeletionRow> = sqlx::query_as(
             "UPDATE cache_blob_deletions \
                 SET next_attempt_at = $3 \
@@ -963,7 +963,7 @@ impl CacheIndexStore for PgCacheIndexStore {
         &self,
         id: i64,
         error: &str,
-        next_attempt_at: DateTime<Utc>,
+        next_attempt_at: OffsetDateTime,
     ) -> Result<(), IndexError> {
         sqlx::query(
             "UPDATE cache_blob_deletions \
@@ -1013,7 +1013,7 @@ impl CacheIndexStore for PgCacheIndexStore {
         &self,
         session_id: &str,
         org_id: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<GhaUploadSession>, IndexError> {
         let row: Option<GhaUploadSessionRow> = sqlx::query_as(
             "SELECT entry_id, session_id, org_id, scope, cache_key, version, \
@@ -1214,7 +1214,7 @@ impl CacheIndexStore for PgCacheIndexStore {
         scope: &str,
         cache_key: &str,
         version: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<GhaUploadSession>, IndexError> {
         let row: Option<GhaUploadSessionRow> = sqlx::query_as(
             "UPDATE gha_upload_sessions \
@@ -1266,7 +1266,7 @@ pub async fn run_blob_deletion_batch(
     index: &dyn CacheIndexStore,
     storage: &dyn ObjectStore,
     metrics: &CacheMetrics,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
     batch_size: i64,
 ) -> Result<DeletionBatchSummary, IndexError> {
     let mut summary = DeletionBatchSummary {
@@ -1285,7 +1285,7 @@ pub async fn run_blob_deletion_batch(
             Err(e) => {
                 let backoff_secs = 30_i64
                     .saturating_mul(1_i64 << u32::try_from(item.attempts.clamp(0, 6)).unwrap_or(6));
-                let next_attempt = now + chrono::Duration::seconds(backoff_secs);
+                let next_attempt = now + time::Duration::seconds(backoff_secs);
                 index
                     .fail_blob_deletion(item.id, &e.to_string(), next_attempt)
                     .await?;

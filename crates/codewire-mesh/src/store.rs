@@ -5,10 +5,11 @@ use std::sync::Arc;
 use anyhow::Context;
 use async_trait::async_trait;
 use base64::Engine;
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Serialize, Serializer};
 use sqlx::migrate::Migrator;
 use sqlx::{PgPool, Row};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime, UtcOffset};
 use tokio::sync::Mutex;
 
 use crate::Config;
@@ -36,7 +37,7 @@ pub type SharedStore = Arc<dyn MeshStore>;
 pub struct Network {
     pub id: String,
     pub organization_id: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
     pub node_count: i64,
     pub invite_count: i64,
 }
@@ -47,14 +48,14 @@ pub struct KVEntry {
     #[serde(serialize_with = "serialize_base64")]
     pub value: Vec<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Group {
     pub network_id: String,
     pub name: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub created_by: String,
 }
@@ -65,7 +66,7 @@ pub struct GroupMember {
     pub group_name: String,
     pub node_name: String,
     pub session_name: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -74,7 +75,7 @@ pub struct GroupPolicy {
     pub group_name: String,
     pub messages_policy: String,
     pub debug_policy: String,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -89,7 +90,7 @@ pub struct NetworkMember {
     pub network_id: String,
     pub subject: String,
     pub role: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
     pub created_by: String,
 }
 
@@ -101,8 +102,8 @@ pub struct Invite {
     pub created_by_user_id: String,
     #[serde(skip_serializing)]
     pub code_hash: String,
-    pub expires_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
+    pub expires_at: OffsetDateTime,
+    pub created_at: OffsetDateTime,
 }
 
 impl fmt::Debug for Invite {
@@ -134,8 +135,8 @@ pub struct NodeRecord {
     pub authorized_by: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub enrollment_id: String,
-    pub authorized_at: DateTime<Utc>,
-    pub last_seen_at: DateTime<Utc>,
+    pub authorized_at: OffsetDateTime,
+    pub last_seen_at: OffsetDateTime,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -151,10 +152,10 @@ pub struct NodeEnrollment {
     #[serde(skip_serializing)]
     pub token_hash: String,
     pub uses_remaining: i32,
-    pub expires_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
+    pub expires_at: OffsetDateTime,
+    pub created_at: OffsetDateTime,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub redeemed_at: Option<DateTime<Utc>>,
+    pub redeemed_at: Option<OffsetDateTime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -173,10 +174,10 @@ pub struct AccessGrant {
     pub audience_display: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub issued_by: String,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<OffsetDateTime>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -330,7 +331,7 @@ pub trait MeshStore: Send + Sync + 'static {
         network_id: &str,
         organization_id: &str,
         owner_subject: &str,
-        created_at: DateTime<Utc>,
+        created_at: OffsetDateTime,
     ) -> Result<(), StoreError>;
     /// Recheck the exact organization and owner, refuse registered nodes, and
     /// atomically delete all network metadata while permanently retiring its name.
@@ -362,7 +363,7 @@ pub trait MeshStore: Send + Sync + 'static {
     async fn invite_get_by_code_hash(
         &self,
         code_hash: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<Invite>, StoreError>;
     /// Atomically consumes one live invitation in the already-authorized
     /// organization and inserts the joining member. An existing membership is
@@ -370,7 +371,7 @@ pub trait MeshStore: Send + Sync + 'static {
     async fn invite_consume_and_join(
         &self,
         code_hash: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         organization_id: &str,
         subject: &str,
     ) -> Result<Option<Invite>, StoreError>;
@@ -390,7 +391,7 @@ pub trait MeshStore: Send + Sync + 'static {
         &self,
         network_id: &str,
         name: &str,
-        at: DateTime<Utc>,
+        at: OffsetDateTime,
     ) -> Result<(), StoreError>;
     /// Delete a node and invalidate every unconsumed enrollment fixed to its
     /// name as one atomic store operation.
@@ -405,7 +406,7 @@ pub trait MeshStore: Send + Sync + 'static {
     async fn node_enrollment_consume_and_register(
         &self,
         token_hash: &str,
-        redeemed_at: DateTime<Utc>,
+        redeemed_at: OffsetDateTime,
         node: NodeRecord,
     ) -> Result<Option<NodeEnrollment>, StoreError>;
     /// Records that a network owner revoked a hosted environment's node. The
@@ -414,7 +415,7 @@ pub trait MeshStore: Send + Sync + 'static {
         &self,
         network_id: &str,
         environment_id: &str,
-        revoked_at: DateTime<Utc>,
+        revoked_at: OffsetDateTime,
     ) -> Result<(), StoreError>;
     /// Whether a network owner revoked this environment's node.
     async fn environment_node_revoked(
@@ -437,7 +438,7 @@ pub trait MeshStore: Send + Sync + 'static {
         &self,
         network_id: &str,
         grant_id: &str,
-        revoked_at: DateTime<Utc>,
+        revoked_at: OffsetDateTime,
     ) -> Result<(), StoreError>;
     async fn task_event_create(&self, event: TaskEvent) -> Result<LatestTaskValue, StoreError>;
     async fn task_latest_list(
@@ -487,7 +488,7 @@ struct MemoryState {
 #[derive(Clone)]
 struct MemoryNetwork {
     organization_id: String,
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
 }
 
 impl MemoryStore {
@@ -510,7 +511,7 @@ impl MeshStore for MemoryStore {
         if !state.networks.contains_key(network_id) {
             return Err(StoreError::NotFound);
         }
-        let expires_at = ttl.map(|ttl| Utc::now() + ttl);
+        let expires_at = ttl.map(|ttl| OffsetDateTime::now_utc() + ttl);
         state.kv.insert(
             (
                 network_id.to_string(),
@@ -533,7 +534,7 @@ impl MeshStore for MemoryStore {
         key: &str,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let state = self.state.lock().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         Ok(state
             .kv
             .get(&(
@@ -552,7 +553,7 @@ impl MeshStore for MemoryStore {
         key: &str,
     ) -> Result<Option<KVEntry>, StoreError> {
         let state = self.state.lock().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         Ok(state
             .kv
             .get(&(
@@ -586,7 +587,7 @@ impl MeshStore for MemoryStore {
         prefix: &str,
     ) -> Result<Vec<KVEntry>, StoreError> {
         let state = self.state.lock().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut entries = state
             .kv
             .iter()
@@ -817,7 +818,7 @@ impl MeshStore for MemoryStore {
         network_id: &str,
         organization_id: &str,
         owner_subject: &str,
-        created_at: DateTime<Utc>,
+        created_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let network_id = required_identifier(network_id, "network_id")?;
         let organization_id = required_identifier(organization_id, "organization_id")?;
@@ -981,7 +982,7 @@ impl MeshStore for MemoryStore {
         invite_id: &str,
     ) -> Result<Option<Invite>, StoreError> {
         let state = self.state.lock().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         Ok(state
             .invites
             .get(invite_id)
@@ -992,7 +993,7 @@ impl MeshStore for MemoryStore {
     async fn invite_get_by_code_hash(
         &self,
         code_hash: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<Invite>, StoreError> {
         let state = self.state.lock().await;
         Ok(state
@@ -1005,7 +1006,7 @@ impl MeshStore for MemoryStore {
     async fn invite_consume_and_join(
         &self,
         code_hash: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         organization_id: &str,
         subject: &str,
     ) -> Result<Option<Invite>, StoreError> {
@@ -1046,7 +1047,7 @@ impl MeshStore for MemoryStore {
 
     async fn invite_list(&self, network_id: &str) -> Result<Vec<Invite>, StoreError> {
         let state = self.state.lock().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut invites = state
             .invites
             .values()
@@ -1131,7 +1132,7 @@ impl MeshStore for MemoryStore {
         &self,
         network_id: &str,
         name: &str,
-        at: DateTime<Utc>,
+        at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let mut state = self.state.lock().await;
         if let Some(node) = state
@@ -1181,7 +1182,7 @@ impl MeshStore for MemoryStore {
     async fn node_enrollment_consume_and_register(
         &self,
         token_hash: &str,
-        redeemed_at: DateTime<Utc>,
+        redeemed_at: OffsetDateTime,
         node: NodeRecord,
     ) -> Result<Option<NodeEnrollment>, StoreError> {
         let mut state = self.state.lock().await;
@@ -1230,7 +1231,7 @@ impl MeshStore for MemoryStore {
         &self,
         network_id: &str,
         environment_id: &str,
-        _revoked_at: DateTime<Utc>,
+        _revoked_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let mut state = self.state.lock().await;
         if !state.networks.contains_key(network_id) {
@@ -1282,7 +1283,7 @@ impl MeshStore for MemoryStore {
         filter: AccessGrantFilter,
     ) -> Result<Vec<AccessGrant>, StoreError> {
         let state = self.state.lock().await;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut grants = state
             .access_grants
             .values()
@@ -1308,7 +1309,7 @@ impl MeshStore for MemoryStore {
         &self,
         network_id: &str,
         grant_id: &str,
-        revoked_at: DateTime<Utc>,
+        revoked_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let mut state = self.state.lock().await;
         let Some(grant) = state
@@ -1446,7 +1447,7 @@ fn task_filter_matches_event(event: &TaskEvent, filter: &TaskFilter) -> bool {
 }
 
 fn networks_from_state(state: &MemoryState, allowed: Option<&HashSet<&str>>) -> Vec<Network> {
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let mut networks = state
         .networks
         .iter()
@@ -1577,7 +1578,7 @@ impl MeshStore for PostgresMeshStore {
         value: Vec<u8>,
         ttl: Option<Duration>,
     ) -> Result<(), StoreError> {
-        let expires_at = ttl.map(|ttl| Utc::now() + ttl);
+        let expires_at = ttl.map(|ttl| OffsetDateTime::now_utc() + ttl);
         sqlx::query(
             r#"
             INSERT INTO kv (network_id, namespace, key, value, expires_at)
@@ -1616,7 +1617,7 @@ impl MeshStore for PostgresMeshStore {
         .bind(network_id)
         .bind(namespace)
         .bind(key)
-        .bind(Utc::now())
+        .bind(OffsetDateTime::now_utc())
         .fetch_optional(&self.pool)
         .await?;
         Ok(value)
@@ -1641,7 +1642,7 @@ impl MeshStore for PostgresMeshStore {
         .bind(network_id)
         .bind(namespace)
         .bind(key)
-        .bind(Utc::now())
+        .bind(OffsetDateTime::now_utc())
         .fetch_optional(&self.pool)
         .await?;
         row.map(|row| {
@@ -1689,7 +1690,7 @@ impl MeshStore for PostgresMeshStore {
         .bind(network_id)
         .bind(namespace)
         .bind(format!("{prefix}%"))
-        .bind(Utc::now())
+        .bind(OffsetDateTime::now_utc())
         .fetch_all(&self.pool)
         .await?;
 
@@ -1997,7 +1998,7 @@ impl MeshStore for PostgresMeshStore {
 
     async fn network_list(&self) -> Result<Vec<Network>, StoreError> {
         let rows = sqlx::query(network_list_sql(None))
-            .bind(Utc::now())
+            .bind(OffsetDateTime::now_utc())
             .fetch_all(&self.pool)
             .await?;
         rows_to_networks(rows)
@@ -2009,7 +2010,7 @@ impl MeshStore for PostgresMeshStore {
         subject: &str,
     ) -> Result<Vec<Network>, StoreError> {
         let rows = sqlx::query(network_list_sql(Some(subject)))
-            .bind(Utc::now())
+            .bind(OffsetDateTime::now_utc())
             .bind(subject)
             .bind(organization_id)
             .fetch_all(&self.pool)
@@ -2022,7 +2023,7 @@ impl MeshStore for PostgresMeshStore {
         organization_id: &str,
     ) -> Result<Vec<Network>, StoreError> {
         let rows = sqlx::query(network_list_by_organization_sql())
-            .bind(Utc::now())
+            .bind(OffsetDateTime::now_utc())
             .bind(organization_id)
             .fetch_all(&self.pool)
             .await?;
@@ -2034,7 +2035,7 @@ impl MeshStore for PostgresMeshStore {
         network_id: &str,
         organization_id: &str,
         owner_subject: &str,
-        created_at: DateTime<Utc>,
+        created_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let network_id = required_identifier(network_id, "network_id")?;
         let organization_id = required_identifier(organization_id, "organization_id")?;
@@ -2277,7 +2278,7 @@ impl MeshStore for PostgresMeshStore {
         )
         .bind(network_id)
         .bind(invite_id)
-        .bind(Utc::now())
+        .bind(OffsetDateTime::now_utc())
         .fetch_optional(&self.pool)
         .await?;
 
@@ -2287,7 +2288,7 @@ impl MeshStore for PostgresMeshStore {
     async fn invite_get_by_code_hash(
         &self,
         code_hash: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<Invite>, StoreError> {
         let row = sqlx::query(
             r#"
@@ -2307,7 +2308,7 @@ impl MeshStore for PostgresMeshStore {
     async fn invite_consume_and_join(
         &self,
         code_hash: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         organization_id: &str,
         subject: &str,
     ) -> Result<Option<Invite>, StoreError> {
@@ -2389,7 +2390,7 @@ impl MeshStore for PostgresMeshStore {
             "#,
         )
         .bind(network_id)
-        .bind(Utc::now())
+        .bind(OffsetDateTime::now_utc())
         .fetch_all(&self.pool)
         .await?;
 
@@ -2504,7 +2505,7 @@ impl MeshStore for PostgresMeshStore {
         &self,
         network_id: &str,
         name: &str,
-        at: DateTime<Utc>,
+        at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         sqlx::query(
             r#"
@@ -2606,7 +2607,7 @@ impl MeshStore for PostgresMeshStore {
     async fn node_enrollment_consume_and_register(
         &self,
         token_hash: &str,
-        redeemed_at: DateTime<Utc>,
+        redeemed_at: OffsetDateTime,
         node: NodeRecord,
     ) -> Result<Option<NodeEnrollment>, StoreError> {
         let mut tx = self.pool.begin().await?;
@@ -2709,7 +2710,7 @@ impl MeshStore for PostgresMeshStore {
         &self,
         network_id: &str,
         environment_id: &str,
-        revoked_at: DateTime<Utc>,
+        revoked_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO environment_node_revocations (network_id, environment_id, revoked_at) \
@@ -2825,7 +2826,7 @@ impl MeshStore for PostgresMeshStore {
             q = q.bind(audience_subject_id);
         }
         if filter.active_only {
-            q = q.bind(Utc::now());
+            q = q.bind(OffsetDateTime::now_utc());
         }
 
         let rows = q.fetch_all(&self.pool).await?;
@@ -2836,7 +2837,7 @@ impl MeshStore for PostgresMeshStore {
         &self,
         network_id: &str,
         grant_id: &str,
-        revoked_at: DateTime<Utc>,
+        revoked_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let result = sqlx::query(
             r#"
@@ -3206,7 +3207,7 @@ fn task_event_select_sql(where_clause: &str) -> String {
 
 fn row_to_task_watch_event(row: sqlx::postgres::PgRow) -> Result<TaskWatchEvent, StoreError> {
     let session_id: i64 = row.try_get("session_id")?;
-    let timestamp: DateTime<Utc> = row.try_get("timestamp")?;
+    let timestamp: OffsetDateTime = row.try_get("timestamp")?;
     Ok(TaskWatchEvent {
         seq: row.try_get("stream_seq")?,
         event: TaskEvent {
@@ -3218,14 +3219,17 @@ fn row_to_task_watch_event(row: sqlx::postgres::PgRow) -> Result<TaskWatchEvent,
             session_name: row.try_get("session_name")?,
             summary: row.try_get("summary")?,
             state: row.try_get("state")?,
-            timestamp: timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+            timestamp: timestamp
+                .to_offset(UtcOffset::UTC)
+                .format(&Rfc3339)
+                .map_err(|_| StoreError::Invalid("invalid timestamp".to_string()))?,
         },
     })
 }
 
-fn parse_task_timestamp(raw: &str) -> Result<DateTime<Utc>, StoreError> {
-    DateTime::parse_from_rfc3339(raw.trim())
-        .map(|timestamp| timestamp.with_timezone(&Utc))
+fn parse_task_timestamp(raw: &str) -> Result<OffsetDateTime, StoreError> {
+    OffsetDateTime::parse(raw.trim(), &Rfc3339)
+        .map(|timestamp| timestamp.to_offset(UtcOffset::UTC))
         .map_err(|_| StoreError::Invalid("invalid timestamp".to_string()))
 }
 
@@ -3304,7 +3308,7 @@ mod migration_tests {
     #[tokio::test]
     async fn invite_consumption_is_bound_to_the_authorized_organization() -> anyhow::Result<()> {
         let store = MemoryStore::new();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         store
             .network_create_with_owner("network-beta", "org-beta", "owner-beta", now)
             .await?;
@@ -3429,7 +3433,7 @@ mod migration_tests {
         let test_db = TestDatabase::create(&test_database_url()?).await?;
         let result = async {
             let store = start(&test_db.url).await?;
-            let registered = Utc::now() - Duration::minutes(5);
+            let registered = OffsetDateTime::now_utc() - Duration::minutes(5);
             store
                 .network_create_with_owner("network-seen", "org", "owner", registered)
                 .await?;
@@ -3457,14 +3461,14 @@ mod migration_tests {
                 .await?
                 .context("node")?;
             anyhow::ensure!(
-                (node.last_seen_at - seen).num_milliseconds().abs() < 1,
+                (node.last_seen_at - seen).whole_milliseconds().abs() < 1,
                 "{} vs {seen}",
                 node.last_seen_at
             );
             // A revoked node is not brought back by its session's end.
             store.node_delete("network-seen", "laptop").await?;
             store
-                .node_mark_seen("network-seen", "laptop", Utc::now())
+                .node_mark_seen("network-seen", "laptop", OffsetDateTime::now_utc())
                 .await?;
             anyhow::ensure!(store.node_get("network-seen", "laptop").await?.is_none());
             anyhow::Ok(())
@@ -3480,7 +3484,7 @@ mod migration_tests {
         let test_db = TestDatabase::create(&test_database_url()?).await?;
         let result = async {
             let store = start(&test_db.url).await?;
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             store
                 .network_create_with_owner("network-revoked", "org", "owner", now)
                 .await?;
@@ -3691,7 +3695,7 @@ mod migration_tests {
                     "network-alpha",
                     "org-alpha",
                     "user-primary-alpha",
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                 )
                 .await?;
             let owner = store
@@ -3704,8 +3708,10 @@ mod migration_tests {
             // PostgreSQL stores `timestamptz` at microsecond precision. Match
             // that precision so the round-trip assertion compares product
             // fields rather than Chrono's discarded sub-microsecond tail.
-            let now = DateTime::<Utc>::from_timestamp_micros(Utc::now().timestamp_micros())
-                .context("current time was outside Chrono's supported range")?;
+            let now = OffsetDateTime::from_unix_timestamp_nanos(
+                (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000) * 1_000,
+            )
+            .context("current time was outside time's supported range")?;
             let invitation = Invite {
                 id: "invite-opaque-alpha".to_string(),
                 network_id: "network-alpha".to_string(),
@@ -3876,7 +3882,7 @@ mod migration_tests {
                         "network-owner-rejected",
                         "org-alpha",
                         "owner-rejected",
-                        Utc::now(),
+                        OffsetDateTime::now_utc(),
                     )
                     .await
                     .is_err()
@@ -3897,10 +3903,10 @@ mod migration_tests {
                     "network-transaction",
                     "org-alpha",
                     "owner-alpha",
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                 )
                 .await?;
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             let rejected_hash = format!("{:x}", Sha256::digest(b"cw_inv_rejected"));
             store
                 .invite_create(Invite {

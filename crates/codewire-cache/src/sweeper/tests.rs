@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use tokio::sync::watch;
 
 use crate::index::{CacheIndexStore, MemoryCacheIndexStore, PutObjectInput};
@@ -161,8 +161,8 @@ struct SeedObject<'a> {
     cache_key: &'a str,
     blob_key: &'a str,
     size_bytes: u64,
-    last_accessed_at: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
+    last_accessed_at: OffsetDateTime,
+    expires_at: Option<OffsetDateTime>,
 }
 
 async fn seed_object(
@@ -206,31 +206,31 @@ fn protected_reserve_and_retry_backoff_math_are_exact_and_bounded() {
 
     assert_eq!(
         retry_backoff_duration(0),
-        chrono::Duration::seconds(BASE_RETRY_BACKOFF_SECS)
+        time::Duration::seconds(BASE_RETRY_BACKOFF_SECS)
     );
     assert_eq!(
         retry_backoff_duration(1),
-        chrono::Duration::seconds(BASE_RETRY_BACKOFF_SECS * 2)
+        time::Duration::seconds(BASE_RETRY_BACKOFF_SECS * 2)
     );
     assert_eq!(
         retry_backoff_duration(2),
-        chrono::Duration::seconds(BASE_RETRY_BACKOFF_SECS * 4)
+        time::Duration::seconds(BASE_RETRY_BACKOFF_SECS * 4)
     );
     assert_eq!(
         retry_backoff_duration(20),
-        chrono::Duration::seconds(MAX_RETRY_BACKOFF_SECS)
+        time::Duration::seconds(MAX_RETRY_BACKOFF_SECS)
     );
     assert_eq!(
         retry_backoff_duration(-5),
-        chrono::Duration::seconds(BASE_RETRY_BACKOFF_SECS)
+        time::Duration::seconds(BASE_RETRY_BACKOFF_SECS)
     );
 }
 
 #[tokio::test]
 async fn sweeper_evicts_expired_then_non_protected_lru_before_protected() {
-    let now = Utc::now();
-    let future = Some(now + chrono::Duration::hours(2));
-    let past = Some(now - chrono::Duration::seconds(30));
+    let now = OffsetDateTime::now_utc();
+    let future = Some(now + time::Duration::hours(2));
+    let past = Some(now - time::Duration::seconds(30));
 
     let policy = CachedPolicyStore::new(
         Arc::new(StubPolicyStore::new(vec![OrgQuotaConfig {
@@ -254,7 +254,7 @@ async fn sweeper_evicts_expired_then_non_protected_lru_before_protected() {
             cache_key: "expired-main",
             blob_key: "orgs/org-a/blobs/exp1",
             size_bytes: 100,
-            last_accessed_at: now - chrono::Duration::seconds(300),
+            last_accessed_at: now - time::Duration::seconds(300),
             expires_at: past,
         },
     )
@@ -271,7 +271,7 @@ async fn sweeper_evicts_expired_then_non_protected_lru_before_protected() {
             cache_key: "main-old",
             blob_key: "orgs/org-a/blobs/main1",
             size_bytes: 100,
-            last_accessed_at: now - chrono::Duration::seconds(200),
+            last_accessed_at: now - time::Duration::seconds(200),
             expires_at: future,
         },
     )
@@ -285,7 +285,7 @@ async fn sweeper_evicts_expired_then_non_protected_lru_before_protected() {
             cache_key: "rel-mid",
             blob_key: "orgs/org-a/blobs/rel1",
             size_bytes: 100,
-            last_accessed_at: now - chrono::Duration::seconds(150),
+            last_accessed_at: now - time::Duration::seconds(150),
             expires_at: future,
         },
     )
@@ -301,7 +301,7 @@ async fn sweeper_evicts_expired_then_non_protected_lru_before_protected() {
             cache_key: "k-pr",
             blob_key: "orgs/org-a/blobs/pr1",
             size_bytes: 100,
-            last_accessed_at: now - chrono::Duration::seconds(90),
+            last_accessed_at: now - time::Duration::seconds(90),
             expires_at: future,
         },
     )
@@ -315,7 +315,7 @@ async fn sweeper_evicts_expired_then_non_protected_lru_before_protected() {
             cache_key: "k-sb",
             blob_key: "orgs/org-a/blobs/sb1",
             size_bytes: 100,
-            last_accessed_at: now - chrono::Duration::seconds(60),
+            last_accessed_at: now - time::Duration::seconds(60),
             expires_at: future,
         },
     )
@@ -329,7 +329,7 @@ async fn sweeper_evicts_expired_then_non_protected_lru_before_protected() {
             cache_key: "k-user",
             blob_key: "orgs/org-a/blobs/user1",
             size_bytes: 100,
-            last_accessed_at: now - chrono::Duration::seconds(30),
+            last_accessed_at: now - time::Duration::seconds(30),
             expires_at: future,
         },
     )
@@ -393,8 +393,8 @@ async fn sweeper_evicts_expired_then_non_protected_lru_before_protected() {
 
 #[tokio::test]
 async fn sweeper_evicts_protected_scopes_lru_while_respecting_reserve_pct() {
-    let now = Utc::now();
-    let future = Some(now + chrono::Duration::hours(2));
+    let now = OffsetDateTime::now_utc();
+    let future = Some(now + time::Duration::hours(2));
 
     // Quota = 200, protected_reserve_pct = 50 -> reserve = 100.
     // Protected usage = 300 (3 x 100), non-protected = 0 -> excess = 100,
@@ -427,7 +427,7 @@ async fn sweeper_evicts_protected_scopes_lru_while_respecting_reserve_pct() {
             cache_key: "m-oldest",
             blob_key: "orgs/org-over/blobs/m1",
             size_bytes: 100,
-            last_accessed_at: now - chrono::Duration::seconds(180),
+            last_accessed_at: now - time::Duration::seconds(180),
             expires_at: future,
         },
     )
@@ -441,7 +441,7 @@ async fn sweeper_evicts_protected_scopes_lru_while_respecting_reserve_pct() {
             cache_key: "r-mid",
             blob_key: "orgs/org-over/blobs/r1",
             size_bytes: 100,
-            last_accessed_at: now - chrono::Duration::seconds(90),
+            last_accessed_at: now - time::Duration::seconds(90),
             expires_at: future,
         },
     )
@@ -455,7 +455,7 @@ async fn sweeper_evicts_protected_scopes_lru_while_respecting_reserve_pct() {
             cache_key: "m-newest",
             blob_key: "orgs/org-over/blobs/m2",
             size_bytes: 100,
-            last_accessed_at: now - chrono::Duration::seconds(10),
+            last_accessed_at: now - time::Duration::seconds(10),
             expires_at: future,
         },
     )
@@ -471,7 +471,7 @@ async fn sweeper_evicts_protected_scopes_lru_while_respecting_reserve_pct() {
             cache_key: "b-pr",
             blob_key: "orgs/org-under/blobs/b1",
             size_bytes: 100,
-            last_accessed_at: now - chrono::Duration::seconds(500),
+            last_accessed_at: now - time::Duration::seconds(500),
             expires_at: future,
         },
     )
@@ -487,7 +487,7 @@ async fn sweeper_evicts_protected_scopes_lru_while_respecting_reserve_pct() {
             cache_key: "c-pr",
             blob_key: "orgs/org-unconfigured/blobs/c1",
             size_bytes: 100,
-            last_accessed_at: now - chrono::Duration::seconds(500),
+            last_accessed_at: now - time::Duration::seconds(500),
             expires_at: future,
         },
     )
@@ -542,8 +542,8 @@ async fn sweeper_evicts_protected_scopes_lru_while_respecting_reserve_pct() {
 
 #[tokio::test]
 async fn sweeper_respects_protected_reserve_floor_when_quota_is_zero_vs_reserved() {
-    let now = Utc::now();
-    let future = Some(now + chrono::Duration::hours(2));
+    let now = OffsetDateTime::now_utc();
+    let future = Some(now + time::Duration::hours(2));
 
     // Quota = 0 -> reserve = 0 -> even protected entries must be evicted.
     let policy = CachedPolicyStore::new(
@@ -567,7 +567,7 @@ async fn sweeper_respects_protected_reserve_floor_when_quota_is_zero_vs_reserved
             cache_key: "m1",
             blob_key: "orgs/org-zero/blobs/m1",
             size_bytes: 50,
-            last_accessed_at: now - chrono::Duration::seconds(10),
+            last_accessed_at: now - time::Duration::seconds(10),
             expires_at: future,
         },
     )
@@ -591,7 +591,7 @@ async fn sweeper_respects_protected_reserve_floor_when_quota_is_zero_vs_reserved
 
 #[tokio::test]
 async fn async_blob_deletion_retries_with_exponential_backoff_and_updates_metrics() {
-    let t0 = Utc::now();
+    let t0 = OffsetDateTime::now_utc();
     let policy = CachedPolicyStore::new(
         Arc::new(StubPolicyStore::new(Vec::new())),
         Duration::from_secs(5),
@@ -669,7 +669,7 @@ async fn async_blob_deletion_retries_with_exponential_backoff_and_updates_metric
         &index,
         &storage,
         &metrics,
-        t0 + chrono::Duration::seconds(15),
+        t0 + time::Duration::seconds(15),
         SweeperConfig::default(),
     )
     .await
@@ -680,7 +680,7 @@ async fn async_blob_deletion_retries_with_exponential_backoff_and_updates_metric
     assert_eq!(storage.delete_attempts(), attempts_before);
 
     // Sweep 3 at t0 + 31s: second failure (attempt 2, next retry at +60s).
-    let t1 = t0 + chrono::Duration::seconds(31);
+    let t1 = t0 + time::Duration::seconds(31);
     let s3 = run_sweep_cycle(
         &policy,
         &index,
@@ -701,7 +701,7 @@ async fn async_blob_deletion_retries_with_exponential_backoff_and_updates_metric
         &index,
         &storage,
         &metrics,
-        t1 + chrono::Duration::seconds(30),
+        t1 + time::Duration::seconds(30),
         SweeperConfig::default(),
     )
     .await
@@ -715,7 +715,7 @@ async fn async_blob_deletion_retries_with_exponential_backoff_and_updates_metric
         &index,
         &storage,
         &metrics,
-        t1 + chrono::Duration::seconds(61),
+        t1 + time::Duration::seconds(61),
         SweeperConfig::default(),
     )
     .await

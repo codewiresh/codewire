@@ -180,7 +180,7 @@ async fn enforce_mesh_authorization(
         hmac_bearer,
         &layer.expected_service,
         &layer.expected_method,
-        chrono::Utc::now(),
+        time::OffsetDateTime::now_utc(),
     )
     .is_err()
     {
@@ -408,7 +408,7 @@ async fn enforce_internal_service(
         token,
         &layer.expected_service,
         &method,
-        chrono::Utc::now(),
+        time::OffsetDateTime::now_utc(),
     )
     .is_err()
     {

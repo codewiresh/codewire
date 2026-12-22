@@ -193,7 +193,6 @@ mod tests {
     use super::*;
 
     use base64::Engine as _;
-    use chrono::Utc;
     use codewire_proto::codewire::internal::v1::{
         MeshAuthorizationServiceClient, ResolveMeshAuthorizationRequest,
     };
@@ -754,7 +753,13 @@ mod tests {
     }
 
     fn hmac(service: &str, method: &str) -> String {
-        issue_internal_hmac_token(HMAC_SECRET, service, method, Utc::now()).expect("issue HMAC")
+        issue_internal_hmac_token(
+            HMAC_SECRET,
+            service,
+            method,
+            time::OffsetDateTime::now_utc(),
+        )
+        .expect("issue HMAC")
     }
 
     fn standard_base64(value: &str) -> String {

@@ -376,7 +376,7 @@ async fn live_dial_session_ends_on_relayed_revocation_and_survives_other_user_or
 
     let store = Arc::new(MemoryStore::new());
     store
-        .network_create_with_owner(NETWORK, ORG, USER_A, chrono::Utc::now())
+        .network_create_with_owner(NETWORK, ORG, USER_A, time::OffsetDateTime::now_utc())
         .await
         .unwrap();
     store
@@ -384,7 +384,7 @@ async fn live_dial_session_ends_on_relayed_revocation_and_survives_other_user_or
             network_id: NETWORK.to_owned(),
             subject: USER_B.to_owned(),
             role: NETWORK_ROLE_MEMBER.to_owned(),
-            created_at: chrono::Utc::now(),
+            created_at: time::OffsetDateTime::now_utc(),
             created_by: USER_A.to_owned(),
         })
         .await
@@ -531,7 +531,7 @@ async fn live_dial_session_ends_on_relayed_revocation_and_survives_other_user_or
             network_id: NETWORK.to_owned(),
             subject: USER_B.to_owned(),
             role: "removed".to_owned(),
-            created_at: chrono::Utc::now(),
+            created_at: time::OffsetDateTime::now_utc(),
             created_by: USER_A.to_owned(),
         })
         .await

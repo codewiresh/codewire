@@ -310,7 +310,7 @@ impl ProductionAuthorizer {
             surface,
             actor,
             client_ip: codewire_server_core::client_address::forwarded_client_ip(headers),
-            opened_at: chrono::Utc::now(),
+            opened_at: time::OffsetDateTime::now_utc(),
             session_key: peer_id,
         });
         Ok(AuthorizedPeer {

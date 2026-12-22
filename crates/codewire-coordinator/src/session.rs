@@ -763,7 +763,7 @@ impl PeerSession {
                     .await;
                 }
                 if let Some((reporter, mut opened)) = self.pending_audit.take() {
-                    opened.opened_at = chrono::Utc::now();
+                    opened.opened_at = time::OffsetDateTime::now_utc();
                     self.audit_guard = Some(crate::access_audit::track_session(reporter, opened));
                 }
             }

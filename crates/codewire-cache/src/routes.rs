@@ -11,9 +11,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
-use chrono::{Duration, Utc};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use time::{Duration, OffsetDateTime};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::set_header::SetResponseHeaderLayer;
 
@@ -152,7 +152,7 @@ async fn handle_oidc_exchange(
         jwks: state.jwks.as_ref(),
         signer: &state.signer,
     };
-    match exchange_oidc_token(&deps, req, Utc::now()).await {
+    match exchange_oidc_token(&deps, req, OffsetDateTime::now_utc()).await {
         Ok(resp) => {
             CacheMetrics::inc(&state.metrics.oidc_exchange_ok);
             tracing::debug!(
@@ -195,7 +195,7 @@ pub(crate) async fn authenticate_bearer(
 
     let claims = state
         .signer
-        .verify(auth.trim(), Utc::now())
+        .verify(auth.trim(), OffsetDateTime::now_utc())
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
 
     if !claims.protocols.iter().any(|p| p == required_protocol) {
@@ -404,7 +404,7 @@ async fn handle_webdav(
 
     match method {
         Method::HEAD => {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             for scope in &claims.read_scopes {
                 let blob_key = match resolve_blob_key(
                     state.index.as_deref(),
@@ -450,7 +450,7 @@ async fn handle_webdav(
             StatusCode::NOT_FOUND.into_response()
         }
         Method::GET => {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             for scope in &claims.read_scopes {
                 let blob_key = match resolve_blob_key(
                     state.index.as_deref(),
@@ -538,7 +538,7 @@ async fn resolve_blob_key(
     scope: &str,
     protocol: &str,
     cache_key: &str,
-    now: chrono::DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<Option<String>, StatusCode> {
     match index {
         Some(idx) => idx
@@ -571,7 +571,7 @@ async fn store_and_index_object(
                 tracing::warn!(error = %e, protocol, "storage put error");
                 return Err(StatusCode::BAD_GATEWAY);
             }
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             let expires_at = Some(now + Duration::seconds(DEFAULT_OBJECT_TTL_SECS));
             if let Err(e) = index
                 .put_object(PutObjectInput {
@@ -632,7 +632,7 @@ async fn handle_cas(
 
     match method {
         Method::HEAD => {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             for scope in &claims.read_scopes {
                 let blob_key = match resolve_blob_key(
                     state.index.as_deref(),
@@ -678,7 +678,7 @@ async fn handle_cas(
             StatusCode::NOT_FOUND.into_response()
         }
         Method::GET => {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             for scope in &claims.read_scopes {
                 let blob_key = match resolve_blob_key(
                     state.index.as_deref(),
@@ -747,7 +747,7 @@ async fn handle_cas(
                     .into_response();
             }
 
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             // Idempotent CAS: never overwrite an existing verified digest.
             let existing_blob = match resolve_blob_key(
                 state.index.as_deref(),

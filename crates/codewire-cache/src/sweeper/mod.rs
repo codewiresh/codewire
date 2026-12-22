@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt};
 use sqlx::{Connection, PgConnection};
 use thiserror::Error;
+use time::OffsetDateTime;
 use tokio::sync::watch;
 
 use crate::index::{CacheIndexStore, EvictionScopeClass, IndexError, PendingBlobDeletion};
@@ -98,12 +98,12 @@ pub fn protected_reserve_bytes(quota_bytes: u64, protected_reserve_pct: u8) -> u
 }
 
 /// Computes the exponential retry backoff duration for a failed blob deletion.
-pub fn retry_backoff_duration(attempts: i32) -> chrono::Duration {
+pub fn retry_backoff_duration(attempts: i32) -> time::Duration {
     let shift = u32::try_from(attempts.clamp(0, 7)).unwrap_or(7);
     let secs = BASE_RETRY_BACKOFF_SECS
         .saturating_mul(1_i64 << shift)
         .min(MAX_RETRY_BACKOFF_SECS);
-    chrono::Duration::seconds(secs)
+    time::Duration::seconds(secs)
 }
 
 /// Attempts to acquire the session-scoped PostgreSQL advisory lock on a primary.
@@ -139,7 +139,7 @@ pub async fn run_sweep_cycle(
     index: &dyn CacheIndexStore,
     storage: &dyn ObjectStore,
     metrics: &CacheMetrics,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
     config: SweeperConfig,
 ) -> Result<SweepSummary, SweeperError> {
     let mut summary = SweepSummary::default();
@@ -167,7 +167,7 @@ async fn enforce_org_quotas(
     policy: &CachedPolicyStore,
     index: &dyn CacheIndexStore,
     metrics: &CacheMetrics,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
     batch_size: i64,
     summary: &mut SweepSummary,
 ) -> Result<(), SweeperError> {
@@ -280,7 +280,7 @@ async fn run_concurrent_blob_deletions(
     index: &dyn CacheIndexStore,
     storage: &dyn ObjectStore,
     metrics: &CacheMetrics,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
     config: SweeperConfig,
     summary: &mut SweepSummary,
 ) -> Result<(), SweeperError> {
@@ -358,7 +358,7 @@ pub async fn run_sweeper_loop(
                     index.as_ref(),
                     storage.as_ref(),
                     metrics.as_ref(),
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                     config,
                 )
                 .await

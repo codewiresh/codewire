@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 
 use crate::scope::is_protected_scope;
 
@@ -29,7 +29,7 @@ struct MemoryDeletionRow {
     size_bytes: u64,
     reason: String,
     attempts: i32,
-    next_attempt_at: DateTime<Utc>,
+    next_attempt_at: OffsetDateTime,
     last_error: Option<String>,
 }
 
@@ -86,7 +86,7 @@ fn enqueue_memory_deletion(
     blob_key: &str,
     size_bytes: u64,
     reason: DeletionReason,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) {
     if inner.deletions.iter().any(|d| d.blob_key == blob_key) {
         return;
@@ -113,7 +113,7 @@ impl CacheIndexStore for MemoryCacheIndexStore {
         scope: &str,
         protocol: &str,
         cache_key: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<CacheObjectRecord>, IndexError> {
         let guard = self
             .inner
@@ -138,7 +138,7 @@ impl CacheIndexStore for MemoryCacheIndexStore {
         scope: &str,
         protocol: &str,
         key_prefix: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<CacheObjectRecord>, IndexError> {
         let guard = self
             .inner
@@ -169,7 +169,7 @@ impl CacheIndexStore for MemoryCacheIndexStore {
         scope: &str,
         protocol: &str,
         cache_key: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<(), IndexError> {
         let mut guard = self
             .inner
@@ -238,7 +238,7 @@ impl CacheIndexStore for MemoryCacheIndexStore {
         blob_key: &str,
         size_bytes: u64,
         reason: DeletionReason,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<(), IndexError> {
         let mut guard = self
             .inner
@@ -248,7 +248,7 @@ impl CacheIndexStore for MemoryCacheIndexStore {
         Ok(())
     }
 
-    async fn evict_expired(&self, now: DateTime<Utc>, limit: i64) -> Result<u64, IndexError> {
+    async fn evict_expired(&self, now: OffsetDateTime, limit: i64) -> Result<u64, IndexError> {
         let max_items = usize::try_from(limit.max(0)).unwrap_or(0);
         let mut guard = self
             .inner
@@ -279,7 +279,7 @@ impl CacheIndexStore for MemoryCacheIndexStore {
         Ok(evicted)
     }
 
-    async fn org_usage_bytes(&self, org_id: &str, now: DateTime<Utc>) -> Result<u64, IndexError> {
+    async fn org_usage_bytes(&self, org_id: &str, now: OffsetDateTime) -> Result<u64, IndexError> {
         let guard = self
             .inner
             .read()
@@ -294,7 +294,7 @@ impl CacheIndexStore for MemoryCacheIndexStore {
 
     async fn org_usage_breakdown(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Vec<OrgUsageBreakdown>, IndexError> {
         let guard = self
             .inner
@@ -329,7 +329,7 @@ impl CacheIndexStore for MemoryCacheIndexStore {
         org_id: &str,
         scope_class: EvictionScopeClass,
         target_bytes: u64,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         row_limit: i64,
     ) -> Result<LruEvictionResult, IndexError> {
         let max_rows = usize::try_from(row_limit.max(0)).unwrap_or(0);
@@ -341,7 +341,7 @@ impl CacheIndexStore for MemoryCacheIndexStore {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut candidates: Vec<(ObjectKey, DateTime<Utc>, u64)> = guard
+        let mut candidates: Vec<(ObjectKey, OffsetDateTime, u64)> = guard
             .objects
             .iter()
             .filter(|(_, rec)| {
@@ -392,16 +392,16 @@ impl CacheIndexStore for MemoryCacheIndexStore {
 
     async fn claim_pending_deletions(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         limit: i64,
     ) -> Result<Vec<PendingBlobDeletion>, IndexError> {
         let max_items = usize::try_from(limit.max(0)).unwrap_or(0);
-        let lease_until = now + chrono::Duration::seconds(DELETION_CLAIM_LEASE_SECS);
+        let lease_until = now + time::Duration::seconds(DELETION_CLAIM_LEASE_SECS);
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut ready_indices: Vec<(DateTime<Utc>, i64, usize)> = guard
+        let mut ready_indices: Vec<(OffsetDateTime, i64, usize)> = guard
             .deletions
             .iter()
             .enumerate()
@@ -448,7 +448,7 @@ impl CacheIndexStore for MemoryCacheIndexStore {
         &self,
         id: i64,
         error: &str,
-        next_attempt_at: DateTime<Utc>,
+        next_attempt_at: OffsetDateTime,
     ) -> Result<(), IndexError> {
         let mut guard = self
             .inner
@@ -492,7 +492,7 @@ impl CacheIndexStore for MemoryCacheIndexStore {
         &self,
         session_id: &str,
         org_id: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<GhaUploadSession>, IndexError> {
         let guard = self
             .inner
@@ -616,7 +616,7 @@ impl CacheIndexStore for MemoryCacheIndexStore {
         scope: &str,
         cache_key: &str,
         version: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Option<GhaUploadSession>, IndexError> {
         let mut guard = self
             .inner

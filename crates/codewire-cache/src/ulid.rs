@@ -1,15 +1,16 @@
 //! Lexicographically sortable Crockford Base32 ULIDs for immutable
 //! object-storage blob keys (`orgs/<org_id>/blobs/<ulid>`).
 
-use chrono::Utc;
 use ring::rand::{SecureRandom, SystemRandom};
+use time::OffsetDateTime;
 
 const CROCKFORD_LOWER: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
 /// Generate a 26-character lowercase Crockford Base32 ULID from the current
 /// UTC timestamp (48-bit milliseconds) and 80 bits of OS CSPRNG randomness.
 pub fn new_ulid() -> String {
-    let ts_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
+    let ts_ms =
+        u64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
     let mut entropy = [0u8; 10];
     let rng = SystemRandom::new();
     // OS CSPRNG failure is unrecoverable; fall back to uuid v4 bytes if ever

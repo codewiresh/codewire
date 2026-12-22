@@ -48,7 +48,7 @@ curve25519-dalek-164d15cefe24d7eb = { package = "curve25519-dalek", version = "4
 curve25519-dalek-cdf1610d3e1514e9 = { package = "curve25519-dalek", version = "5.1.0", features = ["rand_core"] }
 data-encoding = { version = "2.11.0" }
 der = { version = "0.8.3", default-features = false, features = ["oid", "pem", "std"] }
-deranged = { version = "0.5.8", features = ["powerfmt", "serde"] }
+deranged = { version = "0.5.8", features = ["serde"] }
 derive_more = { version = "2.1.1", features = ["constructor", "debug", "display", "from", "into", "try_into"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10.7", features = ["mac", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11.3", features = ["alloc", "mac", "oid", "rand_core", "zeroize"] }
@@ -132,7 +132,7 @@ signature = { version = "2.2.0", default-features = false, features = ["digest",
 simdutf8 = { version = "0.1.5", default-features = false, features = ["aarch64_neon", "std"] }
 slab = { version = "0.4.12" }
 smallvec = { version = "1.15.1", default-features = false, features = ["const_new", "serde"] }
-sqlx-core = { version = "0.9.1", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "chrono", "json", "migrate", "offline", "uuid"] }
+sqlx-core = { version = "0.9.1", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "chrono", "json", "migrate", "offline", "time", "uuid"] }
 ssh-encoding = { version = "0.3.0", default-features = false, features = ["bigint", "bytes", "ctutils", "digest", "pem"] }
 ssh-key = { version = "0.7.0-rc.12", features = ["ed25519", "encryption", "p256", "p384", "p521", "ppk", "rsa", "sha1"] }
 subtle = { version = "2.6.1", features = ["const-generics"] }
@@ -144,7 +144,7 @@ temporalio-common-wasm = { version = "1.2.0", default-features = false, features
 temporalio-sdk = { version = "1.2.0", features = ["experimental"] }
 temporalio-workflow = { version = "1.2.0", default-features = false, features = ["experimental"] }
 thiserror = { version = "2.0.21" }
-time = { version = "0.3.47", features = ["macros", "serde-well-known"] }
+time = { version = "0.3.55", features = ["macros", "serde-well-known"] }
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-stream = { version = "0.1.18", features = ["fs", "net"] }
@@ -194,7 +194,7 @@ curve25519-dalek-164d15cefe24d7eb = { package = "curve25519-dalek", version = "4
 curve25519-dalek-cdf1610d3e1514e9 = { package = "curve25519-dalek", version = "5.1.0", features = ["rand_core"] }
 data-encoding = { version = "2.11.0" }
 der = { version = "0.8.3", default-features = false, features = ["oid", "pem", "std"] }
-deranged = { version = "0.5.8", features = ["powerfmt", "serde"] }
+deranged = { version = "0.5.8", features = ["serde"] }
 derive_more = { version = "2.1.1", features = ["constructor", "debug", "display", "from", "into", "try_into"] }
 derive_more-impl = { version = "2.1.1", features = ["constructor", "debug", "display", "from", "into", "try_into"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10.7", features = ["mac", "std"] }
@@ -280,7 +280,7 @@ signature = { version = "2.2.0", default-features = false, features = ["digest",
 simdutf8 = { version = "0.1.5", default-features = false, features = ["aarch64_neon", "std"] }
 slab = { version = "0.4.12" }
 smallvec = { version = "1.15.1", default-features = false, features = ["const_new", "serde"] }
-sqlx-core = { version = "0.9.1", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "chrono", "json", "migrate", "offline", "uuid"] }
+sqlx-core = { version = "0.9.1", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "chrono", "json", "migrate", "offline", "time", "uuid"] }
 ssh-encoding = { version = "0.3.0", default-features = false, features = ["bigint", "bytes", "ctutils", "digest", "pem"] }
 ssh-key = { version = "0.7.0-rc.12", features = ["ed25519", "encryption", "p256", "p384", "p521", "ppk", "rsa", "sha1"] }
 subtle = { version = "2.6.1", features = ["const-generics"] }
@@ -293,8 +293,8 @@ temporalio-common-wasm = { version = "1.2.0", default-features = false, features
 temporalio-sdk = { version = "1.2.0", features = ["experimental"] }
 temporalio-workflow = { version = "1.2.0", default-features = false, features = ["experimental"] }
 thiserror = { version = "2.0.21" }
-time = { version = "0.3.47", features = ["macros", "serde-well-known"] }
-time-macros = { version = "0.2.27", default-features = false, features = ["formatting", "parsing", "serde"] }
+time = { version = "0.3.55", features = ["macros", "serde-well-known"] }
+time-macros = { version = "0.2.32", default-features = false, features = ["formatting", "parsing", "serde"] }
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-stream = { version = "0.1.18", features = ["fs", "net"] }

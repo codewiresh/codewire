@@ -15,7 +15,7 @@ async fn a_deleted_network_is_refused_by_the_store_after_the_registry_forgets_it
             "network-test",
             "org-test",
             "local-owner:org-test",
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
         )
         .await
         .unwrap();
@@ -67,7 +67,7 @@ async fn the_store_recheck_ends_sessions_the_store_no_longer_has() {
             "network-test",
             "org-test",
             "local-owner:org-test",
-            chrono::Utc::now(),
+            time::OffsetDateTime::now_utc(),
         )
         .await
         .unwrap();

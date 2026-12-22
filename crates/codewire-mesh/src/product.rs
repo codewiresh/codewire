@@ -5,12 +5,12 @@
 //! are reduced to digests before store access and never enter response or
 //! error values.
 
-use chrono::{DateTime, Duration, Utc};
 use codewire_proto::codewire::internal::v1::MeshAuthorizationContext;
 use codewire_server_core::{AppError, AppResult};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
+use time::{Duration, OffsetDateTime};
 
 use crate::environment_members::{
     EnvironmentMember, EnvironmentMembersClient, EnvironmentMembersError, MemberRef, MemberStatus,
@@ -145,7 +145,7 @@ impl MeshProductService {
         }
         self.require_network_member(&network_id, &member.attached_by_user_id)
             .await?;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let node = NodeRecord {
             network_id: network_id.clone(),
             name: member.node_name.clone(),
@@ -448,7 +448,7 @@ impl MeshProductService {
     ) -> AppResult<Network> {
         let network_id = validate_network_id(network_id)?;
         let context = self.authorize_org(organization_id, credential).await?;
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         self.store
             .network_create_with_owner(&network_id, &context.org_id, &context.principal_id, now)
             .await
@@ -505,14 +505,14 @@ impl MeshProductService {
         credential: ForwardedMeshCredential,
         ttl: Duration,
     ) -> AppResult<CreatedInvite> {
-        if ttl <= Duration::zero() {
+        if ttl <= Duration::ZERO {
             return Err(AppError::BadRequest("ttl must be positive".into()));
         }
         let context = self
             .authorize_network(organization_id, network_id, credential, RequiredRole::Owner)
             .await?;
         let invite_code = generate_invite_code();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let invite = Invite {
             id: uuid::Uuid::new_v4().simple().to_string(),
             network_id: network_id.to_owned(),
@@ -555,7 +555,7 @@ impl MeshProductService {
     ) -> AppResult<Network> {
         let invite_code = required_identifier(invite_code, "invite_code")?;
         let code_hash = hash_invite_code(&invite_code);
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let invitation = self
             .store
             .invite_get_by_code_hash(&code_hash, now)
@@ -631,7 +631,7 @@ impl MeshProductService {
         // A revoked environment never registers here again (#3350).
         if let Some(environment_id) = environment_of_owner(&node.owner_subject) {
             self.store
-                .environment_node_revoke(network_id, environment_id, Utc::now())
+                .environment_node_revoke(network_id, environment_id, OffsetDateTime::now_utc())
                 .await
                 .map_err(store_error)?;
         }
@@ -655,7 +655,7 @@ impl MeshProductService {
         &self,
         network_id: &str,
         node_name: &str,
-        at: DateTime<Utc>,
+        at: OffsetDateTime,
     ) -> AppResult<()> {
         self.store
             .node_mark_seen(network_id, node_name, at)
@@ -671,7 +671,7 @@ impl MeshProductService {
         credential: ForwardedMeshCredential,
         ttl: Duration,
     ) -> AppResult<CreatedNodeEnrollment> {
-        if ttl <= Duration::zero() {
+        if ttl <= Duration::ZERO {
             return Err(AppError::BadRequest("ttl must be positive".into()));
         }
         let principal = self
@@ -683,7 +683,7 @@ impl MeshProductService {
             )
             .await?;
         let enrollment_code = format!("cw_enr_{}", random_hex(32));
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let enrollment = NodeEnrollment {
             id: random_hex(32),
             network_id: network_id.to_owned(),
@@ -754,7 +754,7 @@ impl MeshProductService {
     ) -> AppResult<RedeemedNodeEnrollment> {
         let enrollment_code = required_identifier(enrollment_code, "enrollment_code")?;
         let token_hash = hash_capability(&enrollment_code);
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let enrollment = self
             .store
             .node_enrollment_get_by_token_hash(&token_hash)
@@ -858,7 +858,7 @@ impl MeshProductService {
         let group = Group {
             network_id: network_id.to_owned(),
             name: validate_group_name(group_name)?,
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             created_by: principal.principal_id,
         };
         self.store
@@ -919,7 +919,7 @@ impl MeshProductService {
             group_name: validate_group_name(group_name)?,
             messages_policy: normalize_group_messages_policy(messages_policy)?,
             debug_policy: normalize_group_debug_policy(debug_policy)?,
-            updated_at: Utc::now(),
+            updated_at: OffsetDateTime::now_utc(),
         };
         self.store
             .group_policy_set(policy.clone())
@@ -944,7 +944,7 @@ impl MeshProductService {
             group_name: validate_group_name(group_name)?,
             node_name: required_identifier(node_name, "node_name")?,
             session_name: required_identifier(session_name, "session_name")?,
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         };
         self.store
             .group_member_add(member.clone())
@@ -1035,7 +1035,7 @@ impl MeshProductService {
         .await?;
         let namespace = required_identifier(write.namespace, "namespace")?;
         let key = required_identifier(write.key, "key")?;
-        if write.ttl.is_some_and(|ttl| ttl <= Duration::zero()) {
+        if write.ttl.is_some_and(|ttl| ttl <= Duration::ZERO) {
             return Err(AppError::BadRequest("ttl must be positive".into()));
         }
         self.store

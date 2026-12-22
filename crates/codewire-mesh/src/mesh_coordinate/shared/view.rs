@@ -307,7 +307,7 @@ impl MeshCoordinateState {
     /// is seen in time: a stopped replica's draining records go after
     /// [`shared::DRAINING_GRACE`].
     pub(in crate::mesh_coordinate) fn sweep_remote(&self, timing: &Timing) {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let stale = {
             let registry = self.registry();
             registry
@@ -419,7 +419,7 @@ impl MeshCoordinateState {
         me: Uuid,
         peer_id: Uuid,
         revision: u64,
-        written: DateTime<Utc>,
+        written: OffsetDateTime,
         record: PeerRecord,
     ) {
         if record.replica_id == me {
@@ -566,12 +566,12 @@ impl MeshCoordinateState {
 /// Whether registration `a` is later than `b`; the session id breaks a tie,
 /// so two replicas always agree.
 pub(in crate::mesh_coordinate) fn later(
-    a: (DateTime<Utc>, Uuid),
-    b: (DateTime<Utc>, Uuid),
+    a: (OffsetDateTime, Uuid),
+    b: (OffsetDateTime, Uuid),
 ) -> bool {
     a > b
 }
 
-fn shared_server_now(state: &MeshCoordinateState) -> Option<DateTime<Utc>> {
+fn shared_server_now(state: &MeshCoordinateState) -> Option<OffsetDateTime> {
     state.shared.get().and_then(|shared| shared.server_now())
 }

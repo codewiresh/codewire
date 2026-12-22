@@ -64,9 +64,9 @@ async fn pg_cache_index_migrations_overwrite_expiry_and_gc_roundtrip() -> anyhow
         // Second run must be a clean no-op.
         store.run_migrations().await?;
 
-        let now = Utc::now();
-        let future = now + chrono::Duration::hours(1);
-        let past = now - chrono::Duration::seconds(30);
+        let now = OffsetDateTime::now_utc();
+        let future = now + time::Duration::hours(1);
+        let past = now - time::Duration::seconds(30);
         let org = format!("test-org-{}", uuid::Uuid::new_v4());
         let blob1 = format!("orgs/{org}/blobs/01testblob0000000000000001");
         let blob2 = format!("orgs/{org}/blobs/01testblob0000000000000002");
@@ -256,7 +256,7 @@ async fn pg_cache_index_migrations_overwrite_expiry_and_gc_roundtrip() -> anyhow
                 size_bytes: 100,
                 artifact_tag: None,
                 artifact_duration_ms: None,
-                now: now - chrono::Duration::seconds(120),
+                now: now - time::Duration::seconds(120),
                 expires_at: Some(future),
             })
             .await?;
@@ -270,7 +270,7 @@ async fn pg_cache_index_migrations_overwrite_expiry_and_gc_roundtrip() -> anyhow
                 size_bytes: 100,
                 artifact_tag: None,
                 artifact_duration_ms: None,
-                now: now - chrono::Duration::seconds(60),
+                now: now - time::Duration::seconds(60),
                 expires_at: Some(future),
             })
             .await?;

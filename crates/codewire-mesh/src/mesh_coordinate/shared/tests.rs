@@ -12,7 +12,7 @@ fn keys_hash_the_network_and_round_trip() {
         replica_id: Uuid::new_v4(),
         network_id: "free text / network".to_owned(),
         node: None,
-        last_heard: Utc::now(),
+        last_heard: OffsetDateTime::now_utc(),
         draining: false,
         age_ms: 0,
     };
@@ -23,7 +23,7 @@ fn keys_hash_the_network_and_round_trip() {
         record: Some(read),
         expired: false,
         ..
-    }) = change(&key, Operation::Put, &value, 7, Utc::now())
+    }) = change(&key, Operation::Put, &value, 7, OffsetDateTime::now_utc())
     else {
         panic!("a peer record");
     };
@@ -35,7 +35,7 @@ fn keys_hash_the_network_and_round_trip() {
 fn a_delete_and_an_expiry_are_told_apart() {
     let key = peer_key("n", Uuid::new_v4());
     assert!(matches!(
-        change(&key, Operation::Delete, b"", 3, Utc::now()),
+        change(&key, Operation::Delete, b"", 3, OffsetDateTime::now_utc()),
         Some(Change::Peer {
             record: None,
             expired: false,
@@ -43,7 +43,7 @@ fn a_delete_and_an_expiry_are_told_apart() {
         })
     ));
     assert!(matches!(
-        change(&key, Operation::Purge, b"", 3, Utc::now()),
+        change(&key, Operation::Purge, b"", 3, OffsetDateTime::now_utc()),
         Some(Change::Peer {
             record: None,
             expired: true,
@@ -62,7 +62,7 @@ fn unknown_keys_and_values_are_skipped() {
         format!("p.{}.not-a-uuid", net_key("n")),
     ] {
         assert!(
-            change(&key, Operation::Put, b"{}", 1, Utc::now()).is_none(),
+            change(&key, Operation::Put, b"{}", 1, OffsetDateTime::now_utc()).is_none(),
             "{key}"
         );
     }
@@ -72,12 +72,18 @@ fn unknown_keys_and_values_are_skipped() {
             Operation::Put,
             b"not json",
             1,
-            Utc::now()
+            OffsetDateTime::now_utc()
         )
         .is_none()
     );
     assert!(matches!(
-        change(&retired_key("n"), Operation::Put, b"", 1, Utc::now()),
+        change(
+            &retired_key("n"),
+            Operation::Put,
+            b"",
+            1,
+            OffsetDateTime::now_utc()
+        ),
         Some(Change::Retired { live: true, .. })
     ));
 }
@@ -874,7 +880,7 @@ mod nats_tests {
         let r = replicas().await;
         let network = format!("net-{}", Uuid::new_v4());
         let moving = member(&network, "moving");
-        let fast = Utc::now() + chrono::Duration::seconds(60);
+        let fast = OffsetDateTime::now_utc() + time::Duration::seconds(60);
         let forged = PeerRecord {
             session_id: Uuid::new_v4(),
             replica_id: Uuid::new_v4(),
@@ -1030,7 +1036,7 @@ mod nats_tests {
         let r = replicas().await;
         let network = format!("net-{}", Uuid::new_v4());
         let moving = member(&network, "moving");
-        *r.b.shared.get().unwrap().clock_offset.lock().unwrap() = chrono::Duration::seconds(-1);
+        *r.b.shared.get().unwrap().clock_offset.lock().unwrap() = time::Duration::seconds(-1);
         let old = open(&r.a, &moving);
         send_node(&r.a, &old, 0x33);
         eventually(|| written(&r.a, &old)).await;
@@ -1057,12 +1063,12 @@ mod nats_tests {
         let moving = member(&network, "moving");
         let b = r.b.shared.get().unwrap();
         // A reading 60 s ahead, as from a server clock stepped forward.
-        let ahead = b.server_now().unwrap() + chrono::Duration::seconds(60);
+        let ahead = b.server_now().unwrap() + time::Duration::seconds(60);
         b.heard_self(ahead);
         // The clock steps back: B's next live heartbeats bring it back.
         eventually(|| {
             b.server_now()
-                .is_some_and(|now| now < ahead - chrono::Duration::seconds(30))
+                .is_some_and(|now| now < ahead - time::Duration::seconds(30))
         })
         .await;
         // An older session on B whose first write is held back.

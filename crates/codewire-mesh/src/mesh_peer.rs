@@ -15,12 +15,12 @@ mod tests;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use codewire_proto::codewire::v1::{self as proto, *};
 use codewire_server_core::connect::rpc_app_error;
 use codewire_server_core::sandbox_api_token::{SandboxCapabilities, SandboxCapability};
 use codewire_server_core::{AppError, AppResult};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
+use time::OffsetDateTime;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -910,7 +910,7 @@ async fn send_mesh_message_inner(
         )
     };
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let record = StandaloneMessageRecord {
         message_id: message_id.clone(),
         request_id,

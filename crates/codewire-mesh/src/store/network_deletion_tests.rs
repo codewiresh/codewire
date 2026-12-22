@@ -39,13 +39,13 @@ fn deletion_node(network_id: &str) -> NodeRecord {
         owner_subject: "owner".to_owned(),
         authorized_by: "owner".to_owned(),
         enrollment_id: "pending-enrollment".to_owned(),
-        authorized_at: Utc::now(),
-        last_seen_at: Utc::now(),
+        authorized_at: OffsetDateTime::now_utc(),
+        last_seen_at: OffsetDateTime::now_utc(),
     }
 }
 
 async fn seed_deletion_metadata(store: &dyn MeshStore, network_id: &str) -> anyhow::Result<()> {
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     store
         .network_create_with_owner(network_id, "org", "owner", now)
         .await?;
@@ -129,7 +129,10 @@ async fn seed_deletion_metadata(store: &dyn MeshStore, network_id: &str) -> anyh
             session_name: "session".to_owned(),
             summary: "synthetic task".to_owned(),
             state: "done".to_owned(),
-            timestamp: now.to_rfc3339(),
+            timestamp: now
+                .to_offset(UtcOffset::UTC)
+                .format(&Rfc3339)
+                .expect("format rfc3339"),
         })
         .await?;
     Ok(())
@@ -139,7 +142,7 @@ async fn verify_network_deletion_contract(store: &dyn MeshStore) -> anyhow::Resu
     let network_id = "network-delete";
     seed_deletion_metadata(store, network_id).await?;
     store
-        .network_create_with_owner("retained", "other-org", "other-owner", Utc::now())
+        .network_create_with_owner("retained", "other-org", "other-owner", OffsetDateTime::now_utc())
         .await?;
     store
         .kv_set("retained", "settings", "key", vec![3], None)
@@ -216,7 +219,7 @@ async fn verify_network_deletion_contract(store: &dyn MeshStore) -> anyhow::Resu
     for (org, subject) in [("org", "owner"), ("other-org", "other-owner")] {
         assert!(matches!(
             store
-                .network_create_with_owner(network_id, org, subject, Utc::now())
+                .network_create_with_owner(network_id, org, subject, OffsetDateTime::now_utc())
                 .await,
             Err(StoreError::NetworkRetired)
         ));
@@ -235,7 +238,7 @@ async fn verify_network_deletion_contract(store: &dyn MeshStore) -> anyhow::Resu
     );
     anyhow::ensure!(
         store
-            .invite_consume_and_join("synthetic-invite-hash", Utc::now(), "org", "late-member")
+            .invite_consume_and_join("synthetic-invite-hash", OffsetDateTime::now_utc(), "org", "late-member")
             .await?
             .is_none()
     );
@@ -263,7 +266,7 @@ async fn network_deletion_upgrade_contract_and_disposable_rollback() -> anyhow::
         verify_network_deletion_contract(&store).await?;
         let restarted = start(&test_db.url).await?;
         anyhow::ensure!(applied_migrations(&pool).await? == applied);
-        assert!(matches!(restarted.network_create_with_owner("network-delete", "org", "owner", Utc::now()).await, Err(StoreError::NetworkRetired)));
+        assert!(matches!(restarted.network_create_with_owner("network-delete", "org", "owner", OffsetDateTime::now_utc()).await, Err(StoreError::NetworkRetired)));
         drop(restarted);
         drop(store);
         // Only this disposable database's public schema is reset; unrelated
@@ -352,7 +355,7 @@ async fn network_deletion_serializes_enrollment_and_late_writes() -> anyhow::Res
             redeem_store
                 .node_enrollment_consume_and_register(
                     "synthetic-enrollment-hash",
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                     deletion_node("race-network"),
                 )
                 .await
@@ -395,7 +398,7 @@ async fn network_deletion_serializes_enrollment_and_late_writes() -> anyhow::Res
         let recreating_store = store.clone();
         let recreating = tokio::spawn(async move {
             recreating_store
-                .network_create_with_owner("race-network", "other-org", "other-owner", Utc::now())
+                .network_create_with_owner("race-network", "other-org", "other-owner", OffsetDateTime::now_utc())
                 .await
         });
         wait_for_deletion_lock(&store.pool, "\n            INSERT INTO networks").await?;
@@ -413,7 +416,7 @@ async fn network_deletion_serializes_enrollment_and_late_writes() -> anyhow::Res
             enrolling_store
                 .node_enrollment_consume_and_register(
                     "synthetic-late-enrollment-hash",
-                    Utc::now(),
+                    OffsetDateTime::now_utc(),
                     node,
                 )
                 .await

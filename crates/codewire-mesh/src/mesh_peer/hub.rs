@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use buffa_types::google::protobuf::Timestamp;
-use chrono::{DateTime, Utc};
 use codewire_proto::codewire::v1 as proto;
 use codewire_server_core::{AppError, AppResult};
+use time::OffsetDateTime;
 use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
@@ -76,8 +76,8 @@ pub(crate) struct StandaloneMessageRecord {
     pub(crate) fingerprint_sha256: String,
     pub(crate) hop_count: i32,
     pub(crate) reply_delivered: bool,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) settled_at: Option<DateTime<Utc>>,
+    pub(crate) created_at: OffsetDateTime,
+    pub(crate) settled_at: Option<OffsetDateTime>,
     pub(crate) wake: Arc<Notify>,
 }
 
@@ -111,10 +111,10 @@ impl StandaloneMessageRecord {
     }
 }
 
-pub(crate) fn timestamp_from_dt(dt: DateTime<Utc>) -> Timestamp {
+pub(crate) fn timestamp_from_dt(dt: OffsetDateTime) -> Timestamp {
     Timestamp {
-        seconds: dt.timestamp(),
-        nanos: i32::try_from(dt.timestamp_subsec_nanos()).unwrap_or(0),
+        seconds: dt.unix_timestamp(),
+        nanos: i32::try_from(dt.nanosecond()).unwrap_or(0),
         ..Default::default()
     }
 }
@@ -721,7 +721,7 @@ impl StandaloneMeshPeerHub {
         if !super::is_terminal_state(&msg.state) {
             msg.state = observed_state.to_owned();
             if super::is_terminal_state(observed_state) {
-                msg.settled_at = Some(Utc::now());
+                msg.settled_at = Some(OffsetDateTime::now_utc());
                 if msg.from_is_local
                     && !msg.notify_sender_session.is_empty()
                     && !msg.reply_delivered

@@ -267,7 +267,7 @@ hyper-timeout = "=0.5.2"
 
 # Database. sqlx-postgres + tokio runtime mirrors what pgx/pgxpool gives
 # Go services. macros + json so we can use query!/query_as! at compile time.
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "json", "uuid", "chrono"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "json", "uuid", "chrono", "time"] }
 
 # NATS (replaces nats-io/nats.go).
 async-nats = "0.53"

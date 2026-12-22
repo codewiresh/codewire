@@ -6,10 +6,10 @@ use std::collections::HashSet;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+use time::OffsetDateTime;
 
 use crate::jwks::{JwksProvider, JwtAlg};
 use crate::policy::{CachedPolicyStore, OidcRule};
@@ -130,7 +130,7 @@ fn parse_unverified_jwt(jwt: &str) -> Result<ParsedJwt<'_>, ExchangeError> {
 fn validate_standard_claims(
     claims: &Value,
     expected_aud: &str,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<(), ExchangeError> {
     let aud_matches = match claims.get("aud") {
         Some(Value::String(s)) => s == expected_aud,
@@ -143,7 +143,7 @@ fn validate_standard_claims(
         ));
     }
 
-    let now_ts = now.timestamp();
+    let now_ts = now.unix_timestamp();
     let exp = claims
         .get("exp")
         .and_then(Value::as_i64)
@@ -237,7 +237,7 @@ struct MatchedGrant {
 pub async fn exchange_oidc_token(
     deps: &ExchangeDeps<'_>,
     req: ExchangeRequest,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<ExchangeResponse, ExchangeError> {
     let org_id = req.org_id.trim();
     if org_id.is_empty() {
@@ -311,7 +311,7 @@ pub async fn exchange_oidc_token(
         req.read_scopes,
     )?;
 
-    let iat = now.timestamp();
+    let iat = now.unix_timestamp();
     let exp = iat + grant.ttl_secs.clamp(60, MAX_TOKEN_TTL_SECS);
     let claims = CacheTokenClaims {
         org_id: org_id.to_owned(),

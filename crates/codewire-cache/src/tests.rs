@@ -7,10 +7,10 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::Utc;
 use ed25519_dalek::{Signer, SigningKey};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use tower::ServiceExt as _;
 
 use crate::config::{DEFAULT_MAX_INFLIGHT_BODY_BYTES, DEFAULT_MAX_OBJECT_BYTES};
@@ -314,7 +314,7 @@ async fn exchange(app: &axum::Router, body: Value) -> anyhow::Result<(StatusCode
 #[tokio::test]
 async fn forgejo_main_and_pr_layered_webdav_and_scope_isolation() -> anyhow::Result<()> {
     let h = harness();
-    let exp = Utc::now().timestamp() + 300;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 300;
     let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
 
     // 1. Forgejo main push writes to main.
@@ -429,7 +429,7 @@ async fn forgejo_main_and_pr_layered_webdav_and_scope_isolation() -> anyhow::Res
 #[tokio::test]
 async fn github_oidc_and_sandbox_cloud_and_local_tokens_work() -> anyhow::Result<()> {
     let h = harness();
-    let exp = Utc::now().timestamp() + 300;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 300;
     let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
 
     // GitHub Actions main rule matches by immutable repository_id.
@@ -512,7 +512,7 @@ async fn github_oidc_and_sandbox_cloud_and_local_tokens_work() -> anyhow::Result
 #[tokio::test]
 async fn cloud_sandbox_opt_in_cache_scope_sharing_and_security_boundaries() -> anyhow::Result<()> {
     let h = harness();
-    let exp = Utc::now().timestamp() + 300;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 300;
     let aud_a = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
     let aud_b = format!("{CACHE_ORIGIN}/orgs/{ORG_B}");
 
@@ -776,7 +776,7 @@ async fn cloud_sandbox_opt_in_cache_scope_sharing_and_security_boundaries() -> a
 async fn security_boundaries_cross_org_alg_none_cas_mismatch_and_policy_revocation()
 -> anyhow::Result<()> {
     let h = harness();
-    let exp = Utc::now().timestamp() + 300;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 300;
     let aud_a = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
 
     // 1. Cross-org aud replay is refused with 403.
@@ -894,7 +894,7 @@ async fn security_boundaries_cross_org_alg_none_cas_mismatch_and_policy_revocati
 #[tokio::test]
 async fn webdav_propfind_returns_207_collection_for_sccache() -> anyhow::Result<()> {
     let h = harness();
-    let exp = Utc::now().timestamp() + 300;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 300;
     let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
     let jwt = sign_eddsa_jwt(
         "ci-1",
@@ -972,7 +972,7 @@ fn default_body_limits_fit_within_512mib_pod() {
 #[tokio::test]
 async fn put_enforces_max_object_bytes_and_global_inflight_budget() -> anyhow::Result<()> {
     let h = harness_with_limits(64, 96);
-    let exp = Utc::now().timestamp() + 300;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 300;
     let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
     let jwt = sign_eddsa_jwt(
         "ci-1",
@@ -1153,7 +1153,7 @@ async fn metrics_endpoint_tracks_oidc_webdav_cas_and_bytes() -> anyhow::Result<(
             "iss": FORGEJO_ISSUER,
             "sub": "repo:codewire/codewire:ref:refs/heads/main",
             "aud": format!("{CACHE_ORIGIN}/orgs/{ORG_A}"),
-            "exp": Utc::now().timestamp() + 300,
+            "exp": OffsetDateTime::now_utc().unix_timestamp() + 300,
             "repository": "codewire/codewire",
             "ref": "refs/heads/main",
             "ref_type": "branch",
@@ -1228,7 +1228,7 @@ async fn metrics_endpoint_tracks_oidc_webdav_cas_and_bytes() -> anyhow::Result<(
 async fn cache_index_immutable_blobs_overwrite_gc_expiry_and_org_accounting() -> anyhow::Result<()>
 {
     let h = harness();
-    let exp = Utc::now().timestamp() + 300;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 300;
     let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
     let jwt = sign_eddsa_jwt(
         "ci-1",
@@ -1259,7 +1259,12 @@ async fn cache_index_immutable_blobs_overwrite_gc_expiry_and_org_accounting() ->
     let keys_after_put1 = h.storage.keys();
     assert_eq!(keys_after_put1.len(), 1);
     assert!(keys_after_put1[0].starts_with(&format!("orgs/{ORG_A}/blobs/")));
-    assert_eq!(h.index.org_usage_bytes(ORG_A, Utc::now()).await?, 11);
+    assert_eq!(
+        h.index
+            .org_usage_bytes(ORG_A, OffsetDateTime::now_utc())
+            .await?,
+        11
+    );
     assert!(h.index.pending_deletions().is_empty());
 
     // Overwriting the same key writes a NEW immutable blob and enqueues the old
@@ -1274,7 +1279,12 @@ async fn cache_index_immutable_blobs_overwrite_gc_expiry_and_org_accounting() ->
         StatusCode::CREATED
     );
     assert_eq!(h.storage.keys().len(), 2);
-    assert_eq!(h.index.org_usage_bytes(ORG_A, Utc::now()).await?, 18);
+    assert_eq!(
+        h.index
+            .org_usage_bytes(ORG_A, OffsetDateTime::now_utc())
+            .await?,
+        18
+    );
     let pending = h.index.pending_deletions();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].blob_key, keys_after_put1[0]);
@@ -1286,7 +1296,7 @@ async fn cache_index_immutable_blobs_overwrite_gc_expiry_and_org_accounting() ->
         h.index.as_ref(),
         h.storage.as_ref(),
         h.metrics.as_ref(),
-        Utc::now(),
+        OffsetDateTime::now_utc(),
         DEFAULT_DELETION_BATCH_SIZE,
     )
     .await?;
@@ -1316,7 +1326,7 @@ async fn cache_index_immutable_blobs_overwrite_gc_expiry_and_org_accounting() ->
     h.storage
         .put(&expired_blob, bytes::Bytes::from_static(b"stale"))
         .await?;
-    let past = Utc::now() - chrono::Duration::seconds(60);
+    let past = OffsetDateTime::now_utc() - time::Duration::seconds(60);
     h.index
         .put_object(PutObjectInput {
             org_id: ORG_A.to_owned(),
@@ -1335,7 +1345,7 @@ async fn cache_index_immutable_blobs_overwrite_gc_expiry_and_org_accounting() ->
         h.index.as_ref(),
         h.storage.as_ref(),
         h.metrics.as_ref(),
-        Utc::now(),
+        OffsetDateTime::now_utc(),
         DEFAULT_DELETION_BATCH_SIZE,
     )
     .await?;
@@ -1348,7 +1358,7 @@ async fn cache_index_immutable_blobs_overwrite_gc_expiry_and_org_accounting() ->
 #[tokio::test]
 async fn turbo_v8_status_events_and_artifacts_preserve_headers_and_scopes() -> anyhow::Result<()> {
     let h = harness();
-    let exp = Utc::now().timestamp() + 300;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 300;
     let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
 
     // Main RW token
@@ -1615,7 +1625,7 @@ async fn turbo_v8_status_events_and_artifacts_preserve_headers_and_scopes() -> a
 async fn turbo_v8_enforces_team_id_slug_org_isolation_and_strict_validation() -> anyhow::Result<()>
 {
     let h = harness();
-    let exp = Utc::now().timestamp() + 300;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 300;
     let jwt_a = sign_eddsa_jwt(
         "ci-1",
         &h.ci_key,
@@ -1779,7 +1789,7 @@ async fn turbo_v8_enforces_team_id_slug_org_isolation_and_strict_validation() ->
 async fn gha_v2_multipart_blockblob_roundtrip_prefix_restore_and_scope_isolation()
 -> anyhow::Result<()> {
     let h = harness();
-    let exp = Utc::now().timestamp() + 300;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 300;
     let aud = format!("{CACHE_ORIGIN}/orgs/{ORG_A}");
 
     let main_jwt = sign_eddsa_jwt(
@@ -2069,7 +2079,7 @@ async fn gha_v2_multipart_blockblob_roundtrip_prefix_restore_and_scope_isolation
 async fn gha_v2_enforces_ro_scope_org_isolation_signed_url_purpose_and_validation()
 -> anyhow::Result<()> {
     let h = harness();
-    let exp = Utc::now().timestamp() + 300;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 300;
 
     let jwt_a = sign_eddsa_jwt(
         "ci-1",
@@ -2263,7 +2273,7 @@ async fn gha_v2_enforces_ro_scope_org_isolation_signed_url_purpose_and_validatio
 async fn gha_v2_out_of_order_concurrent_blocks_assemble_in_blocklist_order_and_reject_duplicates()
 -> anyhow::Result<()> {
     let h = harness();
-    let exp = Utc::now().timestamp() + 300;
+    let exp = OffsetDateTime::now_utc().unix_timestamp() + 300;
     let jwt = sign_eddsa_jwt(
         "ci-1",
         &h.ci_key,

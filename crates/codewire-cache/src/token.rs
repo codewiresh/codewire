@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use anyhow::{Context, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+use time::OffsetDateTime;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -157,9 +157,9 @@ impl SigningKeyRing {
         Ok(format!("{signing_input}.{sig}"))
     }
 
-    pub fn verify(&self, token: &str, now: DateTime<Utc>) -> Result<CacheTokenClaims, TokenError> {
+    pub fn verify(&self, token: &str, now: OffsetDateTime) -> Result<CacheTokenClaims, TokenError> {
         let claims: CacheTokenClaims = self.verify_typed("cw-cache+jwt", token)?;
-        if claims.exp <= now.timestamp() {
+        if claims.exp <= now.unix_timestamp() {
             return Err(TokenError::Expired);
         }
         Ok(claims)
@@ -168,10 +168,10 @@ impl SigningKeyRing {
     pub fn verify_gha_url(
         &self,
         token: &str,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<GhaUrlClaims, TokenError> {
         let claims: GhaUrlClaims = self.verify_typed("cw-cache-gha-url+jwt", token)?;
-        if claims.exp <= now.timestamp() {
+        if claims.exp <= now.unix_timestamp() {
             return Err(TokenError::Expired);
         }
         Ok(claims)
