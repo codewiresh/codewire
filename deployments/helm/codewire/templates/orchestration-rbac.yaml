@@ -127,10 +127,11 @@ rules:
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["get", "list", "create", "patch", "delete"]
-  # Hosted disk snapshots: a raw and a kept VolumeSnapshot per snapshot.
+  # Hosted disk snapshots (raw and kept VolumeSnapshot per snapshot) and OCI
+  # image cache orphan sweep (list).
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshots"]
-    verbs: ["get", "create", "delete"]
+    verbs: ["get", "list", "create", "delete"]
   # The environment's access objects: the workspace daemon Service, the
   # direct-UDP LoadBalancer and the workspace NetworkPolicies.
   - apiGroups: [""]
