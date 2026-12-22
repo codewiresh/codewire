@@ -25,7 +25,7 @@
           {% let admin_section = "organizations" %}{% include "admin-nav.html" %}
           <div class="cw-context-main cw-context-main--wide cw-admin-stack">
             <a class="cw-back-link" href="/admin/organizations/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>{{ view.i18n.t("common.back") }}</span></a>
-        <header class="cw-admin-heading"><div><h1 class="cw-page-title">{{ organization.name }}</h1><p><code>{{ organization.slug }}</code> · created {{ organization.created }}</p></div></header>
+        <header class="cw-admin-heading"><div><h1 class="cw-page-title">{{ organization.name }}</h1><p><code>{{ organization.slug }}</code> · created {{ organization.created }} · <span data-admin-org-plan>Plan: <strong>{{ organization.active_plan_label() }}</strong>{% if organization.show_billing_status_badge() %} <span class="cw-status cw-status--quiet" data-tone="{{ organization.billing_status_tone() }}">{{ organization.billing_status_label() }}</span>{% endif %}</span></p></div></header>
         {% if !message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ message }}</p>{% endif %}
         {% if !error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ error }}</p>{% endif %}
 

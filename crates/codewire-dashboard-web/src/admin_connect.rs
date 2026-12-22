@@ -423,6 +423,68 @@ pub(crate) struct AdminOrganizationView {
     pub(crate) api_keys: Vec<AdminApiKeyRow>,
 }
 
+impl AdminOrganizationView {
+    pub(crate) fn active_plan_label(&self) -> String {
+        let effective = self.effective_plan.trim().to_ascii_lowercase();
+        let candidate = if effective.is_empty() || effective == "none" {
+            self.billing_plan.trim().to_ascii_lowercase()
+        } else {
+            effective
+        };
+        match candidate.as_str() {
+            "payg" => "Pay as you go".to_owned(),
+            "pro" => "Pro ($40/month)".to_owned(),
+            "max" => "Max ($100/month)".to_owned(),
+            "ultra" => "Ultra ($500/month)".to_owned(),
+            "unlimited" => "Unlimited".to_owned(),
+            "" | "none" => {
+                if self.rate_card.trim().eq_ignore_ascii_case("unlimited") {
+                    "Unlimited".to_owned()
+                } else {
+                    "No active plan".to_owned()
+                }
+            }
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => "No active plan".to_owned(),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn billing_status_label(&self) -> &'static str {
+        match self.billing_status.trim().to_ascii_lowercase().as_str() {
+            "active" => "Active",
+            "trialing" => "Trialing",
+            "past_due" => "Past due",
+            "canceled" | "cancelled" => "Canceled",
+            "unpaid" => "Unpaid",
+            "incomplete" | "incomplete_expired" => "Incomplete",
+            "paused" => "Paused",
+            "" | "none" => "None",
+            _ => "Other",
+        }
+    }
+
+    pub(crate) fn billing_status_tone(&self) -> &'static str {
+        match self.billing_status.trim().to_ascii_lowercase().as_str() {
+            "active" | "trialing" => "success",
+            "past_due" | "incomplete" | "paused" => "warning",
+            "canceled" | "cancelled" | "unpaid" | "incomplete_expired" => "danger",
+            _ => "",
+        }
+    }
+
+    pub(crate) fn show_billing_status_badge(&self) -> bool {
+        !matches!(
+            self.billing_status.trim().to_ascii_lowercase().as_str(),
+            "" | "none"
+        )
+    }
+}
+
 /// The three limits an operator submits; each -1 (unlimited) or positive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QuotaMutation {
@@ -1390,10 +1452,22 @@ pub(crate) fn quota_source_label(
         return "Custom organization override".to_owned();
     }
     match effective_plan.trim().to_ascii_lowercase().as_str() {
-        "payg" => "Derived from Pay as you go plan".to_owned(),
-        "pro" => "Derived from Pro plan".to_owned(),
-        "max" => "Derived from Max plan".to_owned(),
-        "ultra" => "Derived from Ultra plan".to_owned(),
+        "payg" => {
+            "Derived from the Pay as you go plan (per-sandbox shape limits and Pay as you go plan rate limits still apply)"
+                .to_owned()
+        }
+        "pro" => {
+            "Derived from the Pro plan (per-sandbox shape limits and Pro plan rate limits still apply)"
+                .to_owned()
+        }
+        "max" => {
+            "Derived from the Max plan (unlimited concurrent sandboxes; per-sandbox shape limits and Max plan rate limits still apply)"
+                .to_owned()
+        }
+        "ultra" => {
+            "Derived from the Ultra plan (unlimited concurrent sandboxes; per-sandbox shape limits and Ultra plan rate limits still apply)"
+                .to_owned()
+        }
         _ => "Fallback defaults (no active plan)".to_owned(),
     }
 }
@@ -1748,23 +1822,54 @@ mod tests {
         );
         assert_eq!(
             quota_source_label("regular", false, "payg"),
-            "Derived from Pay as you go plan"
+            "Derived from the Pay as you go plan (per-sandbox shape limits and Pay as you go plan rate limits still apply)"
         );
         assert_eq!(
             quota_source_label("regular", false, "pro"),
-            "Derived from Pro plan"
+            "Derived from the Pro plan (per-sandbox shape limits and Pro plan rate limits still apply)"
         );
         assert_eq!(
             quota_source_label("regular", false, "max"),
-            "Derived from Max plan"
+            "Derived from the Max plan (unlimited concurrent sandboxes; per-sandbox shape limits and Max plan rate limits still apply)"
         );
         assert_eq!(
             quota_source_label("regular", false, "ultra"),
-            "Derived from Ultra plan"
+            "Derived from the Ultra plan (unlimited concurrent sandboxes; per-sandbox shape limits and Ultra plan rate limits still apply)"
         );
         assert_eq!(
             quota_source_label("regular", false, ""),
             "Fallback defaults (no active plan)"
         );
+    }
+
+    #[test]
+    fn admin_organization_view_formats_active_plan_and_status() {
+        let mut org = AdminOrganizationView {
+            effective_plan: "max".into(),
+            billing_status: "active".into(),
+            ..Default::default()
+        };
+        assert_eq!(org.active_plan_label(), "Max ($100/month)");
+        assert_eq!(org.billing_status_label(), "Active");
+        assert_eq!(org.billing_status_tone(), "success");
+        assert!(org.show_billing_status_badge());
+
+        org.effective_plan = "pro".into();
+        assert_eq!(org.active_plan_label(), "Pro ($40/month)");
+
+        org.effective_plan = "ultra".into();
+        assert_eq!(org.active_plan_label(), "Ultra ($500/month)");
+
+        org.effective_plan = "payg".into();
+        assert_eq!(org.active_plan_label(), "Pay as you go");
+
+        org.effective_plan = "None".into();
+        org.billing_plan = "none".into();
+        org.billing_status = "none".into();
+        assert_eq!(org.active_plan_label(), "No active plan");
+        assert!(!org.show_billing_status_badge());
+
+        org.rate_card = "Unlimited".into();
+        assert_eq!(org.active_plan_label(), "Unlimited");
     }
 }

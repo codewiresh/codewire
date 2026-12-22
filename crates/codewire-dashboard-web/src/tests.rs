@@ -1461,6 +1461,75 @@ fn admin_organization_template_shows_billing_quota_usage_and_escapes_upstream_da
     }
 }
 
+#[test]
+fn admin_organization_shows_active_billing_plan_and_plan_derived_quota_note() {
+    let view = admin_view();
+    let limit = |value: i32, display: &str| QuotaLimitView {
+        value,
+        display: display.into(),
+    };
+    let max_org = AdminOrganizationView {
+        effective_plan: "max".into(),
+        billing_plan: "max".into(),
+        billing_status: "active".into(),
+        rate_card: "Regular".into(),
+        has_explicit_quota: false,
+        quota_source: crate::admin_connect::quota_source_label("regular", false, "max"),
+        effective_quota: QuotaView {
+            sandboxes: limit(-1, "Unlimited"),
+            cpu_millicores: limit(-1, "Unlimited"),
+            memory_mb: limit(-1, "Unlimited"),
+        },
+        ..unsafe_organization(false)
+    };
+    let max_html = AdminOrganizationTemplate {
+        view: &view,
+        organization: &max_org,
+        csrf_token: "csrf-safe",
+        credit_key: "credit-key-1",
+        credit_confirmation: None,
+        message: "",
+        error: "",
+    }
+    .render()
+    .unwrap();
+    assert!(max_html.contains("data-admin-org-plan"));
+    assert!(max_html.contains("Plan: <strong>Max ($100/month)</strong>"));
+    assert!(
+        max_html.contains(
+            r#"<span class="cw-status cw-status--quiet" data-tone="success">Active</span>"#
+        )
+    );
+    assert!(max_html.contains(
+        "Effective cap: Derived from the Max plan (unlimited concurrent sandboxes; per-sandbox shape limits and Max plan rate limits still apply)."
+    ));
+
+    let payg_org = AdminOrganizationView {
+        effective_plan: "payg".into(),
+        billing_plan: "payg".into(),
+        billing_status: "active".into(),
+        rate_card: "Regular".into(),
+        has_explicit_quota: false,
+        quota_source: crate::admin_connect::quota_source_label("regular", false, "payg"),
+        ..unsafe_organization(false)
+    };
+    let payg_html = AdminOrganizationTemplate {
+        view: &view,
+        organization: &payg_org,
+        csrf_token: "csrf-safe",
+        credit_key: "credit-key-1",
+        credit_confirmation: None,
+        message: "",
+        error: "",
+    }
+    .render()
+    .unwrap();
+    assert!(payg_html.contains("Plan: <strong>Pay as you go</strong>"));
+    assert!(payg_html.contains(
+        "Effective cap: Derived from the Pay as you go plan (per-sandbox shape limits and Pay as you go plan rate limits still apply)."
+    ));
+}
+
 /// The organization's switches are one list of checkboxes saved together
 /// (#5602, #6817): each box starts at its setting and carries the value the
 /// page showed, standard runtime has no per-organization checkbox, and a
