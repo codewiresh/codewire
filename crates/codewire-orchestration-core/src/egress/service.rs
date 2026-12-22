@@ -52,7 +52,7 @@ pub const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How long `Admit` waits for a freshly bound Pod's first `BindWorkspace` to
 /// store its interception decision (#6790) before failing closed with 503.
-const FIRST_BIND_DECISION_WAIT: Duration = Duration::from_secs(2);
+const FIRST_BIND_DECISION_WAIT: Duration = Duration::from_secs(5);
 /// Fallback re-check interval while waiting for a first-bind interception
 /// decision, in case a PostgreSQL notification was missed during reconnect.
 const FIRST_BIND_DECISION_REQUERY: Duration = Duration::from_millis(250);
@@ -1598,6 +1598,10 @@ impl EgressService for EgressConnectService {
                             .await
                     {
                         forwarded?
+                    } else if self.state.wait_for_signing_epoch(&guest, &binding).await {
+                        self.state
+                            .sign_leaves(&guest, &binding, request.leaf_public_key.to_vec())
+                            .await?
                     } else {
                         return Err(err);
                     }

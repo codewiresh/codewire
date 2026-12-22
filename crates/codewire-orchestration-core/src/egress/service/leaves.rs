@@ -27,7 +27,43 @@ use crate::workspace_binding::store::LiveBinding;
 /// ahead of it and the signing itself.
 const SIGN_WAIT: Duration = Duration::from_secs(15);
 
+/// How long a leader replica waits for `credential_relay_loop` to register a
+/// newly-bound Pod's epoch before returning `UNAVAILABLE`.
+const INITIAL_EPOCH_WAIT: Duration = Duration::from_secs(3);
+
 impl EgressServiceState {
+    /// Wait briefly on the leader for a newly-bound Pod's signing epoch to
+    /// register before failing closed with `UNAVAILABLE`. Returns `true` when
+    /// an epoch appeared before the deadline or drain.
+    pub(super) async fn wait_for_signing_epoch(
+        &self,
+        guest: &GuestPod,
+        binding: &LiveBinding,
+    ) -> bool {
+        let Some(front_doors) = &self.front_doors else {
+            return false;
+        };
+        let Ok(environment_id) = Uuid::parse_str(&binding.environment_id) else {
+            return false;
+        };
+        let Ok(generation) = u64::try_from(binding.operation_generation) else {
+            return false;
+        };
+        let key = BindingKey {
+            environment_id,
+            pod_uid: guest.uid.clone(),
+            generation,
+        };
+        if self.draining.is_cancelled() || front_doors.refusal(&key).is_some() {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + INITIAL_EPOCH_WAIT;
+        tokio::select! {
+            () = self.draining.cancelled() => false,
+            found = front_doors.wait_for_epoch_or_refusal(&key, deadline) => found,
+        }
+    }
+
     /// The leaves for `leaf_public_key`, signed through the binding's
     /// current epoch.
     pub(super) async fn sign_leaves(

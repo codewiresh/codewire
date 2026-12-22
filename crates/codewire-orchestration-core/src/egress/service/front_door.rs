@@ -81,27 +81,46 @@ impl EgressServiceState {
         let first = match session::join(front_doors, &key).await {
             Ok(first) => first,
             Err(status) => {
-                if status.code() == Code::Unavailable
-                    && front_doors.refusal(&key).is_none()
-                    && let Some(forwarder) = &self.leader_forwarder
-                    && let Some((leader_ip, leader_port)) =
-                        forwarder.resolve_remote_leader_for(ctx).await
-                {
-                    // Release our local session slot before forwarding to the leader.
-                    drop(place);
-                    return forwarder
-                        .forward_front_door_session(
-                            ctx,
-                            leader_ip,
-                            leader_port,
-                            *open,
-                            requests,
-                            self.draining.clone(),
-                            caller.expires_at,
-                        )
-                        .await;
+                if status.code() == Code::Unavailable && front_doors.refusal(&key).is_none() {
+                    if let Some(forwarder) = &self.leader_forwarder
+                        && let Some((leader_ip, leader_port)) =
+                            forwarder.resolve_remote_leader_for(ctx).await
+                    {
+                        // Release our local session slot before forwarding to the leader.
+                        drop(place);
+                        return forwarder
+                            .forward_front_door_session(
+                                ctx,
+                                leader_ip,
+                                leader_port,
+                                *open,
+                                requests,
+                                self.draining.clone(),
+                                caller.expires_at,
+                            )
+                            .await;
+                    }
+                    // On the leader (or single-replica), wait briefly for the
+                    // relay loop to register this binding's initial epoch
+                    // before answering UNAVAILABLE.
+                    let deadline = tokio::time::Instant::now() + INITIAL_EPOCH_WAIT;
+                    let found = tokio::select! {
+                        () = stop.cancelled() => false,
+                        found = front_doors.wait_for_epoch_or_refusal(&key, deadline) => found,
+                    };
+                    if found {
+                        match session::join(front_doors, &key).await {
+                            Ok(first) => first,
+                            Err(retry_status) => {
+                                return no_session(front_doors, &key, &retry_status);
+                            }
+                        }
+                    } else {
+                        return no_session(front_doors, &key, &status);
+                    }
+                } else {
+                    return no_session(front_doors, &key, &status);
                 }
-                return no_session(front_doors, &key, &status);
             }
         };
         let open = session::open_frame(&key, &first.1.capabilities).ok_or_else(no_epoch)?;
@@ -184,6 +203,10 @@ fn no_session(
 /// How long a newer session waits for the older one it replaces to let go
 /// of the epoch before joining it anyway.
 const REPLACE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a leader replica waits for `credential_relay_loop` to register a
+/// newly-bound Pod's epoch before answering `UNAVAILABLE`.
+const INITIAL_EPOCH_WAIT: Duration = Duration::from_secs(3);
 
 fn not_open() -> ConnectError {
     ConnectError::failed_precondition("a front-door session starts with its open frame")

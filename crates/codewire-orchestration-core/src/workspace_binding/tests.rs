@@ -1575,7 +1575,8 @@ async fn an_intercepted_first_bind_needs_every_name_from_the_pods_own_front_door
         Some(vec!["api.github.com".to_owned(), "github.com".to_owned()]),
         "exactly the missing hosts are kept for the waiting create"
     );
-    // Before any admission reported, the bind waits for one.
+    // Before any admission reported, the bind waits briefly and fails closed
+    // with Unavailable if no report arrives in time.
     let unreported = FakeStore::bound(WorkspaceCredentialScope::Pod);
     *unreported.front_door_hosts.lock().unwrap() = None;
     assert_eq!(
@@ -1584,6 +1585,16 @@ async fn an_intercepted_first_bind_needs_every_name_from_the_pods_own_front_door
     );
     assert!(unreported.interception.lock().unwrap().is_empty());
     assert_eq!(*unreported.unserved.lock().unwrap(), None);
+    // When Admit records front-door hosts shortly after BindWorkspace starts,
+    // the bind waits for the report and succeeds without returning 503.
+    let delayed = FakeStore::bound(WorkspaceCredentialScope::Pod);
+    *delayed.front_door_hosts.lock().unwrap() = None;
+    let delayed_writer = delayed.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        *delayed_writer.front_door_hosts.lock().unwrap() = Some(every_front_door_name());
+    });
+    assert_eq!(bind(broker_pod(), delayed).await, Ok(true));
     // A non-broker Pod is not intercepted, so no front-door report is required.
     let direct = FakeStore::bound(WorkspaceCredentialScope::Pod);
     *direct.front_door_hosts.lock().unwrap() = None;

@@ -8,33 +8,75 @@
 //! ICMP, IPv6, and malformed or fragmented packets are still dropped with no
 //! record: recording them is outside what the refusal log promises.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use codewire_netstack::parse_canonical_ipv4_udp_datagram;
-use tokio::task::{Id, JoinSet};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 use crate::broker_control::RefusalTransport;
 
 use super::EgressBroker;
 use super::drops::WorkerDropTotals;
 
-/// Reports in flight at once, so a datagram flood spawns no more tasks than
-/// this. A report shares the broker's admission session with every TCP
-/// admission, but is best effort: the IPC client drops it unsent unless the
-/// session is idle, so it never waits for the session or delays one.
+/// Distinct destinations queued or in flight at once, so a datagram flood
+/// bounds memory and work. Reports are drained serially by one task so
+/// concurrent UDP datagrams never contend with each other on the broker's
+/// single admission IPC session; `BrokerIpcClient::refuse_udp` remains
+/// best-effort (`try_checkout`) so a report still never delays a TCP
+/// admission.
 pub(super) const MAX_UDP_REFUSALS_IN_FLIGHT: usize = 32;
 
-/// The reports in flight, one per destination: a datagram to a destination
-/// whose report is still in flight, or past the bound, is dropped
-/// unreported, as a retransmitted SYN is while its dial runs. The broker
-/// folds what does arrive into one row per destination and port, within
-/// its record limits.
+#[derive(Default)]
+struct PendingUdpRefusals {
+    active: Option<SocketAddr>,
+    queued: VecDeque<SocketAddr>,
+}
+
+impl PendingUdpRefusals {
+    fn enqueue(&mut self, destination: SocketAddr) -> bool {
+        let total = self.queued.len() + usize::from(self.active.is_some());
+        if total >= MAX_UDP_REFUSALS_IN_FLIGHT
+            || self.active == Some(destination)
+            || self.queued.contains(&destination)
+        {
+            return false;
+        }
+        self.queued.push_back(destination);
+        true
+    }
+
+    fn take_next(&mut self) -> Option<SocketAddr> {
+        let next = self.queued.pop_front();
+        self.active = next;
+        next
+    }
+
+    fn finish_active(&mut self) {
+        self.active = None;
+    }
+}
+
+/// The reports queued and in flight, one per destination, drained serially by
+/// a single task: a datagram to a destination already queued or in flight, or
+/// past the bound, is dropped unreported, as a retransmitted SYN is while its
+/// dial runs. The broker folds what does arrive into one row per destination
+/// and port, within its record limits.
 #[derive(Default)]
 pub(super) struct UdpRefusals {
-    reports: JoinSet<()>,
-    destinations: HashMap<Id, SocketAddr>,
+    pending: Arc<Mutex<PendingUdpRefusals>>,
+    wake: Arc<Notify>,
+    reporter: Option<JoinHandle<()>>,
+}
+
+impl Drop for UdpRefusals {
+    fn drop(&mut self) {
+        if let Some(handle) = self.reporter.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl UdpRefusals {
@@ -50,13 +92,6 @@ impl UdpRefusals {
         broker: &Arc<B>,
         drops: &WorkerDropTotals,
     ) -> bool {
-        while let Some(reported) = self.reports.try_join_next_with_id() {
-            let id = match reported {
-                Ok((id, ())) => id,
-                Err(error) => error.id(),
-            };
-            self.destinations.remove(&id);
-        }
         let Ok(datagram) = parse_canonical_ipv4_udp_datagram(packet) else {
             return false;
         };
@@ -65,21 +100,48 @@ impl UdpRefusals {
             return false;
         }
         let destination = datagram.destination;
-        if self.destinations.len() >= MAX_UDP_REFUSALS_IN_FLIGHT
-            || self
-                .destinations
-                .values()
-                .any(|known| *known == destination)
-        {
+        let enqueued = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .enqueue(destination);
+        if !enqueued {
             return true;
         }
-        let broker = Arc::clone(broker);
-        let report = self.reports.spawn(async move {
-            // A report that fails costs only its row: the datagram is
-            // dropped either way.
-            let _ = broker.refuse_udp(destination).await;
-        });
-        self.destinations.insert(report.id(), destination);
+        self.ensure_reporter(broker);
+        self.wake.notify_one();
         true
+    }
+
+    fn ensure_reporter<B: EgressBroker>(&mut self, broker: &Arc<B>) {
+        if self
+            .reporter
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+        {
+            return;
+        }
+        let pending = Arc::clone(&self.pending);
+        let wake = Arc::clone(&self.wake);
+        let broker = Arc::clone(broker);
+        self.reporter = Some(tokio::spawn(async move {
+            loop {
+                let next = {
+                    let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.take_next()
+                };
+                if let Some(destination) = next {
+                    // A report that fails costs only its row: the datagram is
+                    // dropped either way.
+                    let _ = broker.refuse_udp(destination).await;
+                    pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .finish_active();
+                } else {
+                    wake.notified().await;
+                }
+            }
+        }));
     }
 }

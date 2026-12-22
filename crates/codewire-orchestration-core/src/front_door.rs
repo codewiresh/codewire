@@ -239,6 +239,30 @@ impl FrontDoorEpochs {
         }
     }
 
+    /// Waits until `deadline` for `key` to have either a current epoch or a
+    /// recorded named refusal. Returns `true` when an epoch is registered,
+    /// `false` on refusal or timeout.
+    pub async fn wait_for_epoch_or_refusal(
+        &self,
+        key: &BindingKey,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        loop {
+            let registered = self.registered.notified();
+            tokio::pin!(registered);
+            registered.as_mut().enable();
+            if self.current(key).is_some() {
+                return true;
+            }
+            if self.refusal(key).is_some() {
+                return false;
+            }
+            if tokio::time::timeout_at(deadline, registered).await.is_err() {
+                return false;
+            }
+        }
+    }
+
     /// Keep the broker's named refusal of `key`'s epoch (#6406), dropping
     /// any other binding's that has lapsed.
     pub fn refuse(&self, key: BindingKey, refusal: codewire_access::Refusal) {
@@ -246,6 +270,8 @@ impl FrontDoorEpochs {
         let mut refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
         refused.retain(|_, (_, at)| now.duration_since(*at) < FRONT_DOOR_REFUSAL_LIFETIME);
         refused.insert(key, (refusal, now));
+        drop(refused);
+        self.registered.notify_waiters();
     }
 
     /// `key`'s named refusal, while it is fresh and no epoch has registered

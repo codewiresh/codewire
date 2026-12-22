@@ -191,3 +191,56 @@ async fn a_named_refusal_holds_until_it_lapses_or_an_epoch_registers() {
     let _registration = epochs.register(key(), joins);
     assert_eq!(epochs.refusal(&key()), None);
 }
+
+#[tokio::test]
+async fn wait_for_epoch_or_refusal_wakes_on_registration_and_on_refusal() {
+    use codewire_access::Refusal;
+    use std::time::Duration;
+
+    let epochs = Arc::new(FrontDoorEpochs::default());
+    let waiter = tokio::spawn({
+        let epochs = Arc::clone(&epochs);
+        async move {
+            epochs
+                .wait_for_epoch_or_refusal(
+                    &key(),
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                )
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    let (joins, _requests) = mpsc::channel(1);
+    let _reg = epochs.register(key(), joins);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+
+    let other = BindingKey {
+        generation: 9,
+        ..key()
+    };
+    let refusal_waiter = tokio::spawn({
+        let epochs = Arc::clone(&epochs);
+        let other = other.clone();
+        async move {
+            epochs
+                .wait_for_epoch_or_refusal(
+                    &other,
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                )
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    epochs.refuse(other, Refusal::CredentialOwnerDeparted);
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(1), refusal_waiter)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+}

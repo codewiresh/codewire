@@ -1168,3 +1168,19 @@ async fn a_cancel_for_an_upstream_that_has_gone_answers_its_other_requests() {
     let refused = bounded(live.next()).await.unwrap();
     assert!(refused.get("bridge").is_some(), "{refused}");
 }
+
+#[tokio::test]
+async fn front_door_session_waits_for_late_registering_epoch_on_leader() {
+    let front_doors = Arc::new(FrontDoorEpochs::default());
+    let delayed_epochs = Arc::clone(&front_doors);
+    let registrar = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let (reg, asked) = epoch(&delayed_epochs, key());
+        let (joined, _upstream) = upstream();
+        serving(asked, joined);
+        reg
+    });
+    let mut live = Live::start(app_for(&front_doors)).await;
+    live.attached().await;
+    let _reg = registrar.await.unwrap();
+}

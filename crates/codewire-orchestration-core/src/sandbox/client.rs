@@ -3621,6 +3621,7 @@ impl SandboxClient {
                 sandbox_names.insert(pod.name.clone());
             }
         }
+        let had_pods = !pods.is_empty();
         for pod in pods {
             match self
                 .pods()
@@ -3642,8 +3643,14 @@ impl SandboxClient {
         let pvcs = self
             .environment_persistent_volume_claims(env_id, &sandbox_names, recorded_pvc_uid)
             .await?;
-        let _pvc_delete_permit = if pvcs.is_empty() {
-            None
+        // Defer PVC deletion until deleted workspace Pods disappear so CSI
+        // DeleteVolume does not race with kubelet unmount/detach and emit
+        // VolumeFailedDelete (still attached to node). When no Pods were
+        // present, delete orphan PVCs immediately.
+        let (mut pending_pvc_deletes, mut _pvc_delete_permit) = if had_pods {
+            (pvcs, None)
+        } else if pvcs.is_empty() {
+            (Vec::new(), None)
         } else {
             let permit = rate_pace::acquire_pvc_delete_permit(deadline)
                 .await
@@ -3667,7 +3674,7 @@ impl SandboxClient {
                     }
                 }
             }
-            Some(permit)
+            (Vec::new(), Some(permit))
         };
 
         let shadow_hint = per_environment_template.map(super::shadow_warm_pool_name);
@@ -3707,6 +3714,39 @@ impl SandboxClient {
                     final_tick,
                 )
                 .await?;
+            if !pending_pvc_deletes.is_empty() {
+                let pods_still_present = residue
+                    .resources
+                    .iter()
+                    .any(|resource| resource.starts_with("Pod/"));
+                if !pods_still_present || final_tick {
+                    if _pvc_delete_permit.is_none() {
+                        let permit = rate_pace::acquire_pvc_delete_permit(deadline)
+                            .await
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "timeout waiting for PVC delete concurrency slot for environment {env_id}"
+                                )
+                            })?;
+                        _pvc_delete_permit = Some(permit);
+                    }
+                    for pvc in pending_pvc_deletes.drain(..) {
+                        match self
+                            .persistent_volume_claims()
+                            .delete(&pvc, &DeleteParams::default())
+                            .await
+                        {
+                            Ok(_) => {}
+                            Err(kube::Error::Api(error)) if error.code == 404 => {}
+                            Err(error) => {
+                                return Err(anyhow::anyhow!(
+                                    "delete PersistentVolumeClaim {pvc}: {error}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             if residue.is_empty() {
                 return Ok(());
             }

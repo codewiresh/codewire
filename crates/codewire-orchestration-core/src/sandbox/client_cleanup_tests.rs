@@ -1196,3 +1196,180 @@ async fn delete_environment_resources_waits_for_unlabeled_direct_warm_pvc_after_
         "residue loop must keep polling the unlabeled <slot>-workspace PVC until it returns 404, even after the Pod vanishes"
     );
 }
+
+#[tokio::test]
+async fn delete_environment_resources_defers_pvc_delete_until_pod_is_absent() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const ENV_ID: &str = "env-defer-pvc";
+    const SLOT_NAME: &str = "cw-dpool-1000m-1024mi-120gi-defer";
+    const PVC_NAME: &str = "cw-dpool-1000m-1024mi-120gi-defer-workspace";
+
+    let pod_get_count = Arc::new(AtomicUsize::new(0));
+    let pod_gone = Arc::new(AtomicBool::new(false));
+    let pvc_deleted_while_pod_present = Arc::new(AtomicBool::new(false));
+    let pvc_deleted = Arc::new(AtomicBool::new(false));
+
+    let pod_get_count_srv = Arc::clone(&pod_get_count);
+    let pod_gone_srv = Arc::clone(&pod_gone);
+    let pvc_deleted_while_pod_present_srv = Arc::clone(&pvc_deleted_while_pod_present);
+    let pvc_deleted_srv = Arc::clone(&pvc_deleted);
+
+    let service = Router::new().fallback(move |req: Request<Body>| {
+        let pod_get_count = Arc::clone(&pod_get_count_srv);
+        let pod_gone = Arc::clone(&pod_gone_srv);
+        let pvc_deleted_while_pod_present = Arc::clone(&pvc_deleted_while_pod_present_srv);
+        let pvc_deleted = Arc::clone(&pvc_deleted_srv);
+        async move {
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            let is_list = method == Method::GET && req.uri().query().is_some();
+            let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            let (status, body) = match method {
+                Method::DELETE => {
+                    let resource = segments
+                        .get(segments.len().saturating_sub(2))
+                        .copied()
+                        .unwrap_or("");
+                    let name = segments.last().copied().unwrap_or("");
+                    if resource == "persistentvolumeclaims" && name == PVC_NAME {
+                        if !pod_gone.load(Ordering::SeqCst) {
+                            pvc_deleted_while_pod_present.store(true, Ordering::SeqCst);
+                        }
+                        pvc_deleted.store(true, Ordering::SeqCst);
+                    }
+                    (
+                        StatusCode::OK,
+                        json!({ "apiVersion": "v1", "kind": "Status", "status": "Success" }),
+                    )
+                }
+                Method::GET if is_list => {
+                    let plural = segments.last().copied().unwrap_or("");
+                    match plural {
+                        "pods" => {
+                            if !pod_gone.load(Ordering::SeqCst) {
+                                (
+                                    StatusCode::OK,
+                                    json!({
+                                        "apiVersion": "v1",
+                                        "kind": "PodList",
+                                        "items": [{
+                                            "metadata": {
+                                                "name": SLOT_NAME,
+                                                "uid": "pod-uid-defer",
+                                                "labels": { LABEL_ENV_ID: ENV_ID }
+                                            }
+                                        }]
+                                    }),
+                                )
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    json!({ "apiVersion": "v1", "kind": "PodList", "items": [] }),
+                                )
+                            }
+                        }
+                        "persistentvolumeclaims" => {
+                            if !pvc_deleted.load(Ordering::SeqCst) {
+                                (
+                                    StatusCode::OK,
+                                    json!({
+                                        "apiVersion": "v1",
+                                        "kind": "PersistentVolumeClaimList",
+                                        "items": [{
+                                            "metadata": {
+                                                "name": PVC_NAME,
+                                                "uid": "pvc-uid-defer"
+                                            }
+                                        }]
+                                    }),
+                                )
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    json!({
+                                        "apiVersion": "v1",
+                                        "kind": "PersistentVolumeClaimList",
+                                        "items": []
+                                    }),
+                                )
+                            }
+                        }
+                        _ => (StatusCode::OK, json!({ "items": [] })),
+                    }
+                }
+                Method::GET => {
+                    let resource = segments
+                        .get(segments.len().saturating_sub(2))
+                        .copied()
+                        .unwrap_or("");
+                    let name = segments.last().copied().unwrap_or("");
+                    if resource == "pods" && name == SLOT_NAME {
+                        let count = pod_get_count.fetch_add(1, Ordering::SeqCst) + 1;
+                        if count < 2 {
+                            (
+                                StatusCode::OK,
+                                json!({
+                                    "apiVersion": "v1",
+                                    "kind": "Pod",
+                                    "metadata": { "name": SLOT_NAME, "uid": "pod-uid-defer" }
+                                }),
+                            )
+                        } else {
+                            pod_gone.store(true, Ordering::SeqCst);
+                            (
+                                StatusCode::NOT_FOUND,
+                                json!({ "kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404 }),
+                            )
+                        }
+                    } else if resource == "persistentvolumeclaims"
+                        && name == PVC_NAME
+                        && !pvc_deleted.load(Ordering::SeqCst)
+                    {
+                        (
+                            StatusCode::OK,
+                            json!({
+                                "apiVersion": "v1",
+                                "kind": "PersistentVolumeClaim",
+                                "metadata": { "name": PVC_NAME, "uid": "pvc-uid-defer" }
+                            }),
+                        )
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            json!({ "kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404 }),
+                        )
+                    }
+                }
+                _ => (StatusCode::OK, json!({})),
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+
+    let client = SandboxClient::new(Client::new(service, "default"), "dev-sandboxes");
+    client
+        .delete_environment_resources_with_recorded_storage(
+            ENV_ID,
+            "",
+            None,
+            false,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        pvc_deleted.load(Ordering::SeqCst),
+        "PVC must be deleted once the Pod disappears"
+    );
+    assert!(
+        !pvc_deleted_while_pod_present.load(Ordering::SeqCst),
+        "PVC delete must not be issued while the workspace Pod is still present"
+    );
+}

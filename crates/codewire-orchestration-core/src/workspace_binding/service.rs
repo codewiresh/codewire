@@ -57,6 +57,7 @@ use crate::identity::mint::IdentityMinting;
 use crate::runtime::{MemberFacts, Placement, RuntimeDriver, RuntimeFacts};
 use crate::runtime_transport::RuntimeTransportZone;
 
+mod front_door_wait;
 mod identity;
 mod sandbox_api;
 #[cfg(test)]
@@ -892,17 +893,9 @@ impl WorkspaceBindingState {
             // #6290: a first bind that would intercept is refused unless the
             // Pod's own front door reported every name its selection binds.
             if trusted && proposed {
-                let reported = match prefetched_front_door {
-                    Some(result) => result
-                        .map_err(|_| BindError::Unavailable)?
-                        .ok_or(BindError::Unavailable)?,
-                    None => self
-                        .store
-                        .front_door_hosts(pod_uid)
-                        .await
-                        .map_err(|_| BindError::Unavailable)?
-                        .ok_or(BindError::Unavailable)?,
-                };
+                let reported = self
+                    .wait_for_front_door_hosts(&caller.identity, pod_uid, prefetched_front_door)
+                    .await?;
                 self.front_door_serves_reported(pod_uid, &binding, &bound_secrets, &reported)
                     .await?;
             }

@@ -15,6 +15,8 @@ const SENTINEL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 99)
 /// is asked to refuse. With `held`, each refusal waits for a permit.
 struct UdpBroker {
     started: AtomicUsize,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
     refused: Mutex<Vec<SocketAddr>>,
     held: Option<Semaphore>,
 }
@@ -31,6 +33,8 @@ impl UdpBroker {
     fn with(held: Option<Semaphore>) -> Arc<Self> {
         Arc::new(Self {
             started: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
             refused: Mutex::new(Vec::new()),
             held,
         })
@@ -75,10 +79,13 @@ impl EgressBroker for UdpBroker {
 
     async fn refuse_udp(&self, destination: SocketAddr) -> io::Result<()> {
         self.started.fetch_add(1, Ordering::AcqRel);
+        let active = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        self.max_in_flight.fetch_max(active, Ordering::AcqRel);
         if let Some(held) = &self.held {
             held.acquire().await.unwrap().forget();
         }
         self.refused.lock().unwrap().push(destination);
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
         Ok(())
     }
 }
@@ -214,7 +221,8 @@ async fn a_burst_of_datagrams_is_reported_within_its_bound() {
     exchange(&mut guest, &mut session, &query).await;
     assert_eq!(broker.started.load(Ordering::Acquire), 1);
 
-    // Distinct destinations: at most the bound of reports wait at once.
+    // Distinct destinations: queued up to the bound, drained serially so at
+    // most one report uses the broker's single admission session at a time.
     for index in 0..200 {
         let destination = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 10_000 + index);
         write_guest_packet(&mut guest, &mut session, &datagram(destination))
@@ -222,14 +230,17 @@ async fn a_burst_of_datagrams_is_reported_within_its_bound() {
             .unwrap();
     }
     exchange(&mut guest, &mut session, &query).await;
+    assert_eq!(broker.started.load(Ordering::Acquire), 1);
+
+    // Once permits are granted, every queued destination up to the bound is
+    // reported without ever overlapping two `refuse_udp` calls.
+    broker.held.as_ref().unwrap().add_permits(1_000);
+    broker.wait_for_refused(MAX_UDP_REFUSALS_IN_FLIGHT).await;
+    assert_eq!(broker.max_in_flight.load(Ordering::Acquire), 1);
     assert_eq!(
         broker.started.load(Ordering::Acquire),
         MAX_UDP_REFUSALS_IN_FLIGHT
     );
-
-    // Once they finish, the destination is reported again.
-    broker.held.as_ref().unwrap().add_permits(1_000);
-    broker.wait_for_refused(MAX_UDP_REFUSALS_IN_FLIGHT).await;
     write_guest_packet(&mut guest, &mut session, &datagram(STUN))
         .await
         .unwrap();
@@ -237,6 +248,7 @@ async fn a_burst_of_datagrams_is_reported_within_its_bound() {
         .wait_for_refused(MAX_UDP_REFUSALS_IN_FLIGHT + 1)
         .await;
     assert_eq!(broker.refused().last(), Some(&SocketAddr::V4(STUN)));
+    assert_eq!(broker.max_in_flight.load(Ordering::Acquire), 1);
 }
 
 #[tokio::test]

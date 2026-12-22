@@ -1292,7 +1292,7 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         &cfg.database_url,
         egress_settings,
         front_doors,
-        policies_reapplied,
+        policies_reapplied.clone(),
         Some(interception_notifications),
     )?;
 
@@ -1324,7 +1324,10 @@ async fn serve_orchestration() -> anyhow::Result<()> {
             connect_auth.clone(),
         )
         .with_health_and_db_probe(pool.clone(), move || {
-            let ready = secret_readiness.is_ready();
+            let ready = is_orchestration_ready(
+                secret_readiness.is_ready(),
+                policies_reapplied.is_finished(),
+            );
             async move { ready }
         })
         .with_unary_connect_routes_auth(
@@ -1562,6 +1565,13 @@ fn node_maintenance_verifier_from_value(
         "Kubernetes TokenReview node-maintenance auth enabled"
     );
     Ok(Some(Arc::new(verifier)))
+}
+
+/// Readiness requires both the OpenBao Transit canary and the startup
+/// egress NetworkPolicy re-apply sweep so a new replica does not receive
+/// `EgressService.Admit` traffic while lockdown decisions still fail 503.
+fn is_orchestration_ready(secret_ready: bool, policies_reapplied: bool) -> bool {
+    secret_ready && policies_reapplied
 }
 
 #[cfg(test)]
@@ -1828,5 +1838,13 @@ mod tests {
                 "/codewire.admin.v1.AdminService/CompleteNodeMaintenance",
             ]
         );
+    }
+
+    #[test]
+    fn orchestration_readiness_requires_both_secret_and_policy_reapply() {
+        assert!(!is_orchestration_ready(false, false));
+        assert!(!is_orchestration_ready(true, false));
+        assert!(!is_orchestration_ready(false, true));
+        assert!(is_orchestration_ready(true, true));
     }
 }
