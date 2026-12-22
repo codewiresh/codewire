@@ -277,6 +277,7 @@ fn description(session: &PlatformRuntimeSession) -> DerivedGrant {
 struct DescriptionsAuthority {
     session: Mutex<PlatformRuntimeSession>,
     descriptions: Mutex<Vec<DerivedGrant>>,
+    ungranted_github: Mutex<codewire_access::UngrantedGitHub>,
     description_calls: AtomicUsize,
     /// When set, each grant evaluation waits for one `gate` permit, so a test
     /// can hold leases inside their authority work.
@@ -306,6 +307,7 @@ impl PlatformRuntimeAuthority for DescriptionsAuthority {
         }
         Ok(AvailableGrants {
             grants: self.descriptions.lock().unwrap().clone(),
+            ungranted_github: *self.ungranted_github.lock().unwrap(),
             ..AvailableGrants::default()
         })
     }
@@ -340,6 +342,7 @@ impl ClosedDatabaseFixture {
         let authority = Arc::new(DescriptionsAuthority {
             session: Mutex::new(session),
             descriptions: Mutex::new(descriptions),
+            ungranted_github: Mutex::new(codewire_access::UngrantedGitHub::None),
             description_calls: AtomicUsize::new(0),
             gated: AtomicBool::new(false),
             gate: tokio::sync::Semaphore::new(0),
@@ -369,6 +372,48 @@ impl ClosedDatabaseFixture {
         assert_eq!(self.kek.generate_calls.load(Ordering::SeqCst), 0);
         assert_eq!(self.kek.unwrap_calls.load(Ordering::SeqCst), 0);
         assert!(self.pool.is_closed());
+    }
+}
+
+/// Owner-local twin of `an_unconnected_github_choice_leases_as_needing_reconnect`:
+/// an owner-local profile that includes GitHub with no current connection admits
+/// as `NeedsReconnect` (never `NotSelected`), an unauthorized connection stays a
+/// bare denial, and an unselected slot stays `NotSelected`.
+#[tokio::test]
+async fn owner_local_unconnected_github_choice_admits_as_needing_reconnect() {
+    let session = owner_local(true);
+    let fixture = ClosedDatabaseFixture::new(session, vec![]).await;
+    let github_permission = GrantPermission {
+        operation: BrokerOperationId::parse("git-http").unwrap(),
+        route: BrokerRouteId::parse("github-git").unwrap(),
+    };
+    for (ungranted, expected) in [
+        (
+            codewire_access::UngrantedGitHub::NotConnected,
+            BrokerLeaseError::ReconnectRequired(codewire_access::WithheldReason::NeedsReconnect),
+        ),
+        (
+            codewire_access::UngrantedGitHub::NotAuthorized,
+            BrokerLeaseError::Denied,
+        ),
+        (
+            codewire_access::UngrantedGitHub::None,
+            BrokerLeaseError::NotSelected,
+        ),
+    ] {
+        *fixture.authority.ungranted_github.lock().unwrap() = ungranted;
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            fixture
+                .adapter
+                .admit(&CapabilitySlot::github(), github_permission.clone()),
+        )
+        .await
+        .expect("owner-local github refusal tried to wait for a database or upstream");
+        assert_eq!(result.err(), Some(expected), "{ungranted:?}");
+        assert_eq!(fixture.kek.generate_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.kek.unwrap_calls.load(Ordering::SeqCst), 0);
+        assert!(fixture.pool.is_closed());
     }
 }
 

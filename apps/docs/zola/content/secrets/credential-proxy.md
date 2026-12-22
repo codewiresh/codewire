@@ -1,7 +1,7 @@
 ---
 title: Credential proxy
 description: How Codewire's credential proxy swaps per-environment placeholders on bound HTTPS hosts, redacts responses, and keeps real keys outside the VM.
-updated: 2026-12-19
+updated: 2026-12-22
 weight: 4
 ---
 
@@ -67,5 +67,5 @@ Real provider keys and host-bound secrets stay outside the process behind an eph
 - **Managed OAuth refresh:** token refresh calls to `platform.claude.com/v1/oauth/token`, `auth.openai.com/oauth/token`, or `oauth2.googleapis.com/token` are answered locally with the placeholder while the broker refreshes the real login outside the VM.
 - **Size limits:** 4 MiB HTTP request body (16 KiB for OAuth refresh; Git smart-HTTP push/fetch streamed with no 4 MiB cap), 256 MiB streamed response body with byte-bounded redaction, 2,048-byte URL path / 4,096-byte query, methods `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`.
 - **Your own key on a bound host:** local VMs forward requests with your own key untouched under the egress policy; cloud sandboxes refuse them (`selected_credential_only`) while the managed slot is selected.
-- **Common refusal codes:** `credential_conflict` (multiple auth headers), `placeholder_outside_binding` / `placeholder_outside_route` (wrong location), `selected_credential_only`.
+- **Refusals:** Codewire never answers HTTP `401` on its own refusals. Each refusal on an intercepted host carries a `Codewire-Refusal` header and a plain-text `Codewire: …` body with a `Fix: …` command where one applies, without echoing credential names, IDs, or request values. Common codes: `credential_revoked`, `credential_expired`, `credential_needs_reconnect` (403, points to `cw credentials --local|--cloud list`), `no_credential_selected` (403, points to `cw credentials --local|--cloud profiles list`), `name_not_allowed` (403, policy refuses an own-key request on a bound host), `credential_conflict` (400, multiple auth headers), `placeholder_outside_binding` / `placeholder_outside_route` (403, wrong location), and `selected_credential_only` (403).
 {% end %}
