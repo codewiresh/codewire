@@ -249,7 +249,9 @@ fn try_direct_cloud_exec_target_with(
             .is_ok()
     };
 
-    let (org_id, environment_id, cached_name) = match environment.and_then(trimmed_str) {
+    let (org_id, environment_id, cached_name): (String, String, Option<String>) = match environment
+        .and_then(trimmed_str)
+    {
         None => {
             let selected = if explicit_cloud {
                 super::target::select_current_for_placement(paths, EnvironmentPlacement::Platform)?
@@ -822,6 +824,7 @@ mod tests {
 
     /// Only a known foreground group other than this process's is the
     /// background: no terminal, or a group that can't be read, still reads.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn stdin_is_left_unread_only_in_the_terminals_background() {
         let pid = |raw| rustix::process::Pid::from_raw(raw).unwrap();
