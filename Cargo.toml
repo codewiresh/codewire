@@ -328,7 +328,7 @@ toml = "1"
 askama = "=0.14.0"
 qrcode = { version = "=0.14.1", default-features = false, features = ["svg"] }
 # The dashboard's Updates page cleans the post HTML a CMS sends it.
-ammonia = "=4.2.5"
+ammonia = "=4.2.7"
 
 # Testing
 tempfile = "3"
