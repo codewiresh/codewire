@@ -8,6 +8,7 @@ use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org::{can_admin, user_assignments, user_org_role};
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use time::OffsetDateTime;
 use url::{Host, Url};
 
@@ -16,6 +17,21 @@ use super::environments::{coded, coded_owned};
 /// Environment variable pointing to the dedicated `codewire-cache-db`
 /// PostgreSQL database (same name as `codewire-cache` and `codewire-billing`).
 pub const CACHE_INDEX_DATABASE_URL_ENV: &str = "CACHE_INDEX_DATABASE_URL";
+
+/// Optional override for the orchestration `cache_index` pool's maximum
+/// connections (defaults to [`DEFAULT_CACHE_INDEX_MAX_CONNECTIONS`]).
+pub const CACHE_INDEX_DATABASE_MAX_CONNECTIONS_ENV: &str = "CACHE_INDEX_DATABASE_MAX_CONNECTIONS";
+
+/// Optional override for the orchestration `cache_index` pool's minimum
+/// pre-warmed connections (defaults to [`DEFAULT_CACHE_INDEX_MIN_CONNECTIONS`]).
+pub const CACHE_INDEX_DATABASE_MIN_CONNECTIONS_ENV: &str = "CACHE_INDEX_DATABASE_MIN_CONNECTIONS";
+
+/// Default maximum connections for orchestration's low-QPS `cache_index` pool.
+pub const DEFAULT_CACHE_INDEX_MAX_CONNECTIONS: u32 = 4;
+
+/// Default minimum pre-warmed connections for orchestration's `cache_index`
+/// pool so idle replicas do not hold open connections on `codewire-cache-db`.
+pub const DEFAULT_CACHE_INDEX_MIN_CONNECTIONS: u32 = 0;
 
 const DEFAULT_QUOTA_BYTES: i64 = 25 * 1024 * 1024 * 1024;
 const BYTES_PER_GIB: i64 = 1_073_741_824;
@@ -583,19 +599,80 @@ fn escape_like_prefix(prefix: &str) -> String {
     out
 }
 
+/// Connection pool bounds for orchestration's `codewire-cache-db` pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheIndexPoolBounds {
+    pub min_connections: u32,
+    pub max_connections: u32,
+}
+
+impl Default for CacheIndexPoolBounds {
+    fn default() -> Self {
+        Self {
+            min_connections: DEFAULT_CACHE_INDEX_MIN_CONNECTIONS,
+            max_connections: DEFAULT_CACHE_INDEX_MAX_CONNECTIONS,
+        }
+    }
+}
+
+fn read_optional_env(name: &str) -> anyhow::Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{name}: value must be valid UTF-8")
+        }
+    }
+}
+
+/// Parses optional `CACHE_INDEX_DATABASE_MIN_CONNECTIONS` and
+/// `CACHE_INDEX_DATABASE_MAX_CONNECTIONS` values into bounded pool limits.
+pub fn parse_cache_index_pool_bounds(
+    min_raw: Option<&str>,
+    max_raw: Option<&str>,
+) -> anyhow::Result<CacheIndexPoolBounds> {
+    let max_connections =
+        codewire_server_core::db::max_connections(max_raw, DEFAULT_CACHE_INDEX_MAX_CONNECTIONS)
+            .map_err(|error| {
+                anyhow::anyhow!("{CACHE_INDEX_DATABASE_MAX_CONNECTIONS_ENV}: {error}")
+            })?;
+    let min_connections = codewire_server_core::db::min_connections(min_raw, max_connections)
+        .map_err(|error| anyhow::anyhow!("{CACHE_INDEX_DATABASE_MIN_CONNECTIONS_ENV}: {error}"))?;
+    Ok(CacheIndexPoolBounds {
+        min_connections,
+        max_connections,
+    })
+}
+
+/// Builds `PgPoolOptions` for orchestration's `codewire-cache-db` pool using
+/// the shared service pool defaults with dedicated connection bounds.
+pub fn cache_index_pool_options(bounds: CacheIndexPoolBounds) -> PgPoolOptions {
+    codewire_server_core::db::pool_options(codewire_server_core::db::PoolHealth::default())
+        .max_connections(bounds.max_connections)
+        .min_connections(bounds.min_connections)
+}
+
 /// Connect to the dedicated `codewire-cache-db` pool when
 /// `CACHE_INDEX_DATABASE_URL` is configured.
+///
+/// Uses dedicated bounded defaults (`min=0`, `max=4`, overridable via
+/// `CACHE_INDEX_DATABASE_MIN_CONNECTIONS` and
+/// `CACHE_INDEX_DATABASE_MAX_CONNECTIONS`) instead of inheriting the main DB
+/// pool's `DATABASE_MIN_CONNECTIONS` / `DATABASE_MAX_CONNECTIONS`.
 pub async fn connect_cache_index_pool_from_env() -> anyhow::Result<Option<PgPool>> {
-    match std::env::var(CACHE_INDEX_DATABASE_URL_ENV)
+    let Some(cache_url) = std::env::var(CACHE_INDEX_DATABASE_URL_ENV)
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-    {
-        Some(cache_url) => Ok(Some(
-            codewire_server_core::db::connect_published(&cache_url, "cache_index").await?,
-        )),
-        None => Ok(None),
-    }
+    else {
+        return Ok(None);
+    };
+    let min_raw = read_optional_env(CACHE_INDEX_DATABASE_MIN_CONNECTIONS_ENV)?;
+    let max_raw = read_optional_env(CACHE_INDEX_DATABASE_MAX_CONNECTIONS_ENV)?;
+    let bounds = parse_cache_index_pool_bounds(min_raw.as_deref(), max_raw.as_deref())?;
+    let pool = cache_index_pool_options(bounds).connect(&cache_url).await?;
+    codewire_server_core::db::publish_pool("cache_index", &pool);
+    Ok(Some(pool))
 }
 
 /// Atomically delete matching `cache_objects` rows in `codewire-cache-db` and
@@ -776,5 +853,93 @@ mod tests {
         assert_eq!(escape_like_prefix("cargo-"), "cargo-%");
         assert_eq!(escape_like_prefix("a_b%c\\d"), "a\\_b\\%c\\\\d%");
         assert_eq!(escape_like_prefix("%_\\"), "\\%\\_\\\\%");
+    }
+
+    #[test]
+    fn cache_index_pool_bounds_default_to_zero_min_and_four_max() {
+        let bounds = parse_cache_index_pool_bounds(None, None).expect("default bounds");
+        assert_eq!(bounds, CacheIndexPoolBounds::default());
+        assert_eq!(bounds.min_connections, 0);
+        assert_eq!(bounds.max_connections, 4);
+    }
+
+    #[test]
+    fn cache_index_pool_bounds_accept_valid_overrides() {
+        let bounds =
+            parse_cache_index_pool_bounds(Some("1"), Some("6")).expect("valid min/max overrides");
+        assert_eq!(
+            bounds,
+            CacheIndexPoolBounds {
+                min_connections: 1,
+                max_connections: 6,
+            }
+        );
+
+        let equal = parse_cache_index_pool_bounds(Some("4"), None).expect("min == default max");
+        assert_eq!(
+            equal,
+            CacheIndexPoolBounds {
+                min_connections: 4,
+                max_connections: 4,
+            }
+        );
+
+        let zero_min = parse_cache_index_pool_bounds(Some("0"), Some("2")).expect("zero min");
+        assert_eq!(
+            zero_min,
+            CacheIndexPoolBounds {
+                min_connections: 0,
+                max_connections: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn cache_index_pool_bounds_reject_invalid_overrides() {
+        for invalid_max in ["", "0", "-1", "four", " 4"] {
+            let err = parse_cache_index_pool_bounds(None, Some(invalid_max))
+                .expect_err("invalid max must fail");
+            assert!(
+                err.to_string()
+                    .contains(CACHE_INDEX_DATABASE_MAX_CONNECTIONS_ENV),
+                "unexpected error for {invalid_max:?}: {err}"
+            );
+        }
+
+        for invalid_min in ["", "-1", "5", "one", " 1"] {
+            let err = parse_cache_index_pool_bounds(Some(invalid_min), None)
+                .expect_err("invalid min against default max=4 must fail");
+            assert!(
+                err.to_string()
+                    .contains(CACHE_INDEX_DATABASE_MIN_CONNECTIONS_ENV),
+                "unexpected error for {invalid_min:?}: {err}"
+            );
+        }
+
+        let err = parse_cache_index_pool_bounds(Some("3"), Some("2"))
+            .expect_err("min > custom max must fail");
+        assert!(
+            err.to_string()
+                .contains(CACHE_INDEX_DATABASE_MIN_CONNECTIONS_ENV),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_index_pool_options_apply_bounded_limits() {
+        let default_pool = cache_index_pool_options(CacheIndexPoolBounds::default())
+            .connect_lazy("postgres://synthetic@127.0.0.1:1/synthetic")
+            .expect("lazy pool with default bounds");
+        assert_eq!(default_pool.options().get_min_connections(), 0);
+        assert_eq!(default_pool.options().get_max_connections(), 4);
+
+        let custom_pool = cache_index_pool_options(CacheIndexPoolBounds {
+            min_connections: 1,
+            max_connections: 8,
+        })
+        .connect_lazy("postgres://synthetic@127.0.0.1:1/synthetic")
+        .expect("lazy pool with custom bounds");
+        assert_eq!(custom_pool.options().get_min_connections(), 1);
+        assert_eq!(custom_pool.options().get_max_connections(), 8);
     }
 }
