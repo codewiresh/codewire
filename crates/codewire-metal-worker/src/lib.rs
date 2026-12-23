@@ -31,6 +31,7 @@ pub mod tap_ebpf;
 pub mod types;
 pub mod uffd;
 pub mod uffd_bridge;
+pub mod uffd_packed;
 pub mod uffd_peer;
 pub mod uffd_r2;
 pub mod uffd_snapshot;

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 
 use crate::error::WorkerError;
 use crate::types::validate_vm_id;
@@ -22,10 +23,16 @@ use crate::uffd::{
     ChunkDescriptor, ChunkManifest, ChunkSource, DEFAULT_CHUNK_BYTES, HOST_PAGE_SIZE,
     MAX_CHUNK_BYTES, MIN_CHUNK_BYTES, sha256_hex,
 };
+use crate::uffd_packed::{R2ChunkFormat, encrypt_r2_chunk_v2, is_zero_page};
 use crate::uffd_r2::{
     R2_AES_256_KEY_BYTES, R2_BASE_NONCE_BYTES, R2ObjectStore, UploadSnapshotR2Response,
     encrypt_r2_chunk, r2_chunk_object_key, validate_org_id,
 };
+
+/// Default bounded concurrency for parallel R2 chunk uploads (#8539).
+pub const DEFAULT_R2_UPLOAD_CONCURRENCY: usize = 12;
+/// Maximum allowed concurrency for parallel R2 chunk uploads.
+pub const MAX_R2_UPLOAD_CONCURRENCY: usize = 16;
 
 /// Filename of the sealed UFFD chunk manifest persisted inside a snapshot dir.
 pub const UFFD_MANIFEST_FILENAME: &str = "uffd-manifest.json";
@@ -66,49 +73,86 @@ pub fn index_sparse_memory_file(
         .map_err(|_| WorkerError::Uffd("snapshot memory file exceeds u32 chunk index".into()))?;
 
     let extents = sparse_data_extents(&file, total_memory_bytes);
-    let mut present_chunks = Vec::new();
-    let mut buf = vec![0u8; chunk_size_bytes as usize];
-    let mut last_scanned_chunk: Option<u32> = None;
-
-    for (start, end) in extents {
-        if start >= end || start >= total_memory_bytes {
+    // Group 4 KiB-aligned SEEK_DATA sub-extents by logical chunk index so
+    // large (8–16 MiB) sparse logical chunks only read allocated 4 KiB extents
+    // from disk instead of reading multi-megabyte sparse holes.
+    let mut chunk_extents: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+    let page_u64 = HOST_PAGE_SIZE as u64;
+    for (raw_start, raw_end) in extents {
+        if raw_start >= raw_end || raw_start >= total_memory_bytes {
             continue;
         }
-        let clamped_end = end.min(total_memory_bytes);
-        let first_chunk = u32::try_from(start / chunk_size_u64)
+        let aligned_start = (raw_start / page_u64) * page_u64;
+        let aligned_end = raw_end
+            .min(total_memory_bytes)
+            .div_ceil(page_u64)
+            .saturating_mul(page_u64)
+            .min(total_memory_bytes);
+        let first_chunk = u32::try_from(aligned_start / chunk_size_u64)
             .map_err(|_| WorkerError::Uffd("chunk index overflow".into()))?;
-        let last_chunk = u32::try_from((clamped_end - 1) / chunk_size_u64)
+        let last_chunk = u32::try_from((aligned_end - 1) / chunk_size_u64)
             .map_err(|_| WorkerError::Uffd("chunk index overflow".into()))?
             .min(total_chunks - 1);
 
-        let begin = match last_scanned_chunk {
-            Some(prev) => first_chunk.max(prev.saturating_add(1)),
-            None => first_chunk,
-        };
-        if begin > last_chunk {
+        for chunk_index in first_chunk..=last_chunk {
+            let chunk_start = u64::from(chunk_index) * chunk_size_u64;
+            let chunk_end = (chunk_start + chunk_size_u64).min(total_memory_bytes);
+            let sub_start = aligned_start.max(chunk_start);
+            let sub_end = aligned_end.min(chunk_end);
+            if sub_start < sub_end {
+                let rel_start = usize::try_from(sub_start - chunk_start)
+                    .map_err(|_| WorkerError::Uffd("extent offset exceeds usize".into()))?;
+                let rel_end = usize::try_from(sub_end - chunk_start)
+                    .map_err(|_| WorkerError::Uffd("extent end exceeds usize".into()))?;
+                chunk_extents
+                    .entry(chunk_index)
+                    .or_default()
+                    .push((rel_start, rel_end));
+            }
+        }
+    }
+
+    let mut candidate_chunks: Vec<u32> = chunk_extents.keys().copied().collect();
+    candidate_chunks.sort_unstable();
+
+    let mut present_chunks = Vec::new();
+    let mut buf = vec![0u8; chunk_size_bytes as usize];
+
+    for chunk_index in candidate_chunks {
+        let offset = u64::from(chunk_index) * chunk_size_u64;
+        let remaining = total_memory_bytes.saturating_sub(offset);
+        let byte_len_u64 = remaining.min(chunk_size_u64);
+        let byte_len = usize::try_from(byte_len_u64)
+            .map_err(|_| WorkerError::Uffd("chunk byte_len exceeds usize".into()))?;
+        let slice = &mut buf[..byte_len];
+        slice.fill(0);
+
+        let mut has_nonzero_page = false;
+        if let Some(sub_extents) = chunk_extents.get(&chunk_index) {
+            for &(rel_start, rel_end) in sub_extents {
+                let sub_slice = &mut slice[rel_start..rel_end];
+                file.read_exact_at(sub_slice, offset + rel_start as u64)
+                    .map_err(WorkerError::Io)?;
+                if !has_nonzero_page {
+                    for page in sub_slice.as_chunks::<HOST_PAGE_SIZE>().0 {
+                        if !is_zero_page(page) {
+                            has_nonzero_page = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !has_nonzero_page {
             continue;
         }
-
-        for chunk_index in begin..=last_chunk {
-            let offset = u64::from(chunk_index) * chunk_size_u64;
-            let remaining = total_memory_bytes.saturating_sub(offset);
-            let byte_len_u64 = remaining.min(chunk_size_u64);
-            let byte_len = usize::try_from(byte_len_u64)
-                .map_err(|_| WorkerError::Uffd("chunk byte_len exceeds usize".into()))?;
-            let slice = &mut buf[..byte_len];
-            file.read_exact_at(slice, offset).map_err(WorkerError::Io)?;
-            if slice.iter().all(|&b| b == 0) {
-                continue;
-            }
-            let byte_len_u32 = u32::try_from(byte_len)
-                .map_err(|_| WorkerError::Uffd("chunk byte_len exceeds u32".into()))?;
-            present_chunks.push(ChunkDescriptor {
-                chunk_index,
-                byte_len: byte_len_u32,
-                sha256_hex: sha256_hex(slice),
-            });
-        }
-        last_scanned_chunk = Some(last_chunk);
+        let byte_len_u32 = u32::try_from(byte_len)
+            .map_err(|_| WorkerError::Uffd("chunk byte_len exceeds u32".into()))?;
+        present_chunks.push(ChunkDescriptor {
+            chunk_index,
+            byte_len: byte_len_u32,
+            sha256_hex: sha256_hex(slice),
+        });
     }
 
     let manifest = ChunkManifest {
@@ -454,8 +498,9 @@ impl ChunkSource for CombinedLocalChunkSource {
 }
 
 /// Stream every present chunk of `manifest` from `chunk_source`, seal each
-/// chunk independently with AES-256-GCM bound to `(organization_id,
-/// snapshot_id, chunk_index, byte_len, sha256_hex)`, and upload it to `store`.
+/// chunk independently with `CWUFD02\0` (zero-page-stripped, zstd level 1
+/// compressed, AES-256-GCM authenticated), and upload chunks in parallel with
+/// bounded concurrency ([`DEFAULT_R2_UPLOAD_CONCURRENCY`]).
 pub async fn upload_sparse_snapshot_to_r2(
     store: &dyn R2ObjectStore,
     chunk_source: &dyn ChunkSource,
@@ -464,43 +509,90 @@ pub async fn upload_sparse_snapshot_to_r2(
     dek: &[u8; R2_AES_256_KEY_BYTES],
     base_nonce: [u8; R2_BASE_NONCE_BYTES],
 ) -> Result<UploadSnapshotR2Response, WorkerError> {
+    upload_sparse_snapshot_to_r2_with_options(
+        store,
+        chunk_source,
+        key_prefix,
+        manifest,
+        dek,
+        base_nonce,
+        R2ChunkFormat::V2PackedZstd,
+        DEFAULT_R2_UPLOAD_CONCURRENCY,
+    )
+    .await
+}
+
+/// Parallel variant of [`upload_sparse_snapshot_to_r2`] allowing explicit
+/// selection of [`R2ChunkFormat`] (`CWUFD01\0` vs `CWUFD02\0`) and upload
+/// concurrency (clamped to `1..=MAX_R2_UPLOAD_CONCURRENCY`).
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_sparse_snapshot_to_r2_with_options(
+    store: &dyn R2ObjectStore,
+    chunk_source: &dyn ChunkSource,
+    key_prefix: &str,
+    manifest: &ChunkManifest,
+    dek: &[u8; R2_AES_256_KEY_BYTES],
+    base_nonce: [u8; R2_BASE_NONCE_BYTES],
+    format: R2ChunkFormat,
+    concurrency: usize,
+) -> Result<UploadSnapshotR2Response, WorkerError> {
     manifest.validate()?;
     validate_org_id(&manifest.organization_id)?;
-    let mut uploaded_chunks = 0usize;
-    let mut total_ciphertext_bytes = 0u64;
+    let bounded_concurrency = concurrency.clamp(1, MAX_R2_UPLOAD_CONCURRENCY);
+    let trimmed_prefix = key_prefix.trim().trim_matches('/').to_owned();
 
-    for desc in &manifest.present_chunks {
-        let plaintext = chunk_source
-            .fetch_chunk(
+    let results: Vec<u64> = stream::iter(0..manifest.present_chunks.len())
+        .map(|idx| async move {
+            let desc = &manifest.present_chunks[idx];
+            let plaintext = chunk_source
+                .fetch_chunk(
+                    &manifest.organization_id,
+                    &manifest.snapshot_id,
+                    desc.chunk_index,
+                )
+                .await?;
+            let sealed = match format {
+                R2ChunkFormat::V1Raw => encrypt_r2_chunk(
+                    dek,
+                    base_nonce,
+                    &manifest.organization_id,
+                    &manifest.snapshot_id,
+                    desc,
+                    &plaintext,
+                )?,
+                R2ChunkFormat::V2PackedZstd => encrypt_r2_chunk_v2(
+                    dek,
+                    base_nonce,
+                    &manifest.organization_id,
+                    &manifest.snapshot_id,
+                    manifest.chunk_size_bytes,
+                    desc,
+                    &plaintext,
+                )?,
+            };
+            let sealed_len = u64::try_from(sealed.len()).unwrap_or(0);
+            let key = r2_chunk_object_key(
+                key_prefix,
                 &manifest.organization_id,
                 &manifest.snapshot_id,
                 desc.chunk_index,
-            )
-            .await?;
-        let sealed = encrypt_r2_chunk(
-            dek,
-            base_nonce,
-            &manifest.organization_id,
-            &manifest.snapshot_id,
-            desc,
-            &plaintext,
-        )?;
-        total_ciphertext_bytes =
-            total_ciphertext_bytes.saturating_add(u64::try_from(sealed.len()).unwrap_or(0));
-        let key = r2_chunk_object_key(
-            key_prefix,
-            &manifest.organization_id,
-            &manifest.snapshot_id,
-            desc.chunk_index,
-        )?;
-        store.put_object(&key, sealed).await?;
-        uploaded_chunks += 1;
-    }
+            )?;
+            store.put_object(&key, sealed).await?;
+            Ok::<u64, WorkerError>(sealed_len)
+        })
+        .buffer_unordered(bounded_concurrency)
+        .try_collect()
+        .await?;
+
+    let uploaded_chunks = results.len();
+    let total_ciphertext_bytes = results
+        .into_iter()
+        .fold(0u64, |acc, n| acc.saturating_add(n));
 
     Ok(UploadSnapshotR2Response {
         snapshot_id: manifest.snapshot_id.clone(),
         organization_id: manifest.organization_id.clone(),
-        key_prefix: key_prefix.trim().trim_matches('/').to_owned(),
+        key_prefix: trimmed_prefix,
         uploaded_chunks,
         total_ciphertext_bytes,
         manifest: manifest.clone(),

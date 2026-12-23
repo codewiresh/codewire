@@ -26,10 +26,13 @@ codewire-local-vmm = { path = "../codewire-local-vmm", optional = true }
 codewire-tls = { workspace = true }
 codewire-vmm-guest-probe = { workspace = true }
 ed25519-dalek = { workspace = true }
+futures = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }
+reqwest = { workspace = true }
+ruzstd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -47,7 +50,6 @@ libc = "0.2"
 
 [dev-dependencies]
 codewire-tls = { path = "../codewire-tls", features = ["test-support"] }
-reqwest = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }
 codewire-workspace-hack.workspace = true

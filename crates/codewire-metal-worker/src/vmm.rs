@@ -137,6 +137,10 @@ pub struct VmmLaunchSpec {
 }
 
 /// Validated Cloud Hypervisor `v55.0` command line.
+/// Fixed `virtio-balloon` configuration attached to non-confidential metal-v2
+/// VMs (#8073, #8539): zero static inflation, deflate on OOM, and guest
+/// free-page reporting while keeping KSM (`mergeable=off`) disabled.
+pub const STANDARD_BALLOON_VALUE: &str = "size=0,deflate_on_oom=on,free_page_reporting=on";
 /// Default virtio-blk token-bucket rate limiter applied to cold-booted disks so
 /// one noisy sandbox cannot saturate host NVMe IO for co-located tenants.
 pub const DEFAULT_DISK_RATE_LIMITER_ARGS: &str = "bw_size=157286400,bw_one_time_burst=314572800,bw_refill_time=1000,ops_size=3000,ops_one_time_burst=6000,ops_refill_time=1000";
@@ -273,6 +277,8 @@ impl CloudHypervisorArgs {
                         "size={}M,shared=off,mergeable=off",
                         spec.resources.memory_mib
                     ),
+                    "--balloon".to_owned(),
+                    STANDARD_BALLOON_VALUE.to_owned(),
                     "--kernel".to_owned(),
                     spec.kernel_path.display().to_string(),
                 ]);
@@ -364,6 +370,26 @@ impl CloudHypervisorArgs {
             .any(|w| w[0] == "--seccomp" && w[1] == "true")
         {
             return Err(WorkerError::Vmm("--seccomp true is mandatory".into()));
+        }
+        // Any `--balloon` flag must match the exact fixed free-page-reporting
+        // configuration (zero static inflation, deflate on OOM, free-page
+        // reporting enabled). Confidential SEV-SNP forbids `--balloon` below.
+        for (idx, arg) in self.args.iter().enumerate() {
+            if arg == "--balloon" {
+                let value = self.args.get(idx + 1).map(String::as_str).unwrap_or("");
+                if value != STANDARD_BALLOON_VALUE {
+                    return Err(WorkerError::Vmm(format!(
+                        "--balloon must be {STANDARD_BALLOON_VALUE:?}, got {value:?}"
+                    )));
+                }
+            } else if arg.starts_with("--balloon=") {
+                let value = arg.strip_prefix("--balloon=").unwrap_or("");
+                if value != STANDARD_BALLOON_VALUE {
+                    return Err(WorkerError::Vmm(format!(
+                        "--balloon must be {STANDARD_BALLOON_VALUE:?}, got {value:?}"
+                    )));
+                }
+            }
         }
         // Whenever a writable disk is attached on the CLI, require either an
         // inline bounded virtio-blk rate limiter (`bw_size=` + `ops_size=`) or
@@ -1152,6 +1178,39 @@ mod tests {
                 .any(|a| a.starts_with("path=/dev/vg0/vm-1,")
                     && a.contains(DEFAULT_DISK_RATE_LIMITER_ARGS))
         );
+        assert!(
+            built
+                .args
+                .windows(2)
+                .any(|w| w[0] == "--balloon" && w[1] == STANDARD_BALLOON_VALUE)
+        );
+    }
+
+    #[test]
+    fn balloon_free_page_reporting_guardrails_reject_unsafe_variants() {
+        let mut built = CloudHypervisorArgs::build(
+            Path::new("/usr/bin/cloud-hypervisor"),
+            &sample_spec(LaunchMode::ColdBoot),
+        )
+        .expect("build cold boot args");
+        for arg in &mut built.args {
+            if arg == STANDARD_BALLOON_VALUE {
+                *arg = "size=512M,deflate_on_oom=on,free_page_reporting=on".into();
+            }
+        }
+        assert!(built.validate_guardrails().is_err());
+
+        let mut no_fpr = CloudHypervisorArgs::build(
+            Path::new("/usr/bin/cloud-hypervisor"),
+            &sample_spec(LaunchMode::ColdBoot),
+        )
+        .expect("build cold boot args");
+        for arg in &mut no_fpr.args {
+            if arg == STANDARD_BALLOON_VALUE {
+                *arg = "size=0,deflate_on_oom=on,free_page_reporting=off".into();
+            }
+        }
+        assert!(no_fpr.validate_guardrails().is_err());
     }
 
     #[test]

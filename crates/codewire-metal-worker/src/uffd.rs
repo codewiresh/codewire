@@ -17,10 +17,11 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
+use futures::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
@@ -36,6 +37,10 @@ pub const MIN_CHUNK_BYTES: u32 = 4 * 1024;
 pub const DEFAULT_CHUNK_BYTES: u32 = 1024 * 1024;
 /// Maximum permitted sparse RAM chunk size (16 MiB).
 pub const MAX_CHUNK_BYTES: u32 = 16 * 1024 * 1024;
+/// Default bounded concurrency for background UFFD prefetch workers (#8539).
+pub const DEFAULT_PREFETCH_CONCURRENCY: usize = 8;
+/// Maximum permitted concurrency for background UFFD prefetch workers.
+pub const MAX_PREFETCH_CONCURRENCY: usize = 16;
 /// HTTP header carrying the caller's organization ID on peer chunk fetches.
 pub const SNAPSHOT_ORG_HEADER: &str = "x-codewire-org-id";
 /// HTTP response header carrying the hex-encoded SHA-256 of the returned chunk.
@@ -1161,8 +1166,31 @@ pub struct UffdPagerStats {
     pub cancelled: bool,
 }
 
-/// Coordinates on-demand UFFD page-fault resolution and background streaming
-/// prefetch for one cross-node fork or cold R2 wake.
+/// RAII guard tracking an in-flight demand fault so background prefetch
+/// workers immediately yield and pause launching new fetches while any demand
+/// fault is active.
+struct DemandFaultGuard<'a> {
+    active: &'a AtomicU64,
+    tx: &'a watch::Sender<u64>,
+}
+
+impl<'a> DemandFaultGuard<'a> {
+    fn enter(active: &'a AtomicU64, tx: &'a watch::Sender<u64>) -> Self {
+        let next = active.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = tx.send_replace(next);
+        Self { active, tx }
+    }
+}
+
+impl Drop for DemandFaultGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.active.fetch_sub(1, Ordering::AcqRel);
+        let _ = self.tx.send_replace(prev.saturating_sub(1));
+    }
+}
+
+/// Coordinates on-demand UFFD page-fault resolution and parallel background
+/// streaming prefetch for one cross-node fork or cold R2 wake.
 pub struct UffdPager {
     manifest: ChunkManifest,
     descriptors: HashMap<u32, ChunkDescriptor>,
@@ -1173,6 +1201,9 @@ pub struct UffdPager {
     resolved: Vec<AtomicBool>,
     cancelled: AtomicBool,
     background_complete: AtomicBool,
+    prefetch_concurrency: usize,
+    active_demand_faults: AtomicU64,
+    demand_fault_tx: watch::Sender<u64>,
     resolved_count: AtomicU64,
     demand_faults: AtomicU64,
     zero_page_faults: AtomicU64,
@@ -1195,6 +1226,7 @@ impl UffdPager {
         }
         present_order.sort_unstable();
         let resolved = (0..total).map(|_| AtomicBool::new(false)).collect();
+        let (demand_fault_tx, _rx) = watch::channel(0u64);
         Ok(Self {
             manifest,
             descriptors,
@@ -1204,11 +1236,20 @@ impl UffdPager {
             resolved,
             cancelled: AtomicBool::new(false),
             background_complete: AtomicBool::new(false),
+            prefetch_concurrency: DEFAULT_PREFETCH_CONCURRENCY,
+            active_demand_faults: AtomicU64::new(0),
+            demand_fault_tx,
             resolved_count: AtomicU64::new(0),
             demand_faults: AtomicU64::new(0),
             zero_page_faults: AtomicU64::new(0),
             prefetch_chunks: AtomicU64::new(0),
         })
+    }
+
+    /// Override bounded background prefetch worker concurrency (clamped to `1..=16`).
+    pub fn with_prefetch_concurrency(mut self, concurrency: usize) -> Self {
+        self.prefetch_concurrency = concurrency.clamp(1, MAX_PREFETCH_CONCURRENCY);
+        self
     }
 
     pub fn manifest(&self) -> &ChunkManifest {
@@ -1218,6 +1259,9 @@ impl UffdPager {
     /// Cancel background prefetch (e.g. when the VM stops or is destroyed).
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        // Wake any prefetch worker waiting on demand-fault preemption so it exits immediately.
+        let current = self.active_demand_faults.load(Ordering::Acquire);
+        let _ = self.demand_fault_tx.send_replace(current);
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -1232,6 +1276,8 @@ impl UffdPager {
         if self.is_cancelled() {
             return Err(WorkerError::Uffd("UFFD pager session is cancelled".into()));
         }
+        let _demand_guard =
+            DemandFaultGuard::enter(&self.active_demand_faults, &self.demand_fault_tx);
         let chunk_index = self.manifest.chunk_for_offset(guest_offset)?;
         let idx = chunk_index as usize;
         if self.resolved[idx].load(Ordering::Acquire) {
@@ -1270,13 +1316,31 @@ impl UffdPager {
         }
     }
 
-    /// Stream all remaining unresolved present chunks into guest RAM in the
-    /// background, yielding between chunks so demand faults get immediate CPU.
-    pub async fn run_background_prefetch(&self) -> Result<UffdPagerStats, WorkerError> {
-        for &chunk_index in &self.present_order {
-            if self.is_cancelled() {
-                return Ok(self.stats());
+    async fn wait_for_demand_faults_to_clear(&self) {
+        if self.active_demand_faults.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut rx = self.demand_fault_tx.subscribe();
+        while !self.is_cancelled() && self.active_demand_faults.load(Ordering::Acquire) > 0 {
+            if rx.changed().await.is_err() {
+                break;
             }
+        }
+    }
+
+    async fn prefetch_worker(&self, next_pos: &AtomicUsize) -> Result<(), WorkerError> {
+        loop {
+            if self.is_cancelled() {
+                return Ok(());
+            }
+            self.wait_for_demand_faults_to_clear().await;
+            if self.is_cancelled() {
+                return Ok(());
+            }
+            let pos = next_pos.fetch_add(1, Ordering::AcqRel);
+            let Some(&chunk_index) = self.present_order.get(pos) else {
+                return Ok(());
+            };
             let idx = chunk_index as usize;
             if self.resolved[idx].load(Ordering::Acquire) {
                 continue;
@@ -1294,7 +1358,7 @@ impl UffdPager {
                 )
                 .await?;
             if self.is_cancelled() {
-                return Ok(self.stats());
+                return Ok(());
             }
             if !self.resolved[idx].load(Ordering::Acquire) {
                 self.resolver.copy_chunk(offset, &data)?;
@@ -1305,6 +1369,18 @@ impl UffdPager {
             }
             tokio::task::yield_now().await;
         }
+    }
+
+    /// Stream all remaining unresolved present chunks into guest RAM in
+    /// parallel with bounded concurrency, strictly preempting new prefetch
+    /// launches whenever any demand fault is in flight.
+    pub async fn run_background_prefetch(&self) -> Result<UffdPagerStats, WorkerError> {
+        let worker_count = self
+            .prefetch_concurrency
+            .min(self.present_order.len().max(1));
+        let next_pos = AtomicUsize::new(0);
+        let workers = (0..worker_count).map(|_| self.prefetch_worker(&next_pos));
+        try_join_all(workers).await?;
         if !self.is_cancelled() {
             self.background_complete.store(true, Ordering::Release);
         }
