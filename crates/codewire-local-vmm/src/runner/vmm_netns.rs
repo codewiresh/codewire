@@ -23,6 +23,14 @@ impl CloudHypervisorRunner {
         self.isolate_vmm_netns = isolate;
         self
     }
+
+    /// Configure Cloud Hypervisor CPU (`max_vcpus`) and `virtio-mem` memory
+    /// hotplug headroom on launched VMs so `PUT /api/v1/vm.resize` works live
+    /// in place on `metal-v2` (#8550).
+    pub fn with_live_resize_headroom(mut self, enabled: bool) -> Self {
+        self.live_resize_headroom = enabled;
+        self
+    }
 }
 
 /// Pre-formatted identity map state captured before `fork` so `pre_exec` can

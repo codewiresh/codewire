@@ -1356,6 +1356,108 @@ mod tests {
         );
     }
 
+    #[test]
+    fn metal_v2_runtime_class_uses_in_place_for_live_cpu_and_ram_growth() {
+        let previous = EnvironmentResources {
+            cpu_millicores: 2_000,
+            memory_mb: 2_048,
+            disk_gb: 20,
+        };
+        let pod = pod_with_runtime_class(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2);
+
+        for desired in [
+            EnvironmentResources {
+                cpu_millicores: 4_000,
+                ..previous
+            },
+            EnvironmentResources {
+                cpu_millicores: 1_000,
+                ..previous
+            },
+            EnvironmentResources {
+                memory_mb: 4_096,
+                ..previous
+            },
+            EnvironmentResources {
+                cpu_millicores: 4_000,
+                memory_mb: 8_192,
+                ..previous
+            },
+        ] {
+            let (mode, reason) =
+                classify_execution_mode("running", previous, desired, Some(&pod)).unwrap();
+            assert_eq!(mode, EnvironmentResizeExecutionMode::InPlace, "{desired:?}");
+            assert!(reason.contains("vm.resize"), "{reason}");
+        }
+
+        // Memory shrink and any disk growth (disk-only or combined with compute)
+        // still require replacement so guest memory is reclaimed / offline ext4
+        // expansion runs safely.
+        for desired in [
+            EnvironmentResources {
+                memory_mb: 1_024,
+                ..previous
+            },
+            EnvironmentResources {
+                disk_gb: 40,
+                ..previous
+            },
+            EnvironmentResources {
+                cpu_millicores: 4_000,
+                memory_mb: 4_096,
+                disk_gb: 40,
+            },
+        ] {
+            assert_eq!(
+                classify_execution_mode("running", previous, desired, Some(&pod))
+                    .unwrap()
+                    .0,
+                EnvironmentResizeExecutionMode::Restart,
+                "{desired:?}"
+            );
+        }
+
+        // Confidential SEV-SNP metal-v2 VMs report live_resize_compatible=false
+        // and must stay on the restart path.
+        let confidential_metal = ResizeState {
+            live_resize_compatible: false,
+            incompatibility_reason: Some(
+                "confidential SEV-SNP VMs require restart to change resources".into(),
+            ),
+            ..pod.clone()
+        };
+        assert_eq!(
+            classify_execution_mode(
+                "running",
+                previous,
+                EnvironmentResources {
+                    cpu_millicores: 4_000,
+                    ..previous
+                },
+                Some(&confidential_metal),
+            )
+            .unwrap()
+            .0,
+            EnvironmentResizeExecutionMode::Restart
+        );
+
+        assert_eq!(
+            classify_execution_mode(
+                "stopped",
+                previous,
+                EnvironmentResources {
+                    cpu_millicores: 4_000,
+                    memory_mb: 4_096,
+                    disk_gb: 40,
+                },
+                None,
+            )
+            .unwrap()
+            .0,
+            EnvironmentResizeExecutionMode::ApplyOnStart
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires DATABASE_URL"]
     async fn db_resize_admission_is_idempotent_serialized_and_releases_failed_reservations() {

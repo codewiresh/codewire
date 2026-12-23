@@ -828,4 +828,25 @@ mod tests {
             admit_and_rewrite(&serde_json::to_vec(&captured()).unwrap(), &unified_target).is_err()
         );
     }
+
+    #[test]
+    fn admits_live_resize_hotplug_headroom_in_checkpoint_config() {
+        let mut with_hotplug = captured();
+        with_hotplug["cpus"]["max_vcpus"] = 32.into();
+        with_hotplug["memory"]["shared"] = true.into();
+        with_hotplug["memory"]["hotplug_method"] = "VirtioMem".into();
+        with_hotplug["memory"]["hotplug_size"] = (32_256 * MIB).into();
+
+        let mut hosted_target = target();
+        hosted_target.shared_memory = true;
+        let rewritten: Value = serde_json::from_slice(
+            &admit_and_rewrite(&serde_json::to_vec(&with_hotplug).unwrap(), &hosted_target)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rewritten["cpus"]["boot_vcpus"], 2);
+        assert_eq!(rewritten["cpus"]["max_vcpus"], 32);
+        assert_eq!(rewritten["memory"]["hotplug_method"], "VirtioMem");
+        assert_eq!(rewritten["memory"]["hotplug_size"], 32_256 * MIB);
+    }
 }

@@ -413,7 +413,8 @@ async fn init_metal_hosted_runner(
             )?
             .with_cw_runtime_root(cw_runtime_root)?
             .with_admitted_cw_runtime_disk(admitted_cw_runtime)
-            .with_isolate_vmm_netns(true);
+            .with_isolate_vmm_netns(true)
+            .with_live_resize_headroom(true);
             return Ok((runner, catalog));
         }
     }
@@ -425,7 +426,8 @@ async fn init_metal_hosted_runner(
     .await?
     .with_cw_runtime_root(cw_runtime_root)?
     .with_admitted_cw_runtime_disk(admitted_cw_runtime)
-    .with_isolate_vmm_netns(true);
+    .with_isolate_vmm_netns(true)
+    .with_live_resize_headroom(true);
     Ok((runner, catalog))
 }
 
@@ -1010,7 +1012,7 @@ pub fn seed_empty_state_disk_from_template(
 
 pub const GOLDEN_SNAPSHOT_SCHEMA_VERSION: u32 = 3;
 pub const GOLDEN_MANIFEST_FILE: &str = "manifest.json";
-const GOLDEN_KEY_DOMAIN: &[u8] = b"codewire-metal-golden-v1\0";
+const GOLDEN_KEY_DOMAIN: &[u8] = b"codewire-metal-golden-v2\0";
 
 /// Serializable metadata for a content-addressed pre-handover golden snapshot
 /// captured right after kernel + initrd + network readiness and strictly before

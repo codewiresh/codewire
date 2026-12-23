@@ -264,10 +264,21 @@ impl MetalVmManager {
             None
         };
 
-        if let Err(err) = self.vmm.resize(vm_id, &handle, effective_resources).await {
+        let old_effective_vcpus = old_burst_vcpus.unwrap_or(old_resources.vcpus);
+        let desired_vcpus =
+            (effective_resources.vcpus != old_effective_vcpus).then_some(effective_resources.vcpus);
+        let desired_memory_mib = (new_resources.memory_mib != old_resources.memory_mib)
+            .then_some(new_resources.memory_mib);
+
+        if (desired_vcpus.is_some() || desired_memory_mib.is_some())
+            && let Err(err) = self
+                .vmm
+                .resize(vm_id, &handle, desired_vcpus, desired_memory_mib)
+                .await
+        {
             if updated_cgroup.is_some() {
                 let old_effective = VmResources {
-                    vcpus: old_burst_vcpus.unwrap_or(old_resources.vcpus),
+                    vcpus: old_effective_vcpus,
                     ..old_resources
                 };
                 // Best-effort rollback of cgroup limits on failed VMM resize.

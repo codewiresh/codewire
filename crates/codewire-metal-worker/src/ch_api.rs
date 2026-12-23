@@ -147,7 +147,7 @@ struct ResizePayload {
 #[derive(Serialize)]
 struct ResizeDiskPayload<'a> {
     id: &'a str,
-    size: u64,
+    desired_size: u64,
 }
 
 fn validate_absolute_path(path: &Path, label: &str) -> Result<String, WorkerError> {
@@ -441,7 +441,7 @@ pub async fn vm_resize_disk(
     }
     let body = serde_json::to_vec(&ResizeDiskPayload {
         id: disk_id,
-        size: new_size_bytes,
+        desired_size: new_size_bytes,
     })
     .map_err(|err| WorkerError::Vmm(format!("encode vm.resize-disk: {err}")))?;
     put_json(api_socket, "/api/v1/vm.resize-disk", Some(&body), timeout).await

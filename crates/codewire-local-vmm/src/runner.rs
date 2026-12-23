@@ -294,6 +294,8 @@ pub struct CloudHypervisorRunner {
     artifacts: AdmittedArtifacts,
     #[cfg(target_os = "linux")]
     isolate_vmm_netns: bool,
+    #[cfg(target_os = "linux")]
+    live_resize_headroom: bool,
     /// The configuration schema the admitted VZ helper accepts, kept once
     /// its probe answers (#4654). One cache serves the runner's life because
     /// `artifacts` is admitted once, in `new`, and never replaced.
@@ -341,6 +343,8 @@ impl CloudHypervisorRunner {
             artifacts,
             #[cfg(target_os = "linux")]
             isolate_vmm_netns: false,
+            #[cfg(target_os = "linux")]
+            live_resize_headroom: false,
             #[cfg(target_os = "macos")]
             vz_protocol: crate::vz::ProtocolCache::default(),
         })
@@ -545,6 +549,17 @@ impl CloudHypervisorRunner {
                 })
                 .collect(),
         )?;
+        #[cfg(target_os = "linux")]
+        let config = if self.live_resize_headroom {
+            let (max_vcpus, memory_hotplug_mib) =
+                CloudHypervisorConfig::default_live_resize_headroom(
+                    request.vcpus,
+                    request.memory_mib,
+                );
+            config.with_live_resize_headroom(max_vcpus, memory_hotplug_mib)?
+        } else {
+            config
+        };
         #[cfg(target_os = "linux")]
         let admitting = std::time::Instant::now();
         #[cfg(target_os = "linux")]
@@ -4890,6 +4905,8 @@ mod tests {
             artifacts: AdmittedArtifacts::for_test(artifact.clone(), artifact.clone(), artifact),
             #[cfg(target_os = "linux")]
             isolate_vmm_netns: false,
+            #[cfg(target_os = "linux")]
+            live_resize_headroom: false,
             #[cfg(target_os = "macos")]
             vz_protocol: crate::vz::ProtocolCache::default(),
         };

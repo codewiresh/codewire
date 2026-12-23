@@ -145,7 +145,14 @@ pub struct CloudHypervisorConfig {
     pub vmm_log: PathBuf,
     pub vsock_cid: u32,
     pub vcpus: u8,
+    /// Optional upper vCPU ceiling (`--cpus boot=B,max=M`) for live CPU
+    /// hotplug via `PUT /api/v1/vm.resize` (#8550). Defaults to `None` (`max=B`).
+    pub max_vcpus: Option<u8>,
     pub memory_mib: u32,
+    /// Optional `virtio-mem` hotplug headroom in MiB (`hotplug_method=virtio-mem,
+    /// hotplug_size=HM`) for live RAM growth via `PUT /api/v1/vm.resize` (#8550).
+    /// Must be a positive multiple of 128 MiB when set.
+    pub memory_hotplug_mib: Option<u32>,
     pub virtiofs: Vec<VirtioFsConfig>,
     /// `vms/<id>/checkpoints`, the one directory Landlock lets the VMM write
     /// into, where it writes VM checkpoints (#3046 R4).
@@ -342,7 +349,9 @@ impl CloudHypervisorConfig {
             vmm_log,
             vsock_cid,
             vcpus,
+            max_vcpus: None,
             memory_mib,
+            memory_hotplug_mib: None,
             virtiofs: Vec::new(),
             checkpoint_dir: None,
             verbose_kernel_boot: false,
@@ -444,6 +453,36 @@ impl CloudHypervisorConfig {
         self
     }
 
+    /// Configure Cloud Hypervisor CPU and `virtio-mem` hotplug ceilings so
+    /// `PUT /api/v1/vm.resize` can grow CPU and RAM live in place (#8550).
+    pub fn with_live_resize_headroom(
+        mut self,
+        max_vcpus: Option<u8>,
+        memory_hotplug_mib: Option<u32>,
+    ) -> Result<Self, CloudHypervisorConfigError> {
+        self.max_vcpus = max_vcpus;
+        self.memory_hotplug_mib = memory_hotplug_mib;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Compute the default `metal-v2` live-resize hotplug headroom
+    /// (`max_vcpus = 32`, `hotplug_size` up to 32 GiB aligned to 128 MiB).
+    pub fn default_live_resize_headroom(vcpus: u8, memory_mib: u32) -> (Option<u8>, Option<u32>) {
+        const MAX_VCPUS: u8 = 32;
+        const MAX_MEMORY_MIB: u32 = 32_768;
+        const ALIGN_MIB: u32 = 128;
+
+        let max_vcpus = Some(vcpus.max(MAX_VCPUS));
+        let memory_hotplug_mib = if memory_mib < MAX_MEMORY_MIB {
+            let headroom = (MAX_MEMORY_MIB - memory_mib).div_ceil(ALIGN_MIB) * ALIGN_MIB;
+            (headroom > 0).then_some(headroom)
+        } else {
+            None
+        };
+        (max_vcpus, memory_hotplug_mib)
+    }
+
     pub fn with_image_disk(
         mut self,
         disk: Option<PathBuf>,
@@ -460,7 +499,19 @@ impl CloudHypervisorConfig {
         if self.vcpus == 0 || self.vcpus > 32 {
             return Err(CloudHypervisorConfigError::InvalidCpuCount);
         }
+        if let Some(max_vcpus) = self.max_vcpus
+            && (max_vcpus < self.vcpus || max_vcpus > 32)
+        {
+            return Err(CloudHypervisorConfigError::InvalidCpuCount);
+        }
         if !(128..=65_536).contains(&self.memory_mib) {
+            return Err(CloudHypervisorConfigError::InvalidMemorySize);
+        }
+        if let Some(hotplug_mib) = self.memory_hotplug_mib
+            && (hotplug_mib == 0
+                || !hotplug_mib.is_multiple_of(128)
+                || self.memory_mib.saturating_add(hotplug_mib) > 65_536)
+        {
             return Err(CloudHypervisorConfigError::InvalidMemorySize);
         }
         if self.virtiofs.len() > MAX_DIRECT_SHARES {
@@ -548,24 +599,25 @@ impl CloudHypervisorConfig {
             cmdline.push_str(&layout);
         }
         push_option(&mut arguments, "--cmdline", cmdline);
+        let max_vcpus = self.max_vcpus.unwrap_or(self.vcpus);
         push_option(
             &mut arguments,
             "--cpus",
-            format!("boot={0},max={0}", self.vcpus),
+            format!("boot={},max={max_vcpus}", self.vcpus),
         );
-        push_option(
-            &mut arguments,
-            "--memory",
-            format!(
-                "size={}M,shared={},mergeable=off",
-                self.memory_mib,
-                if self.uses_shared_memory() {
-                    "on"
-                } else {
-                    "off"
-                }
+        let shared = if self.uses_shared_memory() {
+            "on"
+        } else {
+            "off"
+        };
+        let memory_arg = match self.memory_hotplug_mib {
+            Some(hotplug_mib) => format!(
+                "size={}M,hotplug_method=virtio-mem,hotplug_size={}M,shared={shared},mergeable=off",
+                self.memory_mib, hotplug_mib
             ),
-        );
+            None => format!("size={}M,shared={shared},mergeable=off", self.memory_mib),
+        };
+        push_option(&mut arguments, "--memory", memory_arg);
         if self.uses_free_page_reporting() {
             push_option(&mut arguments, "--balloon", STANDARD_BALLOON_VALUE);
         }
@@ -1782,6 +1834,58 @@ mod tests {
         assert!(matches!(
             legacy.with_state_disk_is_block(true),
             Err(CloudHypervisorConfigError::InvalidDiskLayout)
+        ));
+    }
+
+    #[test]
+    fn live_resize_headroom_emits_max_vcpus_and_virtio_mem_hotplug_size() {
+        let (max_vcpus, hotplug_mib) = CloudHypervisorConfig::default_live_resize_headroom(2, 2048);
+        assert_eq!(max_vcpus, Some(32));
+        assert_eq!(hotplug_mib, Some(30_720));
+
+        let mut cfg = config();
+        cfg.vcpus = 2;
+        cfg.memory_mib = 2048;
+        let cfg = cfg
+            .with_hosted_egress(Some(HostedEgressMode::Broker))
+            .with_live_resize_headroom(max_vcpus, hotplug_mib)
+            .unwrap();
+        let command = cfg.command().unwrap();
+        command.validate_allowlist().unwrap();
+
+        let cpus_val = command
+            .arguments()
+            .windows(2)
+            .find(|pair| pair[0] == "--cpus")
+            .map(|pair| pair[1].to_str().unwrap())
+            .unwrap();
+        assert_eq!(cpus_val, "boot=2,max=32");
+
+        let mem_val = command
+            .arguments()
+            .windows(2)
+            .find(|pair| pair[0] == "--memory")
+            .map(|pair| pair[1].to_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            mem_val,
+            "size=2048M,hotplug_method=virtio-mem,hotplug_size=30720M,shared=on,mergeable=off"
+        );
+
+        // Invalid headroom bounds must be refused by validation.
+        let mut bad_cpu = config();
+        bad_cpu.vcpus = 4;
+        assert!(matches!(
+            bad_cpu.with_live_resize_headroom(Some(2), None),
+            Err(CloudHypervisorConfigError::InvalidCpuCount)
+        ));
+        assert!(matches!(
+            config().with_live_resize_headroom(Some(64), None),
+            Err(CloudHypervisorConfigError::InvalidCpuCount)
+        ));
+        assert!(matches!(
+            config().with_live_resize_headroom(None, Some(100)),
+            Err(CloudHypervisorConfigError::InvalidMemorySize)
         ));
     }
 }

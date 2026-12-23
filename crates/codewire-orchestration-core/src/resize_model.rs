@@ -12,6 +12,7 @@ use crate::errors::coded_owned;
 use crate::runtime::ResizeState;
 use crate::sandbox::template::{
     RUNTIME_CLASS_COMMODITY, RUNTIME_CLASS_COMMODITY_32G, RUNTIME_CLASS_RUNC,
+    RUNTIME_PROFILE_METAL_V2,
 };
 
 pub const ACTIVE_OPERATION_STATES: [&str; 3] = ["pending", "applying", "restarting"];
@@ -197,6 +198,21 @@ pub fn classify_execution_mode(
         ));
     }
     let runtime_class = pod.runtime_class_name.as_str();
+    if runtime_class == RUNTIME_PROFILE_METAL_V2 {
+        if desired.disk_gb > previous.disk_gb {
+            return Ok((
+                EnvironmentResizeExecutionMode::Restart,
+                format!(
+                    "runtime class {runtime_class} attaches the workspace disk when the VM boots; \
+                     its filesystem grows only in a replacement VM"
+                ),
+            ));
+        }
+        return Ok((
+            EnvironmentResizeExecutionMode::InPlace,
+            "CPU and memory will be applied live via Cloud Hypervisor vm.resize".into(),
+        ));
+    }
     if STATIC_VM_RUNTIME_CLASSES.contains(&runtime_class) {
         // Memory shrink already returned above, so memory is equal or larger.
         if desired.memory_mb > previous.memory_mb {

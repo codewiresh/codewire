@@ -391,5 +391,45 @@ async fn ch_api_vm_resize_and_resize_disk_encode_valid_http_requests() {
 
     assert!(requests[1].starts_with("PUT /api/v1/vm.resize-disk HTTP/1.1\r\n"));
     assert!(requests[1].contains("\"id\":\"cw-state\""));
-    assert!(requests[1].contains("\"size\":64424509440"));
+    assert!(requests[1].contains("\"desired_size\":64424509440"));
+}
+
+#[tokio::test]
+async fn ch_api_vm_resize_omits_unchanged_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("ch.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        requests
+    });
+
+    ch_api::vm_resize(&sock, Some(4), None, Duration::from_secs(5))
+        .await
+        .unwrap();
+    ch_api::vm_resize(
+        &sock,
+        None,
+        Some(4096 * 1024 * 1024),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let requests = server.await.unwrap();
+    assert!(requests[0].contains("\"desired_vcpus\":4"));
+    assert!(!requests[0].contains("desired_ram"));
+    assert!(requests[1].contains("\"desired_ram\":4294967296"));
+    assert!(!requests[1].contains("desired_vcpus"));
 }

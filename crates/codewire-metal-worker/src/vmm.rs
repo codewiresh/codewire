@@ -310,16 +310,26 @@ impl CloudHypervisorArgs {
                 // Restore modes carry rewritten per-VM `landlock_rules` in
                 // `restore/config.json`, and all modes also apply `pre_exec`
                 // Landlock confinement before exec.
+                let max_vcpus = spec.resources.vcpus.clamp(32, 256);
+                let memory_arg = if spec.resources.memory_mib < 32_768 {
+                    let hotplug_mib = (32_768 - spec.resources.memory_mib).div_ceil(128) * 128;
+                    format!(
+                        "size={}M,hotplug_method=virtio-mem,hotplug_size={}M,shared=off,mergeable=off",
+                        spec.resources.memory_mib, hotplug_mib
+                    )
+                } else {
+                    format!(
+                        "size={}M,shared=off,mergeable=off",
+                        spec.resources.memory_mib
+                    )
+                };
                 args.extend([
                     "--landlock-rules".to_owned(),
                     format!("path={},access=rw", spec.vm_state_dir.display()),
                     "--cpus".to_owned(),
-                    format!("boot={}", spec.resources.vcpus),
+                    format!("boot={},max={max_vcpus}", spec.resources.vcpus),
                     "--memory".to_owned(),
-                    format!(
-                        "size={}M,shared=off,mergeable=off",
-                        spec.resources.memory_mib
-                    ),
+                    memory_arg,
                     "--balloon".to_owned(),
                     STANDARD_BALLOON_VALUE.to_owned(),
                     "--kernel".to_owned(),
@@ -598,22 +608,46 @@ pub trait VmmBackend: Send + Sync {
     async fn pause(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     async fn resume(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     /// Resize a running VMM's vCPUs and/or RAM in place via Cloud Hypervisor's
-    /// `PUT /api/v1/vm.resize` API (#8550).
+    /// `PUT /api/v1/vm.resize` API (#8550). Only changed dimensions are sent so
+    /// a CPU-only resize never triggers memory hotplug and vice versa.
     async fn resize(
         &self,
         _vm_id: &str,
         handle: &VmmHandle,
-        resources: VmResources,
+        desired_vcpus: Option<u32>,
+        desired_memory_mib: Option<u32>,
     ) -> Result<(), WorkerError> {
-        resources.validate().map_err(WorkerError::InvalidRequest)?;
-        let desired_vcpus = u8::try_from(resources.vcpus).map_err(|_| {
-            WorkerError::InvalidRequest(format!("vcpus {} exceeds u8 range", resources.vcpus))
-        })?;
-        let desired_ram = u64::from(resources.memory_mib).saturating_mul(1024 * 1024);
+        let desired_vcpus = match desired_vcpus {
+            Some(vcpus) => {
+                if vcpus == 0 || vcpus > 256 {
+                    return Err(WorkerError::InvalidRequest(format!(
+                        "vcpus {vcpus} must be in 1..=256"
+                    )));
+                }
+                Some(u8::try_from(vcpus).map_err(|_| {
+                    WorkerError::InvalidRequest(format!("vcpus {vcpus} exceeds u8 range"))
+                })?)
+            }
+            None => None,
+        };
+        let desired_ram = match desired_memory_mib {
+            Some(mib) => {
+                if !(128..=1_048_576).contains(&mib) {
+                    return Err(WorkerError::InvalidRequest(format!(
+                        "memory_mib {mib} must be in 128..=1048576"
+                    )));
+                }
+                Some(u64::from(mib).saturating_mul(1024 * 1024))
+            }
+            None => None,
+        };
+        if desired_vcpus.is_none() && desired_ram.is_none() {
+            return Ok(());
+        }
         ch_api::vm_resize(
             &handle.api_socket,
-            Some(desired_vcpus),
-            Some(desired_ram),
+            desired_vcpus,
+            desired_ram,
             ch_api::DEFAULT_CH_API_TIMEOUT,
         )
         .await
@@ -1262,9 +1296,23 @@ impl VmmBackend for InProcessVmmBackend {
         &self,
         vm_id: &str,
         _handle: &VmmHandle,
-        resources: VmResources,
+        desired_vcpus: Option<u32>,
+        desired_memory_mib: Option<u32>,
     ) -> Result<(), WorkerError> {
-        resources.validate().map_err(WorkerError::InvalidRequest)?;
+        if let Some(vcpus) = desired_vcpus
+            && (vcpus == 0 || vcpus > 256)
+        {
+            return Err(WorkerError::InvalidRequest(format!(
+                "vcpus {vcpus} must be in 1..=256"
+            )));
+        }
+        if let Some(mib) = desired_memory_mib
+            && !(128..=1_048_576).contains(&mib)
+        {
+            return Err(WorkerError::InvalidRequest(format!(
+                "memory_mib {mib} must be in 128..=1048576"
+            )));
+        }
         if self.fail_resize.load(Ordering::Acquire) {
             return Err(WorkerError::Vmm(format!(
                 "injected vm.resize failure for VM {vm_id}"
@@ -1495,9 +1543,11 @@ mod tests {
         assert!(
             built
                 .args
-                .iter()
-                .any(|a| a == "size=4096M,shared=off,mergeable=off")
+                .windows(2)
+                .any(|w| w[0] == "--cpus" && w[1] == "boot=2,max=32")
         );
+        assert!(built.args.iter().any(|a| a
+            == "size=4096M,hotplug_method=virtio-mem,hotplug_size=28672M,shared=off,mergeable=off"));
         assert!(!built.args.iter().any(|a| a.contains("shared=on")));
         assert!(built.args.iter().any(|a| a == "--seccomp"));
         assert!(built.args.iter().any(|a| a == "--landlock"));
