@@ -321,14 +321,39 @@ pub(super) fn container_fds() -> [Option<std::os::fd::RawFd>; 4] {
     ]
 }
 
-/// Between fork and exec of runc: places `fds` as descriptors 4 and on,
-/// inherited. Only dup2 and fcntl, so it is safe there. False on failure.
-pub(super) fn place_container_fds(fds: [Option<std::os::fd::RawFd>; 4]) -> bool {
-    (4..).zip(fds).all(|(target, fd)| {
-        fd.is_none_or(|fd| {
+/// Between fork and exec of runc: places `fds` as descriptors 4..=7,
+/// inherited, and closes any `None` slot so sparse `--preserve-fds` ranges
+/// never leak an unrelated guest PID 1 descriptor into the container.
+/// Relocates any source descriptor in 4..=7 first so an earlier `dup2` cannot
+/// clobber a later source descriptor. Only async-signal-safe syscalls are
+/// used. False on failure.
+pub(super) fn place_container_fds(mut fds: [Option<std::os::fd::RawFd>; 4]) -> bool {
+    const FIRST_TARGET: libc::c_int = 4;
+    const AFTER_TARGETS: libc::c_int = FIRST_TARGET + 4;
+    for slot in &mut fds {
+        if let Some(fd) = *slot
+            && (FIRST_TARGET..AFTER_TARGETS).contains(&fd)
+        {
+            // SAFETY: `fd` is an open descriptor; F_DUPFD_CLOEXEC is
+            // async-signal-safe and ensures the temporary copy closes on exec.
+            let relocated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, AFTER_TARGETS) };
+            if relocated == -1 {
+                return false;
+            }
+            *slot = Some(relocated);
+        }
+    }
+    (FIRST_TARGET..).zip(fds).all(|(target, fd)| match fd {
+        Some(fd) => {
             // SAFETY: dup2 and fcntl on open descriptors, async-signal-safe.
             unsafe { libc::dup2(fd, target) != -1 && libc::fcntl(target, libc::F_SETFD, 0) != -1 }
-        })
+        }
+        None => {
+            // SAFETY: closing an unused target slot (ignoring EBADF) prevents
+            // a sparse `--preserve-fds` range from leaking an unrelated fd.
+            let _ = unsafe { libc::close(target) };
+            true
+        }
     })
 }
 
@@ -592,5 +617,73 @@ mod tests {
         let client = std::os::unix::net::UnixStream::connect(&sock).unwrap();
         let (_server, _) = listener.accept().unwrap();
         drop(client);
+    }
+
+    #[test]
+    fn place_container_fds_closes_sparse_slots_and_avoids_target_collisions() {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt as _;
+
+        let (r0, mut w0) = UnixStream::pair().unwrap();
+        let (r1, mut w1) = UnixStream::pair().unwrap();
+        let (r3, mut w3) = UnixStream::pair().unwrap();
+        let (stray_r, mut stray_w) = UnixStream::pair().unwrap();
+        w0.write_all(b"daemon").unwrap();
+        w1.write_all(b"log").unwrap();
+        w3.write_all(b"ssh").unwrap();
+        stray_w.write_all(b"leak").unwrap();
+        drop((w0, w1, w3, stray_w));
+
+        let fd0 = r0.as_raw_fd();
+        let fd1 = r1.as_raw_fd();
+        let fd3 = r3.as_raw_fd();
+        let stray_fd = stray_r.as_raw_fd();
+
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            concat!(
+                "v4=$(cat <&4); v5=$(cat <&5); v7=$(cat <&7); ",
+                "if [ -e /proc/self/fd/6 ]; then echo LEAK6; exit 1; fi; ",
+                "printf '%s:%s:%s' \"$v4\" \"$v5\" \"$v7\""
+            ),
+        ]);
+        // SAFETY: only async-signal-safe dup2/fcntl/close calls between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                // Stage source descriptors directly inside the target range 4..=7
+                // in colliding order, plus an inherited stray descriptor at 6, to
+                // prove `place_container_fds` relocates collisions and closes `None`.
+                let s0 = libc::fcntl(fd0, libc::F_DUPFD_CLOEXEC, 16);
+                let s1 = libc::fcntl(fd1, libc::F_DUPFD_CLOEXEC, 16);
+                let s3 = libc::fcntl(fd3, libc::F_DUPFD_CLOEXEC, 16);
+                let stray = libc::fcntl(stray_fd, libc::F_DUPFD_CLOEXEC, 16);
+                if s0 == -1 || s1 == -1 || s3 == -1 || stray == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::dup2(s1, 4) == -1
+                    || libc::dup2(s0, 5) == -1
+                    || libc::dup2(stray, 6) == -1
+                    || libc::fcntl(6, libc::F_SETFD, 0) == -1
+                    || libc::dup2(s3, 7) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if !place_container_fds([Some(5), Some(4), None, Some(7)]) {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        drop((r0, r1, r3, stray_r));
+        assert!(
+            output.status.success(),
+            "child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "daemon:log:ssh");
     }
 }

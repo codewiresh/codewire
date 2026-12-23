@@ -76,7 +76,9 @@ pub fn take() -> Option<std::net::TcpListener> {
 /// Cloned rather than taken so post-hibernate rebind can restart workspace
 /// access on the same inherited listener (#8544).
 pub fn clone_ssh() -> Option<std::os::unix::net::UnixListener> {
-    let guard = INHERITED_SSH.lock().ok()?;
+    let guard = INHERITED_SSH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let listener = guard.as_ref()?;
     let cloned = listener.try_clone().ok()?;
     cloned.set_nonblocking(true).ok()?;

@@ -187,7 +187,7 @@ same process:
   proxy for `cw ssh` and the setup health check. In hosted VMs (`standard`
   and Metal V2), guest PID 1 binds a root-only Unix domain socket outside the
   workspace container's mount namespace, passes that listening descriptor
-  exclusively to the undumpable hosted daemon (`CODEWIRE_WORKSPACE_SSH_LISTEN_FD=10`),
+  exclusively to the undumpable hosted daemon (`CODEWIRE_WORKSPACE_SSH_LISTEN_FD=11`),
   and splices host-CID vsock `7782` connections to it; the hosted daemon
   verifies `SO_PEERCRED` (`uid == 0`) and never binds guest TCP `2222`, so
   unprivileged in-VM users and Docker containers cannot connect or escalate
