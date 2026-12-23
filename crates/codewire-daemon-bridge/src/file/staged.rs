@@ -6,12 +6,12 @@
 //! upload reports, is what reached the daemon. A buffered tail that is never
 //! flushed is lost with the request, and a resumed upload sends it again.
 //!
-//! Whole-file staging (`UploadFile`, `WriteFiles`) pipelines up to
-//! [`UPLOAD_MAX_IN_FLIGHT`] non-overlapping writes concurrently because its
-//! private staging file is removed on any error or cancellation. Resumable
-//! part uploads (`UploadFilePart`) keep strictly sequential writes
-//! (`max_in_flight = 1`) so an interrupted part never leaves sparse holes
-//! ahead of its confirmed byte offset.
+//! Whole-file staging (`UploadFile`, `WriteFiles`) and resumable part uploads
+//! (`UploadFilePart`) pipeline up to [`UPLOAD_MAX_IN_FLIGHT`] non-overlapping
+//! writes concurrently. Whole-file staging removes its private staging file on
+//! failure; resumable part uploads abort in-flight writes and truncate the
+//! staging file back to [`StagedWrites::written`] so an interrupted part never
+//! leaves sparse holes ahead of its confirmed contiguous byte offset.
 
 use std::collections::VecDeque;
 
@@ -40,14 +40,7 @@ pub(super) struct StagedWrites {
 }
 
 impl StagedWrites {
-    /// A strictly sequential staging writer for resumable part uploads that
-    /// already hold `written` bytes on disk.
-    pub(super) fn new(path: String, written: i64) -> Self {
-        Self::with_concurrency(path, written, 1)
-    }
-
-    /// A pipelined staging writer for whole-file uploads whose private staging
-    /// file is removed on failure or cancellation.
+    /// A pipelined staging writer starting at `written` bytes on disk.
     pub(super) fn pipelined(path: String, written: i64) -> Self {
         Self::with_concurrency(path, written, UPLOAD_MAX_IN_FLIGHT)
     }
@@ -63,9 +56,25 @@ impl StagedWrites {
         }
     }
 
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
     /// The bytes confirmed on disk; in-flight and buffered bytes are not counted.
     pub(super) fn written(&self) -> i64 {
         self.written
+    }
+
+    /// Whether any write past the confirmed contiguous offset was dispatched
+    /// and may have landed out of order.
+    pub(super) fn has_unconfirmed_writes(&self) -> bool {
+        self.next_offset > self.written
+    }
+
+    /// Records that the staging file on disk was truncated back to
+    /// [`Self::written`].
+    pub(super) fn mark_truncated(&mut self) {
+        self.next_offset = self.written;
     }
 
     /// Appends `bytes`, writing each full batch as it fills.
@@ -95,10 +104,30 @@ impl StagedWrites {
         Ok(())
     }
 
-    /// Aborts every in-flight daemon write and waits for their tasks to stop so
-    /// subsequent staging removal cannot race a late write.
+    /// Drains any contiguous leading writes that have already completed, then
+    /// aborts every remaining in-flight daemon write and waits for their tasks
+    /// to stop so subsequent cleanup or truncation cannot race a late write.
     pub(super) async fn abort(&mut self) {
         self.buffer.clear();
+        while self
+            .in_flight
+            .front()
+            .is_some_and(|(_, handle)| handle.is_finished())
+        {
+            let Some((expected, handle)) = self.in_flight.pop_front() else {
+                break;
+            };
+            match handle.await {
+                Ok(Ok(written)) if written == expected => {
+                    if let Some(next) = self.written.checked_add(written) {
+                        self.written = next;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
         while let Some((_, handle)) = self.in_flight.pop_front() {
             handle.abort();
             let _ = handle.await;

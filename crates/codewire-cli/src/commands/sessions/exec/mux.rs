@@ -173,10 +173,11 @@ pub(crate) enum MuxOutcome {
     Fallback,
 }
 
-/// Remove all `cw exec` mux sockets belonging to `config_dir` (called on
-/// `cw login` and `cw logout`). Workers notice their unlinked socket identity
-/// and exit cleanly.
+/// Remove all `cw exec` mux sockets and cached target names belonging to
+/// `config_dir` (called on `cw login` and `cw logout`). Workers notice their
+/// unlinked socket identity and exit cleanly.
 pub(crate) fn forget_all(config_dir: &Path) {
+    super::name_cache::forget_all(config_dir);
     let dir = codewire_local_vmm::socket_dir::predicted(config_dir);
     let Ok(root) = PrivateRoot::open(&dir) else {
         return;
@@ -193,6 +194,31 @@ pub(crate) fn forget_all(config_dir: &Path) {
             let _ = root.remove_private_socket(Path::new(text));
         }
     }
+}
+
+/// Whether a warm mux socket file currently exists for this target and auth
+/// context. Used to widen the fast path for unplaced `cw exec` without
+/// risking local-vs-cloud ambiguity on cold runs.
+pub(super) fn has_warm_socket(
+    config_dir: &Path,
+    platform: &ResolvedPlatformConfig,
+    org_id: &str,
+    environment_id: &str,
+) -> bool {
+    if !mux_enabled() {
+        return false;
+    }
+    let Some(digest) = auth_digest_hex(
+        config_dir,
+        &platform.server_url,
+        org_id,
+        environment_id,
+        platform,
+    ) else {
+        return false;
+    };
+    let dir = codewire_local_vmm::socket_dir::predicted(config_dir);
+    PrivateRoot::open(&dir).is_ok() && dir.join(socket_name(&digest)).exists()
 }
 
 pub(super) fn mux_enabled() -> bool {

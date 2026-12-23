@@ -474,11 +474,11 @@ impl PartServer {
                 finished: false,
             });
         }
-        assert_eq!(
-            offset,
-            server.held.len() as u64,
-            "a part starts where the held bytes end"
-        );
+        if offset != server.held.len() as u64 {
+            return Err(PartError::OffsetMismatch {
+                held: Some(server.held.len() as u64),
+            });
+        }
         if let Some(keep) = server.fail_after.pop_front() {
             server
                 .held
@@ -505,7 +505,7 @@ fn source_file(len: usize) -> (tempfile::TempDir, PathBuf, Vec<u8>) {
     (dir, path, data)
 }
 
-const TEST_PART: u64 = 100 * 1024;
+const TEST_PART: u64 = CHUNK_BYTES as u64 + 64 * 1024;
 
 #[tokio::test(start_paused = true)]
 async fn a_large_upload_goes_in_parts_and_a_failed_part_resumes_from_what_the_server_holds() {
@@ -526,9 +526,8 @@ async fn a_large_upload_goes_in_parts_and_a_failed_part_resumes_from_what_the_se
     assert_eq!(
         server.offsets,
         [
-            (0, false),     // where to start
-            (0, false),     // the part that failed after 5000 bytes
-            (0, false),     // where to resume
+            (0, false),     // fresh upload starts directly without an empty probe
+            (0, false),     // where to resume after failure
             (5_000, false), // resumed
             (5_000 + part, false),
             (5_000 + 2 * part, true), // the shorter last part
@@ -539,7 +538,7 @@ async fn a_large_upload_goes_in_parts_and_a_failed_part_resumes_from_what_the_se
 #[tokio::test(start_paused = true)]
 async fn a_rerun_resumes_without_sending_what_the_server_already_holds() {
     let (_dir, path, data) = source_file(2 * TEST_PART as usize + 3);
-    let held = 150 * 1024;
+    let held = TEST_PART as usize + 150 * 1024;
     let server = Mutex::new(PartServer {
         held: data[..held].to_vec(),
         ..Default::default()

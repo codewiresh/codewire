@@ -143,14 +143,32 @@ pub(crate) async fn copy_download<R: RemoteFs>(
     local_dst: &Path,
     recursive: bool,
 ) -> anyhow::Result<CopySummary> {
+    if !recursive {
+        return match remote.download_file(remote_src, local_dst).await {
+            Ok(bytes) => Ok(CopySummary::File { bytes }),
+            Err(error) if is_directory_error(&error) => bail!(
+                "download: remote path {env_label}:{remote_src} is a directory; pass `-r` to copy directories"
+            ),
+            Err(error) if is_invalid_argument_error(&error) => {
+                // Backward compatibility with servers predating `IS_DIRECTORY`:
+                // probe only on an `InvalidArgument` error so regular downloads
+                // never pay an upfront `StatFile` round trip.
+                if let Ok(RemoteStat::Found(entry)) = remote.stat(remote_src).await
+                    && entry.is_dir
+                {
+                    bail!(
+                        "download: remote path {env_label}:{remote_src} is a directory; pass `-r` to copy directories"
+                    );
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        };
+    }
+
     match remote.stat(remote_src).await? {
         RemoteStat::NotFound(error) => Err(error),
         RemoteStat::Found(entry) if entry.is_dir => {
-            if !recursive {
-                bail!(
-                    "download: remote path {env_label}:{remote_src} is a directory; pass `-r` to copy directories"
-                );
-            }
             if let Ok(metadata) = tokio::fs::metadata(local_dst).await
                 && !metadata.is_dir()
             {
@@ -166,6 +184,45 @@ pub(crate) async fn copy_download<R: RemoteFs>(
             Ok(CopySummary::File { bytes })
         }
     }
+}
+
+fn is_directory_error(error: &anyhow::Error) -> bool {
+    const IS_DIRECTORY_REASON: &str = "IS_DIRECTORY";
+    error.chain().any(|cause| {
+        if let Some(err) = cause.downcast_ref::<codewire_client::ClientError>() {
+            return err.reason() == Some(IS_DIRECTORY_REASON);
+        }
+        if let Some(err) = cause.downcast_ref::<connectrpc::ConnectError>() {
+            return codewire_client::ClientError::from(err.clone()).reason()
+                == Some(IS_DIRECTORY_REASON);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(codewire_local_vmm::public_client::NativePublicClientError::Rpc(err)) =
+            cause.downcast_ref::<codewire_local_vmm::public_client::NativePublicClientError>()
+        {
+            return codewire_client::ClientError::from(err.clone()).reason()
+                == Some(IS_DIRECTORY_REASON);
+        }
+        false
+    })
+}
+
+fn is_invalid_argument_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(err) = cause.downcast_ref::<codewire_client::ClientError>() {
+            return err.code() == codewire_client::ErrorCode::InvalidArgument;
+        }
+        if let Some(err) = cause.downcast_ref::<connectrpc::ConnectError>() {
+            return err.code == codewire_client::ErrorCode::InvalidArgument;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(codewire_local_vmm::public_client::NativePublicClientError::Rpc(err)) =
+            cause.downcast_ref::<codewire_local_vmm::public_client::NativePublicClientError>()
+        {
+            return err.code == codewire_client::ErrorCode::InvalidArgument;
+        }
+        false
+    })
 }
 
 async fn download_directory_tree<R: RemoteFs>(

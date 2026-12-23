@@ -399,3 +399,100 @@ async fn a_part_open_at_the_drain_deadline_keeps_its_written_bytes_for_the_next(
     assert!(staging_files(harness.workspace_root()).is_empty());
     harness.shutdown().await;
 }
+
+fn assert_error_info(
+    error: &connectrpc::ConnectError,
+    expected: &codewire_proto::google::rpc::ErrorInfo,
+) {
+    let expected_detail = connectrpc::ErrorDetail::from_message("google.rpc.ErrorInfo", expected);
+    assert!(
+        error
+            .details
+            .iter()
+            .any(|detail| detail.type_url == expected_detail.type_url
+                && detail.value == expected_detail.value),
+        "expected ErrorInfo {expected:?} in {:?}",
+        error.details
+    );
+}
+
+#[tokio::test]
+async fn pipelined_part_upload_writes_more_than_window_and_reports_structured_mismatch() {
+    let harness = DaemonHarness::spawn().await;
+    let bridge = bridge(harness.client().await);
+    let destination = harness.workspace_root().join("pipelined.bin");
+    let path = destination.to_string_lossy().into_owned();
+    let batch = staged::UPLOAD_WRITE_BYTES;
+    let data = payload(5 * batch + 123);
+    let split = 4 * batch + 7;
+
+    let first = send_part(&bridge, &path, 0, false, &data[..split])
+        .await
+        .expect("first pipelined part")
+        .body;
+    assert_eq!(first.size, i64::try_from(split).unwrap());
+    assert!(!first.finished);
+
+    let mismatch = send_part(&bridge, &path, 0, false, &data[..16])
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch.code, connectrpc::ErrorCode::FailedPrecondition);
+    assert_error_info(
+        &mismatch,
+        &codewire_proto::google::rpc::ErrorInfo {
+            reason: UPLOAD_PART_OFFSET_MISMATCH_REASON.into(),
+            domain: ERROR_INFO_DOMAIN.into(),
+            metadata: [(UPLOAD_PART_HELD_BYTES_KEY.into(), split.to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    );
+
+    let final_part = send_part(&bridge, &path, split, true, &data[split..])
+        .await
+        .expect("final pipelined part")
+        .body;
+    assert_eq!(final_part.size, i64::try_from(data.len()).unwrap());
+    assert!(final_part.finished);
+    assert_eq!(std::fs::read(&destination).unwrap(), data);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn download_directory_returns_structured_is_directory_error() {
+    use buffa::{HasMessageView as _, Message as _};
+    let harness = DaemonHarness::spawn().await;
+    let bridge = bridge(harness.client().await);
+    let dir_path = harness.workspace_root().join("subdir");
+    std::fs::create_dir(&dir_path).unwrap();
+
+    let message = proto::DownloadFileRequest {
+        org_id: "org-test".into(),
+        environment_id: "env-test".into(),
+        path: dir_path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let body = bytes::Bytes::from(message.encode_to_vec());
+    let view = proto::DownloadFileRequest::decode_view(&body).expect("decode download view");
+    let error = match proto::FileService::download_file(
+        &bridge,
+        RequestContext::default(),
+        ServiceRequest::from_parts(&view, &body),
+    )
+    .await
+    {
+        Ok(_) => panic!("downloading a directory must fail"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
+    assert_error_info(
+        &error,
+        &codewire_proto::google::rpc::ErrorInfo {
+            reason: IS_DIRECTORY_REASON.into(),
+            domain: ERROR_INFO_DOMAIN.into(),
+            ..Default::default()
+        },
+    );
+    harness.shutdown().await;
+}

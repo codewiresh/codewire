@@ -4,6 +4,121 @@
 use super::*;
 use codewire_client::ErrorCode;
 
+pub(super) struct ResolvedPlatformMatch {
+    pub(super) org_id: String,
+    pub(super) client: codewire_client::CodewireClient,
+    pub(super) platform_match: Option<(String, EnvironmentMatchKind)>,
+}
+
+/// Resolves the org and environment match on the platform using a single
+/// shared `CodewireClient`, skipping `list_orgs` when a concrete org ID is
+/// already configured (falling back to `list_orgs` on error so stale-org
+/// diagnostics stay unchanged).
+pub(super) async fn resolve_platform_match(
+    globals: &Globals,
+    platform: &config::ResolvedPlatformConfig,
+    placement: Option<EnvironmentPlacement>,
+    target_ref: &str,
+    command: &str,
+) -> anyhow::Result<ResolvedPlatformMatch> {
+    let client = codewire_client(platform)?;
+    let environment_client = EnvironmentClient::from_client(client.clone());
+
+    if let Some(org_id) = direct_org_id(platform, globals.org.as_deref()) {
+        if placement == Some(EnvironmentPlacement::Platform)
+            && uuid::Uuid::parse_str(target_ref).is_ok()
+            && let Ok(environment) = environment_client
+                .get_environment(&org_id, target_ref)
+                .await
+        {
+            return Ok(ResolvedPlatformMatch {
+                org_id,
+                client,
+                platform_match: Some((environment.id, EnvironmentMatchKind::ExactId)),
+            });
+        }
+        if let Ok(environments) = environment_client.list_environments(&org_id, false).await {
+            let platform_match = resolve_platform_match_from_list(
+                &environment_client,
+                &org_id,
+                &environments,
+                target_ref,
+                command,
+            )
+            .await?;
+            return Ok(ResolvedPlatformMatch {
+                org_id,
+                client,
+                platform_match,
+            });
+        }
+    }
+
+    let organization_client = OrganizationClient::from_client(platform, client.clone());
+    let orgs = organization_client.list_orgs().await.context("list orgs")?;
+    let org_id = current_org_id(platform, &orgs)?;
+    let environments = environment_client
+        .list_environments(&org_id, false)
+        .await
+        .context("list environments")?;
+    let platform_match = resolve_platform_match_from_list(
+        &environment_client,
+        &org_id,
+        &environments,
+        target_ref,
+        command,
+    )
+    .await?;
+    Ok(ResolvedPlatformMatch {
+        org_id,
+        client,
+        platform_match,
+    })
+}
+
+async fn resolve_platform_match_from_list(
+    environment_client: &EnvironmentClient,
+    org_id: &str,
+    environments: &[Environment],
+    target_ref: &str,
+    command: &str,
+) -> anyhow::Result<Option<(String, EnvironmentMatchKind)>> {
+    let mut platform_match = find_environment_match(environments, target_ref)?;
+    // `cw ls` shows a create the platform ended, so the two commands that can
+    // answer for one find it too. A live environment of the same name wins.
+    if platform_match.is_none() && matches!(command, "info" | "rm") {
+        let failed: Vec<Environment> = environment_client
+            .list_environments_and_failed_creates(org_id, false)
+            .await
+            .context("list environments")?
+            .into_iter()
+            .filter(Environment::failed_create)
+            .collect();
+        platform_match = find_environment_match(&failed, target_ref)?;
+    }
+    // Owners and admins read a deleted Sandbox's audit log by ID (SPEC.md
+    // "Sandbox audit log"). When no live Sandbox matched, pass an ID-shaped
+    // reference to orchestration so `AuditService` resolves it under its own
+    // authorization rules.
+    if platform_match.is_none()
+        && matches!(command, "audit" | "policy log")
+        && super::audit::looks_like_deleted_environment_id(target_ref)
+    {
+        platform_match = Some((target_ref.to_owned(), EnvironmentMatchKind::ExactId));
+    }
+    Ok(platform_match)
+}
+
+enum ResolvedCpTarget {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    NativeLocal(String),
+    Platform {
+        environment_id: String,
+        org_id: Option<String>,
+        client: Option<Box<codewire_client::CodewireClient>>,
+    },
+}
+
 pub(super) async fn handle_unified_environment_cp(
     globals: &Globals,
     placement: Option<EnvironmentPlacement>,
@@ -15,10 +130,216 @@ pub(super) async fn handle_unified_environment_cp(
         (None, Some((environment, path))) => ("upload", environment.to_owned(), path.to_owned()),
         (None, None) => unreachable!("validated copy direction has one remote environment"),
     };
-    let target = resolve_unified_environment_target(globals, placement, &environment, "cp").await?;
+    let env = OsEnv;
+    let paths = ResolvePaths::from_env(&env)?;
+    let target = resolve_cp_target_with(globals, &paths, &env, placement, &environment).await?;
     copy(globals, target, args)
         .await
         .map_err(|error| transfer_failed(error, direction, &environment, &path))
+}
+
+async fn resolve_cp_target_with(
+    globals: &Globals,
+    paths: &ResolvePaths,
+    env: &impl config::Env,
+    placement: Option<EnvironmentPlacement>,
+    target_ref: &str,
+) -> anyhow::Result<ResolvedCpTarget> {
+    let target_ref = trimmed_required(target_ref, "environment")?;
+    #[cfg(unix)]
+    if resolve_host_reference(globals, target_ref, placement)
+        .await?
+        .is_some()
+    {
+        anyhow::bail!("trusted host environments don't support `cw cp`");
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let native = match placement {
+        Some(EnvironmentPlacement::Platform) => LocalAnswer::Absent,
+        Some(EnvironmentPlacement::Local) => match native_environment(target_ref).await? {
+            Some(environment) => return Ok(ResolvedCpTarget::NativeLocal(environment.name)),
+            None => return Err(lifecycle_output::no_local_environment(target_ref)),
+        },
+        None => LocalAnswer::ask(target_ref).await,
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if placement == Some(EnvironmentPlacement::Local) {
+        anyhow::bail!("local environments need Linux or macOS");
+    }
+
+    let platform = match resolve_platform(globals, paths, env) {
+        Ok(platform) => platform,
+        Err(error) if placement.is_none() => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            match native {
+                LocalAnswer::Found(environment) => {
+                    return Ok(ResolvedCpTarget::NativeLocal(environment.name));
+                }
+                LocalAnswer::Unavailable(local) => return Err(local),
+                LocalAnswer::Absent => {}
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    if platform.sandbox_api_socket.is_some() {
+        return Ok(ResolvedCpTarget::Platform {
+            environment_id: target_ref.to_owned(),
+            org_id: None,
+            client: None,
+        });
+    }
+    let resolved = resolve_platform_match(globals, &platform, placement, target_ref, "cp").await?;
+
+    if placement == Some(EnvironmentPlacement::Platform) {
+        let Some((id, _)) = resolved.platform_match else {
+            return Err(super::lifecycle_output::no_cloud_environment(target_ref));
+        };
+        return Ok(ResolvedCpTarget::Platform {
+            environment_id: id,
+            org_id: Some(resolved.org_id),
+            client: Some(Box::new(resolved.client)),
+        });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    match choose_placement(target_ref, native, resolved.platform_match, || {
+        ambiguous_environment_placement_error("cp", target_ref)
+    })? {
+        PlacementChoice::Local(environment) => Ok(ResolvedCpTarget::NativeLocal(environment.name)),
+        PlacementChoice::Cloud {
+            id,
+            local_unavailable,
+        } => {
+            if let Some(local) = &local_unavailable {
+                report_cloud_answered(target_ref, local);
+            }
+            Ok(ResolvedCpTarget::Platform {
+                environment_id: id,
+                org_id: Some(resolved.org_id),
+                client: Some(Box::new(resolved.client)),
+            })
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    match resolved.platform_match {
+        Some((id, _)) => Ok(ResolvedCpTarget::Platform {
+            environment_id: id,
+            org_id: Some(resolved.org_id),
+            client: Some(Box::new(resolved.client)),
+        }),
+        None => Err(super::lifecycle_output::no_environment_anywhere(target_ref)),
+    }
+}
+
+pub(super) async fn copy_cloud_resolved(
+    environment_client: &EnvironmentClient,
+    org_id: &str,
+    environment_id: &str,
+    args: EnvCpArgs,
+) -> anyhow::Result<()> {
+    let (src_remote, dst_remote) = env_cp_remote_paths(&args.src, &args.dst)?;
+    match (src_remote, dst_remote) {
+        (Some(_), Some(_)) | (None, None) => unreachable!("validated copy direction"),
+        (None, Some((dst_env, dst_path))) => {
+            let remote = CloudRemoteFs {
+                environment_client,
+                org_id,
+                environment_id,
+            };
+            let summary = transfer::directory::copy_upload(
+                &remote,
+                Path::new(&args.src),
+                dst_env,
+                dst_path,
+                args.recursive,
+            )
+            .await?;
+            match summary {
+                transfer::directory::CopySummary::File { .. } => {
+                    print!(
+                        "{}",
+                        format_env_cp_upload_text(&args.src, environment_id, dst_path)
+                    );
+                }
+                transfer::directory::CopySummary::Directory { files, bytes } => {
+                    print!(
+                        "{}",
+                        format_env_cp_upload_dir_text(
+                            &args.src,
+                            environment_id,
+                            dst_path,
+                            files,
+                            bytes,
+                        )
+                    );
+                }
+            }
+        }
+        (Some((src_env, src_path)), None) => {
+            let remote = CloudRemoteFs {
+                environment_client,
+                org_id,
+                environment_id,
+            };
+            let summary = transfer::directory::copy_download(
+                &remote,
+                src_env,
+                src_path,
+                Path::new(&args.dst),
+                args.recursive,
+            )
+            .await?;
+            match summary {
+                transfer::directory::CopySummary::File { bytes } => {
+                    print!(
+                        "{}",
+                        format_env_cp_download_text(environment_id, src_path, &args.dst, bytes)
+                    );
+                }
+                transfer::directory::CopySummary::Directory { files, bytes } => {
+                    print!(
+                        "{}",
+                        format_env_cp_download_dir_text(
+                            environment_id,
+                            src_path,
+                            &args.dst,
+                            files,
+                            bytes,
+                        )
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn part_error_from_client(error: codewire_client::ClientError) -> transfer::PartError {
+    if error.code() == ErrorCode::Unimplemented {
+        return transfer::PartError::Unsupported;
+    }
+    if error.code() == ErrorCode::FailedPrecondition {
+        if let Some(info) = error.error_info()
+            && info.reason() == "UPLOAD_PART_OFFSET_MISMATCH"
+        {
+            let held = info
+                .metadata()
+                .get("held_bytes")
+                .and_then(|value| value.parse::<u64>().ok());
+            return transfer::PartError::OffsetMismatch { held };
+        }
+        if let Some(held) = parse_part_offset_mismatch_message(error.message()) {
+            return transfer::PartError::OffsetMismatch { held: Some(held) };
+        }
+    }
+    transfer::PartError::Failed(crate::environment_client::display_client_error(error))
+}
+
+fn parse_part_offset_mismatch_message(message: &str) -> Option<u64> {
+    let rest = message.strip_prefix("the upload holds ")?;
+    let digits = rest.split_once(" bytes")?.0;
+    digits.parse::<u64>().ok()
 }
 
 /// `error` in the user's terms when the remote path is missing or refused:
@@ -67,11 +388,7 @@ fn rpc_code(error: &anyhow::Error) -> Option<ErrorCode> {
     })
 }
 
-async fn copy(
-    globals: &Globals,
-    target: UnifiedEnvironmentTarget,
-    args: EnvCpArgs,
-) -> anyhow::Result<()> {
+async fn copy(globals: &Globals, target: ResolvedCpTarget, args: EnvCpArgs) -> anyhow::Result<()> {
     let (src_remote, dst_remote) = env_cp_remote_paths(&args.src, &args.dst)?;
     let target_ref = src_remote
         .or(dst_remote)
@@ -79,7 +396,7 @@ async fn copy(
         .expect("validated copy direction has one remote environment");
     match target {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        UnifiedEnvironmentTarget::NativeLocal(name) => {
+        ResolvedCpTarget::NativeLocal(name) => {
             let client = native_environment_data_client(&name).await?;
             let remote = LocalVmRemoteFs { client: &client };
             match (src_remote, dst_remote) {
@@ -148,15 +465,36 @@ async fn copy(
                 _ => unreachable!("validated copy direction"),
             }
         }
-        UnifiedEnvironmentTarget::Platform(_) => {
-            let env = OsEnv;
-            let paths = ResolvePaths::from_env(&env)?;
-            let platform = resolve_platform(globals, &paths, &env)?;
-            let orgs = organization_client(&platform)?.list_orgs().await?;
-            let org_id = current_org_id(&platform, &orgs)?;
-            let environment_client = EnvironmentClient::new(&platform)?;
+        ResolvedCpTarget::Platform {
+            environment_id,
+            org_id,
+            client,
+        } => {
             let named = target_ref.to_owned();
-            match handle_env_cp_command(&environment_client, &org_id, args).await {
+            let result = match (org_id, client) {
+                (Some(org_id), Some(client)) => {
+                    let environment_client = EnvironmentClient::from_client(*client);
+                    copy_cloud_resolved(&environment_client, &org_id, &environment_id, args).await
+                }
+                _ => {
+                    let env = OsEnv;
+                    let paths = ResolvePaths::from_env(&env)?;
+                    let platform = resolve_platform(globals, &paths, &env)?;
+                    let client = codewire_client(&platform)?;
+                    let environment_client = EnvironmentClient::from_client(client.clone());
+                    let org_id = match direct_org_id(&platform, globals.org.as_deref()) {
+                        Some(org_id) => org_id,
+                        None => {
+                            let orgs = OrganizationClient::from_client(&platform, client)
+                                .list_orgs()
+                                .await?;
+                            current_org_id(&platform, &orgs)?
+                        }
+                    };
+                    handle_env_cp_command(&environment_client, &org_id, args).await
+                }
+            };
+            match result {
                 Err(error) => {
                     Err(crate::commands::explain_not_running(globals, Some(&named), error).await)
                 }
@@ -234,3 +572,7 @@ impl transfer::directory::RemoteFs for LocalVmRemoteFs<'_> {
             .context("download")
     }
 }
+
+#[cfg(test)]
+#[path = "cp_tests.rs"]
+mod tests;

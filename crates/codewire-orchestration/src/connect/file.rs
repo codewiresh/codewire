@@ -139,6 +139,17 @@ impl FileBackend for PlatformFileBackend {
         )
     }
 
+    fn is_directory(&self, request_id: Option<&str>) -> connectrpc::ConnectError {
+        render(
+            &AppError::Coded {
+                status: StatusCode::BAD_REQUEST,
+                code: "is_directory",
+                detail: "path is a directory".into(),
+            },
+            request_id,
+        )
+    }
+
     async fn daemon(
         &self,
         ctx: &RequestContext,

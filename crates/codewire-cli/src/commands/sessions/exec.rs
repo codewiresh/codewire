@@ -17,15 +17,17 @@ use codewire_proto::codewire::v1::{
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod mux;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod name_cache;
 
 struct DirectCloudTarget {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     config_dir: std::path::PathBuf,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     platform: config::ResolvedPlatformConfig,
     org_id: String,
     environment_id: String,
-    client: codewire_client::CodewireClient,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    cached_name: Option<String>,
 }
 
 /// `cw exec [--in ENV] COMMAND...`: exits with the command's status.
@@ -58,9 +60,10 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
         }
         if !mux_attempted() {
             direct_inproc_attempted = true;
+            let client = codewire_client(&direct.platform)?;
             let connect_fut = async {
                 codewire_client::tailnet_session::EnvironmentTailnet::connect_exec(
-                    &direct.client,
+                    &client,
                     &direct.org_id,
                     &direct.environment_id,
                 )
@@ -71,8 +74,7 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
                 match args.workdir {
                     Some(_) => String::new(),
                     None => {
-                        declared_working_dir(&direct.client, &direct.org_id, &direct.environment_id)
-                            .await
+                        declared_working_dir(&client, &direct.org_id, &direct.environment_id).await
                     }
                 }
             };
@@ -81,6 +83,15 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
                 let code = run_connected_platform_exec(tailnet, &args, &env, &default_dir).await?;
                 return exit_with(code);
             }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(name) = direct.cached_name.as_deref() {
+            name_cache::remove(
+                &direct.config_dir,
+                &direct.platform.server_url,
+                globals.org.as_deref(),
+                name,
+            );
         }
         // Fall through to full target resolution + hibernate wake so missing
         // IDs, stale orgs, hibernated sandboxes, and stopped sandboxes keep
@@ -132,6 +143,25 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
             ..
         } => {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(requested) = args.environment.as_deref().and_then(trimmed_str)
+                && uuid::Uuid::parse_str(requested).is_err()
+                && let Ok(paths) = ResolvePaths::from_env(&OsEnv)
+                && let Ok(platform) = resolve_platform(globals, &paths, &OsEnv)
+            {
+                let config_dir = platform
+                    .config_dir
+                    .as_deref()
+                    .unwrap_or(&paths.platform_config_dir);
+                name_cache::store(
+                    config_dir,
+                    &platform.server_url,
+                    globals.org.as_deref(),
+                    requested,
+                    &org_id,
+                    &environment_id,
+                );
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if !hibernated && let Some(failure) = direct_mux_failure {
                 return Err(failure
                     .explain(
@@ -169,53 +199,143 @@ fn mux_attempted() -> bool {
     }
 }
 
-/// When `--cloud` targets a concrete environment UUID and the org is already a
-/// concrete ID, skip upfront `list_orgs` / `get_environment` round trips and
-/// dial the tailnet directly. Stopped or hibernated sandboxes fail fast on the
-/// missing host key and recover in `exec_on_platform` (#4689, #6790).
+/// Attempts to resolve a cloud `cw exec` target purely from local state
+/// (persisted `cw use` cloud UUID, explicit UUID, or short-lived local name
+/// cache) so warm mux hits skip upfront HTTPS target-resolution RPCs and TLS
+/// setup. Stopped, hibernated, missing, or stale targets fall through to
+/// `resolve_environment_session_target` for exact diagnostics (#4689, #6790).
 fn try_direct_cloud_exec_target(
     globals: &Globals,
     environment: Option<&str>,
 ) -> anyhow::Result<Option<DirectCloudTarget>> {
-    if globals.placement != Some(EnvironmentPlacement::Platform) {
-        return Ok(None);
-    }
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
-    let environment_id = match environment.and_then(trimmed_str) {
-        Some(requested) => {
-            if uuid::Uuid::parse_str(requested).is_err() {
-                return Ok(None);
-            }
-            requested.to_owned()
-        }
-        None => {
-            let selected = super::target::select_current_for_placement(
-                &paths,
-                EnvironmentPlacement::Platform,
-            )?;
-            if uuid::Uuid::parse_str(&selected.target_ref).is_err() {
-                return Ok(None);
-            }
-            selected.target_ref
-        }
-    };
-    let platform = resolve_platform(globals, &paths, &env)?;
-    let Some(org_id) = direct_org_id(&platform, globals.org.as_deref()) else {
+    try_direct_cloud_exec_target_with(globals, &paths, &env, environment)
+}
+
+fn try_direct_cloud_exec_target_with(
+    globals: &Globals,
+    paths: &ResolvePaths,
+    env: &impl config::Env,
+    environment: Option<&str>,
+) -> anyhow::Result<Option<DirectCloudTarget>> {
+    if globals.placement == Some(EnvironmentPlacement::Local) {
         return Ok(None);
+    }
+    let explicit_cloud = globals.placement == Some(EnvironmentPlacement::Platform);
+    let platform = match resolve_platform(globals, paths, env) {
+        Ok(platform) => platform,
+        Err(error) if explicit_cloud => return Err(error),
+        Err(_) => return Ok(None),
     };
-    let client = codewire_client(&platform)?;
+    if platform.sandbox_api_socket.is_some() {
+        return Ok(None);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let config_dir = platform
+        .config_dir
+        .clone()
+        .unwrap_or_else(|| paths.platform_config_dir.clone());
+
+    let current_cloud_matches = |current: &config::CurrentTargetConfig| -> bool {
+        current.kind == "env"
+            && uuid::Uuid::parse_str(&current.target_ref).is_ok()
+            && super::servers::ensure_current_cloud_target_matches_server(
+                &paths.mesh_data_dir,
+                &paths.platform_config_dir,
+                &current.target_ref,
+                &platform.server_url,
+            )
+            .is_ok()
+    };
+
+    let (org_id, environment_id, cached_name) = match environment.and_then(trimmed_str) {
+        None => {
+            let selected = if explicit_cloud {
+                super::target::select_current_for_placement(paths, EnvironmentPlacement::Platform)?
+            } else {
+                let Ok(current) = config::current_target(&paths.mesh_data_dir) else {
+                    return Ok(None);
+                };
+                current
+            };
+            if !current_cloud_matches(&selected) {
+                return Ok(None);
+            }
+            let Some(org_id) = direct_org_id(&platform, globals.org.as_deref()) else {
+                return Ok(None);
+            };
+            (org_id, selected.target_ref, None)
+        }
+        Some(requested) if uuid::Uuid::parse_str(requested).is_ok() => {
+            let Some(org_id) = direct_org_id(&platform, globals.org.as_deref()) else {
+                return Ok(None);
+            };
+            let allow = explicit_cloud
+                || config::current_target(&paths.mesh_data_dir)
+                    .ok()
+                    .is_some_and(|current| {
+                        current_cloud_matches(&current) && current.target_ref == requested
+                    });
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let allow = allow || mux::has_warm_socket(&config_dir, &platform, &org_id, requested);
+            if !allow {
+                return Ok(None);
+            }
+            (org_id, requested.to_owned(), None)
+        }
+        Some(requested) => {
+            if let Some(org_id) = direct_org_id(&platform, globals.org.as_deref())
+                && let Ok(current) = config::current_target(&paths.mesh_data_dir)
+                && current_cloud_matches(&current)
+                && current.name == requested
+            {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let allow = explicit_cloud
+                    || mux::has_warm_socket(&config_dir, &platform, &org_id, &current.target_ref);
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                let allow = explicit_cloud;
+                if allow {
+                    return Ok(Some(DirectCloudTarget {
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        config_dir,
+                        platform,
+                        org_id,
+                        environment_id: current.target_ref,
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        cached_name: None,
+                    }));
+                }
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if mux::mux_enabled()
+                && let Some((org_id, environment_id)) = name_cache::lookup(
+                    &config_dir,
+                    &platform.server_url,
+                    globals.org.as_deref(),
+                    requested,
+                )
+                && (explicit_cloud
+                    || mux::has_warm_socket(&config_dir, &platform, &org_id, &environment_id))
+            {
+                (org_id, environment_id, Some(requested.to_owned()))
+            } else {
+                return Ok(None);
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            return Ok(None);
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = cached_name;
     Ok(Some(DirectCloudTarget {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        config_dir: platform
-            .config_dir
-            .clone()
-            .unwrap_or_else(|| paths.platform_config_dir.clone()),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        config_dir,
         platform,
         org_id,
         environment_id,
-        client,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        cached_name,
     }))
 }
 
@@ -998,5 +1118,108 @@ mod tests {
             run(false, true).await.as_slice(),
             [run_request::Input::CloseStdin(_)]
         ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn direct_cloud_exec_target_honors_persisted_cloud_selection_without_cloud_flag() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mesh_dir = dir.path().join("mesh");
+        let cfg_dir = dir.path().join("config");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&mesh_dir)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&cfg_dir)
+            .unwrap();
+
+        let env_id = "11111111-2222-3333-4444-555555555555";
+        let server_url = "https://codewire.example.test";
+        let org_id = "org_direct123";
+        config::selection::save(
+            &mesh_dir,
+            &config::selection::EnvironmentSelection {
+                location: config::selection::SelectionLocation::Cloud,
+                id: env_id.into(),
+                name: "dev-box".into(),
+                organization_id: Some(org_id.into()),
+                server_url: Some(server_url.into()),
+            },
+        )
+        .unwrap();
+        config::save_platform_config(
+            &cfg_dir,
+            &config::PlatformConfig {
+                server_url: server_url.into(),
+                default_org: org_id.into(),
+                deployment_ca: None,
+            },
+        )
+        .unwrap();
+
+        let paths = ResolvePaths {
+            mesh_data_dir: mesh_dir,
+            platform_config_dir: cfg_dir.clone(),
+        };
+        let env =
+            crate::config::MapEnv::new([("CODEWIRE_API_KEY", "cw_synthetic_exec_fast_path_key")]);
+
+        // Persisted `cw use` cloud UUID works without `--cloud`.
+        let unplaced = Globals {
+            server: None,
+            placement: None,
+            org: Some(org_id.into()),
+        };
+        let direct = try_direct_cloud_exec_target_with(&unplaced, &paths, &env, None)
+            .unwrap()
+            .expect("persisted cloud UUID should take direct fast-path without --cloud");
+        assert_eq!(direct.org_id, org_id);
+        assert_eq!(direct.environment_id, env_id);
+
+        // Explicit `--local` never takes the cloud fast-path.
+        let local_globals = Globals {
+            server: None,
+            placement: Some(EnvironmentPlacement::Local),
+            org: Some(org_id.into()),
+        };
+        assert!(
+            try_direct_cloud_exec_target_with(&local_globals, &paths, &env, None)
+                .unwrap()
+                .is_none()
+        );
+
+        // `--cloud` with a cached name resolves from `name_cache` without HTTPS.
+        let sock_dir = codewire_local_vmm::socket_dir::predicted(&cfg_dir);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&sock_dir)
+            .unwrap();
+        let other_id = "22222222-3333-4444-5555-666666666666";
+        name_cache::store(
+            &cfg_dir,
+            server_url,
+            Some(org_id),
+            "named-box",
+            org_id,
+            other_id,
+        );
+        let cloud_globals = Globals {
+            server: None,
+            placement: Some(EnvironmentPlacement::Platform),
+            org: Some(org_id.into()),
+        };
+        let cached =
+            try_direct_cloud_exec_target_with(&cloud_globals, &paths, &env, Some("named-box"))
+                .unwrap()
+                .expect("--cloud with cached name should hit name_cache");
+        assert_eq!(cached.org_id, org_id);
+        assert_eq!(cached.environment_id, other_id);
+        assert_eq!(cached.cached_name.as_deref(), Some("named-box"));
     }
 }

@@ -1980,37 +1980,10 @@ pub(crate) async fn resolve_unified_environment_target_with(
     if platform.sandbox_api_socket.is_some() {
         return Ok(UnifiedEnvironmentTarget::Platform(target_ref.to_owned()));
     }
-    let environment_client = EnvironmentClient::new(&platform)?;
-    let organization_client = organization_client(&platform)?;
-    let orgs = organization_client.list_orgs().await.context("list orgs")?;
-    let org_id = current_org_id(&platform, &orgs)?;
-    let environments = environment_client
-        .list_environments(&org_id, false)
-        .await
-        .context("list environments")?;
-    let mut platform_match = find_environment_match(&environments, target_ref)?;
-    // `cw ls` shows a create the platform ended, so the two commands that can
-    // answer for one find it too. A live environment of the same name wins.
-    if platform_match.is_none() && matches!(command, "info" | "rm") {
-        let failed: Vec<Environment> = environment_client
-            .list_environments_and_failed_creates(&org_id, false)
-            .await
-            .context("list environments")?
-            .into_iter()
-            .filter(Environment::failed_create)
-            .collect();
-        platform_match = find_environment_match(&failed, target_ref)?;
-    }
-    // Owners and admins read a deleted Sandbox's audit log by ID (SPEC.md
-    // "Sandbox audit log"). When no live Sandbox matched, pass an ID-shaped
-    // reference to orchestration so `AuditService` resolves it under its own
-    // authorization rules.
-    if platform_match.is_none()
-        && matches!(command, "audit" | "policy log")
-        && super::audit::looks_like_deleted_environment_id(target_ref)
-    {
-        platform_match = Some((target_ref.to_owned(), EnvironmentMatchKind::ExactId));
-    }
+    let platform_match =
+        cp::resolve_platform_match(globals, &platform, placement, target_ref, command)
+            .await?
+            .platform_match;
 
     if placement == Some(EnvironmentPlacement::Platform) {
         let Some((id, _)) = platform_match else {
@@ -2562,86 +2535,12 @@ pub(crate) async fn handle_env_cp_command(
     args: EnvCpArgs,
 ) -> anyhow::Result<()> {
     let (src_remote, dst_remote) = env_cp_remote_paths(&args.src, &args.dst)?;
-
-    match (src_remote, dst_remote) {
-        (Some(_), Some(_)) | (None, None) => unreachable!("validated copy direction"),
-        (None, Some((dst_env, dst_path))) => {
-            let environment_id =
-                resolve_environment_id(environment_client, org_id, dst_env).await?;
-            let remote = CloudRemoteFs {
-                environment_client,
-                org_id,
-                environment_id: &environment_id,
-            };
-            let summary = transfer::directory::copy_upload(
-                &remote,
-                Path::new(&args.src),
-                dst_env,
-                dst_path,
-                args.recursive,
-            )
-            .await?;
-            match summary {
-                transfer::directory::CopySummary::File { .. } => {
-                    print!(
-                        "{}",
-                        format_env_cp_upload_text(&args.src, &environment_id, dst_path)
-                    );
-                }
-                transfer::directory::CopySummary::Directory { files, bytes } => {
-                    print!(
-                        "{}",
-                        format_env_cp_upload_dir_text(
-                            &args.src,
-                            &environment_id,
-                            dst_path,
-                            files,
-                            bytes,
-                        )
-                    );
-                }
-            }
-        }
-        (Some((src_env, src_path)), None) => {
-            let environment_id =
-                resolve_environment_id(environment_client, org_id, src_env).await?;
-            let remote = CloudRemoteFs {
-                environment_client,
-                org_id,
-                environment_id: &environment_id,
-            };
-            let summary = transfer::directory::copy_download(
-                &remote,
-                src_env,
-                src_path,
-                Path::new(&args.dst),
-                args.recursive,
-            )
-            .await?;
-            match summary {
-                transfer::directory::CopySummary::File { bytes } => {
-                    print!(
-                        "{}",
-                        format_env_cp_download_text(&environment_id, src_path, &args.dst, bytes)
-                    );
-                }
-                transfer::directory::CopySummary::Directory { files, bytes } => {
-                    print!(
-                        "{}",
-                        format_env_cp_download_dir_text(
-                            &environment_id,
-                            src_path,
-                            &args.dst,
-                            files,
-                            bytes,
-                        )
-                    );
-                }
-            }
-        }
-    }
-
-    Ok(())
+    let remote_env = src_remote
+        .or(dst_remote)
+        .map(|(environment, _)| environment)
+        .expect("validated copy direction");
+    let environment_id = resolve_environment_id(environment_client, org_id, remote_env).await?;
+    cp::copy_cloud_resolved(environment_client, org_id, &environment_id, args).await
 }
 
 pub(crate) struct CloudRemoteFs<'a> {
@@ -2738,15 +2637,7 @@ async fn upload_cloud_file(
                     size: u64::try_from(held.size).unwrap_or(0),
                     finished: held.finished,
                 })
-                .map_err(|error| {
-                    if error.code() == codewire_client::ErrorCode::Unimplemented {
-                        transfer::PartError::Unsupported
-                    } else {
-                        transfer::PartError::Failed(
-                            crate::environment_client::display_client_error(error),
-                        )
-                    }
-                })
+                .map_err(cp::part_error_from_client)
         })
         .await
         .context("upload")?;

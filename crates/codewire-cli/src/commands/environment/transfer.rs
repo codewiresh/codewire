@@ -15,9 +15,10 @@ use futures::stream::BoxStream;
 use futures::{Stream, StreamExt as _};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 
-/// The frame size the server's bridge already writes with, far below any
+/// Chunk size for streamed file uploads: large enough to amortize Connect
+/// framing and match the bridge's 1 MiB write batches, well below any
 /// message limit.
-pub(crate) const CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const CHUNK_BYTES: usize = 512 * 1024;
 
 /// Uploads the file at `source` through `send`, which gets the file's chunks
 /// as they are read and returns the size the server stored. Returns the
@@ -81,6 +82,11 @@ const PART_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 pub(crate) enum PartError {
     /// The server has no resumable uploads.
     Unsupported,
+    /// The server already holds bytes at a different offset (e.g. a resumed
+    /// upload when the client skipped the initial probe).
+    OffsetMismatch {
+        held: Option<u64>,
+    },
     Failed(anyhow::Error),
 }
 
@@ -161,15 +167,9 @@ where
         .context("open local file")?
         .len();
     let mut attempts = 0;
-    let Some(mut held) = held_by_server(&mut send_part, &mut attempts).await? else {
-        return Ok(Resumable::Unsupported);
-    };
-    if held > len {
-        bail!("the server holds {held} bytes of this {len}-byte upload; the source changed");
-    }
-    if held > 0 {
-        eprintln!("Resuming the upload at {held} of {len} bytes");
-    }
+    let mut held = 0_u64;
+    let mut sent_any = false;
+    let mut offset_mismatches = 0_u32;
     loop {
         let part = part_bytes.min(len - held);
         let finish = held + part == len;
@@ -184,6 +184,8 @@ where
         match answer {
             Ok(answer) => {
                 attempts = 0;
+                offset_mismatches = 0;
+                sent_any = true;
                 if sent != part || answer.size != held + part {
                     bail!(
                         "the server holds {} bytes after a part that ends at {}",
@@ -199,12 +201,45 @@ where
                     bail!("the server did not publish the file after its last part");
                 }
             }
+            Err(PartError::Unsupported) if !sent_any && held == 0 => {
+                return Ok(Resumable::Unsupported);
+            }
             Err(PartError::Unsupported) => bail!("the server stopped taking upload parts"),
+            Err(PartError::OffsetMismatch { held: reported }) => {
+                offset_mismatches += 1;
+                if offset_mismatches >= PART_ATTEMPTS {
+                    bail!("the server repeatedly rejected the upload offset");
+                }
+                let server_held = match reported {
+                    Some(server_held) => server_held,
+                    None => match held_by_server(&mut send_part, &mut attempts).await? {
+                        Some(server_held) => server_held,
+                        None if !sent_any && held == 0 => return Ok(Resumable::Unsupported),
+                        None => bail!("the server stopped taking upload parts"),
+                    },
+                };
+                if server_held > len {
+                    bail!(
+                        "the server holds {server_held} bytes of this {len}-byte upload; the source changed"
+                    );
+                }
+                if server_held == held {
+                    bail!(
+                        "the server rejected upload offset {held} while holding {server_held} bytes"
+                    );
+                }
+                if server_held > 0 && !sent_any {
+                    eprintln!("Resuming the upload at {server_held} of {len} bytes");
+                }
+                held = server_held;
+            }
             Err(PartError::Failed(error)) => {
                 retry_after(&mut attempts, error).await?;
-                held = held_by_server(&mut send_part, &mut attempts)
-                    .await?
-                    .context("the server stopped taking upload parts")?;
+                held = match held_by_server(&mut send_part, &mut attempts).await? {
+                    Some(server_held) => server_held,
+                    None if !sent_any && held == 0 => return Ok(Resumable::Unsupported),
+                    None => bail!("the server stopped taking upload parts"),
+                };
                 if held > len {
                     bail!("the server holds {held} bytes of this {len}-byte upload");
                 }
@@ -227,6 +262,10 @@ where
         match send_part(0, false, futures::stream::empty().boxed()).await {
             Ok(held) => return Ok(Some(held.size)),
             Err(PartError::Unsupported) => return Ok(None),
+            Err(PartError::OffsetMismatch { held: Some(held) }) => return Ok(Some(held)),
+            Err(PartError::OffsetMismatch { held: None }) => {
+                retry_after(attempts, anyhow::anyhow!("upload offset mismatch")).await?;
+            }
             Err(PartError::Failed(error)) => retry_after(attempts, error).await?,
         }
     }

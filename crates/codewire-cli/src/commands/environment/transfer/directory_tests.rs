@@ -21,10 +21,12 @@ struct MemoryState {
     dirs: BTreeSet<String>,
     files: BTreeMap<String, Vec<u8>>,
     symlinks: BTreeSet<String>,
+    stat_calls: Vec<String>,
     mkdir_calls: Vec<String>,
     upload_calls: Vec<String>,
     list_calls: Vec<String>,
     download_calls: Vec<String>,
+    legacy_invalid_argument_on_dir: bool,
 }
 
 #[derive(Default)]
@@ -103,7 +105,8 @@ impl MemoryRemoteFs {
 
 impl RemoteFs for MemoryRemoteFs {
     async fn stat(&self, remote_path: &str) -> anyhow::Result<RemoteStat> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        state.stat_calls.push(remote_path.to_owned());
         if state.dirs.contains(remote_path) {
             return Ok(RemoteStat::Found(FileEntry {
                 name: remote_path.to_owned(),
@@ -155,6 +158,25 @@ impl RemoteFs for MemoryRemoteFs {
         let data = {
             let mut state = self.state.lock().unwrap();
             state.download_calls.push(remote_path.to_owned());
+            if state.dirs.contains(remote_path) {
+                if state.legacy_invalid_argument_on_dir {
+                    return Err(anyhow::Error::new(ConnectError::invalid_argument(
+                        "path is not a regular file",
+                    )));
+                }
+                return Err(anyhow::Error::new(
+                    ConnectError::invalid_argument("path is a directory").with_detail(
+                        connectrpc::ErrorDetail::from_message(
+                            "google.rpc.ErrorInfo",
+                            &codewire_proto::google::rpc::ErrorInfo {
+                                reason: "IS_DIRECTORY".into(),
+                                domain: "codewire.sh".into(),
+                                ..Default::default()
+                            },
+                        ),
+                    ),
+                ));
+            }
             state
                 .files
                 .get(remote_path)
@@ -209,8 +231,55 @@ async fn download_directory_without_recursive_is_refused_naming_flag() {
         "refused download must not create destination"
     );
     let state = remote.state.lock().unwrap();
+    assert!(
+        state.stat_calls.is_empty(),
+        "non-recursive download must skip upfront StatFile"
+    );
     assert!(state.list_calls.is_empty());
-    assert!(state.download_calls.is_empty());
+    assert_eq!(state.download_calls, vec!["/workspace/tree"]);
+}
+
+#[tokio::test]
+async fn non_recursive_file_download_skips_stat_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("out.txt");
+
+    let remote = MemoryRemoteFs::default();
+    remote.add_file("/workspace/file.txt", b"fast-download");
+
+    let summary = copy_download(&remote, "my-env", "/workspace/file.txt", &dst, false)
+        .await
+        .unwrap();
+    assert_eq!(summary, CopySummary::File { bytes: 13 });
+    assert_eq!(std::fs::read(&dst).unwrap(), b"fast-download");
+
+    let state = remote.state.lock().unwrap();
+    assert!(
+        state.stat_calls.is_empty(),
+        "must not call StatFile on non-recursive file download"
+    );
+    assert_eq!(state.download_calls, vec!["/workspace/file.txt"]);
+}
+
+#[tokio::test]
+async fn non_recursive_directory_download_falls_back_to_stat_on_legacy_invalid_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("out");
+
+    let remote = MemoryRemoteFs::default();
+    remote.state.lock().unwrap().legacy_invalid_argument_on_dir = true;
+    remote.add_dir("/workspace/tree");
+
+    let error = copy_download(&remote, "my-env", "/workspace/tree", &dst, false)
+        .await
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("is a directory") && message.contains("-r"),
+        "expected directory refusal naming -r, got: {message}"
+    );
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.stat_calls, vec!["/workspace/tree"]);
 }
 
 #[tokio::test]

@@ -19,6 +19,8 @@ pub const CODEWIRE_SERVER_URL_ENV: &str = "CODEWIRE_SERVER_URL";
 pub const CODEWIRE_URL_ENV: &str = "CODEWIRE_URL";
 pub const DEFAULT_CODEWIRE_URL: &str = "https://codewire.sh";
 pub const DEFAULT_UNARY_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP2_INITIAL_STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+const HTTP2_INITIAL_CONNECTION_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
 
 /// Connection settings shared by every generated Connect service client.
 #[derive(Clone, Debug)]
@@ -145,7 +147,13 @@ impl ClientConfig {
     /// `SSL_CERT_DIR` or a native store. Callers add their own timeouts,
     /// proxy and redirect rules.
     pub fn http_client_builder(&self) -> Result<reqwest::ClientBuilder, ClientError> {
-        let builder = reqwest::Client::builder();
+        // Use fixed 4 MiB / 8 MiB HTTP/2 flow-control windows instead of
+        // `http2_adaptive_window(true)`, because reqwest applies adaptive
+        // window after initial window sizes and resets both to 64 KiB,
+        // stalling multi-MB transfers across many WINDOW_UPDATE round trips.
+        let builder = reqwest::Client::builder()
+            .http2_initial_stream_window_size(Some(HTTP2_INITIAL_STREAM_WINDOW_BYTES))
+            .http2_initial_connection_window_size(Some(HTTP2_INITIAL_CONNECTION_WINDOW_BYTES));
         let Some(trust) = &self.deployment_trust else {
             return Ok(builder);
         };

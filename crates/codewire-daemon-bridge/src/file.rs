@@ -70,6 +70,10 @@ const UPLOAD_PART_EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
 const UPLOAD_PART_EXPIRY_SWEEP_LIMIT: usize = 64;
 const MIN_UPLOAD_ID_BYTES: usize = 16;
 const MAX_UPLOAD_ID_BYTES: usize = 64;
+const ERROR_INFO_DOMAIN: &str = "codewire.sh";
+pub const IS_DIRECTORY_REASON: &str = "IS_DIRECTORY";
+pub const UPLOAD_PART_OFFSET_MISMATCH_REASON: &str = "UPLOAD_PART_OFFSET_MISMATCH";
+pub const UPLOAD_PART_HELD_BYTES_KEY: &str = "held_bytes";
 const GO_MODE_DIR: u32 = 1 << 31;
 const GO_MODE_SYMLINK: u32 = 1 << 27;
 const GO_MODE_DEVICE: u32 = 1 << 26;
@@ -122,6 +126,22 @@ pub trait FileBackend: Clone + Send + Sync + 'static {
     ) -> connectrpc::ConnectError;
 
     fn invalid_file_type(&self, request_id: Option<&str>) -> connectrpc::ConnectError;
+
+    /// Returned by `DownloadFile` when the target path is a directory, with a
+    /// structured `IS_DIRECTORY` `ErrorInfo` detail so `cw cp` can show its
+    /// `-r` hint without an upfront `StatFile` RPC.
+    fn is_directory(&self, _request_id: Option<&str>) -> connectrpc::ConnectError {
+        connectrpc::ConnectError::invalid_argument("path is a directory").with_detail(
+            connectrpc::ErrorDetail::from_message(
+                "google.rpc.ErrorInfo",
+                &codewire_proto::google::rpc::ErrorInfo {
+                    reason: IS_DIRECTORY_REASON.to_owned(),
+                    domain: ERROR_INFO_DOMAIN.to_owned(),
+                    ..Default::default()
+                },
+            ),
+        )
+    }
 
     /// A `WriteFiles` failure after the files in `written` were put in place
     /// (SPEC.md, "File transfer"). The default names them in the message of
@@ -324,6 +344,9 @@ where
             .stat_file(request.path.clone(), true)
             .await
             .map_err(|error| self.backend.daemon_error(error, request_id.as_deref()))?;
+        if metadata.mode & GO_MODE_DIR != 0 {
+            return Err(self.backend.is_directory(request_id.as_deref()));
+        }
         if metadata.mode & GO_MODE_NON_REGULAR != 0 {
             return Err(self.backend.invalid_file_type(request_id.as_deref()));
         }
@@ -848,22 +871,38 @@ async fn upload_part_to_daemon<B: FileBackend>(
         Err(DaemonClientError::Status(status)) if status.code() == tonic::Code::NotFound => None,
         Err(error) => return Err(daemon_error(error)),
     };
-    remove_expired_parts(&daemon, &part.staging_path).await;
-    let mut staged = StagedWrites::new(part.staging_path.clone(), held.unwrap_or(0));
+    if part.offset == 0 {
+        remove_expired_parts(&daemon, &part.staging_path).await;
+    }
+    let mut staged = StagedWrites::pipelined(part.staging_path.clone(), held.unwrap_or(0));
     let mut started = false;
     let mut restart = restart_deadline(&backend);
 
     while let Some(message) = tokio::select! {
         biased;
-        _ = response.closed() => return Err(upload_canceled()),
+        _ = response.closed() => {
+            truncate_staged_to_written(&daemon, &mut staged).await;
+            return Err(upload_canceled());
+        }
         // The part keeps what it wrote, and the client's next part resumes
         // from it on the next replica.
-        () = &mut restart => return Err(connectrpc::ConnectError::unavailable(PART_RESTARTED)),
+        () = &mut restart => {
+            truncate_staged_to_written(&daemon, &mut staged).await;
+            return Err(connectrpc::ConnectError::unavailable(PART_RESTARTED));
+        }
         message = requests.next() => message,
     } {
-        let chunk = match message?.to_owned_message().payload {
+        let message = match message {
+            Ok(message) => message,
+            Err(error) => {
+                truncate_staged_to_written(&daemon, &mut staged).await;
+                return Err(error);
+            }
+        };
+        let chunk = match message.to_owned_message().payload {
             Some(proto::upload_file_part_request::Payload::Chunk(chunk)) => chunk,
             Some(proto::upload_file_part_request::Payload::Header(_)) => {
+                truncate_staged_to_written(&daemon, &mut staged).await;
                 return Err(backend.validation_error(
                     vec![FieldViolation {
                         path: Cow::Borrowed("/payload/header"),
@@ -873,6 +912,7 @@ async fn upload_part_to_daemon<B: FileBackend>(
                 ));
             }
             None => {
+                truncate_staged_to_written(&daemon, &mut staged).await;
                 return Err(backend.validation_error(
                     vec![FieldViolation {
                         path: Cow::Borrowed("/payload"),
@@ -895,14 +935,21 @@ async fn upload_part_to_daemon<B: FileBackend>(
             started = true;
         }
         if response.is_closed() {
+            truncate_staged_to_written(&daemon, &mut staged).await;
             return Err(upload_canceled());
         }
-        staged.push(&daemon, &chunk).await.map_err(daemon_error)?;
+        if let Err(error) = staged.push(&daemon, &chunk).await {
+            truncate_staged_to_written(&daemon, &mut staged).await;
+            return Err(daemon_error(error));
+        }
     }
 
     // Everything received is on disk before the part reports its size or
     // the upload is published.
-    staged.flush(&daemon).await.map_err(daemon_error)?;
+    if let Err(error) = staged.flush(&daemon).await {
+        truncate_staged_to_written(&daemon, &mut staged).await;
+        return Err(daemon_error(error));
+    }
     let offset = staged.written();
     if !part.finish {
         return connectrpc::Response::ok(proto::UploadFilePartResponse {
@@ -964,11 +1011,41 @@ async fn create_part_staging(daemon: &DaemonClient, path: &str) -> Result<(), Da
     .await
 }
 
+async fn truncate_staged_to_written(daemon: &DaemonClient, staged: &mut StagedWrites) {
+    staged.abort().await;
+    if !staged.has_unconfirmed_writes() {
+        return;
+    }
+    // Best-effort truncation back to the confirmed contiguous offset so a
+    // subsequent resume never observes sparse bytes from out-of-order writes.
+    if upload_mutation(daemon.set_stat(v1::SetStatRequest {
+        path: staged.path().to_owned(),
+        size: Some(staged.written()),
+        ..Default::default()
+    }))
+    .await
+    .is_ok()
+    {
+        staged.mark_truncated();
+    }
+}
+
 fn part_offset_mismatch(held: i64) -> connectrpc::ConnectError {
     connectrpc::ConnectError::new(
         connectrpc::ErrorCode::FailedPrecondition,
         format!("the upload holds {held} bytes; send the part that starts there"),
     )
+    .with_detail(connectrpc::ErrorDetail::from_message(
+        "google.rpc.ErrorInfo",
+        &codewire_proto::google::rpc::ErrorInfo {
+            reason: UPLOAD_PART_OFFSET_MISMATCH_REASON.to_owned(),
+            domain: ERROR_INFO_DOMAIN.to_owned(),
+            metadata: [(UPLOAD_PART_HELD_BYTES_KEY.to_owned(), held.to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    ))
 }
 
 /// Best effort: removes resumable uploads beside `staging_path` that nobody
