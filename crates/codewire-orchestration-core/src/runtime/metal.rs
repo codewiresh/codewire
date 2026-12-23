@@ -1131,12 +1131,19 @@ impl RuntimeObservations for MetalDriver {
                 uid: rec.pod_uid().to_owned(),
             },
         );
+        // During `start_vm_async` hibernate restore, `cw-metal-worker` keeps
+        // `phase == Creating` with `restore_generation` set while awaiting
+        // guest `rebind-ok` (`BindWorkspace` + `EgressService/Admit`). Mark
+        // `bind_ready` true so `wait_with_early_bind` inserts
+        // `workspace_bindings` immediately for the rotated `pod_uid` (#8109).
+        let bind_ready =
+            running || (rec.phase == VmPhase::Creating && rec.restore_generation.is_some());
         Ok(RuntimeObservation {
             chain: VerifiedChain::new(obs, rec.claim_uid.clone(), Some(rec.claim_uid)),
             member,
             runtime,
             converged: running,
-            bind_ready: running,
+            bind_ready,
             pool: RUNTIME_PROFILE_METAL_V2.to_owned(),
             claim_name: rec.vm_id,
             claim_revision: String::new(),
