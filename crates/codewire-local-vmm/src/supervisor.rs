@@ -5560,14 +5560,68 @@ impl Supervisor {
                 .runner_client_for_artifact(name, &artifact_generation)
                 .await?;
         }
-        if self.environment(name)?.runner.is_some()
-            && self.environment(name)?.state == StoredEnvironmentState::Running
-        {
-            // Deletion immediately removes the environment's disks, so skip
-            // graceful guest poweroff and shut down the VMM directly.
-            self.ensure_vm_stopped_with(name, true).await?;
+        let stop_running_vm = self.environment(name)?.state == StoredEnvironmentState::Running;
+        self.retire_runner_for_delete(name, stop_running_vm).await
+    }
+
+    /// Stop a running VM (discarding guest state since the disks are about to
+    /// be trashed) and retire its runner over a single reconciled runner
+    /// connection, avoiding redundant `reconcile` and broker-stop round-trips
+    /// during deletion.
+    async fn retire_runner_for_delete(
+        &self,
+        name: &str,
+        stop_running_vm: bool,
+    ) -> Result<(), SupervisorError> {
+        let environment = self.environment(name)?;
+        if environment.state == StoredEnvironmentState::Orphaned {
+            return Err(SupervisorError::Orphaned);
         }
-        self.retire_existing_runner(name).await
+        let environment_id = environment.id;
+        if environment.runner.is_none() {
+            return Ok(());
+        }
+        if self.core().incompatible_runners.contains(&environment_id) {
+            self.terminate_recorded_runner(name).await?;
+            self.core().mark_runner_dead(name)?;
+            return self.update_environment(name, |environment| {
+                environment.state = StoredEnvironmentState::Stopped;
+                Ok(())
+            });
+        }
+        let socket = self.config.runner_socket(environment_id);
+        let mut client = RunnerClient::connect(&socket).await?;
+        if stop_running_vm {
+            let info = client
+                .stop_discarding_guest_state()
+                .await
+                .map_err(|_| SupervisorError::VmStop)?;
+            if info.environment_id != environment_id.to_string()
+                || info.state != v1::EnvironmentState::Stopped as i32
+            {
+                return Err(SupervisorError::InvalidRunnerResponse);
+            }
+        }
+        client
+            .prepare_retire()
+            .await
+            .map_err(|_| SupervisorError::RunnerRetirement)?;
+        let generation = self.environment(name)?.generation;
+        let live = self
+            .core()
+            .live_runners
+            .get(&environment_id)
+            .cloned()
+            .ok_or(SupervisorError::InvalidState)?;
+        let _ = request_runner_shutdown_and_observe(&mut client, environment_id, generation, &live)
+            .await?;
+        drop(client);
+        self.terminate_recorded_runner(name).await?;
+        self.update_environment(name, |environment| {
+            environment.runner = None;
+            environment.state = StoredEnvironmentState::Stopped;
+            Ok(())
+        })
     }
 
     async fn resize(
