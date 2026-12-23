@@ -1,7 +1,8 @@
-# Self-hosted Codewire on Amazon EKS (CloudFormation)
+# Self-hosted Codewire on Amazon EKS (CloudFormation & Terraform)
 
-Official AWS CloudFormation template and Helm bootstrap for deploying a
-self-hosted Codewire platform on Amazon EKS (#6706).
+Official AWS CloudFormation template (`template.yaml`), modular Terraform
+configuration ([`terraform/`](terraform/README.md)), and shared Helm bootstrap
+for deploying a self-hosted Codewire platform on Amazon EKS (#6706).
 
 See [docs/SELF-HOSTING-EKS.md](../../docs/SELF-HOSTING-EKS.md) for the
 architecture overview and
@@ -30,6 +31,9 @@ for the acceptance walk.
   orphan.
 - `values-eks.yaml.tmpl` — EKS values overlay rendered by `install.sh` for
   `deployments/helm/codewire`.
+- `terraform/` — Equivalent modular Terraform configuration sharing
+  `install.sh`, `uninstall.sh`, and `values-eks.yaml.tmpl`. See
+  [terraform/README.md](terraform/README.md).
 
 ## Quick start
 
@@ -64,7 +68,40 @@ for the acceptance walk.
      --admin-email admin@example.com
    ```
 
-3. Scale or upgrade KVM sandbox capacity at any time via stack update
+3. **DNS:** When `HostedZoneId` is set, `install.sh` automatically upserts
+   Route53 `A` Alias records for `<DomainName>` and `*.preview.<DomainName>`
+   (plus `derp.<DomainName>` when `EnableDirectAccess=true`) pointing at the
+   Envoy Gateway NLB. If you omitted `HostedZoneId`, point your DNS records at
+   the Envoy Gateway NLB hostname printed by `install.sh`.
+
+4. Sign in as the bootstrapped administrator:
+
+   - **Web UI:** Open `https://<DomainName>` and sign in with the `--admin-email`
+     you passed to `install.sh` and the generated password stored in AWS Secrets
+     Manager (`codewire/<ClusterName>/admin-bootstrap`). Open the direct
+     `AdminPasswordConsoleUrl` link printed by `install.sh` (or CloudFormation
+     Outputs) to view it in the AWS Console, or fetch it via CLI:
+
+     ```sh
+     aws secretsmanager get-secret-value \
+       --region us-east-1 \
+       --secret-id codewire/codewire/admin-bootstrap \
+       --query SecretString --output text | jq -r .password
+     ```
+
+     After signing in, create your first organization at `/organizations/new`.
+     Sign-up is `invite-only` by default; invite teammates from your
+     organization's **Members** page or approve pending requests under
+     **Admin → Manage account access**.
+
+   - **CLI:** Authenticate `cw` against your cluster:
+
+     ```sh
+     cw login --server https://<DomainName>
+     cw whoami
+     ```
+
+5. Scale or upgrade KVM sandbox capacity at any time via stack update
    (`m7i.xlarge` for 8-vCPU dev quotas → `m7i.2xlarge` →
    `m7i.4xlarge`/`m8i.4xlarge` → `m8i.8xlarge`/`m8i.16xlarge` →
    `c7i.metal-24xl`/`m7i.metal-24xl`; `.metal` automatically omits
@@ -85,7 +122,7 @@ for the acceptance walk.
        KvmDesiredSize=2
    ```
 
-4. Tear down safely (when `DeletionProtection=false`):
+6. Tear down safely (when `DeletionProtection=false`):
 
    ```sh
    ./deployments/aws-eks/uninstall.sh \

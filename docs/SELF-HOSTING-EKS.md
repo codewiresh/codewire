@@ -1,9 +1,11 @@
 # Self-hosting Codewire on Amazon EKS
 
 Deploy a self-hosted Codewire platform on Amazon EKS in your own AWS account
-using the single self-contained CloudFormation template
-([deployments/aws-eks/template.yaml](../deployments/aws-eks/template.yaml)) for
-AWS infrastructure and the cloud-agnostic
+using either the single self-contained CloudFormation template
+([deployments/aws-eks/template.yaml](../deployments/aws-eks/template.yaml)) or
+the equivalent modular Terraform configuration
+([deployments/aws-eks/terraform/](../deployments/aws-eks/terraform/README.md))
+for AWS infrastructure and the cloud-agnostic
 [Codewire Helm chart](../deployments/helm/codewire/README.md) for Kubernetes
 workloads (#6706).
 
@@ -121,9 +123,12 @@ and registry mirrors); all AWS/EKS wiring lives in `deployments/aws-eks/`.
      --admin-email admin@example.com
    ```
 
-3. Point DNS for `<DomainName>` and `*.preview.<DomainName>` (and
-   `derp.<DomainName>` when `EnableDirectAccess=true`) at the Envoy Gateway NLB
-   printed by `install.sh`.
+3. When `HostedZoneId` is set, `install.sh` automatically upserts Route53 `A`
+   Alias records for `<DomainName>` and `*.preview.<DomainName>` (and
+   `derp.<DomainName>` when `EnableDirectAccess=true`) pointing at the Envoy
+   Gateway NLB. If you omitted `HostedZoneId`, point your DNS records at the
+   NLB hostname printed by `install.sh`. Sign in at `https://<DomainName>` with
+   `--admin-email` and the password from the `AdminPasswordConsoleUrl` output.
 
 4. Tear down safely (for disposable stacks deployed with
    `DeletionProtection=false`):

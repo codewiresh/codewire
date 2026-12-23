@@ -1274,6 +1274,10 @@ Outputs:
     Description: Secrets Manager prefix holding stack-generated credentials and KEKs.
     Value: !Sub 'codewire/${ClusterName}'
 
+  AdminPasswordConsoleUrl:
+    Description: Direct AWS Console link to retrieve the generated initial administrator password.
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/secretsmanager/secret?name=codewire%2F${ClusterName}%2Fadmin-bootstrap&region=${AWS::Region}'
+
   ValuesParameterName:
     Description: SSM Parameter storing non-secret EKS deployment metadata.
     Value: !Ref EksMetadataParameter

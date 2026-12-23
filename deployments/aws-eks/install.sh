@@ -18,6 +18,7 @@ readonly CERT_MANAGER_CHART_VERSION="v1.17.1"
 readonly ENVOY_GATEWAY_CHART_VERSION="v1.3.2"
 
 STACK_NAME=""
+CLUSTER_NAME_ARG=""
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
 NAMESPACE="codewire"
 SANDBOX_NAMESPACE="codewire-sandboxes"
@@ -31,10 +32,11 @@ DRY_RUN="false"
 
 usage() {
   cat <<'EOF'
-Usage: install.sh --stack-name <name> --region <aws-region> [options]
+Usage: install.sh (--stack-name <name> | --cluster-name <name>) --region <aws-region> [options]
 
 Options:
-  --stack-name <name>             CloudFormation stack name (required)
+  --stack-name <name>             CloudFormation stack name
+  --cluster-name <name>           EKS cluster name (reads /codewire/<name>/eks-outputs from SSM; for Terraform)
   --region <aws-region>           AWS region (required, or set AWS_REGION)
   --namespace <ns>                Kubernetes namespace (default: codewire)
   --image-registry <registry>     Container registry (default: ghcr.io/codewiresh)
@@ -50,6 +52,7 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --stack-name) STACK_NAME="$2"; shift 2 ;;
+    --cluster-name) CLUSTER_NAME_ARG="$2"; shift 2 ;;
     --region) REGION="$2"; shift 2 ;;
     --namespace) NAMESPACE="$2"; shift 2 ;;
     --image-registry) IMAGE_REGISTRY="$2"; shift 2 ;;
@@ -64,7 +67,14 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$STACK_NAME" ] || { echo "error: --stack-name is required" >&2; exit 2; }
+if [ -z "$STACK_NAME" ] && [ -z "$CLUSTER_NAME_ARG" ]; then
+  echo "error: --stack-name or --cluster-name is required" >&2
+  exit 2
+fi
+if [ -n "$STACK_NAME" ] && [ -n "$CLUSTER_NAME_ARG" ]; then
+  echo "error: pass either --stack-name or --cluster-name, not both" >&2
+  exit 2
+fi
 [ -n "$REGION" ] || { echo "error: --region is required" >&2; exit 2; }
 
 if [ -z "$IMAGE_TAG" ]; then
@@ -81,24 +91,28 @@ done
 
 log() { printf '[aws-eks-install] %s\n' "$*" >&2; }
 
-log "Reading CloudFormation outputs for stack ${STACK_NAME} (${REGION})"
-STACK_JSON="$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK_NAME" --output json)"
-get_output() {
-  jq -r --arg k "$1" '.Stacks[0].Outputs[] | select(.OutputKey == $k) | .OutputValue' <<<"$STACK_JSON"
-}
-
-CLUSTER_NAME="$(get_output ClusterName)"
-VPC_ID="$(get_output VpcId)"
-RDS_ENDPOINT="$(get_output RdsEndpoint)"
-KMS_KEY_ARN="$(get_output KmsKeyArn)"
-SECRETS_PREFIX="$(get_output SecretsPrefix)"
-PARAM_NAME="$(get_output ValuesParameterName)"
+if [ -n "$STACK_NAME" ]; then
+  log "Reading CloudFormation outputs for stack ${STACK_NAME} (${REGION})"
+  STACK_JSON="$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK_NAME" --output json)"
+  get_output() {
+    jq -r --arg k "$1" '.Stacks[0].Outputs[] | select(.OutputKey == $k) | .OutputValue' <<<"$STACK_JSON"
+  }
+  PARAM_NAME="$(get_output ValuesParameterName)"
+else
+  PARAM_NAME="/codewire/${CLUSTER_NAME_ARG}/eks-outputs"
+  log "Reading SSM deployment metadata ${PARAM_NAME} (${REGION})"
+fi
 
 META_JSON="$(aws ssm get-parameter --region "$REGION" --name "$PARAM_NAME" --query 'Parameter.Value' --output text)"
 get_meta() {
   jq -r --arg k "$1" '.[$k] // ""' <<<"$META_JSON"
 }
 
+CLUSTER_NAME="$(get_meta clusterName)"
+VPC_ID="$(get_meta vpcId)"
+RDS_ENDPOINT="$(get_meta rdsEndpoint)"
+KMS_KEY_ARN="$(get_meta kmsKeyArn)"
+SECRETS_PREFIX="$(get_meta secretsPrefix)"
 DOMAIN_NAME="$(get_meta domainName)"
 HOSTED_ZONE_ID="$(get_meta hostedZoneId)"
 DEPLOYMENT_PROFILE="$(get_meta deploymentProfile)"
@@ -486,5 +500,65 @@ for dep in $(kubectl -n "$NAMESPACE" get deployments -o jsonpath='{.items[*].met
   kubectl -n "$NAMESPACE" rollout status "deployment/${dep}" --timeout=10m
 done
 
-log "Codewire deployed on EKS (${CLUSTER_NAME}). Point DNS for ${DOMAIN_NAME} (and ${PREVIEW_WILDCARD_HOST}) to the Envoy Gateway NLB:"
-kubectl -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-name=codewire-public -o wide || true
+NLB_HOSTNAME=""
+if [ -n "$HOSTED_ZONE_ID" ]; then
+  log "Waiting for Envoy Gateway NLB hostname to upsert Route53 Alias records in zone ${HOSTED_ZONE_ID}"
+  for _ in $(seq 1 24); do
+    NLB_HOSTNAME="$(kubectl -n envoy-gateway-system get svc \
+      -l gateway.envoyproxy.io/owning-gateway-name=codewire-public \
+      -o jsonpath='{.items[0].status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+    [ -n "$NLB_HOSTNAME" ] && break
+    sleep 5
+  done
+
+  if [ -n "$NLB_HOSTNAME" ]; then
+    NLB_ZONE_ID="$(aws elbv2 describe-load-balancers --region "$REGION" \
+      --query "LoadBalancers[?DNSName=='${NLB_HOSTNAME}'].CanonicalHostedZoneId | [0]" \
+      --output text 2>/dev/null || true)"
+    if [ -n "$NLB_ZONE_ID" ] && [ "$NLB_ZONE_ID" != "None" ]; then
+      DNS_NAMES=("$DOMAIN_NAME" "*.${PREVIEW_BASE_DOMAIN}")
+      [ "$ENABLE_DIRECT_ACCESS" = "true" ] && DNS_NAMES+=("$DERP_HOST")
+      CHANGE_BATCH="$(python3 - "$NLB_HOSTNAME" "$NLB_ZONE_ID" "${DNS_NAMES[@]}" <<'PY'
+import json, sys
+nlb_dns, nlb_zone = sys.argv[1], sys.argv[2]
+changes = []
+for name in sys.argv[3:]:
+    changes.append({
+        "Action": "UPSERT",
+        "ResourceRecordSet": {
+            "Name": name,
+            "Type": "A",
+            "AliasTarget": {
+                "HostedZoneId": nlb_zone,
+                "DNSName": nlb_dns,
+                "EvaluateTargetHealth": False,
+            },
+        },
+    })
+print(json.dumps({"Comment": "Codewire EKS Envoy Gateway NLB", "Changes": changes}))
+PY
+)"
+      aws route53 change-resource-record-sets \
+        --hosted-zone-id "$HOSTED_ZONE_ID" \
+        --change-batch "$CHANGE_BATCH" >/dev/null
+      log "Route53 Alias records upserted for: ${DNS_NAMES[*]} -> ${NLB_HOSTNAME}"
+    else
+      log "warning: could not resolve NLB canonical hosted zone for ${NLB_HOSTNAME}; point DNS manually"
+    fi
+  else
+    log "warning: Envoy Gateway NLB hostname not ready yet; point DNS manually once provisioned"
+  fi
+fi
+
+ADMIN_CONSOLE_URL="https://${REGION}.console.aws.amazon.com/secretsmanager/secret?name=codewire%2F${CLUSTER_NAME}%2Fadmin-bootstrap&region=${REGION}"
+log "Codewire deployed on EKS (${CLUSTER_NAME})."
+log "  URL:          https://${DOMAIN_NAME}"
+if [ -n "$ADMIN_EMAIL" ]; then
+  log "  Admin email:  ${ADMIN_EMAIL}"
+fi
+log "  Admin secret: ${ADMIN_CONSOLE_URL}"
+log "  CLI password: aws secretsmanager get-secret-value --region ${REGION} --secret-id ${SECRETS_PREFIX}/admin-bootstrap --query SecretString --output text | jq -r .password"
+if [ -z "$HOSTED_ZONE_ID" ] || [ -z "$NLB_HOSTNAME" ]; then
+  log "Point DNS for ${DOMAIN_NAME} (and ${PREVIEW_WILDCARD_HOST}) to the Envoy Gateway NLB:"
+  kubectl -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-name=codewire-public -o wide || true
+fi

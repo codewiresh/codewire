@@ -6,25 +6,28 @@
 set -euo pipefail
 
 STACK_NAME=""
+CLUSTER_NAME_ARG=""
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
 NAMESPACE="codewire"
 DELETE_STACK="false"
 
 usage() {
   cat <<'EOF'
-Usage: uninstall.sh --stack-name <name> --region <aws-region> [options]
+Usage: uninstall.sh (--stack-name <name> | --cluster-name <name>) --region <aws-region> [options]
 
 Options:
-  --stack-name <name>   CloudFormation stack name (required)
+  --stack-name <name>   CloudFormation stack name
+  --cluster-name <name> EKS cluster name (for Terraform deployments)
   --region <aws-region> AWS region (required, or set AWS_REGION)
   --namespace <ns>      Kubernetes namespace (default: codewire)
-  --delete-stack        Also run `aws cloudformation delete-stack` after draining K8s resources
+  --delete-stack        Also run `aws cloudformation delete-stack` after draining K8s resources (CloudFormation only)
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --stack-name) STACK_NAME="$2"; shift 2 ;;
+    --cluster-name) CLUSTER_NAME_ARG="$2"; shift 2 ;;
     --region) REGION="$2"; shift 2 ;;
     --namespace) NAMESPACE="$2"; shift 2 ;;
     --delete-stack) DELETE_STACK="true"; shift ;;
@@ -33,7 +36,18 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$STACK_NAME" ] || { echo "error: --stack-name is required" >&2; exit 2; }
+if [ -z "$STACK_NAME" ] && [ -z "$CLUSTER_NAME_ARG" ]; then
+  echo "error: --stack-name or --cluster-name is required" >&2
+  exit 2
+fi
+if [ -n "$STACK_NAME" ] && [ -n "$CLUSTER_NAME_ARG" ]; then
+  echo "error: pass either --stack-name or --cluster-name, not both" >&2
+  exit 2
+fi
+if [ "$DELETE_STACK" = "true" ] && [ -z "$STACK_NAME" ]; then
+  echo "error: --delete-stack requires --stack-name (use terraform destroy for Terraform)" >&2
+  exit 2
+fi
 [ -n "$REGION" ] || { echo "error: --region is required" >&2; exit 2; }
 
 for tool in aws kubectl helm jq; do
@@ -42,9 +56,13 @@ done
 
 log() { printf '[aws-eks-uninstall] %s\n' "$*" >&2; }
 
-CLUSTER_NAME="$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK_NAME" --output json \
-  | jq -r '.Stacks[0].Outputs[] | select(.OutputKey == "ClusterName") | .OutputValue')"
-[ -n "$CLUSTER_NAME" ] || { echo "error: could not resolve ClusterName from stack ${STACK_NAME}" >&2; exit 1; }
+if [ -n "$STACK_NAME" ]; then
+  CLUSTER_NAME="$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK_NAME" --output json \
+    | jq -r '.Stacks[0].Outputs[] | select(.OutputKey == "ClusterName") | .OutputValue')"
+  [ -n "$CLUSTER_NAME" ] || { echo "error: could not resolve ClusterName from stack ${STACK_NAME}" >&2; exit 1; }
+else
+  CLUSTER_NAME="$CLUSTER_NAME_ARG"
+fi
 
 log "Configuring kubeconfig for ${CLUSTER_NAME}"
 aws eks update-kubeconfig --region "$REGION" --name "$CLUSTER_NAME" >/dev/null
@@ -71,7 +89,10 @@ if [ "$DELETE_STACK" = "true" ]; then
   aws cloudformation delete-stack --region "$REGION" --stack-name "$STACK_NAME"
   aws cloudformation wait stack-delete-complete --region "$REGION" --stack-name "$STACK_NAME"
   log "Stack ${STACK_NAME} reached DELETE_COMPLETE"
-else
+elif [ -n "$STACK_NAME" ]; then
   log "Kubernetes workloads drained. To delete AWS resources, run:"
   log "  aws cloudformation delete-stack --region ${REGION} --stack-name ${STACK_NAME}"
+else
+  log "Kubernetes workloads drained. To delete AWS resources, run:"
+  log "  terraform -chdir=deployments/aws-eks/terraform destroy"
 fi

@@ -1,0 +1,23 @@
+aws_region  = "us-east-1"
+cluster_name = "codewire"
+domain_name  = "codewire.example.com"
+
+# Optional: set to your Route53 Hosted Zone ID for automatic Let's Encrypt
+# DNS-01 certificates (including *.preview.<domain_name>). Leave empty for BYO TLS.
+hosted_zone_id = ""
+
+# Restrict EKS public API access to your operator IP (or [] for private-only).
+allowed_api_cidrs = ["203.0.113.10/32"]
+
+# Minimal (1 NAT GW, Single-AZ db.t4g.medium, 2 system nodes) or HA.
+deployment_profile = "Minimal"
+
+# EksKvmStandard (default: Nitro nested-KVM ASG) or ControlPlaneOnly (enrolled hosts).
+sandbox_compute_mode = "EksKvmStandard"
+kvm_instance_type    = "m7i.4xlarge"
+kvm_min_size         = 1
+kvm_desired_size     = 1
+kvm_max_size         = 4
+
+# Keep true for production; set false only for disposable evaluation clusters.
+deletion_protection = true
