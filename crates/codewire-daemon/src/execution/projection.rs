@@ -134,7 +134,15 @@ impl PreparedProcess {
         // private parent are independent of request-provided work directories.
         let (listener, platform) =
             crate::platform_sockets::bind(&socket, "the credential bridge's launch socket")?;
-        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "set launch socket permissions {}: {error}",
+                    socket.display()
+                ),
+            )
+        })?;
         prepared.launch = Some(LaunchRendezvous {
             listener,
             path: socket,
@@ -268,13 +276,23 @@ async fn commit_launch(
 }
 
 fn validate_native_helper(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("launch helper {}: {error}", path.display()),
+        )
+    })?;
     if !path.is_absolute()
         || !metadata.is_file()
         || metadata.mode() & 0o111 == 0
         || metadata.mode() & 0o022 != 0
         || ![0, unsafe { libc::geteuid() }].contains(&metadata.uid())
-        || fs::canonicalize(path)? != path
+        || fs::canonicalize(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("canonicalize launch helper {}: {error}", path.display()),
+            )
+        })? != path
     {
         return Err(denied());
     }

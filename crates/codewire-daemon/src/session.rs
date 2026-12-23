@@ -150,7 +150,7 @@ async fn run_exec_session(
     let (mut child, _spec_cleanup) = match cmd.spawn() {
         Ok(child) => (child, prepared.spawned()),
         Err(err) => {
-            send_exec_startup_failure(&tx, err.to_string()).await;
+            send_exec_startup_failure(&tx, prepared.spawn_error_context(&err)).await;
             return;
         }
     };
@@ -447,7 +447,7 @@ async fn run_pty_session<S>(
     let (child, _spec_cleanup) = match pair.slave.spawn_command(builder) {
         Ok(child) => (child, prepared.spawned()),
         Err(err) => {
-            send_pty_startup_failure(&tx, err.to_string()).await;
+            send_pty_startup_failure(&tx, prepared.spawn_error_context(&err)).await;
             return;
         }
     };

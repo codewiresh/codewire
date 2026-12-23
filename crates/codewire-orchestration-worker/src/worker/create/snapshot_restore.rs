@@ -28,6 +28,10 @@ use crate::snapshot_records::{
 /// - the target cluster's `pod-runtime` digest equals the recorded
 ///   `runtime_image_digest`;
 /// - the requested VM shape (vCPU count and memory MiB) matches exactly; and
+/// - the target environment has no credential/application-secret projection
+///   (`!has_credential_projection`), because a live-restored daemon reuses its
+///   boot-time credential-bridge ingress, hotsync, and launch directory rather
+///   than initializing a newly attached profile from scratch; and
 /// - the target image disk (`image_disk_id` + `build_id`) matches (or both use
 ///   `oci-pull`, where `pod-runtime` still verifies exact `image_disk_id`,
 ///   `workspace_image`, and `vmm_sha256` at boot and falls back cleanly).
@@ -37,9 +41,10 @@ pub(in crate::worker) fn plan_snapshot_live_restore(
     standard_runtime: Option<&StandardRuntime>,
     target_image: &str,
     shape: WorkspaceShape,
+    has_credential_projection: bool,
     live_checkpoint_record: Option<&serde_json::Value>,
 ) -> Option<u64> {
-    if isolation_tier != "standard" {
+    if isolation_tier != "standard" || has_credential_projection {
         return None;
     }
     if runtime_profile == RUNTIME_PROFILE_METAL_V2 {
@@ -122,12 +127,22 @@ pub(super) async fn resolve_snapshot_restore_generation(
             return None;
         }
     };
+    let has_credential_projection = intent.identity.projection_selection_sha256.is_some();
+    if has_credential_projection {
+        tracing::info!(
+            environment_id = %env.id,
+            snapshot_id,
+            "environment.create: cold-booting snapshot fork because a credential or secret projection is attached"
+        );
+        return None;
+    }
     let generation = plan_snapshot_live_restore(
         &env.runtime_profile,
         &env.isolation_tier,
         cfg.standard_runtime.as_ref(),
         &intent.image,
         intent.shape,
+        has_credential_projection,
         record.as_ref(),
     );
     if let Some(restore_generation) = generation {
@@ -190,6 +205,7 @@ pub(in crate::worker) async fn apply_fork_capture_to_intent(
         cfg.standard_runtime.as_ref(),
         &intent.image,
         intent.shape,
+        intent.identity.projection_selection_sha256.is_some(),
         row.live_checkpoint_record.as_ref(),
     );
     if let Some(restore_generation) = generation {
@@ -363,7 +379,7 @@ mod tests {
         let rt = standard_runtime(RUNTIME_DIGEST_A, ROOT_HASH_A, SALT_A);
         let meta = sample_meta();
 
-        // Exact match injects generation 7.
+        // Exact match without credential projection injects generation 7.
         assert_eq!(
             plan_snapshot_live_restore(
                 RUNTIME_PROFILE_STANDARD,
@@ -371,9 +387,64 @@ mod tests {
                 Some(&rt),
                 WORKSPACE_IMAGE,
                 shape(2000, 4096, 20),
+                false,
                 Some(&meta),
             ),
             Some(7)
+        );
+
+        // Exact-size snapshot fork WITH a credential/secret projection must
+        // cold-boot so the daemon initializes its profile ingress, hotsync,
+        // and launch process directory cleanly (both standard and metal-v2).
+        assert_eq!(
+            plan_snapshot_live_restore(
+                RUNTIME_PROFILE_STANDARD,
+                "standard",
+                Some(&rt),
+                WORKSPACE_IMAGE,
+                shape(2000, 4096, 20),
+                true,
+                Some(&meta),
+            ),
+            None
+        );
+        assert_eq!(
+            plan_snapshot_live_restore(
+                RUNTIME_PROFILE_METAL_V2,
+                "standard",
+                None,
+                WORKSPACE_IMAGE,
+                shape(2000, 4096, 20),
+                true,
+                Some(&meta),
+            ),
+            None
+        );
+        assert_eq!(
+            plan_snapshot_live_restore(
+                RUNTIME_PROFILE_METAL_V2,
+                "standard",
+                None,
+                WORKSPACE_IMAGE,
+                shape(2000, 4096, 20),
+                false,
+                Some(&meta),
+            ),
+            Some(7)
+        );
+
+        // Resized snapshot fork WITH a credential/secret projection also cold-boots.
+        assert_eq!(
+            plan_snapshot_live_restore(
+                RUNTIME_PROFILE_STANDARD,
+                "standard",
+                Some(&rt),
+                WORKSPACE_IMAGE,
+                shape(2000, 4096, 21),
+                true,
+                Some(&meta),
+            ),
+            None
         );
 
         // Missing or corrupt metadata falls back to cold boot (None).
@@ -384,6 +455,7 @@ mod tests {
                 Some(&rt),
                 WORKSPACE_IMAGE,
                 shape(2000, 4096, 20),
+                false,
                 None,
             ),
             None
@@ -395,6 +467,7 @@ mod tests {
                 Some(&rt),
                 WORKSPACE_IMAGE,
                 shape(2000, 4096, 20),
+                false,
                 Some(&serde_json::json!({"bad": true})),
             ),
             None
@@ -408,6 +481,7 @@ mod tests {
                 Some(&rt),
                 WORKSPACE_IMAGE,
                 shape(2000, 4096, 20),
+                false,
                 Some(&meta),
             ),
             None
@@ -419,6 +493,7 @@ mod tests {
                 Some(&rt),
                 WORKSPACE_IMAGE,
                 shape(2000, 4096, 20),
+                false,
                 Some(&meta),
             ),
             None
@@ -433,6 +508,7 @@ mod tests {
                 None,
                 WORKSPACE_IMAGE,
                 shape(2000, 4096, 20),
+                false,
                 Some(&meta),
             ),
             Some(7)
@@ -444,6 +520,7 @@ mod tests {
                 None,
                 WORKSPACE_IMAGE,
                 shape(4000, 4096, 20),
+                false,
                 Some(&meta),
             ),
             None
@@ -455,6 +532,7 @@ mod tests {
                 None,
                 WORKSPACE_IMAGE,
                 shape(2000, 4096, 20),
+                false,
                 Some(&meta),
             ),
             None
@@ -469,6 +547,7 @@ mod tests {
                 Some(&newer_rt),
                 WORKSPACE_IMAGE,
                 shape(2000, 4096, 20),
+                false,
                 Some(&meta),
             ),
             None
@@ -483,6 +562,7 @@ mod tests {
                 Some(&other_disk),
                 WORKSPACE_IMAGE,
                 shape(2000, 4096, 20),
+                false,
                 Some(&meta),
             ),
             None
@@ -495,6 +575,7 @@ mod tests {
                 Some(&other_salt),
                 WORKSPACE_IMAGE,
                 shape(2000, 4096, 20),
+                false,
                 Some(&meta),
             ),
             None
@@ -508,6 +589,7 @@ mod tests {
                 Some(&rt),
                 WORKSPACE_IMAGE,
                 shape(4000, 4096, 20),
+                false,
                 Some(&meta),
             ),
             None
@@ -519,6 +601,7 @@ mod tests {
                 Some(&rt),
                 WORKSPACE_IMAGE,
                 shape(2000, 8192, 20),
+                false,
                 Some(&meta),
             ),
             None
@@ -530,6 +613,7 @@ mod tests {
                 Some(&rt),
                 WORKSPACE_IMAGE,
                 shape(2000, 4096, 60),
+                false,
                 Some(&meta),
             ),
             None
@@ -545,6 +629,7 @@ mod tests {
                 Some(&oci_rt),
                 "ghcr.io/example/custom:latest",
                 shape(2000, 4096, 20),
+                false,
                 Some(&meta),
             ),
             None
@@ -572,6 +657,7 @@ mod tests {
                 Some(&oci_rt),
                 "ghcr.io/example/custom:latest",
                 shape(2000, 4096, 20),
+                false,
                 Some(&retired_disk_meta),
             ),
             None
@@ -599,6 +685,7 @@ mod tests {
                 Some(&oci_rt),
                 "ghcr.io/example/custom:latest",
                 shape(2000, 4096, 20),
+                false,
                 Some(&custom_disk_meta),
             ),
             Some(7)

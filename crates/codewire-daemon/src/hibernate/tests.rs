@@ -652,4 +652,59 @@ async fn rebind_updates_launch_projection_identity_and_enables_bridge_from_no_pr
         launch.launch_projection.as_ref().unwrap().selection_sha256,
         fork_digest
     );
+
+    // Preparing a projected exec when the native process directory was never
+    // created must name the missing directory path rather than returning a bare
+    // `os error 2`, and must succeed once `ensure_process_directory` creates it.
+    let helper = temp.path().join("cw-helper");
+    std::fs::write(&helper, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let process_dir = temp.path().join("processes");
+    let mut launch = launch.into_owned();
+    let native = launch
+        .launch_projection
+        .as_mut()
+        .unwrap()
+        .native
+        .as_mut()
+        .unwrap();
+    native.helper_path = helper;
+    native.process_directory = process_dir.clone();
+
+    let env = crate::env::ProcessEnvironment {
+        entries: vec!["PATH=/usr/bin:/bin".into()],
+        override_names: Default::default(),
+    };
+    let err = crate::execution::PreparedProcess::prepare_configured(
+        (&launch, &bridge),
+        &["/bin/true".into()],
+        "/",
+        &env,
+        false,
+        0,
+        0,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(
+        err.to_string().contains(&process_dir.display().to_string()),
+        "missing process directory error must name the path: {err}"
+    );
+
+    crate::execution::ensure_process_directory(&process_dir).unwrap();
+    let prepared = crate::execution::PreparedProcess::prepare_configured(
+        (&launch, &bridge),
+        &["/bin/true".into()],
+        "/",
+        &env,
+        false,
+        0,
+        0,
+    )
+    .expect("projected exec must succeed once process directory is ensured");
+    assert!(!prepared.launch_rendezvous_absent_for_test());
 }

@@ -316,6 +316,35 @@ impl HostedHibernate {
             .paths
             .install_binding(&bound.binding)
             .map_err(|error| format!("install restored binding: {error:#}"))?;
+        if bound.binding.projection_selection_sha256().is_some() {
+            // A VM that originally booted without a credential profile never
+            // created `/codewire/run/processes`; ensure it exists before
+            // serving launches under the rebound projection.
+            codewire_daemon::execution::ensure_process_directory(Path::new(
+                codewire_daemon::config::HOSTED_PROCESS_DIRECTORY,
+            ))
+            .map_err(|error| format!("prepare restored launch process directory: {error}"))?;
+            let interception = bound
+                .binding
+                .interception()
+                .then(|| codewire_access::Interception::new(None));
+            codewire_daemon::codex_home::CodexHome::default().prepare_intercepted(
+                bound.binding.managed_credential_clients(),
+                interception.as_ref(),
+            );
+            codewire_daemon::claude_home::ClaudeHome::new(
+                &self.config.home_root,
+                &self.config.workspace_root,
+            )
+            .prepare(
+                bound.binding.managed_credential_clients(),
+                interception.is_some(),
+            );
+            codewire_daemon::gh_config::GhConfig::default()
+                .prepare(bound.binding.managed_credential_clients());
+            codewire_daemon::ssh_known_hosts::SshKnownHosts::new(&self.config.home_root)
+                .prepare(bound.binding.managed_credential_clients());
+        }
         let recorded_host_key = if bound.host_key_recorded {
             prepared
                 .host_key_store

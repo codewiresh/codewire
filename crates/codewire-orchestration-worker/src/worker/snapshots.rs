@@ -936,6 +936,7 @@ async fn stage_standby_pvcs_after_direct_keep(
         worker_cfg.standard_runtime.as_ref(),
         &image_ref,
         shape,
+        false,
         live_checkpoint_record.as_ref(),
     );
     let input = StageSnapshotStandbyInput {

@@ -314,6 +314,14 @@ impl PreparedProcess {
         }
     }
 
+    pub(crate) fn spawn_error_context(&self, err: &impl std::fmt::Display) -> String {
+        format!(
+            "spawn {} (cwd {}): {err}",
+            Path::new(&self.program).display(),
+            self.current_directory.display()
+        )
+    }
+
     pub fn tokio_command(&self) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.program);
         command
@@ -481,7 +489,12 @@ fn prepare_runc(
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = options.open(&path)?;
+    let mut file = options.open(&path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("create runc process spec {}: {error}", path.display()),
+        )
+    })?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     drop(file);
@@ -524,7 +537,7 @@ fn validate_runc_config(config: &RuncExecution) -> io::Result<()> {
 /// Create the owner-private process directory when it is missing, then apply
 /// the same check every launch applies. Idempotent across daemon restarts; an
 /// existing directory is never replaced or loosened.
-pub(crate) fn ensure_process_directory(path: &Path) -> io::Result<()> {
+pub fn ensure_process_directory(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -534,15 +547,28 @@ pub(crate) fn ensure_process_directory(path: &Path) -> io::Result<()> {
     match builder.create(path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("create process directory {}: {error}", path.display()),
+            ));
+        }
     }
     validate_process_directory(path)
 }
 
 fn validate_process_directory(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("process directory {}: {error}", path.display()),
+        )
+    })?;
     if !metadata.file_type().is_dir() {
-        return Err(invalid_input("runc process directory is not a directory"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("process directory {} is not a directory", path.display()),
+        ));
     }
     #[cfg(unix)]
     {
@@ -552,7 +578,7 @@ fn validate_process_directory(path: &Path) -> io::Result<()> {
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "runc process directory is not owner-private",
+                format!("process directory {} is not owner-private", path.display()),
             ));
         }
     }
@@ -782,11 +808,22 @@ mod tests {
             ensure_process_directory(&link).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
-        assert_eq!(
-            ensure_process_directory(&parent.path().join("missing/processes"))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::NotFound
+        let missing_dir = parent.path().join("missing/processes");
+        let missing_err = ensure_process_directory(&missing_dir).unwrap_err();
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            missing_err
+                .to_string()
+                .contains(&missing_dir.display().to_string()),
+            "missing process directory error must name the missing path: {missing_err}"
+        );
+        let validate_err = validate_process_directory(&missing_dir).unwrap_err();
+        assert_eq!(validate_err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            validate_err
+                .to_string()
+                .contains(&missing_dir.display().to_string()),
+            "validate_process_directory error must name the missing path: {validate_err}"
         );
     }
 
