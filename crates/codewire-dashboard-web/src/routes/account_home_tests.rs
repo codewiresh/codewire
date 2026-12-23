@@ -444,8 +444,11 @@ async fn the_overview_reads_every_organization_once_and_at_once() {
     // Its card: the balance, this month and the running count, and the chart.
     assert!(
         html.contains(
-            r#"<h3 id="first-org-name">first-org</h3><span class="cw-badge">Owner</span>"#
-        )
+            r#"<h3 id="first-org-name">first-org</h3><div class="cw-badge-row"><span class="cw-badge">Pro</span><span class="cw-badge">Owner</span></div>"#
+        ) || html.contains(
+            r#"<h3 id="first-org-name">first-org</h3><div class="cw-badge-row"><span class="cw-badge">Pay as you go</span><span class="cw-badge">Owner</span></div>"#
+        ),
+        "{html}"
     );
     assert!(html.contains("<dt>Balance</dt><dd>$42.18</dd>"));
     assert!(html.contains("<dt>This month</dt><dd>$17.82</dd>"));
@@ -547,9 +550,11 @@ fn steps(cli: bool, card: bool, sandbox: bool, can_admin: bool) -> GetStartedVie
         card,
         unmetered: false,
         credit_funded: false,
+        payg_card_bonus: None,
         sandbox,
         can_admin,
         billing_url: "/example-org/billing/".into(),
+        add_card_url: "/example-org/billing/?dialog=add-card".into(),
         new_sandbox_url: "/example-org/new/".into(),
     }
 }
@@ -559,6 +564,8 @@ fn card(stats: Option<CardStats>) -> OrganizationCardView {
         name: "example-org".into(),
         slug: "example-org".into(),
         role: "Owner",
+        plan_label: None,
+        payg_prompt: None,
         stats,
         bars: Vec::new(),
         no_usage: true,
@@ -788,6 +795,9 @@ fn the_design_fixtures_are_what_the_home_renders() {
             billing: Some(BillingSummary {
                 has_card: false,
                 has_active_plan: false,
+                plan_key: String::new(),
+                card_added_credit_eligible: false,
+                default_card: None,
                 metered: true,
                 balance_nano_eur: 0,
                 month_nano_eur: 0,
@@ -812,6 +822,9 @@ fn the_design_fixtures_are_what_the_home_renders() {
                 billing: Some(BillingSummary {
                     has_card: true,
                     has_active_plan: true,
+                    plan_key: String::new(),
+                    card_added_credit_eligible: false,
+                    default_card: None,
                     metered: true,
                     balance_nano_eur: 42_180_000_000,
                     month_nano_eur: 17_820_000_000,
@@ -829,6 +842,9 @@ fn the_design_fixtures_are_what_the_home_renders() {
                 billing: Some(BillingSummary {
                     has_card: true,
                     has_active_plan: true,
+                    plan_key: String::new(),
+                    card_added_credit_eligible: false,
+                    default_card: None,
                     metered: true,
                     balance_nano_eur: 118_400_000_000,
                     month_nano_eur: 3_100_000_000,
@@ -854,6 +870,9 @@ fn the_design_fixtures_are_what_the_home_renders() {
             billing: Some(BillingSummary {
                 has_card: false,
                 has_active_plan: true,
+                plan_key: String::new(),
+                card_added_credit_eligible: false,
+                default_card: None,
                 metered: false,
                 balance_nano_eur: 0,
                 month_nano_eur: 4_200_000,

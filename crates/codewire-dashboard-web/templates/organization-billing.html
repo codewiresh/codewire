@@ -37,7 +37,7 @@
         {% if billing.billing_enabled && billing.can_manage %}<dialog class="cw-dialog" id="add-card-dialog" data-dialog aria-labelledby="add-card-title">
           <form class="cw-card-form" method="dialog" data-card-form data-card-dialog>
             <input type="hidden" name="plan" value="" data-card-plan-input>
-            <header class="cw-dialog-header"><h2 id="add-card-title" data-card-dialog-title>Add card</h2></header>
+            <header class="cw-dialog-header"><h2 id="add-card-title" data-card-dialog-title>Add card</h2>{% if !billing.has_payment_method %}{% if let Some(bonus) = billing.card_added_credit_text %}<p class="cw-muted" data-card-dialog-subtitle>Add a card to receive {{ bonus }} in free compute credit ($0 charged today).</p>{% endif %}{% endif %}</header>
             <div class="cw-dialog-body">
               <p class="cw-alert cw-alert--warning" role="alert" data-card-declined hidden></p>
               <div class="cw-card-element" data-card-element></div>
@@ -63,40 +63,40 @@
               <div class="cw-plan-switch-row">
                 <div class="cw-plan-switch-info">
                   <strong>Pro · $40 / month</strong>
-                  <p>$100/mo compute · Up to 50 sandboxes · 8 vCPU, 16 GB RAM · Up to 5 teammates</p>
+                  <p>$100/mo compute · Up to 50 sandboxes · 8 vCPU, 16 GB RAM · Up to 5 teammates · Reserved CPU</p>
                 </div>
                 <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
                   <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
                   <input type="hidden" name="plan" value="pro">
-                  <button class="cw-button cw-button--outline cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="pro"{% if billing.plan_is_active && billing.plan_key == "pro" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "pro" && !billing.cancel_at_period_end %}Current{% else %}Choose Pro{% endif %}</button>
+                  <button class="cw-button cw-button--outline cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="pro"{% if billing.plan_is_active && billing.plan_key == "pro" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "pro" && !billing.cancel_at_period_end %}Current{% else if billing.plan_is_active && billing.plan_key == "pro" && billing.cancel_at_period_end %}Resume Pro{% else %}Choose Pro{% endif %}</button>
                 </form>
               </div>
               <div class="cw-plan-switch-row cw-plan-switch-row--featured">
                 <div class="cw-plan-switch-info">
                   <strong>Max · $100 / month</strong>
-                  <p>$250/mo compute · Unlimited sandboxes · 16 vCPU, 32 GB RAM · Unlimited teammates</p>
+                  <p>$250/mo compute · Unlimited sandboxes · 16 vCPU, 32 GB RAM · Unlimited teammates · Reserved CPU · OpenTelemetry export</p>
                 </div>
                 <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
                   <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
                   <input type="hidden" name="plan" value="max">
-                  <button class="cw-button cw-button--success cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="max"{% if billing.plan_is_active && billing.plan_key == "max" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "max" && !billing.cancel_at_period_end %}Current{% else %}Choose Max{% endif %}</button>
+                  <button class="cw-button cw-button--success cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="max"{% if billing.plan_is_active && billing.plan_key == "max" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "max" && !billing.cancel_at_period_end %}Current{% else if billing.plan_is_active && billing.plan_key == "max" && billing.cancel_at_period_end %}Resume Max{% else %}Choose Max{% endif %}</button>
                 </form>
               </div>
               <div class="cw-plan-switch-row">
                 <div class="cw-plan-switch-info">
                   <strong>Ultra · $500 / month</strong>
-                  <p>$1,250/mo compute · Unlimited sandboxes · 16 vCPU, 32 GB RAM · Unlimited teammates</p>
+                  <p>$1,250/mo compute · Unlimited sandboxes · 16 vCPU, 32 GB RAM · Unlimited teammates · Reserved CPU · OpenTelemetry export</p>
                 </div>
                 <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
                   <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
                   <input type="hidden" name="plan" value="ultra">
-                  <button class="cw-button cw-button--outline cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="ultra"{% if billing.plan_is_active && billing.plan_key == "ultra" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "ultra" && !billing.cancel_at_period_end %}Current{% else %}Choose Ultra{% endif %}</button>
+                  <button class="cw-button cw-button--outline cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="ultra"{% if billing.plan_is_active && billing.plan_key == "ultra" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "ultra" && !billing.cancel_at_period_end %}Current{% else if billing.plan_is_active && billing.plan_key == "ultra" && billing.cancel_at_period_end %}Resume Ultra{% else %}Choose Ultra{% endif %}</button>
                 </form>
               </div>
               <div class="cw-plan-switch-row">
                 <div class="cw-plan-switch-info">
                   <strong>Pay as you go · $0 / month</strong>
-                  <p>Pay per second · Up to 10 sandboxes · 8 vCPU, 16 GB RAM · No monthly fee</p>
+                  <p>{% if billing.has_stripe_subscription %}Moves to Pay as you go at the end of your current billing period. Your remaining allowance stays active until then.{% else %}Pay per second · Up to 10 sandboxes · 8 vCPU, 16 GB RAM · No monthly fee{% endif %}</p>
                 </div>
                 {% if !billing.has_payment_method && !billing.card_key.is_empty() %}
                 <button class="cw-button cw-button--outline cw-button--small" type="button" data-dialog-open="add-card-dialog" data-card-plan="payg" data-card-title="Add a card for Pay as you go" data-umami-event="billing-switch-plan-click" data-umami-event-plan="payg">Choose PAYG</button>
@@ -104,14 +104,61 @@
                 <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
                   <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
                   <input type="hidden" name="plan" value="payg">
-                  <button class="cw-button cw-button--outline cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="payg"{% if billing.plan_is_active && billing.plan_key == "payg" %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "payg" %}Current{% else %}Choose PAYG{% endif %}</button>
+                  <button class="cw-button cw-button--outline cw-button--small" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="payg"{% if (billing.plan_is_active && billing.plan_key == "payg") || billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "payg" %}Current{% else if billing.cancel_at_period_end %}Canceling at period end{% else if billing.has_stripe_subscription %}Cancel plan{% else %}Choose PAYG{% endif %}</button>
                 </form>
                 {% endif %}
               </div>
             </div>
           </div>
           <footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close>Close</button></footer>
-        </dialog>{% endif %}
+        </dialog>
+        {% if billing.plan_is_active && billing.plan_key == "payg" && billing.has_payment_method %}
+        <dialog class="cw-dialog" id="upgrade-confirm-pro" data-dialog aria-labelledby="upgrade-confirm-pro-title">
+          <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
+            <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
+            <input type="hidden" name="plan" value="pro">
+            <header class="cw-dialog-header"><h2 id="upgrade-confirm-pro-title">Upgrade to Pro</h2></header>
+            <div class="cw-dialog-body">
+              <p><strong>$40 / month</strong> billed today{% if !billing.default_card.is_empty() %} to {{ billing.default_card }}{% endif %}. Renews monthly; switch back to Pay as you go any time.</p>
+              <p class="cw-muted">Includes $100/mo compute allowance, up to 50 sandboxes, and Reserved CPU (1:1 physical cores). Your existing {{ billing.credit_balance }} prepaid credit stays in your balance for overages.</p>
+            </div>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+              <button class="cw-button" type="submit">Confirm upgrade — $40/mo</button>
+            </footer>
+          </form>
+        </dialog>
+        <dialog class="cw-dialog" id="upgrade-confirm-max" data-dialog aria-labelledby="upgrade-confirm-max-title">
+          <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
+            <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
+            <input type="hidden" name="plan" value="max">
+            <header class="cw-dialog-header"><h2 id="upgrade-confirm-max-title">Upgrade to Max</h2></header>
+            <div class="cw-dialog-body">
+              <p><strong>$100 / month</strong> billed today{% if !billing.default_card.is_empty() %} to {{ billing.default_card }}{% endif %}. Renews monthly; switch back to Pay as you go any time.</p>
+              <p class="cw-muted">Includes $250/mo compute allowance, unlimited sandboxes, Reserved CPU, and OpenTelemetry export. Your existing {{ billing.credit_balance }} prepaid credit stays in your balance for overages.</p>
+            </div>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+              <button class="cw-button cw-button--success" type="submit">Confirm upgrade — $100/mo</button>
+            </footer>
+          </form>
+        </dialog>
+        <dialog class="cw-dialog" id="upgrade-confirm-ultra" data-dialog aria-labelledby="upgrade-confirm-ultra-title">
+          <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
+            <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
+            <input type="hidden" name="plan" value="ultra">
+            <header class="cw-dialog-header"><h2 id="upgrade-confirm-ultra-title">Upgrade to Ultra</h2></header>
+            <div class="cw-dialog-body">
+              <p><strong>$500 / month</strong> billed today{% if !billing.default_card.is_empty() %} to {{ billing.default_card }}{% endif %}. Renews monthly; switch back to Pay as you go any time.</p>
+              <p class="cw-muted">Includes $1,250/mo compute allowance, unlimited sandboxes, Reserved CPU, and OpenTelemetry export. Your existing {{ billing.credit_balance }} prepaid credit stays in your balance for overages.</p>
+            </div>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+              <button class="cw-button" type="submit">Confirm upgrade — $500/mo</button>
+            </footer>
+          </form>
+        </dialog>
+        {% endif %}{% endif %}
         </div></div>
       </div></main>
     </div>

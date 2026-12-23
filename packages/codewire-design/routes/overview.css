@@ -27,6 +27,11 @@
 .cw-org-overview-header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
 .cw-org-overview-header h3 { margin: 0; font-size: var(--text-body); font-weight: var(--weight-semibold); }
 .cw-org-overview-links { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.cw-org-card-prompt { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); }
+.cw-org-card-prompt-copy { display: grid; gap: var(--space-0-5); min-width: 0; }
+.cw-org-card-prompt-copy strong { font-size: var(--text-small); font-weight: var(--weight-medium); color: var(--fg-primary); }
+.cw-org-card-prompt-copy span { font-size: var(--text-small); color: var(--fg-tertiary); }
+.cw-org-card-prompt-actions { display: flex; align-items: center; gap: var(--space-1); flex: none; }
 
 @media (max-width: 48rem) {
   .cw-org-overview { grid-template-columns: minmax(0, 1fr); }

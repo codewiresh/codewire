@@ -11,7 +11,7 @@ use crate::view::SecretBucketPageView;
 use crate::view::SecretProjectsPageView;
 use askama::Template;
 
-use crate::account_home::Balance;
+use crate::account_home::{Balance, PaygPromptKind};
 
 #[derive(Template)]
 #[template(path = "dashboard.html")]

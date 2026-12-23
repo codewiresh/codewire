@@ -1481,12 +1481,13 @@ p.cw-dialog-body:not(.cw-alert),
 .cw-section > .cw-row-list > li:first-child { padding-top: var(--space-4); }
 .cw-section > .cw-row-list > li:last-child { padding-bottom: var(--space-4); }
 
-/* Under a header the header's hairline is the list's top line. */
+/* Under a header the header's hairline is the list's top line; keep symmetric
+   row padding so the first row's hover highlight is never clipped at the top. */
+.cw-section:has(> .cw-section-header + .cw-row-list),
+.cw-section:has(> .cw-section-header + noscript + .cw-row-list) { gap: 0; }
 .cw-section > .cw-section-header + .cw-row-list { border-top: 0; }
-.cw-section > .cw-section-header + .cw-row-list > li:first-child { padding-top: 0; }
 @media (scripting: enabled) {
   .cw-section > .cw-section-header + noscript + .cw-row-list { border-top: 0; }
-  .cw-section > .cw-section-header + noscript + .cw-row-list > li:first-child { padding-top: 0; }
 }
 
 /* Text action: an action set in type, for a section or a row, where a

@@ -1549,6 +1549,44 @@ impl DashboardView {
         networks
     }
 
+    pub fn selected_organization_plan_key(&self) -> &str {
+        if !self.has_selected_organization {
+            return "";
+        }
+        self.organizations
+            .iter()
+            .find(|org| org.slug == self.selected_organization_slug)
+            .map(|org| org.billing_plan.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn selected_organization_plan_label(&self) -> &'static str {
+        match self
+            .selected_organization_plan_key()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "payg" => "PAYG",
+            "pro" => "Pro",
+            "max" => "Max",
+            "ultra" => "Ultra",
+            _ => "",
+        }
+    }
+
+    pub fn show_upgrade_plan_menu_item(&self) -> bool {
+        self.has_selected_organization
+            && self.selected_organization_can_admin
+            && matches!(
+                self.selected_organization_plan_key()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "payg" | "pro" | "max"
+            )
+    }
+
     pub fn select_organization(
         &mut self,
         organization: &OrganizationContext,
@@ -3471,6 +3509,10 @@ pub struct SandboxStartView {
     pub cloud_activation_pending: bool,
     /// Reserved plan display label while waiting (e.g. "Pro", "Max", "Pay as you go").
     pub pending_plan: Option<String>,
+    /// True when the organization is on the Pay as you go plan.
+    pub is_payg: bool,
+    /// Live card-added bonus credit text (e.g. "$20") when eligible and no card is on file.
+    pub card_added_credit_text: Option<String>,
 }
 
 impl EnvironmentsPageView {

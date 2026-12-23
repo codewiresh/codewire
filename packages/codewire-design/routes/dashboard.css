@@ -278,6 +278,7 @@
 .cw-account-menu { position: relative; }
 .cw-account-menu > summary { width: 100%; min-height: var(--sidebar-row-height); }
 .cw-account-name { min-width: 0; overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
+.cw-account-plan { color: var(--fg-tertiary); font-weight: var(--weight-regular); }
 .cw-account-menu .cw-account-chevrons { width: var(--icon-size); height: var(--icon-size); color: var(--fg-tertiary); }
 
 .cw-console-header { position: sticky; top: var(--banner-offset); z-index: 30; display: flex; height: var(--console-header); align-items: center; justify-content: space-between; padding: 0 var(--space-5); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-base); color: var(--fg-tertiary); }

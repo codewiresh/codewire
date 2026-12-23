@@ -6447,3 +6447,27 @@ if (app) {
     }
   }, true);
 })();
+
+// Auto-open #add-card-dialog when navigated to /{org}/billing/?dialog=add-card.
+(() => {
+  const openRequestedDialog = () => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("dialog") !== "add-card") return;
+    const dialog = document.getElementById("add-card-dialog");
+    if (!(dialog instanceof HTMLDialogElement)) return;
+    if (!dialog.open) {
+      dialog.showModal();
+      dialog.dispatchEvent(new CustomEvent("codewire:dialog-open", { bubbles: true }));
+    }
+    params.delete("dialog");
+    const next = params.toString();
+    const cleanUrl = `${window.location.pathname}${next ? `?${next}` : ""}${window.location.hash}`;
+    window.history.replaceState(null, "", cleanUrl);
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", openRequestedDialog);
+  } else {
+    openRequestedDialog();
+  }
+})();

@@ -637,6 +637,16 @@ pub async fn switch_organization_plan(
 
     // Target is pro, max, or ultra.
     let Some(sub_id) = active_sub_id else {
+        // When upgrading from Pay as you go (or no subscription) and the
+        // organization already has a non-expired default payment card on file,
+        // create the Stripe Subscription directly on that card for a 1-click
+        // upgrade instead of bouncing through Stripe Checkout. Fall back to
+        // Stripe Checkout if the card requires 3DS/SCA or declines.
+        if let Some(switched) =
+            try_direct_saved_card_upgrade(state, org_id, target_plan, &transition_tag).await?
+        {
+            return Ok(switched);
+        }
         let checkout_url =
             create_plan_checkout(state, user, org_id, target_plan, success_url, cancel_url).await?;
         return Ok(SwitchedPlan {
@@ -777,6 +787,147 @@ pub async fn switch_organization_plan(
         checkout_url: String::new(),
         cancel_at_period_end: updated.cancel_at_period_end,
     })
+}
+
+/// Attempts a 1-click upgrade from PAYG / no subscription to a paid monthly
+/// plan (`pro`, `max`, `ultra`) using the organization's saved default payment
+/// method. Returns `Ok(Some(SwitchedPlan))` when Stripe immediately activates
+/// the subscription, or `Ok(None)` when the caller should fall back to Stripe
+/// Checkout (no saved/valid card, 3DS/SCA required, or card decline).
+async fn try_direct_saved_card_upgrade(
+    state: &BillingState,
+    org_id: &str,
+    target_plan: &str,
+    transition_tag: &str,
+) -> AppResult<Option<SwitchedPlan>> {
+    if !state.stripe.is_configured() {
+        return Ok(None);
+    }
+    let customer_id: Option<String> = sqlx::query_scalar(
+        r#"SELECT stripe_customer_id
+           FROM organizations
+           WHERE id = $1"#,
+    )
+    .bind(org_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .flatten()
+    .filter(|id: &String| !id.is_empty());
+    let Some(customer_id) = customer_id else {
+        return Ok(None);
+    };
+
+    let Some(payment_method) = state
+        .stripe
+        .org_default_payment_method(&state.pool, org_id)
+        .await
+    else {
+        return Ok(None);
+    };
+    if let Some(card) = payment_method.card.as_ref() {
+        let today = OffsetDateTime::now_utc().date();
+        let now_ym = (today.year(), u8::from(today.month()) as i32);
+        if (card.exp_year, card.exp_month) < now_ym {
+            return Ok(None);
+        }
+    }
+
+    let target_def = lookup_plan_definition(&state.pool, target_plan)
+        .await?
+        .ok_or_else(|| AppError::NotFound("plan not found".into()))?;
+    let price_id = ensure_stripe_price_id(&state.pool, &state.stripe, &target_def).await?;
+    let key = billing_idempotency_key("sub-direct-upgrade", &[org_id, target_plan, transition_tag]);
+    let created = match run_organization_billing_mutation(&state.pool, org_id, async {
+        state
+            .stripe
+            .create_off_session_plan_subscription(
+                &customer_id,
+                org_id,
+                target_plan,
+                &price_id,
+                &key,
+            )
+            .await
+            .map_err(OrganizationBillingMutationError::ambiguous)
+    })
+    .await
+    {
+        Ok(sub) => sub,
+        Err(error) => {
+            tracing::warn!(
+                org_id,
+                plan = target_plan,
+                ?error,
+                "billing: direct saved-card upgrade failed; falling back to Stripe Checkout"
+            );
+            return Ok(None);
+        }
+    };
+
+    if !matches!(
+        created.status,
+        stripe_shared::SubscriptionStatus::Active | stripe_shared::SubscriptionStatus::Trialing
+    ) {
+        let cancel_key =
+            billing_idempotency_key("sub-direct-upgrade-cancel", &[org_id, created.id.as_str()]);
+        if let Err(error) = state
+            .stripe
+            .cancel_subscription(created.id.as_str(), &cancel_key)
+            .await
+        {
+            tracing::warn!(
+                org_id,
+                subscription_id = %created.id,
+                ?error,
+                "billing: failed to cancel incomplete direct-upgrade subscription before Checkout fallback"
+            );
+        }
+        return Ok(None);
+    }
+
+    let synced = sync_subscription_state(&state.pool, org_id, &created, None, None)
+        .await?
+        .ok_or_else(|| {
+            AppError::Precondition(
+                "created subscription price does not match a known billing plan".into(),
+            )
+        })?;
+
+    if created.status == stripe_shared::SubscriptionStatus::Active
+        && target_def.included_compute_nano_usd > 0
+        && let Some((period_start, period_end)) = subscription_period(&created)
+    {
+        let invoice_id = created.latest_invoice.as_ref().and_then(|inv| match inv {
+            stripe_types::Expandable::Id(id) => id.as_ref().map(ToString::to_string),
+            stripe_types::Expandable::Object(inv) => inv.id.as_ref().map(ToString::to_string),
+        });
+        if let Some(invoice_id) = invoice_id
+            && let Err(error) = grant_cycle_allowance(
+                &state.pool,
+                org_id,
+                &target_def.plan_key,
+                period_start,
+                period_end,
+                target_def.included_compute_nano_usd,
+                &invoice_id,
+            )
+            .await
+        {
+            tracing::warn!(
+                org_id,
+                plan = target_plan,
+                ?error,
+                "billing: allowance grant after direct saved-card upgrade failed; invoice webhook will reconcile"
+            );
+        }
+    }
+
+    Ok(Some(SwitchedPlan {
+        plan: synced.plan,
+        status: synced.status,
+        checkout_url: String::new(),
+        cancel_at_period_end: created.cancel_at_period_end,
+    }))
 }
 
 /// Synced local subscription summary returned by [`sync_subscription_state`].

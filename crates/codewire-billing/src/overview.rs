@@ -130,6 +130,9 @@ pub struct BillingOverviewResponse {
     pub pending_plan: Option<String>,
     /// Whether this organization is waiting for capacity activation.
     pub cloud_activation_pending: bool,
+    /// Whether adding a payment card to this organization is eligible for the
+    /// one-time card-added bonus credit.
+    pub card_added_credit_eligible: bool,
 }
 
 // ── Catalog lookups (DB-backed, see module docs) ───────────────────
@@ -647,6 +650,37 @@ pub async fn billing_overview(
             _ => (0, 0, 0, 0, 0),
         };
 
+    let card_added_credit_eligible =
+        if billing_enabled && !credit.unmetered && payment_method.is_none() {
+            sqlx::query_scalar::<_, bool>(
+                r#"SELECT EXISTS(
+                   SELECT 1
+                     FROM billing_catalog_settings
+                    WHERE setting_key = 'card_added_credit_cents'
+                      AND int_value > 0
+               )
+               AND NOT EXISTS(
+                   SELECT 1
+                     FROM billing_credit_ledger
+                    WHERE organization_id = $1
+                      AND idempotency_key = 'card_added_credit'
+               )
+               AND EXISTS(
+                   SELECT 1
+                     FROM users
+                    WHERE id = $2
+                      AND card_credit_granted_at IS NULL
+               )"#,
+            )
+            .bind(org_id)
+            .bind(&user.user_id)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+
     Ok(BillingOverviewResponse {
         credit,
         billing_enabled,
@@ -708,6 +742,7 @@ pub async fn billing_overview(
         max_team_members,
         pending_plan: effective.pending_plan,
         cloud_activation_pending: effective.cloud_activation_pending,
+        card_added_credit_eligible,
     })
 }
 

@@ -5,7 +5,11 @@
 /* Inventory toolbar and table. */
 .cw-list-title { display: flex; align-items: center; gap: var(--space-3); }
 .cw-environment-toolbar { position: relative; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
-.cw-environment-toolbar > .cw-button { margin-left: auto; }
+.cw-environment-toolbar > .cw-button,
+.cw-environment-toolbar-actions { margin-left: auto; }
+.cw-environment-toolbar-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.cw-toolbar-payg-cta { transition: transform 160ms var(--ease-out), background-color 160ms ease, border-color 160ms ease; }
+.cw-toolbar-payg-cta:active { transform: scale(0.97); }
 .cw-environment-filters { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .cw-environment-filters .cw-input { width: min(var(--control-width), 100%); }
 .cw-environment-filters .cw-select { width: var(--control-width-sm); }
@@ -238,7 +242,9 @@
   .cw-environment-filters { flex-wrap: nowrap; }
   .cw-environment-filters .cw-input { min-width: 0; }
   .cw-environment-filters .cw-input, .cw-environment-filters .cw-select { width: 100%; }
-  .cw-environment-toolbar > .cw-button { width: 100%; margin-left: 0; }
+  .cw-environment-toolbar > .cw-button,
+  .cw-environment-toolbar-actions { width: 100%; margin-left: 0; }
+  .cw-environment-toolbar-actions > .cw-button { flex: 1 1 auto; justify-content: center; }
   .cw-filter-menu-panel { right: 0; left: auto; }
   .cw-sandbox-table :is(th, td) { padding-inline: var(--space-2); }
   .cw-sandbox-table :is(thead, tbody) :is(th, td):nth-child(5) { display: table-cell; }

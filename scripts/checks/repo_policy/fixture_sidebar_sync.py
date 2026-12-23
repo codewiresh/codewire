@@ -428,6 +428,7 @@ class SidebarFixtureSpec:
     selected_organization_automations: bool = True
     selected_organization_artifacts: bool = True
     selected_organization_mesh_inbox: bool = True
+    selected_organization_can_admin: bool = False
     updates_enabled: bool = True
     updates_active: bool = False
     user_name: str = "Example user"
@@ -462,6 +463,12 @@ class SidebarFixtureSpec:
             if ch.isalnum():
                 return ch.upper()
         return "·"
+
+    def selected_organization_plan_label(self) -> str:
+        return ""
+
+    def show_upgrade_plan_menu_item(self) -> bool:
+        return False
 
     def user_initial(self) -> str:
         for ch in self.user_name:

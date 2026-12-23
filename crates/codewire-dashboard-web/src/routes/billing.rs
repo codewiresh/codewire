@@ -896,6 +896,9 @@ fn billing_message(value: &str, amount: &str, default_card: &str) -> String {
         ("card-removed", _) => "Card removed.".to_owned(),
         ("top-up-saved", _) => "Automatic top-up saved.".to_owned(),
         ("plan-switched", _) => "Plan updated.".to_owned(),
+        ("plan-upgraded", _) => {
+            "Plan upgraded. Your monthly compute allowance is active.".to_owned()
+        }
         ("plan-cancel-scheduled", _) => {
             "Your plan will move to Pay as you go at the end of the current billing period."
                 .to_owned()
@@ -966,6 +969,68 @@ pub(super) async fn banner_fragment(
         BillingBannerTemplate {
             banner,
             slug: &slug,
+        },
+    )
+}
+
+/// Compact PAYG prompt strip for the organization Sandboxes page (`/{org}/`).
+/// Loaded asynchronously so it never delays the page shell; renders empty for
+/// non-admins, non-PAYG orgs, or unmetered orgs.
+pub(super) async fn payg_prompt_fragment(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let prompt = match get_context_without_rail(&state, &headers, &slug, &billing_path(&slug)).await
+    {
+        Ok((_, organization, cookie)) if organization.can_admin => {
+            match tokio::time::timeout(
+                BANNER_SANDBOXES_TIMEOUT,
+                billing_connect::account_home_overview(&state, cookie, &organization.id),
+            )
+            .await
+            {
+                Ok(Ok(summary))
+                    if summary.metered && summary.has_active_plan && summary.plan_key == "payg" =>
+                {
+                    let kind = if !summary.has_card {
+                        let bonus = if summary.card_added_credit_eligible {
+                            billing_connect::signup_credit_text(
+                                billing_connect::card_added_credit_nano_eur(&state).await,
+                            )
+                        } else {
+                            None
+                        };
+                        crate::account_home::PaygPromptKind::AddCard { bonus }
+                    } else {
+                        crate::account_home::PaygPromptKind::Upgrade {
+                            default_card: summary.default_card,
+                            credit_balance: crate::account_home::tile_euro_text(
+                                summary.balance_nano_eur,
+                            ),
+                        }
+                    };
+                    Some(crate::account_home::PaygPromptView {
+                        org_name: organization.name.clone(),
+                        org_slug: organization.slug.clone(),
+                        can_admin: true,
+                        billing_url: organization.billing_url.clone(),
+                        add_card_url: format!("/{}/billing/?dialog=add-card", organization.slug),
+                        csrf_token: String::new(),
+                        kind,
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    render_template(
+        StatusCode::OK,
+        crate::templates::PaygPromptStripTemplate {
+            prompt,
+            slug: &slug,
+            i18n: crate::i18n::I18n::new(crate::i18n::Locale::from_headers(&headers)),
         },
     )
 }

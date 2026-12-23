@@ -1,5 +1,7 @@
+use crate::account_home::PaygPromptKind;
 use crate::billing_banner::BillingBannerView;
 use crate::billing_connect::BillingPageView;
+use crate::i18n::I18n;
 use crate::view::DashboardView;
 use crate::view::EnvironmentCreateFormView;
 use crate::view::EnvironmentRow;
@@ -198,6 +200,14 @@ pub(crate) struct EnvironmentRowTemplate<'a> {
 pub(crate) struct BillingBannerTemplate<'a> {
     pub(crate) banner: Option<BillingBannerView>,
     pub(crate) slug: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "payg-prompt-strip.html")]
+pub(crate) struct PaygPromptStripTemplate<'a> {
+    pub(crate) prompt: Option<crate::account_home::PaygPromptView>,
+    pub(crate) slug: &'a str,
+    pub(crate) i18n: I18n,
 }
 
 /// The Billing page's live part, which its fragment re-renders.

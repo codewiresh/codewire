@@ -4853,6 +4853,8 @@ mod tests {
             metered: true,
             cloud_activation_pending: false,
             pending_plan: None,
+            is_payg: false,
+            card_added_credit_text: None,
         };
         // No card yet: the price, and Add a card for an owner or admin.
         let html = render_start(Some(metered(false)), true);
@@ -4870,7 +4872,7 @@ mod tests {
         assert!(html.contains("120 GB disk at that price."));
         assert!(!html.contains("charges nothing"));
         assert!(html.contains(
-            r#"<a class="cw-button cw-button--accent" href="/test/billing/">Add a card</a>"#
+            r#"<a class="cw-button cw-button--accent" href="/test/billing/?dialog=add-card">Add a card</a>"#
         ));
         assert!(!html.contains("<table"));
         // A member who cannot manage billing is told who can.

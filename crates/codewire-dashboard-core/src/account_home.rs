@@ -68,6 +68,28 @@ pub struct AccountOverviewView {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum PaygPromptKind {
+    /// PAYG + no card on file (non-dismissible).
+    AddCard { bonus: Option<String> },
+    /// PAYG + card on file (non-dismissible until upgraded).
+    Upgrade {
+        default_card: Option<String>,
+        credit_balance: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PaygPromptView {
+    pub org_name: String,
+    pub org_slug: String,
+    pub can_admin: bool,
+    pub billing_url: String,
+    pub add_card_url: String,
+    pub csrf_token: String,
+    pub kind: PaygPromptKind,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct GetStartedView {
     pub done: usize,
     pub cli: bool,
@@ -77,10 +99,14 @@ pub struct GetStartedView {
     /// The card step is done because this organization has a positive credit
     /// balance without a saved card on file.
     pub credit_funded: bool,
+    /// Live bonus text (e.g. "$20") when the org is on PAYG without a card
+    /// and eligible for the card-added bonus.
+    pub payg_card_bonus: Option<String>,
     pub sandbox: bool,
     /// The viewer can add the card; otherwise they are told who can.
     pub can_admin: bool,
     pub billing_url: String,
+    pub add_card_url: String,
     pub new_sandbox_url: String,
 }
 
@@ -89,6 +115,10 @@ pub struct OrganizationCardView {
     pub name: String,
     pub slug: String,
     pub role: &'static str,
+    /// Active plan badge ("Pay as you go", "Pro", "Max", "Ultra"), when metered.
+    pub plan_label: Option<&'static str>,
+    /// Contextual Pay as you go prompt rendered inside this organization's card.
+    pub payg_prompt: Option<PaygPromptView>,
     /// `None` when the organization's billing or Sandboxes could not be read.
     pub stats: Option<CardStats>,
     /// The last 24 hours, when the organization has had a cloud Sandbox and
@@ -145,6 +175,7 @@ pub async fn overview(
     cli_signed_in: bool,
     organizations: &[OrganizationRow],
     current: &str,
+    csrf_token: String,
 ) -> AccountOverviewView {
     let mut reads = Vec::with_capacity(organizations.len());
     for batch in organizations.chunks(CONCURRENT_ORGANIZATIONS) {
@@ -163,7 +194,16 @@ pub async fn overview(
         }
         reads.extend(batch_reads);
     }
-    build(cli_signed_in, organizations, &reads, current, now())
+    let card_added_credit_nano_eur = billing_connect::card_added_credit_nano_eur(state).await;
+    build_with_context(
+        cli_signed_in,
+        organizations,
+        &reads,
+        current,
+        now(),
+        card_added_credit_nano_eur,
+        csrf_token,
+    )
 }
 
 async fn read(state: &AppState, cookie: HeaderValue, org_id: &str) -> OrganizationReads {
@@ -211,20 +251,64 @@ pub fn build(
     current: &str,
     now: i64,
 ) -> AccountOverviewView {
+    build_with_context(
+        cli_signed_in,
+        organizations,
+        reads,
+        current,
+        now,
+        0,
+        String::new(),
+    )
+}
+
+pub fn build_with_context(
+    cli_signed_in: bool,
+    organizations: &[OrganizationRow],
+    reads: &[OrganizationReads],
+    current: &str,
+    now: i64,
+    card_added_credit_nano_eur: i64,
+    csrf_token: String,
+) -> AccountOverviewView {
     let empty = OrganizationReads::default();
     let read_of = |index: usize| reads.get(index).unwrap_or(&empty);
     let current_index = organizations
         .iter()
         .position(|organization| organization.slug == current)
         .unwrap_or(0);
+    let bonus_text = billing_connect::signup_credit_text(card_added_credit_nano_eur);
     let get_started = organizations.get(current_index).and_then(|organization| {
         let reads = read_of(current_index);
-        let unmetered = reads.billing.is_some_and(|billing| !billing.metered);
-        let has_card = reads.billing.is_some_and(|billing| billing.has_card);
+        let unmetered = reads
+            .billing
+            .as_ref()
+            .is_some_and(|billing| !billing.metered);
+        let has_card = reads
+            .billing
+            .as_ref()
+            .is_some_and(|billing| billing.has_card);
         let has_credit = reads
             .billing
+            .as_ref()
             .is_some_and(|billing| billing.balance_nano_eur > 0);
-        let has_active_plan = reads.billing.is_some_and(|billing| billing.has_active_plan);
+        let has_active_plan = reads
+            .billing
+            .as_ref()
+            .is_some_and(|billing| billing.has_active_plan);
+        let is_payg_no_card = reads.billing.as_ref().is_some_and(|billing| {
+            billing.metered && billing.plan_key == "payg" && !billing.has_card
+        });
+        let payg_card_bonus = if is_payg_no_card
+            && reads
+                .billing
+                .as_ref()
+                .is_some_and(|billing| billing.card_added_credit_eligible)
+        {
+            bonus_text.clone()
+        } else {
+            None
+        };
         let card = unmetered || has_active_plan;
         let credit_funded = !unmetered && has_active_plan && !has_card && has_credit;
         let sandbox = reads.sandboxes.is_some_and(|sandboxes| sandboxes.ever);
@@ -238,9 +322,11 @@ pub fn build(
             card,
             unmetered,
             credit_funded,
+            payg_card_bonus,
             sandbox,
             can_admin: organization.can_admin,
             billing_url: format!("/{}/billing/", organization.slug),
+            add_card_url: format!("/{}/billing/?dialog=add-card", organization.slug),
             new_sandbox_url: format!("/{}/new/", organization.slug),
         })
     });
@@ -276,7 +362,7 @@ pub fn build(
         .enumerate()
         .map(|(index, (organization, chart))| {
             let reads = read_of(index);
-            let stats = match (reads.billing, reads.sandboxes) {
+            let stats = match (reads.billing.as_ref(), reads.sandboxes) {
                 (Some(billing), Some(sandboxes)) => Some(CardStats {
                     balance: if billing.metered {
                         Balance::Amount(tile_euro_text(billing.balance_nano_eur))
@@ -288,10 +374,51 @@ pub fn build(
                 }),
                 _ => None,
             };
+            let plan_label = reads.billing.as_ref().and_then(|billing| {
+                if !billing.metered || !billing.has_active_plan {
+                    return None;
+                }
+                match billing.plan_key.as_str() {
+                    "payg" => Some("Pay as you go"),
+                    "pro" => Some("Pro"),
+                    "max" => Some("Max"),
+                    "ultra" => Some("Ultra"),
+                    _ => None,
+                }
+            });
+            let payg_prompt = reads.billing.as_ref().and_then(|billing| {
+                if !billing.metered || !billing.has_active_plan || billing.plan_key != "payg" {
+                    return None;
+                }
+                let kind = if !billing.has_card {
+                    PaygPromptKind::AddCard {
+                        bonus: billing
+                            .card_added_credit_eligible
+                            .then(|| bonus_text.clone())
+                            .flatten(),
+                    }
+                } else {
+                    PaygPromptKind::Upgrade {
+                        default_card: billing.default_card.clone(),
+                        credit_balance: tile_euro_text(billing.balance_nano_eur),
+                    }
+                };
+                Some(PaygPromptView {
+                    org_name: organization.display_name().to_owned(),
+                    org_slug: organization.slug.clone(),
+                    can_admin: organization.can_admin,
+                    billing_url: format!("/{}/billing/", organization.slug),
+                    add_card_url: format!("/{}/billing/?dialog=add-card", organization.slug),
+                    csrf_token: csrf_token.clone(),
+                    kind,
+                })
+            });
             OrganizationCardView {
                 name: organization.display_name().to_owned(),
                 slug: organization.slug.clone(),
                 role: organization.role,
+                plan_label,
+                payg_prompt,
                 stats,
                 bars: chart
                     .map(|hours| bars(&hours, scale.as_ref(), first_hour))
@@ -387,6 +514,9 @@ mod tests {
         BillingSummary {
             has_card,
             has_active_plan: has_card,
+            plan_key: String::new(),
+            card_added_credit_eligible: false,
+            default_card: None,
             metered: true,
             balance_nano_eur: if has_card { 42_180_000_000 } else { 0 },
             month_nano_eur: 17_820_000_000,
@@ -397,6 +527,9 @@ mod tests {
         BillingSummary {
             has_card,
             has_active_plan: has_card,
+            plan_key: String::new(),
+            card_added_credit_eligible: false,
+            default_card: None,
             metered: true,
             balance_nano_eur,
             month_nano_eur: 0,
@@ -449,9 +582,11 @@ mod tests {
                 card: false,
                 unmetered: false,
                 credit_funded: false,
+                payg_card_bonus: None,
                 sandbox: false,
                 can_admin: true,
                 billing_url: "/example-org/billing/".into(),
+                add_card_url: "/example-org/billing/?dialog=add-card".into(),
                 new_sandbox_url: "/example-org/new/".into(),
             }
         );
@@ -635,6 +770,9 @@ mod tests {
         let unmetered = BillingSummary {
             has_card: false,
             has_active_plan: true,
+            plan_key: String::new(),
+            card_added_credit_eligible: false,
+            default_card: None,
             metered: false,
             balance_nano_eur: 0,
             month_nano_eur: 0,
@@ -797,5 +935,124 @@ mod tests {
         );
         assert!(unread.organizations[0].bars.is_empty());
         assert!(!unread.organizations[0].no_usage);
+    }
+
+    #[test]
+    fn payg_prompt_follows_card_and_bonus_eligibility_state() {
+        let orgs = [organization("alpha", true)];
+        let payg_no_card_eligible = BillingSummary {
+            has_card: false,
+            has_active_plan: true,
+            plan_key: "payg".into(),
+            card_added_credit_eligible: true,
+            default_card: None,
+            metered: true,
+            balance_nano_eur: 5_000_000_000,
+            month_nano_eur: 0,
+        };
+        let state1 = build_with_context(
+            true,
+            &orgs,
+            &[reads(
+                Some(payg_no_card_eligible.clone()),
+                Some(RAN),
+                Some(Vec::new()),
+            )],
+            "alpha",
+            NOW,
+            20_000_000_000,
+            "csrf-1".into(),
+        );
+        assert_eq!(
+            state1.organizations[0]
+                .payg_prompt
+                .as_ref()
+                .map(|p| &p.kind),
+            Some(&PaygPromptKind::AddCard {
+                bonus: Some("$20".into()),
+            })
+        );
+        assert_eq!(state1.organizations[0].plan_label, Some("Pay as you go"));
+
+        // Second org without a card when user already claimed the bonus:
+        // still shows the non-dismissible card prompt, without "$20".
+        let payg_no_card_ineligible = BillingSummary {
+            card_added_credit_eligible: false,
+            ..payg_no_card_eligible
+        };
+        let state1_no_bonus = build_with_context(
+            true,
+            &orgs,
+            &[reads(
+                Some(payg_no_card_ineligible),
+                Some(RAN),
+                Some(Vec::new()),
+            )],
+            "alpha",
+            NOW,
+            20_000_000_000,
+            "csrf-1".into(),
+        );
+        assert_eq!(
+            state1_no_bonus.organizations[0]
+                .payg_prompt
+                .as_ref()
+                .map(|p| &p.kind),
+            Some(&PaygPromptKind::AddCard { bonus: None })
+        );
+
+        // State 2: PAYG + card on file -> upgrade prompt with saved card & credit.
+        let payg_with_card = BillingSummary {
+            has_card: true,
+            has_active_plan: true,
+            plan_key: "payg".into(),
+            card_added_credit_eligible: false,
+            default_card: Some("Visa •••• 4242".into()),
+            metered: true,
+            balance_nano_eur: 25_000_000_000,
+            month_nano_eur: 0,
+        };
+        let state2 = build_with_context(
+            true,
+            &orgs,
+            &[reads(Some(payg_with_card), Some(RAN), Some(Vec::new()))],
+            "alpha",
+            NOW,
+            20_000_000_000,
+            "csrf-2".into(),
+        );
+        assert_eq!(
+            state2.organizations[0]
+                .payg_prompt
+                .as_ref()
+                .map(|p| &p.kind),
+            Some(&PaygPromptKind::Upgrade {
+                default_card: Some("Visa •••• 4242".into()),
+                credit_balance: "$25.00".into(),
+            })
+        );
+
+        // State 3: Paid plan -> no PAYG prompt.
+        let pro = BillingSummary {
+            has_card: true,
+            has_active_plan: true,
+            plan_key: "pro".into(),
+            card_added_credit_eligible: false,
+            default_card: Some("Visa •••• 4242".into()),
+            metered: true,
+            balance_nano_eur: 0,
+            month_nano_eur: 0,
+        };
+        let state3 = build_with_context(
+            true,
+            &orgs,
+            &[reads(Some(pro), Some(RAN), Some(Vec::new()))],
+            "alpha",
+            NOW,
+            20_000_000_000,
+            "csrf-3".into(),
+        );
+        assert_eq!(state3.organizations[0].payg_prompt, None);
+        assert_eq!(state3.organizations[0].plan_label, Some("Pro"));
     }
 }

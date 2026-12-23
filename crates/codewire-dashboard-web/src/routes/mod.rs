@@ -809,6 +809,10 @@ fn organization_governance_routes() -> Router<AppState> {
             "/{slug}/_fragments/billing-banner",
             get(billing::banner_fragment),
         )
+        .route(
+            "/{slug}/_fragments/payg-prompt",
+            get(billing::payg_prompt_fragment),
+        )
 }
 
 fn organization_resource_routes() -> Router<AppState> {

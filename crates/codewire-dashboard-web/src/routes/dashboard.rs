@@ -135,6 +135,7 @@ pub(super) async fn overview_fragment(
         identity.cli_signed_in(),
         &organizations,
         &query.current,
+        PageCsrfToken::from_headers(&headers).to_string(),
     )
     .await;
     render_template(

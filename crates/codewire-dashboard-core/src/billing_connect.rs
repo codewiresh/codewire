@@ -390,6 +390,10 @@ pub struct BillingPageView {
     pub allowance_percent: u8,
     pub auto_top_up_summary: String,
     pub cancel_at_period_end: bool,
+    /// True when the organization has an active paid Stripe subscription (not PAYG).
+    pub has_stripe_subscription: bool,
+    /// Live card-added bonus credit text (e.g. "$20") when eligible and no card is saved.
+    pub card_added_credit_text: Option<String>,
     /// The organization's saved cards, newest first (#4750).
     pub cards: Vec<SavedCardView>,
     /// Billing answered with the cards; otherwise the list says it is
@@ -471,10 +475,24 @@ pub async fn sandbox_start(
     let Ok(Ok(overview)) = tokio::time::timeout(START_TIMEOUT, request).await else {
         return SandboxStartView::default();
     };
-    sandbox_start_from_overview(&overview.into_owned())
+    let overview = overview.into_owned();
+    let card_added_credit_nano_eur =
+        if overview.card_added_credit_eligible && !overview.has_payment_method {
+            card_added_credit_nano_eur(state).await
+        } else {
+            0
+        };
+    sandbox_start_from_overview_with_bonus(&overview, card_added_credit_nano_eur)
 }
 
 pub fn sandbox_start_from_overview(overview: &GetBillingOverviewResponse) -> SandboxStartView {
+    sandbox_start_from_overview_with_bonus(overview, 0)
+}
+
+pub fn sandbox_start_from_overview_with_bonus(
+    overview: &GetBillingOverviewResponse,
+    card_added_credit_nano_eur: i64,
+) -> SandboxStartView {
     let metered = overview.billing_enabled && !overview.unmetered;
     let hourly = overview.rates.as_option().map_or(0, |rates| {
         START_VCPU
@@ -482,6 +500,13 @@ pub fn sandbox_start_from_overview(overview: &GetBillingOverviewResponse) -> San
             .saturating_add(START_MEMORY_GIB.saturating_mul(rates.memory_nano_eur_per_gib_hour))
             .saturating_add(START_DISK_GIB.saturating_mul(rates.disk_nano_eur_per_gib_hour))
     });
+    let is_payg = overview.plan.trim().eq_ignore_ascii_case("payg");
+    let card_added_credit_text =
+        if metered && !overview.has_payment_method && overview.card_added_credit_eligible {
+            signup_credit_text(card_added_credit_nano_eur)
+        } else {
+            None
+        };
     SandboxStartView {
         hourly: (metered && hourly > 0).then(|| euro_text(hourly)),
         has_payment_method: overview.has_payment_method,
@@ -490,6 +515,8 @@ pub fn sandbox_start_from_overview(overview: &GetBillingOverviewResponse) -> San
         metered,
         cloud_activation_pending: overview.cloud_activation_pending,
         pending_plan: pending_plan_display(&overview.pending_plan).map(str::to_owned),
+        is_payg,
+        card_added_credit_text,
     }
 }
 
@@ -504,11 +531,17 @@ pub fn pending_plan_display(plan: &str) -> Option<&'static str> {
 }
 
 /// What the account home shows of an organization's billing overview.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BillingSummary {
     pub has_card: bool,
     /// The organization has an active Cloud plan (or is unmetered / billing-disabled).
     pub has_active_plan: bool,
+    /// Normalized plan key (`payg`, `pro`, `max`, `ultra`, or empty).
+    pub plan_key: String,
+    /// True when adding a card to this organization is eligible for the bonus credit.
+    pub card_added_credit_eligible: bool,
+    /// Default saved card label ("Visa •••• 4242"), when present.
+    pub default_card: Option<String>,
     /// The organization pays for cloud use: billing on and not unmetered.
     pub metered: bool,
     pub balance_nano_eur: i64,
@@ -536,9 +569,16 @@ pub async fn account_home_overview(
         })
         .await?
         .into_owned();
+    let default_card = overview
+        .default_card
+        .as_option()
+        .map(|card| format!("{} •••• {}", card_brand_name(&card.brand), card.last4));
     Ok(BillingSummary {
         has_card: overview.has_payment_method,
         has_active_plan: overview_has_active_plan(&overview),
+        plan_key: overview.plan.trim().to_ascii_lowercase(),
+        card_added_credit_eligible: overview.card_added_credit_eligible,
+        default_card,
         metered: overview.billing_enabled && !overview.unmetered,
         balance_nano_eur: overview.credit_balance_nano_eur,
         month_nano_eur: overview.month_usage_nano_eur,
@@ -735,6 +775,17 @@ pub async fn billing_page(
     );
     // The month's cost is what was drawn from credit, not an estimate.
     let current_cost = euro_text(overview.month_usage_nano_eur);
+    let card_added_credit_text = if overview.billing_enabled
+        && !overview.unmetered
+        && !overview.has_payment_method
+        && overview.card_added_credit_eligible
+    {
+        signup_credit_text(card_added_credit_nano_eur(state).await)
+    } else {
+        None
+    };
+    let has_stripe_subscription = plan_summary.plan_is_active
+        && matches!(plan_summary.plan_key.as_str(), "pro" | "max" | "ultra");
 
     Ok(BillingPageView {
         billing_enabled: overview.billing_enabled,
@@ -754,6 +805,8 @@ pub async fn billing_page(
         allowance_percent: plan_summary.allowance_percent,
         auto_top_up_summary: plan_summary.auto_top_up_summary,
         cancel_at_period_end: overview.cancel_at_period_end,
+        has_stripe_subscription,
+        card_added_credit_text,
         cards,
         cards_available,
         card_key,
@@ -1204,11 +1257,7 @@ pub fn plan_card_summary(
         .or(overview.current_period_end.as_option())
         .map(|ts| calendar_date(ts.seconds));
     let plan_price_line = if key == "payg" {
-        if default_card.is_empty() {
-            "$0 / month · Pay per second".to_owned()
-        } else {
-            format!("$0 / month · Pay per second on {default_card}")
-        }
+        "$0 / month · Pay per second".to_owned()
     } else {
         let verb = if overview.cancel_at_period_end {
             "Ends"

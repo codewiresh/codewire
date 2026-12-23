@@ -8,22 +8,113 @@
             <header class="cw-plan-head">
               <div class="cw-plan-title-row">
                 <h2 id="plan-heading">{{ billing.plan_title }}</h2>
-                <span class="cw-badge" data-tone="{{ billing.plan_status_tone }}">{{ billing.plan_status_label }}</span>
+                <span class="cw-badge" data-tone="{{ billing.plan_status_tone }}">{% if billing.plan_key == "payg" && billing.plan_is_active %}Current plan{% else %}{{ billing.plan_status_label }}{% endif %}</span>
               </div>
               {% if billing.can_manage %}
               <div class="cw-plan-actions">
+                {% if billing.plan_key == "payg" %}
+                {% if !billing.has_payment_method %}
+                <button class="cw-button cw-button--small cw-button--pill" type="button" data-dialog-open="add-card-dialog">{% if let Some(bonus) = billing.card_added_credit_text %}Add card for {{ bonus }} credit{% else %}Add card{% endif %}</button>
+                {% endif %}
+                {% else %}
                 <button class="cw-button cw-button--outline cw-button--small" type="button" data-dialog-open="switch-plan-dialog">Switch plan</button>
+                {% endif %}
+                {% if billing.has_stripe_subscription %}
                 <form method="post" action="/{{ organization.slug }}/billing/_actions/portal">
                   <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
                   <button class="cw-button cw-button--outline cw-button--small" type="submit">Manage in Stripe ↗</button>
                 </form>
+                {% endif %}
               </div>
               {% endif %}
             </header>
             <div class="cw-plan-summary">
+              {% if billing.plan_key == "payg" %}
+              <p class="cw-plan-summary-primary"><span class="cw-mono">$0 / month</span><span aria-hidden="true"> · </span><span class="cw-mono">{{ billing.credit_balance }}</span> credit available</p>
+              <p>Pay per second · Up to 10 sandboxes · 8 vCPU, 16 GB RAM</p>
+              {% else %}
               <p>{{ billing.plan_price_line }}</p>
               <p>{{ billing.plan_limits_line }}</p>
+              {% endif %}
             </div>
+            {% if billing.plan_is_active && billing.plan_key == "payg" && billing.can_manage %}
+            <div class="cw-upgrade-inline">
+              <p class="cw-upgrade-inline-lead">Upgrade for 2.5× compute and Reserved CPU (1:1 physical cores). Your existing credit stays in your balance.</p>
+              <div class="cw-upgrade-grid">
+                <article class="cw-upgrade-tier">
+                  <div class="cw-upgrade-tier-head">
+                    <h3>Pro</h3>
+                    <p class="cw-upgrade-tier-price"><span class="cw-mono cw-upgrade-tier-amount">$40</span><span>/ mo</span></p>
+                  </div>
+                  <p class="cw-upgrade-tier-compute"><span class="cw-mono">$100</span>/mo compute</p>
+                  <ul class="cw-upgrade-tier-specs">
+                    <li>Up to 50 sandboxes · 8 vCPU, 16 GB</li>
+                    <li>Up to 5 teammates</li>
+                    <li>Reserved CPU (1:1 cores)</li>
+                  </ul>
+                  <div class="cw-upgrade-tier-action">
+                    {% if billing.has_payment_method %}
+                    <button class="cw-button cw-button--outline cw-button--pill" type="button" data-dialog-open="upgrade-confirm-pro" data-umami-event="billing-switch-plan-click" data-umami-event-plan="pro">Upgrade to Pro</button>
+                    {% else %}
+                    <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
+                      <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
+                      <input type="hidden" name="plan" value="pro">
+                      <button class="cw-button cw-button--outline cw-button--pill" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="pro">Choose Pro</button>
+                    </form>
+                    {% endif %}
+                  </div>
+                </article>
+
+                <article class="cw-upgrade-tier cw-upgrade-tier--featured">
+                  <div class="cw-upgrade-tier-head">
+                    <div class="cw-badge-row"><h3>Max</h3><span class="cw-badge" data-tone="success">Recommended</span></div>
+                    <p class="cw-upgrade-tier-price"><span class="cw-mono cw-upgrade-tier-amount">$100</span><span>/ mo</span></p>
+                  </div>
+                  <p class="cw-upgrade-tier-compute"><span class="cw-mono">$250</span>/mo compute</p>
+                  <ul class="cw-upgrade-tier-specs">
+                    <li>Unlimited sandboxes · 16 vCPU, 32 GB</li>
+                    <li>Unlimited teammates</li>
+                    <li>Reserved CPU + OpenTelemetry</li>
+                  </ul>
+                  <div class="cw-upgrade-tier-action">
+                    {% if billing.has_payment_method %}
+                    <button class="cw-button cw-button--success cw-button--pill" type="button" data-dialog-open="upgrade-confirm-max" data-umami-event="billing-switch-plan-click" data-umami-event-plan="max">Upgrade to Max</button>
+                    {% else %}
+                    <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
+                      <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
+                      <input type="hidden" name="plan" value="max">
+                      <button class="cw-button cw-button--success cw-button--pill" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="max">Choose Max</button>
+                    </form>
+                    {% endif %}
+                  </div>
+                </article>
+
+                <article class="cw-upgrade-tier">
+                  <div class="cw-upgrade-tier-head">
+                    <h3>Ultra</h3>
+                    <p class="cw-upgrade-tier-price"><span class="cw-mono cw-upgrade-tier-amount">$500</span><span>/ mo</span></p>
+                  </div>
+                  <p class="cw-upgrade-tier-compute"><span class="cw-mono">$1,250</span>/mo compute</p>
+                  <ul class="cw-upgrade-tier-specs">
+                    <li>Unlimited sandboxes · 16 vCPU, 32 GB</li>
+                    <li>Unlimited teammates</li>
+                    <li>Reserved CPU + OpenTelemetry</li>
+                  </ul>
+                  <div class="cw-upgrade-tier-action">
+                    {% if billing.has_payment_method %}
+                    <button class="cw-button cw-button--outline cw-button--pill" type="button" data-dialog-open="upgrade-confirm-ultra" data-umami-event="billing-switch-plan-click" data-umami-event-plan="ultra">Upgrade to Ultra</button>
+                    {% else %}
+                    <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
+                      <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
+                      <input type="hidden" name="plan" value="ultra">
+                      <button class="cw-button cw-button--outline cw-button--pill" type="submit" data-umami-event="billing-switch-plan-click" data-umami-event-plan="ultra">Choose Ultra</button>
+                    </form>
+                    {% endif %}
+                  </div>
+                </article>
+              </div>
+            </div>
+            {% endif %}
             {% if billing.has_allowance %}
             <div class="cw-plan-meter-wrap">
               <div class="cw-plan-meter-labels">
@@ -33,6 +124,7 @@
               <progress class="cw-plan-meter" max="100" value="{{ billing.allowance_percent }}">{{ billing.allowance_percent }}%</progress>
             </div>
             {% endif %}
+            {% if billing.plan_key != "payg" %}
             <dl class="cw-stat-grid cw-stat-grid--three cw-stat-grid--plain">
               {% if billing.has_allowance %}
               <div class="cw-stat"><dt>Allowance remaining</dt><dd>{{ billing.allowance_remaining }}</dd></div>
@@ -42,6 +134,7 @@
               <div class="cw-stat"><dt>Extra prepaid credit</dt><dd>{% if billing.credit_negative %}<span class="cw-badge" data-tone="warning">{{ billing.credit_balance }}</span>{% else %}{{ billing.credit_balance }}{% endif %}</dd></div>
               <div class="cw-stat"><dt>Auto top-up</dt><dd>{{ billing.auto_top_up_summary }}</dd></div>
             </dl>
+            {% endif %}
           </section>
           {% else %}
           <section class="cw-section cw-plan-card" aria-labelledby="plan-heading">
@@ -69,7 +162,7 @@
           {% endif %}
 
           {% if billing.billing_enabled %}<section class="cw-section" aria-labelledby="payment-methods-heading">
-            <header class="cw-section-header cw-billing-card-head"><div><h2 id="payment-methods-heading" class="cw-section-title">Payment methods</h2><p class="cw-section-description">{% if billing.cards.is_empty() %}No card yet.{% if !billing.can_manage %} An owner or admin can add one.{% endif %}{% else %}Stripe holds the cards; Codewire never sees their numbers.{% endif %}</p></div>{% if billing.can_manage %}<button class="cw-button" type="button" data-dialog-open="add-card-dialog">Add card</button>{% endif %}</header>
+            <header class="cw-section-header cw-billing-card-head"><div><h2 id="payment-methods-heading" class="cw-section-title">Payment methods</h2><p class="cw-section-description">{% if billing.cards.is_empty() %}{% if let Some(bonus) = billing.card_added_credit_text %}No card yet. Add a card to receive {{ bonus }} in free compute credit ($0 charged today).{% else %}No card yet.{% endif %}{% if !billing.can_manage %} An owner or admin can add one.{% endif %}{% else %}Stripe holds the cards; Codewire never sees their numbers.{% endif %}</p></div>{% if billing.can_manage %}<button class="cw-button" type="button" data-dialog-open="add-card-dialog">{% if billing.cards.is_empty() %}{% if let Some(bonus) = billing.card_added_credit_text %}Add card for {{ bonus }} credit{% else %}Add card{% endif %}{% else %}Add card{% endif %}</button>{% endif %}</header>
             {% if !billing.cards_available %}<div class="cw-alert cw-alert--warning" role="status">Saved cards are temporarily unavailable. Adding a card still works.</div>
             {% else if !billing.cards.is_empty() %}
               <ul class="cw-row-list">

@@ -1,0 +1,10 @@
+{% if let Some(prompt) = prompt %}
+{% match prompt.kind %}
+{% when PaygPromptKind::AddCard with { bonus } %}
+<a class="cw-button cw-button--outline cw-button--pill cw-toolbar-payg-cta" href="{{ prompt.add_card_url }}" hx-get="/{{ slug }}/_fragments/payg-prompt" hx-trigger="codewire:live:credit from:body, codewire:live:resync from:body" hx-swap="outerHTML">{% if let Some(amount) = bonus %}{{ i18n.t1("payg.cta.add_card_bonus", "amount", amount) }}{% else %}{{ i18n.t("payg.cta.add_card") }}{% endif %}</a>
+{% when PaygPromptKind::Upgrade with { default_card: _, credit_balance: _ } %}
+<a class="cw-button cw-button--outline cw-button--pill cw-toolbar-payg-cta" href="{{ prompt.billing_url }}" data-settings-modal-trigger hx-get="/{{ slug }}/_fragments/payg-prompt" hx-trigger="codewire:live:credit from:body, codewire:live:resync from:body" hx-swap="outerHTML"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-up-circle"/></svg><span>{{ i18n.t("nav.upgrade_plan") }}</span></a>
+{% endmatch %}
+{% else %}
+<span hidden hx-get="/{{ slug }}/_fragments/payg-prompt" hx-trigger="codewire:live:credit from:body, codewire:live:resync from:body" hx-swap="outerHTML"></span>
+{% endif %}

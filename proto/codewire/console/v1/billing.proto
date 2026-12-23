@@ -299,6 +299,10 @@ message GetBillingOverviewResponse {
   string pending_plan = 37;
   // True while the organization is waiting for cloud capacity activation.
   bool cloud_activation_pending = 38;
+  // True when adding a payment card to this organization is eligible to grant
+  // the one-time card-added bonus credit (catalog setting > 0, not already
+  // granted to this organization or user).
+  bool card_added_credit_eligible = 39;
 }
 
 // What a receipt shows of a card: never its number or fingerprint.
