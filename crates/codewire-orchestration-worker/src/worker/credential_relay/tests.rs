@@ -4,6 +4,7 @@ use codewire_daemon_proto::CREDENTIAL_RELAY_SERVICE_ACCOUNT;
 fn target(environment: u128, pod_uid: &str, generation: u64) -> Target {
     Target {
         environment_id: Uuid::from_u128(environment),
+        namespace: "sandboxes".to_owned(),
         pod_uid: pod_uid.to_owned(),
         generation,
         scope: WorkspaceCredentialScope::Pod,
@@ -74,6 +75,7 @@ fn only_a_canonical_live_binding_is_a_target() {
     let row = |environment: &str, generation: i64, scope: &str| {
         (
             environment.to_owned(),
+            "sandboxes".to_owned(),
             "pod-a".to_owned(),
             generation,
             scope.to_owned(),
@@ -88,6 +90,7 @@ fn only_a_canonical_live_binding_is_a_target() {
         Some(Live {
             target: Target {
                 environment_id: Uuid::parse_str(environment).unwrap(),
+                namespace: "sandboxes".into(),
                 pod_uid: "pod-a".into(),
                 generation: 3,
                 scope: WorkspaceCredentialScope::Pod,
@@ -304,9 +307,35 @@ async fn daemon_target_uses_cluster_service_when_pod_lookup_is_absent() {
         pod_lookup: None,
     };
     let t = target(1, "pod-a", 3);
-    let resolved = daemon_target(&cfg, &t).unwrap().endpoint.resolve().await;
+    let endpoint = daemon_target(&cfg, &t).unwrap().endpoint;
+    match endpoint {
+        DaemonEndpoint::Static(resolved) => assert_eq!(
+            resolved,
+            crate::daemon_rpc::cluster_daemon_endpoint(
+                "dev-sandboxes",
+                &t.environment_id.to_string(),
+            )
+        ),
+        _ => panic!("expected Static cluster Service endpoint"),
+    }
+
+    // A metal-v2 binding must fail closed when no runtime driver is available,
+    // never falling back to a nonexistent Kubernetes cluster Service.
+    let mut metal = target(2, "vm-pod-uid", 1);
+    metal.namespace = crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned();
+    assert!(daemon_target(&cfg, &metal).is_err());
+}
+
+#[test]
+fn metal_v2_namespace_change_replaces_relay() {
+    let k8s = target(1, "pod-a", 3);
+    let mut metal = k8s.clone();
+    metal.namespace = crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned();
     assert_eq!(
-        resolved,
-        crate::daemon_rpc::cluster_daemon_endpoint("dev-sandboxes", &t.environment_id.to_string())
+        plan([k8s].iter(), std::slice::from_ref(&metal)),
+        Plan {
+            stop: vec![Uuid::from_u128(1)],
+            start: vec![metal],
+        }
     );
 }

@@ -38,6 +38,7 @@ use crate::objects::{Lineage, LineageNames, valid_name, validate_lineage, verifi
 use crate::projection::ProjectionMetadata;
 
 pub(crate) mod host;
+pub(crate) mod metal;
 
 pub(crate) const WORKSPACE_AUTHORIZATION: &str = "x-codewire-workspace-authorization-bin";
 const ASCII_WORKSPACE_AUTHORIZATION: &str = "x-codewire-workspace-authorization";
@@ -290,6 +291,34 @@ impl PlatformBridgeAuthenticator for KubernetesPlatformBridgeAuthenticator {
             })
             .await
             .map_err(|_| PlatformBridgeAuthenticationError::Unavailable)?,
+            AuthenticationHeaders::MetalV2 {
+                relay: relay_headers,
+                target,
+            } => tokio::time::timeout(AUTHORITY_TIMEOUT, async {
+                let relay = timing::timed_count(
+                    Phase::TokenReview,
+                    1,
+                    self.relay_verifier.authenticate(&relay_headers),
+                )
+                .await
+                .map_err(authentication_error)?;
+                let identity = metal::MetalIdentity::new(relay, target, &self.relay_namespace)
+                    .map_err(runtime_auth_error)?;
+                let authority = self.authority_source();
+                let initial = identity
+                    .bounded(metal::resolve(&authority, &identity))
+                    .await
+                    .map_err(runtime_auth_error)?;
+                Ok(Arc::new(KubernetesPlatformRuntimeAuthority {
+                    authority,
+                    mode: RuntimeAuthorityMode::MetalV2 {
+                        identity,
+                        initial: Box::new(initial),
+                    },
+                }))
+            })
+            .await
+            .map_err(|_| PlatformBridgeAuthenticationError::Unavailable)?,
         }
     }
 
@@ -347,6 +376,10 @@ pub(crate) enum RuntimeAuthorityMode {
         identity: host::HostIdentity,
         initial: Box<host::HostResolved>,
     },
+    MetalV2 {
+        identity: metal::MetalIdentity,
+        initial: Box<metal::MetalResolved>,
+    },
 }
 
 impl KubernetesPlatformRuntimeAuthority {
@@ -354,6 +387,7 @@ impl KubernetesPlatformRuntimeAuthority {
         match &self.mode {
             RuntimeAuthorityMode::Pod { initial, .. } => &initial.scope.environment_id,
             RuntimeAuthorityMode::Host { initial, .. } => &initial.scope.environment_id,
+            RuntimeAuthorityMode::MetalV2 { initial, .. } => &initial.scope.environment_id,
         }
     }
 
@@ -361,6 +395,7 @@ impl KubernetesPlatformRuntimeAuthority {
         match &self.mode {
             RuntimeAuthorityMode::Pod { initial, .. } => initial.scope.generation,
             RuntimeAuthorityMode::Host { initial, .. } => initial.scope.generation,
+            RuntimeAuthorityMode::MetalV2 { initial, .. } => initial.scope.generation,
         }
     }
 
@@ -368,7 +403,7 @@ impl KubernetesPlatformRuntimeAuthority {
     /// daemon for AEAD `EnvironmentProjection` sealing.
     pub(crate) fn wire_coordinates(&self) -> Result<(Uuid, u64), Error> {
         match &self.mode {
-            RuntimeAuthorityMode::Pod { .. } => {
+            RuntimeAuthorityMode::Pod { .. } | RuntimeAuthorityMode::MetalV2 { .. } => {
                 let environment =
                     Uuid::parse_str(self.environment_id()).map_err(|_| Error::Denied)?;
                 let generation = u64::try_from(self.generation())
@@ -388,6 +423,7 @@ impl KubernetesPlatformRuntimeAuthority {
         match &self.mode {
             RuntimeAuthorityMode::Pod { initial, .. } => &initial.selection,
             RuntimeAuthorityMode::Host { initial, .. } => &initial.selection,
+            RuntimeAuthorityMode::MetalV2 { initial, .. } => &initial.selection,
         }
     }
 }
@@ -447,6 +483,16 @@ impl PlatformRuntimeAuthority for KubernetesPlatformRuntimeAuthority {
                 identity.ensure_live()?;
                 Ok(current.session)
             }
+            RuntimeAuthorityMode::MetalV2 { identity, initial } => {
+                let current = identity
+                    .bounded(metal::resolve(&self.authority, identity))
+                    .await?;
+                if !initial.same_authority(&current) {
+                    return Err(Error::Denied);
+                }
+                identity.ensure_live()?;
+                Ok(current.session)
+            }
         }
     }
 
@@ -455,6 +501,21 @@ impl PlatformRuntimeAuthority for KubernetesPlatformRuntimeAuthority {
     ) -> Result<Option<codewire_credential_broker::platform::EpochProjectionConfig>, Error> {
         match &self.mode {
             RuntimeAuthorityMode::Pod { initial, .. } => {
+                let clients = codewire_access::WorkspaceBindingClients::decode(
+                    &initial.scope.managed_credential_clients,
+                )
+                .map_err(|_| Error::Denied)?;
+                let projection_selection_sha256 =
+                    initial.selection.sha256().map_err(|_| Error::Denied)?;
+                Ok(Some(
+                    codewire_credential_broker::platform::EpochProjectionConfig {
+                        managed_credential_clients: clients.active,
+                        intercepted_credential_clients: clients.intercepted,
+                        projection_selection_sha256,
+                    },
+                ))
+            }
+            RuntimeAuthorityMode::MetalV2 { initial, .. } => {
                 let clients = codewire_access::WorkspaceBindingClients::decode(
                     &initial.scope.managed_credential_clients,
                 )
@@ -1048,6 +1109,10 @@ enum AuthenticationHeaders {
         relay: HeaderMap,
         target: host::HostTarget,
     },
+    MetalV2 {
+        relay: HeaderMap,
+        target: metal::MetalTarget,
+    },
 }
 
 fn authentication_mode(
@@ -1059,14 +1124,19 @@ fn authentication_mode(
     }
     let has_workspace = metadata.get_bin(WORKSPACE_AUTHORIZATION).is_some();
     let has_host = host::has_any_host_header(metadata);
-    match (has_workspace, has_host) {
-        (true, false) => {
+    let has_metal = metal::has_any_metal_header(metadata);
+    match (has_workspace, has_host, has_metal) {
+        (true, false, false) => {
             let (relay, workspace) = authentication_headers(metadata)?;
             Ok(AuthenticationHeaders::Pod { relay, workspace })
         }
-        (false, true) => {
+        (false, true, false) => {
             let (relay, target) = host::host_authentication_headers(metadata)?;
             Ok(AuthenticationHeaders::Host { relay, target })
+        }
+        (false, false, true) => {
+            let (relay, target) = metal::metal_authentication_headers(metadata)?;
+            Ok(AuthenticationHeaders::MetalV2 { relay, target })
         }
         _ => Err(denied),
     }
@@ -1099,7 +1169,7 @@ fn authentication_headers(
     ))
 }
 
-/// Exactly one relay bearer, and no workspace or host target metadata.
+/// Exactly one relay bearer, and no workspace, host, or metal target metadata.
 fn relay_authentication_headers(
     metadata: &MetadataMap,
 ) -> Result<HeaderMap, PlatformBridgeAuthenticationError> {
@@ -1107,6 +1177,7 @@ fn relay_authentication_headers(
     if metadata.contains_key(ASCII_WORKSPACE_AUTHORIZATION)
         || metadata.get_bin(WORKSPACE_AUTHORIZATION).is_some()
         || host::has_any_host_header(metadata)
+        || metal::has_any_metal_header(metadata)
     {
         return Err(denied);
     }
@@ -1259,10 +1330,20 @@ mod relay_only_tests {
             relay_authentication_headers(&with_host),
             Err(PlatformBridgeAuthenticationError::Unauthenticated)
         ));
+
+        let mut with_metal = relay_metadata();
+        with_metal.insert(
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_METAL_ENVIRONMENT_ID_HEADER,
+            MetadataValue::from_static("11111111-1111-4111-8111-111111111111"),
+        );
+        assert!(matches!(
+            relay_authentication_headers(&with_metal),
+            Err(PlatformBridgeAuthenticationError::Unauthenticated)
+        ));
     }
 
     #[test]
-    fn authentication_mode_separates_pod_and_host_headers_and_refuses_mixed() {
+    fn authentication_mode_separates_pod_host_and_metal_headers_and_refuses_mixed() {
         let mut host_only = relay_metadata();
         host_only.insert(
             codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_ENVIRONMENT_ID_HEADER,
@@ -1289,13 +1370,51 @@ mod relay_only_tests {
             Ok(AuthenticationHeaders::Host { .. })
         ));
 
-        let mut mixed = host_only.clone();
-        mixed.insert_bin(
+        let mut metal_only = relay_metadata();
+        metal_only.insert(
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_METAL_ENVIRONMENT_ID_HEADER,
+            MetadataValue::from_static("11111111-1111-4111-8111-111111111111"),
+        );
+        metal_only.insert(
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_METAL_POD_UID_HEADER,
+            MetadataValue::from_static("22222222-2222-4222-8222-222222222222"),
+        );
+        metal_only.insert(
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_METAL_GENERATION_HEADER,
+            MetadataValue::from_static("1"),
+        );
+        assert!(matches!(
+            authentication_mode(&metal_only),
+            Ok(AuthenticationHeaders::MetalV2 { .. })
+        ));
+
+        let mut mixed_pod_host = host_only.clone();
+        mixed_pod_host.insert_bin(
             WORKSPACE_AUTHORIZATION,
             BinaryMetadataValue::from_bytes(b"Bearer dddd.eeee.ffff"),
         );
         assert!(matches!(
-            authentication_mode(&mixed),
+            authentication_mode(&mixed_pod_host),
+            Err(PlatformBridgeAuthenticationError::Unauthenticated)
+        ));
+
+        let mut mixed_pod_metal = metal_only.clone();
+        mixed_pod_metal.insert_bin(
+            WORKSPACE_AUTHORIZATION,
+            BinaryMetadataValue::from_bytes(b"Bearer dddd.eeee.ffff"),
+        );
+        assert!(matches!(
+            authentication_mode(&mixed_pod_metal),
+            Err(PlatformBridgeAuthenticationError::Unauthenticated)
+        ));
+
+        let mut mixed_host_metal = metal_only.clone();
+        mixed_host_metal.insert(
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_ID_HEADER,
+            MetadataValue::from_static("22222222-2222-4222-8222-222222222222"),
+        );
+        assert!(matches!(
+            authentication_mode(&mixed_host_metal),
             Err(PlatformBridgeAuthenticationError::Unauthenticated)
         ));
 

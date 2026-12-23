@@ -30,7 +30,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::budget::{Charge, EnvironmentBudget, Oversized, StreamBudget};
-use super::connection::{self, DaemonTarget};
+use super::connection::DaemonTarget;
 use super::front_door::EpochJoins;
 use crate::front_door::{BindingKey, FrontDoorEpochs};
 
@@ -80,6 +80,9 @@ pub(super) struct EpochConfig {
     /// Whether the Pod's agents are intercepted, as its first bind stored it
     /// (#4001). Every epoch states it to the credential service.
     pub(super) interception: bool,
+    /// Whether this binding runs on `metal-v2` (relay-attested VM admission
+    /// without a Kubernetes projected `CredentialWorkspace` token).
+    pub(super) metal_v2: bool,
 }
 
 #[derive(Clone)]
@@ -582,19 +585,20 @@ async fn run_epoch_with_lifetime(
     start: EpochStart,
     lifetime: Duration,
 ) -> Result<(), DrainFailure> {
-    let endpoint = tokio::select! {
+    let severed = CancellationToken::new();
+    let daemon = tokio::select! {
         biased;
         _ = start.cancellation.cancelled() => return Ok(()),
-        endpoint = config.daemon.endpoint.resolve() => endpoint,
-    };
-    let severed = CancellationToken::new();
-    let Ok(daemon) = connection::connect_endpoint(
-        &endpoint,
-        config.daemon.credential.as_str(),
-        severed.clone(),
-    ) else {
-        Unadmitted::DaemonEndpoint.log(config.environment_id, start.succeeds);
-        return Ok(());
+        result = config.daemon.endpoint.connect(
+            config.daemon.credential.as_str(),
+            severed.clone(),
+        ) => match result {
+            Ok(daemon) => daemon,
+            Err(()) => {
+                Unadmitted::DaemonEndpoint.log(config.environment_id, start.succeeds);
+                return Ok(());
+            }
+        },
     };
     run_epoch_on(config, &daemon, &severed, start, lifetime).await
 }
@@ -770,9 +774,39 @@ async fn run_epoch_on(
         admitted,
         succeeds,
     } = start;
-    let Ok((daemon_drain, preparation)) =
-        daemon.prepare_hosted_credential_bridge(config.environment_id, config.generation)
-    else {
+    let Ok((daemon_drain, preparation)) = (if config.metal_v2 {
+        daemon
+            .prepare_relay_attested_credential_bridge(config.environment_id, config.generation)
+            .map(|(drain, fut)| {
+                let fut: Pin<
+                    Box<
+                        dyn Future<
+                                Output = Result<
+                                    codewire_daemon::client::HostedCredentialBridgePrepared,
+                                    SessionClientError,
+                                >,
+                            > + Send,
+                    >,
+                > = Box::pin(fut);
+                (drain, fut)
+            })
+    } else {
+        daemon
+            .prepare_hosted_credential_bridge(config.environment_id, config.generation)
+            .map(|(drain, fut)| {
+                let fut: Pin<
+                    Box<
+                        dyn Future<
+                                Output = Result<
+                                    codewire_daemon::client::HostedCredentialBridgePrepared,
+                                    SessionClientError,
+                                >,
+                            > + Send,
+                    >,
+                > = Box::pin(fut);
+                (drain, fut)
+            })
+    }) else {
         Unadmitted::DaemonEndpoint.log(config.environment_id, succeeds);
         return Ok(());
     };
@@ -786,11 +820,21 @@ async fn run_epoch_on(
             let relay = read_relay_token(&config.relay_token)
                 .await
                 .map_err(|_| Unadmitted::RelayToken)?;
-            let metadata = credential_metadata(
-                &relay,
-                prepared.workspace_authorization(),
-                config.interception,
-            )
+            let metadata = if config.metal_v2 {
+                metal_credential_metadata(
+                    &relay,
+                    config.environment_id,
+                    &config.pod_uid,
+                    config.generation,
+                    config.interception,
+                )
+            } else {
+                credential_metadata(
+                    &relay,
+                    prepared.workspace_authorization(),
+                    config.interception,
+                )
+            }
             .map_err(|_| Unadmitted::RelayToken)?;
             let channel = match &config.broker {
                 BrokerEndpoint::Tls(endpoint) => endpoint
@@ -1043,6 +1087,42 @@ fn credential_metadata(
     let mut metadata = tonic::metadata::MetadataMap::new();
     metadata.insert("authorization", relay_value);
     metadata.insert_bin(WORKSPACE_AUTHORIZATION, workspace_value);
+    metadata.insert(
+        codewire_daemon_proto::CREDENTIAL_BRIDGE_INTERCEPTED_HEADER,
+        MetadataValue::from_static(if interception { "true" } else { "false" }),
+    );
+    Ok(metadata)
+}
+
+/// The relay's sensitive bearer and canonical `metal-v2` binding coordinates
+/// (no workspace Pod SA token exists on `metal-v2`).
+fn metal_credential_metadata(
+    relay: &str,
+    environment_id: Uuid,
+    pod_uid: &str,
+    generation: u64,
+    interception: bool,
+) -> Result<tonic::metadata::MetadataMap, ()> {
+    let authorization = Zeroizing::new(format!("Bearer {relay}"));
+    let mut relay_value = MetadataValue::try_from(authorization.as_str()).map_err(|_| ())?;
+    relay_value.set_sensitive(true);
+    let environment_value = MetadataValue::try_from(environment_id.to_string()).map_err(|_| ())?;
+    let pod_uid_value = MetadataValue::try_from(pod_uid).map_err(|_| ())?;
+    let generation_value = MetadataValue::try_from(generation.to_string()).map_err(|_| ())?;
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    metadata.insert("authorization", relay_value);
+    metadata.insert(
+        codewire_daemon_proto::CREDENTIAL_BRIDGE_METAL_ENVIRONMENT_ID_HEADER,
+        environment_value,
+    );
+    metadata.insert(
+        codewire_daemon_proto::CREDENTIAL_BRIDGE_METAL_POD_UID_HEADER,
+        pod_uid_value,
+    );
+    metadata.insert(
+        codewire_daemon_proto::CREDENTIAL_BRIDGE_METAL_GENERATION_HEADER,
+        generation_value,
+    );
     metadata.insert(
         codewire_daemon_proto::CREDENTIAL_BRIDGE_INTERCEPTED_HEADER,
         MetadataValue::from_static(if interception { "true" } else { "false" }),

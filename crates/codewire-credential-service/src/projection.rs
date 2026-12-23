@@ -697,6 +697,13 @@ impl KubernetesPlatformRuntimeAuthority {
                 )
                 .await
             }
+            RuntimeAuthorityMode::MetalV2 { identity, .. } => {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(remaining),
+                    identity.bounded(work),
+                )
+                .await
+            }
         };
         bounded.map_err(|_| Error::Denied)?
     }
@@ -704,6 +711,15 @@ impl KubernetesPlatformRuntimeAuthority {
     async fn capture_projection(&self) -> Result<(Transaction<'_, Postgres>, Capture), Error> {
         match &self.mode {
             RuntimeAuthorityMode::Pod { initial, .. } => {
+                capture(
+                    &self.authority.pool,
+                    &initial.scope,
+                    &initial.metadata,
+                    &initial.selection,
+                )
+                .await
+            }
+            RuntimeAuthorityMode::MetalV2 { initial, .. } => {
                 capture(
                     &self.authority.pool,
                     &initial.scope,
@@ -731,6 +747,7 @@ impl KubernetesPlatformRuntimeAuthority {
         match &self.mode {
             RuntimeAuthorityMode::Pod { identities, .. } => identities.ensure_live(),
             RuntimeAuthorityMode::Host { identity, .. } => identity.ensure_live(),
+            RuntimeAuthorityMode::MetalV2 { identity, .. } => identity.ensure_live(),
         }
     }
 }

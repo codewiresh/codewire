@@ -433,6 +433,7 @@ impl Fixture {
                 pod_uid: SYNTHETIC_POD_UID.into(),
                 front_doors: Some(Arc::default()),
                 interception: true,
+                metal_v2: false,
             },
             daemon_calls,
             broker_calls,
@@ -1158,6 +1159,7 @@ async fn a_daemon_refusing_the_credential_ends_the_epoch_before_the_broker() {
         pod_uid: SYNTHETIC_POD_UID.into(),
         front_doors: Some(Arc::default()),
         interception: true,
+        metal_v2: false,
     };
     let (admitted, never_admitted) = oneshot::channel();
     bounded(run_epoch_with_lifetime(

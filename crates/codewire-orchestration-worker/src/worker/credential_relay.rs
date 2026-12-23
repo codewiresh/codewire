@@ -98,6 +98,7 @@ struct RelayConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
     environment_id: Uuid,
+    namespace: String,
     pod_uid: String,
     generation: u64,
     scope: WorkspaceCredentialScope,
@@ -120,20 +121,31 @@ struct Live {
     admissible: bool,
 }
 
-type TargetRow = (String, String, i64, String, bool, bool, String, String);
+type TargetRow = (
+    String,
+    String,
+    String,
+    i64,
+    String,
+    bool,
+    bool,
+    String,
+    String,
+);
 
-/// The live bindings of this sandbox namespace: the backend pointer names the
-/// binding, it is not released, and it carries the projection selection
-/// without which the bound daemon serves no bridge, and the interception its
-/// Pod's first bind stored, without which no epoch is made (#4001). `admissible`
-/// is the environment half of the broker's admission scope, which refuses
-/// every other state, and is false while the Sandbox is suspended or held
-/// under its sleep/quiesce lock (`codewire_env_quiesce:`): an epoch would wake
-/// it, and its daemon closed its own before the pause (#5529, #7116).
+/// The live bindings of this sandbox namespace (plus `metal-v2` VM bindings):
+/// the backend pointer names the binding, it is not released, and it carries
+/// the projection selection without which the bound daemon serves no bridge,
+/// and the interception its Pod's first bind stored, without which no epoch is
+/// made (#4001). `admissible` is the environment half of the broker's admission
+/// scope, which refuses every other state, and is false while the Sandbox is
+/// suspended or held under its sleep/quiesce lock (`codewire_env_quiesce:`): an
+/// epoch would wake it, and its daemon closed its own before the pause (#5529,
+/// #7116).
 macro_rules! live_targets {
     ($filter:literal) => {
         concat!(
-            "SELECT b.environment_id, w.pod_uid, w.operation_generation, w.credential_scope, \
+            "SELECT b.environment_id, w.namespace, w.pod_uid, w.operation_generation, w.credential_scope, \
                     e.state = 'running' AND e.desired_state = 'started' \
                     AND e.suspended_at IS NULL \
                     AND NOT EXISTS ( \
@@ -150,7 +162,8 @@ macro_rules! live_targets {
                JOIN sandbox_workspace_bindings w \
                  ON w.environment_id = b.environment_id AND w.pod_uid = b.pod_uid \
                JOIN environments e ON e.id = b.environment_id \
-              WHERE b.bound_at IS NOT NULL AND w.released_at IS NULL AND w.namespace = $1 \
+              WHERE b.bound_at IS NOT NULL AND w.released_at IS NULL \
+                AND w.namespace IN ($1, 'metal-v2') \
                 AND w.projection_selection_sha256 IS NOT NULL AND w.interception IS NOT NULL",
             $filter,
             " ORDER BY b.environment_id LIMIT $2"
@@ -182,7 +195,7 @@ async fn settle_not_intercepted_older_than(
 ) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE sandbox_workspace_bindings SET interception = false \
-          WHERE namespace = $1 AND released_at IS NULL AND interception IS NULL \
+          WHERE namespace IN ($1, 'metal-v2') AND released_at IS NULL AND interception IS NULL \
             AND bound_at <= now() - make_interval(secs => $2)",
     )
     .bind(namespace)
@@ -224,6 +237,7 @@ async fn live_target(
 fn live_from_row(
     (
         environment_id,
+        namespace,
         pod_uid,
         generation,
         scope,
@@ -238,6 +252,7 @@ fn live_from_row(
         .and_then(|environment| {
             Some(Target {
                 environment_id: environment,
+                namespace,
                 pod_uid,
                 generation: u64::try_from(generation).ok().filter(|value| *value > 0)?,
                 scope: WorkspaceCredentialScope::parse(&scope)?,
@@ -438,6 +453,7 @@ async fn relay_environment(
         pod_uid: target.pod_uid.clone(),
         front_doors: config.front_doors.clone(),
         interception: target.interception,
+        metal_v2: target.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
     };
     tracing::info!(
         event = "credential_relay_started",
@@ -466,23 +482,35 @@ async fn relay_environment(
     );
 }
 
-/// The bound Pod's daemon, preferring its live-verified Pod IP over the
-/// cluster Service, with the credential of exactly that Pod. Each epoch opens
+/// The bound Pod's or `metal-v2` VM's daemon, preferring its live-verified Pod
+/// IP over the cluster Service (or the `MetalDriver` daemon tunnel on
+/// `metal-v2`), with the credential of exactly that workspace. Each epoch opens
 /// its own connection to it.
 fn daemon_target(config: &RelayConfig, target: &Target) -> anyhow::Result<DaemonTarget> {
     let environment = target.environment_id.to_string();
-    let endpoint = match &config.pod_lookup {
-        Some(lookup) => DaemonEndpoint::LiveVerifiedPod {
-            pool: lookup.pool.clone(),
+    let endpoint = if target.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2 {
+        let Some(lookup) = &config.pod_lookup else {
+            anyhow::bail!("metal-v2 credential relay requires a runtime driver");
+        };
+        DaemonEndpoint::MetalV2 {
             runtime: Arc::clone(&lookup.runtime),
-            namespace: config.namespace.clone(),
+            namespace: target.namespace.clone(),
             environment_id: environment.clone(),
-            pod_uid: target.pod_uid.clone(),
-        },
-        None => DaemonEndpoint::Static(crate::daemon_rpc::cluster_daemon_endpoint(
-            &config.namespace,
-            &environment,
-        )),
+        }
+    } else {
+        match &config.pod_lookup {
+            Some(lookup) => DaemonEndpoint::LiveVerifiedPod {
+                pool: lookup.pool.clone(),
+                runtime: Arc::clone(&lookup.runtime),
+                namespace: config.namespace.clone(),
+                environment_id: environment.clone(),
+                pod_uid: target.pod_uid.clone(),
+            },
+            None => DaemonEndpoint::Static(crate::daemon_rpc::cluster_daemon_endpoint(
+                &config.namespace,
+                &environment,
+            )),
+        }
     };
     Ok(DaemonTarget {
         endpoint,

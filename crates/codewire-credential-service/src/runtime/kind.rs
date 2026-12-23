@@ -130,13 +130,16 @@ async fn serve_kind_credential_fixture() -> Result<(), RuntimeError> {
             "interception CAs wired"
         );
         let bridge = bridge
-            .with_interception_cas(Arc::new(crate::interception::PlatformInterceptionCas::new(
-                crate::interception::SandboxPods::new(
-                    crate::interception::KubernetesPods::new(client.clone()),
-                    config.sandbox_namespace,
+            .with_interception_cas(Arc::new(
+                crate::interception::PlatformInterceptionCas::with_metal_vms(
+                    crate::interception::SandboxPods::new(
+                        crate::interception::KubernetesPods::new(client.clone()),
+                        config.sandbox_namespace,
+                    ),
+                    crate::interception::PostgresMetalVms::new(pool.clone()),
+                    store.clone(),
                 ),
-                store.clone(),
-            )))
+            ))
             .map_err(|_| RuntimeError::Configuration("interception CAs"))?;
         let mutation = Arc::new(CredentialMutationOwner::new(
             pool.clone(),

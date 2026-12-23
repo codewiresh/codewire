@@ -21,14 +21,14 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tonic::transport::{Endpoint, Uri};
 use zeroize::Zeroizing;
 
-use crate::runtime::RuntimeDriver;
+use crate::runtime::{Placement, RuntimeDriver};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 pub use crate::credential_relay_client::inject_broker_trace_metadata;
 
-/// How a credential-relay epoch resolves the bound Pod's daemon endpoint.
+/// How a credential-relay epoch resolves the bound workspace's daemon endpoint.
 #[derive(Clone)]
 pub(super) enum DaemonEndpoint {
     /// Fixed endpoint, used by unit tests and fallback-only relays.
@@ -44,9 +44,18 @@ pub(super) enum DaemonEndpoint {
         environment_id: String,
         pod_uid: String,
     },
+    /// `metal-v2` VM daemon reached over `MetalDriver::daemon_stream` tunnel,
+    /// wrapped in [`Severable`] so an epoch that fails to drain still severs
+    /// its connection immediately.
+    MetalV2 {
+        runtime: Arc<dyn RuntimeDriver>,
+        namespace: String,
+        environment_id: String,
+    },
 }
 
 impl DaemonEndpoint {
+    #[cfg(test)]
     pub(super) async fn resolve(&self) -> String {
         match self {
             Self::Static(endpoint) => endpoint.clone(),
@@ -71,6 +80,55 @@ impl DaemonEndpoint {
                 Ok(endpoint) => endpoint,
                 Err(_) => crate::daemon_rpc::cluster_daemon_endpoint(namespace, environment_id),
             },
+            Self::MetalV2 { .. } => "http://codewire-metal-tunnel".to_owned(),
+        }
+    }
+
+    pub(super) async fn connect(
+        &self,
+        credential: &str,
+        severed: CancellationToken,
+    ) -> Result<SessionClient, ()> {
+        match self {
+            Self::Static(endpoint) => connect_endpoint(endpoint, credential, severed),
+            Self::LiveVerifiedPod {
+                pool,
+                runtime,
+                namespace,
+                environment_id,
+                pod_uid,
+            } => {
+                let endpoint = match tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    crate::daemon_rpc::verified_pod_daemon_endpoint(
+                        pool,
+                        Some(runtime.as_ref()),
+                        namespace,
+                        environment_id,
+                        pod_uid,
+                    ),
+                )
+                .await
+                {
+                    Ok(endpoint) => endpoint,
+                    Err(_) => crate::daemon_rpc::cluster_daemon_endpoint(namespace, environment_id),
+                };
+                connect_endpoint(&endpoint, credential, severed)
+            }
+            Self::MetalV2 {
+                runtime,
+                namespace,
+                environment_id,
+            } => {
+                connect_metal_v2(
+                    runtime.as_ref(),
+                    namespace,
+                    environment_id,
+                    credential,
+                    severed,
+                )
+                .await
+            }
         }
     }
 }
@@ -80,6 +138,58 @@ impl DaemonEndpoint {
 pub(super) struct DaemonTarget {
     pub(super) endpoint: DaemonEndpoint,
     pub(super) credential: Zeroizing<String>,
+}
+
+/// A `metal-v2` daemon client for one epoch over `RuntimeDriver::daemon_stream`
+/// wrapped in [`Severable`].
+async fn connect_metal_v2(
+    runtime: &dyn RuntimeDriver,
+    namespace: &str,
+    environment_id: &str,
+    credential: &str,
+    severed: CancellationToken,
+) -> Result<SessionClient, ()> {
+    let placement = Placement::new(namespace);
+    let stream = tokio::select! {
+        biased;
+        _ = severed.cancelled() => return Err(()),
+        result = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            runtime.daemon_stream(&placement, environment_id),
+        ) => result.map_err(|_| ())?.map_err(|_| ())?,
+    };
+    let slot = Arc::new(std::sync::Mutex::new(Some(stream)));
+    let channel = Endpoint::from_static("http://codewire-metal-tunnel")
+        .connect_timeout(CONNECT_TIMEOUT)
+        .executor(codewire_server_core::span_free::DetachedExecutor)
+        .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)
+        .keep_alive_while_idle(true)
+        .connect_with_connector(tower::service_fn(move |_| {
+            let slot = Arc::clone(&slot);
+            let severed = severed.clone();
+            async move {
+                if severed.is_cancelled() {
+                    return Err(severed_error());
+                }
+                let taken = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "metal-v2 daemon tunnel already consumed",
+                        )
+                    })?;
+                Ok::<_, io::Error>(TokioIo::new(Severable {
+                    stream: taken,
+                    severed: Box::pin(severed.cancelled_owned()),
+                }))
+            }
+        }))
+        .await
+        .map_err(|_| ())?;
+    SessionClient::from_channel(channel, credential).map_err(|_| ())
 }
 
 /// A client for one epoch. Its connection is opened on first use, closes in
@@ -122,20 +232,20 @@ fn severed_error() -> io::Error {
     )
 }
 
-/// A TCP stream that fails every operation once its epoch is severed, which
-/// wakes and ends the HTTP/2 connection task that owns it.
-struct Severable {
-    stream: TcpStream,
+/// A stream that fails every operation once its epoch is severed, which wakes
+/// and ends the HTTP/2 connection task that owns it.
+struct Severable<S> {
+    stream: S,
     severed: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
-impl Severable {
+impl<S> Severable<S> {
     fn severed(&mut self, context: &mut Context<'_>) -> bool {
         self.severed.as_mut().poll(context).is_ready()
     }
 }
 
-impl AsyncRead for Severable {
+impl<S: AsyncRead + Unpin> AsyncRead for Severable<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -148,7 +258,7 @@ impl AsyncRead for Severable {
     }
 }
 
-impl AsyncWrite for Severable {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Severable<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,

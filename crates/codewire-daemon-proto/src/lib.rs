@@ -863,6 +863,25 @@ pub const CREDENTIAL_BRIDGE_HOST_VM_ENVIRONMENT_ID_HEADER: &str =
 /// (`host_environments.generation`, #3609 slice 3b) for Ready/Open and AEAD
 /// sealing coordinates.
 pub const CREDENTIAL_BRIDGE_HOST_VM_GENERATION_HEADER: &str = "x-codewire-host-vm-generation";
+/// Request header sent by orchestration's authenticated credential relay to
+/// `cw-daemon` when opening a hosted credential bridge epoch on `metal-v2`
+/// (where no Kubernetes projected ServiceAccount token file exists).
+pub const CREDENTIAL_BRIDGE_RELAY_ATTESTED_HEADER: &str =
+    "x-codewire-credential-bridge-relay-attested";
+/// Request header sent by orchestration's credential relay when opening a
+/// `CredentialBridge`, `FrontDoorBridge`, or `SignInterceptionLeaves` call for
+/// a `metal-v2` VM (`sandbox_workspace_bindings.namespace = 'metal-v2'`).
+/// Mutually exclusive with both the Kubernetes workspace Pod authorization
+/// header and the host-placed environment headers; must be paired with
+/// [`CREDENTIAL_BRIDGE_METAL_POD_UID_HEADER`] and
+/// [`CREDENTIAL_BRIDGE_METAL_GENERATION_HEADER`].
+pub const CREDENTIAL_BRIDGE_METAL_ENVIRONMENT_ID_HEADER: &str = "x-codewire-metal-environment-id";
+/// Request header naming the bound `metal-v2` VM's `pod_uid`
+/// (`sandbox_workspace_bindings.pod_uid`).
+pub const CREDENTIAL_BRIDGE_METAL_POD_UID_HEADER: &str = "x-codewire-metal-pod-uid";
+/// Request header naming the `metal-v2` environment's current operation
+/// generation (`environments.environment_operation_generation`).
+pub const CREDENTIAL_BRIDGE_METAL_GENERATION_HEADER: &str = "x-codewire-metal-generation";
 /// Bytes in a front-door epoch handle.
 pub const CREDENTIAL_BRIDGE_EPOCH_HANDLE_BYTES: usize = 32;
 /// The broker serves `CodexLoginRequest` on this epoch. A daemon sends that

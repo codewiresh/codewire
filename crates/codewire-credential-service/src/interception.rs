@@ -353,27 +353,134 @@ where
     }
 }
 
-/// The interception CAs as the bridge service serves them (#4001): the Pod
-/// check, then the store, which alone holds the keys.
-pub struct PlatformInterceptionCas<R> {
-    pods: SandboxPods<R>,
-    store: Arc<PlatformCredentialStore>,
+/// Synthetic namespace recorded on `sandbox_environment_backend.namespace` for
+/// `metal-v2` VMs.
+const METAL_V2_NAMESPACE: &str = "metal-v2";
+
+/// Checks whether `(pod_uid, pod_name)` is a live, bound `metal-v2` sandbox VM
+/// using only columns already granted to `codewire_credential_broker`.
+const METAL_V2_INTERCEPTION_VM_QUERY: &str = "SELECT COALESCE(NULLIF(s.pod_name, ''), s.sandbox_claim_name) \
+       FROM public.sandbox_workspace_bindings w \
+       JOIN public.sandbox_environment_backend s \
+         ON s.environment_id = w.environment_id AND s.pod_uid = w.pod_uid \
+       JOIN public.environments e \
+         ON e.id = w.environment_id \
+      WHERE w.pod_uid = $1 \
+        AND w.released_at IS NULL \
+        AND s.namespace = 'metal-v2' \
+        AND (s.pod_name = $2 OR s.sandbox_claim_name = $2) \
+        AND s.bound_at IS NOT NULL \
+        AND e.type = 'sandbox' \
+        AND e.deletion_requested_at IS NULL \
+        AND e.desired_state = 'started'";
+
+/// One check for a live, bound `metal-v2` VM when `EnsureInterceptionCa` finds
+/// no Kubernetes Pod under that name/UID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetalVmRead {
+    Found { name: String },
+    NotFound,
+    Unavailable,
 }
 
-impl<R: PodReader> PlatformInterceptionCas<R> {
-    pub fn new(pods: SandboxPods<R>, store: Arc<PlatformCredentialStore>) -> Self {
-        Self { pods, store }
+#[async_trait]
+pub trait MetalVmReader: Send + Sync {
+    async fn read(&self, uid: &str, name: &str) -> MetalVmRead;
+}
+
+/// Default `MetalVmReader` that never matches any VM (used when Postgres is
+/// not wired).
+pub struct NoMetalVms;
+
+#[async_trait]
+impl MetalVmReader for NoMetalVms {
+    async fn read(&self, _uid: &str, _name: &str) -> MetalVmRead {
+        MetalVmRead::NotFound
+    }
+}
+
+/// Live `metal-v2` VM lookup backed by Postgres using only columns already
+/// granted to `codewire_credential_broker`.
+pub struct PostgresMetalVms {
+    pool: sqlx::PgPool,
+}
+
+impl PostgresMetalVms {
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self { pool }
     }
 }
 
 #[async_trait]
-impl<R: PodReader + 'static> InterceptionCas for PlatformInterceptionCas<R> {
-    async fn ensure(&self, pod_uid: &str, pod_name: &str) -> Result<Vec<u8>, InterceptionCaError> {
-        let checked = self
-            .pods
-            .check(pod_uid, pod_name)
+impl MetalVmReader for PostgresMetalVms {
+    async fn read(&self, uid: &str, name: &str) -> MetalVmRead {
+        match sqlx::query_scalar::<_, Option<String>>(METAL_V2_INTERCEPTION_VM_QUERY)
+            .bind(uid)
+            .bind(name)
+            .fetch_optional(&self.pool)
             .await
-            .map_err(pod_refusal)?;
+        {
+            Ok(Some(Some(vm_name))) if !vm_name.is_empty() => MetalVmRead::Found { name: vm_name },
+            Ok(_) => MetalVmRead::NotFound,
+            Err(_) => MetalVmRead::Unavailable,
+        }
+    }
+}
+
+/// The interception CAs as the bridge service serves them (#4001): the Pod
+/// check (or live `metal-v2` VM binding check), then the store, which alone
+/// holds the keys.
+pub struct PlatformInterceptionCas<R, M = NoMetalVms> {
+    pods: SandboxPods<R>,
+    metal_vms: M,
+    store: Arc<PlatformCredentialStore>,
+}
+
+impl<R: PodReader> PlatformInterceptionCas<R, NoMetalVms> {
+    pub fn new(pods: SandboxPods<R>, store: Arc<PlatformCredentialStore>) -> Self {
+        Self {
+            pods,
+            metal_vms: NoMetalVms,
+            store,
+        }
+    }
+}
+
+impl<R: PodReader, M: MetalVmReader> PlatformInterceptionCas<R, M> {
+    pub fn with_metal_vms(
+        pods: SandboxPods<R>,
+        metal_vms: M,
+        store: Arc<PlatformCredentialStore>,
+    ) -> Self {
+        Self {
+            pods,
+            metal_vms,
+            store,
+        }
+    }
+}
+
+#[async_trait]
+impl<R: PodReader + 'static, M: MetalVmReader + 'static> InterceptionCas
+    for PlatformInterceptionCas<R, M>
+{
+    async fn ensure(&self, pod_uid: &str, pod_name: &str) -> Result<Vec<u8>, InterceptionCaError> {
+        let checked = match self.pods.check(pod_uid, pod_name).await {
+            Ok(checked) => checked,
+            Err(PodRefusal::NotFoundOrOtherUid) => {
+                match self.metal_vms.read(pod_uid, pod_name).await {
+                    MetalVmRead::Found { name } => CheckedPod {
+                        uid: pod_uid.to_owned(),
+                        namespace: METAL_V2_NAMESPACE.to_owned(),
+                        name,
+                        restoring: false,
+                    },
+                    MetalVmRead::NotFound => return Err(InterceptionCaError::Denied),
+                    MetalVmRead::Unavailable => return Err(InterceptionCaError::Unavailable),
+                }
+            }
+            Err(refusal) => return Err(pod_refusal(refusal)),
+        };
         self.store
             .ensure_interception_ca(checked.intercepted())
             .await

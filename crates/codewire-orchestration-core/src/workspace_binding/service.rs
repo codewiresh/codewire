@@ -1738,9 +1738,6 @@ fn intercepted(
     if !broker_mode {
         return false;
     }
-    if authorize::is_metal_v2_member(member) {
-        return false;
-    }
     if is_confidential_sandbox(member, binding) {
         return confidential_interception;
     }

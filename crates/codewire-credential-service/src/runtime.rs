@@ -533,13 +533,16 @@ async fn run_connected(
         "interception CAs wired"
     );
     let bridge = bridge
-        .with_interception_cas(Arc::new(crate::interception::PlatformInterceptionCas::new(
-            crate::interception::SandboxPods::new(
-                crate::interception::KubernetesPods::new(client.clone()),
-                config.sandbox_namespace,
+        .with_interception_cas(Arc::new(
+            crate::interception::PlatformInterceptionCas::with_metal_vms(
+                crate::interception::SandboxPods::new(
+                    crate::interception::KubernetesPods::new(client.clone()),
+                    config.sandbox_namespace,
+                ),
+                crate::interception::PostgresMetalVms::new(pool.clone()),
+                store.clone(),
             ),
-            store.clone(),
-        )))
+        ))
         .map_err(|_| RuntimeError::Configuration("interception CAs"))?;
     // Revoking a credential also asks its provider, each over a transport
     // that admits only that one request (#4717); GitHub's needs the App.

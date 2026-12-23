@@ -814,3 +814,49 @@ async fn a_hosted_launch_waits_for_successor_epoch_digest_during_handover() {
         bridge.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn relay_attested_hosted_bridge_opens_without_sa_token_while_k8s_mode_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing_token = temp.path().join("nonexistent-sa-token");
+    let bridge = CredentialBridge::new(Some(CredentialBridgeConfig {
+        transport: CredentialBridgeTransport::Hosted,
+        environment_id: uuid::Uuid::new_v4(),
+        environment_generation: 7,
+        ingress_socket: temp.path().join("ingress.sock"),
+        ingress_uid: 1000,
+        ingress_gid: 1000,
+    }));
+
+    // Kubernetes hosted mode MUST still fail closed when the projected SA token is absent.
+    let (_k8s_tx, k8s_rx) = mpsc::channel(2);
+    let err = match bridge
+        .connect_with_token_file_and_mode(ReceiverStream::new(k8s_rx), &missing_token, false)
+        .await
+    {
+        Ok(_) => panic!("expected unavailable when K8s SA token is missing"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+
+    // Relay-attested metal-v2 mode opens without a K8s SA token file, omits
+    // workspace_authorization metadata, emits Ready, and activates on Open.
+    let (sender, receiver) = mpsc::channel(2);
+    let mut connection = bridge
+        .connect_with_token_file_and_mode(ReceiverStream::new(receiver), &missing_token, true)
+        .await
+        .expect("relay-attested hosted bridge opens without SA token file");
+    assert!(connection.workspace_authorization.is_none());
+    let ready = connection.output.next().await.unwrap().unwrap();
+    assert!(matches!(
+        ready.payload,
+        Some(v1::credential_bridge_guest_message::Payload::Ready(_))
+    ));
+    sender.send(Ok(open(&bridge))).await.unwrap();
+    bridge
+        .wait_for_initial_host(&context(&bridge))
+        .await
+        .expect("initial host activates after Open");
+    drop(sender);
+    bridge.shutdown().await;
+}

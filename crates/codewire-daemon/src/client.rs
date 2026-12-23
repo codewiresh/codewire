@@ -1135,6 +1135,46 @@ impl SessionClient {
         ),
         SessionClientError,
     > {
+        self.prepare_hosted_credential_bridge_inner(environment_id, environment_generation, false)
+    }
+
+    /// Prepare a hosted credential bridge epoch on `metal-v2`, where the VM
+    /// has no Kubernetes projected ServiceAccount token file and orchestration
+    /// attests the bound VM to `codewire-credential-service` with its relay
+    /// identity. Fails closed if an unexpected workspace token header is
+    /// returned.
+    pub fn prepare_relay_attested_credential_bridge(
+        &self,
+        environment_id: Uuid,
+        environment_generation: u64,
+    ) -> Result<
+        (
+            HostedCredentialBridgeDrain,
+            impl std::future::Future<
+                Output = Result<HostedCredentialBridgePrepared, SessionClientError>,
+            > + Send
+            + 'static,
+        ),
+        SessionClientError,
+    > {
+        self.prepare_hosted_credential_bridge_inner(environment_id, environment_generation, true)
+    }
+
+    fn prepare_hosted_credential_bridge_inner(
+        &self,
+        environment_id: Uuid,
+        environment_generation: u64,
+        relay_attested: bool,
+    ) -> Result<
+        (
+            HostedCredentialBridgeDrain,
+            impl std::future::Future<
+                Output = Result<HostedCredentialBridgePrepared, SessionClientError>,
+            > + Send
+            + 'static,
+        ),
+        SessionClientError,
+    > {
         if environment_id.is_nil()
             || environment_generation == 0
             || environment_generation > i64::MAX as u64
@@ -1149,31 +1189,48 @@ impl SessionClient {
         let preparation = async move {
             tokio::time::timeout(Duration::from_secs(5), async move {
                 let mut client = client_owner.inner.clone();
-                let response = client
-                    .credential_bridge(client_owner.authorized(body))
-                    .await?;
-                let mut values = response
-                    .metadata()
-                    .get_all_bin(HOSTED_WORKSPACE_AUTHORIZATION)
-                    .iter();
-                let workspace = match (values.next(), values.next()) {
-                    (Some(value), None) => value
-                        .to_bytes()
-                        .map_err(|_| SessionClientError::InvalidCredential)?,
-                    _ => return Err(SessionClientError::InvalidCredential),
-                };
-                let workspace_authorization = Zeroizing::new(workspace.to_vec());
-                let token = workspace_authorization
-                    .strip_prefix(b"Bearer ")
-                    .ok_or(SessionClientError::InvalidCredential)?;
-                if token.is_empty()
-                    || token.len() > 16 * 1024
-                    || !token.iter().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-                    })
-                {
-                    return Err(SessionClientError::InvalidCredential);
+                let mut request = client_owner.authorized(body);
+                if relay_attested {
+                    request.metadata_mut().insert(
+                        codewire_daemon_proto::CREDENTIAL_BRIDGE_RELAY_ATTESTED_HEADER,
+                        tonic::metadata::MetadataValue::from_static("true"),
+                    );
                 }
+                let response = client.credential_bridge(request).await?;
+                let workspace_authorization = if relay_attested {
+                    if response
+                        .metadata()
+                        .get_bin(HOSTED_WORKSPACE_AUTHORIZATION)
+                        .is_some()
+                    {
+                        return Err(SessionClientError::InvalidCredential);
+                    }
+                    Zeroizing::new(Vec::new())
+                } else {
+                    let mut values = response
+                        .metadata()
+                        .get_all_bin(HOSTED_WORKSPACE_AUTHORIZATION)
+                        .iter();
+                    let workspace = match (values.next(), values.next()) {
+                        (Some(value), None) => value
+                            .to_bytes()
+                            .map_err(|_| SessionClientError::InvalidCredential)?,
+                        _ => return Err(SessionClientError::InvalidCredential),
+                    };
+                    let workspace_authorization = Zeroizing::new(workspace.to_vec());
+                    let token = workspace_authorization
+                        .strip_prefix(b"Bearer ")
+                        .ok_or(SessionClientError::InvalidCredential)?;
+                    if token.is_empty()
+                        || token.len() > 16 * 1024
+                        || !token.iter().all(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                        })
+                    {
+                        return Err(SessionClientError::InvalidCredential);
+                    }
+                    workspace_authorization
+                };
                 let mut output = response.into_inner();
                 let ready = output
                     .message()

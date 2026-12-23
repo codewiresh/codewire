@@ -580,7 +580,14 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<Self::CredentialBridgeStream>, Status> {
         self.authorize(&request)?;
         self.require_guest()?;
-        let connection = self.credential_bridge.connect(request.into_inner()).await?;
+        let relay_attested = request
+            .metadata()
+            .get(codewire_daemon_proto::CREDENTIAL_BRIDGE_RELAY_ATTESTED_HEADER)
+            .is_some_and(|value| value.as_bytes() == b"true");
+        let connection = self
+            .credential_bridge
+            .connect_with_relay_attested(request.into_inner(), relay_attested)
+            .await?;
         let mut response = Response::new(connection.output);
         if let Some(value) = connection.workspace_authorization {
             // This existing private capability-authenticated daemon transport

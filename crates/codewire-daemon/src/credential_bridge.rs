@@ -440,18 +440,37 @@ impl CredentialBridge {
         self.shared().ok()?.current_or_successor_projection().await
     }
 
-    pub(crate) async fn connect(
+    pub(crate) async fn connect_with_relay_attested(
         &self,
         input: Streaming<v1::CredentialBridgeHostMessage>,
+        relay_attested: bool,
     ) -> Result<CredentialBridgeConnection, Status> {
-        self.connect_with_token_file(input, Path::new(codewire_access::CODEX_PLATFORM_TOKEN_FILE))
+        self.connect_with_token_file_and_mode(
+            input,
+            Path::new(codewire_access::CODEX_PLATFORM_TOKEN_FILE),
+            relay_attested,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn connect_with_token_file<S>(
+        &self,
+        input: S,
+        token_file: &Path,
+    ) -> Result<CredentialBridgeConnection, Status>
+    where
+        S: Stream<Item = Result<v1::CredentialBridgeHostMessage, Status>> + Send + Unpin + 'static,
+    {
+        self.connect_with_token_file_and_mode(input, token_file, false)
             .await
     }
 
-    async fn connect_with_token_file<S>(
+    async fn connect_with_token_file_and_mode<S>(
         &self,
         mut input: S,
         token_file: &Path,
+        relay_attested: bool,
     ) -> Result<CredentialBridgeConnection, Status>
     where
         S: Stream<Item = Result<v1::CredentialBridgeHostMessage, Status>> + Send + Unpin + 'static,
@@ -473,7 +492,7 @@ impl CredentialBridge {
             } else {
                 HOST_OPEN_TIMEOUT
             };
-        let workspace_authorization = if hosted {
+        let workspace_authorization = if hosted && !relay_attested {
             Some(tokio::select! {
                 biased;
                 _ = self.owner.shutdown.cancelled() => return Err(hosted::unavailable()),

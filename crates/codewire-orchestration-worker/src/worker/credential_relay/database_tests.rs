@@ -141,6 +141,7 @@ async fn release(db: &TestDatabase, environment: &Environment) -> Result<()> {
 fn target(environment: &Environment, pod_uid: &str, generation: u64) -> Target {
     Target {
         environment_id: Uuid::parse_str(environment.id).unwrap(),
+        namespace: environment.namespace.to_owned(),
         pod_uid: pod_uid.to_owned(),
         generation,
         scope: WorkspaceCredentialScope::Pod,

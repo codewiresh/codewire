@@ -148,43 +148,50 @@ impl KubernetesPlatformRuntimeAuthority {
         &self,
     ) -> Result<Vec<FirstBindSecret>, PlatformRuntimeError> {
         self.current_session().await?;
-        let RuntimeAuthorityMode::Pod {
-            identities,
-            initial,
-        } = &self.mode
-        else {
-            // Host-placed environments have no Pod first-bind record yet.
-            return Ok(Vec::new());
+        let (scope, metadata, selection) = match &self.mode {
+            RuntimeAuthorityMode::Pod { initial, .. } => {
+                (&initial.scope, &initial.metadata, &initial.selection)
+            }
+            RuntimeAuthorityMode::MetalV2 { initial, .. } => {
+                (&initial.scope, &initial.metadata, &initial.selection)
+            }
+            RuntimeAuthorityMode::Host { .. } => {
+                // Host-placed environments have no Pod first-bind record yet.
+                return Ok(Vec::new());
+            }
         };
-        let recorded = identities
-            .bounded(async {
-                let mut tx = self
-                    .authority
-                    .pool
-                    .begin()
-                    .await
-                    .map_err(|_| PlatformRuntimeError::Unavailable)?;
-                self.same_pod_scope(&mut tx, initial)
-                    .await
-                    .map_err(|_| PlatformRuntimeError::Denied)?;
-                let recorded: Option<Option<String>> = sqlx::query_scalar(FIRST_BIND_QUERY)
-                    .bind(&initial.scope.pod_uid)
-                    .bind(&initial.scope.environment_id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|_| PlatformRuntimeError::Unavailable)?;
-                tx.commit()
-                    .await
-                    .map_err(|_| PlatformRuntimeError::Unavailable)?;
-                recorded.ok_or(PlatformRuntimeError::Denied)
-            })
-            .await?;
+        let work = async {
+            let mut tx = self
+                .authority
+                .pool
+                .begin()
+                .await
+                .map_err(|_| PlatformRuntimeError::Unavailable)?;
+            self.same_pod_scope(&mut tx, scope, metadata)
+                .await
+                .map_err(|_| PlatformRuntimeError::Denied)?;
+            let recorded: Option<Option<String>> = sqlx::query_scalar(FIRST_BIND_QUERY)
+                .bind(&scope.pod_uid)
+                .bind(&scope.environment_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| PlatformRuntimeError::Unavailable)?;
+            tx.commit()
+                .await
+                .map_err(|_| PlatformRuntimeError::Unavailable)?;
+            recorded.ok_or(PlatformRuntimeError::Denied)
+        };
+        let recorded = match &self.mode {
+            RuntimeAuthorityMode::Pod { identities, .. } => identities.bounded(work).await?,
+            RuntimeAuthorityMode::MetalV2 { identity, .. } => identity.bounded(work).await?,
+            RuntimeAuthorityMode::Host { .. } => unreachable!(),
+        };
         let Some(recorded) = recorded else {
             return Ok(Vec::new());
         };
         let recorded: Vec<FirstBindSecret> =
             serde_json::from_str(&recorded).map_err(|_| PlatformRuntimeError::Denied)?;
-        Ok(selected_grants(recorded, &initial.selection))
+        Ok(selected_grants(recorded, selection))
     }
 
     /// The scope and the selection's metadata now, exactly as the epoch
@@ -192,19 +199,20 @@ impl KubernetesPlatformRuntimeAuthority {
     async fn same_pod_scope(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        initial: &crate::authority::Resolved,
+        expected_scope: &Scope,
+        expected_metadata: &ProjectionMetadata,
     ) -> Result<(), ()> {
         let scope: Option<Scope> = sqlx::query_as(SCOPE_QUERY)
-            .bind(&initial.scope.environment_id)
+            .bind(&expected_scope.environment_id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(drop)?;
         let metadata: Option<ProjectionMetadata> = sqlx::query_as(METADATA_QUERY)
-            .bind(&initial.scope.environment_id)
+            .bind(&expected_scope.environment_id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(drop)?;
-        if scope.as_ref() == Some(&initial.scope) && metadata.as_ref() == Some(&initial.metadata) {
+        if scope.as_ref() == Some(expected_scope) && metadata.as_ref() == Some(expected_metadata) {
             Ok(())
         } else {
             Err(())
@@ -363,6 +371,7 @@ impl KubernetesPlatformRuntimeAuthority {
         let bounds: &(dyn LeaseBounds + Sync) = match &self.mode {
             RuntimeAuthorityMode::Pod { identities, .. } => identities,
             RuntimeAuthorityMode::Host { identity, .. } => identity,
+            RuntimeAuthorityMode::MetalV2 { identity, .. } => identity,
         };
         LeaseSource {
             pool: &self.authority.pool,
