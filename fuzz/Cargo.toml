@@ -15,6 +15,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+aes-gcm = "=0.10.3"
 codewire-cli = { path = "../crates/codewire-cli", features = ["fuzzing"] }
 codewire-netstack = { path = "../crates/codewire-netstack" }
 codewire-tailnet = { path = "../crates/codewire-tailnet" }
@@ -23,10 +24,15 @@ codewire-network-session = { path = "../crates/codewire-network-session" }
 codewire-egress-front-door = { path = "../crates/codewire-egress-front-door", features = ["fuzzing"] }
 codewire-credential-bridge = { path = "../crates/codewire-credential-bridge" }
 codewire-daemon-proto = { path = "../crates/codewire-daemon-proto" }
+codewire-local-vmm = { path = "../crates/codewire-local-vmm" }
+codewire-metal-worker = { path = "../crates/codewire-metal-worker" }
 axum = { version = "0.8", default-features = false }
 bytes = "1"
 http = "1"
+prost = "0.14"
+serde_json = "1"
 tokio = { version = "1", features = ["io-util", "time"] }
+url = "2"
 uuid = "=1.23.2"
 libfuzzer-sys = "=0.4.13"
 
@@ -89,6 +95,34 @@ bench = false
 [[bin]]
 name = "credential_bridge_ingress"
 path = "fuzz_targets/credential_bridge_ingress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "credential_bridge_stream_control"
+path = "fuzz_targets/credential_bridge_stream_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "daemon_proto_wire_framing"
+path = "fuzz_targets/daemon_proto_wire_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metal_cwufd02_chunk"
+path = "fuzz_targets/metal_cwufd02_chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ram_blob_cwram02"
+path = "fuzz_targets/ram_blob_cwram02.rs"
 test = false
 doc = false
 bench = false

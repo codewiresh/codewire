@@ -14,6 +14,10 @@ targets for the parsers that read bytes Codewire does not control.
 | `network_session_frame` | `codewire_network_session`'s `encoded_network_frame_len`, `NetworkSession::decode_frame`/`decode_packet`, and the hosted hello parsers `decode_prefix`, `body_len`, `decode_body`, `decode_answer` | the guest, before anything about its stream is trusted |
 | `egress_front_door` | `codewire_egress_front_door`'s TLS ClientHello SNI parser (`read_client_hello`) and HTTP/1.1 & HTTP/2 host-binding/upgrade router (`route`) | the guest, on raw TCP before TLS and decrypted HTTP before credential injection |
 | `credential_bridge_ingress` | `codewire_credential_bridge`'s HTTP request classifiers (`classify_http_request`, `classify_intercepted_request`) and `FrontDoorRouter` protobuf envelope/session router | the guest environment's HTTP requests and front-door bridge frames |
+| `credential_bridge_stream_control` | `codewire_credential_bridge::upgraded_stream::StreamControl` (`deliver`, `credit`, `close`, `abort`) | upgraded WebSocket and streaming byte-channel frames across the credential bridge |
+| `daemon_proto_wire_framing` | `codewire_daemon_proto` protobuf envelopes, SSH-agent codec, projection inventory, mesh-connect, attested binding token, browser/origin parsers | guest workloads and host/platform peers |
+| `metal_cwufd02_chunk` | `codewire_metal_worker::uffd::ChunkManifest`, `validate_uffd_regions`, `uffd_packed::{unpack_nonzero_pages, decompress_zstd_bounded, decrypt_r2_chunk_v2}` | persisted snapshot storage, peer workers, and VMM handovers |
+| `ram_blob_cwram02` | `codewire_local_vmm::pod_runtime::ram_blob::{RamBlobHeader, decrypt_ram_stream, RamBlobUploadGrant, validate_presigned_url}` | object storage and hibernate/checkpoint handoff inputs |
 
 Each target asserts that its parser or preprocessor never panics, plus a
 property of what it accepts, written in the target's header comment. The CLI

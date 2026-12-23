@@ -30,12 +30,16 @@ jobs:
         target:
           - cli_arguments
           - credential_bridge_ingress
+          - credential_bridge_stream_control
+          - daemon_proto_wire_framing
           - disco_message
           - egress_front_door
           - ext4_scrub_tool_output
+          - metal_cwufd02_chunk
           - netstack_dns_question
           - netstack_ipv4_tcp
           - network_session_frame
+          - ram_blob_cwram02
           - udp_relay_packet
     env:
       # 2026-10-24 regressed recursive enums through the async-drop query
