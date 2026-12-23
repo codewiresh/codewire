@@ -4305,12 +4305,7 @@ fn prepare_container_control(
         0o444,
     )
     .context("publish environment-specific machine identity")?;
-    write_durable(
-        Path::new(CONTAINER_HOSTNAME_PATH),
-        format!("{CONTAINER_HOSTNAME}\n").as_bytes(),
-        0o444,
-    )
-    .context("publish isolated workspace hostname")?;
+    publish_container_hostname(Path::new(CONTAINER_HOSTNAME_PATH))?;
     publish_container_hosts(Path::new(CONTAINER_HOSTS_PATH))?;
     write_durable(
         Path::new(CONTAINER_RESOLV_CONF_PATH),
@@ -4346,6 +4341,11 @@ fn prepare_container_control(
         .set_nonblocking(true)
         .context("make guest poweroff socket nonblocking")?;
     Ok(socket)
+}
+
+fn publish_container_hostname(path: &Path) -> Result<()> {
+    write_durable(path, format!("{CONTAINER_HOSTNAME}\n").as_bytes(), 0o444)
+        .context("publish isolated workspace hostname")
 }
 
 fn publish_container_hosts(path: &Path) -> Result<()> {
@@ -6717,6 +6717,19 @@ mod tests {
         ] {
             assert!(!runc_helper_environment_is_admitted(&rejected));
         }
+    }
+
+    #[test]
+    fn workspace_hostname_file_matches_runtime_hostname() {
+        let temporary = TempDir::new().unwrap();
+        let path = temporary.path().join("hostname");
+        publish_container_hostname(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"codewire\n");
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o444);
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(metadata.nlink(), 1);
     }
 
     #[test]

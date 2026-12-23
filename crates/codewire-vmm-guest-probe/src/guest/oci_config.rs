@@ -221,7 +221,7 @@ fn workspace_oci_config_with_options(
             { "destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "noexec", "nodev"] },
             { "destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"] },
             { "destination": "/dev/pts", "type": "devpts", "source": "devpts", "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"] },
-            { "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"] },
+            { "destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "nodev", "mode=1777", "size=50%"] },
             { "destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"] },
             { "destination": "/run", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "noexec", "nodev", "mode=0755", run_mount_size] },
             { "destination": CONTAINER_INIT_PATH, "type": "none", "source": INIT_PATH, "options": ["bind", "ro", "nosuid", "nodev", "exec"] },
@@ -476,6 +476,60 @@ mod tests {
             assert_eq!(
                 tmp["options"],
                 serde_json::json!(["rbind", "rw", "nosuid", "nodev"])
+            );
+        }
+    }
+
+    #[test]
+    fn dev_shm_mount_uses_half_ram_without_noexec() {
+        let plan = super::super::tests::test_workspace_plan();
+        for (hosted, systemd) in [(true, true), (true, false), (false, true), (false, false)] {
+            let config: serde_json::Value = serde_json::from_slice(
+                &workspace_oci_config_with_options(&plan, true, true, hosted, systemd).unwrap(),
+            )
+            .unwrap();
+            let mounts = config["mounts"].as_array().unwrap();
+            let shm_mounts: Vec<_> = mounts
+                .iter()
+                .filter(|mount| mount["destination"] == "/dev/shm")
+                .collect();
+            assert_eq!(shm_mounts.len(), 1);
+            let shm = shm_mounts[0];
+            assert_eq!(shm["type"], "tmpfs");
+            assert_eq!(shm["source"], "shm");
+            let options = shm["options"].as_array().unwrap();
+            assert_eq!(
+                shm["options"],
+                serde_json::json!(["nosuid", "nodev", "mode=1777", "size=50%"])
+            );
+            assert!(
+                !options.contains(&serde_json::json!("noexec")),
+                "/dev/shm must allow exec (hosted={hosted}, systemd={systemd})"
+            );
+        }
+    }
+
+    #[test]
+    fn etc_hostname_mount_is_read_only_runtime_owned_bind() {
+        let plan = super::super::tests::test_workspace_plan();
+        for (hosted, systemd) in [(true, true), (true, false), (false, true), (false, false)] {
+            let config: serde_json::Value = serde_json::from_slice(
+                &workspace_oci_config_with_options(&plan, true, true, hosted, systemd).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(config["hostname"], CONTAINER_HOSTNAME);
+            let mounts = config["mounts"].as_array().unwrap();
+            let hostname_mounts: Vec<_> = mounts
+                .iter()
+                .filter(|mount| mount["destination"] == CONTAINER_HOSTNAME_DESTINATION)
+                .collect();
+            assert_eq!(hostname_mounts.len(), 1);
+            let hostname_mount = hostname_mounts[0];
+            assert_eq!(hostname_mount["type"], "none");
+            assert_eq!(hostname_mount["source"], CONTAINER_HOSTNAME_PATH);
+            assert_eq!(
+                hostname_mount["options"],
+                serde_json::json!(["bind", "ro", "nosuid", "nodev", "noexec"])
             );
         }
     }
