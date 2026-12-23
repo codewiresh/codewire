@@ -30,8 +30,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub use crate::session::{
-    AsyncReadWrite, BoxedBrokerStream, BrokerDnsAnswer, DenyBroker, EgressBroker, SessionAddresses,
-    TcpFlow,
+    AsyncReadWrite, BoxedBrokerStream, BoxedUdpFlow, BrokerDnsAnswer, DenyBroker, EgressBroker,
+    SessionAddresses, TcpFlow, UdpDatagramFlow, UdpFlow, UdpFlowLimits,
 };
 use codewire_network_session::SelfCheckFailure;
 
@@ -625,6 +625,14 @@ impl EgressBroker for IpcEgressBroker {
             .into_fd();
         let stream = transferred_stream(descriptor)?;
         Ok(Box::pin(stream))
+    }
+
+    async fn authorize_udp(&self, flow: UdpFlow) -> io::Result<()> {
+        let destination = crate::session::udp_runtime::admit_guest_udp_flow(self.addresses, flow)?;
+        self.client
+            .authorize_udp(destination)
+            .await
+            .map_err(ipc_broker_error)
     }
 
     async fn refuse_udp(&self, destination: SocketAddr) -> io::Result<()> {
@@ -2750,5 +2758,177 @@ mod tests {
         assert_ne!(u16::from_be_bytes([packet[30], packet[31]]) & 0x8000, 0);
         assert!(packet.ends_with(&TEST_DNS_ANSWER.octets()));
         assert_eq!(internet_checksum(&packet[..20]), 0);
+    }
+
+    #[tokio::test]
+    async fn ipc_egress_broker_authorize_udp_enforces_guest_tuple_and_round_trips_over_ipc() {
+        use codewire_egress_broker::ipc::{BROKER_IPC_SESSIONS, serve_broker_ipc};
+        use codewire_egress_broker::{
+            BrokerAdapterFailure, DnsResolver, DnsResolverOutcome, DnsResolverRequest,
+            PolicyEgressBroker, SystemBrokerClock, TcpConnector,
+        };
+        use codewire_egress_policy::intercept::{InterceptBinding, InterceptSet};
+        use codewire_egress_policy::lease::{DnsAddress, DnsResolution};
+        use codewire_egress_policy::{
+            CompiledPolicy, EgressProtocol, POLICY_SCHEMA_VERSION, PolicyAction, PolicyDocument,
+            PolicyRule, RouteClass,
+        };
+        use tokio::net::UnixStream;
+
+        const PUBLIC_V4: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
+        const HOST: &str = "ipc-udp.example.com";
+
+        struct StaticResolver;
+
+        #[async_trait]
+        impl DnsResolver for StaticResolver {
+            async fn resolve(
+                &self,
+                request: DnsResolverRequest,
+            ) -> Result<DnsResolverOutcome, BrokerAdapterFailure> {
+                if request.name() == HOST && request.family() == DnsRecordFamily::Ipv4 {
+                    Ok(DnsResolverOutcome::Positive(
+                        DnsResolution::new(
+                            vec![],
+                            vec![DnsAddress::new(IpAddr::V4(PUBLIC_V4), 60).unwrap()],
+                        )
+                        .unwrap(),
+                    ))
+                } else {
+                    Ok(DnsResolverOutcome::NameError)
+                }
+            }
+        }
+
+        struct NoopTcpConnector;
+
+        #[async_trait]
+        impl TcpConnector for NoopTcpConnector {
+            type Stream = UnixStream;
+
+            async fn connect(
+                &self,
+                _destination: SocketAddr,
+            ) -> Result<Self::Stream, BrokerAdapterFailure> {
+                Err(BrokerAdapterFailure::Unavailable)
+            }
+        }
+
+        let policy = CompiledPolicy::compile(PolicyDocument {
+            version: POLICY_SCHEMA_VERSION,
+            default: PolicyAction::Deny,
+            platform_peers: Vec::new(),
+            rules: vec![
+                PolicyRule {
+                    id: "allow-dns".to_owned(),
+                    action: PolicyAction::Allow,
+                    protocols: vec![EgressProtocol::Dns],
+                    destinations: vec![HOST.to_owned()],
+                    cidrs: Vec::new(),
+                    ports: Vec::new(),
+                    route_classes: vec![RouteClass::General],
+                },
+                PolicyRule {
+                    id: "allow-udp".to_owned(),
+                    action: PolicyAction::Allow,
+                    protocols: vec![EgressProtocol::Udp],
+                    destinations: vec![HOST.to_owned()],
+                    cidrs: Vec::new(),
+                    ports: vec![3478, 443],
+                    route_classes: vec![RouteClass::General],
+                },
+            ],
+        })
+        .unwrap();
+        let intercepts =
+            InterceptSet::new(vec![InterceptBinding::new(HOST, 443).unwrap()]).unwrap();
+        let digest = policy.digest();
+        let policy_broker = Arc::new(PolicyEgressBroker::new(
+            policy,
+            RouteClass::General,
+            Arc::new(StaticResolver),
+            Arc::new(NoopTcpConnector),
+            Arc::new(SystemBrokerClock::new()),
+        ));
+        let _ = policy_broker.replace_intercepts(intercepts).await;
+
+        let mut client_streams = Vec::with_capacity(BROKER_IPC_SESSIONS);
+        let mut server_streams = Vec::with_capacity(BROKER_IPC_SESSIONS);
+        for _ in 0..BROKER_IPC_SESSIONS {
+            let (client_stream, server_stream) = UnixStream::pair().unwrap();
+            client_streams.push(client_stream);
+            server_streams.push(server_stream);
+        }
+
+        let (vm_id, generation) = identity();
+        let binding = BrokerIpcBinding::new(vm_id, generation, digest).unwrap();
+        let raw_key = [0x5a_u8; codewire_egress_broker::ipc::BROKER_IPC_KEY_LEN];
+        let server_key = BrokerIpcKey::from_bytes(raw_key).unwrap();
+        let client_key = BrokerIpcKey::from_bytes(raw_key).unwrap();
+
+        let server = tokio::spawn(serve_broker_ipc(
+            server_streams,
+            binding,
+            server_key,
+            policy_broker,
+        ));
+        let ipc_broker = IpcEgressBroker::new(
+            client_streams,
+            binding,
+            client_key,
+            SessionAddresses::STANDARD,
+        )
+        .unwrap();
+
+        // Populate DNS lease for HOST -> PUBLIC_V4.
+        let query_pkt = dns_query_packet(WORKER_IP, 53, HOST);
+        let question =
+            codewire_netstack::parse_ipv4_dns_question(&query_pkt, WORKER_IP, 1_232).unwrap();
+        let dns = ipc_broker.resolve_dns(&question).await.unwrap();
+        assert_eq!(dns.answer, DnsAnswer::Ipv4(PUBLIC_V4));
+
+        // Valid guest tuple to opted-in UDP 3478 succeeds over OP_AUTHORIZE_UDP.
+        ipc_broker
+            .authorize_udp(UdpFlow {
+                source: SocketAddr::new(IpAddr::V4(GUEST_IP), 40_000),
+                destination: SocketAddr::new(IpAddr::V4(PUBLIC_V4), 3478),
+            })
+            .await
+            .expect("opted-in UDP 3478 authorized");
+
+        // Intercepted host UDP 443 is refused.
+        let quic_err = ipc_broker
+            .authorize_udp(UdpFlow {
+                source: SocketAddr::new(IpAddr::V4(GUEST_IP), 40_001),
+                destination: SocketAddr::new(IpAddr::V4(PUBLIC_V4), 443),
+            })
+            .await
+            .expect_err("intercepted UDP 443 must be refused");
+        assert_eq!(quic_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Spoofed guest source IP and zero ports are rejected locally before IPC.
+        for bad in [
+            UdpFlow {
+                source: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)), 40_000),
+                destination: SocketAddr::new(IpAddr::V4(PUBLIC_V4), 3478),
+            },
+            UdpFlow {
+                source: SocketAddr::new(IpAddr::V4(GUEST_IP), 0),
+                destination: SocketAddr::new(IpAddr::V4(PUBLIC_V4), 3478),
+            },
+            UdpFlow {
+                source: SocketAddr::new(IpAddr::V4(GUEST_IP), 40_000),
+                destination: SocketAddr::new(IpAddr::V4(PUBLIC_V4), 0),
+            },
+        ] {
+            let err = ipc_broker
+                .authorize_udp(bad)
+                .await
+                .expect_err("invalid guest tuple must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        drop(ipc_broker);
+        let _ = server.await;
     }
 }

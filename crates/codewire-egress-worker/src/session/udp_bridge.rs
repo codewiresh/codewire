@@ -183,7 +183,27 @@ pub fn build_inbound_udp(
     allowed_peers: &[SocketAddrV4],
     max_payload: usize,
 ) -> Option<Vec<u8>> {
-    if guest_port == 0 || !allowed_peers.contains(&source) || payload.len() > max_payload {
+    if !allowed_peers.contains(&source) {
+        return None;
+    }
+    build_ipv4_udp_packet(
+        source,
+        SocketAddrV4::new(guest_ip, guest_port),
+        payload,
+        max_payload,
+    )
+}
+
+/// Builds one canonical unfragmented IPv4/UDP packet from `source` to
+/// `destination` with valid IPv4 and UDP checksums, enforcing `max_payload`
+/// and non-zero ports.
+pub(super) fn build_ipv4_udp_packet(
+    source: SocketAddrV4,
+    destination: SocketAddrV4,
+    payload: &[u8],
+    max_payload: usize,
+) -> Option<Vec<u8>> {
+    if source.port() == 0 || destination.port() == 0 || payload.len() > max_payload {
         return None;
     }
     let udp_len = u16::try_from(8usize.checked_add(payload.len())?).ok()?;
@@ -197,16 +217,16 @@ pub fn build_inbound_udp(
     packet[8] = 64;
     packet[9] = 17;
     packet[12..16].copy_from_slice(&source.ip().octets());
-    packet[16..20].copy_from_slice(&guest_ip.octets());
+    packet[16..20].copy_from_slice(&destination.ip().octets());
     let ip_checksum = internet_checksum(&packet[..20]);
     packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
 
     // 8-byte UDP header + payload.
     packet[20..22].copy_from_slice(&source.port().to_be_bytes());
-    packet[22..24].copy_from_slice(&guest_port.to_be_bytes());
+    packet[22..24].copy_from_slice(&destination.port().to_be_bytes());
     packet[24..26].copy_from_slice(&udp_len.to_be_bytes());
     packet[28..].copy_from_slice(payload);
-    let udp_checksum = udp_ipv4_checksum(*source.ip(), guest_ip, &packet[20..]);
+    let udp_checksum = udp_ipv4_checksum(*source.ip(), *destination.ip(), &packet[20..]);
     packet[26..28].copy_from_slice(&udp_checksum.to_be_bytes());
 
     debug_assert!(parse_canonical_ipv4_udp_datagram(&packet).is_ok());

@@ -19,6 +19,7 @@ fn bounded_flow_table_enforces_capacity_and_reclaims_idle_flows() {
         packet_burst: 100,
         max_bytes_per_sec: 100_000,
         byte_burst: 100_000,
+        ..UdpFlowLimits::default()
     };
     let mut table = UdpFlowTable::new(limits, Duration::ZERO);
 
@@ -63,6 +64,10 @@ fn packet_and_byte_rate_limits_throttle_floods_and_refill() {
         packet_burst: 2,
         max_bytes_per_sec: 1_000,
         byte_burst: 1_000,
+        per_flow_max_packets_per_sec: 100,
+        per_flow_packet_burst: 100,
+        per_flow_max_bytes_per_sec: 100_000,
+        per_flow_byte_burst: 100_000,
     };
     let mut table = UdpFlowTable::new(limits, Duration::ZERO);
     let flow = key(50_000, 10, 51820);
@@ -146,4 +151,79 @@ fn retain_flows_drops_revoked_destinations_immediately() {
     assert_eq!(table.retain_flows(|k| k.remote.port() != 443), 1);
     assert!(table.admit_inbound(keep_flow, Duration::from_secs(2)));
     assert!(!table.admit_inbound(drop_flow, Duration::from_secs(2)));
+}
+
+#[test]
+fn per_flow_rate_limits_isolate_noisy_flow_from_peer_flow() {
+    let limits = UdpFlowLimits {
+        max_flows: 16,
+        idle_timeout: Duration::from_secs(60),
+        max_packets_per_sec: 100,
+        packet_burst: 100,
+        max_bytes_per_sec: 100_000,
+        byte_burst: 100_000,
+        per_flow_max_packets_per_sec: 2,
+        per_flow_packet_burst: 2,
+        per_flow_max_bytes_per_sec: 500,
+        per_flow_byte_burst: 500,
+    };
+    let mut table = UdpFlowTable::new(limits, Duration::ZERO);
+    let noisy = key(43_000, 1, 3478);
+    let quiet = key(43_001, 2, 3478);
+
+    assert_eq!(
+        table.admit_outbound(noisy, 100, Duration::ZERO),
+        UdpOutboundDecision::NewFlow
+    );
+    assert_eq!(
+        table.admit_outbound(noisy, 100, Duration::ZERO),
+        UdpOutboundDecision::ExistingFlow
+    );
+    // Third packet on `noisy` hits its per-flow packet limit.
+    assert_eq!(
+        table.admit_outbound(noisy, 100, Duration::ZERO),
+        UdpOutboundDecision::Dropped(UdpFlowDropReason::PacketRateLimited)
+    );
+    // `quiet` still has its own full per-flow bucket and is unaffected.
+    assert_eq!(
+        table.admit_outbound(quiet, 200, Duration::ZERO),
+        UdpOutboundDecision::NewFlow
+    );
+    // A 301-byte datagram on `quiet` exceeds its remaining 300-byte per-flow
+    // burst without consuming a packet token.
+    assert_eq!(
+        table.admit_outbound(quiet, 301, Duration::ZERO),
+        UdpOutboundDecision::Dropped(UdpFlowDropReason::ByteRateLimited)
+    );
+    assert_eq!(
+        table.admit_outbound(quiet, 300, Duration::ZERO),
+        UdpOutboundDecision::ExistingFlow
+    );
+}
+
+#[test]
+fn evict_idle_keys_and_remove_return_reclaimed_flows() {
+    let limits = UdpFlowLimits {
+        max_flows: 8,
+        idle_timeout: Duration::from_secs(10),
+        ..UdpFlowLimits::default()
+    };
+    let mut table = UdpFlowTable::new(limits, Duration::ZERO);
+    let flow_a = key(44_000, 1, 3478);
+    let flow_b = key(44_001, 2, 3478);
+
+    assert_eq!(
+        table.admit_outbound(flow_a, 32, Duration::from_secs(1)),
+        UdpOutboundDecision::NewFlow
+    );
+    assert_eq!(
+        table.admit_outbound(flow_b, 32, Duration::from_secs(6)),
+        UdpOutboundDecision::NewFlow
+    );
+    assert!(table.has_active_flow(&flow_a, Duration::from_secs(10)));
+    assert_eq!(table.evict_idle_keys(Duration::from_secs(11)), vec![flow_a]);
+    assert!(!table.has_active_flow(&flow_a, Duration::from_secs(11)));
+    assert!(table.remove(&flow_b));
+    assert!(!table.remove(&flow_b));
+    assert_eq!(table.stats().active_flows, 0);
 }

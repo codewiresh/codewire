@@ -23,8 +23,16 @@ pub const DEFAULT_UDP_PACKET_BURST: u64 = 100;
 pub const DEFAULT_UDP_MAX_BYTES_PER_SEC: u64 = 1_000_000;
 /// Default outbound UDP byte burst capacity per Sandbox (256 KiB).
 pub const DEFAULT_UDP_BYTE_BURST: u64 = 256 * 1024;
+/// Default sustained outbound UDP packet rate per tracked flow.
+pub const DEFAULT_UDP_PER_FLOW_MAX_PACKETS_PER_SEC: u64 = 200;
+/// Default outbound UDP packet burst capacity per tracked flow.
+pub const DEFAULT_UDP_PER_FLOW_PACKET_BURST: u64 = 50;
+/// Default sustained outbound UDP byte rate per tracked flow (512 KiB/s).
+pub const DEFAULT_UDP_PER_FLOW_MAX_BYTES_PER_SEC: u64 = 512 * 1024;
+/// Default outbound UDP byte burst capacity per tracked flow (128 KiB).
+pub const DEFAULT_UDP_PER_FLOW_BYTE_BURST: u64 = 128 * 1024;
 
-/// Per-Sandbox bounds for tracked outbound workload UDP.
+/// Per-Sandbox and per-flow bounds for tracked outbound workload UDP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UdpFlowLimits {
     pub max_flows: usize,
@@ -33,6 +41,10 @@ pub struct UdpFlowLimits {
     pub packet_burst: u64,
     pub max_bytes_per_sec: u64,
     pub byte_burst: u64,
+    pub per_flow_max_packets_per_sec: u64,
+    pub per_flow_packet_burst: u64,
+    pub per_flow_max_bytes_per_sec: u64,
+    pub per_flow_byte_burst: u64,
 }
 
 impl Default for UdpFlowLimits {
@@ -44,6 +56,10 @@ impl Default for UdpFlowLimits {
             packet_burst: DEFAULT_UDP_PACKET_BURST,
             max_bytes_per_sec: DEFAULT_UDP_MAX_BYTES_PER_SEC,
             byte_burst: DEFAULT_UDP_BYTE_BURST,
+            per_flow_max_packets_per_sec: DEFAULT_UDP_PER_FLOW_MAX_PACKETS_PER_SEC,
+            per_flow_packet_burst: DEFAULT_UDP_PER_FLOW_PACKET_BURST,
+            per_flow_max_bytes_per_sec: DEFAULT_UDP_PER_FLOW_MAX_BYTES_PER_SEC,
+            per_flow_byte_burst: DEFAULT_UDP_PER_FLOW_BYTE_BURST,
         }
     }
 }
@@ -92,6 +108,26 @@ pub struct UdpFlowStats {
 #[derive(Clone, Copy, Debug)]
 struct UdpFlowEntry {
     last_activity: Duration,
+    packets: TokenBucket,
+    bytes: TokenBucket,
+}
+
+impl UdpFlowEntry {
+    fn new(limits: UdpFlowLimits, now: Duration) -> Self {
+        Self {
+            last_activity: now,
+            packets: TokenBucket::new(
+                limits.per_flow_max_packets_per_sec,
+                limits.per_flow_packet_burst,
+                now,
+            ),
+            bytes: TokenBucket::new(
+                limits.per_flow_max_bytes_per_sec,
+                limits.per_flow_byte_burst,
+                now,
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,6 +210,26 @@ impl UdpFlowTable {
         self.limits
     }
 
+    /// Whether `key` is currently tracked and non-expired at `now`.
+    pub fn has_active_flow(&self, key: &UdpFlowKey, now: Duration) -> bool {
+        self.flows
+            .get(key)
+            .is_some_and(|entry| !self.is_expired(entry.last_activity, now))
+    }
+
+    /// Whether a new flow can be admitted after reclaiming idle-expired slots.
+    pub fn can_accept_new_flow(&mut self, now: Duration) -> bool {
+        if self.flows.len() >= self.limits.max_flows {
+            self.evict_idle(now);
+        }
+        self.flows.len() < self.limits.max_flows
+    }
+
+    /// Remove a single tracked flow immediately (for example on revocation).
+    pub fn remove(&mut self, key: &UdpFlowKey) -> bool {
+        self.flows.remove(key).is_some()
+    }
+
     /// Admit one outbound UDP datagram from the guest for `key` with
     /// `payload_bytes` payload length at monotonic timestamp `now`.
     pub fn admit_outbound(
@@ -182,14 +238,15 @@ impl UdpFlowTable {
         payload_bytes: usize,
         now: Duration,
     ) -> UdpOutboundDecision {
-        let is_existing = match self.flows.get(&key) {
-            Some(entry) if !self.is_expired(entry.last_activity, now) => true,
+        let existing_entry = match self.flows.get(&key).copied() {
+            Some(entry) if !self.is_expired(entry.last_activity, now) => Some(entry),
             Some(_) => {
                 self.flows.remove(&key);
-                false
+                None
             }
-            None => false,
+            None => None,
         };
+        let is_existing = existing_entry.is_some();
 
         if !is_existing {
             if self.flows.len() >= self.limits.max_flows {
@@ -204,19 +261,32 @@ impl UdpFlowTable {
         self.packets.refill(now);
         self.bytes.refill(now);
 
+        let mut entry = existing_entry.unwrap_or_else(|| UdpFlowEntry::new(self.limits, now));
+        entry.packets.refill(now);
+        entry.bytes.refill(now);
+
         let byte_cost = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
-        if !self.packets.has_at_least(1) {
+        if !self.packets.has_at_least(1) || !entry.packets.has_at_least(1) {
+            if is_existing {
+                self.flows.insert(key, entry);
+            }
             self.dropped_packet_rate = self.dropped_packet_rate.saturating_add(1);
             return UdpOutboundDecision::Dropped(UdpFlowDropReason::PacketRateLimited);
         }
-        if !self.bytes.has_at_least(byte_cost) {
+        if !self.bytes.has_at_least(byte_cost) || !entry.bytes.has_at_least(byte_cost) {
+            if is_existing {
+                self.flows.insert(key, entry);
+            }
             self.dropped_byte_rate = self.dropped_byte_rate.saturating_add(1);
             return UdpOutboundDecision::Dropped(UdpFlowDropReason::ByteRateLimited);
         }
 
         self.packets.consume(1);
         self.bytes.consume(byte_cost);
-        self.flows.insert(key, UdpFlowEntry { last_activity: now });
+        entry.packets.consume(1);
+        entry.bytes.consume(byte_cost);
+        entry.last_activity = now;
+        self.flows.insert(key, entry);
 
         if is_existing {
             UdpOutboundDecision::ExistingFlow
@@ -245,11 +315,24 @@ impl UdpFlowTable {
 
     /// Evict all idle-expired flows at `now`, returning how many were removed.
     pub fn evict_idle(&mut self, now: Duration) -> usize {
-        let before = self.flows.len();
+        self.evict_idle_keys(now).len()
+    }
+
+    /// Evict all idle-expired flows at `now`, returning their keys so the
+    /// runtime can immediately tear down their tasks and sockets.
+    pub fn evict_idle_keys(&mut self, now: Duration) -> Vec<UdpFlowKey> {
         let timeout = self.limits.idle_timeout;
-        self.flows
-            .retain(|_, entry| now.saturating_sub(entry.last_activity) < timeout);
-        before - self.flows.len()
+        let expired: Vec<UdpFlowKey> = self
+            .flows
+            .iter()
+            .filter_map(|(key, entry)| {
+                (now.saturating_sub(entry.last_activity) >= timeout).then_some(*key)
+            })
+            .collect();
+        for key in &expired {
+            self.flows.remove(key);
+        }
+        expired
     }
 
     /// Retain only flows matching `keep` (used to immediately drop flows

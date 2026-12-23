@@ -35,12 +35,15 @@ pub mod drops;
 mod udp;
 pub mod udp_bridge;
 pub mod udp_flow;
+pub mod udp_runtime;
 
 pub use drops::{WorkerDropReason, WorkerDropTotal, WorkerDropTotals, WorkerDropWatch};
 pub use udp_bridge::{
     MAX_UDP_BRIDGE_PAYLOAD, MAX_UDP_BRIDGE_PEERS, TAILNET_UDP_PORT, UdpBridgeAttachment,
     read_udp_bridge_frame, write_udp_bridge_frame,
 };
+pub use udp_flow::UdpFlowLimits;
+pub use udp_runtime::{MAX_UDP_OPENS_IN_FLIGHT, UDP_SESSION_OUTBOUND_QUEUE};
 
 use crate::broker_control::RefusalTransport;
 
@@ -101,6 +104,26 @@ pub struct TcpFlow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UdpFlow {
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
+}
+
+/// One connected, broker-authorized outbound UDP datagram flow (#6844).
+///
+/// When the broker revokes the flow (via `EstablishedFlow::Udp` on a live
+/// policy or interception update), `recv` must immediately return `Ok(0)` or
+/// an error and `send` must return an error so the worker tears the session
+/// down without waiting for the idle timeout.
+#[async_trait]
+pub trait UdpDatagramFlow: Send + Sync + 'static {
+    async fn send(&self, payload: &[u8]) -> io::Result<usize>;
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+pub type BoxedUdpFlow = Arc<dyn UdpDatagramFlow>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BrokerDnsAnswer {
     pub answer: DnsAnswer,
     pub ttl_seconds: u32,
@@ -118,6 +141,30 @@ pub trait EgressBroker: Send + Sync + 'static {
 
     /// Resolve one already-parsed canonical DNS question.
     async fn resolve_dns(&self, question: &DnsQuestion) -> io::Result<BrokerDnsAnswer>;
+
+    /// Whether this broker carries opt-in outbound workload UDP (#6844).
+    /// Fails closed (`false`) by default so non-DNS UDP stays refused without
+    /// opening UDP sessions or touching the admission IPC channel.
+    fn supports_outbound_udp(&self) -> bool {
+        false
+    }
+
+    /// Per-Sandbox and per-flow bounds for opt-in outbound workload UDP (#6844).
+    fn udp_flow_limits(&self) -> UdpFlowLimits {
+        UdpFlowLimits::default()
+    }
+
+    /// Policy admission for one opt-in outbound workload UDP flow (#6844).
+    /// Fails closed by default.
+    async fn authorize_udp(&self, _flow: UdpFlow) -> io::Result<()> {
+        Err(denied())
+    }
+
+    /// Open a connected, broker-authorized UDP datagram flow for `flow` (#6844).
+    /// Fails closed by default.
+    async fn connect_udp(&self, _flow: UdpFlow) -> io::Result<BoxedUdpFlow> {
+        Err(denied())
+    }
 
     /// Record one guest UDP datagram to `destination` that the worker
     /// dropped (#3997); nothing is sent anywhere. A broker that keeps no
@@ -481,6 +528,9 @@ where
             from_stack.clone(),
         )
     });
+    let udp_runtime = broker.supports_outbound_udp().then(|| {
+        udp_runtime::UdpSessionRuntime::new(addresses, limits.mtu(), broker.udp_flow_limits())
+    });
     let drops = drops.unwrap_or_default();
     let dispatcher = dispatch_packets(
         guest_packets,
@@ -489,7 +539,7 @@ where
         from_stack,
         broker,
         inbound,
-        udp_bridge,
+        (udp_bridge, udp_runtime),
         drain,
         drops,
     );
@@ -682,7 +732,10 @@ async fn dispatch_packets<B: EgressBroker>(
     outbound: mpsc::Sender<Vec<u8>>,
     broker: Arc<B>,
     mut inbound: Option<mpsc::Receiver<InboundGuestStream>>,
-    udp_bridge: Option<udp_bridge::UdpBridgeHandle>,
+    (udp_bridge, mut udp_runtime): (
+        Option<udp_bridge::UdpBridgeHandle>,
+        Option<udp_runtime::UdpSessionRuntime>,
+    ),
     mut drain: Option<oneshot::Receiver<()>>,
     drops: Arc<WorkerDropTotals>,
 ) -> Result<(), NetworkSessionError> {
@@ -714,6 +767,9 @@ async fn dispatch_packets<B: EgressBroker>(
             && dns_questions.is_empty()
             && inbound_bridges.is_empty()
             && !dialed.any_waiting()
+            && !udp_runtime
+                .as_ref()
+                .is_some_and(udp_runtime::UdpSessionRuntime::has_pending_opens)
         {
             return Ok(());
         }
@@ -736,6 +792,10 @@ async fn dispatch_packets<B: EgressBroker>(
                 continue;
             }
             _ = recheck.tick(), if draining => continue,
+            result = drive_udp_runtime(&mut udp_runtime, &outbound), if udp_runtime.is_some() => {
+                result?;
+                continue;
+            }
             packet = packets.recv() => {
                 packet.ok_or(NetworkSessionError::FrameIo)?
             }
@@ -839,18 +899,17 @@ async fn dispatch_packets<B: EgressBroker>(
         }
 
         let Ok(tcp) = parse_canonical_ipv4_tcp_packet(&packet) else {
-            if !udp_bridge
-                .as_ref()
-                .is_some_and(|bridge| bridge.try_forward_from_guest(&packet))
-                && udp_refusals.refuse(&packet, guest, &broker, &drops)
-                && (SessionAddresses { guest, worker }) == SessionAddresses::HOSTED_BROKER
-                && let Some(refusal) = build_ipv4_udp_icmp_admin_prohibited(&packet, worker)
-            {
-                outbound
-                    .send(refusal)
-                    .await
-                    .map_err(|_| NetworkSessionError::Engine)?;
-            }
+            handle_non_tcp_packet(
+                &packet,
+                SessionAddresses { guest, worker },
+                udp_bridge.as_ref(),
+                udp_runtime.as_mut(),
+                &mut udp_refusals,
+                &broker,
+                &drops,
+                &outbound,
+            )
+            .await?;
             continue;
         };
         if tcp.source.ip() != IpAddr::V4(guest) {
@@ -1005,6 +1064,50 @@ async fn next_inbound_guest_stream(
     }
 }
 
+async fn drive_udp_runtime(
+    runtime: &mut Option<udp_runtime::UdpSessionRuntime>,
+    outbound: &mpsc::Sender<Vec<u8>>,
+) -> Result<(), NetworkSessionError> {
+    match runtime {
+        Some(runtime) => runtime.drive(outbound).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_non_tcp_packet<B: EgressBroker>(
+    packet: &[u8],
+    addresses: SessionAddresses,
+    udp_bridge: Option<&udp_bridge::UdpBridgeHandle>,
+    udp_runtime: Option<&mut udp_runtime::UdpSessionRuntime>,
+    udp_refusals: &mut udp::UdpRefusals,
+    broker: &Arc<B>,
+    drops: &WorkerDropTotals,
+    outbound: &mpsc::Sender<Vec<u8>>,
+) -> Result<(), NetworkSessionError> {
+    if udp_bridge.is_some_and(|bridge| bridge.try_forward_from_guest(packet)) {
+        return Ok(());
+    }
+    if let Some(runtime) = udp_runtime {
+        match runtime.handle_guest_packet(packet, broker, drops) {
+            udp_runtime::UdpPacketDisposition::Handled
+            | udp_runtime::UdpPacketDisposition::SpoofedSource
+            | udp_runtime::UdpPacketDisposition::NotUdp => return Ok(()),
+            udp_runtime::UdpPacketDisposition::RefuseLocal => {}
+        }
+    }
+    if udp_refusals.refuse(packet, addresses.guest, broker, drops)
+        && addresses == SessionAddresses::HOSTED_BROKER
+        && let Some(refusal) = build_ipv4_udp_icmp_admin_prohibited(packet, addresses.worker)
+    {
+        outbound
+            .send(refusal)
+            .await
+            .map_err(|_| NetworkSessionError::Engine)?;
+    }
+    Ok(())
+}
+
 /// Bridge every guest connection the catch-all listener accepts to the
 /// upstream already dialed for it.
 async fn serve_listener(
@@ -1062,6 +1165,7 @@ mod tests {
     mod addresses;
     mod hosted;
     mod udp;
+    mod udp_runtime;
 
     const TOKEN: &str = "portable-session-test-token-0123456789";
     const TEST_DNS_NAME: &str = "fixture.codewire.test";
