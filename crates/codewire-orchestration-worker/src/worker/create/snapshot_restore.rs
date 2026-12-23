@@ -9,7 +9,8 @@ use super::SandboxWorkerCfg;
 use crate::env_data::{BackendRow, EnvironmentRow};
 use crate::runtime::{CaptureKind, Placement, RenderingIntent, RuntimeDriver};
 use crate::sandbox::template::{
-    RUNTIME_PROFILE_STANDARD, StandardRuntime, standard_vcpus_for_millicores,
+    RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD, StandardRuntime,
+    standard_vcpus_for_millicores,
 };
 use crate::sandbox::warm_pool::WorkspaceShape;
 use crate::snapshot_records::{
@@ -38,7 +39,20 @@ pub(in crate::worker) fn plan_snapshot_live_restore(
     shape: WorkspaceShape,
     live_checkpoint_record: Option<&serde_json::Value>,
 ) -> Option<u64> {
-    if runtime_profile != RUNTIME_PROFILE_STANDARD || isolation_tier != "standard" {
+    if isolation_tier != "standard" {
+        return None;
+    }
+    if runtime_profile == RUNTIME_PROFILE_METAL_V2 {
+        let meta = LiveCheckpointMetadata::from_metadata_json(live_checkpoint_record?)?;
+        if standard_vcpus_for_millicores(shape.cpu_millicores) != i64::from(meta.vcpu_count)
+            || shape.memory_mib != i64::from(meta.memory_mib)
+            || shape.disk_gib != i64::from(meta.disk_gib)
+        {
+            return None;
+        }
+        return Some(meta.restore_generation);
+    }
+    if runtime_profile != RUNTIME_PROFILE_STANDARD {
         return None;
     }
     let runtime = standard_runtime?;
@@ -79,7 +93,10 @@ pub(super) async fn resolve_snapshot_restore_generation(
     intent: &RenderingIntent,
 ) -> Option<u64> {
     if !env.never_ran
-        || env.runtime_profile != RUNTIME_PROFILE_STANDARD
+        || !matches!(
+            env.runtime_profile.as_str(),
+            RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2
+        )
         || env.isolation_tier != "standard"
     {
         return None;
@@ -218,8 +235,10 @@ pub(super) async fn finalize_snapshot_restore(
     let (Some(runtime), Some(backend)) = (runtime, backend) else {
         return ephemeral_fork_id;
     };
-    if env.runtime_profile != RUNTIME_PROFILE_STANDARD
-        || (env.source_snapshot_id.is_none() && ephemeral_fork_id.is_none())
+    if !matches!(
+        env.runtime_profile.as_str(),
+        RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2
+    ) || (env.source_snapshot_id.is_none() && ephemeral_fork_id.is_none())
     {
         return ephemeral_fork_id;
     }
@@ -398,6 +417,42 @@ mod tests {
                 RUNTIME_PROFILE_STANDARD,
                 "confidential",
                 Some(&rt),
+                WORKSPACE_IMAGE,
+                shape(2000, 4096, 20),
+                Some(&meta),
+            ),
+            None
+        );
+
+        // metal-v2 accepts exact shape match without requiring a K8s StandardRuntime,
+        // and still rejects confidential isolation or shape mismatch.
+        assert_eq!(
+            plan_snapshot_live_restore(
+                RUNTIME_PROFILE_METAL_V2,
+                "standard",
+                None,
+                WORKSPACE_IMAGE,
+                shape(2000, 4096, 20),
+                Some(&meta),
+            ),
+            Some(7)
+        );
+        assert_eq!(
+            plan_snapshot_live_restore(
+                RUNTIME_PROFILE_METAL_V2,
+                "standard",
+                None,
+                WORKSPACE_IMAGE,
+                shape(4000, 4096, 20),
+                Some(&meta),
+            ),
+            None
+        );
+        assert_eq!(
+            plan_snapshot_live_restore(
+                RUNTIME_PROFILE_METAL_V2,
+                "confidential",
+                None,
                 WORKSPACE_IMAGE,
                 shape(2000, 4096, 20),
                 Some(&meta),

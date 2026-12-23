@@ -31,7 +31,7 @@ use super::environments::{
 };
 use super::snapshots::{MAX_CAPTURING_PER_ORG, count_org_capturing_in};
 use crate::runtime::RuntimeBackend;
-use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+use crate::sandbox::template::{RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD};
 
 /// Parsed wire input for `EnvironmentService.ForkEnvironment`.
 #[derive(Debug, Clone, Default)]
@@ -276,11 +276,14 @@ async fn load_and_check_fork_source_in(
             "confidential environments do not support live forks",
         ));
     }
-    if source.runtime_profile != RUNTIME_PROFILE_STANDARD {
+    if !matches!(
+        source.runtime_profile.as_str(),
+        RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2
+    ) {
         return Err(coded(
             StatusCode::BAD_REQUEST,
             "forks_unavailable",
-            "only standard environments support live forks",
+            "only standard and metal-v2 environments support live forks",
         ));
     }
     if source.state != "running" {

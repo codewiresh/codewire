@@ -107,7 +107,9 @@ impl Fixture {
             disk_gib: 20,
         };
         let snapshot_dir = match &launch_mode {
-            LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => None,
+            LaunchMode::ColdBoot
+            | LaunchMode::ReceiveMigration
+            | LaunchMode::CaptureRestore { .. } => None,
             LaunchMode::GoldenSnapshotFork { .. } | LaunchMode::UffdLazyWake { .. } => {
                 Some(self.golden_snap_dir.clone())
             }

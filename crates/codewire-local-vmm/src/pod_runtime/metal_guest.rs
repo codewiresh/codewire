@@ -758,7 +758,7 @@ pub async fn boot_metal_hosted_vm_with_records(
             return Ok(restored);
         }
     } else {
-        hibernate::clear_hibernate_artifacts(&spec.engine_root);
+        crate::pod_runtime::snapshot_checkpoint::clear_all_restore_artifacts(&spec.engine_root);
     }
 
     let standby = boot_metal_hosted_standby(

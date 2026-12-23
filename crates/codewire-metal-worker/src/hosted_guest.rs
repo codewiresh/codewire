@@ -3258,6 +3258,46 @@ impl VmmBackend for HostedGuestVmmBackend {
         })
     }
 
+    fn vm_volume_root(&self, vm_id: &str) -> Option<PathBuf> {
+        self.engine_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map(|(root, _)| root.clone())
+    }
+
+    fn prepare_restored_volume_root(
+        &self,
+        vm_id: &str,
+        uid_slot: &crate::uid_pool::UidSlot,
+    ) -> Result<Option<PathBuf>, WorkerError> {
+        let slot_root = self.engine_root_for_slot(uid_slot.slot_index);
+        if slot_root.exists() {
+            let _ = fs::remove_dir_all(&slot_root);
+        }
+        self.prepare_engine_root_dir(&slot_root, uid_slot.uid, uid_slot.gid)?;
+        self.engine_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id.to_owned(), (slot_root.clone(), uid_slot.uid));
+        Ok(Some(slot_root))
+    }
+
+    fn cleanup_restored_volume_root(&self, vm_id: &str) {
+        if let Some((root, _)) = self
+            .engine_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id)
+        {
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    fn clearing_binary(&self) -> Option<PathBuf> {
+        Some(self.config.cw_binary.clone())
+    }
+
     async fn wake_if_paused(&self, vm_id: &str) -> Result<(), WorkerError> {
         let live = {
             let guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);

@@ -51,8 +51,8 @@ use crate::sandbox::direct_pool::snapshot_standby::{
 };
 use crate::sandbox::snapshots::quantity_bytes;
 use crate::sandbox::template::{
-    RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD, runtime_profile_spec,
-    standard_vcpus_for_millicores,
+    RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_METAL_V2,
+    RUNTIME_PROFILE_STANDARD, runtime_profile_spec, standard_vcpus_for_millicores,
 };
 use crate::sandbox::warm_pool::WorkspaceShape;
 use crate::snapshot_records::{CapturedRecord, LiveCheckpointMetadata};
@@ -98,10 +98,68 @@ pub(super) fn require_runtime(
     Ok((runtime, Placement::new(&ctx.sandbox_cfg.sandbox_namespace)))
 }
 
+/// Resolve the runtime [`Placement`] for a capture owned by `environment_id`:
+/// uses `sandbox_environment_backend.namespace` when present and non-empty,
+/// falling back to `metal-v2` when `environments.runtime_profile = 'metal-v2'`,
+/// and otherwise `default_namespace` (#8549).
+pub(super) async fn placement_for_environment(
+    pool: &PgPool,
+    default_namespace: &str,
+    environment_id: &str,
+) -> anyhow::Result<Placement> {
+    let namespace: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT NULLIF(btrim(b.namespace), '')
+           FROM sandbox_environment_backend b
+          WHERE b.environment_id = $1",
+    )
+    .bind(environment_id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(Some(ns)) = namespace {
+        return Ok(Placement::new(&ns));
+    }
+    let profile: Option<String> =
+        sqlx::query_scalar("SELECT runtime_profile FROM environments WHERE id = $1")
+            .bind(environment_id)
+            .fetch_optional(pool)
+            .await?;
+    if profile.as_deref() == Some(RUNTIME_PROFILE_METAL_V2) {
+        return Ok(Placement::new(RUNTIME_PROFILE_METAL_V2));
+    }
+    Ok(Placement::new(default_namespace))
+}
+
+async fn placement_for_snapshot(
+    ctx: &WorkerContext,
+    snapshot_id: &str,
+) -> anyhow::Result<Placement> {
+    let env_id: Option<String> =
+        sqlx::query_scalar("SELECT source_environment_id FROM hosted_snapshots WHERE id = $1")
+            .bind(snapshot_id)
+            .fetch_optional(&ctx.pool)
+            .await?;
+    match env_id {
+        Some(env_id) => {
+            placement_for_environment(&ctx.pool, &ctx.sandbox_cfg.sandbox_namespace, &env_id).await
+        }
+        None => Ok(Placement::new(&ctx.sandbox_cfg.sandbox_namespace)),
+    }
+}
+
 pub(super) fn snapshot_class(ctx: &WorkerContext) -> anyhow::Result<&str> {
     let class = ctx.sandbox_cfg.volume_snapshot_class.as_str();
     anyhow::ensure!(!class.is_empty(), "hosted snapshots are not configured");
     Ok(class)
+}
+
+pub(super) fn snapshot_class_for_placement<'a>(
+    ctx: &'a WorkerContext,
+    placement: &Placement,
+) -> anyhow::Result<&'a str> {
+    if placement.namespace == RUNTIME_PROFILE_METAL_V2 {
+        return Ok(ctx.sandbox_cfg.volume_snapshot_class.as_str());
+    }
+    snapshot_class(ctx)
 }
 
 /// Hold the row's capture open and return its source. An attempt whose heartbeat
@@ -202,18 +260,25 @@ async fn capturing_source(pool: &PgPool, snapshot_id: &str) -> anyhow::Result<Op
 /// and uses `--standard-vm-live-checkpoint` ONLY when an intercepted live
 /// source produced a verified Cloud Hypervisor `vm.snapshot` checkpoint
 /// (#7242), otherwise `--standard-vm` offline clearing (#5602).
+fn is_standard_or_metal_v2(runtime_profile: &str) -> bool {
+    matches!(
+        runtime_profile,
+        RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2
+    )
+}
+
 fn source_volume_mode(
     raw_block: bool,
     runtime_profile: &str,
     verified_live_checkpoint: bool,
 ) -> VolumeMode {
     if raw_block {
-        if runtime_profile == RUNTIME_PROFILE_STANDARD {
+        if is_standard_or_metal_v2(runtime_profile) {
             VolumeMode::StandardVmBlock
         } else {
             VolumeMode::Block
         }
-    } else if runtime_profile == RUNTIME_PROFILE_STANDARD {
+    } else if is_standard_or_metal_v2(runtime_profile) {
         if verified_live_checkpoint {
             VolumeMode::StandardVmLiveCheckpoint
         } else {
@@ -282,18 +347,21 @@ pub async fn capture_raw(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Resu
     let runtime = ctx
         .runtime
         .clone()
-        .context("hosted snapshots require Kubernetes")?;
-    let placement = Placement::new(&ctx.sandbox_cfg.sandbox_namespace);
-    let class = snapshot_class(ctx)?.to_owned();
+        .context("hosted snapshots require a runtime driver")?;
+    let placement = placement_for_snapshot(ctx, snapshot_id).await?;
+    let class = snapshot_class_for_placement(ctx, &placement)?.to_owned();
     let quiescer: Arc<dyn LiveQuiescer> = Arc::new(RuntimeLiveQuiescer::new(
         ctx.pool.clone(),
         runtime.clone(),
         ctx.sandbox_cfg.session_secret.clone(),
     ));
-    let standby_ctx = ctx
-        .kube
-        .as_ref()
-        .map(|kube| (kube.clone(), ctx.sandbox_cfg.clone()));
+    let standby_ctx = if placement.namespace == RUNTIME_PROFILE_METAL_V2 {
+        None
+    } else {
+        ctx.kube
+            .as_ref()
+            .map(|kube| (kube.clone(), ctx.sandbox_cfg.clone()))
+    };
     capture_raw_inner(
         &ctx.pool,
         runtime.as_ref(),
@@ -628,7 +696,7 @@ async fn capture_raw_locked(
         QuiesceOutcome::TerminalFailure(failure_code) => return Ok(Some(failure_code)),
     };
     let live_metadata = if source_interception
-        && (!source.raw_block || row.runtime_profile == RUNTIME_PROFILE_STANDARD)
+        && (!source.raw_block || is_standard_or_metal_v2(&row.runtime_profile))
     {
         captured.as_ref().and_then(|record| {
             let vcpu_count =
@@ -1004,10 +1072,16 @@ pub async fn run_clearing(
     ctx: &WorkerContext,
     snapshot_id: &str,
 ) -> anyhow::Result<Option<String>> {
-    let (runtime, placement) = require_runtime(ctx)?;
+    let (runtime, _) = require_runtime(ctx)?;
     let Some(environment_id) = capturing_source(&ctx.pool, snapshot_id).await? else {
         return Ok(None);
     };
+    let placement = placement_for_environment(
+        &ctx.pool,
+        &ctx.sandbox_cfg.sandbox_namespace,
+        &environment_id,
+    )
+    .await?;
     let restore_size = runtime
         .wait_snapshot(
             &placement,
@@ -1226,8 +1300,9 @@ pub(super) fn log_clearing_report(
 /// activity, so `ready` means the raw snapshot is gone.
 #[tracing::instrument(level = "debug", skip_all, fields(snapshot_id = %snapshot_id))]
 pub async fn keep_and_finish(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Result<()> {
-    let (runtime, placement) = require_runtime(ctx)?;
-    let class = snapshot_class(ctx)?;
+    let (runtime, _) = require_runtime(ctx)?;
+    let placement = placement_for_snapshot(ctx, snapshot_id).await?;
+    let class = snapshot_class_for_placement(ctx, &placement)?;
     keep_cleared(&ctx.pool, runtime, &placement, class, snapshot_id).await
 }
 
@@ -1251,7 +1326,7 @@ pub(super) fn snapshot_recorded_size_bytes(
     restore_bytes: Option<i64>,
 ) -> Option<i64> {
     if let Some(source) = source
-        && source.runtime_profile == RUNTIME_PROFILE_STANDARD
+        && is_standard_or_metal_v2(&source.runtime_profile)
         && source.disk_gb > 0
         && let Some(billed_bytes) = i64::from(source.disk_gb).checked_mul(1 << 30)
     {
@@ -1323,7 +1398,8 @@ pub async fn abandon_capture(
     if !mark_failed(&ctx.pool, snapshot_id, failure_code).await? {
         return Ok(());
     }
-    let (runtime, placement) = require_runtime(ctx)?;
+    let (runtime, _) = require_runtime(ctx)?;
+    let placement = placement_for_snapshot(ctx, snapshot_id).await?;
     runtime
         .delete_capture(
             &placement,
@@ -1361,8 +1437,10 @@ async fn mark_failed(pool: &PgPool, snapshot_id: &str, failure_code: &str) -> an
     fields(snapshot_id = %snapshot_id)
 )]
 pub async fn delete_snapshot(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Result<()> {
-    let (runtime, placement) = require_runtime(ctx)?;
-    if let Some(kube) = ctx.kube.as_ref()
+    let (runtime, _) = require_runtime(ctx)?;
+    let placement = placement_for_snapshot(ctx, snapshot_id).await?;
+    if placement.namespace != RUNTIME_PROFILE_METAL_V2
+        && let Some(kube) = ctx.kube.as_ref()
         && let Err(err) = drain_and_delete_standby_pvcs_for_snapshot(
             kube,
             &ctx.pool,

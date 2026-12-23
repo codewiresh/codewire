@@ -25,7 +25,7 @@ use crate::daemon_rpc::{
 };
 use crate::pause_records::{self, PauseEvent, Record, VmState};
 use crate::runtime::{Placement, RuntimeDriver};
-use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+use crate::sandbox::template::{RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD};
 use crate::snapshot_records::{self, CapturedRecord, SnapshotRecord};
 use crate::worker::credential_relay::CREDENTIAL_RELAY_BINDINGS_CHANNEL;
 
@@ -78,10 +78,12 @@ pub(in crate::worker) fn classify_capture_source(row: &CaptureSourceRow) -> Opti
         row.runtime_profile.as_str(),
     ) {
         ("stopped", "stopped", _) => Some(CaptureMode::Stopped),
-        ("running", "started", RUNTIME_PROFILE_STANDARD) => match row.suspended_at {
-            Some(suspended_at) => Some(CaptureMode::RunningAlreadyPaused { suspended_at }),
-            None => Some(CaptureMode::RunningActive),
-        },
+        ("running", "started", RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2) => {
+            match row.suspended_at {
+                Some(suspended_at) => Some(CaptureMode::RunningAlreadyPaused { suspended_at }),
+                None => Some(CaptureMode::RunningActive),
+            }
+        }
         _ => None,
     }
 }

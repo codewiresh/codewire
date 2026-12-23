@@ -243,9 +243,25 @@ pub fn plan_checkpoint_live_restore(
     standard_runtime: Option<&crate::sandbox::template::StandardRuntime>,
     live_checkpoint_record: Option<&serde_json::Value>,
 ) -> Result<u64, CheckpointLiveRestoreIncompatibility> {
-    if target.runtime_profile != crate::sandbox::template::RUNTIME_PROFILE_STANDARD
-        || target.isolation_tier != "standard"
-    {
+    if target.isolation_tier != "standard" {
+        return Err(CheckpointLiveRestoreIncompatibility::UnsupportedRuntime);
+    }
+    if target.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2 {
+        let Some(meta) =
+            live_checkpoint_record.and_then(LiveCheckpointMetadata::from_metadata_json)
+        else {
+            return Err(CheckpointLiveRestoreIncompatibility::MissingMetadata);
+        };
+        if crate::sandbox::template::standard_vcpus_for_millicores(target.cpu_millicores)
+            != i64::from(meta.vcpu_count)
+            || target.memory_mib != i64::from(meta.memory_mib)
+            || target.disk_gib != i64::from(meta.disk_gib)
+        {
+            return Err(CheckpointLiveRestoreIncompatibility::ShapeMismatch);
+        }
+        return Ok(meta.restore_generation);
+    }
+    if target.runtime_profile != crate::sandbox::template::RUNTIME_PROFILE_STANDARD {
         return Err(CheckpointLiveRestoreIncompatibility::UnsupportedRuntime);
     }
     let Some(runtime) = standard_runtime else {
@@ -647,5 +663,61 @@ mod tests {
             panic!("expected captured");
         };
         assert!(clean.verified_clean);
+    }
+
+    #[test]
+    fn plan_checkpoint_live_restore_supports_metal_v2_and_enforces_shape_and_isolation() {
+        let meta = LiveCheckpointMetadata {
+            restore_generation: 5,
+            vmm_sha256: "a".repeat(64),
+            runtime_image_digest: format!("sha256:{}", "b".repeat(64)),
+            image_disk_id: "c".repeat(64),
+            build_id: "d".repeat(32),
+            config_sha256: "e".repeat(64),
+            state_sha256: "f".repeat(64),
+            memory_bytes: 2_147_483_648,
+            vcpu_count: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+            at_unix_ms: 1_764_500_000_000,
+            ca_cert_sha256: None,
+        }
+        .to_metadata_json();
+
+        let ok_target = LiveRestoreTarget {
+            runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+            isolation_tier: "standard",
+            image: "registry.example/workspace:latest",
+            cpu_millicores: 2000,
+            memory_mib: 2048,
+            disk_gib: 20,
+        };
+        assert_eq!(
+            plan_checkpoint_live_restore(&ok_target, None, Some(&meta)),
+            Ok(5)
+        );
+
+        let wrong_shape = LiveRestoreTarget {
+            memory_mib: 4096,
+            ..ok_target
+        };
+        assert_eq!(
+            plan_checkpoint_live_restore(&wrong_shape, None, Some(&meta)),
+            Err(CheckpointLiveRestoreIncompatibility::ShapeMismatch)
+        );
+
+        let confidential = LiveRestoreTarget {
+            isolation_tier: "confidential",
+            ..ok_target
+        };
+        assert_eq!(
+            plan_checkpoint_live_restore(&confidential, None, Some(&meta)),
+            Err(CheckpointLiveRestoreIncompatibility::UnsupportedRuntime)
+        );
+
+        assert_eq!(
+            plan_checkpoint_live_restore(&ok_target, None, None),
+            Err(CheckpointLiveRestoreIncompatibility::MissingMetadata)
+        );
     }
 }

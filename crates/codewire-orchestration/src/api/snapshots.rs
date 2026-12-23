@@ -23,7 +23,7 @@ use super::environments::{
     is_unlimited_rate_card, require_environment_access, require_org_member,
     take_org_user_rate_limit,
 };
-use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+use crate::sandbox::template::{RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD};
 use codewire_server_core::rate_limit;
 
 const MAX_NAME_CHARS: usize = 128;
@@ -212,10 +212,14 @@ async fn require_environment_creator(
     ))
 }
 
-/// Whether `env` may have a hosted disk snapshot captured (#3046, #7116,
+fn is_live_snapshot_profile(profile: &str) -> bool {
+    matches!(profile, RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2)
+}
+
+/// Whether `env` may have a hosted disk snapshot captured (#3046, #7116, #8549,
 /// `docs/journeys/snapshots-and-forks.md` `snap-capture` and `snap-capture-live`).
-/// Stopped non-confidential Sandboxes and running `standard` Sandboxes (active
-/// or VM-paused) are eligible.
+/// Stopped non-confidential Sandboxes and running `standard`/`metal-v2`
+/// Sandboxes (active or VM-paused) are eligible.
 fn check_snapshot_source(env: &EnvSummary) -> AppResult<()> {
     if env.isolation_tier == "confidential" {
         return Err(coded(
@@ -225,11 +229,11 @@ fn check_snapshot_source(env: &EnvSummary) -> AppResult<()> {
         ));
     }
     if env.state == "stopped"
-        || (env.state == "running" && env.runtime_profile == RUNTIME_PROFILE_STANDARD)
+        || (env.state == "running" && is_live_snapshot_profile(&env.runtime_profile))
     {
         return Ok(());
     }
-    let detail = if env.runtime_profile == RUNTIME_PROFILE_STANDARD {
+    let detail = if is_live_snapshot_profile(&env.runtime_profile) {
         "environment must be running or stopped to snapshot it"
     } else {
         "environment must be stopped to snapshot it"

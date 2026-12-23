@@ -26,9 +26,10 @@ use crate::migration::{
 };
 use crate::overlay::OverlayRouteEntry;
 use crate::types::{
-    AttestRequest, AttestResponse, CreateVmRequest, HOSTED_DAEMON_INGRESS_VSOCK_PORT,
-    HOSTED_SSH_INGRESS_VSOCK_PORT, METAL_TUNNEL_PROTOCOL, NodeCapacity,
-    SetRestoreGenerationRequest, SnapshotVmRequest, SnapshotVmResponse, VmRecord,
+    AttestRequest, AttestResponse, CaptureRecord, ClearCaptureRequest, CreateCaptureRequest,
+    CreateVmRequest, HOSTED_DAEMON_INGRESS_VSOCK_PORT, HOSTED_SSH_INGRESS_VSOCK_PORT,
+    METAL_TUNNEL_PROTOCOL, NodeCapacity, SetRestoreGenerationRequest, SnapshotVmRequest,
+    SnapshotVmResponse, VmRecord,
 };
 use crate::uffd::{CHUNK_SHA256_HEADER, ChunkManifest, SNAPSHOT_ORG_HEADER, UffdPagerStats};
 use crate::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
@@ -85,6 +86,17 @@ fn build_protected_routes() -> Router<ServerState> {
             "/v1/snapshots/{snapshot_id}/upload-r2",
             post(upload_snapshot_r2),
         )
+        .route("/v1/captures", post(create_capture))
+        .route(
+            "/v1/captures/{capture_name}",
+            get(get_capture).delete(delete_capture),
+        )
+        .route("/v1/captures/{capture_name}/clear", post(clear_capture))
+        .route(
+            "/v1/captures/{capture_name}/stop-clearing",
+            post(stop_capture_clearing),
+        )
+        .route("/v1/captures/{capture_name}/promote", post(promote_capture))
         .route("/v1/attest", post(attest_vm))
 }
 
@@ -301,6 +313,81 @@ async fn delete_snapshot(
 ) -> Result<StatusCode, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     state.manager.delete_snapshot(&snapshot_id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct DeleteCaptureQuery {
+    #[serde(default)]
+    keep_kept: bool,
+}
+
+async fn create_capture(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateCaptureRequest>,
+) -> Result<(StatusCode, Json<CaptureRecord>), WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    let record = state.manager.create_capture(req).await?;
+    let status = if record.already_exists {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(record)))
+}
+
+async fn get_capture(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(capture_name): Path<String>,
+) -> Result<Json<CaptureRecord>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.get_capture(&capture_name)?))
+}
+
+async fn clear_capture(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(capture_name): Path<String>,
+    Json(req): Json<ClearCaptureRequest>,
+) -> Result<Json<CaptureRecord>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(
+        state.manager.start_capture_clearing(&capture_name, req)?,
+    ))
+}
+
+async fn stop_capture_clearing(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(capture_name): Path<String>,
+) -> Result<StatusCode, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    state.manager.stop_capture_clearing(&capture_name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn promote_capture(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(capture_name): Path<String>,
+) -> Result<Json<CaptureRecord>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.promote_capture(&capture_name)?))
+}
+
+async fn delete_capture(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(capture_name): Path<String>,
+    Query(query): Query<DeleteCaptureQuery>,
+) -> Result<StatusCode, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    state
+        .manager
+        .delete_capture(&capture_name, query.keep_kept)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

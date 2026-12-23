@@ -704,7 +704,9 @@ impl VmAdmissionGate {
         )?;
 
         match &req.launch_mode {
-            LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => {
+            LaunchMode::ColdBoot
+            | LaunchMode::ReceiveMigration
+            | LaunchMode::CaptureRestore { .. } => {
                 if let Some(unexpected) = &req.snapshot_dir {
                     return Err((
                         AdmissionDenyReason::UntrustedSnapshotPath,
@@ -1084,6 +1086,7 @@ fn launch_mode_str(mode: &LaunchMode) -> &'static str {
         LaunchMode::GoldenSnapshotFork { .. } => "golden_snapshot_fork",
         LaunchMode::ReceiveMigration => "receive_migration",
         LaunchMode::UffdLazyWake { .. } => "uffd_lazy_wake",
+        LaunchMode::CaptureRestore { .. } => "capture_restore",
     }
 }
 

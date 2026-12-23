@@ -278,6 +278,8 @@ pub struct MetalVmManager {
     uffd_available: bool,
     sev_snp_capable: bool,
     igvm_path: Option<PathBuf>,
+    pub(crate) clearing_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    pub(crate) capture_clearer: Option<Arc<crate::manager_captures::CaptureClearer>>,
 }
 
 impl MetalVmManager {
@@ -352,6 +354,8 @@ impl MetalVmManager {
             uffd_available,
             sev_snp_capable,
             igvm_path: None,
+            clearing_tasks: Mutex::new(HashMap::new()),
+            capture_clearer: None,
         })
     }
 
@@ -806,8 +810,31 @@ impl MetalVmManager {
         guard.netns = Some(netns.clone());
 
         let disk_path = vm_state_dir.join("disk.raw");
+        let mut restore_generation = None;
         let snapshot_dir = match &req.launch_mode {
             LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => None,
+            LaunchMode::CaptureRestore {
+                capture_name,
+                restore_generation: requested_gen,
+            } => {
+                let dest_root = self
+                    .vmm
+                    .prepare_restored_volume_root(&req.vm_id, &uid_slot)?
+                    .unwrap_or_else(|| vm_state_dir.clone());
+                if let Err(err) = self.stage_capture_into_vm(
+                    &req.organization_id,
+                    capture_name,
+                    &dest_root,
+                    uid_slot.uid,
+                    uid_slot.gid,
+                    *requested_gen,
+                ) {
+                    self.vmm.cleanup_restored_volume_root(&req.vm_id);
+                    return Err(err);
+                }
+                restore_generation = *requested_gen;
+                None
+            }
             LaunchMode::GoldenSnapshotFork { snapshot_id } => {
                 if validate_vm_id(snapshot_id).is_err() {
                     return Err(WorkerError::InvalidRequest(format!(
@@ -928,7 +955,7 @@ impl MetalVmManager {
             snapshot_dir,
             netns_path: Some(netns.path.clone()),
             image_ref: req.image_ref.clone(),
-            restore_generation: None,
+            restore_generation,
             inline_binding: verified_inline_binding,
             confidential: confidential_vmm.clone(),
         };
@@ -1262,7 +1289,9 @@ impl MetalVmManager {
             }
             self.reserve_compute(vm.record.resources.vcpus, vm.record.resources.memory_mib)?;
             let snapshot_dir = match &vm.launch_mode {
-                LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => None,
+                LaunchMode::ColdBoot
+                | LaunchMode::ReceiveMigration
+                | LaunchMode::CaptureRestore { .. } => None,
                 LaunchMode::GoldenSnapshotFork { snapshot_id }
                 | LaunchMode::UffdLazyWake { snapshot_id, .. } => {
                     Some(self.config.snapshot_root.join(snapshot_id))
@@ -2013,7 +2042,7 @@ fn measure_snapshot_memory(
     Ok((fallback, fallback))
 }
 
-fn seal_snapshot_dir_readonly(dir: &Path) -> Result<(), WorkerError> {
+pub(crate) fn seal_snapshot_dir_readonly(dir: &Path) -> Result<(), WorkerError> {
     #[cfg(target_os = "linux")]
     {
         crate::fs_guard::seal_dir_tree_fd(dir, Some((0, 0)), 0o755, 0o444, false, None)?;

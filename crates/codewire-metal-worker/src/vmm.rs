@@ -261,7 +261,7 @@ impl CloudHypervisorArgs {
                         .into(),
                 ));
             }
-            (LaunchMode::ColdBoot, None) => {
+            (LaunchMode::ColdBoot | LaunchMode::CaptureRestore { .. }, None) => {
                 // Cloud Hypervisor's `--landlock-rules` belongs to the
                 // `vm-config` CLI group (which requires `--kernel`/payload).
                 // Restore modes carry rewritten per-VM `landlock_rules` in
@@ -627,6 +627,28 @@ pub trait VmmBackend: Send + Sync {
         _limit_bytes: usize,
     ) -> Vec<u8> {
         Vec::new()
+    }
+    /// Persistent volume root directory (`engine_root`) for `vm_id`, when the
+    /// backend manages guest disks outside `vm_state_dir`.
+    fn vm_volume_root(&self, _vm_id: &str) -> Option<PathBuf> {
+        None
+    }
+    /// Prepare and claim a persistent volume root for a newly created VM that
+    /// will boot from a staged capture (`LaunchMode::CaptureRestore`).
+    fn prepare_restored_volume_root(
+        &self,
+        _vm_id: &str,
+        _uid_slot: &UidSlot,
+    ) -> Result<Option<PathBuf>, WorkerError> {
+        Ok(None)
+    }
+    /// Roll back a volume root prepared by [`Self::prepare_restored_volume_root`]
+    /// if VM launch fails before reaching `Running`.
+    fn cleanup_restored_volume_root(&self, _vm_id: &str) {}
+    /// Optional `cw` binary path used to run `cw __snapshot-clear` on raw
+    /// captures before promotion.
+    fn clearing_binary(&self) -> Option<PathBuf> {
+        None
     }
     /// Cheap in-memory snapshot of ready warm-pool standby slots and cached
     /// OCI image references for scheduler affinity (`GET /v1/capacity`).

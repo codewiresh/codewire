@@ -24,8 +24,8 @@ use super::snapshots::{
     FAILURE_CLEARING, LIVE_SNAPSHOT_CAPTURE_TIMEOUT, LiveQuiescer, OBJECT_TIMEOUT, QuiesceConfig,
     QuiesceOutcome, QuiesceTarget, ResumeGuard, RuntimeLiveQuiescer, STRANDED_AFTER_MINUTES,
     SourceDiskSizingRow, classify_capture_source, clearing_runtime_class, log_clearing_report,
-    quiesce_source, raw_snapshot_wait_timeout, require_runtime, snapshot_class,
-    snapshot_recorded_size_bytes, source_live_interception,
+    placement_for_environment, quiesce_source, raw_snapshot_wait_timeout, require_runtime,
+    snapshot_class_for_placement, snapshot_recorded_size_bytes, source_live_interception,
 };
 use crate::runtime::{
     CaptureKind, CaptureStage, ClearingOpts, ClearingProgress, KeptSnapshot, Placement,
@@ -33,7 +33,10 @@ use crate::runtime::{
 };
 use crate::sandbox::direct_pool::snapshot_prebind::resolve_pvc_storage_node;
 use crate::sandbox::snapshots::{clearing_capture_volume_name, quantity_bytes};
-use crate::sandbox::template::{runtime_profile_spec, standard_vcpus_for_millicores};
+use crate::sandbox::template::{
+    RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD, runtime_profile_spec,
+    standard_vcpus_for_millicores,
+};
 use crate::snapshot_records::LiveCheckpointMetadata;
 
 /// The source Sandbox was not an eligible running/suspended intercepted
@@ -129,10 +132,27 @@ pub(super) struct RawCheckpointOpts<'a> {
     pub(super) quiesce_cfg: QuiesceConfig,
 }
 
+async fn placement_for_checkpoint(
+    ctx: &WorkerContext,
+    checkpoint_id: &str,
+) -> anyhow::Result<Placement> {
+    let env_id: Option<String> =
+        sqlx::query_scalar("SELECT environment_id FROM environment_checkpoints WHERE id = $1")
+            .bind(checkpoint_id)
+            .fetch_optional(&ctx.pool)
+            .await?;
+    match env_id {
+        Some(env_id) => {
+            placement_for_environment(&ctx.pool, &ctx.sandbox_cfg.sandbox_namespace, &env_id).await
+        }
+        None => Ok(Placement::new(&ctx.sandbox_cfg.sandbox_namespace)),
+    }
+}
+
 /// Step 1: under the source's sleep lock and `FOR NO KEY UPDATE` row lock,
-/// require an intercepted running/suspended `standard` Sandbox, capture a
-/// host-verified live Cloud Hypervisor `vm.snapshot` checkpoint, take the raw
-/// `cw-ckpt-<id>-raw` CSI `VolumeSnapshot`, and always restore the source VM's
+/// require an intercepted running/suspended `standard` or `metal-v2` Sandbox,
+/// capture a host-verified live Cloud Hypervisor `vm.snapshot` checkpoint, take
+/// the raw `cw-ckpt-<id>-raw` capture, and always restore the source VM's
 /// prior pause state (resume active / repark suspended) outside the timeout.
 #[tracing::instrument(level = "debug", skip_all, fields(checkpoint_id = %checkpoint_id))]
 pub async fn capture_raw(
@@ -142,17 +162,20 @@ pub async fn capture_raw(
     let runtime = ctx
         .runtime
         .clone()
-        .context("hosted checkpoints require Kubernetes")?;
-    let placement = Placement::new(&ctx.sandbox_cfg.sandbox_namespace);
-    let class = snapshot_class(ctx)?.to_owned();
+        .context("hosted checkpoints require a runtime driver")?;
+    let placement = placement_for_checkpoint(ctx, checkpoint_id).await?;
+    let class = snapshot_class_for_placement(ctx, &placement)?.to_owned();
     let quiescer: Arc<dyn LiveQuiescer> = Arc::new(RuntimeLiveQuiescer::new(
         ctx.pool.clone(),
         runtime.clone(),
         ctx.sandbox_cfg.session_secret.clone(),
     ));
+    let kube = (placement.namespace != RUNTIME_PROFILE_METAL_V2)
+        .then_some(ctx.kube.as_ref())
+        .flatten();
     capture_raw_with_kube(
         &ctx.pool,
-        ctx.kube.as_ref(),
+        kube,
         runtime.as_ref(),
         quiescer,
         RawCheckpointOpts {
@@ -210,7 +233,11 @@ async fn capture_raw_locked(
     let source = runtime
         .volume(opts.placement, &workspace_pvc_anchor(&backend))
         .await?;
-    if source.raw_block && row.runtime_profile != crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+    if source.raw_block
+        && !matches!(
+            row.runtime_profile.as_str(),
+            RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2
+        )
     {
         return Ok(Some(FAILURE_NOT_CHECKPOINTABLE.to_owned()));
     }
@@ -478,10 +505,16 @@ pub async fn run_clearing(
     ctx: &WorkerContext,
     checkpoint_id: &str,
 ) -> anyhow::Result<Option<String>> {
-    let (runtime, placement) = require_runtime(ctx)?;
+    let (runtime, _) = require_runtime(ctx)?;
     let Some(environment_id) = capturing_source(&ctx.pool, checkpoint_id).await? else {
         return Ok(None);
     };
+    let placement = placement_for_environment(
+        &ctx.pool,
+        &ctx.sandbox_cfg.sandbox_namespace,
+        &environment_id,
+    )
+    .await?;
     let restore_size = runtime
         .wait_snapshot_for(
             &placement,
@@ -574,17 +607,13 @@ pub async fn run_clearing(
 /// clearing objects, and mark the checkpoint `ready`.
 #[tracing::instrument(level = "debug", skip_all, fields(checkpoint_id = %checkpoint_id))]
 pub async fn keep_and_finish(ctx: &WorkerContext, checkpoint_id: &str) -> anyhow::Result<()> {
-    let (runtime, placement) = require_runtime(ctx)?;
-    let class = snapshot_class(ctx)?;
-    keep_cleared_with_kube(
-        &ctx.pool,
-        ctx.kube.as_ref(),
-        runtime,
-        &placement,
-        class,
-        checkpoint_id,
-    )
-    .await
+    let (runtime, _) = require_runtime(ctx)?;
+    let placement = placement_for_checkpoint(ctx, checkpoint_id).await?;
+    let class = snapshot_class_for_placement(ctx, &placement)?;
+    let kube = (placement.namespace != RUNTIME_PROFILE_METAL_V2)
+        .then_some(ctx.kube.as_ref())
+        .flatten();
+    keep_cleared_with_kube(&ctx.pool, kube, runtime, &placement, class, checkpoint_id).await
 }
 
 #[cfg(test)]
@@ -683,7 +712,8 @@ pub async fn abandon_capture(
     if !mark_failed(&ctx.pool, checkpoint_id, failure_code).await? {
         return Ok(());
     }
-    let (runtime, placement) = require_runtime(ctx)?;
+    let (runtime, _) = require_runtime(ctx)?;
+    let placement = placement_for_checkpoint(ctx, checkpoint_id).await?;
     runtime
         .delete_capture_for(
             &placement,
@@ -725,7 +755,8 @@ async fn mark_failed(
     fields(checkpoint_id = %checkpoint_id)
 )]
 pub async fn delete_checkpoint(ctx: &WorkerContext, checkpoint_id: &str) -> anyhow::Result<()> {
-    let (runtime, placement) = require_runtime(ctx)?;
+    let (runtime, _) = require_runtime(ctx)?;
+    let placement = placement_for_checkpoint(ctx, checkpoint_id).await?;
     delete_checkpoint_with(&ctx.pool, runtime, &placement, checkpoint_id).await
 }
 
@@ -824,7 +855,13 @@ pub async fn delete_environment_checkpoints(
     if !any_exists {
         return Ok(0);
     }
-    let (runtime, placement) = require_runtime(ctx)?;
+    let (runtime, _) = require_runtime(ctx)?;
+    let placement = placement_for_environment(
+        &ctx.pool,
+        &ctx.sandbox_cfg.sandbox_namespace,
+        environment_id,
+    )
+    .await?;
     delete_environment_checkpoints_with(
         &ctx.pool,
         runtime,
@@ -926,15 +963,17 @@ pub(super) async fn delete_organization_checkpoints_with(
         );
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    let checkpoints: Vec<String> = sqlx::query_scalar(
+    let checkpoints: Vec<(String, String)> = sqlx::query_as(
         "UPDATE environment_checkpoints SET state = 'deleting', updated_at = now()
-          WHERE org_id = $1 RETURNING id",
+          WHERE org_id = $1 RETURNING id, environment_id",
     )
     .bind(organization_id)
     .fetch_all(pool)
     .await?;
-    for checkpoint_id in &checkpoints {
-        delete_checkpoint_with(pool, runtime, placement, checkpoint_id).await?;
+    for (checkpoint_id, environment_id) in &checkpoints {
+        let item_placement =
+            placement_for_environment(pool, &placement.namespace, environment_id).await?;
+        delete_checkpoint_with(pool, runtime, &item_placement, checkpoint_id).await?;
     }
     Ok(checkpoints.len())
 }

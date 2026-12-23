@@ -32,14 +32,18 @@ use super::snapshots::{
     CAPTURE_SETTLE_LIMIT, CLEARING_POLL, CLEARING_TIMEOUT, CaptureMode, CaptureSourceRow,
     FAILURE_CLEARING, LIVE_SNAPSHOT_CAPTURE_TIMEOUT, LiveQuiescer, OBJECT_TIMEOUT, QuiesceConfig,
     QuiesceOutcome, QuiesceTarget, ResumeGuard, RuntimeLiveQuiescer, STRANDED_AFTER_MINUTES,
-    classify_capture_source, clearing_runtime_class, log_clearing_report, quiesce_source,
-    raw_snapshot_wait_timeout, require_runtime, snapshot_class, source_live_interception,
+    classify_capture_source, clearing_runtime_class, log_clearing_report,
+    placement_for_environment, quiesce_source, raw_snapshot_wait_timeout, require_runtime,
+    snapshot_class_for_placement, source_live_interception,
 };
 use crate::runtime::{
     CaptureKind, CaptureStage, ClearingOpts, ClearingProgress, KeptSnapshot, Placement,
     RuntimeDriver, SnapshotCreateOutcome, VolumeMode,
 };
-use crate::sandbox::template::{runtime_profile_spec, standard_vcpus_for_millicores};
+use crate::sandbox::template::{
+    RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD, runtime_profile_spec,
+    standard_vcpus_for_millicores,
+};
 use crate::snapshot_records::LiveCheckpointMetadata;
 
 /// The source Sandbox was not an eligible running/suspended intercepted
@@ -113,20 +117,35 @@ pub(super) struct RawForkOpts<'a> {
     pub(super) quiesce_cfg: QuiesceConfig,
 }
 
+async fn placement_for_fork(ctx: &WorkerContext, fork_id: &str) -> anyhow::Result<Placement> {
+    let env_id: Option<String> = sqlx::query_scalar(
+        "SELECT source_environment_id FROM environment_fork_captures WHERE id = $1",
+    )
+    .bind(fork_id)
+    .fetch_optional(&ctx.pool)
+    .await?;
+    match env_id {
+        Some(env_id) => {
+            placement_for_environment(&ctx.pool, &ctx.sandbox_cfg.sandbox_namespace, &env_id).await
+        }
+        None => Ok(Placement::new(&ctx.sandbox_cfg.sandbox_namespace)),
+    }
+}
+
 /// Step 1: under the source's sleep lock and `FOR NO KEY UPDATE` row lock,
-/// require an intercepted running/suspended `standard` Sandbox, capture a
-/// host-verified live Cloud Hypervisor `vm.snapshot` checkpoint (with
-/// `ca_cert_sha256: None` so the fork always mints a fresh per-Pod CA), take
-/// the raw `cw-fork-<id>-raw` CSI `VolumeSnapshot`, and always restore the
-/// source VM's prior pause state outside the capture timeout.
+/// require an intercepted running/suspended `standard` or `metal-v2` Sandbox,
+/// capture a host-verified live Cloud Hypervisor `vm.snapshot` checkpoint (with
+/// `ca_cert_sha256: None` so the fork always mints a fresh per-Pod/VM CA), take
+/// the raw `cw-fork-<id>-raw` capture, and always restore the source VM's
+/// prior pause state outside the capture timeout.
 #[tracing::instrument(level = "debug", skip_all, fields(fork_id = %fork_id))]
 pub async fn capture_raw(ctx: &WorkerContext, fork_id: &str) -> anyhow::Result<Option<String>> {
     let runtime = ctx
         .runtime
         .clone()
-        .context("hosted live forks require Kubernetes")?;
-    let placement = Placement::new(&ctx.sandbox_cfg.sandbox_namespace);
-    let class = snapshot_class(ctx)?.to_owned();
+        .context("hosted live forks require a runtime driver")?;
+    let placement = placement_for_fork(ctx, fork_id).await?;
+    let class = snapshot_class_for_placement(ctx, &placement)?.to_owned();
     let quiescer: Arc<dyn LiveQuiescer> = Arc::new(RuntimeLiveQuiescer::new(
         ctx.pool.clone(),
         runtime.clone(),
@@ -187,7 +206,11 @@ async fn capture_raw_locked(
     let source = runtime
         .volume(opts.placement, &workspace_pvc_anchor(&backend))
         .await?;
-    if source.raw_block && row.runtime_profile != crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+    if source.raw_block
+        && !matches!(
+            row.runtime_profile.as_str(),
+            RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2
+        )
     {
         return Ok(Some(FAILURE_NOT_FORKABLE.to_owned()));
     }
@@ -425,10 +448,16 @@ pub(super) async fn capture_raw_with(
 /// isolated zero-egress clearing Sandbox (`cw-fork-<id>-clear`).
 #[tracing::instrument(level = "debug", skip_all, fields(fork_id = %fork_id))]
 pub async fn run_clearing(ctx: &WorkerContext, fork_id: &str) -> anyhow::Result<Option<String>> {
-    let (runtime, placement) = require_runtime(ctx)?;
+    let (runtime, _) = require_runtime(ctx)?;
     let Some(source_environment_id) = capturing_source(&ctx.pool, fork_id).await? else {
         return Ok(None);
     };
+    let placement = placement_for_environment(
+        &ctx.pool,
+        &ctx.sandbox_cfg.sandbox_namespace,
+        &source_environment_id,
+    )
+    .await?;
     let restore_size = runtime
         .wait_snapshot_for(
             &placement,
@@ -522,8 +551,9 @@ pub async fn run_clearing(ctx: &WorkerContext, fork_id: &str) -> anyhow::Result<
 /// `environment_id` so the workflow starts its `create` immediately.
 #[tracing::instrument(level = "debug", skip_all, fields(fork_id = %fork_id))]
 pub async fn keep_and_finish(ctx: &WorkerContext, fork_id: &str) -> anyhow::Result<Option<String>> {
-    let (runtime, placement) = require_runtime(ctx)?;
-    let class = snapshot_class(ctx)?;
+    let (runtime, _) = require_runtime(ctx)?;
+    let placement = placement_for_fork(ctx, fork_id).await?;
+    let class = snapshot_class_for_placement(ctx, &placement)?;
     keep_cleared(&ctx.pool, runtime, &placement, class, fork_id).await
 }
 
@@ -612,7 +642,8 @@ pub async fn abandon_capture(
     fork_id: &str,
     failure_code: &str,
 ) -> anyhow::Result<()> {
-    let (runtime, placement) = require_runtime(ctx)?;
+    let (runtime, _) = require_runtime(ctx)?;
+    let placement = placement_for_fork(ctx, fork_id).await?;
     abandon_capture_with(&ctx.pool, runtime, &placement, fork_id, failure_code).await
 }
 
@@ -728,7 +759,8 @@ pub(super) async fn mark_target_fork_deleting(
     fields(fork_id = %fork_id)
 )]
 pub async fn delete_fork_capture(ctx: &WorkerContext, fork_id: &str) -> anyhow::Result<()> {
-    let (runtime, placement) = require_runtime(ctx)?;
+    let (runtime, _) = require_runtime(ctx)?;
+    let placement = placement_for_fork(ctx, fork_id).await?;
     delete_fork_capture_with(&ctx.pool, runtime, &placement, fork_id).await
 }
 
@@ -895,17 +927,19 @@ pub(super) async fn delete_environment_fork_captures_with(
         );
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    let ids: Vec<String> = sqlx::query_scalar(
+    let ids: Vec<(String, String)> = sqlx::query_as(
         "UPDATE environment_fork_captures SET state = 'deleting', updated_at = now()
           WHERE target_environment_id = $1 AND state <> 'capturing'
-          RETURNING id",
+          RETURNING id, source_environment_id",
     )
     .bind(environment_id)
     .fetch_all(pool)
     .await?;
     let mut deleted = 0_u64;
-    for id in ids {
-        delete_fork_capture_with(pool, runtime, placement, &id).await?;
+    for (id, source_env_id) in ids {
+        let item_placement =
+            placement_for_environment(pool, &placement.namespace, &source_env_id).await?;
+        delete_fork_capture_with(pool, runtime, &item_placement, &id).await?;
         deleted += 1;
     }
     Ok(deleted)
@@ -963,17 +997,19 @@ pub(super) async fn delete_organization_fork_captures_with(
         );
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    let ids: Vec<String> = sqlx::query_scalar(
+    let ids: Vec<(String, String)> = sqlx::query_as(
         "UPDATE environment_fork_captures SET state = 'deleting', updated_at = now()
           WHERE org_id = $1 AND state <> 'capturing'
-          RETURNING id",
+          RETURNING id, source_environment_id",
     )
     .bind(org_id)
     .fetch_all(pool)
     .await?;
     let mut deleted = 0_u64;
-    for id in ids {
-        delete_fork_capture_with(pool, runtime, placement, &id).await?;
+    for (id, source_env_id) in ids {
+        let item_placement =
+            placement_for_environment(pool, &placement.namespace, &source_env_id).await?;
+        delete_fork_capture_with(pool, runtime, &item_placement, &id).await?;
         deleted += 1;
     }
     Ok(deleted)

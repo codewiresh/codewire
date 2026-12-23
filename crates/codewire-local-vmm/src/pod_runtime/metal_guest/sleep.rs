@@ -20,8 +20,8 @@ use crate::image_disk::admit_custom;
 use crate::pod_runtime::{
     AdmittedImage, BOOT_TIMEOUT, EXIT_POLL, EgressMode, PodImageSource, PodPaths, PodRuntimeError,
     PodSettings, REBIND_TIMEOUT, STOP_TIMEOUT, VmState, admit_published_image, boot_request,
-    ensure_private_dir, guest_log, hibernate, hosted, oci_pull, storage_generation_for_image,
-    suspend,
+    ensure_private_dir, guest_log, hibernate, hosted, oci_pull, snapshot_checkpoint,
+    storage_generation_for_image, suspend,
 };
 use crate::runner::{ExitClass, RunningVm};
 
@@ -89,13 +89,33 @@ impl MetalSleepControl {
             .unwrap_or_default();
         let tokens_for_read = tokens.clone();
         let sink_for_suspender = Arc::clone(&record_sink);
-        let suspender = Arc::new(suspend::Suspender::new(
-            running.suspend_control(vmm_sha),
-            running.generation(),
-            tokens,
-            Box::new(move || Ok(tokens_for_read.clone())),
-            Box::new(move |record| (sink_for_suspender)(&record.line())),
-        ));
+        let sink_for_snapshot = Arc::clone(&record_sink);
+        let runtime_image_digest = boot
+            .settings
+            .runtime_image_digest
+            .clone()
+            .or_else(|| compute_metal_runtime_digest(&boot.runtime_root).ok())
+            .unwrap_or_default();
+        let snapshot_ctx = suspend::SnapshotCaptureContext {
+            engine_root: boot.engine_root.clone(),
+            run_directory: boot.engine_root.join("run"),
+            settings: boot.settings.clone(),
+            image_disk_id: boot.image.image_disk_id().to_owned(),
+            build_id: boot.image.build_id_hex().to_owned(),
+            vmm_sha256: vmm_sha.clone(),
+            runtime_image_digest,
+            emit_line: Box::new(move |line| (sink_for_snapshot)(line)),
+        };
+        let suspender = Arc::new(
+            suspend::Suspender::new(
+                running.suspend_control(vmm_sha),
+                running.generation(),
+                tokens,
+                Box::new(move || Ok(tokens_for_read.clone())),
+                Box::new(move |record| (sink_for_suspender)(&record.line())),
+            )
+            .with_snapshot_capture(snapshot_ctx),
+        );
         let suspend_listener = suspend::listen(
             &running.paths().vsock_socket,
             Arc::clone(&suspender),
@@ -310,22 +330,21 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
     };
     let storage_generation = storage_generation_for_image(&image)?;
     let vmm_sha = runner.vmm_identity().1;
-    let record = match hibernate::admit_hibernate_restore(
+    let (restore_kind, record) = match snapshot_checkpoint::admit_pending_restore(
         &engine_root,
         &settings,
-        image.image_disk_id(),
-        image.build_id_hex(),
-        &storage_generation,
-        expected_generation,
-        &vmm_sha,
+        snapshot_checkpoint::RestoreAdmission {
+            image_disk_id: image.image_disk_id(),
+            build_id: image.build_id_hex(),
+            root_generation: &storage_generation,
+            expected_generation,
+            current_vmm_sha256: &vmm_sha,
+        },
     ) {
-        Ok(record) => record,
-        Err(reason) => {
-            hibernate::clear_hibernate_artifacts(&engine_root);
-            (record_sink)(&hibernate::format_fallback_line(
-                expected_generation,
-                reason,
-            ));
+        Ok(admitted) => admitted,
+        Err((restore_kind, reason)) => {
+            snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
+            (record_sink)(&restore_kind.format_fallback_line(expected_generation, reason));
             return Ok(None);
         }
     };
@@ -361,9 +380,9 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
     {
         Ok(prepared) => prepared,
         Err(error) => {
-            eprintln!("metal-v2 runtime: hibernate restore prepare failed: {error}");
-            hibernate::clear_hibernate_artifacts(&engine_root);
-            (record_sink)(&hibernate::format_fallback_line(
+            eprintln!("metal-v2 runtime: live restore prepare failed: {error}");
+            snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
+            (record_sink)(&restore_kind.format_fallback_line(
                 expected_generation,
                 hibernate::FallbackReason::RestoreFailed,
             ));
@@ -378,9 +397,9 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         Ok(running) => running,
         Err(error) => {
             log_forwarder.abort();
-            eprintln!("metal-v2 runtime: hibernate restore start failed: {error}");
-            hibernate::clear_hibernate_artifacts(&engine_root);
-            (record_sink)(&hibernate::format_fallback_line(
+            eprintln!("metal-v2 runtime: live restore start failed: {error}");
+            snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
+            (record_sink)(&restore_kind.format_fallback_line(
                 expected_generation,
                 hibernate::FallbackReason::RestoreFailed,
             ));
@@ -406,8 +425,8 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         Err(error) => {
             log_forwarder.abort();
             let _ = running.stop_discarding_guest_state().await;
-            hibernate::clear_hibernate_artifacts(&engine_root);
-            (record_sink)(&hibernate::format_fallback_line(
+            snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
+            (record_sink)(&restore_kind.format_fallback_line(
                 expected_generation,
                 hibernate::FallbackReason::RestoreFailed,
             ));
@@ -422,9 +441,9 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         sleep.suspend_listener.abort();
         log_forwarder.abort();
         let _ = running.stop_discarding_guest_state().await;
-        hibernate::clear_hibernate_artifacts(&engine_root);
+        snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
         eprintln!("metal-v2 runtime: restored VM network worker failed: {error}");
-        (record_sink)(&hibernate::format_fallback_line(
+        (record_sink)(&restore_kind.format_fallback_line(
             expected_generation,
             hibernate::FallbackReason::RestoreFailed,
         ));
@@ -459,16 +478,16 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         sleep.suspend_listener.abort();
         log_forwarder.abort();
         let _ = running.stop_discarding_guest_state().await;
-        hibernate::clear_hibernate_artifacts(&engine_root);
-        (record_sink)(&hibernate::format_fallback_line(
-            expected_generation,
-            hibernate::FallbackReason::RebindFailed,
-        ));
+        snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
+        (record_sink)(
+            &restore_kind
+                .format_fallback_line(expected_generation, hibernate::FallbackReason::RebindFailed),
+        );
         return Ok(None);
     }
 
-    hibernate::clear_hibernate_artifacts(&engine_root);
-    (record_sink)(&hibernate::format_restored_line(expected_generation));
+    snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
+    (record_sink)(&restore_kind.format_restored_line(expected_generation));
     eprintln!(
         "metal-hosted-timing: phase=hibernate-restore vm_id={} generation={} restore_total_ms={}",
         spec.vm_id,

@@ -1,0 +1,1127 @@
+//! Native disk/memory snapshot, checkpoint, and live-fork capture lifecycle
+//! for [`MetalVmManager`] (#8549).
+//!
+//! Captures live under `snapshot_root/{capture_name}/` with a persisted
+//! `capture-meta.json` record and use `FICLONE` reflink CoW (falling back to
+//! regular copy when the filesystem does not support reflinks) to snapshot and
+//! restore `disks/state.raw` plus optional Cloud Hypervisor live-checkpoint
+//! artifacts (`runtime/snapshot-checkpoint/` and `checkpoints/snapshot/`).
+//!
+//! Fail-closed invariants:
+//! - Confidential SEV-SNP VMs are never capturable or restorable from captures.
+//! - Clearing (`cw __snapshot-clear --standard-vm` or `--standard-vm-live-checkpoint`)
+//!   must exit 0 before a raw capture can be promoted to `kept`.
+//! - Restoring a capture verifies `stage == Kept` and `organization_id` match
+//!   strictly before staging any bytes into a new VM's volume root.
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError};
+
+use tokio::process::Command;
+use uuid::Uuid;
+
+use crate::credentials::chown_if_root;
+use crate::error::WorkerError;
+use crate::manager::{MetalVmManager, ShardSlot};
+use crate::types::{
+    CaptureClearingState, CaptureRecord, CaptureStageKind, CaptureVolumeMode, ClearCaptureRequest,
+    CreateCaptureRequest, VmPhase, validate_vm_id,
+};
+use crate::uffd_snapshot::{
+    MEMORY_RANGES_FILENAME, index_sparse_memory_file, write_sealed_manifest,
+};
+
+const CAPTURE_META_FILENAME: &str = "capture-meta.json";
+const CHECKPOINT_VM_ID: &str = "5ead0001-0000-4000-8000-000000000001";
+
+/// Pluggable clearing function used by tests to exercise clearing success and
+/// fail-closed failure without requiring a real `cw` binary and ext4 image.
+pub type CaptureClearer =
+    dyn Fn(&Path, CaptureVolumeMode) -> Result<Option<String>, String> + Send + Sync;
+
+#[cfg(target_os = "linux")]
+fn try_reflink(src: &File, dst: &File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    // Linux FICLONE ioctl (`_IOW(0x94, 9, int)` = 0x4004_9409).
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    // SAFETY: `dst` and `src` are valid open file descriptors; `FICLONE` takes
+    // the source fd by value and returns 0 on success or -1 with errno set.
+    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Copy a regular file (refusing symlinks on the source), using Linux `FICLONE`
+/// CoW reflink when supported by the underlying filesystem and falling back to
+/// `io::copy`.
+pub(crate) fn copy_regular_reflink_or_copy(src: &Path, dst: &Path, mode: u32) -> io::Result<u64> {
+    let meta = fs::symlink_metadata(src)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file {}", src.display()),
+        ));
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut src_file = {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(src)?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            File::open(src)?
+        }
+    };
+    let mut dst_file = OpenOptions::new().create_new(true).write(true).open(dst)?;
+    dst_file.set_permissions(fs::Permissions::from_mode(mode))?;
+
+    #[cfg(target_os = "linux")]
+    if try_reflink(&src_file, &dst_file).is_ok() {
+        return Ok(meta.len());
+    }
+
+    let copied = io::copy(&mut src_file, &mut dst_file)?;
+    dst_file.sync_all()?;
+    Ok(copied)
+}
+
+/// Recursively copy a regular directory tree (refusing symlinks and special
+/// files) using `copy_regular_reflink_or_copy`.
+fn copy_dir_tree_no_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-directory {}", src.display()),
+        ));
+    }
+    fs::create_dir_all(dst)?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let entry_meta = fs::symlink_metadata(&path)?;
+        let target = dst.join(entry.file_name());
+        if entry_meta.file_type().is_dir() {
+            copy_dir_tree_no_symlinks(&path, &target)?;
+        } else if entry_meta.file_type().is_file() {
+            copy_regular_reflink_or_copy(&path, &target, 0o600)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing non-regular entry {}", path.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn chown_tree_if_root(path: &Path, uid: u32, gid: u32) -> Result<(), WorkerError> {
+    let meta = fs::symlink_metadata(path).map_err(WorkerError::Io)?;
+    if meta.file_type().is_dir() {
+        for entry in fs::read_dir(path).map_err(WorkerError::Io)? {
+            let entry = entry.map_err(WorkerError::Io)?;
+            chown_tree_if_root(&entry.path(), uid, gid)?;
+        }
+    }
+    chown_if_root(path, uid, gid)
+}
+
+fn seal_capture_dir_readonly(dir: &Path) -> Result<(), WorkerError> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::fs_guard::seal_dir_tree_fd(dir, Some((0, 0)), 0o755, 0o444, true, None)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        fn seal_rec(path: &Path) -> Result<(), WorkerError> {
+            let meta = fs::symlink_metadata(path).map_err(WorkerError::Io)?;
+            if meta.file_type().is_dir() {
+                for entry in fs::read_dir(path).map_err(WorkerError::Io)? {
+                    let entry = entry.map_err(WorkerError::Io)?;
+                    seal_rec(&entry.path())?;
+                }
+                chown_if_root(path, 0, 0)?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                    .map_err(WorkerError::Io)?;
+            } else if meta.file_type().is_file() {
+                chown_if_root(path, 0, 0)?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o444))
+                    .map_err(WorkerError::Io)?;
+            } else {
+                return Err(WorkerError::Vmm(format!(
+                    "refusing non-regular entry {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        seal_rec(dir)
+    }
+}
+
+fn make_tree_writable(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_dir() {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    make_tree_writable(&entry.path());
+                }
+            }
+        } else if meta.file_type().is_file() {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+        }
+    }
+}
+
+fn remove_capture_dir_if_exists(dir: &Path) -> Result<(), WorkerError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    make_tree_writable(dir);
+    fs::remove_dir_all(dir).map_err(WorkerError::Io)?;
+    Ok(())
+}
+
+fn read_capture_meta(dir: &Path) -> Result<CaptureRecord, WorkerError> {
+    let meta_path = dir.join(CAPTURE_META_FILENAME);
+    if !meta_path.is_file() {
+        return Err(WorkerError::NotFound(format!(
+            "capture metadata missing at {}",
+            dir.display()
+        )));
+    }
+    let bytes = fs::read(&meta_path).map_err(WorkerError::Io)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|err| WorkerError::Vmm(format!("parse {}: {err}", meta_path.display())))
+}
+
+fn write_capture_meta(dir: &Path, record: &CaptureRecord) -> Result<(), WorkerError> {
+    let tmp = dir.join(format!("{CAPTURE_META_FILENAME}.tmp"));
+    let final_path = dir.join(CAPTURE_META_FILENAME);
+    let bytes = serde_json::to_vec_pretty(record)
+        .map_err(|err| WorkerError::Vmm(format!("serialize capture metadata: {err}")))?;
+    fs::write(&tmp, bytes).map_err(WorkerError::Io)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).map_err(WorkerError::Io)?;
+    fs::rename(&tmp, &final_path).map_err(WorkerError::Io)?;
+    Ok(())
+}
+
+fn snapshot_checkpoint_rel_dir() -> PathBuf {
+    PathBuf::from("runtime")
+        .join("vms")
+        .join(CHECKPOINT_VM_ID)
+        .join("checkpoints")
+        .join("snapshot")
+}
+
+fn snapshot_record_rel_dir() -> PathBuf {
+    PathBuf::from("runtime").join("snapshot-checkpoint")
+}
+
+fn copy_vm_volume_into_capture(
+    source_root: &Path,
+    staging_dir: &Path,
+    volume_mode: CaptureVolumeMode,
+    fallback_disk_gib: u32,
+) -> Result<u64, WorkerError> {
+    let mut size_bytes = 0u64;
+
+    let state_raw = source_root.join("disks").join("state.raw");
+    if state_raw.exists() {
+        size_bytes = copy_regular_reflink_or_copy(
+            &state_raw,
+            &staging_dir.join("disks").join("state.raw"),
+            0o600,
+        )
+        .map_err(WorkerError::Io)?;
+    } else {
+        let disk_raw = source_root.join("disk.raw");
+        if disk_raw.exists() {
+            size_bytes =
+                copy_regular_reflink_or_copy(&disk_raw, &staging_dir.join("disk.raw"), 0o600)
+                    .map_err(WorkerError::Io)?;
+        }
+    }
+
+    if volume_mode == CaptureVolumeMode::StandardVmLiveCheckpoint {
+        let record_src = source_root.join(snapshot_record_rel_dir());
+        if record_src.is_dir() {
+            copy_dir_tree_no_symlinks(&record_src, &staging_dir.join(snapshot_record_rel_dir()))
+                .map_err(WorkerError::Io)?;
+        }
+        let ckpt_src = source_root.join(snapshot_checkpoint_rel_dir());
+        if ckpt_src.is_dir() {
+            copy_dir_tree_no_symlinks(&ckpt_src, &staging_dir.join(snapshot_checkpoint_rel_dir()))
+                .map_err(WorkerError::Io)?;
+        }
+    }
+
+    if size_bytes == 0 {
+        size_bytes = u64::from(fallback_disk_gib.max(1)) * (1 << 30);
+    }
+    Ok(size_bytes)
+}
+
+fn try_index_capture_memory(
+    manager: &MetalVmManager,
+    capture_dir: &Path,
+    organization_id: &str,
+    capture_name: &str,
+) -> Result<(), WorkerError> {
+    let mem_path = capture_dir
+        .join(snapshot_checkpoint_rel_dir())
+        .join(MEMORY_RANGES_FILENAME);
+    if fs::symlink_metadata(&mem_path).is_ok_and(|meta| meta.file_type().is_file()) {
+        let manifest = index_sparse_memory_file(
+            &mem_path,
+            organization_id,
+            capture_name,
+            manager.disk_snapshots.chunk_size_bytes(),
+        )?;
+        write_sealed_manifest(capture_dir, &manifest)?;
+        manager
+            .disk_snapshots
+            .register_indexed(manifest, mem_path)?;
+    }
+    Ok(())
+}
+
+impl MetalVmManager {
+    /// Override the capture clearing implementation (for unit tests).
+    pub fn with_capture_clearer(mut self, clearer: Arc<CaptureClearer>) -> Self {
+        self.capture_clearer = Some(clearer);
+        self
+    }
+
+    /// Create a raw or direct-kept capture (`cw-snap-*`, `cw-ckpt-*`,
+    /// `cw-fork-*`) from a metal-v2 VM's persistent volume.
+    pub async fn create_capture(
+        &self,
+        req: CreateCaptureRequest,
+    ) -> Result<CaptureRecord, WorkerError> {
+        validate_vm_id(&req.capture_name).map_err(WorkerError::InvalidRequest)?;
+        validate_vm_id(&req.source_vm_id).map_err(WorkerError::InvalidRequest)?;
+
+        let target_dir = self.config.snapshot_root.join(&req.capture_name);
+        if target_dir.join(CAPTURE_META_FILENAME).is_file() {
+            let mut existing = read_capture_meta(&target_dir)?;
+            if existing.organization_id != req.organization_id {
+                return Err(WorkerError::EpochFencingViolation(format!(
+                    "cross-tenant capture access denied for {}",
+                    req.capture_name
+                )));
+            }
+            existing.already_exists = true;
+            return Ok(existing);
+        }
+
+        let (vm_state_dir, disk_gib, organization_id) = {
+            let shard = self
+                .shard_for(&req.source_vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let vm = match shard.get(&req.source_vm_id) {
+                Some(ShardSlot::Ready(vm)) => vm,
+                _ => return Err(WorkerError::NotFound(req.source_vm_id.clone())),
+            };
+            if vm.record.confidential {
+                return Err(WorkerError::InvalidRequest(
+                    "capture is forbidden for confidential SEV-SNP VMs".into(),
+                ));
+            }
+            if vm.record.organization_id != req.organization_id {
+                return Err(WorkerError::EpochFencingViolation(format!(
+                    "cross-tenant capture denied for VM {}",
+                    req.source_vm_id
+                )));
+            }
+            if matches!(vm.record.phase, VmPhase::Terminated | VmPhase::Creating) {
+                return Err(WorkerError::InvalidStateTransition {
+                    from: vm.record.phase.as_str(),
+                    action: "capture",
+                });
+            }
+            (
+                vm.vm_state_dir.clone(),
+                vm.record.resources.disk_gib,
+                vm.record.organization_id.clone(),
+            )
+        };
+
+        let source_root = self
+            .vmm
+            .vm_volume_root(&req.source_vm_id)
+            .unwrap_or(vm_state_dir);
+
+        fs::create_dir_all(&self.config.snapshot_root).map_err(WorkerError::Io)?;
+        let staging_dir = self.config.snapshot_root.join(format!(
+            ".staging-{}-{}",
+            req.capture_name,
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&staging_dir).map_err(WorkerError::Io)?;
+
+        let copy_res =
+            copy_vm_volume_into_capture(&source_root, &staging_dir, req.volume_mode, disk_gib);
+        let size_bytes = match copy_res {
+            Ok(size) => size,
+            Err(err) => {
+                let _ = remove_capture_dir_if_exists(&staging_dir);
+                return Err(err);
+            }
+        };
+
+        let record = CaptureRecord {
+            capture_name: req.capture_name.clone(),
+            source_vm_id: req.source_vm_id,
+            organization_id: organization_id.clone(),
+            node_name: self.config.node_name.clone(),
+            stage: req.stage,
+            volume_mode: req.volume_mode,
+            size_bytes,
+            clearing_state: CaptureClearingState::NotStarted,
+            already_exists: false,
+        };
+        if let Err(err) = write_capture_meta(&staging_dir, &record) {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            return Err(err);
+        }
+
+        if req.stage == CaptureStageKind::Kept
+            && let Err(err) = seal_capture_dir_readonly(&staging_dir)
+        {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            return Err(err);
+        }
+
+        if let Err(err) = fs::rename(&staging_dir, &target_dir) {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            if target_dir.join(CAPTURE_META_FILENAME).is_file() {
+                let mut existing = read_capture_meta(&target_dir)?;
+                existing.already_exists = true;
+                return Ok(existing);
+            }
+            return Err(WorkerError::Io(err));
+        }
+
+        if req.stage == CaptureStageKind::Kept {
+            let _ =
+                try_index_capture_memory(self, &target_dir, &organization_id, &req.capture_name);
+        }
+
+        Ok(record)
+    }
+
+    /// Inspect metadata for a worker-hosted capture (`cw-snap-*`, `*-raw`, `*-clear`).
+    pub fn get_capture(&self, capture_name: &str) -> Result<CaptureRecord, WorkerError> {
+        validate_vm_id(capture_name).map_err(WorkerError::InvalidRequest)?;
+        let dir = self.config.snapshot_root.join(capture_name);
+        read_capture_meta(&dir)
+    }
+
+    /// Clone `{kept_name}-raw` into `{kept_name}-clear` and run fail-closed
+    /// credential clearing (`cw __snapshot-clear`) in the background.
+    pub fn start_capture_clearing(
+        &self,
+        kept_name: &str,
+        req: ClearCaptureRequest,
+    ) -> Result<CaptureRecord, WorkerError> {
+        validate_vm_id(kept_name).map_err(WorkerError::InvalidRequest)?;
+        let raw_name = format!("{kept_name}-raw");
+        let clear_name = format!("{kept_name}-clear");
+        let raw_dir = self.config.snapshot_root.join(&raw_name);
+        let clear_dir = self.config.snapshot_root.join(&clear_name);
+
+        if clear_dir.join(CAPTURE_META_FILENAME).is_file() {
+            return read_capture_meta(&clear_dir);
+        }
+        let raw_meta = read_capture_meta(&raw_dir)?;
+
+        let staging_dir = self
+            .config
+            .snapshot_root
+            .join(format!(".staging-{clear_name}-{}", Uuid::new_v4()));
+        if let Err(err) = copy_dir_tree_no_symlinks(&raw_dir, &staging_dir) {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            return Err(WorkerError::Io(err));
+        }
+
+        let clear_record = CaptureRecord {
+            capture_name: clear_name.clone(),
+            source_vm_id: raw_meta.source_vm_id,
+            organization_id: raw_meta.organization_id,
+            node_name: self.config.node_name.clone(),
+            stage: CaptureStageKind::Clearing,
+            volume_mode: req.volume_mode,
+            size_bytes: raw_meta.size_bytes,
+            clearing_state: CaptureClearingState::Pending,
+            already_exists: false,
+        };
+        if let Err(err) = write_capture_meta(&staging_dir, &clear_record) {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&staging_dir, &clear_dir) {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            if clear_dir.join(CAPTURE_META_FILENAME).is_file() {
+                return read_capture_meta(&clear_dir);
+            }
+            return Err(WorkerError::Io(err));
+        }
+
+        let clearer = self.capture_clearer.clone();
+        let clearing_binary = self.vmm.clearing_binary();
+        let clear_dir_bg = clear_dir.clone();
+        let volume_mode = req.volume_mode;
+        let handle = tokio::spawn(async move {
+            let outcome =
+                run_clearing_job(&clear_dir_bg, volume_mode, clearer, clearing_binary).await;
+            if let Ok(mut meta) = read_capture_meta(&clear_dir_bg) {
+                meta.clearing_state = match outcome {
+                    Ok(report) => CaptureClearingState::Succeeded { report },
+                    Err(error) => CaptureClearingState::Failed { error: Some(error) },
+                };
+                let _ = write_capture_meta(&clear_dir_bg, &meta);
+            }
+        });
+        self.clearing_tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(kept_name.to_owned(), handle);
+
+        Ok(clear_record)
+    }
+
+    /// Wait for or cancel any in-flight clearing task for `kept_name`.
+    pub async fn stop_capture_clearing(&self, kept_name: &str) -> Result<(), WorkerError> {
+        validate_vm_id(kept_name).map_err(WorkerError::InvalidRequest)?;
+        let handle = self
+            .clearing_tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(kept_name);
+        if let Some(handle) = handle {
+            if !handle.is_finished() {
+                handle.abort();
+            }
+            let _ = handle.await;
+        }
+        Ok(())
+    }
+
+    /// Promote a verified, cleared `{kept_name}-clear` capture to `{kept_name}`
+    /// (`stage = Kept`), failing closed if clearing did not succeed.
+    pub fn promote_capture(&self, kept_name: &str) -> Result<CaptureRecord, WorkerError> {
+        validate_vm_id(kept_name).map_err(WorkerError::InvalidRequest)?;
+        let kept_dir = self.config.snapshot_root.join(kept_name);
+        if kept_dir.join(CAPTURE_META_FILENAME).is_file() {
+            let mut existing = read_capture_meta(&kept_dir)?;
+            existing.already_exists = true;
+            return Ok(existing);
+        }
+        let clear_dir = self.config.snapshot_root.join(format!("{kept_name}-clear"));
+        let mut clear_meta = read_capture_meta(&clear_dir)?;
+        if !matches!(
+            clear_meta.clearing_state,
+            CaptureClearingState::Succeeded { .. }
+        ) {
+            return Err(WorkerError::InvalidStateTransition {
+                from: "uncleared",
+                action: "promote_capture",
+            });
+        }
+
+        let staging_dir = self
+            .config
+            .snapshot_root
+            .join(format!(".staging-kept-{kept_name}-{}", Uuid::new_v4()));
+        if let Err(err) = copy_dir_tree_no_symlinks(&clear_dir, &staging_dir) {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            return Err(WorkerError::Io(err));
+        }
+        clear_meta.capture_name = kept_name.to_owned();
+        clear_meta.stage = CaptureStageKind::Kept;
+        clear_meta.already_exists = false;
+        if let Err(err) = write_capture_meta(&staging_dir, &clear_meta) {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            return Err(err);
+        }
+        if let Err(err) = seal_capture_dir_readonly(&staging_dir) {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&staging_dir, &kept_dir) {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            if kept_dir.join(CAPTURE_META_FILENAME).is_file() {
+                let mut existing = read_capture_meta(&kept_dir)?;
+                existing.already_exists = true;
+                return Ok(existing);
+            }
+            return Err(WorkerError::Io(err));
+        }
+        let _ = try_index_capture_memory(self, &kept_dir, &clear_meta.organization_id, kept_name);
+        Ok(clear_meta)
+    }
+
+    /// Delete raw and clearing capture artifacts for `kept_name`, and also
+    /// delete `{kept_name}` itself when `keep_kept` is `false`.
+    pub async fn delete_capture(
+        &self,
+        kept_name: &str,
+        keep_kept: bool,
+    ) -> Result<(), WorkerError> {
+        validate_vm_id(kept_name).map_err(WorkerError::InvalidRequest)?;
+        self.stop_capture_clearing(kept_name).await?;
+
+        let raw_dir = self.config.snapshot_root.join(format!("{kept_name}-raw"));
+        let clear_dir = self.config.snapshot_root.join(format!("{kept_name}-clear"));
+        remove_capture_dir_if_exists(&raw_dir)?;
+        remove_capture_dir_if_exists(&clear_dir)?;
+        if !keep_kept {
+            let kept_dir = self.config.snapshot_root.join(kept_name);
+            remove_capture_dir_if_exists(&kept_dir)?;
+            self.disk_snapshots.remove_snapshot(kept_name);
+            self.chunk_store.remove_snapshot(kept_name);
+        }
+        Ok(())
+    }
+
+    /// Stage a kept capture's disk (and optional live-checkpoint files) into a
+    /// new VM's volume root with strict tenant isolation and per-VM UID ownership.
+    pub(crate) fn stage_capture_into_vm(
+        &self,
+        organization_id: &str,
+        capture_name: &str,
+        dest_root: &Path,
+        uid: u32,
+        gid: u32,
+        restore_generation: Option<u64>,
+    ) -> Result<(), WorkerError> {
+        validate_vm_id(capture_name).map_err(WorkerError::InvalidRequest)?;
+        let capture_dir = self.config.snapshot_root.join(capture_name);
+        let meta = read_capture_meta(&capture_dir)?;
+        if meta.organization_id != organization_id {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "cross-tenant capture restore denied for {capture_name}"
+            )));
+        }
+        if meta.stage != CaptureStageKind::Kept {
+            return Err(WorkerError::InvalidRequest(format!(
+                "capture {capture_name} is not kept (stage={:?})",
+                meta.stage
+            )));
+        }
+
+        let state_raw = capture_dir.join("disks").join("state.raw");
+        if state_raw.exists() {
+            let dest_state = dest_root.join("disks").join("state.raw");
+            copy_regular_reflink_or_copy(&state_raw, &dest_state, 0o600)
+                .map_err(WorkerError::Io)?;
+            chown_tree_if_root(&dest_root.join("disks"), uid, gid)?;
+        } else {
+            let disk_raw = capture_dir.join("disk.raw");
+            if disk_raw.exists() {
+                let dest_disk = dest_root.join("disk.raw");
+                copy_regular_reflink_or_copy(&disk_raw, &dest_disk, 0o600)
+                    .map_err(WorkerError::Io)?;
+                chown_if_root(&dest_disk, uid, gid)?;
+            }
+        }
+
+        if restore_generation.is_some() {
+            let record_src = capture_dir.join(snapshot_record_rel_dir());
+            if record_src.is_dir() {
+                let record_dst = dest_root.join(snapshot_record_rel_dir());
+                copy_dir_tree_no_symlinks(&record_src, &record_dst).map_err(WorkerError::Io)?;
+            }
+            let ckpt_src = capture_dir.join(snapshot_checkpoint_rel_dir());
+            if ckpt_src.is_dir() {
+                let ckpt_dst = dest_root.join(snapshot_checkpoint_rel_dir());
+                copy_dir_tree_no_symlinks(&ckpt_src, &ckpt_dst).map_err(WorkerError::Io)?;
+            }
+            let runtime_dst = dest_root.join("runtime");
+            if runtime_dst.exists() {
+                chown_tree_if_root(&runtime_dst, uid, gid)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+async fn run_clearing_job(
+    clear_dir: &Path,
+    volume_mode: CaptureVolumeMode,
+    clearer: Option<Arc<CaptureClearer>>,
+    clearing_binary: Option<PathBuf>,
+) -> Result<Option<String>, String> {
+    if let Some(clearer) = clearer {
+        let dir = clear_dir.to_path_buf();
+        return tokio::task::spawn_blocking(move || clearer(&dir, volume_mode))
+            .await
+            .map_err(|err| format!("clearing task panicked: {err}"))?;
+    }
+    let Some(cw_bin) = clearing_binary else {
+        return Err("capture clearing binary is not configured".into());
+    };
+    let flag = match volume_mode {
+        CaptureVolumeMode::StandardVm => "--standard-vm",
+        CaptureVolumeMode::StandardVmLiveCheckpoint => "--standard-vm-live-checkpoint",
+    };
+    let output = Command::new(&cw_bin)
+        .arg("__snapshot-clear")
+        .arg(flag)
+        .arg(clear_dir)
+        .output()
+        .await
+        .map_err(|err| format!("spawn {} __snapshot-clear: {err}", cw_bin.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "__snapshot-clear exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report = stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_owned());
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::cgroup::InMemoryCgroupManager;
+    use crate::ch_api::MigrationTransportUrl;
+    use crate::manager::{MetalVmManager, WorkerConfig};
+    use crate::netns::InMemoryNetnsManager;
+    use crate::types::{CreateVmRequest, LaunchMode, VmResources};
+    use crate::uid_pool::UidSlot;
+    use crate::vmm::{MigrationTransferStats, VmmBackend, VmmHandle, VmmLaunchSpec};
+
+    struct CaptureTestVmm {
+        volumes: Mutex<HashMap<String, PathBuf>>,
+        restored_generations: Mutex<HashMap<String, Option<u64>>>,
+        root: PathBuf,
+    }
+
+    impl CaptureTestVmm {
+        fn new(root: PathBuf) -> Self {
+            Self {
+                volumes: Mutex::new(HashMap::new()),
+                restored_generations: Mutex::new(HashMap::new()),
+                root,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl VmmBackend for CaptureTestVmm {
+        async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+            self.restored_generations
+                .lock()
+                .unwrap()
+                .insert(spec.vm_id.clone(), spec.restore_generation);
+            let vol = self
+                .volumes
+                .lock()
+                .unwrap()
+                .entry(spec.vm_id.clone())
+                .or_insert_with(|| {
+                    let dir = self.root.join("hosted-vms").join(&spec.vm_id);
+                    fs::create_dir_all(dir.join("disks")).unwrap();
+                    fs::write(dir.join("disks").join("state.raw"), b"initial-state-disk").unwrap();
+                    dir
+                })
+                .clone();
+            assert!(vol.join("disks").join("state.raw").is_file());
+            Ok(VmmHandle {
+                pid: 4242,
+                api_socket: spec.vm_state_dir.join("ch.sock"),
+            })
+        }
+        async fn pause(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn resume(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn snapshot(&self, _: &str, _: &VmmHandle, _: &Path) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn receive_migration(
+            &self,
+            _: &str,
+            _: &VmmHandle,
+            _: &MigrationTransportUrl,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn send_migration(
+            &self,
+            _: &str,
+            _: &VmmHandle,
+            _: &MigrationTransportUrl,
+        ) -> Result<MigrationTransferStats, WorkerError> {
+            Ok(MigrationTransferStats {
+                bytes_transferred: 0,
+                transfer_duration_ms: 0,
+                sparse_pagemap_enabled: true,
+            })
+        }
+        async fn stop(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn destroy(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+            Ok(true)
+        }
+        fn requires_existing_artifact_paths(&self) -> bool {
+            false
+        }
+        fn vm_volume_root(&self, vm_id: &str) -> Option<PathBuf> {
+            self.volumes.lock().unwrap().get(vm_id).cloned()
+        }
+        fn prepare_restored_volume_root(
+            &self,
+            vm_id: &str,
+            _uid_slot: &UidSlot,
+        ) -> Result<Option<PathBuf>, WorkerError> {
+            let dir = self.root.join("hosted-vms").join(vm_id);
+            fs::create_dir_all(&dir).map_err(WorkerError::Io)?;
+            self.volumes
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_owned(), dir.clone());
+            Ok(Some(dir))
+        }
+        fn cleanup_restored_volume_root(&self, vm_id: &str) {
+            if let Some(dir) = self.volumes.lock().unwrap().remove(vm_id) {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn test_manager(
+        dir: &TempDir,
+        clearer: Option<Arc<CaptureClearer>>,
+    ) -> (MetalVmManager, Arc<CaptureTestVmm>) {
+        let vmm = Arc::new(CaptureTestVmm::new(dir.path().to_path_buf()));
+        let cfg = WorkerConfig {
+            node_name: "metal-node-test".into(),
+            state_root: dir.path().join("state"),
+            kernel_path: PathBuf::from("/var/lib/cw/vmlinux"),
+            snapshot_root: dir.path().join("snapshots"),
+            total_vcpus: 16,
+            total_memory_mib: 32_768,
+            max_vms: 32,
+            uid_base: 200_000,
+        };
+        let mut mgr = MetalVmManager::new(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::clone(&vmm) as Arc<dyn VmmBackend>,
+        )
+        .unwrap();
+        if let Some(c) = clearer {
+            mgr = mgr.with_capture_clearer(c);
+        }
+        (mgr, vmm)
+    }
+
+    fn sample_create(vm_id: &str, org_id: &str, launch_mode: LaunchMode) -> CreateVmRequest {
+        CreateVmRequest {
+            vm_id: vm_id.into(),
+            environment_id: format!("env-{vm_id}"),
+            organization_id: org_id.into(),
+            claim_uid: format!("claim-{vm_id}"),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode,
+            daemon_token: "tok-daemon".into(),
+            egress_token: "tok-egress".into(),
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: Some(Ipv4Addr::new(100, 96, 0, 10)),
+            tenant_vni: Some(42),
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_clear_promote_and_restore_round_trip_enforces_tenant_and_clearing_gates() {
+        let dir = TempDir::new().unwrap();
+        let clearer: Arc<CaptureClearer> = Arc::new(|clear_dir, mode| {
+            assert_eq!(mode, CaptureVolumeMode::StandardVm);
+            // Simulate credential scrubbing mutating the copied disk.
+            fs::write(
+                clear_dir.join("disks").join("state.raw"),
+                b"cleared-state-disk",
+            )
+            .unwrap();
+            Ok(Some("cleared logins=2 trees=1 ms=4".into()))
+        });
+        let (mgr, vmm) = test_manager(&dir, Some(clearer));
+
+        mgr.create_vm(sample_create("sandbox-src", "org-a", LaunchMode::ColdBoot))
+            .await
+            .unwrap();
+
+        // Cross-tenant capture is denied fail-closed.
+        let cross_err = mgr
+            .create_capture(CreateCaptureRequest {
+                source_vm_id: "sandbox-src".into(),
+                capture_name: "cw-snap-1-raw".into(),
+                organization_id: "org-b".into(),
+                stage: CaptureStageKind::Raw,
+                volume_mode: CaptureVolumeMode::StandardVm,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(cross_err, WorkerError::EpochFencingViolation(_)));
+
+        // Raw capture succeeds and is idempotent on retry.
+        let raw = mgr
+            .create_capture(CreateCaptureRequest {
+                source_vm_id: "sandbox-src".into(),
+                capture_name: "cw-snap-1-raw".into(),
+                organization_id: "org-a".into(),
+                stage: CaptureStageKind::Raw,
+                volume_mode: CaptureVolumeMode::StandardVm,
+            })
+            .await
+            .unwrap();
+        assert!(!raw.already_exists);
+        let raw_retry = mgr
+            .create_capture(CreateCaptureRequest {
+                source_vm_id: "sandbox-src".into(),
+                capture_name: "cw-snap-1-raw".into(),
+                organization_id: "org-a".into(),
+                stage: CaptureStageKind::Raw,
+                volume_mode: CaptureVolumeMode::StandardVm,
+            })
+            .await
+            .unwrap();
+        assert!(raw_retry.already_exists);
+
+        // Promoting before clearing fails closed.
+        assert!(mgr.promote_capture("cw-snap-1").is_err());
+
+        // Start clearing and wait for Succeeded.
+        mgr.start_capture_clearing(
+            "cw-snap-1",
+            ClearCaptureRequest {
+                volume_mode: CaptureVolumeMode::StandardVm,
+            },
+        )
+        .unwrap();
+        let mut cleared = false;
+        for _ in 0..50 {
+            let rec = mgr.get_capture("cw-snap-1-clear").unwrap();
+            if matches!(rec.clearing_state, CaptureClearingState::Succeeded { .. }) {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(cleared, "clearing should finish with Succeeded");
+
+        mgr.stop_capture_clearing("cw-snap-1").await.unwrap();
+        let kept = mgr.promote_capture("cw-snap-1").unwrap();
+        assert_eq!(kept.stage, CaptureStageKind::Kept);
+
+        // Retain kept while deleting raw + clear.
+        mgr.delete_capture("cw-snap-1", true).await.unwrap();
+        assert!(mgr.get_capture("cw-snap-1-raw").is_err());
+        assert!(mgr.get_capture("cw-snap-1-clear").is_err());
+        assert!(mgr.get_capture("cw-snap-1").is_ok());
+
+        // Cross-tenant restore is denied fail-closed.
+        let restore_cross = mgr
+            .create_vm(sample_create(
+                "sandbox-evil",
+                "org-b",
+                LaunchMode::CaptureRestore {
+                    capture_name: "cw-snap-1".into(),
+                    restore_generation: None,
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            restore_cross,
+            WorkerError::EpochFencingViolation(_)
+        ));
+
+        // Same-tenant restore stages the cleared disk and boots cleanly.
+        mgr.create_vm(sample_create(
+            "sandbox-dst",
+            "org-a",
+            LaunchMode::CaptureRestore {
+                capture_name: "cw-snap-1".into(),
+                restore_generation: None,
+            },
+        ))
+        .await
+        .unwrap();
+        let dst_disk = fs::read(
+            vmm.vm_volume_root("sandbox-dst")
+                .unwrap()
+                .join("disks")
+                .join("state.raw"),
+        )
+        .unwrap();
+        assert_eq!(dst_disk, b"cleared-state-disk");
+        assert_eq!(
+            vmm.restored_generations.lock().unwrap().get("sandbox-dst"),
+            Some(&None)
+        );
+
+        // Full delete removes kept capture too.
+        mgr.delete_capture("cw-snap-1", false).await.unwrap();
+        assert!(mgr.get_capture("cw-snap-1").is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_clearing_refuses_promotion_fail_closed() {
+        let dir = TempDir::new().unwrap();
+        let failing_clearer: Arc<CaptureClearer> =
+            Arc::new(|_, _| Err("simulated clearing failure".into()));
+        let (mgr, _vmm) = test_manager(&dir, Some(failing_clearer));
+
+        mgr.create_vm(sample_create("sandbox-src", "org-a", LaunchMode::ColdBoot))
+            .await
+            .unwrap();
+        mgr.create_capture(CreateCaptureRequest {
+            source_vm_id: "sandbox-src".into(),
+            capture_name: "cw-snap-bad-raw".into(),
+            organization_id: "org-a".into(),
+            stage: CaptureStageKind::Raw,
+            volume_mode: CaptureVolumeMode::StandardVm,
+        })
+        .await
+        .unwrap();
+        mgr.start_capture_clearing(
+            "cw-snap-bad",
+            ClearCaptureRequest {
+                volume_mode: CaptureVolumeMode::StandardVm,
+            },
+        )
+        .unwrap();
+        let mut saw_failed = false;
+        for _ in 0..50 {
+            let rec = mgr.get_capture("cw-snap-bad-clear").unwrap();
+            if matches!(rec.clearing_state, CaptureClearingState::Failed { .. }) {
+                saw_failed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_failed);
+        assert!(mgr.promote_capture("cw-snap-bad").is_err());
+    }
+
+    #[tokio::test]
+    async fn direct_kept_live_checkpoint_stages_checkpoint_files_and_restore_generation() {
+        let dir = TempDir::new().unwrap();
+        let (mgr, vmm) = test_manager(&dir, None);
+
+        mgr.create_vm(sample_create("sandbox-live", "org-a", LaunchMode::ColdBoot))
+            .await
+            .unwrap();
+        let src_root = vmm.vm_volume_root("sandbox-live").unwrap();
+        fs::create_dir_all(src_root.join(snapshot_record_rel_dir())).unwrap();
+        fs::write(
+            src_root.join(snapshot_record_rel_dir()).join("generation"),
+            b"7\n",
+        )
+        .unwrap();
+        fs::create_dir_all(src_root.join(snapshot_checkpoint_rel_dir())).unwrap();
+        fs::write(
+            src_root
+                .join(snapshot_checkpoint_rel_dir())
+                .join("config.json"),
+            b"{}",
+        )
+        .unwrap();
+
+        let kept = mgr
+            .create_capture(CreateCaptureRequest {
+                source_vm_id: "sandbox-live".into(),
+                capture_name: "cw-ckpt-live1".into(),
+                organization_id: "org-a".into(),
+                stage: CaptureStageKind::Kept,
+                volume_mode: CaptureVolumeMode::StandardVmLiveCheckpoint,
+            })
+            .await
+            .unwrap();
+        assert_eq!(kept.stage, CaptureStageKind::Kept);
+
+        mgr.create_vm(sample_create(
+            "sandbox-live-r2",
+            "org-a",
+            LaunchMode::CaptureRestore {
+                capture_name: "cw-ckpt-live1".into(),
+                restore_generation: Some(7),
+            },
+        ))
+        .await
+        .unwrap();
+        let restored_root = vmm.vm_volume_root("sandbox-live-r2").unwrap();
+        assert_eq!(
+            fs::read(
+                restored_root
+                    .join(snapshot_record_rel_dir())
+                    .join("generation")
+            )
+            .unwrap(),
+            b"7\n"
+        );
+        assert_eq!(
+            vmm.restored_generations
+                .lock()
+                .unwrap()
+                .get("sandbox-live-r2"),
+            Some(&Some(7))
+        );
+    }
+}

@@ -60,6 +60,7 @@ mod migration;
 pub use migration::LiveMigrationReceipt;
 mod scheduler;
 mod sleep;
+mod snapshots;
 mod tls;
 pub use tls::{
     CW_METAL_TLS_CA_CERT_PATH_ENV, CW_METAL_TLS_CLIENT_CERT_PATH_ENV,
@@ -133,6 +134,9 @@ pub struct MetalDriver {
     /// Maps `vm_id` -> endpoint index so observe/stop/destroy hit the owning
     /// node in one round trip.
     placement_index: Mutex<HashMap<String, usize>>,
+    /// Maps `capture_name` -> endpoint index so snapshot/checkpoint/fork
+    /// capture and restore operations hit the owning node in one round trip.
+    capture_index: Mutex<HashMap<String, usize>>,
     /// Control-plane Ed25519 epoch authority for Guardrail #4 migration fencing.
     epoch_authority: EpochAuthority,
     /// Stable tenant-scoped virtual IP allocator (`100.96.0.0/12`).
@@ -146,6 +150,8 @@ pub struct MetalDriver {
     /// `publish_measured_runtime`, or `refresh_bootstrap` keyed by `vm_id`.
     prepared_confidential:
         Mutex<HashMap<String, codewire_metal_worker::confidential::ConfidentialLaunchSpec>>,
+    /// Staged capture restore specs recorded by `prepare_cold_claim` keyed by `vm_id`.
+    prepared_restores: Mutex<HashMap<String, snapshots::PreparedMetalRestore>>,
 }
 
 impl MetalDriver {
@@ -185,11 +191,13 @@ impl MetalDriver {
                 scheduler::DEFAULT_CAPACITY_CACHE_TTL,
             ),
             placement_index: Mutex::new(HashMap::new()),
+            capture_index: Mutex::new(HashMap::new()),
             epoch_authority,
             vip_allocator: VirtualIpAllocator::default(),
             overlay,
             sessions: Arc::new(SessionRegistry::new()),
             prepared_confidential: Mutex::new(HashMap::new()),
+            prepared_restores: Mutex::new(HashMap::new()),
         })
     }
 
@@ -599,10 +607,33 @@ impl RuntimeClaims for MetalDriver {
             .unwrap_or_else(PoisonError::into_inner);
         match staged {
             Some(spec) => {
-                guard.insert(vm_id, spec);
+                guard.insert(vm_id.clone(), spec);
             }
             None => {
                 guard.remove(&vm_id);
+            }
+        }
+        drop(guard);
+        let restore_spec = intent.identity.source_snapshot_id.as_deref().map(|id| {
+            let kind = intent
+                .identity
+                .source_capture_kind
+                .unwrap_or(CaptureKind::Snapshot);
+            snapshots::PreparedMetalRestore {
+                capture_name: crate::sandbox::snapshots::kept_capture_name(kind, id),
+                restore_generation: intent.identity.vm_restore_generation,
+            }
+        });
+        let mut restore_guard = self
+            .prepared_restores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match restore_spec {
+            Some(spec) => {
+                restore_guard.insert(vm_id, spec);
+            }
+            None => {
+                restore_guard.remove(&vm_id);
             }
         }
         Ok(())
@@ -672,8 +703,33 @@ impl RuntimeClaims for MetalDriver {
         {
             bail!("host-side OCI image_ref is forbidden for confidential metal-v2 sandboxes");
         }
+        let prepared_restore = self
+            .prepared_restores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&vm_id)
+            .cloned();
+        if confidential_spec.is_some() && prepared_restore.is_some() {
+            bail!("confidential metal-v2 sandboxes cannot restore from snapshots or checkpoints");
+        }
+        let mut pinned_restore_endpoint = None;
         let launch_mode = if confidential_spec.is_some() {
             LaunchMode::ColdBoot
+        } else if let Some(restore) = prepared_restore {
+            let (idx, _) = self
+                .find_capture(&restore.capture_name)
+                .await?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "kept metal capture {} not found on any worker",
+                        restore.capture_name
+                    )
+                })?;
+            pinned_restore_endpoint = Some(idx);
+            LaunchMode::CaptureRestore {
+                capture_name: restore.capture_name,
+                restore_generation: restore.restore_generation,
+            }
         } else {
             match &self.config.default_golden_snapshot_id {
                 Some(snapshot_id) => LaunchMode::GoldenSnapshotFork {
@@ -749,7 +805,11 @@ impl RuntimeClaims for MetalDriver {
             confidential: confidential_spec,
         };
 
-        let (idx, record) = match self.create_vm_with_failover(&req).await? {
+        let attempt = match pinned_restore_endpoint {
+            Some(idx) => self.create_vm_on_endpoint(idx, &req).await?,
+            None => self.create_vm_with_failover(&req).await?,
+        };
+        let (idx, record) = match attempt {
             scheduler::CreateVmAttemptOutcome::Created { idx, record } => (idx, *record),
             scheduler::CreateVmAttemptOutcome::Conflict => {
                 if let Some((_, existing)) = self.find_vm(&vm_id).await? {
@@ -776,6 +836,10 @@ impl RuntimeClaims for MetalDriver {
 
         self.register_initial_overlay_route(&record, idx).await?;
         self.record_vm_endpoint(&record.vm_id, idx);
+        self.prepared_restores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&record.vm_id);
         Ok(ClaimCreated {
             claim: ClaimRef {
                 placement: placement.clone(),
@@ -994,6 +1058,52 @@ impl RuntimeLifecycle for MetalDriver {
         Ok(())
     }
 
+    async fn wait_claim_ready(
+        &self,
+        _placement: &Placement,
+        environment_id: &str,
+        claim_name: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        let vm_id = if claim_name.trim().is_empty() {
+            Self::vm_id_for_env(environment_id)
+        } else {
+            claim_name.to_owned()
+        };
+        let _ = self.wait_vm_ready(&vm_id, timeout).await?;
+        Ok(())
+    }
+
+    async fn delete_incarnation(
+        &self,
+        placement: &Placement,
+        claim_name: &str,
+        known_member: &str,
+        _recorded_pvc_name: Option<&str>,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        let target = if !known_member.trim().is_empty() {
+            known_member
+        } else {
+            claim_name
+        };
+        if target.trim().is_empty() {
+            return Ok(());
+        }
+        self.tear_down(
+            placement,
+            &RuntimeTeardown {
+                environment_id: target,
+                known_member: target,
+                per_environment_template: None,
+                prove_confidential_storage_absent: false,
+                recorded_volume_uid: None,
+                timeout,
+            },
+        )
+        .await
+    }
+
     async fn placement_exists(&self, _placement: &Placement) -> anyhow::Result<bool> {
         Ok(!self.config.endpoints.is_empty())
     }
@@ -1023,6 +1133,10 @@ impl RuntimeLifecycle for MetalDriver {
         }
         self.forget_vm_endpoint(&vm_id);
         self.prepared_confidential
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&vm_id);
+        self.prepared_restores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&vm_id);
@@ -1351,6 +1465,16 @@ impl RuntimeObservations for MetalDriver {
             .await
     }
 
+    async fn set_claim_vm_restore_generation(
+        &self,
+        _placement: &Placement,
+        claim_name: &str,
+        generation: Option<u64>,
+    ) -> anyhow::Result<()> {
+        self.set_vm_restore_generation_http(claim_name, generation)
+            .await
+    }
+
     async fn delete_refused_member(
         &self,
         placement: &Placement,
@@ -1575,9 +1699,9 @@ impl RuntimeStorage for MetalDriver {
     async fn volume(
         &self,
         _placement: &Placement,
-        _volume: &VolumeRef,
+        volume: &VolumeRef,
     ) -> anyhow::Result<VolumeIdentity> {
-        bail!("Kubernetes PVC storage is not used on metal-v2")
+        self.metal_volume(volume).await
     }
 
     async fn check_volume_growth(
@@ -1624,92 +1748,107 @@ impl RuntimeSnapshots for MetalDriver {
     async fn snapshot_volume_for(
         &self,
         _placement: &Placement,
-        _kind: CaptureKind,
-        _capture_id: &str,
-        _source: &VolumeIdentity,
-        _source_mode: VolumeMode,
+        kind: CaptureKind,
+        capture_id: &str,
+        source: &VolumeIdentity,
+        source_mode: VolumeMode,
         _snapshot_class: &str,
     ) -> anyhow::Result<SnapshotCreateOutcome> {
-        bail!("CSI snapshots are not used on metal-v2 in Milestone 1")
+        self.metal_create_capture(
+            kind,
+            capture_id,
+            source,
+            codewire_metal_worker::types::CaptureStageKind::Raw,
+            source_mode,
+        )
+        .await
     }
 
     async fn keep_cleared_volume_for(
         &self,
         _placement: &Placement,
-        _kind: CaptureKind,
-        _capture_id: &str,
+        kind: CaptureKind,
+        capture_id: &str,
         _snapshot_class: &str,
     ) -> anyhow::Result<()> {
-        bail!("CSI snapshots are not used on metal-v2 in Milestone 1")
+        self.metal_keep_cleared_volume(kind, capture_id).await
     }
 
     async fn keep_direct_volume_for(
         &self,
         _placement: &Placement,
-        _kind: CaptureKind,
-        _capture_id: &str,
-        _source: &VolumeIdentity,
+        kind: CaptureKind,
+        capture_id: &str,
+        source: &VolumeIdentity,
         _snapshot_class: &str,
     ) -> anyhow::Result<SnapshotCreateOutcome> {
-        bail!("CSI snapshots are not used on metal-v2 in Milestone 1")
+        self.metal_create_capture(
+            kind,
+            capture_id,
+            source,
+            codewire_metal_worker::types::CaptureStageKind::Kept,
+            VolumeMode::StandardVmLiveCheckpoint,
+        )
+        .await
     }
 
     async fn wait_snapshot_for(
         &self,
         _placement: &Placement,
-        _kind: CaptureKind,
-        _capture_id: &str,
-        _stage: CaptureStage,
-        _timeout: Duration,
+        kind: CaptureKind,
+        capture_id: &str,
+        stage: CaptureStage,
+        timeout: Duration,
     ) -> anyhow::Result<String> {
-        bail!("CSI snapshots are not used on metal-v2 in Milestone 1")
+        self.metal_wait_snapshot(kind, capture_id, stage, timeout)
+            .await
     }
 
     async fn raw_snapshot_mode_for(
         &self,
         _placement: &Placement,
-        _kind: CaptureKind,
-        _capture_id: &str,
+        kind: CaptureKind,
+        capture_id: &str,
     ) -> anyhow::Result<VolumeMode> {
-        bail!("CSI snapshots are not used on metal-v2 in Milestone 1")
+        self.metal_raw_snapshot_mode(kind, capture_id).await
     }
 
     async fn start_clearing(
         &self,
         _placement: &Placement,
-        _opts: &ClearingOpts<'_>,
+        opts: &ClearingOpts<'_>,
     ) -> anyhow::Result<()> {
-        bail!("CSI snapshots are not used on metal-v2 in Milestone 1")
+        self.metal_start_clearing(opts).await
     }
 
     async fn clearing_progress_for(
         &self,
         _placement: &Placement,
-        _kind: CaptureKind,
-        _capture_id: &str,
+        kind: CaptureKind,
+        capture_id: &str,
     ) -> anyhow::Result<ClearingProgress> {
-        bail!("CSI snapshots are not used on metal-v2 in Milestone 1")
+        self.metal_clearing_progress(kind, capture_id).await
     }
 
     async fn stop_clearing_for(
         &self,
         _placement: &Placement,
-        _kind: CaptureKind,
-        _capture_id: &str,
+        kind: CaptureKind,
+        capture_id: &str,
         _timeout: Duration,
     ) -> anyhow::Result<()> {
-        bail!("CSI snapshots are not used on metal-v2 in Milestone 1")
+        self.metal_stop_clearing(kind, capture_id).await
     }
 
     async fn delete_capture_for(
         &self,
         _placement: &Placement,
-        _kind: CaptureKind,
-        _capture_id: &str,
-        _kept: KeptSnapshot,
+        kind: CaptureKind,
+        capture_id: &str,
+        kept: KeptSnapshot,
         _timeout: Duration,
     ) -> anyhow::Result<()> {
-        bail!("CSI snapshots are not used on metal-v2 in Milestone 1")
+        self.metal_delete_capture(kind, capture_id, kept).await
     }
 }
 

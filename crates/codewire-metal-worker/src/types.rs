@@ -131,6 +131,13 @@ pub enum LaunchMode {
         #[serde(default)]
         r2_source: Option<R2WakeSource>,
     },
+    /// Restore a new VM from a kept capture (`cw-snap-*`, `cw-ckpt-*`,
+    /// `cw-fork-*`) staged into the VM's persistent volume root (#8549).
+    CaptureRestore {
+        capture_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore_generation: Option<u64>,
+    },
 }
 
 /// Request sent by `MetalDriver` to create or CoW-fork a VM on a metal worker.
@@ -405,6 +412,73 @@ pub struct SnapshotVmResponse {
     pub sparse: bool,
     #[serde(default)]
     pub uffd_present_chunks: Option<usize>,
+}
+
+/// Lifecycle stage of a worker-hosted capture directory (`cw-snap-*`,
+/// `cw-ckpt-*`, `cw-fork-*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureStageKind {
+    Raw,
+    Clearing,
+    Kept,
+}
+
+/// Clearing mode recorded on a raw capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureVolumeMode {
+    StandardVm,
+    StandardVmLiveCheckpoint,
+}
+
+/// Asynchronous clearing status of a `*-clear` capture workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CaptureClearingState {
+    NotStarted,
+    Pending,
+    Succeeded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<String>,
+    },
+    Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+/// Request sent by `MetalDriver` to create a raw or direct-kept capture from
+/// a metal-v2 VM's persistent volume (`POST /v1/captures`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateCaptureRequest {
+    pub source_vm_id: String,
+    pub capture_name: String,
+    pub organization_id: String,
+    pub stage: CaptureStageKind,
+    pub volume_mode: CaptureVolumeMode,
+}
+
+/// Request sent by `MetalDriver` to clear a raw capture into `*-clear`
+/// (`POST /v1/captures/{kept_name}/clear`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearCaptureRequest {
+    pub volume_mode: CaptureVolumeMode,
+}
+
+/// Persisted metadata and HTTP response for a worker-hosted capture.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureRecord {
+    pub capture_name: String,
+    pub source_vm_id: String,
+    pub organization_id: String,
+    pub node_name: String,
+    pub stage: CaptureStageKind,
+    pub volume_mode: CaptureVolumeMode,
+    pub size_bytes: u64,
+    pub clearing_state: CaptureClearingState,
+    #[serde(default)]
+    pub already_exists: bool,
 }
 
 /// Validate a VM identifier so it is safe in cgroup, netns, and state paths.

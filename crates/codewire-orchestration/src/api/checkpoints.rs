@@ -25,7 +25,9 @@ use super::environments::{
     require_environment_access, require_org_member, take_org_user_rate_limit, take_user_rate_limit,
 };
 use super::snapshots::{MAX_CAPTURING_PER_ORG, count_org_capturing_in, valid_snapshot_name};
-use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, StandardRuntime};
+use crate::sandbox::template::{
+    RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD, StandardRuntime,
+};
 use crate::worker::restore::PreviousBackendSnapshot;
 use codewire_orchestration_core::snapshot_records::{
     LiveCheckpointMetadata, LiveRestoreTarget, plan_checkpoint_live_restore,
@@ -237,11 +239,14 @@ pub(crate) fn check_checkpoint_source(env: &EnvSummary) -> AppResult<()> {
             "confidential environments do not support checkpoints",
         ));
     }
-    if env.runtime_profile != RUNTIME_PROFILE_STANDARD {
+    if !matches!(
+        env.runtime_profile.as_str(),
+        RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2
+    ) {
         return Err(coded(
             StatusCode::BAD_REQUEST,
             "checkpoints_unavailable",
-            "only standard environments support checkpoints",
+            "only standard and metal-v2 environments support checkpoints",
         ));
     }
     if env.state == "stopped" {
@@ -623,11 +628,14 @@ async fn load_and_check_restore_target_in(
             "confidential environments do not support checkpoints",
         ));
     }
-    if env.runtime_profile != RUNTIME_PROFILE_STANDARD {
+    if !matches!(
+        env.runtime_profile.as_str(),
+        RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2
+    ) {
         return Err(coded(
             StatusCode::BAD_REQUEST,
             "checkpoints_unavailable",
-            "only standard environments support checkpoints",
+            "only standard and metal-v2 environments support checkpoints",
         ));
     }
     if env.deletion_requested {
