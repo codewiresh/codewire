@@ -452,12 +452,23 @@ def verify_supply_chain(site_root: Path) -> None:
         fail("Zola dev container does not retain the verified release license")
 
     prohibited = re.compile(r"unpkg|jsdelivr|fonts\.googleapis|cdn\.jsdelivr|\bnpx\b|\bbunx\b|\bbun\s+x\b", re.IGNORECASE)
+    raster_magic = {
+        ".jpg": b"\xff\xd8\xff",
+        ".jpeg": b"\xff\xd8\xff",
+        ".png": b"\x89PNG\r\n\x1a\n",
+    }
     scanned_paths = [site_root / "config.toml", site_root / "routes.toml", dockerfile_path]
     for directory in ("content", "templates", "sass", "static"):
         scanned_paths.extend(path for path in (site_root / directory).rglob("*") if path.is_file())
     for path in scanned_paths:
-        # Preserve ASCII dependency markers in binary assets, including vendored PNGs.
-        text = path.read_bytes().decode("utf-8", errors="surrogateescape")
+        raw = path.read_bytes()
+        # Compressed raster bitstreams (such as generated OG card JPEGs) randomly
+        # contain short ASCII tokens like `NPx` and cannot load external assets or
+        # invoke dynamic runners. Skip only after the magic header confirms the format.
+        magic = raster_magic.get(path.suffix.lower())
+        if magic is not None and raw.startswith(magic):
+            continue
+        text = raw.decode("utf-8", errors="surrogateescape")
         if prohibited.search(text):
             fail(f"prohibited external dependency or dynamic runner in {path.relative_to(site_root)}")
 

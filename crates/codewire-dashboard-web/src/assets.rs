@@ -95,7 +95,7 @@ pub(crate) const BRAND_ICON_PATH: &str = "/assets/codewire/brand-icon-v1.svg";
 /// `node apps/docs/zola/generate_og.mjs --site`. Emit only one `og:image`
 /// tag per page; multiple tags cause Apple's LinkPresentation (iMessage) to
 /// render a split 2-up gallery collage.
-pub(crate) const SHARE_IMAGE_PATH: &str = "/assets/codewire/share-1200x630-v3.png";
+pub(crate) const SHARE_IMAGE_PATH: &str = "/assets/codewire/share-1200x630-v4.png";
 /// 180×180 PNG touch icon rendered from `logo/avatar.svg` with `rsvg-convert`
 /// for iOS/macOS LinkPresentation and Safari.
 pub(crate) const APPLE_TOUCH_ICON_PATH: &str = "/assets/codewire/apple-touch-icon-v1.png";
