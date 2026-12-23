@@ -785,40 +785,40 @@ test("Network policies list refreshes live on network_policy events without dist
   expect(requests).toBe(2);
 });
 
-// When the homepage floating nav collapses (<= 900 px) and is unscrolled, the
-// Get started pill is the leftmost visible item inside the pill bar: its left
-// inset must match its top and bottom inset without extra left padding or a
-// phantom flex gap after the collapsed brand mark.
-test("the collapsed homepage nav insets Get started equally on top, bottom, and left", { tag: "@mobile" }, async ({ page }) => {
+// The homepage borderless topbar keeps the brand lockup on the left and
+// vertically centers the Get started pill on both desktop and mobile viewports.
+test("the homepage topbar keeps the brand lockup on the left and centers Get started", { tag: "@mobile" }, async ({ page }) => {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system for fixture checks");
   await page.goto(`${origin}/reference/fixtures/home.html`);
   await page.evaluate(() => document.fonts.ready);
 
   const nav = page.locator("#floatNav");
+  const brand = nav.locator(".nav-brand");
   const cta = nav.locator(".nav-cta");
+  await expect(brand).toBeVisible();
   await expect(cta).toBeVisible();
 
   const width = page.viewportSize()!.width;
   const insets = await page.evaluate(() => {
     const header = document.querySelector("#floatNav")!.getBoundingClientRect();
+    const logo = document.querySelector("#floatNav .nav-brand")!.getBoundingClientRect();
     const button = document.querySelector("#floatNav .nav-cta")!.getBoundingClientRect();
     return {
       top: button.top - header.top,
       bottom: header.bottom - button.bottom,
       left: button.left - header.left,
+      brandRight: logo.right,
+      buttonLeft: button.left,
     };
   });
 
   expect(insets.top, "top inset").toBeGreaterThan(0);
   expect(Math.abs(insets.top - insets.bottom), "top matches bottom inset").toBeLessThanOrEqual(1);
+  expect(insets.buttonLeft, "Get started sits to the right of the brand lockup").toBeGreaterThan(insets.brandRight);
 
-  if (width <= 900) {
-    expect(Math.abs(insets.left - insets.top), `collapsed left (${insets.left}) matches top (${insets.top})`).toBeLessThanOrEqual(1);
-    expect(Math.abs(insets.left - insets.bottom), `collapsed left (${insets.left}) matches bottom (${insets.bottom})`).toBeLessThanOrEqual(1);
-  } else {
+  if (width > 900) {
     await expect(nav.locator(".nav-links")).toBeVisible();
-    expect(insets.left, "desktop nav links sit to the left of Get started").toBeGreaterThan(insets.top);
   }
 });
 
@@ -863,8 +863,8 @@ test("homepage top nav CTA stays a full pill", { tag: "@mobile" }, async ({ page
 
 // Homepage animations must initialize, animate when scrolled into view on both
 // desktop and mobile viewports, and recover cleanly from WebGL context loss
-// (rebuilding #wire resources on restore and falling back #betaC to its 2D
-// renderer instead of showing a black backdrop or lost-canvas placeholder).
+// (rebuilding #bgLissajous wafer resources on restore instead of showing a
+// lost-canvas placeholder).
 test("homepage animations load on scroll and recover from WebGL context loss", { tag: "@mobile" }, async ({ page }) => {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system for fixture checks");
@@ -886,9 +886,9 @@ test("homepage animations load on scroll and recover from WebGL context loss", {
   const viewportWidth = page.viewportSize()!.width;
   expect(viewportWidth).toBeGreaterThan(0);
 
-  const betaBox = await page.locator("#betaC").boundingBox();
-  expect(betaBox?.width ?? 0).toBeGreaterThan(100);
-  expect(betaBox?.height ?? 0).toBeGreaterThan(40);
+  const waferBox = await page.locator("#bgLissajous").boundingBox();
+  expect(waferBox?.width ?? 0).toBeGreaterThanOrEqual(viewportWidth - 1);
+  expect(waferBox?.height ?? 0).toBeGreaterThan(200);
 
   // Run scroll + frame-advance checks and WebGL context-loss recovery inside the
   // page so software WebGL frames do not stall repeated CDP round trips.
@@ -983,42 +983,28 @@ test("homepage animations load on scroll and recover from WebGL context loss", {
       canvases[sel] = { nonZero: first.nonZero, changed: second.hash !== first.hash };
     }
 
-    // 5. WebGL context loss/restore on #wire and CPU 2D fallback on #betaC
-    scrollTo("#betaC");
+    // 5. WebGL context loss/restore on #bgLissajous silicon wafer background
     const recovery = {
-      wireTested: false,
-      wireHiddenWhileLost: false,
-      wireVisibleAfterRestore: false,
-      wireGlError: 0,
-      betaFellBackTo2d: false,
-      betaNonZeroPixels: 0,
+      waferTested: false,
+      waferHiddenWhileLost: false,
+      waferVisibleAfterRestore: false,
+      waferGlError: 0,
     };
 
-    const wire = document.getElementById("wire") as HTMLCanvasElement | null;
-    const wireGl = wire?.getContext("webgl");
-    const wireLose = wireGl?.getExtension("WEBGL_lose_context");
-    if (wire && wireGl && wireLose && !wireGl.isContextLost()) {
-      recovery.wireTested = true;
-      wireLose.loseContext();
-      await waitUntil(() => wire.hidden === true, (v) => v, 1500);
-      recovery.wireHiddenWhileLost = wire.hidden === true;
-      wireLose.restoreContext();
-      await waitUntil(() => wire.hidden === false, (v) => v, 3000);
+    const wafer = document.getElementById("bgLissajous") as HTMLCanvasElement | null;
+    const waferGl = wafer?.getContext("webgl");
+    const waferLose = waferGl?.getExtension("WEBGL_lose_context");
+    if (wafer && waferGl && waferLose && !waferGl.isContextLost()) {
+      recovery.waferTested = true;
+      waferLose.loseContext();
+      await waitUntil(() => wafer.hidden === true, (v) => v, 1500);
+      recovery.waferHiddenWhileLost = wafer.hidden === true;
+      waferLose.restoreContext();
+      await waitUntil(() => wafer.hidden === false, (v) => v, 3000);
       await nextFrame();
-      recovery.wireVisibleAfterRestore = wire.hidden === false;
-      recovery.wireGlError = wireGl.getError();
+      recovery.waferVisibleAfterRestore = wafer.hidden === false;
+      recovery.waferGlError = waferGl.getError();
     }
-
-    const beta = document.getElementById("betaC") as HTMLCanvasElement | null;
-    const betaGl = beta?.getContext("webgl");
-    const betaLose = betaGl?.getExtension("WEBGL_lose_context");
-    if (beta && betaGl && betaLose && !betaGl.isContextLost()) {
-      betaLose.loseContext();
-      await waitUntil(() => Boolean((document.getElementById("betaC") as HTMLCanvasElement | null)?.getContext("2d")), (v) => v, 2000);
-    }
-    const betaAfter = document.getElementById("betaC") as HTMLCanvasElement | null;
-    recovery.betaFellBackTo2d = Boolean(betaAfter?.getContext("2d"));
-    recovery.betaNonZeroPixels = sampleCanvas("#betaC").nonZero;
 
     return {
       heroChanged: heroAfter !== heroBefore,
@@ -1044,13 +1030,11 @@ test("homepage animations load on scroll and recover from WebGL context loss", {
     expect(results.canvases[sel]?.nonZero ?? 0, `${sel} paints visible pixels`).toBeGreaterThan(0);
     expect(results.canvases[sel]?.changed, `${sel} animates across frames`).toBe(true);
   }
-  if (results.recovery.wireTested) {
-    expect(results.recovery.wireHiddenWhileLost, "#wire hides while WebGL context is lost").toBe(true);
-    expect(results.recovery.wireVisibleAfterRestore, "#wire restores after WebGL context is restored").toBe(true);
-    expect(results.recovery.wireGlError, "#wire draws with zero WebGL errors after restore").toBe(0);
+  if (results.recovery.waferTested) {
+    expect(results.recovery.waferHiddenWhileLost, "#bgLissajous hides while WebGL context is lost").toBe(true);
+    expect(results.recovery.waferVisibleAfterRestore, "#bgLissajous restores after WebGL context is restored").toBe(true);
+    expect(results.recovery.waferGlError, "#bgLissajous draws with zero WebGL errors after restore").toBe(0);
   }
-  expect(results.recovery.betaFellBackTo2d, "#betaC falls back to 2D canvas after WebGL loss").toBe(true);
-  expect(results.recovery.betaNonZeroPixels, "#betaC 2D fallback paints visible pixels").toBeGreaterThan(0);
   expect(pageErrors, "no page errors").toEqual([]);
   expect(webglErrors, "no WebGL INVALID_OPERATION warnings after restore").toEqual([]);
 });

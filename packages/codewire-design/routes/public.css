@@ -187,7 +187,8 @@ a { color: inherit; }
 .skip { position: fixed; left: var(--gap); top: var(--base); z-index: 30; padding: var(--base) var(--space-m); background: var(--ink); color: var(--paper); font: 500 var(--fs-label)/var(--lh-none) var(--f-mono); letter-spacing: var(--track-label); text-transform: uppercase; text-decoration: none; transform: translateY(-200%); }
 .skip:focus-visible { transform: none; outline: 2px solid var(--signal); outline-offset: var(--focus-offset); }
 
-#wire { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 0; display: block; }
+#wire,
+#bgLissajous { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 0; display: block; pointer-events: none; }
 /* whole-pixel grid: script sets --col and the two margins so every column edge lands on a pixel */
 .cols { position: fixed; inset: 0; z-index: 1; pointer-events: none; padding-left: var(--ml); padding-right: var(--mr); }
 .cols div { height: 100%; display: grid; grid-template-columns: repeat(var(--cols), var(--col)); column-gap: var(--gap); }
@@ -473,6 +474,124 @@ td.r, th.r { text-align: right; padding-right: 0; }
 .brand:focus-visible { outline: 2px solid var(--signal); outline-offset: var(--focus-offset-logo); }
 .nav a[aria-current="page"], .menu a[aria-current="page"] { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: var(--underline-offset); }
 
+/* Editorial & legal routes: align palette, width, and topbar lockup with Home / Pricing / Clusters */
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) {
+  --paper: var(--ca-void);
+  --ink: var(--ca-void-ink);
+  --grey: var(--ca-void-grey);
+  --rule: var(--ca-void-rule);
+  --signal: var(--ca-void-signal);
+  --bar-fill: var(--ca-void-nav);
+  --btn-hover: var(--ca-void-grey);
+  --btn-hover-fg: var(--ca-void);
+  --bento-logo: var(--ca-void-ink);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .cols {
+  display: none;
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .page {
+  max-width: var(--ca-max-w);
+  margin-inline: auto;
+  padding-left: var(--ca-pad-x);
+  padding-right: var(--ca-pad-x);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar {
+  margin-inline: 0;
+  padding-left: 0;
+  padding-right: 0;
+  border-bottom: 0;
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .barin {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-l);
+  height: var(--ca-topbar-h);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .brand {
+  grid-column: auto;
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ca-topbar-brand-gap);
+  width: auto;
+  color: var(--ca-void-ink);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .brand .brand-mark {
+  width: var(--ca-topbar-mark-h);
+  height: var(--ca-topbar-mark-h);
+  flex: none;
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .brand .brand-wordmark {
+  width: auto;
+  height: var(--ca-topbar-logo-h);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .nav {
+  grid-column: auto;
+  justify-self: center;
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .nav ul {
+  gap: var(--ca-topbar-links-gap);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .nav a,
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .acct .login {
+  font-size: var(--bento-fs-14);
+  color: var(--ca-void-grey);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .nav a:hover,
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .acct .login:hover {
+  color: var(--ca-void-ink);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .acct {
+  grid-column: auto;
+  justify-self: end;
+  gap: var(--ca-topbar-actions-gap);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .acct #themeBtn {
+  margin-left: 0;
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .acct .demo-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--ca-topbar-btn-h);
+  padding: 0 var(--ca-topbar-btn-px);
+  border-radius: var(--radius-pill);
+  color: var(--ca-void-ink);
+  box-shadow: inset 0 0 0 var(--space-hair) var(--ca-void-rule-hi);
+  font-size: var(--bento-fs-135);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .acct .demo-pill:hover {
+  background: var(--ca-void-hover);
+  box-shadow: inset 0 0 0 var(--space-hair) var(--ca-void-ink);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .acct .signup {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--ca-topbar-btn-h);
+  padding: 0 var(--ca-topbar-btn-px);
+  font-size: var(--bento-fs-135);
+}
+@media (max-width: 900px) {
+  :is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .barin {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  :is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .acct .demo-pill {
+    display: none;
+  }
+  :is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .brand {
+    gap: var(--ca-topbar-brand-gap-sm);
+  }
+  :is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .brand .brand-mark {
+    width: var(--ca-topbar-mark-h-sm);
+    height: var(--ca-topbar-mark-h-sm);
+  }
+  :is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .bar .brand .brand-wordmark {
+    height: var(--ca-topbar-logo-h-sm);
+  }
+}
+
 .hero:has(.ptitle) { padding-bottom: var(--body-t); }   /* the boxes follow the header closely */
 .ptitle { align-items: end; row-gap: calc(var(--base) * 3); }
 .ptitle h1 { grid-column: 1 / 13; margin: 0; font: 500 var(--fs-d3)/var(--lh-d3) var(--f-sans); line-height: var(--lh-d3-snap); letter-spacing: var(--track-d3); }
@@ -570,6 +689,67 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
 .update-head { grid-column: 1 / 4; }
 .update-head p { margin: var(--base) 0 0; }
 .clause-body img { max-width: 100%; height: auto; }
+
+/* Editorial & legal typography: match Home / Pricing / Clusters scale instead of oversized newspaper type */
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .doc .hero {
+  padding-block: var(--space-xl) var(--space-xl);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .doc .hero .meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-s) var(--space-xl);
+  margin-bottom: var(--space-m);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .doc .ptitle {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: var(--space-m);
+  max-width: var(--ca-cmp-lead-ch);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .doc .ptitle h1 {
+  grid-column: 1 / -1;
+  font: 500 var(--ca-cl-hero-title)/var(--ca-hero-lh) var(--f-sans);
+  letter-spacing: var(--bento-tr-neg-4);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .doc .ptitle .lede {
+  grid-column: 1 / -1;
+  transform: none;
+  font: 400 var(--bento-fs-18)/var(--lh-body) var(--f-sans);
+  letter-spacing: var(--bento-tr-neg-1);
+  color: var(--ca-void-ink);
+  text-wrap: pretty;
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .doc .ptitle .lede span {
+  display: inline;
+  color: var(--ca-void-grey);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .doc-intro p {
+  grid-column: 1 / -1;
+  max-width: var(--ca-cmp-lead-ch);
+  margin: 0 0 var(--space-xl);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--ca-void-grey);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .clause {
+  padding-block: var(--space-xl);
+  box-shadow: inset 0 var(--space-hair) 0 var(--ca-void-rule);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .clause h2 {
+  font: 500 var(--fs-lead)/var(--lh-body) var(--f-sans);
+  letter-spacing: var(--bento-tr-neg-1);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .clause-body {
+  color: var(--ca-void-grey);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .clause-body strong,
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .clause-body a {
+  color: var(--ca-void-ink);
+}
+:is(body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .doc-foot {
+  padding-block: var(--space-xl);
+  box-shadow: inset 0 var(--space-hair) 0 var(--ca-void-rule);
+}
 
 @media (max-width: 900px) {
   .doc-intro p, .clause h2, .clause-body, .update-head { grid-column: 1 / -1; }
@@ -1280,6 +1460,8 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --ca-void: #09090B;
   --ca-void-elev: #111114;
   --ca-void-card: #141418;
+  --ca-hero-term-glass: rgba(17, 17, 20, .82);
+  --ca-hero-term-bar-glass: rgba(20, 20, 24, .88);
   --ca-void-ink: #F5F5F4;
   --ca-void-grey: #B2B2BA;
   --ca-void-rule: rgba(255, 255, 255, .14);
@@ -1331,6 +1513,8 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --ca-l-void: #FAFAFA;
   --ca-l-void-elev: #FFFFFF;
   --ca-l-void-card: #F4F4F5;
+  --ca-l-hero-term-glass: rgba(255, 255, 255, .74);
+  --ca-l-hero-term-bar-glass: rgba(244, 244, 245, .82);
   --ca-l-void-ink: #09090B;
   --ca-l-void-grey: #3F3F46;
   --ca-l-void-rule: rgba(9, 9, 11, .14);
@@ -1370,7 +1554,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --ca-l-flash-band-no: rgba(255, 123, 114, .12);
   --ca-l-flash-dash: rgba(255, 255, 255, .24);
   --ca-l-cinema-void-shadow: 0 0 0 1px rgba(9, 9, 11, .12), 0 28px 72px -28px rgba(9, 9, 11, .22);
-  --ca-l-hero-aura: radial-gradient(66% 74% at 22% 42%, rgba(250, 250, 250, .82) 0%, rgba(250, 250, 250, .38) 56%, rgba(250, 250, 250, 0) 100%);
+  --ca-l-hero-aura: linear-gradient(to bottom, rgba(250, 250, 250, .88) 0px, rgba(250, 250, 250, .52) 76px, rgba(250, 250, 250, 0) 176px), radial-gradient(64% 52% at 22% 40%, rgba(250, 250, 250, .82) 0%, rgba(250, 250, 250, .34) 54%, rgba(250, 250, 250, 0) 92%);
   --ca-l-hero-install-bg: rgba(255, 255, 255, .86);
   --ca-l-cmp-hl-bg: rgba(77, 155, 255, .13);
   --ca-l-cmp-hl-border: rgba(77, 155, 255, .34);
@@ -1396,7 +1580,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --ca-l-pr-table-hl-flash: rgba(77, 155, 255, .12);
   --ca-l-pr-mult-track: rgba(255, 255, 255, .16);
   --ca-l-pr-badge-bg: rgba(0, 72, 189, .10);
-  --ca-l-pr-hero-aura: linear-gradient(to bottom, rgba(250, 250, 250, .86) 0%, rgba(250, 250, 250, .74) 76%, rgba(250, 250, 250, 0) 100%);
+  --ca-l-pr-hero-aura: linear-gradient(to bottom, rgba(250, 250, 250, .94) 0%, rgba(250, 250, 250, .86) 78%, rgba(250, 250, 250, .58) 92%, rgba(250, 250, 250, 0) 100%);
 
   --ca-bleed-px: clamp(16px, 2.4vw, 36px);
   --ca-stage-py: clamp(96px, 11vw, 168px);
@@ -1419,7 +1603,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --ca-stage-ch-sub: 46ch;
 
   /* Bentoless Open Hero & Comparison Matrix tokens */
-  --ca-hero-aura: radial-gradient(66% 74% at 22% 42%, rgba(9, 9, 11, .78) 0%, rgba(9, 9, 11, .34) 56%, rgba(9, 9, 11, 0) 100%);
+  --ca-hero-aura: linear-gradient(to bottom, rgba(9, 9, 11, .86) 0px, rgba(9, 9, 11, .48) 76px, rgba(9, 9, 11, 0) 176px), radial-gradient(72% 54% at 24% 44%, rgba(9, 9, 11, .82) 0%, rgba(9, 9, 11, .38) 58%, rgba(9, 9, 11, 0) 92%);
   --ca-hero-pt: clamp(88px, 10vh, 120px);
   --ca-hero-pb: clamp(40px, 5vh, 64px);
   --ca-hero-logo-h: clamp(28px, 2.7vw, 36px);
@@ -1427,8 +1611,20 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --ca-hero-lh: 1.06;
   --ca-hero-qs-max: 32rem;
   --ca-hero-gap: clamp(32px, 4.4vw, 68px);
-  --ca-hero-strip-mt: clamp(36px, 4.5vh, 56px);
+  --ca-hero-strip-mt: clamp(64px, 8.5vh, 104px);
   --ca-hero-install-bg: rgba(17, 17, 20, .82);
+  --ca-topbar-h: 72px;
+  --ca-topbar-px: max(var(--ca-pad-x), calc((100% - var(--ca-max-w)) / 2 + var(--ca-pad-x)));
+  --ca-topbar-mark-h: 28px;
+  --ca-topbar-mark-h-sm: 20px;
+  --ca-topbar-logo-h: 22px;
+  --ca-topbar-logo-h-sm: 16px;
+  --ca-topbar-brand-gap: 9px;
+  --ca-topbar-brand-gap-sm: 6px;
+  --ca-topbar-links-gap: clamp(22px, 2.4vw, 34px);
+  --ca-topbar-btn-h: 36px;
+  --ca-topbar-btn-px: 16px;
+  --ca-topbar-actions-gap: 12px;
   --ca-cmp-hl-bg: rgba(0, 72, 189, .085);
   --ca-cmp-hl-border: rgba(0, 72, 189, .24);
   --ca-cmp-code-bg: rgba(0, 72, 189, .10);
@@ -1492,7 +1688,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --ca-pr-table-hl-flash: rgba(0, 72, 189, .07);
   --ca-pr-mult-track: rgba(9, 9, 11, .16);
   --ca-pr-badge-bg: rgba(77, 155, 255, .16);
-  --ca-pr-hero-aura: linear-gradient(to bottom, rgba(9, 9, 11, .74) 0%, rgba(9, 9, 11, .56) 76%, rgba(9, 9, 11, 0) 100%);
+  --ca-pr-hero-aura: linear-gradient(to bottom, rgba(9, 9, 11, .90) 0%, rgba(9, 9, 11, .84) 78%, rgba(9, 9, 11, .56) 92%, rgba(9, 9, 11, 0) 100%);
   --ca-pr-slider-h: 22px;
   --ca-pr-table-py: 16px;
   --ca-pr-table-px: 16px;
@@ -1532,6 +1728,8 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
     --ca-void: var(--ca-l-void);
     --ca-void-elev: var(--ca-l-void-elev);
     --ca-void-card: var(--ca-l-void-card);
+    --ca-hero-term-glass: var(--ca-l-hero-term-glass);
+    --ca-hero-term-bar-glass: var(--ca-l-hero-term-bar-glass);
     --ca-void-ink: var(--ca-l-void-ink);
     --ca-void-grey: var(--ca-l-void-grey);
     --ca-void-rule: var(--ca-l-void-rule);
@@ -1604,6 +1802,8 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --ca-void: var(--ca-l-void);
   --ca-void-elev: var(--ca-l-void-elev);
   --ca-void-card: var(--ca-l-void-card);
+  --ca-hero-term-glass: var(--ca-l-hero-term-glass);
+  --ca-hero-term-bar-glass: var(--ca-l-hero-term-bar-glass);
   --ca-void-ink: var(--ca-l-void-ink);
   --ca-void-grey: var(--ca-l-void-grey);
   --ca-void-rule: var(--ca-l-void-rule);
@@ -3302,7 +3502,7 @@ body[data-route="home"] .features-grid p { margin: 0; max-width: var(--bento-ch-
 :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .cta-cmd button:hover { background: var(--bento-pill-hover); }
 :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .cta-cmd button svg { width: var(--bento-14); height: var(--bento-14); }
 
-:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .footer-finale {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .footer-finale {
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
@@ -3313,8 +3513,8 @@ body[data-route="home"] .features-grid p { margin: 0; max-width: var(--bento-ch-
   box-shadow: none;
   border-radius: 0;
 }
-:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .footer-wordmark { display: block; width: 100%; line-height: 0; overflow: hidden; padding-top: var(--bento-6); }
-:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .footer-wordmark svg {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .footer-wordmark { display: block; width: 100%; line-height: 0; overflow: hidden; padding-top: var(--bento-6); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .footer-wordmark svg {
   display: block;
   width: 100%;
   height: auto;
@@ -3324,11 +3524,11 @@ body[data-route="home"] .features-grid p { margin: 0; max-width: var(--bento-ch-
   transition: transform 1.05s cubic-bezier(.16, 1, .3, 1), opacity .75s cubic-bezier(.22, 1, .36, 1);
   will-change: transform, opacity;
 }
-html.js :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .footer-wordmark:not(.in) svg { opacity: 0; transform: translateY(62%) scaleY(.45); }
-:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .footer-wordmark.in svg { opacity: .14; transform: translateY(0) scaleY(1); }
-:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .footer-wordmark.in:hover svg { opacity: .24; transition: opacity .25s ease; }
+html.js :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .footer-wordmark:not(.in) svg { opacity: 0; transform: translateY(62%) scaleY(.45); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .footer-wordmark.in svg { opacity: .14; transform: translateY(0) scaleY(1); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .footer-wordmark.in:hover svg { opacity: .24; transition: opacity .25s ease; }
 
-:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .site-footer {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .site-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3342,10 +3542,10 @@ html.js :is(body[data-route="home"], body[data-route="pricing"], body[data-route
   text-transform: uppercase;
   color: var(--grey);
 }
-:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .footer-navs { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-m) var(--space-xl); }
-:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .site-footer ul { display: flex; flex-wrap: wrap; gap: var(--space-xl); list-style: none; margin: 0; padding: 0; }
-:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .site-footer a { text-decoration: underline; text-underline-offset: var(--underline-offset); }
-:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .site-footer a:hover { color: var(--ink); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .footer-navs { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-m) var(--space-xl); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .site-footer ul { display: flex; flex-wrap: wrap; gap: var(--space-xl); list-style: none; margin: 0; padding: 0; }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .site-footer a { text-decoration: underline; text-underline-offset: var(--underline-offset); }
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .site-footer a:hover { color: var(--ink); }
 
 :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .toast {
   z-index: 60;
@@ -3868,7 +4068,131 @@ body[data-route="pricing"] .pricing-faq-grid dd a:hover { color: var(--signal); 
   box-shadow: none;
   transition: background-color .16s var(--ease-out), color .16s var(--ease-out), transform .16s var(--ease-out);
 }
-:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .menu {
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar {
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--ca-topbar-h);
+  padding: 0 var(--ca-topbar-px);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-l);
+  transition: background-color .22s var(--ease-out);
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar.scrolled {
+  background: var(--ca-void-nav);
+  backdrop-filter: blur(var(--bento-blur-nav)) saturate(1.2);
+  -webkit-backdrop-filter: blur(var(--bento-blur-nav)) saturate(1.2);
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ca-topbar-brand-gap);
+  max-width: none;
+  opacity: 1;
+  overflow: visible;
+  margin-right: 0;
+  height: auto;
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand .nav-brand-mark {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ca-topbar-mark-h);
+  height: var(--ca-topbar-mark-h);
+  flex: none;
+  transform: none;
+  color: var(--ca-void-ink);
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand .nav-brand-mark-svg,
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand .nav-brand-mark-gl {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  transform: none;
+  transition: opacity .14s var(--ease-out);
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand .nav-brand-mark-svg {
+  opacity: 1;
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand .nav-brand-mark-gl {
+  opacity: 0;
+  pointer-events: none;
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand.is-animating .nav-brand-mark-svg {
+  opacity: 0;
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand.is-animating .nav-brand-mark-gl {
+  opacity: 1;
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand .nav-brand-wordmark {
+  width: auto;
+  height: var(--ca-topbar-logo-h);
+  transform: none;
+  color: var(--ca-void-ink);
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-links {
+  justify-self: center;
+  margin-right: 0;
+  gap: var(--ca-topbar-links-gap);
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-links a {
+  font-size: var(--bento-fs-14);
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-actions {
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ca-topbar-actions-gap);
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-login {
+  display: inline-flex;
+  align-items: center;
+  height: var(--ca-topbar-btn-h);
+  font: 500 var(--bento-fs-14)/var(--lh-none) var(--f-sans);
+  letter-spacing: var(--bento-tr-neg-1);
+  color: var(--ca-void-grey);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color .15s ease;
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-demo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--ca-topbar-btn-h);
+  padding: 0 var(--ca-topbar-btn-px);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--ca-void-ink);
+  box-shadow: inset 0 0 0 var(--space-hair) var(--ca-void-rule-hi);
+  font: 500 var(--bento-fs-135)/var(--lh-none) var(--f-sans);
+  letter-spacing: var(--bento-tr-neg-1);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color .16s var(--ease-out), box-shadow .16s var(--ease-out);
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-cta {
+  height: var(--ca-topbar-btn-h);
+  padding: 0 var(--ca-topbar-btn-px);
+  font-size: var(--bento-fs-135);
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .cw-site-icon.icon-btn,
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .cw-site-locale-menu {
+  margin-left: 0;
+}
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .menu {
   background: var(--ca-void-elev);
   box-shadow: inset 0 0 0 var(--space-hair) var(--ca-void-rule);
 }
@@ -3945,11 +4269,16 @@ body[data-route="pricing"] .pricing-faq-grid dd a:hover { color: var(--signal); 
     color: var(--ca-void-ink);
     background: var(--ca-void-hover);
   }
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav .nav-links a:hover { background: transparent; }
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav .nav-cta:hover,
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .pill--primary:hover,
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .hero-install-bar .mini-copy:hover,
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .ca-ticket-card .pill--primary:hover {
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-links a:hover { background: transparent; }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-login:hover { color: var(--ca-void-ink); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-demo:hover {
+    background-color: var(--ca-void-hover);
+    box-shadow: inset 0 0 0 var(--space-hair) var(--ca-void-ink);
+  }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-cta:hover,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .pill--primary:hover,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .hero-install-bar .mini-copy:hover,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .ca-ticket-card .pill--primary:hover {
     background-color: var(--ca-void-grey);
     color: var(--ca-void);
     transform: none;
@@ -3994,9 +4323,12 @@ body[data-route="home"] .ca-open-hero-grid {
 }
 body[data-route="home"] .ca-open-hero-copy {
   display: grid;
-  gap: var(--bento-18);
+  gap: var(--space-xl);
   align-content: start;
   min-width: 0;
+}
+body[data-route="home"] .ca-open-hero-copy .pill-row {
+  margin-top: var(--space-xs);
 }
 body[data-route="home"] .ca-open-hero-copy .hero-wordmark {
   margin: 0;
@@ -4024,8 +4356,8 @@ body[data-route="home"] .ca-open-hero-sub {
 }
 body[data-route="home"] .ca-open-qs {
   display: grid;
-  gap: var(--space-m);
-  padding-top: var(--space-s);
+  gap: var(--space-l);
+  padding-top: var(--space-m);
   max-width: var(--ca-hero-qs-max);
 }
 body[data-route="home"] .ca-open-hero .hero-install-bar {
@@ -4035,18 +4367,25 @@ body[data-route="home"] .ca-open-hero .hero-install-bar {
   box-shadow: inset 0 0 0 var(--space-hair) var(--ca-void-rule);
 }
 body[data-route="home"] .ca-open-qs-meta {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--space-m) var(--space-l);
 }
 body[data-route="home"] .ca-open-prompt-btn {
+  justify-self: end;
   height: var(--bento-34);
   padding: 0 var(--bento-14);
   font-size: var(--bento-fs-125);
 }
 body[data-route="home"] .ca-open-prompt-details {
-  text-align: left;
+  justify-self: end;
+  text-align: right;
+}
+body[data-route="home"] .ca-open-prompt-details[open] {
+  grid-column: 1 / -1;
+  width: 100%;
+  justify-self: stretch;
 }
 body[data-route="home"] .ca-open-hero .hero-prompt-details p {
   background: var(--ca-hero-install-bg);
@@ -4061,18 +4400,20 @@ body[data-route="home"] .ca-open-hero-stage {
 }
 body[data-route="home"] .ca-open-hero-term {
   width: 100%;
-  background: var(--ca-void-elev);
+  background: var(--ca-hero-term-glass);
+  backdrop-filter: blur(var(--bento-blur-win)) saturate(1.18);
+  -webkit-backdrop-filter: blur(var(--bento-blur-win)) saturate(1.18);
   box-shadow: var(--ca-cinema-void-shadow);
 }
 body[data-route="home"] .ca-open-hero-term .win-bar {
-  background: var(--ca-void-card);
+  background: var(--ca-hero-term-bar-glass);
   border-bottom-color: var(--ca-void-rule);
 }
 body[data-route="home"] .ca-open-hero-term .win-dots i {
   background: var(--ca-void-rule-hi);
 }
 body[data-route="home"] .ca-open-hero-term .win-pane {
-  background: var(--ca-void-elev);
+  background: transparent;
 }
 body[data-route="home"] .ca-open-stage-foot {
   display: flex;
@@ -4522,8 +4863,8 @@ body[data-route="home"] .ca-tailnet-cap code {
   padding-inline: var(--ca-bleed-px);
 }
 
-/* Fractured ASCII Seams (Transparent Dark Side over Live Steel Wire <-> Stark White Shock) */
-:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .ca-seam {
+/* Fractured ASCII Seams (Transparent Dark Side over Live Liquid Lake <-> Frosted Translucent White) */
+:is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .ca-seam {
   position: relative;
   z-index: 4;
   height: var(--ca-seam-h);
@@ -5842,7 +6183,7 @@ body[data-route="pricing"] .ca-pr-byok-copy {
 }
 :is(body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .ca-pr-hero-facts span {
   font: 400 var(--bento-fs-13)/var(--lh-none) var(--f-mono);
-  color: var(--ca-void-grey);
+  color: var(--ca-void-ink);
 }
 
 /* White Cutout 1: Local + 4 Cloud & Coding Plans + Custom */
@@ -6813,12 +7154,18 @@ body[data-route="clusters"] .ca-cl-est-head p {
   body[data-route="home"] .cw-proxy-pair,
   body[data-route="pricing"] .pricing-calc-row { display: grid; grid-template-columns: minmax(0, 1fr); }
   body[data-route="home"] .arch-stack { grid-template-rows: auto; }
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav { padding: var(--bento-nav-pad-sm); }
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.scrolled,
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav:has(.nav-brand:focus-visible),
-  :is(body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav { padding: var(--bento-nav-pad-sm-scrolled); }
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav .nav-links { display: none; }
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .cw-site-icon.icon-btn.menuBtn { display: grid; }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav { padding: var(--bento-nav-pad-sm); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav.scrolled,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav:has(.nav-brand:focus-visible),
+  :is(body[data-route="pricing"], body[data-route="clusters"]) .float-nav { padding: var(--bento-nav-pad-sm-scrolled); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-links { display: none; }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 0 var(--ca-pad-x);
+  }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-login,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-demo { display: none; }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .cw-site-icon.icon-btn.menuBtn { display: grid; }
   body[data-route="home"] .net-box { height: var(--bento-320); }
   body[data-route="home"] .cw-cross { height: var(--proxy-stage-narrow); }
   :is(body[data-route="privacy"], body[data-route="terms"]) .ca-legal-intro,
@@ -6828,13 +7175,20 @@ body[data-route="clusters"] .ca-cl-est-head p {
   :is(body[data-route="privacy"], body[data-route="terms"]) .ca-legal-doc .clause-body { grid-column: 1; }
 }
 @media (max-width: 560px) {
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav .nav-icon-link,
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav .cw-site-icon.icon-btn { margin-left: var(--bento-2); }
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav #rainBtn { display: none; }
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav .nav-brand svg { width: var(--bento-72); }
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.scrolled .nav-brand,
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav .nav-brand:focus-visible,
-  :is(body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav .nav-brand { margin-right: var(--bento-10); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-icon-link,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .cw-site-icon.icon-btn { margin-left: var(--bento-2); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav #rainBtn { display: none; }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-brand svg { width: var(--bento-72); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar { gap: var(--space-s); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand { gap: var(--ca-topbar-brand-gap-sm); margin-right: 0; }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand .nav-brand-mark { width: var(--ca-topbar-mark-h-sm); height: var(--ca-topbar-mark-h-sm); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand .nav-brand-mark-svg { width: 100%; height: 100%; }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-brand .nav-brand-wordmark { width: auto; height: var(--ca-topbar-logo-h-sm); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-actions { gap: var(--space-xs); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .float-nav.float-nav--topbar .nav-cta { height: var(--bento-32); padding: 0 var(--space-m); font-size: var(--bento-fs-125); }
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav.scrolled .nav-brand,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-brand:focus-visible,
+  :is(body[data-route="pricing"], body[data-route="clusters"]) .float-nav .nav-brand { margin-right: var(--bento-10); }
   body[data-route="pricing"] .ca-pr-grid,
   body[data-route="pricing"] .ca-pr-feats--cols,
   body[data-route="clusters"] .ca-cl-cap-grid,
@@ -6898,8 +7252,8 @@ body[data-route="clusters"] .ca-cl-est-head p {
   body[data-route="home"] .ca-eco-real-layer { transition: none; animation: none; }
   body[data-route="home"] .ca-eco-wall .ca-halftone-wrap:hover .ca-halftone-canvas,
   body[data-route="home"] .ca-eco-wall .ca-eco-card:focus-within .ca-halftone-canvas { opacity: 0; }
-  html.js :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .footer-wordmark:not(.in) svg,
-  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="privacy"], body[data-route="terms"]) .footer-wordmark svg { opacity: .14; transform: none; transition: none; }
+  html.js :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .footer-wordmark:not(.in) svg,
+  :is(body[data-route="home"], body[data-route="pricing"], body[data-route="clusters"], body[data-route="about"], body[data-route="contact"], body[data-route="privacy"], body[data-route="terms"], body[data-route="updates"]) .footer-wordmark svg { opacity: .14; transform: none; transition: none; }
 }
 
 /* Booking dialog: chromeless native <dialog> hosting Cal.com's embed iframe, sized to Cal's rendered height. */

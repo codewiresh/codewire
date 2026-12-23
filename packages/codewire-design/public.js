@@ -3097,7 +3097,6 @@ void main() {
       const seamHost = canvas.parentElement;
       const fromOpenHero = !toDark && Boolean(seamHost?.previousElementSibling?.classList.contains('ca-open-hero'));
 
-      // Clear to 100% transparent so the live 3D #wire + Matrix Rain glide seamlessly right behind the fractured code!
       ctx.clearRect(0, 0, W, H);
 
       const cellW = Math.round(10.5 * dpr);
@@ -3132,11 +3131,9 @@ void main() {
           const inFlash = toDark ? (dist < 0) : (dist >= 0);
 
           if (inFlash) {
-            // Translucent white (dark mode) / obsidian (light mode) sitting cleanly on top up to the jagged edge
             ctx.fillStyle = flashGlass;
             ctx.fillRect(x, y, cellW, cellH);
           } else {
-            // Match the adjacent dark/wire readability veil right up to the jagged ridge so there is ZERO horizontal seam line
             if (!fromOpenHero) {
               ctx.fillStyle = wireVeil;
               ctx.fillRect(x, y, cellW, cellH);
@@ -3177,7 +3174,6 @@ void main() {
               }
             }
           } else if (inFlash && near < 6.4) {
-            // Scattered lone glyphs drifting into the translucent side
             const hf = hash(c * 3 + Math.floor(shift * 0.3), r * 5);
             if (hf > 0.945 && ch !== ' ') {
               ctx.fillStyle = voidInk;
@@ -3221,5 +3217,651 @@ void main() {
     new MutationObserver(redrawAllTheme).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     document.addEventListener('codewire:themechange', redrawAllTheme);
     matchMedia('(prefers-color-scheme: light)').addEventListener('change', redrawAllTheme);
+  }
+
+  // Homepage brand mark: fixed 3:4 pi/4 Lissajous SVG at rest; swaps to live WebGL oscilloscope on hover/focus.
+  const brandMarkHost = document.querySelector('[data-brand-lissajous]');
+  if (brandMarkHost) {
+    const brandLink = brandMarkHost.closest('.nav-brand') || brandMarkHost;
+    const cv = brandMarkHost.querySelector('.nav-brand-mark-gl');
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+    let glState = null;
+    let rafId = 0;
+    let simTime = 0;
+    let beamHead = 0;
+    let lastTs = 0;
+
+    const parseRgb = (el) => {
+      const m = getComputedStyle(el).color.match(/\d+/g);
+      return m && m.length >= 3 ? [+m[0] / 255, +m[1] / 255, +m[2] / 255] : [0.98, 0.98, 0.98];
+    };
+
+    const initBrandGL = () => {
+      if (glState !== null) return glState;
+      if (!cv) return (glState = false);
+      const gl = cv.getContext('webgl', { alpha: true, antialias: true, premultipliedAlpha: true });
+      if (!gl) return (glState = false);
+      const vsSrc = `
+        attribute vec2 aPos;
+        attribute float aDepth;
+        attribute float aEdge;
+        attribute float aT;
+        varying float vDepth;
+        varying float vEdge;
+        varying float vT;
+        void main() {
+          gl_Position = vec4(aPos, -aDepth * 0.45, 1.0);
+          vDepth = aDepth;
+          vEdge = aEdge;
+          vT = aT;
+        }
+      `;
+      const fsSrc = `
+        precision mediump float;
+        uniform vec3 uColor;
+        uniform float uHead;
+        varying float vDepth;
+        varying float vEdge;
+        varying float vT;
+        void main() {
+          float aa = 1.0 - smoothstep(0.76, 1.0, abs(vEdge));
+          if (aa <= 0.002) discard;
+          float dist = fract(uHead - vT);
+          float tail = exp(-dist * 2.6);
+          float d = vDepth * 0.5 + 0.5;
+          float shade = mix(0.45, 1.12, tail) * mix(0.75, 1.0, d);
+          float alpha = aa * mix(0.38, 1.0, tail);
+          vec3 col = uColor * shade;
+          gl_FragColor = vec4(col * alpha, alpha);
+        }
+      `;
+      const compile = (type, src) => {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        return s;
+      };
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+      gl.linkProgram(prog);
+      gl.useProgram(prog);
+      const N = 360;
+      glState = {
+        gl,
+        prog,
+        buf: gl.createBuffer(),
+        N,
+        verts: new Float32Array((N + 1) * 2 * 5),
+        locPos: gl.getAttribLocation(prog, 'aPos'),
+        locDepth: gl.getAttribLocation(prog, 'aDepth'),
+        locEdge: gl.getAttribLocation(prog, 'aEdge'),
+        locT: gl.getAttribLocation(prog, 'aT'),
+        uColor: gl.getUniformLocation(prog, 'uColor'),
+        uHead: gl.getUniformLocation(prog, 'uHead'),
+      };
+      return glState;
+    };
+
+    const renderFrame = (st) => {
+      const { gl, prog, buf, N, verts } = st;
+      const a = 3, b = 4, cFreq = 2, modAmt = 0.24, halfW = 0.065;
+      const pX = Math.PI / 4 + simTime * 0.85;
+      const pY = simTime * 0.52;
+      const pM1 = simTime * 0.37;
+      const pM2 = simTime * 0.61;
+      const pZ = simTime * 0.73;
+      const m1 = modAmt * (0.5 - 0.5 * Math.cos(simTime * 0.43));
+      const m2 = modAmt * (0.5 - 0.5 * Math.cos(simTime * 0.29));
+      const pts = new Array(N);
+      let maxAbs = 0.001;
+      for (let i = 0; i < N; i++) {
+        const s = (i / N) * Math.PI * 2;
+        const x = Math.sin(a * s + pX) + m1 * Math.sin((a + 1) * s - pM1);
+        const y = Math.sin(b * s + pY) + m2 * Math.sin((b + 1) * s + pM2);
+        const z = Math.sin(cFreq * s + pZ);
+        maxAbs = Math.max(maxAbs, Math.abs(x), Math.abs(y));
+        pts[i] = [x, y, z];
+      }
+      const scale = 0.80 / maxAbs;
+      for (let i = 0; i < N; i++) { pts[i][0] *= scale; pts[i][1] *= scale; }
+      let o = 0;
+      for (let i = 0; i <= N; i++) {
+        const idx = i % N;
+        const pPrev = pts[(idx - 1 + N) % N];
+        const pCur = pts[idx];
+        const pNext = pts[(idx + 1) % N];
+        const tx = pNext[0] - pPrev[0];
+        const ty = pNext[1] - pPrev[1];
+        const len = Math.hypot(tx, ty) || 1;
+        const nx = -ty / len, ny = tx / len;
+        const w = halfW * (0.86 + 0.18 * pCur[2]);
+        const tVal = i / N;
+        verts[o++] = pCur[0] + nx * w; verts[o++] = pCur[1] + ny * w; verts[o++] = pCur[2]; verts[o++] = -1; verts[o++] = tVal;
+        verts[o++] = pCur[0] - nx * w; verts[o++] = pCur[1] - ny * w; verts[o++] = pCur[2]; verts[o++] = 1; verts[o++] = tVal;
+      }
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const rect = cv.getBoundingClientRect();
+      const cw = Math.max(2, Math.round(rect.width * dpr));
+      const ch = Math.max(2, Math.round(rect.height * dpr));
+      if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+      gl.viewport(0, 0, cw, ch);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.disable(gl.DEPTH_TEST);
+      gl.useProgram(prog);
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
+      const stride = 20;
+      gl.enableVertexAttribArray(st.locPos); gl.vertexAttribPointer(st.locPos, 2, gl.FLOAT, false, stride, 0);
+      gl.enableVertexAttribArray(st.locDepth); gl.vertexAttribPointer(st.locDepth, 1, gl.FLOAT, false, stride, 8);
+      gl.enableVertexAttribArray(st.locEdge); gl.vertexAttribPointer(st.locEdge, 1, gl.FLOAT, false, stride, 12);
+      gl.enableVertexAttribArray(st.locT); gl.vertexAttribPointer(st.locT, 1, gl.FLOAT, false, stride, 16);
+      gl.uniform3fv(st.uColor, parseRgb(brandMarkHost));
+      gl.uniform1f(st.uHead, beamHead);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, (N + 1) * 2);
+    };
+
+    const tickBrand = (ts) => {
+      if (!rafId) return;
+      const dt = Math.min(0.05, (ts - lastTs) / 1000);
+      lastTs = ts;
+      simTime += dt * 0.80;
+      beamHead = (beamHead + dt * 0.50 * 0.55) % 1;
+      renderFrame(glState);
+      rafId = requestAnimationFrame(tickBrand);
+    };
+
+    const startBrand = () => {
+      if (reducedMotion.matches || rafId) return;
+      const st = initBrandGL();
+      if (!st) return;
+      simTime = 0;
+      beamHead = 0;
+      lastTs = performance.now();
+      renderFrame(st);
+      brandLink.classList.add('is-animating');
+      rafId = requestAnimationFrame(tickBrand);
+    };
+
+    const stopBrand = () => {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      brandLink.classList.remove('is-animating');
+    };
+
+    brandLink.addEventListener('pointerenter', startBrand);
+    brandLink.addEventListener('pointerleave', stopBrand);
+    brandLink.addEventListener('focusin', startBrand);
+    brandLink.addEventListener('focusout', stopBrand);
+  }
+
+  // Homepage background: Photorealistic Macro Silicon Wafer (Warm Gold Grazing, WebGL).
+  const bgCv = document.getElementById('bgLissajous');
+  if (bgCv) {
+    const gl = bgCv.getContext('webgl', { alpha: false, antialias: false, powerPreference: 'high-performance' });
+    if (gl) {
+      gl.getExtension('OES_standard_derivatives');
+      const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+      const compile = (type, code) => {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, code);
+        gl.compileShader(s);
+        return s;
+      };
+
+      const vsSrc = `
+        attribute vec2 aPos;
+        varying vec2 vUv;
+        void main() {
+          vUv = aPos * 0.5 + 0.5;
+          gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+      `;
+
+      const fsSrc = `
+        #extension GL_OES_standard_derivatives : enable
+        precision highp float;
+        varying vec2 vUv;
+        uniform vec2 uRes;
+        uniform float uTime;
+        uniform float uLight;
+        uniform vec3 uCamPos;
+        uniform vec3 uCamFwd;
+        uniform vec3 uCamRight;
+        uniform vec3 uCamUp;
+        uniform vec2 uDieScale;
+        uniform vec4 uPulseDie; // xy = integer die (ix, iz), z = pulse strength, w = unused
+
+        vec3 spectral(float x) {
+          vec3 c = clamp(abs(mod(x * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+          c = c * c * (3.0 - 2.0 * c);
+          c.g *= 0.82;
+          return mix(vec3(dot(c, vec3(0.299, 0.587, 0.114))), c, 0.72);
+        }
+
+        float fresnelSi(float ndotv, float f0) {
+          return f0 + (1.0 - f0) * pow(1.0 - clamp(ndotv, 0.0, 1.0), 5.0);
+        }
+
+        float filteredSin(float phase, float blurBoost) {
+          float fw = max(fwidth(phase), 0.001) * (1.0 + blurBoost * 3.8);
+          return sin(phase) * exp(-0.18 * fw * fw);
+        }
+
+        float boxMask(vec2 p, vec2 c, vec2 b, float aa) {
+          vec2 d = abs(p - c) - b;
+          float sd = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+          return smoothstep(aa, -aa, sd);
+        }
+
+        struct DieSample {
+          float inDie;
+          float bevel;
+          float goldPad;
+          float copperRail;
+          float gratingAmt;
+          float gratingAxis;
+          float gratingPitch;
+          float height;
+          float blockTone;
+        };
+
+        DieSample sampleDie(vec2 u, float blur) {
+          DieSample s;
+          float aa = max(0.0018, (fwidth(u.x) + fwidth(u.y)) * (0.75 + blur * 2.2));
+          vec2 ad = abs(u);
+          float dieSD = max(ad.x - 0.462, ad.y - 0.462);
+          s.inDie = smoothstep(aa * 1.4, -aa * 1.4, dieSD);
+          s.bevel = smoothstep(0.011 + aa, 0.0, abs(dieSD + 0.003));
+
+          float sealSD = abs(max(ad.x - 0.448, ad.y - 0.448));
+          float sealRing = smoothstep(0.0035 + aa, 0.0005, sealSD) * s.inDie;
+
+          float padBand = smoothstep(0.014, 0.006, abs(max(ad.x, ad.y) - 0.428)) * s.inDie;
+          float along = (ad.x > ad.y) ? u.y : u.x;
+          float padCell = fract((along + 0.5) * 26.0) - 0.5;
+          float padMask = smoothstep(0.28 + aa * 10.0, 0.16, abs(padCell)) * padBand;
+          padMask *= smoothstep(0.41, 0.38, min(ad.x, ad.y));
+
+          float inner = smoothstep(0.405 + aa, 0.400 - aa, max(ad.x, ad.y));
+
+          float sramL  = boxMask(u, vec2(-0.315,  0.00), vec2(0.072, 0.365), aa);
+          float sramR  = boxMask(u, vec2( 0.315,  0.00), vec2(0.072, 0.365), aa);
+          float phyTop = boxMask(u, vec2( 0.000,  0.32), vec2(0.215, 0.052), aa);
+          float phyBot = boxMask(u, vec2( 0.000, -0.32), vec2(0.215, 0.052), aa);
+
+          vec2 cu = abs(u) - vec2(0.112, 0.125);
+          float coreCluster = boxMask(cu, vec2(0.0), vec2(0.092, 0.105), aa);
+          vec2 subCore = fract((u + 0.5) * vec2(12.0, 10.0)) - 0.5;
+          float subBus = smoothstep(0.055, 0.015, min(0.5 - abs(subCore.x), 0.5 - abs(subCore.y)));
+
+          vec2 sramSub = fract((u + 0.5) * vec2(16.0, 24.0)) - 0.5;
+          float sramDiv = smoothstep(0.06, 0.015, min(0.5 - abs(sramSub.x), 0.5 - abs(sramSub.y)));
+
+          float busX = smoothstep(0.009 + aa, 0.002, abs(u.x))
+                     + smoothstep(0.008 + aa, 0.002, abs(abs(u.x) - 0.228));
+          float busY = smoothstep(0.009 + aa, 0.002, abs(u.y))
+                     + smoothstep(0.008 + aa, 0.002, abs(abs(u.y) - 0.252));
+          float powerBus = clamp(max(busX, busY), 0.0, 1.0) * inner;
+
+          float gAxis = 0.25;
+          float gPitch = 1.08;
+          float gAmt = 0.28 * inner;
+          float tone = 0.35;
+
+          if (coreCluster > 0.01) {
+            float quad = step(0.0, u.x * u.y);
+            gAxis = mix(gAxis, quad, coreCluster);
+            gPitch = mix(gPitch, 1.24 + 0.14 * quad, coreCluster);
+            gAmt = mix(gAmt, 0.72 * (1.0 - subBus * 0.65), coreCluster);
+            tone = mix(tone, 0.68, coreCluster);
+          }
+          float sram = max(sramL, sramR);
+          if (sram > 0.01) {
+            gAxis = mix(gAxis, 0.0, sram);
+            gPitch = mix(gPitch, 0.86, sram);
+            gAmt = mix(gAmt, 0.95 * (1.0 - sramDiv * 0.55), sram);
+            tone = mix(tone, 0.85, sram);
+          }
+          float phy = max(phyTop, phyBot);
+          if (phy > 0.01) {
+            gAxis = mix(gAxis, 1.0, phy);
+            gPitch = mix(gPitch, 1.48, phy);
+            gAmt = mix(gAmt, 0.64, phy);
+            tone = mix(tone, 0.58, phy);
+          }
+
+          float ridgeX = filteredSin(u.x * 420.0, blur);
+          float ridgeY = filteredSin(u.y * 420.0, blur);
+          float microRidge = mix(ridgeX, ridgeY, gAxis) * gAmt;
+          float fineTrace = filteredSin(u.x * 130.0, blur) * filteredSin(u.y * 130.0, blur) * 0.35;
+
+          float inStreet = 1.0 - s.inDie;
+          float streetTick = step(0.45, fract((abs(u.x) > abs(u.y) ? u.y : u.x) * 32.0))
+                           * smoothstep(0.008, 0.002, abs(max(ad.x, ad.y) - 0.484)) * inStreet;
+
+          s.goldPad = clamp(padMask + sealRing * 0.55 + streetTick * 0.38, 0.0, 1.0);
+          s.copperRail = clamp(powerBus * 0.85 + subBus * coreCluster * 0.35, 0.0, 1.0);
+          s.gratingAmt = gAmt * (1.0 - powerBus * 0.85);
+          s.gratingAxis = gAxis;
+          s.gratingPitch = gPitch;
+          s.blockTone = tone;
+          s.height = s.inDie * 0.012
+                   + s.goldPad * 0.005
+                   + s.copperRail * 0.003
+                   + microRidge * 0.0018
+                   + fineTrace * 0.0012 * inner;
+          return s;
+        }
+
+        // Warm Gold Grazing cleanroom studio environment
+        vec3 cleanroomEnv(vec3 R, float lightMode) {
+          float ry = max(0.0, R.y);
+          float panel1 = smoothstep(0.55, 0.92, R.y) * smoothstep(0.52, 0.08, abs(R.x - 0.22));
+          float panel2 = smoothstep(0.28, 0.72, R.y) * smoothstep(0.44, 0.06, abs(R.x + 0.52));
+          float panel3 = smoothstep(0.10, 0.42, R.y) * smoothstep(0.32, 0.04, abs(R.z + 0.65)) * 0.55;
+          float horizon = pow(1.0 - abs(R.y), 5.0) * 0.35;
+
+          vec3 tint1 = vec3(1.00, 0.91, 0.78);
+          vec3 tint2 = vec3(0.62, 0.76, 0.98);
+
+          if (lightMode < 0.5) {
+            vec3 bg = mix(vec3(0.010, 0.012, 0.017), vec3(0.055, 0.064, 0.088), ry);
+            bg += tint1 * panel1 * 1.55;
+            bg += tint2 * panel2 * 0.95;
+            bg += tint1 * panel3 * 0.65;
+            bg += vec3(0.28, 0.38, 0.58) * horizon;
+            return bg;
+          } else {
+            vec3 bg = mix(vec3(0.74, 0.77, 0.83), vec3(0.97, 0.97, 0.98), ry);
+            bg += vec3(1.0, 0.98, 0.94) * panel1 * 0.58;
+            bg += tint2 * panel2 * 0.32;
+            bg -= vec3(0.14, 0.16, 0.20) * horizon;
+            return clamp(bg, 0.0, 1.3);
+          }
+        }
+
+        void main() {
+          vec2 ndc = (vUv - 0.5) * 2.0;
+          float aspect = uRes.x / uRes.y;
+          vec3 rd = normalize(uCamFwd + uCamRight * (ndc.x * aspect * 0.56) + uCamUp * (ndc.y * 0.56));
+
+          float tHit = -uCamPos.y / min(-0.001, rd.y);
+          vec3 hit = uCamPos + rd * tHit;
+          vec2 wp = hit.xz;
+
+          float focalDist = abs(hit.z - 0.25) * 0.32 + abs(hit.x) * 0.06;
+          float dofBlur = smoothstep(0.18, 1.35, focalDist);
+
+          vec2 gridP = wp / uDieScale;
+          vec2 dieId = floor(gridP);
+          vec2 localU = fract(gridP) - 0.5;
+
+          DieSample s = sampleDie(localU, dofBlur);
+          float eps = 0.0016 * (1.0 + dofBlur * 2.5);
+          DieSample sx = sampleDie(localU + vec2(eps, 0.0), dofBlur);
+          DieSample sz = sampleDie(localU + vec2(0.0, eps), dofBlur);
+
+          vec3 N = normalize(vec3(
+            (s.height - sx.height) / eps * 0.38,
+            1.0,
+            (s.height - sz.height) / eps * 0.38
+          ));
+          vec3 V = normalize(-rd);
+          vec3 R = reflect(-V, N);
+          float ndotv = clamp(dot(N, V), 0.0, 1.0);
+
+          float lt = uTime * 0.22;
+          vec3 L1 = normalize(vec3(sin(lt) * 0.65 + 0.25, 0.82, cos(lt * 0.72) * 0.55 - 0.22));
+          vec3 L2 = normalize(vec3(-0.62, 0.74, 0.42));
+
+          vec3 axisVec = mix(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), s.gratingAxis);
+          float gProj1 = abs(dot(L1, axisVec) + dot(V, axisVec));
+          float gProj2 = abs(dot(L2, axisVec) + dot(V, axisVec));
+
+          float lam1 = fract(s.gratingPitch * gProj1 * 0.78 + 0.14);
+          float lam2 = fract(s.gratingPitch * gProj2 * 0.72 + 0.58);
+
+          float lobe1 = pow(clamp(dot(N, normalize(L1 + V)), 0.0, 1.0), 6.0);
+          float lobe2 = pow(clamp(dot(N, normalize(L2 + V)), 0.0, 1.0), 8.0) * 0.65;
+
+          vec3 diffCol = spectral(lam1) * lobe1 + spectral(lam2) * lobe2;
+          // Warm Gold Grazing spectral grading
+          diffCol = mix(diffCol, diffCol * vec3(1.18, 0.94, 0.74), 0.52);
+
+          vec3 env = cleanroomEnv(R, uLight);
+          float F = fresnelSi(ndotv, 0.34);
+
+          vec3 bareSi = mix(vec3(0.018, 0.021, 0.028), vec3(0.78, 0.80, 0.84), uLight);
+          vec3 scribeCol = mix(vec3(0.008, 0.009, 0.013), vec3(0.58, 0.61, 0.66), uLight);
+          vec3 goldCol = mix(vec3(0.96, 0.77, 0.38), vec3(0.78, 0.58, 0.22), uLight);
+          vec3 copperCol = mix(vec3(0.82, 0.55, 0.36), vec3(0.64, 0.44, 0.28), uLight);
+
+          vec3 dieCol = bareSi * (0.45 + 0.55 * s.blockTone) + env * F * mix(0.92, 0.68, uLight);
+          float diffStrength = s.gratingAmt * mix(0.56, 0.42, uLight) * (1.0 - dofBlur * 0.38);
+          dieCol += diffCol * diffStrength;
+
+          vec3 H1 = normalize(L1 + V);
+          float specSi = pow(max(0.0, dot(N, H1)), 96.0);
+          dieCol += vec3(1.0, 0.93, 0.80) * specSi * 0.95;
+
+          float specMetal = pow(max(0.0, dot(N, H1)), 36.0);
+          vec3 railShade = copperCol * (0.35 + 0.65 * env.b + specMetal * 0.9);
+          vec3 padShade  = goldCol   * (0.45 + 0.70 * env.b + specMetal * 1.2);
+          dieCol = mix(dieCol, railShade, s.copperRail * 0.78);
+          dieCol = mix(dieCol, padShade,  s.goldPad * 0.92);
+
+          // Subtle physical warm-gold electrical wake pulse on clicked die
+          if (uPulseDie.z > 0.01) {
+            vec2 dd = abs(dieId - uPulseDie.xy);
+            if (dd.x < 0.1 && dd.y < 0.1) {
+              float ring = smoothstep(0.46, 0.36, max(abs(localU.x), abs(localU.y)));
+              dieCol += vec3(1.0, 0.80, 0.42) * uPulseDie.z * (0.30 + 0.65 * s.copperRail + 0.45 * s.goldPad) * ring * mix(0.45, 0.28, uLight);
+            }
+          }
+
+          vec3 col = mix(scribeCol + env * 0.12, dieCol, s.inDie);
+          col += mix(vec3(0.95, 0.82, 0.58), vec3(1.0), uLight) * s.bevel * (0.20 + 0.45 * specMetal);
+
+          float distFog = smoothstep(5.8, 1.2, tHit);
+          vec3 fogCol = mix(vec3(0.015, 0.018, 0.024), vec3(0.89, 0.91, 0.94), uLight);
+          col = mix(fogCol, col, mix(0.35, 1.0, distFog));
+
+          float vig = smoothstep(1.55, 0.35, length(ndc * vec2(0.85, 1.0)));
+          col *= mix(0.76, 1.0, vig);
+
+          // Filmic ACES-like specular rolloff
+          col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+          col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 1.04));
+
+          // Post-tonemap smooth dark-mode dimming across the lower half so foreground speculars stay velvety behind hero copy & bottom strip (zero DOM seam)
+          float lowerDim = mix(1.0, mix(0.22, 1.0, smoothstep(0.0, 0.68, vUv.y)), 1.0 - uLight);
+          col *= lowerDim;
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `;
+
+      let prog = null;
+      let buf = null;
+      let U = null;
+      let contextLost = false;
+
+      const buildWaferResources = () => {
+        gl.getExtension('OES_standard_derivatives');
+        prog = gl.createProgram();
+        gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+        gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+        gl.linkProgram(prog);
+        gl.useProgram(prog);
+
+        buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+        const aPos = gl.getAttribLocation(prog, 'aPos');
+        gl.enableVertexAttribArray(aPos);
+        gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+        U = {
+          res: gl.getUniformLocation(prog, 'uRes'),
+          time: gl.getUniformLocation(prog, 'uTime'),
+          light: gl.getUniformLocation(prog, 'uLight'),
+          camPos: gl.getUniformLocation(prog, 'uCamPos'),
+          camFwd: gl.getUniformLocation(prog, 'uCamFwd'),
+          camRight: gl.getUniformLocation(prog, 'uCamRight'),
+          camUp: gl.getUniformLocation(prog, 'uCamUp'),
+          dieScale: gl.getUniformLocation(prog, 'uDieScale'),
+          pulseDie: gl.getUniformLocation(prog, 'uPulseDie')
+        };
+      };
+      buildWaferResources();
+
+      const DIE_SX = 0.68, DIE_SZ = 0.54;
+      const vNorm = (v) => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+      const vSub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+      const vCross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+      const getCamera = (t) => {
+        const pos = [Math.sin(t * 0.08) * 0.14, 1.52, -1.05 + Math.cos(t * 0.06) * 0.08];
+        const target = [0.04, 0.0, 0.22];
+        const fwd = vNorm(vSub(target, pos));
+        const upRef = [-0.14, 1.0, 0.0];
+        const right = vNorm(vCross(upRef, fwd));
+        const up = vNorm(vCross(fwd, right));
+        return { pos, fwd, right, up };
+      };
+
+      const screenToDie = (sx, sy, cam) => {
+        const aspect = Math.max(1, innerWidth) / Math.max(1, innerHeight);
+        const ndcX = (sx / Math.max(1, innerWidth) - 0.5) * 2.0;
+        const ndcY = (0.5 - sy / Math.max(1, innerHeight)) * 2.0;
+        const rd = vNorm([
+          cam.fwd[0] + cam.right[0] * ndcX * aspect * 0.56 + cam.up[0] * ndcY * 0.56,
+          cam.fwd[1] + cam.right[1] * ndcX * aspect * 0.56 + cam.up[1] * ndcY * 0.56,
+          cam.fwd[2] + cam.right[2] * ndcX * aspect * 0.56 + cam.up[2] * ndcY * 0.56
+        ]);
+        const tHit = -cam.pos[1] / Math.min(-0.001, rd[1]);
+        const wx = cam.pos[0] + rd[0] * tHit;
+        const wz = cam.pos[2] + rd[2] * tHit;
+        return [Math.floor(wx / DIE_SX), Math.floor(wz / DIE_SZ)];
+      };
+
+      const isLightMode = () => {
+        const theme = document.documentElement.getAttribute('data-theme');
+        if (theme === 'light') return true;
+        if (theme === 'dark') return false;
+        return matchMedia('(prefers-color-scheme: light)').matches;
+      };
+
+      let bgRaf = 0;
+      let simTime = 0;
+      let lastTs = performance.now();
+      let pulseDieX = 0, pulseDieZ = 0, pulseStrength = 0;
+      let lastBlurPx = -1;
+
+      // Rack the fixed wafer smoothly out of focus once scrolled past the hero so lower translucent sections sit over soft glass with zero per-section seam.
+      const syncScrollBlur = () => {
+        const vh = Math.max(1, innerHeight);
+        const raw = Math.max(0, Math.min(1, (scrollY - vh * 0.32) / (vh * 0.56)));
+        const eased = raw * raw * (3 - 2 * raw);
+        const px = Math.round(eased * 140) / 10; // 0..14px in 0.1px steps
+        if (px === lastBlurPx) return;
+        lastBlurPx = px;
+        if (px <= 0.05) {
+          bgCv.style.filter = '';
+          bgCv.style.transform = '';
+        } else {
+          const sc = (1 + eased * 0.05).toFixed(4);
+          bgCv.style.filter = `blur(${px}px)`;
+          bgCv.style.transform = `scale(${sc})`;
+        }
+      };
+
+      const resizeWafer = () => {
+        const dpr = Math.min(devicePixelRatio || 1, 2);
+        const w = Math.max(1, Math.round(innerWidth * dpr));
+        const h = Math.max(1, Math.round(innerHeight * dpr));
+        if (bgCv.width !== w || bgCv.height !== h) {
+          bgCv.width = w;
+          bgCv.height = h;
+          gl.viewport(0, 0, w, h);
+        }
+      };
+
+      const renderFrame = () => {
+        if (contextLost || !prog || !U || gl.isContextLost()) return;
+        resizeWafer();
+        const cam = getCamera(simTime);
+        gl.useProgram(prog);
+        gl.uniform2f(U.res, bgCv.width, bgCv.height);
+        gl.uniform1f(U.time, simTime);
+        gl.uniform1f(U.light, isLightMode() ? 1.0 : 0.0);
+        gl.uniform3fv(U.camPos, cam.pos);
+        gl.uniform3fv(U.camFwd, cam.fwd);
+        gl.uniform3fv(U.camRight, cam.right);
+        gl.uniform3fv(U.camUp, cam.up);
+        gl.uniform2f(U.dieScale, DIE_SX, DIE_SZ);
+        gl.uniform4f(U.pulseDie, pulseDieX, pulseDieZ, pulseStrength, 0.0);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      };
+
+      const tickBg = (ts) => {
+        bgRaf = 0;
+        if (document.hidden || contextLost) return;
+        const dt = Math.min(0.05, Math.max(0, (ts - lastTs) / 1000));
+        lastTs = ts;
+        if (!reducedMotion.matches) {
+          simTime += dt;
+          pulseStrength *= Math.exp(-dt * 2.4);
+          if (pulseStrength < 0.004) pulseStrength = 0;
+        }
+        renderFrame();
+        if (!reducedMotion.matches && !document.hidden && !contextLost) bgRaf = requestAnimationFrame(tickBg);
+      };
+
+      const syncBg = () => {
+        if (bgRaf) { cancelAnimationFrame(bgRaf); bgRaf = 0; }
+        if (document.hidden || contextLost) return;
+        lastTs = performance.now();
+        renderFrame();
+        if (!reducedMotion.matches) bgRaf = requestAnimationFrame(tickBg);
+      };
+
+      bgCv.addEventListener('webglcontextlost', (e) => {
+        e.preventDefault();
+        contextLost = true;
+        if (bgRaf) { cancelAnimationFrame(bgRaf); bgRaf = 0; }
+        bgCv.hidden = true;
+      });
+      bgCv.addEventListener('webglcontextrestored', () => {
+        contextLost = false;
+        buildWaferResources();
+        bgCv.hidden = false;
+        syncBg();
+      });
+
+      document.addEventListener('pointerdown', (e) => {
+        if (reducedMotion.matches || e.button !== 0) return;
+        if (scrollY > innerHeight * 0.65) return;
+        if (e.target && e.target.closest('a,button,input,textarea,select,summary,.ca-open-hero-term,.ca-nav,.ca-room--flash')) return;
+        const [ix, iz] = screenToDie(e.clientX, e.clientY, getCamera(simTime));
+        pulseDieX = ix;
+        pulseDieZ = iz;
+        pulseStrength = 1.25;
+      });
+
+      addEventListener('resize', () => { renderFrame(); syncScrollBlur(); }, { passive: true });
+      addEventListener('scroll', syncScrollBlur, { passive: true });
+      document.addEventListener('visibilitychange', syncBg);
+      document.addEventListener('codewire:themechange', renderFrame);
+      new MutationObserver(renderFrame).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+      matchMedia('(prefers-color-scheme: dark)').addEventListener('change', renderFrame);
+      syncScrollBlur();
+      syncBg();
+    }
   }
 })();
