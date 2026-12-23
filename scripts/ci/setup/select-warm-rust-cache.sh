@@ -71,30 +71,91 @@ case "${GITHUB_EVENT_NAME:-}|${GITHUB_REF:-}" in
 esac
 
 # take_seat SEATS: print the seat this job holds, taking the first free one.
+# When all seats are momentarily busy, retry with jittered exponential backoff
+# up to WARM_CACHE_SEAT_WAIT_SECONDS (default 240s) before failing.
 take_seat() {
   local seats="$1" job="${GITHUB_JOB:-job}" n seat
+  local wait_seconds="${WARM_CACHE_SEAT_WAIT_SECONDS:-240}"
+  local min_delay_ms="${WARM_CACHE_SEAT_POLL_MIN_MS:-1000}"
+  local max_delay_ms="${WARM_CACHE_SEAT_POLL_MAX_MS:-8000}"
+  local log_interval_seconds="${WARM_CACHE_SEAT_LOG_INTERVAL_SECONDS:-30}"
+  local start_ms deadline_ms now_ms last_log_ms delay_ms jitter_ms sleep_ms remaining_ms
+  local sleep_sec waited=0
   [[ "$job" =~ ^[A-Za-z0-9_-]{1,100}$ ]] || {
     printf '[warm-rust-cache] ERROR: invalid job id %q\n' "$job" >&2
     exit 1
   }
-  for n in 1 2 3 4; do
-    seat="$seats/$job-$n"
-    mkdir -p "$seat"
-    # fd 9 stays open in a detached child after this script exits, so the
-    # lock lasts until the job container is removed.
-    exec 9>"$seat.lock"
-    if flock -n 9; then
-      setsid sleep infinity </dev/null >/dev/null 2>&1 &
-      echo "$!" > "$seat.holder"
+  [[ "$wait_seconds" =~ ^(0|[1-9][0-9]*)$ ]] || wait_seconds=240
+  [[ "$min_delay_ms" =~ ^[1-9][0-9]*$ ]] || min_delay_ms=1000
+  [[ "$max_delay_ms" =~ ^[1-9][0-9]*$ ]] || max_delay_ms=8000
+  (( max_delay_ms >= min_delay_ms )) || max_delay_ms="$min_delay_ms"
+  [[ "$log_interval_seconds" =~ ^[1-9][0-9]*$ ]] || log_interval_seconds=30
+
+  start_ms="$(date +%s%3N)"
+  deadline_ms=$(( start_ms + wait_seconds * 1000 ))
+  last_log_ms="$start_ms"
+  delay_ms="$min_delay_ms"
+
+  while :; do
+    for n in 1 2 3 4; do
+      seat="$seats/$job-$n"
+      mkdir -p "$seat"
+      # fd 9 stays open in a detached child after this script exits, so the
+      # lock lasts until the job container is removed.
+      exec 9>"$seat.lock"
+      if flock -n 9; then
+        setsid sleep infinity </dev/null >/dev/null 2>&1 &
+        echo "$!" > "$seat.holder"
+        exec 9>&-
+        touch "$seat"
+        if (( waited )); then
+          now_ms="$(date +%s%3N)"
+          printf '[warm-rust-cache] acquired seat %s after waiting %ds\n' \
+            "${seat##*/}" "$(( (now_ms - start_ms) / 1000 ))" >&2
+        fi
+        printf '%s\n' "$seat"
+        return 0
+      fi
       exec 9>&-
-      touch "$seat"
-      printf '%s\n' "$seat"
-      return 0
+    done
+
+    now_ms="$(date +%s%3N)"
+    if (( now_ms >= deadline_ms )); then
+      if (( wait_seconds == 0 )); then
+        printf '[warm-rust-cache] ERROR: every seat of %s is busy\n' "$job" >&2
+      else
+        printf '[warm-rust-cache] ERROR: every seat of %s is busy (timed out after %ds)\n' \
+          "$job" "$(( (now_ms - start_ms) / 1000 ))" >&2
+      fi
+      exit 1
     fi
-    exec 9>&-
+
+    if (( ! waited )); then
+      printf '[warm-rust-cache] every seat of %s is busy; waiting up to %ds for a free seat\n' \
+        "$job" "$wait_seconds" >&2
+      last_log_ms="$now_ms"
+      waited=1
+    elif (( now_ms - last_log_ms >= log_interval_seconds * 1000 )); then
+      printf '[warm-rust-cache] still waiting for a free seat of %s (%ds/%ds elapsed)\n' \
+        "$job" "$(( (now_ms - start_ms) / 1000 ))" "$wait_seconds" >&2
+      last_log_ms="$now_ms"
+    fi
+
+    jitter_ms=$(( RANDOM % (delay_ms / 2 + 1) ))
+    sleep_ms=$(( delay_ms + jitter_ms ))
+    remaining_ms=$(( deadline_ms - now_ms ))
+    if (( sleep_ms > remaining_ms )); then
+      sleep_ms="$remaining_ms"
+    fi
+    if (( sleep_ms > 0 )); then
+      printf -v sleep_sec '%d.%03d' $(( sleep_ms / 1000 )) $(( sleep_ms % 1000 ))
+      sleep "$sleep_sec"
+    fi
+    delay_ms=$(( delay_ms * 2 ))
+    if (( delay_ms > max_delay_ms )); then
+      delay_ms="$max_delay_ms"
+    fi
   done
-  printf '[warm-rust-cache] ERROR: every seat of %s is busy\n' "$job" >&2
-  exit 1
 }
 
 # remove_idle_seats SEATS: seats unused for WARM_CACHE_SEAT_MAX_IDLE_DAYS go,

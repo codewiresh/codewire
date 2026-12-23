@@ -317,6 +317,53 @@ kill_holders
 sleep 0.2
 out="$(seat_run rust-checks)"; grep -qF '[warm-rust-cache] seat rust-checks-1' <<<"$out" || fail "a seat whose job ended stayed busy: $out"
 kill_holders
+# When every seat of a job is momentarily busy, take_seat waits with bounded
+# backoff and acquires a seat as soon as one frees without polluting GITHUB_ENV.
+for n in 1 2 3 4; do
+  out="$(seat_run rust-packages)" || fail "could not occupy seat $n: $out"
+  grep -qF "[warm-rust-cache] seat rust-packages-$n" <<<"$out" || fail "unexpected seat for occupant $n: $out"
+done
+(
+  sleep 0.4
+  kill "$(cat "$seats/rust-packages-3.holder")" 2>/dev/null || true
+) &
+releaser_pid=$!
+out="$(seat_run rust-packages WARM_CACHE_SEAT_WAIT_SECONDS=5 WARM_CACHE_SEAT_POLL_MIN_MS=100 \
+  WARM_CACHE_SEAT_POLL_MAX_MS=200 WARM_CACHE_SEAT_LOG_INTERVAL_SECONDS=1 2>&1)" ||
+  fail "waiting for a busy seat failed after seat 3 freed: $out"
+wait "$releaser_pid" 2>/dev/null || true
+grep -qF '[warm-rust-cache] every seat of rust-packages is busy; waiting up to 5s for a free seat' <<<"$out" ||
+  fail "busy wait did not log initial wait message: $out"
+grep -qE '^\[warm-rust-cache\] acquired seat rust-packages-3 after waiting [0-9]+s$' <<<"$out" ||
+  fail "busy wait did not log acquired seat: $out"
+grep -qF '[warm-rust-cache] seat rust-packages-3' <<<"$out" ||
+  fail "busy wait did not select the freed seat: $out"
+grep -qxF "WARM_CACHE_ROOT=$seats/rust-packages-3" "$work/github-env" ||
+  fail "busy wait polluted WARM_CACHE_ROOT in GITHUB_ENV: $(cat "$work/github-env")"
+[[ "$(readlink "$work/workspace/target/ci-cache")" == "$seats/rust-packages-3/v1/ci-cache" ]] ||
+  fail 'busy wait did not link target into the freed seat'
+# When all seats stay busy past the timeout, take_seat logs progress and fails
+# cleanly without exporting WARM_CACHE_ROOT or linking the workspace.
+rc=0
+out="$(seat_run rust-packages WARM_CACHE_SEAT_WAIT_SECONDS=2 WARM_CACHE_SEAT_POLL_MIN_MS=150 \
+  WARM_CACHE_SEAT_POLL_MAX_MS=300 WARM_CACHE_SEAT_LOG_INTERVAL_SECONDS=1 2>&1)" || rc=$?
+(( rc != 0 )) || fail "seat timeout succeeded unexpectedly: $out"
+grep -qF '[warm-rust-cache] every seat of rust-packages is busy; waiting up to 2s for a free seat' <<<"$out" ||
+  fail "seat timeout did not log initial wait message: $out"
+grep -qE '^\[warm-rust-cache\] still waiting for a free seat of rust-packages \([0-9]+s/2s elapsed\)$' <<<"$out" ||
+  fail "seat timeout did not log periodic progress: $out"
+grep -qE '^\[warm-rust-cache\] ERROR: every seat of rust-packages is busy \(timed out after [0-9]+s\)$' <<<"$out" ||
+  fail "seat timeout did not log timeout error: $out"
+[[ ! -s "$work/github-env" && ! -L "$work/workspace/target/ci-cache" ]] ||
+  fail 'seat timeout exported GITHUB_ENV or linked target'
+# Zero wait fails immediately on the first pass.
+rc=0
+out="$(seat_run rust-packages WARM_CACHE_SEAT_WAIT_SECONDS=0 2>&1)" || rc=$?
+(( rc != 0 )) || fail "zero-wait busy seat succeeded unexpectedly: $out"
+grep -qxF '[warm-rust-cache] ERROR: every seat of rust-packages is busy' <<<"$out" ||
+  fail "zero-wait error message unexpected: $out"
+kill_holders
+sleep 0.2
 # Seats unused for longer than the idle bound go when free; a held one stays.
 touch -d '5 days ago' "$seats/standard-1" "$seats/rust-checks-2"
 exec 8>"$seats/rust-checks-2.lock"
