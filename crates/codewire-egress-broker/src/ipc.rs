@@ -115,6 +115,7 @@ impl BrokerIpcSessionClass {
                 | (Self::Admission, BrokerRequest::RefuseUdp { .. })
                 | (Self::Dns, BrokerRequest::ResolveDns { .. })
                 | (Self::Connect, BrokerRequest::ConnectTcp { .. })
+                | (Self::Connect, BrokerRequest::ConnectUdp { .. })
         )
     }
 }
@@ -124,6 +125,7 @@ const OP_AUTHORIZE_TCP: u8 = 2;
 const OP_CONNECT_TCP: u8 = 3;
 const OP_REFUSE_UDP: u8 = 4;
 const OP_AUTHORIZE_UDP: u8 = 5;
+const OP_CONNECT_UDP: u8 = 6;
 
 const STATUS_OK: u8 = 0;
 const STATUS_DENIED: u8 = 1;
@@ -888,6 +890,14 @@ where
                     }
                 }
             }
+            BrokerRequest::ConnectUdp {
+                destination,
+                dropped,
+            } => {
+                broker.record_dropped_refusals(dropped);
+                udp::handle_connect_udp(&broker, destination, &mut stream, sequence, binding, &key)
+                    .await?;
+            }
         }
         sequence = sequence
             .checked_add(1)
@@ -909,6 +919,10 @@ enum BrokerRequest {
         dropped: u64,
     },
     ConnectTcp {
+        destination: SocketAddr,
+        dropped: u64,
+    },
+    ConnectUdp {
         destination: SocketAddr,
         dropped: u64,
     },
@@ -944,7 +958,7 @@ fn encode_tcp_request_with_dropped(
 ) -> Result<Vec<u8>, BrokerIpcError> {
     if !matches!(
         operation,
-        OP_AUTHORIZE_TCP | OP_AUTHORIZE_UDP | OP_CONNECT_TCP | OP_REFUSE_UDP
+        OP_AUTHORIZE_TCP | OP_AUTHORIZE_UDP | OP_CONNECT_TCP | OP_CONNECT_UDP | OP_REFUSE_UDP
     ) || destination.port() == 0
     {
         return Err(BrokerIpcError::MalformedFrame);
@@ -981,7 +995,7 @@ fn decode_request(payload: &[u8]) -> Result<BrokerRequest, BrokerIpcError> {
             decoder.finish()?;
             Ok(BrokerRequest::ResolveDns { name, family })
         }
-        OP_AUTHORIZE_TCP | OP_AUTHORIZE_UDP | OP_CONNECT_TCP | OP_REFUSE_UDP => {
+        OP_AUTHORIZE_TCP | OP_AUTHORIZE_UDP | OP_CONNECT_TCP | OP_CONNECT_UDP | OP_REFUSE_UDP => {
             let address = decode_address(&mut decoder)?;
             let port = decoder.u16()?;
             if port == 0 {
@@ -1008,6 +1022,10 @@ fn decode_request(payload: &[u8]) -> Result<BrokerRequest, BrokerIpcError> {
                     dropped,
                 },
                 OP_CONNECT_TCP => BrokerRequest::ConnectTcp {
+                    destination,
+                    dropped,
+                },
+                OP_CONNECT_UDP => BrokerRequest::ConnectUdp {
                     destination,
                     dropped,
                 },

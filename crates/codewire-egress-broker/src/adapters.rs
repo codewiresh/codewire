@@ -8,7 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -21,11 +22,11 @@ use hickory_resolver::net::{DnsError, NetError, runtime::TokioRuntimeProvider};
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, RecordType};
 use hickory_resolver::{Resolver, ResolverBuilder, TokioResolver};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 
 use crate::{
     BrokerAdapterFailure, DnsRecordFamily, DnsResolver, DnsResolverOutcome, DnsResolverRequest,
-    TcpConnector,
+    TcpConnector, UdpConnector,
 };
 
 /// Maximum wall-clock time spent on one general-egress DNS lookup.
@@ -222,6 +223,46 @@ impl TcpConnector for SystemTcpConnector {
             return Err(BrokerAdapterFailure::Malformed);
         }
         Ok(stream)
+    }
+}
+
+/// Exact-address Tokio connector for opt-in outbound workload UDP.
+///
+/// Each socket is bound to an ephemeral local port in the destination's address
+/// family and kernel-connected to the exact admitted [`SocketAddr`] so inbound
+/// datagrams are filtered to that 4-tuple and live policy revocation can shut
+/// the socket down in both directions.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemUdpConnector;
+
+impl SystemUdpConnector {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl UdpConnector for SystemUdpConnector {
+    async fn connect_udp(&self, destination: SocketAddr) -> Result<OwnedFd, BrokerAdapterFailure> {
+        if destination.port() == 0 {
+            return Err(BrokerAdapterFailure::Malformed);
+        }
+        let bind_address = match destination {
+            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        };
+        let socket = UdpSocket::bind(bind_address)
+            .await
+            .map_err(map_connect_error)?;
+        socket
+            .connect(destination)
+            .await
+            .map_err(map_connect_error)?;
+        if socket.peer_addr().map_err(map_connect_error)? != destination {
+            return Err(BrokerAdapterFailure::Malformed);
+        }
+        let std_socket = socket.into_std().map_err(map_connect_error)?;
+        Ok(OwnedFd::from(std_socket))
     }
 }
 
@@ -849,5 +890,32 @@ rules:
         )
         .unwrap();
         assert_eq!(resolution.addresses()[0].address(), IpAddr::V6(address));
+    }
+
+    #[tokio::test]
+    async fn system_udp_connector_connects_exact_address_and_rejects_zero_port() {
+        let connector = SystemUdpConnector::new();
+        assert_eq!(
+            connector
+                .connect_udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap_err(),
+            BrokerAdapterFailure::Malformed
+        );
+
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let fd = connector.connect_udp(peer_addr).await.unwrap();
+        let std_socket = std::net::UdpSocket::from(fd);
+        assert_eq!(std_socket.peer_addr().unwrap(), peer_addr);
+
+        let client = UdpSocket::from_std(std_socket).unwrap();
+        client.send(b"ping").await.unwrap();
+        let mut buf = [0_u8; 16];
+        let (len, from) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"ping");
+        peer.send_to(b"pong", from).await.unwrap();
+        let reply_len = client.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..reply_len], b"pong");
     }
 }

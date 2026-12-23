@@ -109,6 +109,14 @@ pub trait TcpConnector: Send + Sync + 'static {
     async fn connect(&self, destination: SocketAddr) -> Result<Self::Stream, BrokerAdapterFailure>;
 }
 
+#[async_trait]
+pub trait UdpConnector: Send + Sync + 'static {
+    /// Open a connected UDP socket bound to an ephemeral local port and
+    /// connected to the exact already-admitted destination without resolving
+    /// it.
+    async fn connect_udp(&self, destination: SocketAddr) -> Result<OwnedFd, BrokerAdapterFailure>;
+}
+
 pub trait BrokerClock: Send + Sync + 'static {
     fn now(&self) -> LeaseInstant;
 }
@@ -170,6 +178,34 @@ impl<S> BrokerTcpConnection<S> {
 
     pub fn into_parts(self) -> (S, TcpAdmission) {
         (self.stream, self.admission)
+    }
+}
+
+/// A connected outbound UDP socket the broker opened for one admitted flow.
+#[derive(Debug)]
+pub struct BrokerUdpConnection {
+    socket: OwnedFd,
+    admission: UdpAdmission,
+    revision: InterceptRevision,
+}
+
+impl BrokerUdpConnection {
+    pub fn socket(&self) -> &OwnedFd {
+        &self.socket
+    }
+
+    pub fn admission(&self) -> &UdpAdmission {
+        &self.admission
+    }
+
+    /// The interception set the flow was admitted under, for
+    /// [`PolicyEgressBroker::record_passed_udp_flow`].
+    pub fn intercept_revision(&self) -> InterceptRevision {
+        self.revision
+    }
+
+    pub fn into_parts(self) -> (OwnedFd, UdpAdmission) {
+        (self.socket, self.admission)
     }
 }
 
@@ -265,6 +301,8 @@ pub struct PolicyEgressBroker<R, C, K> {
     passed: std::sync::Mutex<PassedFlows>,
     /// Without one, an intercepted dial is refused and never dialled.
     handoff: Option<Arc<dyn InterceptHandoff>>,
+    /// Without one, opt-in outbound UDP socket opens fail closed.
+    udp_connector: Option<Arc<dyn UdpConnector>>,
     /// Bumped by every [`Self::replace_intercepts`], only while `state` is
     /// held; a flow admitted under an older set is not recorded.
     intercept_revision: AtomicU64,
@@ -297,6 +335,7 @@ where
                 flows: BTreeMap::new(),
             }),
             handoff: None,
+            udp_connector: None,
             intercept_revision: AtomicU64::new(0),
             refusals: None,
             resolver,
@@ -308,6 +347,14 @@ where
     /// Hand intercepted dials to `handoff` instead of refusing them.
     pub fn with_intercept_handoff(mut self, handoff: Arc<dyn InterceptHandoff>) -> Self {
         self.handoff = Some(handoff);
+        self
+    }
+
+    /// Attach a UDP socket connector for opt-in outbound workload UDP.
+    /// Without one, [`Self::connect_udp`] fails closed even when a policy
+    /// allows UDP.
+    pub fn with_udp_connector(mut self, connector: Arc<dyn UdpConnector>) -> Self {
+        self.udp_connector = Some(connector);
         self
     }
 
@@ -674,6 +721,28 @@ where
                 &refusal,
             ))),
         }
+    }
+
+    /// Re-evaluate opt-in UDP policy, protected addresses, intercepted-host
+    /// UDP port protection (including UDP 443 / QUIC), and lease expiry
+    /// immediately before opening a connected UDP socket.
+    pub async fn connect_udp(
+        &self,
+        destination: SocketAddr,
+    ) -> Result<BrokerUdpConnection, BrokerError> {
+        let (admission, revision) = self.authorize_udp(destination).await?;
+        let Some(connector) = self.udp_connector.as_ref() else {
+            return Err(BrokerError::Connector(BrokerAdapterFailure::Unavailable));
+        };
+        let socket = connector
+            .connect_udp(destination)
+            .await
+            .map_err(BrokerError::Connector)?;
+        Ok(BrokerUdpConnection {
+            socket,
+            admission,
+            revision,
+        })
     }
 
     /// Re-evaluate policy and lease expiry immediately before every dial. An

@@ -1489,3 +1489,118 @@ async fn passed_udp_flows_are_revoked_on_intercept_and_policy_updates() {
     assert!(stun_ended.load(Ordering::SeqCst));
     assert_eq!(broker.passed_flows().await, 0);
 }
+
+#[derive(Default)]
+struct FakeUdpConnector {
+    dialled: std::sync::Mutex<Vec<SocketAddr>>,
+}
+
+#[async_trait]
+impl UdpConnector for FakeUdpConnector {
+    async fn connect_udp(&self, destination: SocketAddr) -> Result<OwnedFd, BrokerAdapterFailure> {
+        self.dialled.lock().unwrap().push(destination);
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .map_err(|_| BrokerAdapterFailure::Unavailable)?;
+        socket
+            .connect(destination)
+            .map_err(|_| BrokerAdapterFailure::Unavailable)?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|_| BrokerAdapterFailure::Unavailable)?;
+        Ok(OwnedFd::from(socket))
+    }
+}
+
+#[tokio::test]
+async fn connect_udp_fails_closed_without_connector_and_enforces_policy_and_interception() {
+    let clock = Arc::new(FakeClock::default());
+    let broker_without_udp = broker(
+        named_udp_policy(),
+        RouteClass::General,
+        Arc::new(FakeResolver::new([positive(PUBLIC_V4, 60)])),
+        Arc::new(FakeConnector::new([])),
+        Arc::clone(&clock),
+    );
+    broker_without_udp
+        .resolve_dns("stun.example.com", DnsRecordFamily::Ipv4)
+        .await
+        .unwrap();
+
+    // Without a configured UdpConnector, an admitted UDP destination fails closed.
+    assert!(matches!(
+        broker_without_udp
+            .connect_udp(SocketAddr::new(PUBLIC_V4, 3478))
+            .await,
+        Err(BrokerError::Connector(BrokerAdapterFailure::Unavailable))
+    ));
+
+    let udp_connector = Arc::new(FakeUdpConnector::default());
+    let broker = broker(
+        CompiledPolicy::open(),
+        RouteClass::General,
+        Arc::new(FakeResolver::new([
+            positive(PUBLIC_V4, 60),
+            positive(OTHER_PUBLIC_V4, 60),
+        ])),
+        Arc::new(FakeConnector::new([])),
+        clock,
+    )
+    .with_udp_connector(Arc::clone(&udp_connector) as Arc<dyn UdpConnector>);
+
+    // Built-in `open` refuses non-DNS UDP before touching the connector.
+    assert!(matches!(
+        broker.connect_udp(SocketAddr::new(PUBLIC_V4, 3478)).await,
+        Err(BrokerError::Denied(_))
+    ));
+    assert!(udp_connector.dialled.lock().unwrap().is_empty());
+
+    // Switch to opt-in UDP policy and intercept api.openai.com:443.
+    broker.replace_policy(named_udp_policy()).await;
+    broker
+        .replace_intercepts(
+            InterceptSet::new([InterceptBinding::new("api.openai.com", HTTPS).unwrap()]).unwrap(),
+        )
+        .await;
+    broker
+        .resolve_dns("stun.example.com", DnsRecordFamily::Ipv4)
+        .await
+        .unwrap();
+    broker
+        .resolve_dns("api.openai.com", DnsRecordFamily::Ipv4)
+        .await
+        .unwrap();
+
+    // Intercepted UDP 443 and protected addresses are refused without dialling.
+    assert!(matches!(
+        broker
+            .connect_udp(SocketAddr::new(OTHER_PUBLIC_V4, HTTPS))
+            .await,
+        Err(BrokerError::Denied(_))
+    ));
+    assert!(matches!(
+        broker
+            .connect_udp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                3478
+            ))
+            .await,
+        Err(BrokerError::Denied(_))
+    ));
+    assert!(udp_connector.dialled.lock().unwrap().is_empty());
+
+    // Admitted UDP destination opens a connected socket and returns its admission.
+    let connection = broker
+        .connect_udp(SocketAddr::new(PUBLIC_V4, 3478))
+        .await
+        .expect("admitted opt-in UDP flow opens socket");
+    assert_eq!(connection.admission().hostname(), Some("stun.example.com"));
+    let std_socket = std::net::UdpSocket::from(connection.into_parts().0);
+    assert_eq!(
+        std_socket.peer_addr().unwrap(),
+        SocketAddr::new(PUBLIC_V4, 3478)
+    );
+    assert_eq!(
+        udp_connector.dialled.lock().unwrap().as_slice(),
+        &[SocketAddr::new(PUBLIC_V4, 3478)]
+    );
+}
