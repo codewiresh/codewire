@@ -21,7 +21,7 @@ use codewire_orchestration_core::cell_control::{
 use codewire_orchestration_core::drain::{DRAIN_WINDOW, Drain};
 use codewire_orchestration_core::egress;
 use codewire_orchestration_core::runtime::kubernetes::KubernetesDriver;
-use codewire_orchestration_core::runtime::routing::build_runtime_driver_from_env;
+use codewire_orchestration_core::runtime::routing::build_runtime_driver_from_env_with_render_config;
 use codewire_orchestration_core::sandbox::direct_pool::cell_pool_db::ensure_cell_pool_schema;
 use codewire_orchestration_core::workspace_binding::{
     self, AccessSettings, BindingNotifications, HostKeyNotifications, HttpDiscoKeyAdmission,
@@ -587,8 +587,9 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
         cloudflare: worker::cloudflare::CloudflareClient::from_env(),
         preview_base_domain: std::env::var("PREVIEW_BASE_DOMAIN").unwrap_or_default(),
         kube: kube.clone(),
-        runtime: build_runtime_driver_from_env(
+        runtime: build_runtime_driver_from_env_with_render_config(
             kube.map(|k| KubernetesDriver::shared(k, (&sandbox_cfg).into())),
+            Some((&sandbox_cfg).into()),
         )?,
         secrets,
         sandbox_cfg,

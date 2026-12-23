@@ -31,7 +31,7 @@ use codewire_orchestration::drain::{DRAIN_WINDOW, Drain};
 use codewire_orchestration::identity::config::{IDENTITY_PORT, ORCHESTRATION_IDENTITY_PORT_ENV};
 use codewire_orchestration::identity::{IdentityConfig, IdentitySettings};
 use codewire_orchestration::runtime::kubernetes::KubernetesDriver;
-use codewire_orchestration::runtime::routing::build_runtime_driver_from_env;
+use codewire_orchestration::runtime::routing::build_runtime_driver_from_env_with_render_config;
 use codewire_orchestration::worker::{self, cloudflare::CloudflareClient};
 use codewire_server_core::{AppBuilder, ServiceConfig};
 use codewire_tls::{ServerTlsFiles, TlsListener};
@@ -864,9 +864,10 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         cloudflare: CloudflareClient::from_env(),
         preview_base_domain: std::env::var("PREVIEW_BASE_DOMAIN").unwrap_or_default(),
         kube: kube.clone(),
-        runtime: build_runtime_driver_from_env(
+        runtime: build_runtime_driver_from_env_with_render_config(
             kube.clone()
                 .map(|kube| KubernetesDriver::shared(kube, (&sandbox_cfg).into())),
+            Some((&sandbox_cfg).into()),
         )?,
         secrets: secrets.clone(),
         sandbox_cfg,

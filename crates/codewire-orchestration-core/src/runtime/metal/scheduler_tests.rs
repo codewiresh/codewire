@@ -111,6 +111,8 @@ fn build_two_node_driver(
         request_timeout: Duration::from_secs(5),
         tls: None,
         epoch_authority: None,
+        default_igvm_path: None,
+        confidential_render: None,
     })
     .expect("construct two-node MetalDriver")
 }

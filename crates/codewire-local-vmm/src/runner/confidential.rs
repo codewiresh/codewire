@@ -424,6 +424,11 @@ impl CloudHypervisorRunner {
 
 impl ConfidentialRunningVm {
     #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.process.identity().pid
+    }
+
+    #[must_use]
     pub fn paths(&self) -> &VmPaths {
         &self.paths
     }

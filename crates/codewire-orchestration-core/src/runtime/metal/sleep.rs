@@ -270,6 +270,8 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             tls: None,
             epoch_authority: None,
+            default_igvm_path: None,
+            confidential_render: None,
         })
         .unwrap();
 

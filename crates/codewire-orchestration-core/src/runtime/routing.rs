@@ -38,7 +38,21 @@ use crate::sandbox::{ClaimOpts, claim_name};
 pub fn build_runtime_driver_from_env(
     kubernetes: Option<Arc<dyn RuntimeDriver>>,
 ) -> anyhow::Result<Option<Arc<dyn RuntimeDriver>>> {
-    let metal_cfg = MetalDriverConfig::from_env()?;
+    build_runtime_driver_from_env_with_render_config(kubernetes, None)
+}
+
+/// Like [`build_runtime_driver_from_env`], also supplying the deployment's
+/// shared confidential rendering configuration to [`MetalDriver`] so
+/// confidential `metal-v2` sandboxes render identical measured `init_data.toml`
+/// payloads to Kubernetes (#8399).
+pub fn build_runtime_driver_from_env_with_render_config(
+    kubernetes: Option<Arc<dyn RuntimeDriver>>,
+    render_config: Option<super::kubernetes::rendering::KubernetesRenderConfig>,
+) -> anyhow::Result<Option<Arc<dyn RuntimeDriver>>> {
+    let metal_cfg = MetalDriverConfig::from_env()?.map(|mut cfg| {
+        cfg.confidential_render = render_config;
+        cfg
+    });
     build_runtime_driver(kubernetes, metal_cfg)
 }
 
@@ -1825,6 +1839,8 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             tls: None,
             epoch_authority: None,
+            default_igvm_path: None,
+            confidential_render: None,
         };
         let driver = build_runtime_driver(Some(primary.clone()), Some(metal_cfg))
             .expect("build")
@@ -1923,6 +1939,8 @@ mod tests {
                 request_timeout: Duration::from_secs(5),
                 tls: None,
                 epoch_authority: None,
+                default_igvm_path: None,
+                confidential_render: None,
             };
             build_runtime_driver(Some(primary), Some(metal_cfg))
                 .expect("build routing driver")

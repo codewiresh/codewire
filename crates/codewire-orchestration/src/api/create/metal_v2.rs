@@ -152,6 +152,8 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             tls: None,
             epoch_authority: None,
+            default_igvm_path: None,
+            confidential_render: None,
         };
         build_runtime_driver(Some(primary), Some(cfg))
             .expect("build routing driver")
@@ -306,6 +308,8 @@ mod tests {
             request_timeout: Duration::from_secs(5),
             tls: None,
             epoch_authority: None,
+            default_igvm_path: None,
+            confidential_render: None,
         })
         .expect("metal driver");
         assert!(direct.has_metal_driver());

@@ -47,12 +47,14 @@ use crate::sandbox::template::{
 };
 use crate::sandbox::{ClaimOpts, claim_name};
 
+mod confidential;
 mod config;
 pub use config::{
     CW_METAL_AUTH_TOKEN_ENV, CW_METAL_DEFAULT_GOLDEN_SNAPSHOT_ID_ENV,
-    CW_METAL_EPOCH_AUTHORITY_SEED_FILE_ENV, CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV,
-    CW_METAL_REQUEST_TIMEOUT_SECS_ENV, CW_METAL_REQUIRE_TLS_ENV, CW_METAL_V2_ALLOWED_ORGS_ENV,
-    CW_METAL_WORKER_ENDPOINTS_ENV, MetalDriverConfig, MetalWorkerEndpoint,
+    CW_METAL_DEFAULT_IGVM_PATH_ENV, CW_METAL_EPOCH_AUTHORITY_SEED_FILE_ENV,
+    CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV, CW_METAL_REQUEST_TIMEOUT_SECS_ENV,
+    CW_METAL_REQUIRE_TLS_ENV, CW_METAL_V2_ALLOWED_ORGS_ENV, CW_METAL_WORKER_ENDPOINTS_ENV,
+    MetalDriverConfig, MetalWorkerEndpoint,
 };
 mod migration;
 pub use migration::LiveMigrationReceipt;
@@ -66,6 +68,8 @@ pub use tls::{
 mod uffd_wake;
 pub use uffd_wake::{UffdLazyWakeReceipt, UffdLazyWakeRequest};
 
+#[cfg(test)]
+mod confidential_tests;
 #[cfg(test)]
 mod scheduler_tests;
 #[cfg(test)]
@@ -138,6 +142,10 @@ pub struct MetalDriver {
     /// Active SSH, `cw-egress`, preview ingress, and raw TCP session registry
     /// keyed on stable `(tenant_vni, virtual_ip)`.
     sessions: Arc<SessionRegistry>,
+    /// B2c-authorized confidential launch specs staged by `prepare_cold_claim`,
+    /// `publish_measured_runtime`, or `refresh_bootstrap` keyed by `vm_id`.
+    prepared_confidential:
+        Mutex<HashMap<String, codewire_metal_worker::confidential::ConfidentialLaunchSpec>>,
 }
 
 impl MetalDriver {
@@ -181,6 +189,7 @@ impl MetalDriver {
             vip_allocator: VirtualIpAllocator::default(),
             overlay,
             sessions: Arc::new(SessionRegistry::new()),
+            prepared_confidential: Mutex::new(HashMap::new()),
         })
     }
 
@@ -575,10 +584,27 @@ impl RuntimeClaims for MetalDriver {
         &self,
         _placement: &Placement,
         intent: &RenderingIntent,
-        _claim: &ClaimOpts,
-        _authorized: Option<&[u8; 32]>,
+        claim: &ClaimOpts,
+        authorized: Option<&[u8; 32]>,
     ) -> anyhow::Result<()> {
         self.require_org_allowed(&intent.identity.organization_id)?;
+        let vm_id = claim
+            .claim_name_override
+            .clone()
+            .unwrap_or_else(|| Self::vm_id_for_env(&claim.environment_id));
+        let staged = confidential::build_authorized_launch_spec(&self.config, intent, authorized)?;
+        let mut guard = self
+            .prepared_confidential
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match staged {
+            Some(spec) => {
+                guard.insert(vm_id, spec);
+            }
+            None => {
+                guard.remove(&vm_id);
+            }
+        }
         Ok(())
     }
 
@@ -632,11 +658,29 @@ impl RuntimeClaims for MetalDriver {
         let vcpus = u32::try_from((claim.cpu_millicores.max(1_000) + 999) / 1_000).unwrap_or(1);
         let memory_mib = u32::try_from(claim.memory_mib.max(512)).unwrap_or(512);
         let disk_gib = u32::try_from(claim.disk_gib.max(10)).unwrap_or(10);
-        let launch_mode = match &self.config.default_golden_snapshot_id {
-            Some(snapshot_id) => LaunchMode::GoldenSnapshotFork {
-                snapshot_id: snapshot_id.clone(),
-            },
-            None => LaunchMode::ColdBoot,
+        let confidential_spec = self
+            .prepared_confidential
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&vm_id)
+            .cloned();
+        if confidential_spec.is_some()
+            && claim
+                .image_ref
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            bail!("host-side OCI image_ref is forbidden for confidential metal-v2 sandboxes");
+        }
+        let launch_mode = if confidential_spec.is_some() {
+            LaunchMode::ColdBoot
+        } else {
+            match &self.config.default_golden_snapshot_id {
+                Some(snapshot_id) => LaunchMode::GoldenSnapshotFork {
+                    snapshot_id: snapshot_id.clone(),
+                },
+                None => LaunchMode::ColdBoot,
+            }
         };
         let tenant_vni = derive_tenant_vni(&claim.org_id);
         let virtual_ip = self
@@ -645,34 +689,38 @@ impl RuntimeClaims for MetalDriver {
             .context("allocate stable tenant-scoped virtual IP")?;
         let daemon_token = format_metal_v2_token(AttestTokenKind::Daemon, &vm_id);
         let egress_token = format_metal_v2_token(AttestTokenKind::Egress, &vm_id);
-        let inline_binding = claim.inline_binding.as_ref().map(|spec| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .and_then(|d| i64::try_from(d.as_secs()).ok())
-                .unwrap_or(0);
-            let mut signed = codewire_vmm_guest_probe::hosted_control::SignedInlineBinding {
-                environment_id: claim.environment_id.clone(),
-                pod_uid: claim_uid.clone(),
-                operation_generation: claim.operation_generation,
-                daemon_credential: spec.daemon_credential.clone(),
-                projection_selection_sha256: spec.projection_selection_sha256.clone(),
-                managed_credential_clients: spec.managed_credential_clients.clone(),
-                working_directory: spec.working_directory.clone(),
-                server_url: spec.server_url.clone(),
-                interception: false,
-                migration_epoch: INITIAL_MIGRATION_EPOCH,
-                binding_token_sha256:
-                    codewire_vmm_guest_probe::hosted_control::binding_token_sha256_hex(
-                        &daemon_token,
-                    ),
-                issued_at_unix_secs: now,
-                expires_at_unix_secs: now.saturating_add(60),
-                signature_hex: String::new(),
-            };
-            self.epoch_authority.sign_inline_binding(&mut signed);
-            signed
-        });
+        let inline_binding = if confidential_spec.is_some() {
+            None
+        } else {
+            claim.inline_binding.as_ref().map(|spec| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| i64::try_from(d.as_secs()).ok())
+                    .unwrap_or(0);
+                let mut signed = codewire_vmm_guest_probe::hosted_control::SignedInlineBinding {
+                    environment_id: claim.environment_id.clone(),
+                    pod_uid: claim_uid.clone(),
+                    operation_generation: claim.operation_generation,
+                    daemon_credential: spec.daemon_credential.clone(),
+                    projection_selection_sha256: spec.projection_selection_sha256.clone(),
+                    managed_credential_clients: spec.managed_credential_clients.clone(),
+                    working_directory: spec.working_directory.clone(),
+                    server_url: spec.server_url.clone(),
+                    interception: false,
+                    migration_epoch: INITIAL_MIGRATION_EPOCH,
+                    binding_token_sha256:
+                        codewire_vmm_guest_probe::hosted_control::binding_token_sha256_hex(
+                            &daemon_token,
+                        ),
+                    issued_at_unix_secs: now,
+                    expires_at_unix_secs: now.saturating_add(60),
+                    signature_hex: String::new(),
+                };
+                self.epoch_authority.sign_inline_binding(&mut signed);
+                signed
+            })
+        };
         let req = CreateVmRequest {
             vm_id: vm_id.clone(),
             environment_id: claim.environment_id.clone(),
@@ -688,13 +736,17 @@ impl RuntimeClaims for MetalDriver {
             daemon_token,
             egress_token,
             image_digest: None,
-            image_ref: claim.image_ref.clone(),
+            image_ref: if confidential_spec.is_some() {
+                None
+            } else {
+                claim.image_ref.clone()
+            },
             virtual_ip: Some(virtual_ip),
             tenant_vni: Some(tenant_vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
             dedicated_cpu: claim.dedicated_cpu,
             inline_binding,
-            confidential: None,
+            confidential: confidential_spec,
         };
 
         let (idx, record) = match self.create_vm_with_failover(&req).await? {
@@ -763,7 +815,7 @@ impl RuntimeLifecycle for MetalDriver {
     fn check_rendering(&self, intent: &RenderingIntent) -> anyhow::Result<()> {
         self.require_org_allowed(&intent.identity.organization_id)?;
         if intent.isolation == Isolation::Confidential {
-            bail!("confidential isolation is not supported on metal-v2 in Milestone 1");
+            confidential::check_confidential_rendering(&self.config, intent)?;
         }
         Ok(())
     }
@@ -783,8 +835,9 @@ impl RuntimeLifecycle for MetalDriver {
         validate_managed_runtime_profile(&spec, false)
     }
 
-    fn measured_init_data(&self, _intent: &RenderingIntent) -> anyhow::Result<Option<String>> {
-        Ok(None)
+    fn measured_init_data(&self, intent: &RenderingIntent) -> anyhow::Result<Option<String>> {
+        self.require_org_allowed(&intent.identity.organization_id)?;
+        confidential::render_measured_init_data(&self.config, intent)
     }
 
     async fn probe(
@@ -969,6 +1022,10 @@ impl RuntimeLifecycle for MetalDriver {
             self.remove_overlay_route_for_vm(&rec).await;
         }
         self.forget_vm_endpoint(&vm_id);
+        self.prepared_confidential
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&vm_id);
         Ok(())
     }
 
@@ -1079,31 +1136,79 @@ impl RuntimeLifecycle for MetalDriver {
     async fn publish_measured_runtime(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
-        _member_name: &str,
-        _intent: &RenderingIntent,
-        _authorized: &[u8; 32],
+        environment_id: &str,
+        member_name: &str,
+        intent: &RenderingIntent,
+        authorized: &[u8; 32],
     ) -> anyhow::Result<String> {
-        bail!("measured confidential runtimes are not supported on metal-v2 in Milestone 1")
+        self.require_org_allowed(&intent.identity.organization_id)?;
+        anyhow::ensure!(
+            confidential::is_measured_confidential(intent),
+            "only a measured confidential runtime is published"
+        );
+        let spec =
+            confidential::build_authorized_launch_spec(&self.config, intent, Some(authorized))?
+                .ok_or_else(|| anyhow!("only a measured confidential runtime is published"))?;
+        let init_data_toml = spec.init_data_toml.clone();
+        let mut guard = self
+            .prepared_confidential
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.insert(member_name.to_owned(), spec.clone());
+        guard.insert(Self::vm_id_for_env(environment_id), spec);
+        Ok(init_data_toml)
     }
 
     async fn wait_measured_runtime(
         &self,
         _placement: &Placement,
-        _member: &Incarnation,
-        _measured: &str,
+        member: &Incarnation,
+        measured: &str,
         _timeout: Duration,
     ) -> anyhow::Result<()> {
-        bail!("measured confidential runtimes are not supported on metal-v2 in Milestone 1")
+        let staged_matches = self
+            .prepared_confidential
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&member.name)
+            .is_some_and(|spec| spec.init_data_toml == measured);
+        if staged_matches {
+            return Ok(());
+        }
+        if let Some((_, rec)) = self.find_vm(&member.name).await?
+            && rec.confidential
+            && rec.pod_uid() == member.uid
+        {
+            return Ok(());
+        }
+        bail!(
+            "measured confidential runtime for metal VM {} ({}) was not observed",
+            member.name,
+            member.uid
+        )
     }
 
     async fn refresh_bootstrap(
         &self,
-        _claim: &ClaimRef,
-        _intent: &RenderingIntent,
+        claim: &ClaimRef,
+        intent: &RenderingIntent,
         _suspended: &ScaledDownRuntime,
-        _authorized: Option<&[u8; 32]>,
+        authorized: Option<&[u8; 32]>,
     ) -> anyhow::Result<()> {
+        self.require_org_allowed(&intent.identity.organization_id)?;
+        let staged = confidential::build_authorized_launch_spec(&self.config, intent, authorized)?;
+        let mut guard = self
+            .prepared_confidential
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match staged {
+            Some(spec) => {
+                guard.insert(claim.name.clone(), spec);
+            }
+            None => {
+                guard.remove(&claim.name);
+            }
+        }
         Ok(())
     }
 }

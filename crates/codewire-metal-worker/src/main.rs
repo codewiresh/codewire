@@ -457,6 +457,19 @@ async fn main() -> anyhow::Result<()> {
     {
         manager = manager.with_worker_ip(ip);
     }
+    let explicit_igvm = std::env::var("CW_METAL_IGVM_PATH")
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty())
+        .map(PathBuf::from);
+    #[cfg(feature = "hosted-guest")]
+    let resolved_igvm =
+        explicit_igvm.or_else(|| hosted_backend.as_ref().and_then(|h| h.admitted_igvm_path()));
+    #[cfg(not(feature = "hosted-guest"))]
+    let resolved_igvm = explicit_igvm;
+    if let Some(igvm_path) = resolved_igvm {
+        manager = manager.with_igvm_path(igvm_path);
+    }
     #[cfg(feature = "hosted-guest")]
     if let Some(hosted) = hosted_backend {
         hosted.set_memory_budget(manager.memory_budget());

@@ -110,6 +110,8 @@ async fn metal_driver_enforces_org_gate_and_drives_full_runtime_driver_lifecycle
         request_timeout: Duration::from_secs(5),
         tls: None,
         epoch_authority: None,
+        default_igvm_path: None,
+        confidential_render: None,
     })
     .expect("construct MetalDriver");
 
@@ -270,6 +272,8 @@ async fn metal_driver_live_migrates_vm_preserving_stable_vip_and_enforcing_epoch
             request_timeout: Duration::from_secs(5),
             tls: None,
             epoch_authority: None,
+            default_igvm_path: None,
+            confidential_render: None,
         },
         authority,
         overlay.clone(),
@@ -421,6 +425,8 @@ async fn metal_driver_rolls_back_cleanly_when_transfer_fails_before_fencing() {
             request_timeout: Duration::from_secs(5),
             tls: None,
             epoch_authority: None,
+            default_igvm_path: None,
+            confidential_render: None,
         },
         authority,
         overlay.clone(),
@@ -496,6 +502,8 @@ async fn metal_driver_preserves_active_ssh_and_egress_sessions_across_three_node
             request_timeout: Duration::from_secs(5),
             tls: None,
             epoch_authority: None,
+            default_igvm_path: None,
+            confidential_render: None,
         },
         authority,
         overlay.clone(),
@@ -659,6 +667,8 @@ async fn metal_driver_concurrent_multi_tenant_live_migrations_soak() {
                 request_timeout: Duration::from_secs(10),
                 tls: None,
                 epoch_authority: None,
+                default_igvm_path: None,
+                confidential_render: None,
             },
             authority,
             overlay.clone(),
@@ -828,6 +838,8 @@ async fn metal_driver_orchestrates_cross_node_uffd_fork_and_enforces_org_gate() 
             request_timeout: Duration::from_secs(5),
             tls: None,
             epoch_authority: None,
+            default_igvm_path: None,
+            confidential_render: None,
         },
         authority,
         overlay.clone(),
@@ -1061,6 +1073,8 @@ async fn metal_driver_vsock_tunnels_splice_daemon_and_ssh_streams_without_banner
         request_timeout: Duration::from_secs(5),
         tls: None,
         epoch_authority: None,
+        default_igvm_path: None,
+        confidential_render: None,
     })
     .expect("construct MetalDriver");
 
@@ -1165,6 +1179,8 @@ async fn metal_driver_and_routing_attest_scoped_daemon_and_egress_tokens() {
             request_timeout: Duration::from_secs(5),
             tls: None,
             epoch_authority: None,
+            default_igvm_path: None,
+            confidential_render: None,
         })
         .expect("construct MetalDriver"),
     );

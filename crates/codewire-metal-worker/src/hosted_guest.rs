@@ -25,9 +25,9 @@ use async_trait::async_trait;
 use codewire_local_vmm::image_disk::CustomImageDiskRecord;
 use codewire_local_vmm::oci::RegistryReference;
 use codewire_local_vmm::pod_runtime::metal_guest::{
-    GOLDEN_MANIFEST_FILE, GoldenSnapshotManifest, MetalCustomOciImage, MetalHostedGuestConfig,
-    MetalHostedStandbySpec, MetalHostedVmSpec, MetalOciPullSpec, MetalRecordSink,
-    PreAdmittedMetalRuntime, activate_metal_hosted_standby_with_records,
+    GOLDEN_MANIFEST_FILE, GoldenSnapshotManifest, MetalCustomOciImage, MetalHostedConfidentialSpec,
+    MetalHostedGuestConfig, MetalHostedStandbySpec, MetalHostedVmSpec, MetalOciPullSpec,
+    MetalRecordSink, PreAdmittedMetalRuntime, activate_metal_hosted_standby_with_records,
     boot_metal_hosted_from_golden_snapshot_with_records, boot_metal_hosted_standby,
     boot_metal_hosted_vm_with_records, capture_metal_hosted_golden_snapshot,
     compute_golden_snapshot_key_for_image, metal_hosted_state_disk_exists,
@@ -124,6 +124,10 @@ enum HostedSupervisorCommand {
         config: MetalHostedGuestConfig,
         spec: MetalHostedVmSpec,
     },
+    ConfidentialColdBoot {
+        config: MetalHostedGuestConfig,
+        spec: MetalHostedConfidentialSpec,
+    },
     Standby {
         config: MetalHostedGuestConfig,
         standby: MetalHostedStandbySpec,
@@ -181,7 +185,7 @@ pub(crate) enum HostedSupervisorReply {
     },
 }
 
-fn write_supervisor_reply(reply: &HostedSupervisorReply) -> anyhow::Result<()> {
+pub(crate) fn write_supervisor_reply(reply: &HostedSupervisorReply) -> anyhow::Result<()> {
     let line = serde_json::to_string(reply)?;
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{line}")?;
@@ -220,6 +224,12 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
     });
 
     let mut vm = match cmd {
+        HostedSupervisorCommand::ConfidentialColdBoot { config, spec } => {
+            return crate::hosted_guest_confidential::run_confidential_supervisor(
+                config, spec, sigterm, sigint,
+            )
+            .await;
+        }
         HostedSupervisorCommand::ColdBoot { config, spec } => {
             match boot_metal_hosted_vm_with_records(&config, &spec, Arc::clone(&record_sink)).await
             {
@@ -2613,6 +2623,152 @@ async fn stop_supervisor_child_with_timeout(mut child: Child, timeout: Duration)
     }
 }
 
+impl HostedGuestVmmBackend {
+    /// Return the node's admitted IGVM firmware path (`stage0.igvm`) from
+    /// `<runtime_root>/artifacts.lock`, or `None` when not configured.
+    pub fn admitted_igvm_path(&self) -> Option<PathBuf> {
+        crate::hosted_guest_confidential::resolve_admitted_igvm_path(&self.config.runtime_root)
+    }
+
+    async fn launch_confidential(
+        &self,
+        spec: &VmmLaunchSpec,
+        conf: &crate::confidential::ConfidentialVmmSpec,
+        claim_uid: &str,
+        daemon_token: &str,
+        egress_token: &str,
+    ) -> Result<crate::vmm::VmmLaunchOutcome, WorkerError> {
+        let (engine_root, cold_boot_uid, cold_boot_gid, _) =
+            self.resolve_cold_boot_target(&spec.vm_id, &spec.uid_slot);
+        fs::create_dir_all(&engine_root).map_err(WorkerError::Io)?;
+        ensure_engine_root_dir_permissions(&engine_root, cold_boot_uid, cold_boot_gid)?;
+
+        let conf_spec = crate::hosted_guest_confidential::build_confidential_supervisor_spec(
+            &engine_root,
+            spec,
+            conf,
+            claim_uid,
+            daemon_token,
+            egress_token,
+            cold_boot_uid,
+            cold_boot_gid,
+        )?;
+        let mut req_line = serde_json::to_string(&HostedSupervisorCommand::ConfidentialColdBoot {
+            config: self.config_for_supervisor().await,
+            spec: conf_spec,
+        })
+        .map_err(|err| {
+            WorkerError::Vmm(format!("encode confidential supervisor request: {err}"))
+        })?;
+        req_line.push('\n');
+
+        let mut child = self.spawn_unprivileged_supervisor(cold_boot_uid, cold_boot_gid)?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| WorkerError::Vmm("confidential supervisor stdin missing".into()))?;
+        stdin.write_all(req_line.as_bytes()).await.map_err(|err| {
+            WorkerError::Vmm(format!("write confidential supervisor stdin: {err}"))
+        })?;
+        stdin.flush().await.map_err(|err| {
+            WorkerError::Vmm(format!("flush confidential supervisor stdin: {err}"))
+        })?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| WorkerError::Vmm("confidential supervisor stdout missing".into()))?;
+        let mut reader = BufReader::new(stdout);
+        let reply = match read_supervisor_reply_capturing_records(
+            &mut reader,
+            &self.runtime_logs,
+            &spec.vm_id,
+        )
+        .await
+        {
+            Ok(None) => {
+                let status = child.wait().await.ok();
+                return Err(WorkerError::Vmm(format!(
+                    "confidential supervisor for {} exited before ready (status: {status:?})",
+                    spec.vm_id
+                )));
+            }
+            Ok(Some(reply)) => reply,
+            Err(err) => {
+                stop_supervisor_child(child).await;
+                return Err(err);
+            }
+        };
+
+        let (pid, api_socket, vsock_socket, tokens_ack) = match reply {
+            HostedSupervisorReply::Ready {
+                pid,
+                api_socket,
+                vsock_socket,
+                tokens_ack,
+            } => (pid, api_socket, vsock_socket, tokens_ack),
+            HostedSupervisorReply::Error { message } => {
+                let _ = child.wait().await;
+                return Err(WorkerError::Vmm(format!(
+                    "boot confidential hosted guest {}: {message}",
+                    spec.vm_id
+                )));
+            }
+            _ => {
+                stop_supervisor_child(child).await;
+                return Err(WorkerError::Vmm(format!(
+                    "unexpected reply during confidential cold boot of {}",
+                    spec.vm_id
+                )));
+            }
+        };
+
+        let (api_socket, vsock_socket, vsock_root) = match validate_supervisor_ready(
+            &engine_root,
+            cold_boot_uid,
+            pid,
+            &api_socket,
+            &vsock_socket,
+        ) {
+            Ok(paths) => paths,
+            Err(err) => {
+                stop_supervisor_child(child).await;
+                return Err(err);
+            }
+        };
+
+        let live = SupervisorLiveBridge::spawn(
+            spec.vm_id.clone(),
+            stdin,
+            reader,
+            Arc::clone(&self.runtime_logs),
+        );
+        let handle = VmmHandle { pid, api_socket };
+        self.engine_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(spec.vm_id.clone(), (engine_root, cold_boot_uid));
+        self.vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                spec.vm_id.clone(),
+                ActiveHostedVm {
+                    child,
+                    vsock_root,
+                    vsock_socket,
+                    owner_uid: cold_boot_uid,
+                    live,
+                },
+            );
+        Ok(crate::vmm::VmmLaunchOutcome {
+            handle,
+            claim_uid_override: None,
+            tokens_ack,
+        })
+    }
+}
+
 #[async_trait]
 impl VmmBackend for HostedGuestVmmBackend {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
@@ -2626,11 +2782,6 @@ impl VmmBackend for HostedGuestVmmBackend {
         spec: &VmmLaunchSpec,
         on_claim_uid_selected: Option<crate::vmm::ClaimUidSelectedCallback>,
     ) -> Result<crate::vmm::VmmLaunchOutcome, WorkerError> {
-        if spec.confidential.is_some() {
-            return Err(WorkerError::Vmm(
-                "confidential SEV-SNP hosted-guest supervisor launch is not yet implemented".into(),
-            ));
-        }
         let creds_dir = spec.vm_state_dir.join("credentials");
         let daemon_token =
             crate::fs_guard::read_regular_to_string_no_follow(&creds_dir.join("daemon.token"))
@@ -2647,6 +2798,12 @@ impl VmmBackend for HostedGuestVmmBackend {
                 .map_err(|err| WorkerError::Vmm(format!("read claim.uid: {err}")))?
                 .trim()
                 .to_owned();
+
+        if let Some(conf) = &spec.confidential {
+            return self
+                .launch_confidential(spec, conf, &claim_uid, &daemon_token, &egress_token)
+                .await;
+        }
 
         let (cold_boot_engine_root, cold_boot_uid, cold_boot_gid, allow_fresh_fast_paths) =
             self.resolve_cold_boot_target(&spec.vm_id, &spec.uid_slot);
@@ -3084,6 +3241,10 @@ impl VmmBackend for HostedGuestVmmBackend {
 
     fn verify_pagemap(&self) -> Result<bool, WorkerError> {
         Ok(fs::metadata("/proc/self/pagemap").is_ok())
+    }
+
+    fn verify_sev_snp(&self) -> bool {
+        crate::confidential::probe_host_sev_snp() && self.admitted_igvm_path().is_some()
     }
 
     fn vsock_socket(&self, vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {

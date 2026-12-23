@@ -32,8 +32,17 @@ use crate::runner::{CheckpointImageDisk, ExitClass, OciPullRequest, RestoreBoot,
 use crate::state::{CHECKPOINT_IN, CHECKPOINT_VMM_FILES};
 use crate::{CloudHypervisorRunner, RunnerConfig};
 
+#[path = "metal_guest/confidential.rs"]
+mod confidential;
 #[path = "metal_guest/sleep.rs"]
 mod sleep;
+
+pub use confidential::{
+    CONFIDENTIAL_WORKSPACE_DISK_FILENAME, MetalHostedConfidentialSpec, MetalHostedConfidentialVm,
+    boot_metal_hosted_confidential_vm, build_confidential_hosted_settings,
+    build_confidential_platform_peers, ensure_confidential_workspace_disk,
+    extract_kbs_peer_from_init_data, validate_init_data_bytes,
+};
 pub use sleep::{MetalRecordSink, compute_metal_runtime_digest, default_record_sink};
 
 /// Static node-level configuration for booting full Codewire hosted guests on

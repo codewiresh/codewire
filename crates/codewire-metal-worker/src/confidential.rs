@@ -52,6 +52,10 @@ pub const HOST_DATA_HEX_LEN: usize = 64;
 /// Filename of the staged read-only `CWINITD1` disk inside a VM's state dir.
 pub const INIT_DATA_DISK_FILENAME: &str = "init_data.raw";
 
+/// Filename of the staged read-only raw `init_data.toml` inside a confidential
+/// hosted-guest VM's private `engine_root`.
+pub const INIT_DATA_TOML_FILENAME: &str = "init_data.toml";
+
 /// Confidential AMD SEV-SNP launch parameters carried on `CreateVmRequest`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfidentialLaunchSpec {
@@ -232,6 +236,121 @@ pub fn stage_init_data_disk(
     }
     drop(file);
 
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o400)).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        WorkerError::Io(err)
+    })?;
+    chown_if_root(&tmp_path, uid, gid)?;
+    fs::rename(&tmp_path, &final_path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        WorkerError::Io(err)
+    })?;
+    Ok(final_path)
+}
+
+/// Read and verify a staged `CWINITD1` disk image, returning the exact
+/// unmodified raw `init_data.toml` bytes after proving `SHA-256(raw) ==
+/// expected_host_data_hex` in constant time.
+pub fn decode_init_data_disk(
+    disk_path: &Path,
+    expected_host_data_hex: &str,
+) -> Result<Vec<u8>, WorkerError> {
+    if !is_valid_host_data_hex(expected_host_data_hex) {
+        return Err(WorkerError::InvalidRequest(
+            "confidential host_data_hex must be 64 lowercase hexadecimal characters".into(),
+        ));
+    }
+    let meta = fs::symlink_metadata(disk_path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(WorkerError::InvalidRequest(
+            "staged init_data disk must be a regular file".into(),
+        ));
+    }
+    let max_disk_bytes = (INIT_DATA_DISK_HEADER_LEN + MAX_INIT_DATA_BYTES)
+        .div_ceil(INIT_DATA_DISK_SECTOR_BYTES)
+        * INIT_DATA_DISK_SECTOR_BYTES;
+    if usize::try_from(meta.len()).is_err_and(|_| true)
+        || meta.len() < INIT_DATA_DISK_HEADER_LEN as u64
+        || meta.len() > max_disk_bytes as u64
+    {
+        return Err(WorkerError::InvalidRequest(
+            "staged init_data disk size is out of bounds".into(),
+        ));
+    }
+    let bytes = fs::read(disk_path)?;
+    if bytes.len() < INIT_DATA_DISK_HEADER_LEN || bytes[..8] != INIT_DATA_DISK_MAGIC {
+        return Err(WorkerError::InvalidRequest(
+            "staged init_data disk has invalid CWINITD1 header".into(),
+        ));
+    }
+    let payload_len = u32::from_le_bytes(
+        bytes[8..12]
+            .try_into()
+            .map_err(|_| WorkerError::InvalidRequest("invalid init_data length".into()))?,
+    ) as usize;
+    if payload_len == 0
+        || payload_len > MAX_INIT_DATA_BYTES
+        || INIT_DATA_DISK_HEADER_LEN + payload_len > bytes.len()
+    {
+        return Err(WorkerError::InvalidRequest(
+            "staged init_data payload length is out of bounds".into(),
+        ));
+    }
+    let raw = &bytes[INIT_DATA_DISK_HEADER_LEN..INIT_DATA_DISK_HEADER_LEN + payload_len];
+    let actual_hex = sha256_hex_lower(raw);
+    if !bool::from(
+        actual_hex
+            .as_bytes()
+            .ct_eq(expected_host_data_hex.as_bytes()),
+    ) {
+        return Err(WorkerError::InvalidRequest(
+            "staged init_data digest does not match host_data_hex".into(),
+        ));
+    }
+    Ok(raw.to_vec())
+}
+
+/// Atomically stage unmodified `init_data.toml` bytes at
+/// `<dir>/init_data.toml` with mode `0400`, owned by `(uid, gid)`, after
+/// verifying `SHA-256(raw_bytes) == expected_host_data_hex`.
+pub fn stage_raw_init_data_toml(
+    dir: &Path,
+    raw_bytes: &[u8],
+    expected_host_data_hex: &str,
+    uid: u32,
+    gid: u32,
+) -> Result<PathBuf, WorkerError> {
+    if raw_bytes.is_empty() || raw_bytes.len() > MAX_INIT_DATA_BYTES {
+        return Err(WorkerError::InvalidRequest(
+            "confidential init_data payload size is out of bounds".into(),
+        ));
+    }
+    let actual_hex = sha256_hex_lower(raw_bytes);
+    if !bool::from(
+        actual_hex
+            .as_bytes()
+            .ct_eq(expected_host_data_hex.as_bytes()),
+    ) {
+        return Err(WorkerError::InvalidRequest(
+            "confidential init_data digest does not match host_data_hex".into(),
+        ));
+    }
+    let final_path = dir.join(INIT_DATA_TOML_FILENAME);
+    let tmp_path = dir.join(format!(
+        ".{INIT_DATA_TOML_FILENAME}.tmp.{}",
+        std::process::id()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    if let Err(err) = file.write_all(raw_bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(WorkerError::Io(err));
+    }
+    drop(file);
     fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o400)).map_err(|err| {
         let _ = fs::remove_file(&tmp_path);
         WorkerError::Io(err)

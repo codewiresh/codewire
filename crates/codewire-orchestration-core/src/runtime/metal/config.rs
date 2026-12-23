@@ -34,6 +34,10 @@ pub const CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV: &str = "CW_METAL_EPOCH_AUTHORIT
 /// When set to `true` (mandatory for Production), requires `https://` worker
 /// endpoints and complete mTLS configuration (CA + client cert + client key).
 pub const CW_METAL_REQUIRE_TLS_ENV: &str = "CW_METAL_REQUIRE_TLS";
+/// Optional default node-local IGVM firmware path (`stage0.igvm`) forwarded on
+/// confidential SEV-SNP `CreateVmRequest`s. When unset, each worker uses its
+/// own admitted `stage0.igvm`.
+pub const CW_METAL_DEFAULT_IGVM_PATH_ENV: &str = "CW_METAL_DEFAULT_IGVM_PATH";
 
 const DEFAULT_METAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -59,6 +63,12 @@ pub struct MetalDriverConfig {
     /// Optional persistent control-plane Ed25519 epoch signing authority.
     /// When `None`, `MetalDriver::new` generates an ephemeral keypair.
     pub epoch_authority: Option<EpochAuthority>,
+    /// Optional default node-local IGVM firmware path (`stage0.igvm`) for
+    /// confidential SEV-SNP launches.
+    pub default_igvm_path: Option<String>,
+    /// Optional deployment confidential rendering config used to render
+    /// measured `init_data.toml` payloads with Kubernetes parity.
+    pub confidential_render: Option<crate::runtime::kubernetes::rendering::KubernetesRenderConfig>,
 }
 
 impl MetalDriverConfig {
@@ -143,6 +153,9 @@ impl MetalDriverConfig {
             }
         }
         let epoch_authority = load_epoch_authority_from_env_lookup(&get)?;
+        let default_igvm_path = get(CW_METAL_DEFAULT_IGVM_PATH_ENV)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
         Ok(Some(Self {
             endpoints,
             auth_token,
@@ -151,6 +164,8 @@ impl MetalDriverConfig {
             request_timeout,
             tls,
             epoch_authority,
+            default_igvm_path,
+            confidential_render: None,
         }))
     }
 }
@@ -249,6 +264,11 @@ impl std::fmt::Debug for MetalDriverConfig {
             .field("request_timeout", &self.request_timeout)
             .field("tls", &self.tls)
             .field("epoch_authority", &self.epoch_authority)
+            .field("default_igvm_path", &self.default_igvm_path)
+            .field(
+                "has_confidential_render",
+                &self.confidential_render.is_some(),
+            )
             .finish()
     }
 }
