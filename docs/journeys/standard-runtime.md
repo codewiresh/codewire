@@ -184,9 +184,14 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
   4. Write a file under `/tmp` in the workspace container and run
      `cw exec --in std-a -- docker run --rm -v /tmp:/shared alpine sh -c 'cat /shared/from-ws && echo from-docker > /shared/from-docker'`,
      then read `/tmp/from-docker` from the workspace container (`#7117`).
+  5. Run `cw exec --in std-a -- docker run --rm --privileged -v /:/host:ro alpine sh -c 'cat /host/proc/1/comm; test ! -e /host/proc/1/root/state && test ! -e /host/proc/1/root/dev/vda'`
+     and confirm `/run/codewire-docker` contains only `.enabled` and
+     `docker.sock` (`#8582`, not yet observed).
 - **Proof:** the image ID present in one sandbox and absent in the other,
-  Docker's data on its own disk, and both files read back with their exact
-  contents across the workspace and container boundary.
+  Docker's data on its own disk, both files read back with their exact
+  contents across the workspace and container boundary, and `/host/proc/1`
+  inside `DOCKER_ROOT_PATH` rooted at `docker-init` with outer `/state` and
+  `/dev/vda` unreachable (`#8582`, not yet observed).
 - **Observed:** steps 1 to 3 on Dev, 2026-11-26 (`cw v0.4.26`, source
   `f07496877d` with runtime digest
   `sha256:34d0586252dae97b2a87f9a4a6ee5f3ddf624aa450fbed3ca2d3f24ff09d5550`,

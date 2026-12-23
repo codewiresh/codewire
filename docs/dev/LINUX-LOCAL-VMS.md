@@ -378,9 +378,15 @@ So everything in the guest, its root included, is served that VM's own
 delegation and nothing more.
 
 **Observed working** on Linux and on a Mac, 2026-11-19 (#5418), with the
-steps the journey records. dockerd runs in its own mount namespace
-whose root is its private root, moved over `/` as `switch_root` does, so
-runc pivots each container into its own root. Before this change (v0.4.22,
+steps the journey records. dockerd runs in its own child PID namespace (under
+a dedicated `docker-init` reaper as namespace PID 1, `#8582`) and its own mount
+namespace whose root is its private root, moved over `/` as `switch_root`
+does, with `/proc` mounted inside that child PID namespace and `--exec-root`
+kept at `/run/codewire/docker-exec` outside `/run/codewire-docker`. That way
+`runc` pivots each container into its own root, `/run/codewire-docker`
+exposes only `docker.sock` and `.enabled`, and even a `--privileged -v /:/host`
+container cannot traverse `/host/proc/1/root` into the outer guest rootfs, raw
+`/dev/vd*` disks or outer guest `/init` (`#8582`, not yet observed). Before #5418 (v0.4.22,
 and `main` on 2026-11-19, on Linux), `docker run` was right and `docker exec`
 was not: it ran in the guest's root instead of the container's. In a
 container whose main process writes `/heartbeat` every second, `docker diff`

@@ -40,6 +40,11 @@ Updated 2026-11-19.
      /heartbeat; sleep 1; done'`, then `cw --local stop dk`,
      `cw --local start dk`, `cw exec --in dk -- docker ps`, and step 3's
      command for `keep`.
+  7. `cw exec --in dk -- docker run --rm --privileged -v /:/host:ro
+     alpine:3.21 sh -c 'cat /host/proc/1/comm; ls -d /host/proc/1/root/state
+     /host/proc/1/root/generation /host/proc/1/root/dev/vda 2>&1 || true'`
+     and `cw exec --in dk -- ls -la /run/codewire-docker` (`#8582`, not yet
+     observed).
 - **Proof:**
   - step 3 prints two numbers, the second larger;
   - step 4's `docker diff` lists both `A /heartbeat` and
@@ -49,7 +54,11 @@ Updated 2026-11-19.
     not exist, counts a handful of processes, and prints the container's
     own command as PID 1, not `/init`;
   - step 6: `docker ps` shows `keep` up with the ID it had, and the two
-    numbers advance.
+    numbers advance;
+  - step 7 prints `docker-init` for `/host/proc/1/comm`, reports `No such file
+    or directory` for `/host/proc/1/root/state`, `/host/proc/1/root/generation`
+    and `/host/proc/1/root/dev/vda`, and shows only `.enabled` and
+    `docker.sock` under `/run/codewire-docker` (`#8582`, not yet observed).
 - **Gotchas:**
   - The first `docker run` pulls the image, which takes a few minutes.
   - `--user 0`: the workspace image's own user cannot write to `/`.

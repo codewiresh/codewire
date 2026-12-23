@@ -186,6 +186,13 @@ fn entrypoint() -> anyhow::Result<()> {
             )
             .context("relay the Unix-socket forward")
         }
+        Some("docker-namespace-init") => {
+            ensure!(
+                arguments.next().is_none(),
+                "docker-namespace-init accepts no arguments"
+            );
+            guest::run_docker_namespace_init()
+        }
         Some("docker-fixture") => guest::run_docker_fixture(arguments.collect()),
         Some("newc") => build_newc(arguments),
         Some("newc-root") => build_guest_root_newc(arguments),

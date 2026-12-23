@@ -65,6 +65,7 @@ use codewire_network_session::{
 mod bootstrap;
 mod daemon_log;
 mod disks;
+mod docker_daemon;
 mod docker_root;
 mod gh_projection;
 use bootstrap::runtime_path_environment;
@@ -99,6 +100,8 @@ use bootstrap::{BootstrapChild, BootstrapParent};
 use codewire_daemon::execution::BootstrapPhase;
 pub use disks::find_disk_by_serial;
 use disks::{ensure_disk_serial_absent, validate_block_device, wait_for_disk_by_serial};
+pub use docker_daemon::run_docker_namespace_init;
+use docker_daemon::{ensure_docker_host_mount_confined, start_docker_daemon};
 use docker_root::{DOCKER_ROOT_PATH, docker_tooling_present, prepare_docker_root};
 use gh_projection::prepare_gh_projection;
 #[cfg(test)]
@@ -1942,27 +1945,7 @@ pub fn run_docker_fixture(arguments: Vec<OsString>) -> Result<()> {
                 arguments.next().is_none(),
                 "Docker boundary fixture accepts no value"
             );
-            for path in [
-                "/host/state",
-                "/host/generation",
-                "/host/run/codewire/container",
-                "/host/dev/vda",
-                "/host/dev/vdb",
-                "/host/dev/vdc",
-                "/host/dev/vdd",
-                "/host/dev/vsock",
-                "/host/dev/net/tun",
-            ] {
-                ensure!(
-                    fs::symlink_metadata(path)
-                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
-                    "private Docker root exposed forbidden guest authority"
-                );
-            }
-            ensure!(
-                Path::new("/host/workspace").is_dir(),
-                "private Docker root omitted the admitted workspace"
-            );
+            ensure_docker_host_mount_confined(Path::new("/host"))?;
             println!("docker-privileged-boundary-ok");
             Ok(())
         }
@@ -5523,109 +5506,6 @@ fn spawn_daemon() -> Result<std::process::Child> {
     command
         .spawn()
         .context("spawn environment-free guest daemon")
-}
-
-fn start_docker_daemon() -> Result<std::process::Child> {
-    let metadata = fs::symlink_metadata(DOCKERD_PATH).context("inspect sealed dockerd binary")?;
-    ensure!(
-        metadata.file_type().is_file()
-            && metadata.uid() == 0
-            && metadata.permissions().mode() & 0o111 != 0,
-        "sealed dockerd binary metadata is invalid"
-    );
-    let namespace = File::open(NETWORK_NAMESPACE_PATH)
-        .context("open pinned workspace network namespace for dockerd")?;
-    let namespace_fd = namespace.as_raw_fd();
-    let docker_root = CString::new(DOCKER_ROOT_PATH).context("encode private Docker root path")?;
-    let root = CString::new("/").expect("root path contains no NUL");
-    let here = CString::new(".").expect("path contains no NUL");
-    // dockerd joins the workload cgroup before it execs, so containerd, the
-    // shims and anything else it starts are frozen with the workload.
-    let cgroup = OpenOptions::new()
-        .write(true)
-        .open(crate::workload_cgroup::WorkloadCgroup::dockerd_procs(
-            Path::new(CGROUP_HIERARCHY_PATH),
-        ))
-        .context("open dockerd's workload cgroup")?;
-    let cgroup_fd = cgroup.as_raw_fd();
-    let mut command = Command::new(DOCKER_ROOT_BINARY_PATH);
-    command
-        .args([
-            "--host=unix:///run/codewire/docker/docker.sock",
-            "--data-root=/var/lib/docker",
-            "--exec-root=/run/codewire/docker/exec",
-            "--pidfile=/run/codewire/docker/dockerd.pid",
-            "--storage-driver=overlay2",
-            "--iptables=true",
-            "--ip-masq=true",
-            "--userland-proxy=false",
-            "--log-driver=local",
-            "--log-opt=max-size=10m",
-            "--log-opt=max-file=3",
-            "--log-level=error",
-            "--shutdown-timeout=5",
-            &format!(
-                "--cgroup-parent={}",
-                crate::workload_cgroup::DOCKER_CGROUP_PARENT
-            ),
-        ])
-        .env_clear()
-        .env(
-            "PATH",
-            "/run/codewire/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        )
-        // The Codewire resolver admits one bounded canonical question. Keep
-        // dockerd inside that seam instead of widening it to accept EDNS.
-        .env("GODEBUG", "netedns0=0")
-        .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1
-                || libc::getppid() != 1
-                || libc::write(cgroup_fd, b"0".as_ptr().cast(), 1) != 1
-                || libc::setns(namespace_fd, libc::CLONE_NEWNET) == -1
-                // The guest's root is the initramfs, which no mount namespace
-                // can pivot away from. A chroot there leaves dockerd's
-                // namespaces rooted at the guest's root, so a container's own
-                // root is only a chroot, and `docker exec`, which enters by
-                // setns, lands at the guest's root instead (#5418). In its
-                // own mount namespace the private root is moved over `/`, as
-                // switch_root does, so runc pivots each container properly.
-                // Slave: nothing dockerd mounts reaches the guest's table.
-                || libc::unshare(libc::CLONE_NEWNS) == -1
-                || libc::mount(
-                    std::ptr::null(),
-                    root.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_REC | libc::MS_SLAVE,
-                    std::ptr::null(),
-                ) == -1
-                || libc::chdir(docker_root.as_ptr()) == -1
-                || libc::mount(
-                    here.as_ptr(),
-                    root.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_MOVE,
-                    std::ptr::null(),
-                ) == -1
-                || libc::chroot(here.as_ptr()) == -1
-                || libc::chdir(root.as_ptr()) == -1
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    write_durable(Path::new(DOCKER_ENABLED_PATH), b"", 0o444)
-        .context("publish guest-local Docker enabled marker")?;
-    let child = command.spawn().context("start guest-local Docker daemon")?;
-    drop(namespace);
-    drop(cgroup);
-    Ok(child)
 }
 
 fn wait_for_docker_ready(child: &mut std::process::Child, gid: u32) -> Result<()> {

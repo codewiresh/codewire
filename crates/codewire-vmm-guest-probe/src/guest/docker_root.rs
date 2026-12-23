@@ -19,6 +19,7 @@ const DOCKER_ROOT_DIRECTORIES: &[(&str, u32)] = &[
     ("run/codewire", 0o700),
     ("run/codewire/bin", 0o700),
     ("run/codewire/docker", 0o750),
+    ("run/codewire/docker-exec", 0o700),
     ("tmp", 0o1777),
     ("workspace", 0o700),
     ("home", 0o755),
@@ -69,6 +70,14 @@ fn docker_root_confined_mounts(plan: &WorkspacePlan) -> Result<Vec<ConfinedBindM
             recursive: false,
         },
         ConfinedBindMount {
+            source: super::docker_daemon::DOCKER_EXEC_ROOT_PATH.to_owned(),
+            target: format!(
+                "{DOCKER_ROOT_PATH}{}",
+                super::docker_daemon::DOCKER_EXEC_ROOT_PATH
+            ),
+            recursive: false,
+        },
+        ConfinedBindMount {
             source: WORKSPACE_PATH.to_owned(),
             target: format!("{DOCKER_ROOT_PATH}{WORKSPACE_PATH}"),
             recursive: true,
@@ -93,6 +102,10 @@ fn docker_root_confined_mounts(plan: &WorkspacePlan) -> Result<Vec<ConfinedBindM
 }
 
 pub(super) fn prepare_docker_root(plan: &WorkspacePlan) -> Result<()> {
+    create_dir(
+        Path::new(super::docker_daemon::DOCKER_EXEC_ROOT_PATH),
+        0o700,
+    )?;
     create_dir(Path::new(DOCKER_ROOT_PATH), 0o700)?;
     mount_fs(
         "tmpfs",
@@ -199,14 +212,9 @@ fn prepare_docker_root_virtual_filesystems() -> Result<()> {
         format!("nameserver {NETWORK_GATEWAY_ADDRESS}\noptions timeout:2 attempts:3\n").as_bytes(),
         0o444,
     )?;
-    mount_fs(
-        "proc",
-        &format!("{DOCKER_ROOT_PATH}/proc"),
-        "proc",
-        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-        "",
-    )
-    .context("mount private Docker procfs")?;
+    // `/proc` is mounted later by `docker-namespace-init` inside the dedicated
+    // child Docker PID namespace + private mount namespace so outer guest PIDs
+    // and `/proc/1/root` never enter `DOCKER_ROOT_PATH` (`#8582`).
     mount_fs(
         "sysfs",
         &format!("{DOCKER_ROOT_PATH}/sys"),
@@ -325,7 +333,16 @@ mod tests {
     fn docker_root_chroot_binds_shared_workspace_tmp_alongside_workspace_and_home() {
         let plan = super::super::tests::test_workspace_plan();
         assert!(DOCKER_ROOT_DIRECTORIES.contains(&("tmp", 0o1777)));
+        assert!(DOCKER_ROOT_DIRECTORIES.contains(&("run/codewire/docker-exec", 0o700)));
         let mounts = docker_root_confined_mounts(&plan).unwrap();
+        assert!(mounts.contains(&ConfinedBindMount {
+            source: super::super::docker_daemon::DOCKER_EXEC_ROOT_PATH.to_owned(),
+            target: format!(
+                "{DOCKER_ROOT_PATH}{}",
+                super::super::docker_daemon::DOCKER_EXEC_ROOT_PATH
+            ),
+            recursive: false,
+        }));
         let expected_home_target = format!(
             "{DOCKER_ROOT_PATH}/{}",
             Path::new(&plan.identity.home)
