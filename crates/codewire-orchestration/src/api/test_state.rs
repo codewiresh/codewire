@@ -62,5 +62,6 @@ pub(crate) async fn offline(pool: PgPool) -> ApiState {
         mesh_network_admission: None,
         artifact_store: None,
         org_otel_test_rate_limiter: Arc::new(super::org_otel::OrgOtelTestRateLimiter::default()),
+        storage_replica_sync_configured: false,
     }
 }

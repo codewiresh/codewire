@@ -1076,6 +1076,7 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         org_otel_test_rate_limiter: Arc::new(
             codewire_orchestration::api::org_otel::OrgOtelTestRateLimiter::default(),
         ),
+        storage_replica_sync_configured: ctx.storage_replica_sync.is_some(),
     };
 
     api_state

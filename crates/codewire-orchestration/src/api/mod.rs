@@ -188,6 +188,10 @@ pub struct ApiState {
     pub artifact_store: Option<Arc<dyn artifacts::storage::ArtifactStore>>,
     /// Per-org sliding-window rate limiter for `OrgOtelService.TestOrgOtelConnection` (#7761).
     pub org_otel_test_rate_limiter: Arc<org_otel::OrgOtelTestRateLimiter>,
+    /// Whether `CODEWIRE_STORAGE_REPLICA_SYNC_URL` is configured on this process.
+    /// `PrepareNodeMaintenance` plans cross-node peer evacuations only when true,
+    /// falling back to same-node hibernation otherwise.
+    pub storage_replica_sync_configured: bool,
 }
 
 /// The deliberately permanent browser-facing routes.

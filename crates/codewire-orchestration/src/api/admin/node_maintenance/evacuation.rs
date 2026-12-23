@@ -235,29 +235,48 @@ fn node_matches_selector(node: &Node, node_selector: &BTreeMap<String, String>) 
         .all(|(key, value)| labels.and_then(|m| m.get(key)) == Some(value))
 }
 
+fn extract_pod_node_selector(pod_spec: &serde_json::Value) -> BTreeMap<String, String> {
+    serde_json::from_value(pod_spec["nodeSelector"].clone()).unwrap_or_default()
+}
+
+fn merge_node_selectors(
+    mut pod_selector: BTreeMap<String, String>,
+    runtime_class_selector: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    pod_selector.extend(runtime_class_selector);
+    pod_selector
+}
+
 async fn load_standard_scheduling_rules(
     state: &ApiState,
     kube: &kube::Client,
-) -> (Vec<Toleration>, BTreeMap<String, String>) {
-    let rendered = render_configured_warm_pool(
+) -> Option<(Vec<Toleration>, BTreeMap<String, String>)> {
+    let rendered = match render_configured_warm_pool(
         &state.sandbox_cfg,
         WorkspaceShape {
             cpu_millicores: 2000,
             memory_mib: 8192,
             disk_gib: 80,
         },
-    );
-    let Ok(rendered) = rendered else {
-        return (Vec::new(), BTreeMap::new());
+    ) {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "node_maintenance: failed to render standard scheduling template for peer discovery; falling back to hibernate"
+            );
+            return None;
+        }
     };
     let pod_spec = &rendered.template["spec"]["podTemplate"]["spec"];
     let tolerations: Vec<Toleration> =
         serde_json::from_value(pod_spec["tolerations"].clone()).unwrap_or_default();
+    let pod_selector = extract_pod_node_selector(pod_spec);
     let runtime_class = pod_spec["runtimeClassName"]
         .as_str()
         .filter(|s| !s.is_empty());
     let Some(class_name) = runtime_class else {
-        return (tolerations, BTreeMap::new());
+        return Some((tolerations, pod_selector));
     };
     match tokio::time::timeout(
         KUBERNETES_TIMEOUT,
@@ -265,21 +284,21 @@ async fn load_standard_scheduling_rules(
     )
     .await
     {
-        Ok(Ok((_, selector))) => (tolerations, selector),
+        Ok(Ok((_, selector))) => Some((tolerations, merge_node_selectors(pod_selector, selector))),
         Ok(Err(error)) => {
             tracing::warn!(
                 runtime_class = class_name,
                 error = %error,
-                "node_maintenance: failed to read RuntimeClass for peer discovery"
+                "node_maintenance: failed to read RuntimeClass for peer discovery; falling back to hibernate"
             );
-            (tolerations, BTreeMap::new())
+            None
         }
         Err(_) => {
             tracing::warn!(
                 runtime_class = class_name,
-                "node_maintenance: timed out reading RuntimeClass for peer discovery"
+                "node_maintenance: timed out reading RuntimeClass for peer discovery; falling back to hibernate"
             );
-            (tolerations, BTreeMap::new())
+            None
         }
     }
 }
@@ -287,14 +306,24 @@ async fn load_standard_scheduling_rules(
 /// Inspect cluster runtime nodes and sandbox-namespace Pods to discover healthy
 /// same-region peer nodes with available CPU/RAM headroom for evacuation.
 ///
-/// Failures during peer discovery log a warning and return an empty peer list
-/// so `PrepareNodeMaintenance` safely falls back to same-node hibernation
-/// instead of blocking maintenance.
+/// Returns an empty peer list when replica sync is not configured or when peer
+/// discovery fails, so `PrepareNodeMaintenance` safely falls back to same-node
+/// hibernation instead of dispatching migrations that cannot execute.
 pub(crate) async fn inspect_peer_nodes(state: &ApiState, source_node: &str) -> PeerClusterSnapshot {
+    if !state.storage_replica_sync_configured {
+        tracing::info!(
+            node = source_node,
+            "node_maintenance: storage replica sync is not configured; falling back to hibernate"
+        );
+        return PeerClusterSnapshot::default();
+    }
     let Some(kube) = state.kube.as_ref() else {
         return PeerClusterSnapshot::default();
     };
-    let (tolerations, node_selector) = load_standard_scheduling_rules(state, kube).await;
+    let Some((tolerations, node_selector)) = load_standard_scheduling_rules(state, kube).await
+    else {
+        return PeerClusterSnapshot::default();
+    };
     let nodes_api: Api<Node> = Api::all(kube.clone());
     let pods_api: Api<Pod> = Api::namespaced(kube.clone(), &state.sandbox_cfg.sandbox_namespace);
 
@@ -369,5 +398,204 @@ pub(crate) async fn inspect_peer_nodes(state: &ApiState, source_node: &str) -> P
     PeerClusterSnapshot {
         source_region,
         peers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use k8s_openapi::api::core::v1::{
+        Container, Node, Pod, PodSpec, PodStatus, ResourceRequirements,
+    };
+    use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+    use serde_json::json;
+
+    use super::{
+        LABEL_ENVIRONMENT_ID, LABEL_TYPE, REGION_LABEL_NODE_PRIMARY, REGION_LABEL_PRIMARY,
+        REGION_LABEL_TOPOLOGY, extract_pod_node_selector, inspect_peer_nodes, merge_node_selectors,
+        node_matches_selector, node_region, summarize_sandbox_pod_usage,
+    };
+
+    fn node_with_labels(labels: &[(&str, &str)]) -> Node {
+        Node {
+            metadata: ObjectMeta {
+                labels: Some(
+                    labels
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn pod_on_node(
+        node_name: Option<&str>,
+        phase: &str,
+        cpu: &str,
+        memory: &str,
+        labels: &[(&str, &str)],
+    ) -> Pod {
+        let mut requests = BTreeMap::new();
+        requests.insert("cpu".to_owned(), Quantity(cpu.to_owned()));
+        requests.insert("memory".to_owned(), Quantity(memory.to_owned()));
+        Pod {
+            metadata: ObjectMeta {
+                labels: Some(
+                    labels
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            spec: Some(PodSpec {
+                node_name: node_name.map(ToOwned::to_owned),
+                containers: vec![Container {
+                    name: "sandbox".to_owned(),
+                    resources: Some(ResourceRequirements {
+                        requests: Some(requests),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            status: Some(PodStatus {
+                phase: Some(phase.to_owned()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn node_region_prefers_node_runtime_region_over_fallbacks() {
+        let all_three = node_with_labels(&[
+            (REGION_LABEL_NODE_PRIMARY, " eu-primary "),
+            (REGION_LABEL_PRIMARY, "eu-legacy"),
+            (REGION_LABEL_TOPOLOGY, "eu-topo"),
+        ]);
+        assert_eq!(node_region(&all_three).as_deref(), Some("eu-primary"));
+
+        let legacy_and_topo = node_with_labels(&[
+            (REGION_LABEL_PRIMARY, "eu-legacy"),
+            (REGION_LABEL_TOPOLOGY, "eu-topo"),
+        ]);
+        assert_eq!(node_region(&legacy_and_topo).as_deref(), Some("eu-legacy"));
+
+        let topo_only = node_with_labels(&[(REGION_LABEL_TOPOLOGY, "eu-topo")]);
+        assert_eq!(node_region(&topo_only).as_deref(), Some("eu-topo"));
+
+        let blank = node_with_labels(&[(REGION_LABEL_NODE_PRIMARY, "   ")]);
+        assert_eq!(node_region(&blank), None);
+    }
+
+    #[test]
+    fn extract_and_merge_node_selectors_combines_pod_and_runtime_class() {
+        let pod_spec = json!({
+            "nodeSelector": {
+                "node.codewire.sh/role": "sandbox",
+                "shared": "from-pod"
+            }
+        });
+        let pod_selector = extract_pod_node_selector(&pod_spec);
+        let rc_selector = BTreeMap::from([
+            ("codewire.sh/runtime".to_owned(), "standard".to_owned()),
+            ("shared".to_owned(), "from-rc".to_owned()),
+        ]);
+        let merged = merge_node_selectors(pod_selector, rc_selector);
+        assert_eq!(
+            merged,
+            BTreeMap::from([
+                ("node.codewire.sh/role".to_owned(), "sandbox".to_owned()),
+                ("codewire.sh/runtime".to_owned(), "standard".to_owned()),
+                ("shared".to_owned(), "from-rc".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn node_matches_selector_requires_all_selector_labels() {
+        let selector = BTreeMap::from([
+            ("node.codewire.sh/role".to_owned(), "sandbox".to_owned()),
+            ("codewire.sh/runtime".to_owned(), "standard".to_owned()),
+        ]);
+        let matching = node_with_labels(&[
+            ("node.codewire.sh/role", "sandbox"),
+            ("codewire.sh/runtime", "standard"),
+            ("extra", "ok"),
+        ]);
+        let missing_one = node_with_labels(&[("node.codewire.sh/role", "sandbox")]);
+        let wrong_value = node_with_labels(&[
+            ("node.codewire.sh/role", "sandbox"),
+            ("codewire.sh/runtime", "confidential"),
+        ]);
+        assert!(node_matches_selector(&matching, &selector));
+        assert!(!node_matches_selector(&missing_one, &selector));
+        assert!(!node_matches_selector(&wrong_value, &selector));
+        assert!(node_matches_selector(&missing_one, &BTreeMap::new()));
+    }
+
+    #[test]
+    fn summarize_sandbox_pod_usage_counts_running_and_pending_workspace_pods() {
+        let pods = vec![
+            pod_on_node(
+                Some("worker-1"),
+                "Running",
+                "2000m",
+                "4Gi",
+                &[(LABEL_TYPE, "workspace"), (LABEL_ENVIRONMENT_ID, "env-1")],
+            ),
+            pod_on_node(
+                Some("worker-1"),
+                "Pending",
+                "1",
+                "2Gi",
+                &[(LABEL_TYPE, "workspace")],
+            ),
+            // Succeeded / Failed / unscheduled pods do not consume active headroom.
+            pod_on_node(
+                Some("worker-1"),
+                "Succeeded",
+                "4000m",
+                "8Gi",
+                &[
+                    (LABEL_TYPE, "workspace"),
+                    (LABEL_ENVIRONMENT_ID, "env-done"),
+                ],
+            ),
+            pod_on_node(
+                None,
+                "Pending",
+                "4000m",
+                "8Gi",
+                &[
+                    (LABEL_TYPE, "workspace"),
+                    (LABEL_ENVIRONMENT_ID, "env-unsched"),
+                ],
+            ),
+        ];
+
+        let usage = summarize_sandbox_pod_usage(&pods);
+        let worker_1 = usage.get("worker-1").expect("worker-1 usage");
+        assert_eq!(worker_1.requested_cpu_millicores, 3_000);
+        assert_eq!(worker_1.requested_memory_mib, 6_144);
+        assert_eq!(worker_1.active_sandboxes, 1);
+    }
+
+    #[tokio::test]
+    async fn inspect_peer_nodes_returns_empty_when_replica_sync_not_configured() {
+        let pool =
+            sqlx::PgPool::connect_lazy("postgres://synthetic@127.0.0.1:1/none").expect("lazy pool");
+        let state = crate::api::test_state::offline(pool).await;
+        assert!(!state.storage_replica_sync_configured);
+
+        let snapshot = inspect_peer_nodes(&state, "worker-1").await;
+        assert!(snapshot.source_region.is_none());
+        assert!(snapshot.peers.is_empty());
     }
 }
