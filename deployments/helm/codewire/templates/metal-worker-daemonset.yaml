@@ -66,6 +66,9 @@ spec:
     spec:
       serviceAccountName: cw-metal-worker
       automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       # Guardrail #2: strictly schedule ONLY on dedicated, tainted `metal-v2`
       # Talos test nodes; explicitly exclude control-plane and confidential
       # nodes, and tolerate ONLY the `metal-v2` taint (never control-plane or
@@ -161,6 +164,8 @@ spec:
             runAsGroup: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
               drop:
                 - ALL

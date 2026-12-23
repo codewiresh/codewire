@@ -496,13 +496,28 @@ async fn main() -> anyhow::Result<()> {
         .map(|raw| raw.trim().to_owned())
         .filter(|raw| !raw.is_empty())
         .map(PathBuf::from);
+    let explicit_igvm_sha256 = std::env::var("CW_METAL_IGVM_SHA256")
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty());
     #[cfg(feature = "hosted-guest")]
-    let resolved_igvm =
-        explicit_igvm.or_else(|| hosted_backend.as_ref().and_then(|h| h.admitted_igvm_path()));
+    let (resolved_igvm, resolved_igvm_sha256) = match explicit_igvm {
+        Some(path) => (Some(path), explicit_igvm_sha256),
+        None => match hosted_backend
+            .as_ref()
+            .and_then(|h| h.admitted_igvm_artifact())
+        {
+            Some(art) => (Some(art.path), explicit_igvm_sha256.or(Some(art.sha256))),
+            None => (None, explicit_igvm_sha256),
+        },
+    };
     #[cfg(not(feature = "hosted-guest"))]
-    let resolved_igvm = explicit_igvm;
+    let (resolved_igvm, resolved_igvm_sha256) = (explicit_igvm, explicit_igvm_sha256);
     if let Some(igvm_path) = resolved_igvm {
         manager = manager.with_igvm_path(igvm_path);
+    }
+    if let Some(igvm_sha256) = resolved_igvm_sha256 {
+        manager = manager.with_igvm_sha256(igvm_sha256);
     }
     #[cfg(feature = "hosted-guest")]
     if let Some(hosted) = hosted_backend {

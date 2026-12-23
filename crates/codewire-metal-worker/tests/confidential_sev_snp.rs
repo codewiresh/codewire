@@ -102,6 +102,7 @@ fn sample_conf_vmm_spec(launch_mode: LaunchMode) -> VmmLaunchSpec {
         netns_path: Some(PathBuf::from(
             "/var/lib/cw-metal-worker/netns/cw-vm-sandbox-conf-1",
         )),
+        cgroup_path: None,
         image_ref: None,
         restore_generation: None,
         inline_binding: None,
@@ -431,6 +432,11 @@ fn admission_gate_audits_and_counts_confidential_denials() {
         &spec,
         &cgroup,
         DiskIoLimits::default(),
+        CloudHypervisorArgs::derive_confinement_posture(
+            std::path::Path::new("/usr/bin/cloud-hypervisor"),
+            &spec,
+            Some(DiskIoLimits::default()),
+        ),
     );
 
     let err = gate
@@ -449,4 +455,173 @@ fn admission_gate_audits_and_counts_confidential_denials() {
     );
     assert_eq!(sink.events().len(), 1);
     assert_eq!(sink.events()[0].reason, "confidential_unsupported_on_node");
+}
+
+#[tokio::test]
+async fn admission_pins_igvm_path_and_lockfile_sha256_fail_closed() {
+    use sha2::{Digest as _, Sha256};
+
+    let tmp = tempfile::tempdir().expect("test fixture");
+    let artifacts = tmp.path().join("runtime/artifacts");
+    fs::create_dir_all(&artifacts).expect("artifacts dir");
+    let kernel_path = artifacts.join("vmlinux");
+    fs::write(&kernel_path, b"fake-vmlinux").expect("write kernel");
+    let pinned_igvm = artifacts.join("stage0.igvm");
+    let igvm_bytes = b"trusted-stage0-igvm-image-bytes";
+    fs::write(&pinned_igvm, igvm_bytes).expect("write igvm");
+    let expected_sha256 = {
+        let digest = Sha256::digest(igvm_bytes);
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    };
+    let arbitrary_file = tmp.path().join("arbitrary-host-file.bin");
+    fs::write(&arbitrary_file, b"arbitrary-host-file").expect("write arbitrary file");
+    let symlink_igvm = artifacts.join("stage0-link.igvm");
+    std::os::unix::fs::symlink(&pinned_igvm, &symlink_igvm).expect("symlink igvm");
+
+    let mut cfg = test_config(tmp.path());
+    cfg.kernel_path = kernel_path;
+    let vm_state_dir = cfg.state_root.join("vms/sandbox-conf-1");
+    fs::create_dir_all(&vm_state_dir).expect("vm state dir");
+    let disk_path = vm_state_dir.join("disk.raw");
+    fs::write(&disk_path, b"fake-disk").expect("write disk");
+    let init_data_disk_path = vm_state_dir.join(INIT_DATA_DISK_FILENAME);
+    fs::write(&init_data_disk_path, b"fake-init-data").expect("write init_data");
+
+    let cgroup = CgroupHandle {
+        path: PathBuf::from("/sys/fs/cgroup/cw-metal-worker/sandbox-conf-1"),
+        cpu_quota_us: 200_000,
+        cpu_period_us: 100_000,
+        memory_max_bytes: (4096 + 128) * 1024 * 1024,
+        pids_max: 256,
+    };
+
+    let make_req = |igvm_path: PathBuf| {
+        let mut spec = sample_conf_vmm_spec(LaunchMode::ColdBoot);
+        spec.vm_state_dir = vm_state_dir.clone();
+        spec.kernel_path = cfg.kernel_path.clone();
+        spec.disk_path = disk_path.clone();
+        let conf = spec.confidential.as_mut().expect("test fixture");
+        conf.igvm_path = igvm_path;
+        conf.init_data_disk_path = init_data_disk_path.clone();
+        let posture = CloudHypervisorArgs::derive_confinement_posture(
+            std::path::Path::new("/usr/bin/cloud-hypervisor"),
+            &spec,
+            Some(DiskIoLimits::default()),
+        );
+        VmAdmissionRequest::for_launch(
+            &cfg.node_name,
+            "org-conf-1",
+            &spec,
+            &cgroup,
+            DiskIoLimits::default(),
+            posture,
+        )
+    };
+
+    // 1. No pinned_igvm_path configured -> fail closed.
+    let unpinned_gate = VmAdmissionGate::new(
+        VmAdmissionPolicy::from_worker_config(&cfg, true).with_sev_snp_capable(true),
+    )
+    .expect("gate");
+    let err = unpinned_gate
+        .admit(&make_req(pinned_igvm.clone()))
+        .expect_err("unpinned node must deny confidential launch");
+    assert!(matches!(
+        err,
+        WorkerError::AdmissionDenied {
+            reason: "untrusted_igvm_path",
+            ..
+        }
+    ));
+
+    // 2. Arbitrary host regular file -> denied even when pinned_igvm_path is set.
+    let pinned_gate = VmAdmissionGate::new(
+        VmAdmissionPolicy::from_worker_config(&cfg, true)
+            .with_sev_snp_capable(true)
+            .with_pinned_igvm_path(pinned_igvm.clone())
+            .with_pinned_igvm_sha256(expected_sha256.clone()),
+    )
+    .expect("gate");
+    let err = pinned_gate
+        .admit(&make_req(arbitrary_file.clone()))
+        .expect_err("arbitrary host file must be denied");
+    assert!(matches!(
+        err,
+        WorkerError::AdmissionDenied {
+            reason: "untrusted_igvm_path",
+            ..
+        }
+    ));
+
+    // 3. Symlink to pinned IGVM -> denied.
+    let err = pinned_gate
+        .admit(&make_req(symlink_igvm))
+        .expect_err("symlink igvm must be denied");
+    assert!(matches!(
+        err,
+        WorkerError::AdmissionDenied {
+            reason: "untrusted_igvm_path",
+            ..
+        }
+    ));
+
+    // 4. Digest mismatch -> denied.
+    let wrong_digest_gate = VmAdmissionGate::new(
+        VmAdmissionPolicy::from_worker_config(&cfg, true)
+            .with_sev_snp_capable(true)
+            .with_pinned_igvm_path(pinned_igvm.clone())
+            .with_pinned_igvm_sha256("f".repeat(64)),
+    )
+    .expect("gate");
+    let err = wrong_digest_gate
+        .admit(&make_req(pinned_igvm.clone()))
+        .expect_err("digest mismatch must be denied");
+    assert!(matches!(
+        err,
+        WorkerError::AdmissionDenied {
+            reason: "untrusted_igvm_path",
+            ..
+        }
+    ));
+
+    // 5. Exact pinned path + matching SHA-256 -> admitted.
+    pinned_gate
+        .admit(&make_req(pinned_igvm.clone()))
+        .expect("pinned IGVM with matching digest must be admitted");
+
+    // 6. Manager rejects RPC-supplied igvm_path override outside pinned path.
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_sev_snp_capable(true);
+    let manager = MetalVmManager::new(
+        cfg,
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        vmm,
+    )
+    .expect("manager")
+    .with_igvm_path(pinned_igvm)
+    .with_igvm_sha256(expected_sha256);
+
+    let mut rpc_override = confidential_create_req("sandbox-conf-rpc-override");
+    rpc_override
+        .confidential
+        .as_mut()
+        .expect("test fixture")
+        .igvm_path = Some(arbitrary_file.display().to_string());
+    let err = manager
+        .create_vm(rpc_override)
+        .await
+        .expect_err("RPC override of igvm_path must be denied");
+    assert!(matches!(
+        err,
+        WorkerError::AdmissionDenied {
+            reason: "untrusted_igvm_path",
+            ..
+        }
+    ));
 }

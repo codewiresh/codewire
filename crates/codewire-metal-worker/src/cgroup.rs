@@ -4,7 +4,7 @@
 //! `cpu.max`, `memory.max`, and `pids.max`, and atomic teardown via
 //! `cgroup.kill`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -348,6 +348,23 @@ pub trait CgroupManager: Send + Sync {
         Ok(CgroupVmStats::default())
     }
     fn attach_pid(&self, handle: &CgroupHandle, pid: u32) -> Result<(), WorkerError>;
+    /// Attach `root_pid` and all currently running descendant processes
+    /// (e.g. a claimed warm-pool `__metal-hosted-supervisor` plus its
+    /// `cloud-hypervisor` and `__network-worker` children) to `handle`.
+    fn attach_process_tree(&self, handle: &CgroupHandle, root_pid: u32) -> Result<(), WorkerError> {
+        self.attach_pid(handle, root_pid)?;
+        for descendant in collect_descendant_pids(root_pid) {
+            if let Err(err) = self.attach_pid(handle, descendant) {
+                // Descendants may exit concurrently while walking /proc; ignore
+                // missing-process errors while surfacing real cgroup failures.
+                let is_gone = matches!(&err, WorkerError::Cgroup(msg) if msg.contains("No such process") || msg.contains("os error 3"));
+                if !is_gone {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
     fn destroy(&self, handle: &CgroupHandle) -> Result<(), WorkerError>;
     /// Effective cgroup v2 memory ceiling (MiB) enclosing this worker, if a
     /// finite numeric `memory.max` cap is enforced (e.g. Kubernetes Pod limit).
@@ -593,11 +610,163 @@ fn write_cgroup_file(dir: &Path, name: &str, content: &str) -> Result<(), Worker
         .map_err(|err| WorkerError::Cgroup(format!("write {}: {err}", path.display())))
 }
 
+/// Open `<cgroup_dir>/cgroup.procs` with `O_CLOEXEC | O_NOFOLLOW` before
+/// `fork` so a `pre_exec` hook can attach the forked child (and therefore all
+/// future descendants) into its per-VM cgroup v2 slice before `exec` and
+/// before dropping root privileges.
+///
+/// Returns `Ok(None)` when `cgroup.procs` does not exist (e.g. in-memory test
+/// cgroups); fails closed when `cgroup.procs` exists or `cgroup_dir` is a live
+/// cgroup v2 directory but cannot be opened.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_cgroup_procs_for_pre_exec(
+    cgroup_dir: &Path,
+) -> Result<Option<std::fs::File>, WorkerError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let procs_path = cgroup_dir.join("cgroup.procs");
+    if !procs_path.exists() {
+        if cgroup_dir.join("cgroup.controllers").exists() {
+            return Err(WorkerError::Cgroup(format!(
+                "cgroup v2 directory {} missing cgroup.procs",
+                cgroup_dir.display()
+            )));
+        }
+        return Ok(None);
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&procs_path)
+        .map_err(|err| {
+            WorkerError::Cgroup(format!(
+                "open {} for pre_exec attach: {err}",
+                procs_path.display()
+            ))
+        })?;
+    Ok(Some(file))
+}
+
+/// Write the calling child's PID to an open `cgroup.procs` file descriptor
+/// using strictly async-signal-safe syscalls and stack-only formatting.
+///
+/// # Safety
+/// `fd` must be a valid open writable file descriptor referring to a cgroup v2
+/// `cgroup.procs` file (or test sink).
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn write_self_to_cgroup_procs_fd(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `getpid` is async-signal-safe and always succeeds.
+    let pid = unsafe { libc::getpid() };
+    let mut pid_u64 = u64::try_from(pid).unwrap_or(0);
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    pos -= 1;
+    buf[pos] = b'\n';
+    if pid_u64 == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while pid_u64 > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (pid_u64 % 10) as u8;
+            pid_u64 /= 10;
+        }
+    }
+    let slice = &buf[pos..];
+    let mut written = 0usize;
+    while written < slice.len() {
+        // SAFETY: `slice[written..]` is valid readable stack memory for the
+        // duration of the `write` syscall.
+        let n = unsafe {
+            libc::write(
+                fd,
+                slice.as_ptr().add(written).cast(),
+                slice.len() - written,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "short write to cgroup.procs",
+            ));
+        }
+        written += n as usize;
+    }
+    Ok(())
+}
+
+/// Parse the parent PID (`ppid`, field 4) from a Linux `/proc/<pid>/stat`
+/// line, handling process names (`comm`) containing spaces or parentheses.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    // Fields after `)`: `<state> <ppid> ...`
+    after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+/// Collect all currently running descendant PIDs of `root_pid` on Linux by
+/// scanning `/proc/<pid>/stat` parent links and walking breadth-first from
+/// `root_pid`. Works on all Linux kernels regardless of `CONFIG_PROC_CHILDREN`.
+/// Returns an empty vector on non-Linux or when `/proc` is unavailable.
+pub fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(proc_entries) = fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+        for entry in proc_entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            if let Some(ppid) = parse_proc_stat_ppid(&stat) {
+                children_by_parent.entry(ppid).or_default().push(pid);
+            }
+        }
+
+        let mut visited = HashSet::new();
+        visited.insert(root_pid);
+        let mut queue = VecDeque::new();
+        queue.push_back(root_pid);
+        let mut descendants = Vec::new();
+        while let Some(pid) = queue.pop_front() {
+            if let Some(children) = children_by_parent.get(&pid) {
+                for &child_pid in children {
+                    if visited.insert(child_pid) {
+                        descendants.push(child_pid);
+                        queue.push_back(child_pid);
+                    }
+                }
+            }
+        }
+        descendants
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root_pid;
+        Vec::new()
+    }
+}
+
 /// In-memory cgroup v2 manager for unit tests and throughput benchmarks.
 #[derive(Debug, Default)]
 pub struct InMemoryCgroupManager {
     slices: Mutex<HashMap<PathBuf, CgroupHandle>>,
     synthetic_stats: Mutex<HashMap<PathBuf, CgroupVmStats>>,
+    attached_pids: Mutex<HashMap<PathBuf, Vec<u32>>>,
     memory_limit_mib: Option<u32>,
 }
 
@@ -608,6 +777,7 @@ impl InMemoryCgroupManager {
         Self {
             slices: Mutex::new(HashMap::new()),
             synthetic_stats: Mutex::new(HashMap::new()),
+            attached_pids: Mutex::new(HashMap::new()),
             memory_limit_mib: Some(limit_mib),
         }
     }
@@ -634,6 +804,15 @@ impl InMemoryCgroupManager {
             .unwrap_or_else(PoisonError::into_inner)
             .get(path)
             .cloned()
+    }
+
+    pub fn attached_pids(&self, path: &Path) -> Vec<u32> {
+        self.attached_pids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -688,7 +867,13 @@ impl CgroupManager for InMemoryCgroupManager {
             .unwrap_or_default())
     }
 
-    fn attach_pid(&self, _handle: &CgroupHandle, _pid: u32) -> Result<(), WorkerError> {
+    fn attach_pid(&self, handle: &CgroupHandle, pid: u32) -> Result<(), WorkerError> {
+        self.attached_pids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(handle.path.clone())
+            .or_default()
+            .push(pid);
         Ok(())
     }
 
@@ -698,6 +883,10 @@ impl CgroupManager for InMemoryCgroupManager {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&handle.path);
         self.synthetic_stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&handle.path);
+        self.attached_pids
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&handle.path);
@@ -722,8 +911,8 @@ fn is_container_cgroup_ns_entry(proc_self_cgroup: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_container_cgroup_ns_entry, mount_cgroup2, parse_cpu_stat, parse_io_stat,
-        parse_psi_pressure, read_cgroup_v2_stats,
+        collect_descendant_pids, is_container_cgroup_ns_entry, mount_cgroup2, parse_cpu_stat,
+        parse_io_stat, parse_psi_pressure, read_cgroup_v2_stats,
     };
 
     #[test]
@@ -805,6 +994,77 @@ mod tests {
         assert!(
             err.contains("mount cgroup2"),
             "unexpected mount_cgroup2 error: {err}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pre_exec_cgroup_procs_attach_writes_child_pid_before_exec() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let procs_path = dir.path().join("cgroup.procs");
+        std::fs::write(&procs_path, "").unwrap();
+
+        let procs_file = super::open_cgroup_procs_for_pre_exec(dir.path())
+            .unwrap()
+            .expect("cgroup.procs should open");
+        let raw_fd = procs_file.as_raw_fd();
+
+        let mut cmd = Command::new("/bin/true");
+        // SAFETY: `write_self_to_cgroup_procs_fd` and `close` are
+        // async-signal-safe with no heap allocation.
+        unsafe {
+            cmd.pre_exec(move || {
+                super::write_self_to_cgroup_procs_fd(raw_fd)?;
+                let _ = libc::close(raw_fd);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let child_pid = child.id();
+        drop(procs_file);
+        let status = child.wait().unwrap();
+        assert!(status.success());
+
+        let written = std::fs::read_to_string(&procs_path).unwrap();
+        assert_eq!(written, format!("{child_pid}\n"));
+    }
+
+    #[test]
+    fn parse_proc_stat_ppid_handles_spaces_and_parens_in_comm() {
+        assert_eq!(
+            super::parse_proc_stat_ppid("2862 (sleep) S 2858 2858 1 0 -1"),
+            Some(2858)
+        );
+        assert_eq!(
+            super::parse_proc_stat_ppid("42 (weird (proc) name) R 100 100"),
+            Some(100)
+        );
+        assert_eq!(super::parse_proc_stat_ppid("malformed"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn collect_descendant_pids_finds_spawned_child() {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/bin/sleep")
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let descendants = collect_descendant_pids(std::process::id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            descendants.contains(&child_pid),
+            "expected child pid {child_pid} in descendants {descendants:?}"
         );
     }
 }

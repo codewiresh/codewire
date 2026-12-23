@@ -124,6 +124,10 @@ pub struct VmmLaunchSpec {
     /// Per-VM Linux network namespace path entered via `setns(CLONE_NEWNET)` in
     /// `pre_exec` before dropping privileges. Mandatory for real KVM launches.
     pub netns_path: Option<PathBuf>,
+    /// Per-VM cgroup v2 leaf directory entered via `cgroup.procs` in `pre_exec`
+    /// before dropping privileges so the supervisor, VMM, and all helper
+    /// descendants are born inside the VM's CPU/memory/PID cap.
+    pub cgroup_path: Option<PathBuf>,
     /// Optional arbitrary OCI image reference (`None` boots the baked default
     /// `systemd` workspace image).
     pub image_ref: Option<String>,
@@ -173,7 +177,46 @@ impl CloudHypervisorArgs {
         Self::build_inner(binary, spec, Some(io_limits))
     }
 
+    /// Derive the actual [`crate::admission::VmmConfinementPosture`] from the
+    /// Cloud Hypervisor CLI arguments constructed for `spec`.
+    pub fn derive_confinement_posture(
+        binary: &Path,
+        spec: &VmmLaunchSpec,
+        io_limits: Option<DiskIoLimits>,
+    ) -> crate::admission::VmmConfinementPosture {
+        match Self::build_raw(binary, spec, io_limits) {
+            Ok(raw) => crate::admission::VmmConfinementPosture::from_cloud_hypervisor_args(&raw),
+            Err(_) => {
+                // Non-confinement spec validation failures (e.g. invalid
+                // resources, missing snapshot_dir, or confidential non-ColdBoot)
+                // still have the mandatory base confinement prefix; let
+                // VmAdmissionGate report the specific non-confinement deny
+                // reason rather than masking it.
+                let base = Self {
+                    binary: binary.to_path_buf(),
+                    args: vec![
+                        "--seccomp".to_owned(),
+                        "true".to_owned(),
+                        "--landlock".to_owned(),
+                    ],
+                    api_socket: spec.vm_state_dir.join("ch.sock"),
+                };
+                crate::admission::VmmConfinementPosture::from_cloud_hypervisor_args(&base)
+            }
+        }
+    }
+
     fn build_inner(
+        binary: &Path,
+        spec: &VmmLaunchSpec,
+        io_limits: Option<DiskIoLimits>,
+    ) -> Result<Self, WorkerError> {
+        let built = Self::build_raw(binary, spec, io_limits)?;
+        built.validate_guardrails()?;
+        Ok(built)
+    }
+
+    fn build_raw(
         binary: &Path,
         spec: &VmmLaunchSpec,
         io_limits: Option<DiskIoLimits>,
@@ -338,13 +381,11 @@ impl CloudHypervisorArgs {
             }
         }
 
-        let built = Self {
+        Ok(Self {
             binary: binary.to_path_buf(),
             args,
             api_socket,
-        };
-        built.validate_guardrails()?;
-        Ok(built)
+        })
     }
 
     /// Enforce mandatory Milestone 1 VMM guardrails before spawn.
@@ -588,6 +629,25 @@ pub trait VmmBackend: Send + Sync {
     fn requires_existing_artifact_paths(&self) -> bool {
         true
     }
+    /// Derive the actual VMM confinement posture for `spec` from the backend's
+    /// built launch arguments/configuration before calling `VmAdmissionGate`.
+    fn confinement_posture(
+        &self,
+        spec: &VmmLaunchSpec,
+        io_limits: DiskIoLimits,
+    ) -> crate::admission::VmmConfinementPosture {
+        CloudHypervisorArgs::derive_confinement_posture(
+            Path::new("/usr/bin/cloud-hypervisor"),
+            spec,
+            Some(io_limits),
+        )
+    }
+    /// Optional per-VM supervisor process PID (e.g. `__metal-hosted-supervisor`)
+    /// that owns the VMM and helper children (`__network-worker`) so cgroup
+    /// attachment covers the entire per-VM process tree.
+    fn supervisor_pid(&self, _vm_id: &str) -> Option<u32> {
+        None
+    }
     /// Whether `receive_migration`/`send_migration` speak a real socket stream
     /// (blocking until EOF) and therefore must be bridged across nodes via the
     /// encrypted `cwmig://` tunnel with an asynchronous target receive task.
@@ -726,6 +786,11 @@ impl VmmBackend for CloudHypervisorBackend {
                     ))
                 })?;
             let netns_raw_fd = netns_file.as_raw_fd();
+            let cgroup_procs_file = match spec.cgroup_path.as_deref() {
+                Some(cg_dir) => crate::cgroup::open_cgroup_procs_for_pre_exec(cg_dir)?,
+                None => None,
+            };
+            let cgroup_procs_raw_fd = cgroup_procs_file.as_ref().map(|f| f.as_raw_fd());
 
             let identity = MetalVmmIdentity::new(spec.uid_slot.uid, spec.uid_slot.gid)
                 .map_err(|err| WorkerError::Vmm(format!("invalid VMM UID/GID: {err}")))?;
@@ -773,10 +838,14 @@ impl VmmBackend for CloudHypervisorBackend {
 
             // SAFETY: `pre_exec` runs between `fork` and `exec` and invokes
             // only async-signal-safe syscalls on pre-built values (`netns_raw_fd`,
-            // `identity`, `fs_domain`, `seccomp`) without allocating or taking
-            // any locks.
+            // `cgroup_procs_raw_fd`, `identity`, `fs_domain`, `seccomp`) without
+            // allocating or taking any locks.
             unsafe {
                 command.pre_exec(move || {
+                    if let Some(cg_fd) = cgroup_procs_raw_fd {
+                        crate::cgroup::write_self_to_cgroup_procs_fd(cg_fd)?;
+                        let _ = libc::close(cg_fd);
+                    }
                     if libc::setns(netns_raw_fd, libc::CLONE_NEWNET) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -791,6 +860,7 @@ impl VmmBackend for CloudHypervisorBackend {
             let child = command
                 .spawn()
                 .map_err(|err| WorkerError::Vmm(format!("spawn cloud-hypervisor: {err}")))?;
+            drop(cgroup_procs_file);
             drop(netns_file);
             let pid = child.id();
             self.children
@@ -955,6 +1025,14 @@ impl VmmBackend for CloudHypervisorBackend {
         crate::confidential::probe_host_sev_snp()
     }
 
+    fn confinement_posture(
+        &self,
+        spec: &VmmLaunchSpec,
+        _io_limits: DiskIoLimits,
+    ) -> crate::admission::VmmConfinementPosture {
+        CloudHypervisorArgs::derive_confinement_posture(&self.binary, spec, None)
+    }
+
     fn supports_external_uffd_restore(&self) -> bool {
         true
     }
@@ -990,6 +1068,8 @@ pub struct InProcessVmmBackend {
     warm_pool_hints: Mutex<Vec<WarmPoolSlotHint>>,
     cached_oci_images: Mutex<Vec<String>>,
     synthetic_counters: Mutex<HashMap<String, ch_api::VmCounters>>,
+    confinement_override: Mutex<Option<crate::admission::VmmConfinementPosture>>,
+    supervisor_pids: Mutex<HashMap<String, u32>>,
 }
 
 impl InProcessVmmBackend {
@@ -1002,6 +1082,8 @@ impl InProcessVmmBackend {
             warm_pool_hints: Mutex::new(Vec::new()),
             cached_oci_images: Mutex::new(Vec::new()),
             synthetic_counters: Mutex::new(HashMap::new()),
+            confinement_override: Mutex::new(None),
+            supervisor_pids: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1011,6 +1093,27 @@ impl InProcessVmmBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(vm_id.to_owned(), counters);
+    }
+
+    /// Override the confinement posture returned by [`VmmBackend::confinement_posture`]
+    /// for negative admission tests.
+    pub fn set_confinement_posture(
+        &self,
+        posture: Option<crate::admission::VmmConfinementPosture>,
+    ) {
+        *self
+            .confinement_override
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = posture;
+    }
+
+    /// Register a synthetic supervisor PID for `vm_id` so cgroup attachment
+    /// tests can verify both supervisor and VMM PIDs are attached.
+    pub fn set_supervisor_pid(&self, vm_id: &str, pid: u32) {
+        self.supervisor_pids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id.to_owned(), pid);
     }
 
     /// Configure synthetic AMD SEV-SNP capability reported by
@@ -1196,6 +1299,33 @@ impl VmmBackend for InProcessVmmBackend {
         self.sev_snp_capable.load(Ordering::Acquire)
     }
 
+    fn confinement_posture(
+        &self,
+        spec: &VmmLaunchSpec,
+        io_limits: DiskIoLimits,
+    ) -> crate::admission::VmmConfinementPosture {
+        if let Some(posture) = *self
+            .confinement_override
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return posture;
+        }
+        CloudHypervisorArgs::derive_confinement_posture(
+            Path::new("/usr/bin/cloud-hypervisor"),
+            spec,
+            Some(io_limits),
+        )
+    }
+
+    fn supervisor_pid(&self, vm_id: &str) -> Option<u32> {
+        self.supervisor_pids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .copied()
+    }
+
     fn uses_stream_transport(&self) -> bool {
         false
     }
@@ -1260,6 +1390,7 @@ mod tests {
             netns_path: Some(PathBuf::from(
                 "/var/lib/cw-metal-worker/netns/cw-vm-sandbox-test-1",
             )),
+            cgroup_path: None,
             image_ref: None,
             restore_generation: None,
             inline_binding: None,

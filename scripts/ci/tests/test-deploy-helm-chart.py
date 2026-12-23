@@ -1299,9 +1299,14 @@ class ChartEquivalence(unittest.TestCase):
         self.assertIn(("node-role.kubernetes.io/master", "DoesNotExist"), exprs)
         self.assertIn(("node.codewire.sh/confidential-snp", "DoesNotExist"), exprs)
 
+        self.assertEqual(
+            pod_spec["securityContext"]["seccompProfile"],
+            {"type": "RuntimeDefault"},
+        )
         sc = pod_spec["containers"][0]["securityContext"]
         self.assertIs(sc["allowPrivilegeEscalation"], False)
         self.assertIs(sc["readOnlyRootFilesystem"], True)
+        self.assertEqual(sc["seccompProfile"], {"type": "RuntimeDefault"})
         self.assertIn("ALL", sc["capabilities"]["drop"])
         self.assertNotIn("SYS_MODULE", sc["capabilities"]["add"])
 
@@ -1371,11 +1376,21 @@ class ChartEquivalence(unittest.TestCase):
         self.assertIn(("node-role.kubernetes.io/master", "DoesNotExist"), exprs)
         self.assertIn(("node.codewire.sh/confidential-snp", "DoesNotExist"), exprs)
 
+        self.assertEqual(
+            pod_spec["securityContext"]["seccompProfile"],
+            {"type": "RuntimeDefault"},
+        )
+        for init_container in pod_spec.get("initContainers", []):
+            self.assertEqual(
+                init_container["securityContext"]["seccompProfile"],
+                {"type": "RuntimeDefault"},
+            )
         container = pod_spec["containers"][0]
         self.assertIn("@sha256:", container["image"])
         sc = container["securityContext"]
         self.assertIs(sc["allowPrivilegeEscalation"], False)
         self.assertIs(sc["readOnlyRootFilesystem"], True)
+        self.assertEqual(sc["seccompProfile"], {"type": "RuntimeDefault"})
         self.assertIn("ALL", sc["capabilities"]["drop"])
         self.assertNotIn("SYS_MODULE", sc["capabilities"]["add"])
 

@@ -24,22 +24,61 @@ use crate::hosted_guest::{HostedSupervisorReply, write_supervisor_reply};
 use crate::types::LaunchMode;
 use crate::vmm::VmmLaunchSpec;
 
-/// Resolve the node's admitted IGVM firmware path (`stage0.igvm`) from
-/// `<runtime_root>/artifacts.lock`.
+/// Admitted IGVM firmware artifact resolved from `<runtime_root>/artifacts.lock`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedIgvmArtifact {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+/// Resolve the node's admitted IGVM firmware path and lockfile SHA-256 digest
+/// (`stage0.igvm`) from `<runtime_root>/artifacts.lock`.
 ///
 /// Fails closed to `None` when `artifacts.lock` is missing or unreadable, when
-/// no `igvm` entry is declared, or when the target file is missing or is a
-/// symlink.
-pub fn resolve_admitted_igvm_path(runtime_root: &Path) -> Option<PathBuf> {
+/// no `igvm` entry is declared, when the relative path contains traversal
+/// components, when the target file is missing/symlinked/escapes
+/// `<runtime_root>/artifacts`, or when the declared SHA-256 is malformed.
+pub fn resolve_admitted_igvm_artifact(runtime_root: &Path) -> Option<AdmittedIgvmArtifact> {
     let lock_path = runtime_root.join("artifacts.lock");
     let lock = ArtifactLock::read(&lock_path).ok()?;
     let igvm_spec = lock.igvm.as_ref()?;
-    let candidate = runtime_root.join("artifacts").join(&igvm_spec.path);
+    if igvm_spec.path.is_absolute()
+        || igvm_spec.path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::CurDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+    let artifacts_root = runtime_root.join("artifacts");
+    let candidate = artifacts_root.join(&igvm_spec.path);
     let meta = fs::symlink_metadata(&candidate).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return None;
     }
-    Some(candidate)
+    let canon_root = fs::canonicalize(&artifacts_root).ok()?;
+    let canon_candidate = fs::canonicalize(&candidate).ok()?;
+    if !canon_candidate.starts_with(&canon_root) || canon_candidate == canon_root {
+        return None;
+    }
+    if !crate::confidential::is_valid_host_data_hex(&igvm_spec.sha256) {
+        return None;
+    }
+    Some(AdmittedIgvmArtifact {
+        path: candidate,
+        sha256: igvm_spec.sha256.clone(),
+    })
+}
+
+/// Resolve the node's admitted IGVM firmware path (`stage0.igvm`) from
+/// `<runtime_root>/artifacts.lock`.
+pub fn resolve_admitted_igvm_path(runtime_root: &Path) -> Option<PathBuf> {
+    resolve_admitted_igvm_artifact(runtime_root).map(|art| art.path)
 }
 
 /// Validate confidential launch invariants and stage `<engine_root>/init_data.toml`
@@ -177,6 +216,7 @@ mod tests {
             disk_path: dir.join("rootfs.raw"),
             snapshot_dir: None,
             netns_path: None,
+            cgroup_path: None,
             image_ref: None,
             restore_generation: None,
             inline_binding: None,

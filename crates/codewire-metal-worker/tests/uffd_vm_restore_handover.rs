@@ -852,6 +852,7 @@ async fn confidential_sev_snp_unconditionally_refuses_uffd_lazy_wake_at_every_la
         disk_path: cfg.state_root.join("vms/vm-conf-uffd/disk.raw"),
         snapshot_dir: Some(cfg.snapshot_root.join("snap-1")),
         netns_path: None,
+        cgroup_path: None,
         image_ref: None,
         restore_generation: None,
         inline_binding: None,
@@ -868,6 +869,11 @@ async fn confidential_sev_snp_unconditionally_refuses_uffd_lazy_wake_at_every_la
             &spec,
             &cg,
             DiskIoLimits::default(),
+            CloudHypervisorArgs::derive_confinement_posture(
+                Path::new("/usr/bin/cloud-hypervisor"),
+                &spec,
+                Some(DiskIoLimits::default()),
+            ),
         ))
         .expect_err("confidential UffdLazyWake must be denied");
     assert!(matches!(

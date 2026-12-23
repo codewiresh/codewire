@@ -392,14 +392,30 @@ impl MetalVmManager {
             .policy()
             .clone()
             .with_sev_snp_capable(capable);
-        self.admission = Arc::new(VmAdmissionGate::new(policy)?);
+        self.admission = Arc::new(self.admission.with_updated_policy(policy));
         Ok(self)
     }
 
     /// Configure the node's admitted IGVM firmware path (`stage0.igvm`) used
-    /// when confidential SEV-SNP launch requests omit an explicit override (#8399).
+    /// when confidential SEV-SNP launch requests omit an explicit override and
+    /// pinned by [`VmAdmissionGate`] (#8399, #8576).
     pub fn with_igvm_path(mut self, path: PathBuf) -> Self {
-        self.igvm_path = Some(path);
+        self.igvm_path = Some(path.clone());
+        let policy = self.admission.policy().clone().with_pinned_igvm_path(path);
+        self.admission = Arc::new(self.admission.with_updated_policy(policy));
+        self
+    }
+
+    /// Pin the expected lowercase 64-hex SHA-256 digest of the admitted IGVM
+    /// firmware image (typically loaded from `artifacts.lock`) in
+    /// [`VmAdmissionGate`] (#8576).
+    pub fn with_igvm_sha256(mut self, sha256: String) -> Self {
+        let policy = self
+            .admission
+            .policy()
+            .clone()
+            .with_pinned_igvm_sha256(sha256);
+        self.admission = Arc::new(self.admission.with_updated_policy(policy));
         self
     }
 
@@ -445,13 +461,16 @@ impl MetalVmManager {
             self.config.max_vms.clamp(4_096, 10_000)
         };
         self.uid_pool = UidPool::new_with_cooldown(self.config.uid_base, pool_capacity, cooldown)?;
-        self.admission = Arc::new(VmAdmissionGate::new(
-            VmAdmissionPolicy::from_worker_config_with_uid_capacity(
-                &self.config,
-                pool_capacity,
-                self.vmm.requires_existing_artifact_paths(),
-            ),
-        )?);
+        let prev = self.admission.policy().clone();
+        let mut updated = VmAdmissionPolicy::from_worker_config_with_uid_capacity(
+            &self.config,
+            pool_capacity,
+            self.vmm.requires_existing_artifact_paths(),
+        )
+        .with_sev_snp_capable(prev.sev_snp_capable);
+        updated.pinned_igvm_path = prev.pinned_igvm_path;
+        updated.pinned_igvm_sha256 = prev.pinned_igvm_sha256;
+        self.admission = Arc::new(self.admission.with_updated_policy(updated));
         Ok(self)
     }
 
@@ -983,18 +1002,22 @@ impl MetalVmManager {
             disk_path,
             snapshot_dir,
             netns_path: Some(netns.path.clone()),
+            cgroup_path: Some(cgroup.path.clone()),
             image_ref: req.image_ref.clone(),
             restore_generation,
             inline_binding: verified_inline_binding,
             confidential: confidential_vmm.clone(),
         };
 
+        let io_limits = DiskIoLimits::default();
+        let confinement = self.vmm.confinement_posture(&launch_spec, io_limits);
         let admission_req = VmAdmissionRequest::for_launch(
             &self.config.node_name,
             &req.organization_id,
             &launch_spec,
             &cgroup,
-            DiskIoLimits::default(),
+            io_limits,
+            confinement,
         );
         self.admission.admit(&admission_req)?;
 
@@ -1116,6 +1139,13 @@ impl MetalVmManager {
                 let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
                 return Err(err);
             }
+        }
+
+        if let Some(supervisor_pid) = self.vmm.supervisor_pid(&req.vm_id)
+            && let Err(err) = self.cgroups.attach_process_tree(&cgroup, supervisor_pid)
+        {
+            let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
+            return Err(err);
         }
 
         if let Err(err) = self.cgroups.attach_pid(&cgroup, vmm_handle.pid) {
@@ -1355,6 +1385,7 @@ impl MetalVmManager {
                     disk_path: vm.vm_state_dir.join("disk.raw"),
                     snapshot_dir,
                     netns_path: Some(vm.netns.path.clone()),
+                    cgroup_path: Some(vm.cgroup.path.clone()),
                     image_ref: vm.record.image_ref.clone(),
                     restore_generation: vm.restore_generation,
                     inline_binding: None,
@@ -1368,12 +1399,15 @@ impl MetalVmManager {
             )
         };
 
+        let io_limits = DiskIoLimits::default();
+        let confinement = self.vmm.confinement_posture(&launch_spec, io_limits);
         let admission_req = VmAdmissionRequest::for_launch(
             &self.config.node_name,
             &organization_id,
             &launch_spec,
             &cgroup,
-            DiskIoLimits::default(),
+            io_limits,
+            confinement,
         );
         if let Err(err) = self.admission.admit(&admission_req) {
             self.rollback_start_vm(
@@ -1471,6 +1505,11 @@ impl MetalVmManager {
                     let uid_check: Result<(), WorkerError> = Ok(());
 
                     if let Err(err) = uid_check {
+                        Err((err, true))
+                    } else if let Some(supervisor_pid) = self.vmm.supervisor_pid(vm_id)
+                        && let Err(err) =
+                            self.cgroups.attach_process_tree(&vm.cgroup, supervisor_pid)
+                    {
                         Err((err, true))
                     } else if let Err(err) = self.cgroups.attach_pid(&vm.cgroup, handle.pid) {
                         Err((err, true))

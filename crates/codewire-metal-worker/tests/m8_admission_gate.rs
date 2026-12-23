@@ -80,6 +80,8 @@ impl Fixture {
             uid_range_end: DEFAULT_UID_BASE + 128,
             require_existing_paths,
             sev_snp_capable: false,
+            pinned_igvm_path: None,
+            pinned_igvm_sha256: None,
         };
         let metrics = Arc::new(AdmissionMetrics::new().expect("metrics"));
         let sink = Arc::new(InMemoryAuditSink::default());
@@ -877,4 +879,222 @@ async fn manager_and_http_metrics_enforce_admission_before_every_launch_and_roll
     assert_eq!(deny_events.len(), 1);
     assert_eq!(deny_events[0].result, AdmissionResult::Deny);
     assert_eq!(deny_events[0].reason, "untrusted_kernel_path");
+}
+
+#[tokio::test]
+async fn confinement_posture_derived_from_actual_cloud_hypervisor_args_and_backend() {
+    let spec = VmmLaunchSpec {
+        vm_id: "vm-posture".into(),
+        vm_state_dir: PathBuf::from("/var/lib/cw-metal-worker/vms/vm-posture"),
+        uid_slot: UidSlot {
+            slot_index: 0,
+            uid: DEFAULT_UID_BASE,
+            gid: DEFAULT_UID_BASE,
+        },
+        resources: VmResources {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+        },
+        launch_mode: LaunchMode::ColdBoot,
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        disk_path: PathBuf::from("/var/lib/cw-metal-worker/vms/vm-posture/disk.raw"),
+        snapshot_dir: None,
+        netns_path: Some(PathBuf::from(
+            "/var/lib/cw-metal-worker/netns/cw-vm-vm-posture",
+        )),
+        cgroup_path: None,
+        image_ref: None,
+        restore_generation: None,
+        inline_binding: None,
+        confidential: None,
+    };
+
+    let built = CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), &spec)
+        .expect("valid args");
+    assert_eq!(
+        VmmConfinementPosture::from_cloud_hypervisor_args(&built),
+        VmmConfinementPosture::enforced()
+    );
+
+    // Stripping --landlock flips landlock_enabled to false.
+    let mut no_landlock = built.clone();
+    no_landlock.args.retain(|a| a != "--landlock");
+    assert!(!VmmConfinementPosture::from_cloud_hypervisor_args(&no_landlock).landlock_enabled);
+
+    // Replacing `--seccomp true` with `false` flips seccomp_enabled to false.
+    let mut no_seccomp = built.clone();
+    for idx in 0..no_seccomp.args.len().saturating_sub(1) {
+        if no_seccomp.args[idx] == "--seccomp" {
+            no_seccomp.args[idx + 1] = "false".into();
+        }
+    }
+    assert!(!VmmConfinementPosture::from_cloud_hypervisor_args(&no_seccomp).seccomp_enabled);
+
+    // Flipping shared=off -> shared=on flips shared_memory_disabled to false.
+    let mut shared_on = built.clone();
+    for arg in &mut shared_on.args {
+        if arg.contains("shared=off") {
+            *arg = arg.replace("shared=off", "shared=on");
+        }
+    }
+    assert!(!VmmConfinementPosture::from_cloud_hypervisor_args(&shared_on).shared_memory_disabled);
+
+    // Flipping mergeable=off -> mergeable=on flips mergeable_memory_disabled to false.
+    let mut mergeable_on = built;
+    for arg in &mut mergeable_on.args {
+        if arg.contains("mergeable=off") {
+            *arg = arg.replace("mergeable=off", "mergeable=on");
+        }
+    }
+    assert!(
+        !VmmConfinementPosture::from_cloud_hypervisor_args(&mergeable_on).mergeable_memory_disabled
+    );
+
+    // MetalVmManager::create_vm consults VmmBackend::confinement_posture instead
+    // of self-attesting enforced().
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = WorkerConfig {
+        node_name: "metal-posture-1".into(),
+        state_root: tmp.path().join("state"),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root: tmp.path().join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 32_768,
+        max_vms: 32,
+        uid_base: DEFAULT_UID_BASE,
+    };
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    let manager = MetalVmManager::new(
+        cfg,
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::clone(&vmm) as Arc<dyn VmmBackend>,
+    )
+    .unwrap();
+
+    for (posture, expected_reason) in [
+        (
+            VmmConfinementPosture {
+                landlock_enabled: false,
+                ..VmmConfinementPosture::enforced()
+            },
+            AdmissionDenyReason::LandlockDisabled,
+        ),
+        (
+            VmmConfinementPosture {
+                seccomp_enabled: false,
+                ..VmmConfinementPosture::enforced()
+            },
+            AdmissionDenyReason::SeccompDisabled,
+        ),
+        (
+            VmmConfinementPosture {
+                shared_memory_disabled: false,
+                ..VmmConfinementPosture::enforced()
+            },
+            AdmissionDenyReason::SharedMemoryForbidden,
+        ),
+        (
+            VmmConfinementPosture {
+                mergeable_memory_disabled: false,
+                ..VmmConfinementPosture::enforced()
+            },
+            AdmissionDenyReason::MergeableMemoryForbidden,
+        ),
+    ] {
+        vmm.set_confinement_posture(Some(posture));
+        let err = manager
+            .create_vm(CreateVmRequest {
+                vm_id: format!("vm-deny-{}", expected_reason.as_str().replace('_', "-")),
+                environment_id: "env-1".into(),
+                organization_id: "org-1".into(),
+                claim_uid: "claim-1".into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 512,
+                    disk_gib: 10,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "d-tok".into(),
+                egress_token: "e-tok".into(),
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: None,
+                confidential: None,
+            })
+            .await
+            .expect_err("weakened backend confinement posture must be denied");
+        assert!(matches!(
+            err,
+            WorkerError::AdmissionDenied { reason, .. } if reason == expected_reason.as_str()
+        ));
+    }
+}
+
+#[tokio::test]
+async fn manager_attaches_supervisor_and_vmm_pids_into_per_vm_cgroup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = WorkerConfig {
+        node_name: "metal-cg-1".into(),
+        state_root: tmp.path().join("state"),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root: tmp.path().join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 32_768,
+        max_vms: 32,
+        uid_base: DEFAULT_UID_BASE,
+    };
+    let cgroups = Arc::new(InMemoryCgroupManager::default());
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_supervisor_pid("vm-sup-cg-1", 42_424);
+    let manager = MetalVmManager::new(
+        cfg,
+        Arc::clone(&cgroups) as _,
+        Arc::new(InMemoryNetnsManager::default()),
+        vmm,
+    )
+    .unwrap();
+
+    let rec = manager
+        .create_vm(CreateVmRequest {
+            vm_id: "vm-sup-cg-1".into(),
+            environment_id: "env-cg-1".into(),
+            organization_id: "org-cg-1".into(),
+            claim_uid: "claim-cg-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 1024,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "d-tok".into(),
+            egress_token: "e-tok".into(),
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+        })
+        .await
+        .expect("create vm");
+
+    let attached = cgroups.attached_pids(Path::new(&rec.cgroup_path));
+    assert!(
+        attached.contains(&42_424),
+        "supervisor PID must be attached to per-VM cgroup; got {attached:?}"
+    );
+    assert!(
+        attached.len() >= 2,
+        "both supervisor PID and VMM PID must be attached; got {attached:?}"
+    );
 }

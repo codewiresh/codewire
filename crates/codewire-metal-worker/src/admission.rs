@@ -19,11 +19,14 @@
 //!   `metal_worker_admission_decisions_total{result,reason}`.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use prometheus::{Encoder as _, IntCounterVec, Opts, Registry, TextEncoder};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
 use time::OffsetDateTime;
 
 use crate::cgroup::{
@@ -36,7 +39,7 @@ use crate::error::WorkerError;
 use crate::manager::WorkerConfig;
 use crate::types::{LaunchMode, VmResources, validate_vm_id};
 use crate::uid_pool::{MIN_UID_BASE, UidSlot};
-use crate::vmm::{DiskIoLimits, VmmLaunchSpec};
+use crate::vmm::{CloudHypervisorArgs, DiskIoLimits, VmmLaunchSpec};
 
 /// Prometheus exposition media type served by `GET /metrics`.
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -299,6 +302,13 @@ pub struct VmAdmissionPolicy {
     pub require_existing_paths: bool,
     /// Whether this node advertises verified AMD SEV-SNP hardware support.
     pub sev_snp_capable: bool,
+    /// Node-pinned IGVM firmware path (`stage0.igvm`) for AMD SEV-SNP
+    /// confidential VMs. Confidential launches fail closed when `None` or when
+    /// `confidential.igvm_path` diverges from this exact file.
+    pub pinned_igvm_path: Option<PathBuf>,
+    /// Optional lowercase 64-hex SHA-256 digest from `artifacts.lock` pinning
+    /// the exact bytes of `pinned_igvm_path`.
+    pub pinned_igvm_sha256: Option<String>,
 }
 
 impl VmAdmissionPolicy {
@@ -319,11 +329,23 @@ impl VmAdmissionPolicy {
             uid_range_end: config.uid_base.saturating_add(uid_pool_capacity),
             require_existing_paths,
             sev_snp_capable: false,
+            pinned_igvm_path: None,
+            pinned_igvm_sha256: None,
         }
     }
 
     pub fn with_sev_snp_capable(mut self, capable: bool) -> Self {
         self.sev_snp_capable = capable;
+        self
+    }
+
+    pub fn with_pinned_igvm_path(mut self, path: PathBuf) -> Self {
+        self.pinned_igvm_path = Some(path);
+        self
+    }
+
+    pub fn with_pinned_igvm_sha256(mut self, sha256: String) -> Self {
+        self.pinned_igvm_sha256 = Some(sha256);
         self
     }
 }
@@ -344,6 +366,52 @@ impl VmmConfinementPosture {
             seccomp_enabled: true,
             shared_memory_disabled: true,
             mergeable_memory_disabled: true,
+        }
+    }
+
+    /// Derive the actual VMM confinement posture by inspecting built
+    /// [`CloudHypervisorArgs`] rather than self-attesting.
+    pub fn from_cloud_hypervisor_args(cmd: &CloudHypervisorArgs) -> Self {
+        let landlock_enabled = cmd.args.iter().any(|a| a == "--landlock");
+        let seccomp_enabled = cmd
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--seccomp" && w[1] == "true")
+            || cmd.args.iter().any(|a| a == "--seccomp=true");
+
+        let mut shared_memory_disabled = !cmd.args.iter().any(|a| a.contains("shared=on"));
+        let mut mergeable_memory_disabled = !cmd.args.iter().any(|a| a.contains("mergeable=on"));
+
+        for (idx, arg) in cmd.args.iter().enumerate() {
+            let mem_val = if arg == "--memory" {
+                cmd.args.get(idx + 1).map(String::as_str)
+            } else {
+                arg.strip_prefix("--memory=")
+            };
+            if let Some(val) = mem_val {
+                let mut has_shared_off = false;
+                let mut has_mergeable_off = false;
+                for part in val.split(',') {
+                    if part == "shared=off" {
+                        has_shared_off = true;
+                    } else if part == "mergeable=off" {
+                        has_mergeable_off = true;
+                    }
+                }
+                if !has_shared_off {
+                    shared_memory_disabled = false;
+                }
+                if !has_mergeable_off {
+                    mergeable_memory_disabled = false;
+                }
+            }
+        }
+
+        Self {
+            landlock_enabled,
+            seccomp_enabled,
+            shared_memory_disabled,
+            mergeable_memory_disabled,
         }
     }
 }
@@ -368,14 +436,15 @@ pub struct VmAdmissionRequest {
 }
 
 impl VmAdmissionRequest {
-    /// Construct an admission request directly from a [`VmmLaunchSpec`] and
-    /// its provisioned per-VM [`CgroupHandle`].
+    /// Construct an admission request from a [`VmmLaunchSpec`], its provisioned
+    /// per-VM [`CgroupHandle`], and the backend-derived [`VmmConfinementPosture`].
     pub fn for_launch(
         node_name: &str,
         organization_id: &str,
         spec: &VmmLaunchSpec,
         cgroup: &CgroupHandle,
         io_limits: DiskIoLimits,
+        confinement: VmmConfinementPosture,
     ) -> Self {
         Self {
             node_name: node_name.to_owned(),
@@ -390,7 +459,7 @@ impl VmAdmissionRequest {
             snapshot_dir: spec.snapshot_dir.clone(),
             cgroup: cgroup.clone(),
             io_limits,
-            confinement: VmmConfinementPosture::enforced(),
+            confinement,
             confidential: spec.confidential.clone(),
         }
     }
@@ -427,6 +496,14 @@ impl VmAdmissionGate {
 
     pub fn policy(&self) -> &VmAdmissionPolicy {
         &self.policy
+    }
+
+    pub fn with_updated_policy(&self, policy: VmAdmissionPolicy) -> Self {
+        Self {
+            policy,
+            metrics: Arc::clone(&self.metrics),
+            audit_sink: Arc::clone(&self.audit_sink),
+        }
     }
 
     pub fn metrics(&self) -> &Arc<AdmissionMetrics> {
@@ -506,31 +583,54 @@ impl VmAdmissionGate {
                 "confidential host_data_hex must be 64 lowercase hexadecimal characters".into(),
             ));
         }
-        if !conf.igvm_path.is_absolute() || has_disallowed_components(&conf.igvm_path) {
+        let Some(pinned_igvm) = &self.policy.pinned_igvm_path else {
             return Err((
                 AdmissionDenyReason::UntrustedIgvmPath,
-                format!(
-                    "igvm_path {} must be an absolute path without traversal components",
-                    conf.igvm_path.display()
-                ),
+                "confidential launch denied: no pinned IGVM firmware path configured on node"
+                    .into(),
             ));
-        }
-        if self.policy.require_existing_paths {
+        };
+        validate_pinned_file(
+            &conf.igvm_path,
+            pinned_igvm,
+            self.policy.require_existing_paths,
+            AdmissionDenyReason::UntrustedIgvmPath,
+            "igvm",
+        )?;
+        if self.policy.require_existing_paths
+            || conf.igvm_path.exists()
+            || conf.igvm_path.symlink_metadata().is_ok()
+        {
             let meta = fs::symlink_metadata(&conf.igvm_path).map_err(|err| {
                 (
                     AdmissionDenyReason::UntrustedIgvmPath,
                     format!("igvm_path {} missing: {err}", conf.igvm_path.display()),
                 )
             })?;
-            if !meta.file_type().is_file() {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 return Err((
                     AdmissionDenyReason::UntrustedIgvmPath,
                     format!(
-                        "igvm_path {} must be a regular file",
+                        "igvm_path {} must be a regular non-symlink file",
                         conf.igvm_path.display()
                     ),
                 ));
             }
+            if let Some(expected_sha256) = &self.policy.pinned_igvm_sha256 {
+                verify_file_sha256(
+                    &conf.igvm_path,
+                    expected_sha256,
+                    AdmissionDenyReason::UntrustedIgvmPath,
+                    "igvm",
+                )?;
+            }
+        } else if let Some(expected_sha256) = &self.policy.pinned_igvm_sha256
+            && !is_valid_host_data_hex(expected_sha256)
+        {
+            return Err((
+                AdmissionDenyReason::UntrustedIgvmPath,
+                "pinned IGVM sha256 digest must be 64 lowercase hexadecimal characters".into(),
+            ));
         }
         validate_exact_or_contained_path(
             &conf.init_data_disk_path,
@@ -845,6 +945,62 @@ fn validate_pinned_file(
                 ),
             ));
         }
+    }
+    Ok(())
+}
+
+fn verify_file_sha256(
+    path: &Path,
+    expected_sha256: &str,
+    untrusted_reason: AdmissionDenyReason,
+    label: &str,
+) -> Result<(), (AdmissionDenyReason, String)> {
+    if !is_valid_host_data_hex(expected_sha256) {
+        return Err((
+            untrusted_reason,
+            format!("pinned {label} sha256 digest must be 64 lowercase hexadecimal characters"),
+        ));
+    }
+    let mut file = fs::File::open(path).map_err(|err| {
+        (
+            untrusted_reason,
+            format!(
+                "open {label} path {} for digest check: {err}",
+                path.display()
+            ),
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|err| {
+            (
+                untrusted_reason,
+                format!(
+                    "read {label} path {} for digest check: {err}",
+                    path.display()
+                ),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut actual_hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut actual_hex, "{byte:02x}");
+    }
+    if !bool::from(actual_hex.as_bytes().ct_eq(expected_sha256.as_bytes())) {
+        return Err((
+            untrusted_reason,
+            format!(
+                "{label} path {} SHA-256 digest mismatch against pinned lockfile digest",
+                path.display()
+            ),
+        ));
     }
     Ok(())
 }

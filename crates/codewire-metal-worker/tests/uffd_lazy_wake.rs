@@ -477,6 +477,7 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
         disk_path: tmp.path().join("disk.raw"),
         snapshot_dir: Some(tmp.path().join("snapshots/snap-lazy-1")),
         netns_path: None,
+        cgroup_path: None,
         image_ref: None,
         restore_generation: None,
         inline_binding: None,

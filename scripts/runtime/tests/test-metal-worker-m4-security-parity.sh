@@ -28,6 +28,7 @@ grep -q 'codewire.sh/runtime-pool: metal-v2' "$DAEMONSET"
 grep -q 'automountServiceAccountToken: false' "$DAEMONSET"
 grep -q 'allowPrivilegeEscalation: false' "$DAEMONSET"
 grep -q 'readOnlyRootFilesystem: true' "$DAEMONSET"
+grep -q 'type: RuntimeDefault' "$DAEMONSET"
 grep -q 'operator: DoesNotExist' "$DAEMONSET"
 grep -q 'value: "\$(POD_IP):9443"' "$DAEMONSET"
 if grep -Ev '^[[:space:]]*#' "$DAEMONSET" | grep -Eq '0\.0\.0\.0:9443|127\.0\.0\.1:9443'; then

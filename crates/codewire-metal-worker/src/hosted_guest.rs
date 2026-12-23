@@ -1351,7 +1351,7 @@ impl HostedGuestVmmBackend {
         .map_err(|err| WorkerError::Vmm(format!("encode capture_golden command: {err}")))?;
         req_line.push('\n');
 
-        let mut child = match self.spawn_unprivileged_supervisor(uid, gid) {
+        let mut child = match self.spawn_unprivileged_supervisor(uid, gid, None) {
             Ok(child) => child,
             Err(err) => {
                 let _ = fs::remove_dir_all(&engine_root);
@@ -1643,7 +1643,7 @@ impl HostedGuestVmmBackend {
         .map_err(|err| WorkerError::Vmm(format!("encode pull_oci_image command: {err}")))?;
         req_line.push('\n');
 
-        let mut child = self.spawn_unprivileged_supervisor(uid, gid)?;
+        let mut child = self.spawn_unprivileged_supervisor(uid, gid, None)?;
         cleanup.helper_cgroup = child.id().and_then(|pid| {
             crate::fs_guard::helper_cgroup_root().and_then(|root| {
                 crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
@@ -1856,14 +1856,17 @@ impl HostedGuestVmmBackend {
         };
         req_line.push('\n');
 
-        let mut child =
-            match self.spawn_unprivileged_supervisor(spec.uid_slot.uid, spec.uid_slot.gid) {
-                Ok(child) => child,
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&engine_root);
-                    return Some(Err(err));
-                }
-            };
+        let mut child = match self.spawn_unprivileged_supervisor(
+            spec.uid_slot.uid,
+            spec.uid_slot.gid,
+            spec.cgroup_path.as_deref(),
+        ) {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&engine_root);
+                return Some(Err(err));
+            }
+        };
         let Some(mut stdin) = child.stdin.take() else {
             stop_supervisor_child(child).await;
             let _ = fs::remove_dir_all(&engine_root);
@@ -2260,11 +2263,23 @@ impl HostedGuestVmmBackend {
         Ok(())
     }
 
-    fn spawn_unprivileged_supervisor(&self, uid: u32, gid: u32) -> Result<Child, WorkerError> {
+    fn spawn_unprivileged_supervisor(
+        &self,
+        uid: u32,
+        gid: u32,
+        cgroup_path: Option<&Path>,
+    ) -> Result<Child, WorkerError> {
+        use std::os::fd::AsRawFd as _;
+
         let identity =
             codewire_confinement::metal_vmm::MetalVmmIdentity::new(uid, gid).map_err(|err| {
                 WorkerError::Vmm(format!("invalid supervisor UID/GID {uid}:{gid}: {err}"))
             })?;
+        let cgroup_procs_file = match cgroup_path {
+            Some(cg_dir) => crate::cgroup::open_cgroup_procs_for_pre_exec(cg_dir)?,
+            None => None,
+        };
+        let cgroup_procs_raw_fd = cgroup_procs_file.as_ref().map(|f| f.as_raw_fd());
         let exe = std::env::current_exe()
             .map_err(|err| WorkerError::Vmm(format!("resolve current_exe: {err}")))?;
         let mut cmd = Command::new(&exe);
@@ -2274,16 +2289,27 @@ impl HostedGuestVmmBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
-        // SAFETY: `drop_to_unprivileged_identity` invokes only async-signal-safe
-        // syscalls (capability bounding-set drop, setgroups, setresgid,
-        // setresuid, umask, PR_SET_NO_NEW_PRIVS) with no heap allocation.
+        // SAFETY: `write_self_to_cgroup_procs_fd` and
+        // `drop_to_unprivileged_identity` invoke only async-signal-safe
+        // syscalls (getpid, write, close, capability bounding-set drop,
+        // setgroups, setresgid, setresuid, umask, PR_SET_NO_NEW_PRIVS) with no
+        // heap allocation. Attaching to the per-VM cgroup v2 slice before
+        // dropping privileges ensures the supervisor and every child it spawns
+        // (`cloud-hypervisor`, `__network-worker`) inherit the per-VM cap.
         unsafe {
             cmd.pre_exec(move || {
+                if let Some(cg_fd) = cgroup_procs_raw_fd {
+                    crate::cgroup::write_self_to_cgroup_procs_fd(cg_fd)?;
+                    let _ = libc::close(cg_fd);
+                }
                 codewire_confinement::metal_vmm::drop_to_unprivileged_identity(identity)
             });
         }
-        cmd.spawn()
-            .map_err(|err| WorkerError::Vmm(format!("spawn hosted supervisor: {err}")))
+        let child = cmd
+            .spawn()
+            .map_err(|err| WorkerError::Vmm(format!("spawn hosted supervisor: {err}")))?;
+        drop(cgroup_procs_file);
+        Ok(child)
     }
 
     async fn spawn_standby_supervisor(
@@ -2321,7 +2347,7 @@ impl HostedGuestVmmBackend {
             None => None,
         };
 
-        let mut child = self.spawn_unprivileged_supervisor(uid, gid)?;
+        let mut child = self.spawn_unprivileged_supervisor(uid, gid, None)?;
         let mut stdin = child
             .stdin
             .take()
@@ -2624,6 +2650,15 @@ async fn stop_supervisor_child_with_timeout(mut child: Child, timeout: Duration)
 }
 
 impl HostedGuestVmmBackend {
+    /// Return the node's admitted IGVM firmware artifact (`stage0.igvm` path
+    /// and lockfile SHA-256 digest) from `<runtime_root>/artifacts.lock`, or
+    /// `None` when not configured.
+    pub fn admitted_igvm_artifact(
+        &self,
+    ) -> Option<crate::hosted_guest_confidential::AdmittedIgvmArtifact> {
+        crate::hosted_guest_confidential::resolve_admitted_igvm_artifact(&self.config.runtime_root)
+    }
+
     /// Return the node's admitted IGVM firmware path (`stage0.igvm`) from
     /// `<runtime_root>/artifacts.lock`, or `None` when not configured.
     pub fn admitted_igvm_path(&self) -> Option<PathBuf> {
@@ -2662,7 +2697,11 @@ impl HostedGuestVmmBackend {
         })?;
         req_line.push('\n');
 
-        let mut child = self.spawn_unprivileged_supervisor(cold_boot_uid, cold_boot_gid)?;
+        let mut child = self.spawn_unprivileged_supervisor(
+            cold_boot_uid,
+            cold_boot_gid,
+            spec.cgroup_path.as_deref(),
+        )?;
         let mut stdin = child
             .stdin
             .take()
@@ -3020,7 +3059,11 @@ impl VmmBackend for HostedGuestVmmBackend {
         .map_err(|err| WorkerError::Vmm(format!("encode hosted supervisor request: {err}")))?;
         req_line.push('\n');
 
-        let mut child = self.spawn_unprivileged_supervisor(cold_boot_uid, cold_boot_gid)?;
+        let mut child = self.spawn_unprivileged_supervisor(
+            cold_boot_uid,
+            cold_boot_gid,
+            spec.cgroup_path.as_deref(),
+        )?;
         let mut stdin = child
             .stdin
             .take()
@@ -3245,6 +3288,27 @@ impl VmmBackend for HostedGuestVmmBackend {
 
     fn verify_sev_snp(&self) -> bool {
         crate::confidential::probe_host_sev_snp() && self.admitted_igvm_path().is_some()
+    }
+
+    fn confinement_posture(
+        &self,
+        spec: &VmmLaunchSpec,
+        io_limits: crate::vmm::DiskIoLimits,
+    ) -> crate::admission::VmmConfinementPosture {
+        let ch_bin = self
+            .config
+            .runtime_root
+            .join("artifacts")
+            .join("cloud-hypervisor");
+        crate::vmm::CloudHypervisorArgs::derive_confinement_posture(&ch_bin, spec, Some(io_limits))
+    }
+
+    fn supervisor_pid(&self, vm_id: &str) -> Option<u32> {
+        self.vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .and_then(|active| active.child.id())
     }
 
     fn vsock_socket(&self, vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {
@@ -3746,6 +3810,7 @@ mod tests {
             disk_path: PathBuf::from("/opt/codewire/rootfs"),
             snapshot_dir: None,
             netns_path: None,
+            cgroup_path: None,
             image_ref: None,
             restore_generation: None,
             inline_binding: None,
