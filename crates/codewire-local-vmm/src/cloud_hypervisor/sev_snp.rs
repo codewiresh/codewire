@@ -32,9 +32,17 @@ use codewire_vmm_guest_probe::hosted_control::{HOSTED_BROKER_PARAMETER, HostedWo
 use codewire_vmm_guest_probe::image_disk::IMAGE_DISK_SERIAL;
 
 use super::{
-    CloudHypervisorConfigError, CommandSpec, FORBIDDEN_FLAGS, GUEST_KERNEL_CMDLINE, display,
-    is_normal_absolute_path, push_option, validate_parameter_path, validate_sockets,
+    CloudHypervisorConfigError, CommandSpec, FORBIDDEN_FLAGS, display, is_normal_absolute_path,
+    push_option, validate_parameter_path, validate_sockets,
 };
+
+/// Base Linux guest kernel command line for measured AMD SEV-SNP VMs.
+///
+/// Kept separate from [`super::GUEST_KERNEL_CMDLINE`] because `stage0.igvm`
+/// verifies the exact kernel cmdline SHA-256 digest during measured boot;
+/// changing this string requires updating the IGVM/RVPS reference values in
+/// lockstep (#8532).
+pub const SEV_SNP_GUEST_KERNEL_CMDLINE: &str = "console=ttyS0 rdinit=/init panic=-1";
 
 /// Kernel command-line marker enabling the confidential SEV-SNP boot path in
 /// `codewire-vmm-guest-probe`.
@@ -271,7 +279,7 @@ impl ConfidentialSnpVmConfig {
 
     fn cmdline(&self) -> String {
         let mut cmdline = format!(
-            "{GUEST_KERNEL_CMDLINE} {HOSTED_BROKER_PARAMETER} {CONFIDENTIAL_KERNEL_PARAMETER} {CONFIDENTIAL_VMGENID_BLACKLIST_PARAMETER}"
+            "{SEV_SNP_GUEST_KERNEL_CMDLINE} {HOSTED_BROKER_PARAMETER} {CONFIDENTIAL_KERNEL_PARAMETER} {CONFIDENTIAL_VMGENID_BLACKLIST_PARAMETER}"
         );
         if let Some(init) = self.hosted_workspace_init {
             cmdline.push(' ');
@@ -625,6 +633,38 @@ mod tests {
             prefixed_igvm.validate_allowlist(),
             Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--igvm" })
         ));
+    }
+
+    #[test]
+    fn sev_snp_cmdline_remains_isolated_from_standard_psi_change() {
+        assert_eq!(
+            SEV_SNP_GUEST_KERNEL_CMDLINE,
+            "console=ttyS0 rdinit=/init panic=-1"
+        );
+
+        let command = config().command().unwrap();
+        let cmdline = values(command.arguments(), "--cmdline")[0];
+        assert_eq!(
+            cmdline,
+            format!(
+                "{SEV_SNP_GUEST_KERNEL_CMDLINE} {HOSTED_BROKER_PARAMETER} {CONFIDENTIAL_KERNEL_PARAMETER} {CONFIDENTIAL_VMGENID_BLACKLIST_PARAMETER} codewire.workspace_init=image"
+            )
+        );
+        assert!(
+            !cmdline
+                .split_whitespace()
+                .any(|token| matches!(token, "psi=1" | "quiet"))
+        );
+
+        let mut without_init = config();
+        without_init.hosted_workspace_init = None;
+        let without_init_cmd = without_init.command().unwrap();
+        assert_eq!(
+            values(without_init_cmd.arguments(), "--cmdline")[0],
+            format!(
+                "{SEV_SNP_GUEST_KERNEL_CMDLINE} {HOSTED_BROKER_PARAMETER} {CONFIDENTIAL_KERNEL_PARAMETER} {CONFIDENTIAL_VMGENID_BLACKLIST_PARAMETER}"
+            )
+        );
     }
 
     #[test]

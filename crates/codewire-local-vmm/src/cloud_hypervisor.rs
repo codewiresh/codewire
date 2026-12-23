@@ -26,11 +26,14 @@ pub use sev_snp::ConfidentialSnpVmConfig;
 
 pub const DEFAULT_VCPUS: u8 = 1;
 pub const DEFAULT_MEMORY_MIB: u32 = 512;
-pub const GUEST_KERNEL_CMDLINE: &str = "console=ttyS0 rdinit=/init panic=-1";
+/// Base Linux guest kernel command line for non-confidential Cloud Hypervisor
+/// VMs: `psi=1` enables `/proc/pressure/{cpu,io,memory}` on kernels built with
+/// `CONFIG_PSI_DEFAULT_DISABLED=y` (#8532).
+pub const GUEST_KERNEL_CMDLINE: &str = "console=ttyS0 rdinit=/init panic=-1 psi=1";
 /// Default kernel command line when Cloud Hypervisor discards serial output
 /// (`--serial null`): `quiet` suppresses ~367 lines of boot logging to a
 /// discarded emulated UART (~0.4 s saved per boot; #4648).
-pub const GUEST_KERNEL_CMDLINE_QUIET: &str = "console=ttyS0 rdinit=/init panic=-1 quiet";
+pub const GUEST_KERNEL_CMDLINE_QUIET: &str = "console=ttyS0 rdinit=/init panic=-1 psi=1 quiet";
 /// Opt-in debug switch (`1` or `true`) that omits `quiet` from the Linux guest
 /// kernel command line to restore the full kernel boot log (#4648).
 pub const VERBOSE_KERNEL_BOOT_ENV: &str = "CODEWIRE_VM_VERBOSE_KERNEL_BOOT";
@@ -1269,11 +1272,21 @@ mod tests {
                 .split_whitespace()
                 .any(|token| token == "quiet")
         );
+        assert!(
+            guest_kernel_cmdline(false)
+                .split_whitespace()
+                .any(|token| token == "psi=1")
+        );
         assert_eq!(guest_kernel_cmdline(true), GUEST_KERNEL_CMDLINE);
         assert!(
             !guest_kernel_cmdline(true)
                 .split_whitespace()
                 .any(|token| token == "quiet")
+        );
+        assert!(
+            guest_kernel_cmdline(true)
+                .split_whitespace()
+                .any(|token| token == "psi=1")
         );
     }
 
