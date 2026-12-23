@@ -413,6 +413,9 @@ async fn native_clients_full_flow(pool: PgPool) {
         signup_invite_policy: codewire_idp::auth_session::SignupInvitePolicy::open(),
         revoke_reused_refresh_tokens: false,
         operator_email: None,
+        dcr_unused_grace_secs: codewire_idp::mcp_clients::DEFAULT_DCR_UNUSED_GRACE_SECS,
+        dcr_max_unclaimed_clients: codewire_idp::mcp_clients::DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS,
+        oauth_rate_limits: codewire_idp::oauth_rate_limit::OAuthInitiationRateLimits::default(),
         scopes_supported: vec![
             "openid".into(),
             "profile".into(),
@@ -862,6 +865,9 @@ async fn oidc_access_token_authenticates_product_api(pool: PgPool) {
         signup_invite_policy: codewire_idp::auth_session::SignupInvitePolicy::open(),
         revoke_reused_refresh_tokens: false,
         operator_email: None,
+        dcr_unused_grace_secs: codewire_idp::mcp_clients::DEFAULT_DCR_UNUSED_GRACE_SECS,
+        dcr_max_unclaimed_clients: codewire_idp::mcp_clients::DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS,
+        oauth_rate_limits: codewire_idp::oauth_rate_limit::OAuthInitiationRateLimits::default(),
         scopes_supported: vec![
             "openid".into(),
             "profile".into(),
@@ -1201,6 +1207,9 @@ async fn provider_startup_publishes_jwks_before_token_issuance() {
             signup_invite_policy: codewire_idp::auth_session::SignupInvitePolicy::open(),
             revoke_reused_refresh_tokens: false,
             operator_email: None,
+            dcr_unused_grace_secs: codewire_idp::mcp_clients::DEFAULT_DCR_UNUSED_GRACE_SECS,
+            dcr_max_unclaimed_clients: codewire_idp::mcp_clients::DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS,
+            oauth_rate_limits: codewire_idp::oauth_rate_limit::OAuthInitiationRateLimits::default(),
             scopes_supported: vec!["openid".into()],
         };
 
@@ -1821,6 +1830,9 @@ async fn jwk_final_schema_uses_only_envelopes_and_fails_closed() {
             signup_invite_policy: codewire_idp::auth_session::SignupInvitePolicy::open(),
             revoke_reused_refresh_tokens: false,
             operator_email: None,
+            dcr_unused_grace_secs: codewire_idp::mcp_clients::DEFAULT_DCR_UNUSED_GRACE_SECS,
+            dcr_max_unclaimed_clients: codewire_idp::mcp_clients::DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS,
+            oauth_rate_limits: codewire_idp::oauth_rate_limit::OAuthInitiationRateLimits::default(),
             scopes_supported: vec!["openid".into()],
         };
         let error = build_provider(
@@ -2018,6 +2030,9 @@ async fn standard_cli_device_grant_uses_browser_approval(pool: PgPool) {
         signup_invite_policy: codewire_idp::auth_session::SignupInvitePolicy::open(),
         revoke_reused_refresh_tokens: false,
         operator_email: None,
+        dcr_unused_grace_secs: codewire_idp::mcp_clients::DEFAULT_DCR_UNUSED_GRACE_SECS,
+        dcr_max_unclaimed_clients: codewire_idp::mcp_clients::DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS,
+        oauth_rate_limits: codewire_idp::oauth_rate_limit::OAuthInitiationRateLimits::default(),
         scopes_supported: vec![
             "openid".into(),
             "profile".into(),
@@ -7490,6 +7505,9 @@ fn refresh_config(revoke_reused_refresh_tokens: bool) -> IdpConfig {
         signup_invite_policy: codewire_idp::auth_session::SignupInvitePolicy::open(),
         revoke_reused_refresh_tokens,
         operator_email: None,
+        dcr_unused_grace_secs: codewire_idp::mcp_clients::DEFAULT_DCR_UNUSED_GRACE_SECS,
+        dcr_max_unclaimed_clients: codewire_idp::mcp_clients::DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS,
+        oauth_rate_limits: codewire_idp::oauth_rate_limit::OAuthInitiationRateLimits::default(),
         scopes_supported: vec!["openid".into()],
     }
 }
@@ -7940,6 +7958,9 @@ async fn api_responses_are_never_stored_by_a_shared_cache_in_its_database(pool: 
         signup_invite_policy: codewire_idp::auth_session::SignupInvitePolicy::open(),
         revoke_reused_refresh_tokens: false,
         operator_email: None,
+        dcr_unused_grace_secs: codewire_idp::mcp_clients::DEFAULT_DCR_UNUSED_GRACE_SECS,
+        dcr_max_unclaimed_clients: codewire_idp::mcp_clients::DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS,
+        oauth_rate_limits: codewire_idp::oauth_rate_limit::OAuthInitiationRateLimits::default(),
         scopes_supported: vec!["openid".into(), "profile".into(), "email".into()],
     };
     let provider = build_provider(
@@ -8141,6 +8162,9 @@ async fn prompt_and_max_age(pool: PgPool) {
         signup_invite_policy: codewire_idp::auth_session::SignupInvitePolicy::open(),
         revoke_reused_refresh_tokens: false,
         operator_email: None,
+        dcr_unused_grace_secs: codewire_idp::mcp_clients::DEFAULT_DCR_UNUSED_GRACE_SECS,
+        dcr_max_unclaimed_clients: codewire_idp::mcp_clients::DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS,
+        oauth_rate_limits: codewire_idp::oauth_rate_limit::OAuthInitiationRateLimits::default(),
         scopes_supported: vec!["openid".into()],
     };
     let provider = build_provider(

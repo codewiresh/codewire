@@ -8,7 +8,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use axum::{Router, routing::get};
+use axum::{Router, middleware, routing::get};
 use codewire_oidc::{EndpointPaths, Issuer, KeyStore, Provider, ProviderConfig};
 use sqlx::PgPool;
 
@@ -16,6 +16,8 @@ use crate::{
     McpClientStore, PgAuthorizationStore, PgDeviceAuthorizationStore, PgKeyStore,
     PgTokenCustomizer, PgTokenStore, PgUserAuthenticator, SigningKekKeyring,
     auth_session::{SignupEmailDomainPolicy, SignupInvitePolicy, SignupMode},
+    mcp_clients::{DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS, DEFAULT_DCR_UNUSED_GRACE_SECS},
+    oauth_rate_limit::{OAuthInitiationRateLimiter, OAuthInitiationRateLimits},
 };
 
 /// Static configuration for the idp service.
@@ -45,6 +47,15 @@ pub struct IdpConfig {
     /// `CODEWIRE_OPERATOR_EMAIL`: where the operator's sign-up notice goes
     /// (#5358). `None` sends none.
     pub operator_email: Option<String>,
+    /// Grace window in seconds before unused `mcp_dcr_*` clients are eligible
+    /// for garbage collection (`IDP_DCR_UNUSED_GRACE_SECS`).
+    pub dcr_unused_grace_secs: i64,
+    /// Maximum total active unclaimed `mcp_dcr_*` rows in `oidc_clients`
+    /// (`IDP_DCR_MAX_UNCLAIMED_CLIENTS`).
+    pub dcr_max_unclaimed_clients: i64,
+    /// Defense-in-depth per-IP and global rate limits for OAuth initiation and
+    /// dynamic client registration endpoints.
+    pub oauth_rate_limits: OAuthInitiationRateLimits,
 }
 
 impl fmt::Debug for IdpConfig {
@@ -68,6 +79,9 @@ impl fmt::Debug for IdpConfig {
                 &self.revoke_reused_refresh_tokens,
             )
             .field("operator_email", &self.operator_email)
+            .field("dcr_unused_grace_secs", &self.dcr_unused_grace_secs)
+            .field("dcr_max_unclaimed_clients", &self.dcr_max_unclaimed_clients)
+            .field("oauth_rate_limits", &self.oauth_rate_limits)
             .finish()
     }
 }
@@ -125,6 +139,19 @@ impl IdpConfig {
         let operator_email = crate::operator_notice::parse_operator_email(
             value(crate::operator_notice::OPERATOR_EMAIL_ENV).as_deref(),
         )?;
+        let dcr_unused_grace_secs = match pick(&["IDP_DCR_UNUSED_GRACE_SECS"], &mut value) {
+            None => DEFAULT_DCR_UNUSED_GRACE_SECS,
+            Some(raw) => raw.parse::<i64>().ok().filter(|&v| v >= 0).ok_or_else(|| {
+                anyhow::anyhow!("IDP_DCR_UNUSED_GRACE_SECS must be a non-negative integer")
+            })?,
+        };
+        let dcr_max_unclaimed_clients = match pick(&["IDP_DCR_MAX_UNCLAIMED_CLIENTS"], &mut value) {
+            None => DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS,
+            Some(raw) => raw.parse::<i64>().ok().filter(|&v| v >= 1).ok_or_else(|| {
+                anyhow::anyhow!("IDP_DCR_MAX_UNCLAIMED_CLIENTS must be a positive integer")
+            })?,
+        };
+        let oauth_rate_limits = OAuthInitiationRateLimits::from_values(&mut value)?;
         Ok(Self {
             issuer,
             frontend_url,
@@ -133,6 +160,9 @@ impl IdpConfig {
             signup_invite_policy,
             revoke_reused_refresh_tokens,
             operator_email,
+            dcr_unused_grace_secs,
+            dcr_max_unclaimed_clients,
+            oauth_rate_limits,
             scopes_supported: vec![
                 "openid".into(),
                 "profile".into(),
@@ -169,7 +199,10 @@ pub async fn build_provider(
     tracing::info!(validated, kid = %signer.kid, "oidc signing-key envelopes ready");
 
     let device_store = PgDeviceAuthorizationStore::new(pool.clone(), capability_hmac_secret)?;
-    let client_store = Arc::new(McpClientStore::new(pool.clone()));
+    let client_store = Arc::new(
+        McpClientStore::new(pool.clone())
+            .with_dcr_limits(cfg.dcr_unused_grace_secs, cfg.dcr_max_unclaimed_clients),
+    );
     let mcp_resource = format!("{}/mcp", cfg.issuer.trim_end_matches('/'));
 
     Ok(Provider::builder(ProviderConfig {
@@ -201,15 +234,27 @@ pub async fn build_provider(
 }
 
 /// The full OIDC router: the library's endpoints plus the Codewire
-/// resume-after-login and interactive OAuth consent callback (`/api/oidc/callback`).
+/// resume-after-login and interactive OAuth consent callback (`/api/oidc/callback`),
+/// protected by the default OAuth initiation rate limits.
 pub fn router(provider: Provider) -> Router {
+    router_with_rate_limits(provider, OAuthInitiationRateLimits::default())
+}
+
+/// The full OIDC router with explicit OAuth initiation rate limits.
+pub fn router_with_rate_limits(provider: Provider, limits: OAuthInitiationRateLimits) -> Router {
+    let limiter = OAuthInitiationRateLimiter::new(limits);
     let callback = Router::new()
         .route(
             "/api/oidc/callback",
             get(crate::consent::callback_get).post(crate::consent::callback_post),
         )
         .with_state(provider.clone());
-    codewire_oidc::transport::router(provider).merge(callback)
+    codewire_oidc::transport::router(provider)
+        .layer(middleware::from_fn_with_state(
+            limiter,
+            crate::oauth_rate_limit::middleware,
+        ))
+        .merge(callback)
 }
 
 /// The issuer is in every token and in discovery, so it must be `https`.
@@ -236,7 +281,10 @@ fn require_secure_issuer(issuer: &str) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IdpConfig, SignupInvitePolicy, SignupMode, require_secure_issuer};
+    use super::{
+        DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS, DEFAULT_DCR_UNUSED_GRACE_SECS, IdpConfig,
+        OAuthInitiationRateLimits, SignupInvitePolicy, SignupMode, require_secure_issuer,
+    };
 
     #[test]
     fn config_debug_redacts_turnstile_secret() {
@@ -249,6 +297,9 @@ mod tests {
             scopes_supported: vec!["openid".into()],
             revoke_reused_refresh_tokens: false,
             operator_email: None,
+            dcr_unused_grace_secs: DEFAULT_DCR_UNUSED_GRACE_SECS,
+            dcr_max_unclaimed_clients: DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS,
+            oauth_rate_limits: OAuthInitiationRateLimits::default(),
         };
 
         let diagnostic = format!("{cfg:?}");

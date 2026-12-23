@@ -116,3 +116,55 @@ pub(crate) async fn oauth_states(pool: &PgPool) -> Result<bool, sqlx::Error> {
     .rows_affected();
     Ok(i64::try_from(removed).is_ok_and(|removed| removed >= BATCH))
 }
+
+/// Remove one batch of unused dynamically registered `mcp_dcr_*` clients older
+/// than `grace_secs` that hold no active/unexpired tokens or in-flight auth
+/// requests. Returns `(removed, batch_was_full)`.
+pub(crate) async fn unused_dcr_clients(
+    pool: &PgPool,
+    grace_secs: i64,
+) -> Result<(u64, bool), sqlx::Error> {
+    let removed = sqlx::query(
+        r#"
+        DELETE FROM oidc_clients
+        WHERE ctid IN (
+            SELECT c.ctid
+            FROM oidc_clients c
+            WHERE c.id LIKE 'mcp\_dcr\_%' ESCAPE '\'
+              AND NOT c.disabled
+              AND c.created_at <= NOW() - make_interval(secs => $1)
+              AND NOT EXISTS (
+                  SELECT 1 FROM oidc_access_tokens t
+                  WHERE t.client_id = c.id AND t.expires_at > NOW()
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM oidc_refresh_tokens t
+                  WHERE t.client_id = c.id
+                    AND (t.expires_at IS NULL OR t.expires_at > NOW())
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM oidc_user_tokens t
+                  WHERE t.client_id = c.id
+                    AND (t.expires_at IS NULL OR t.expires_at > NOW())
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM oidc_auth_requests r
+                  WHERE r.client_id = c.id AND r.expires_at > NOW()
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM oidc_device_authorizations d
+                  WHERE d.client_id = c.id AND d.expires_at > NOW()
+              )
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+        )
+        "#,
+    )
+    .bind(grace_secs.max(0))
+    .bind(BATCH)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let full = i64::try_from(removed).is_ok_and(|removed| removed >= BATCH);
+    Ok((removed, full))
+}

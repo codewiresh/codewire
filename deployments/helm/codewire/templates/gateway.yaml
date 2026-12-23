@@ -587,6 +587,7 @@ spec:
     http:
       requestTimeout: 0s
       connectionIdleTimeout: 3600s
+  {{- if .rateLimit.enabled }}
   rateLimit:
     type: Local
     local:
@@ -596,24 +597,25 @@ spec:
                 - name: ":path"
                   type: RegularExpression
                   value: "^/api/oauth/token([?].*)?$"
-          limit: { requests: 120, unit: Minute }
+          limit: { requests: {{ .rateLimit.tokenRequestsPerMinute }}, unit: Minute }
         - clientSelectors:
             - headers:
                 - name: ":path"
                   type: RegularExpression
                   value: "^/api/oauth/authorize([?].*)?$"
-          limit: { requests: 30, unit: Minute }
+          limit: { requests: {{ .rateLimit.authorizeRequestsPerMinute }}, unit: Minute }
         - clientSelectors:
             - headers:
                 - name: ":path"
                   type: RegularExpression
-                  value: "^/api/oauth/device(/.*)?([?].*)?$"
-          limit: { requests: 20, unit: Minute }
+                  value: "^/api/oauth/device(_authorization|/.*)?([?].*)?$"
+          limit: { requests: {{ .rateLimit.deviceAuthorizationRequestsPerMinute }}, unit: Minute }
         - clientSelectors:
             - headers:
                 - name: ":path"
                   type: RegularExpression
                   value: "^/api/oauth/register([?].*)?$"
-          limit: { requests: 20, unit: Minute }
+          limit: { requests: {{ .rateLimit.registerRequestsPerMinute }}, unit: Minute }
+  {{- end }}
 {{- end }}
 {{- end }}

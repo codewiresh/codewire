@@ -112,7 +112,11 @@ impl AuthorizationStore for PgAuthorizationStore {
         crate::expired_rows::auth_requests(&self.pool)
             .await
             .map_err(StoreError::new)?;
-        let id = generate_id();
+        let id = if request.id.0.is_empty() {
+            generate_id()
+        } else {
+            request.id.0
+        };
         let req = &request.request;
         sqlx::query(
             r#"

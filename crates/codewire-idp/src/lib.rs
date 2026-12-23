@@ -41,6 +41,7 @@ pub mod maintenance_email;
 pub mod mcp_clients;
 mod native_sign_ins;
 pub mod oauth;
+pub mod oauth_rate_limit;
 pub mod operational_notice;
 pub mod operator_notice;
 pub mod organization_admin_delete;

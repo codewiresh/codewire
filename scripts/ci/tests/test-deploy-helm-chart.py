@@ -851,6 +851,100 @@ class ChartEquivalence(unittest.TestCase):
                 "--set", "gateway.tlsSecret=codewire-tls",
             ))
 
+    def test_oauth_initiation_rate_limits_render_for_ingress_and_gateway(self) -> None:
+        # NGINX Ingress renders a dedicated rate-limited Ingress for OAuth
+        # initiation and registration paths by default when idp route is on.
+        ingress_docs = objects(helm(
+            "codewire",
+            [SOURCE_VALUES],
+            SEPARATE + (
+                "--set", "ingress.routes.idp=true",
+                "--set", "ingress.host=codewire.example.test",
+                "--set", "ingress.tlsSecret=codewire-tls",
+            ),
+        ))
+        rl_ingress = next(
+            d for d in ingress_docs
+            if d["kind"] == "Ingress" and d["metadata"]["name"] == "codewire-idp-oauth-initiation"
+        )
+        self.assertEqual(
+            rl_ingress["metadata"]["annotations"]["nginx.ingress.kubernetes.io/limit-rpm"],
+            "30",
+        )
+        self.assertEqual(
+            rl_ingress["metadata"]["annotations"]["nginx.ingress.kubernetes.io/limit-burst-multiplier"],
+            "2",
+        )
+        rl_paths = {p["path"] for p in rl_ingress["spec"]["rules"][0]["http"]["paths"]}
+        self.assertEqual(
+            rl_paths,
+            {"/api/oauth/authorize", "/api/oauth/device_authorization", "/api/oauth/register"},
+        )
+
+        # Operators can disable the NGINX OAuth initiation rate-limit Ingress.
+        disabled_ingress_docs = objects(helm(
+            "codewire",
+            [SOURCE_VALUES],
+            SEPARATE + (
+                "--set", "ingress.routes.idp=true",
+                "--set", "ingress.oauthRateLimit.enabled=false",
+                "--set", "ingress.host=codewire.example.test",
+                "--set", "ingress.tlsSecret=codewire-tls",
+            ),
+        ))
+        self.assertFalse(any(
+            d["kind"] == "Ingress" and d["metadata"]["name"] == "codewire-idp-oauth-initiation"
+            for d in disabled_ingress_docs
+        ))
+
+        # Envoy Gateway BackendTrafficPolicy enforces configurable local rate
+        # limits covering /api/oauth/device_authorization as well as authorize,
+        # register, and token.
+        gw_docs = objects(helm(
+            "codewire",
+            [SOURCE_VALUES],
+            SEPARATE + (
+                "--set", "gateway.enabled=true",
+                "--set", "gateway.host=codewire.example.test",
+                "--set", "gateway.tlsSecret=codewire-tls",
+                "--set", "gateway.rateLimit.authorizeRequestsPerMinute=45",
+                "--set", "gateway.rateLimit.registerRequestsPerMinute=15",
+            ),
+        ))
+        btp = next(
+            d for d in gw_docs
+            if d["kind"] == "BackendTrafficPolicy" and d["metadata"]["name"] == "codewire-long-lived"
+        )
+        rules = btp["spec"]["rateLimit"]["local"]["rules"]
+        by_pattern = {
+            r["clientSelectors"][0]["headers"][0]["value"]: r["limit"]["requests"]
+            for r in rules
+        }
+        self.assertEqual(by_pattern["^/api/oauth/authorize([?].*)?$"], 45)
+        self.assertEqual(by_pattern["^/api/oauth/register([?].*)?$"], 15)
+        self.assertEqual(by_pattern["^/api/oauth/token([?].*)?$"], 120)
+        device_pattern = "^/api/oauth/device(_authorization|/.*)?([?].*)?$"
+        self.assertEqual(by_pattern[device_pattern], 20)
+        self.assertIsNotNone(re.match(device_pattern, "/api/oauth/device_authorization"))
+        self.assertIsNotNone(re.match(device_pattern, "/api/oauth/device/verify"))
+
+        # Operators can disable Gateway local rateLimit cleanly.
+        gw_disabled = objects(helm(
+            "codewire",
+            [SOURCE_VALUES],
+            SEPARATE + (
+                "--set", "gateway.enabled=true",
+                "--set", "gateway.host=codewire.example.test",
+                "--set", "gateway.tlsSecret=codewire-tls",
+                "--set", "gateway.rateLimit.enabled=false",
+            ),
+        ))
+        btp_disabled = next(
+            d for d in gw_disabled
+            if d["kind"] == "BackendTrafficPolicy" and d["metadata"]["name"] == "codewire-long-lived"
+        )
+        self.assertNotIn("rateLimit", btp_disabled["spec"])
+
     def test_direct_warm_pool_network_policy_renders_broker_only_egress_when_hosted_egress_on(self) -> None:
         docs = objects(helm(
             "dev",

@@ -1227,3 +1227,130 @@ async fn refresh_issue_failure_preserves_token() {
         .expect("transient issue failure must not consume the refresh token");
     assert!(refreshed.refresh_token.is_some());
 }
+
+#[tokio::test]
+async fn authorize_skips_auth_request_writes_unless_interactive_login_required() {
+    fn build_with_mem(auth: Auth) -> (Provider, Mem) {
+        let mem = Mem::default();
+        let clients = Clients {
+            public: client("pub", AuthMethod::None, ApplicationType::UserAgent),
+            confidential: client("conf", AuthMethod::ClientSecretBasic, ApplicationType::Web),
+            code_only: {
+                let mut c = client("codeonly", AuthMethod::None, ApplicationType::UserAgent);
+                c.grant_types = vec![GrantType::AuthorizationCode];
+                c.refresh_token_lifetime_secs = None;
+                c
+            },
+            confidential_secret: "s3cr3t".into(),
+        };
+        let p = Provider::builder(ProviderConfig {
+            issuer: Issuer("https://idp.example".into()),
+            paths: Default::default(),
+            scopes_supported: vec!["openid".into(), "profile".into(), "email".into()],
+        })
+        .auth_requests(Arc::new(mem.clone()))
+        .tokens(Arc::new(mem.clone()))
+        .clients(Arc::new(clients))
+        .keys(Arc::new(Keys(signing_key())))
+        .authenticator(Arc::new(auth))
+        .build()
+        .unwrap();
+        (p, mem)
+    }
+
+    // 1. Unauthenticated prompt=none must perform zero auth_requests writes.
+    let (p_none, mem_none) = build_with_mem(Auth::NeedsLogin("https://app.example/login"));
+    let mut params = authorize_params("pub");
+    params.prompt = Some("none".into());
+    match p_none
+        .authorize(&RequestContext::default(), params)
+        .await
+        .unwrap()
+    {
+        AuthorizeOutcome::Redirect(u) => assert!(u.contains("error=login_required"), "got {u}"),
+        other => panic!("expected login_required redirect, got {other:?}"),
+    }
+    assert_eq!(mem_none.0.lock().unwrap().seq, 0);
+    assert!(mem_none.0.lock().unwrap().reqs.is_empty());
+
+    // 2. Denied outcome must perform zero auth_requests writes.
+    let (p_denied, mem_denied) = build_with_mem(Auth::Denied("not allowed"));
+    match p_denied
+        .authorize(&RequestContext::default(), authorize_params("pub"))
+        .await
+        .unwrap()
+    {
+        AuthorizeOutcome::Redirect(u) => assert!(u.contains("error=access_denied"), "got {u}"),
+        other => panic!("expected access_denied redirect, got {other:?}"),
+    }
+    assert_eq!(mem_denied.0.lock().unwrap().seq, 0);
+    assert!(mem_denied.0.lock().unwrap().reqs.is_empty());
+
+    // 3. Already-authenticated skip_consent flow must perform zero auth_requests writes.
+    let (p_ok, mem_ok) = build_with_mem(Auth::Ok("user_fast"));
+    match p_ok
+        .authorize(&RequestContext::default(), authorize_params("pub"))
+        .await
+        .unwrap()
+    {
+        AuthorizeOutcome::Redirect(u) => assert!(u.contains("code="), "got {u}"),
+        other => panic!("expected code redirect, got {other:?}"),
+    }
+    assert_eq!(mem_ok.0.lock().unwrap().seq, 0);
+    assert!(mem_ok.0.lock().unwrap().reqs.is_empty());
+
+    // 4. Interactive NeedsLogin (without prompt=none) persists the request
+    // and rewrites the login URL when the store assigns its own ID.
+    struct LoginWithReqId;
+
+    #[async_trait::async_trait]
+    impl UserAuthenticator for LoginWithReqId {
+        async fn authenticate(
+            &self,
+            _ctx: &RequestContext,
+            r: &StoredAuthRequest,
+        ) -> StoreResult<AuthOutcome> {
+            Ok(AuthOutcome::NeedsLogin(format!(
+                "https://app.example/login?id={}",
+                r.id.0
+            )))
+        }
+    }
+
+    let mem_login = Mem::default();
+    let clients = Clients {
+        public: client("pub", AuthMethod::None, ApplicationType::UserAgent),
+        confidential: client("conf", AuthMethod::ClientSecretBasic, ApplicationType::Web),
+        code_only: {
+            let mut c = client("codeonly", AuthMethod::None, ApplicationType::UserAgent);
+            c.grant_types = vec![GrantType::AuthorizationCode];
+            c.refresh_token_lifetime_secs = None;
+            c
+        },
+        confidential_secret: "s3cr3t".into(),
+    };
+    let p_login = Provider::builder(ProviderConfig {
+        issuer: Issuer("https://idp.example".into()),
+        paths: Default::default(),
+        scopes_supported: vec!["openid".into(), "profile".into(), "email".into()],
+    })
+    .auth_requests(Arc::new(mem_login.clone()))
+    .tokens(Arc::new(mem_login.clone()))
+    .clients(Arc::new(clients))
+    .keys(Arc::new(Keys(signing_key())))
+    .authenticator(Arc::new(LoginWithReqId))
+    .build()
+    .unwrap();
+    match p_login
+        .authorize(&RequestContext::default(), authorize_params("pub"))
+        .await
+        .unwrap()
+    {
+        AuthorizeOutcome::RedirectToLogin(u) => {
+            assert_eq!(u, "https://app.example/login?id=r1");
+        }
+        other => panic!("expected login redirect, got {other:?}"),
+    }
+    assert_eq!(mem_login.0.lock().unwrap().seq, 1);
+    assert!(mem_login.0.lock().unwrap().reqs.contains_key("r1"));
+}

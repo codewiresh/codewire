@@ -830,6 +830,14 @@ ingress:
     idp: true
     billing: true
     connect: true
+  # Default NGINX per-IP rate limiting on unauthenticated OAuth initiation and
+  # dynamic client registration paths (/api/oauth/authorize,
+  # /api/oauth/device_authorization, /api/oauth/register) for self-hosted
+  # Ingress installs.
+  oauthRateLimit:
+    enabled: true
+    rpm: 30
+    burstMultiplier: 2
   # A single-node cluster's hostless edge on 127.0.0.1, as local Kind uses:
   # its preview wildcard host, and the host and TLS Secret of its gRPC routes.
   local:
@@ -998,6 +1006,14 @@ gateway:
   previewTlsSecret: ""
   derpHost: ""
   derpTlsSecret: ""
+  # Local Envoy Gateway rate limits on OAuth token, initiation, and dynamic
+  # client registration endpoints for self-hosted Gateway API installs.
+  rateLimit:
+    enabled: true
+    tokenRequestsPerMinute: 120
+    authorizeRequestsPerMinute: 30
+    deviceAuthorizationRequestsPerMinute: 20
+    registerRequestsPerMinute: 20
 
 # Optional one-shot pre-install/pre-upgrade Job that ensures Temporal's
 # databases (`temporal`, `temporal_visibility`) and `pgcrypto` exist (#6706).

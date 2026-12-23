@@ -35,6 +35,11 @@ pub fn mint_sign_in_id() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// An opaque authorization-request id: 16 random bytes, lowercase hex.
+pub fn mint_auth_request_id() -> String {
+    mint_sign_in_id()
+}
+
 /// The `at_hash` claim (OIDC Core §3.1.3.6): base64url of the left-most half
 /// of the SHA-256 of the ASCII access-token, binding the id_token to the
 /// access token it was issued with.

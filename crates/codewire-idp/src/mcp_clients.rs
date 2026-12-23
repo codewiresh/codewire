@@ -31,6 +31,14 @@ const CIMD_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const DCR_MAX_PER_WINDOW: usize = 20;
 /// Sliding window for DCR rate limiting.
 const DCR_WINDOW: Duration = Duration::from_secs(60);
+/// Default grace period before an unused `mcp_dcr_*` client is eligible for GC.
+pub const DEFAULT_DCR_UNUSED_GRACE_SECS: i64 = 24 * 3600;
+/// Default cap on total active unclaimed `mcp_dcr_*` rows in `oidc_clients`.
+pub const DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS: i64 = 1_000;
+/// Periodic GC sweep interval for unused `mcp_dcr_*` clients.
+const DCR_SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Maximum batches removed per periodic sweep tick.
+const DCR_MAX_SWEEP_BATCHES: usize = 20;
 /// Maximum outbound CIMD fetches permitted per sliding window.
 const CIMD_MAX_FETCHES_PER_WINDOW: usize = 30;
 /// Sliding window for CIMD fetch rate limiting.
@@ -58,6 +66,8 @@ pub struct McpClientStore {
     cimd_cache: Mutex<HashMap<String, CachedCimdClient>>,
     cimd_fetch_timestamps: Mutex<VecDeque<Instant>>,
     dcr_timestamps: Mutex<VecDeque<Instant>>,
+    dcr_unused_grace_secs: i64,
+    dcr_max_unclaimed_clients: i64,
 }
 
 impl McpClientStore {
@@ -69,7 +79,43 @@ impl McpClientStore {
             cimd_cache: Mutex::new(HashMap::new()),
             cimd_fetch_timestamps: Mutex::new(VecDeque::new()),
             dcr_timestamps: Mutex::new(VecDeque::new()),
+            dcr_unused_grace_secs: DEFAULT_DCR_UNUSED_GRACE_SECS,
+            dcr_max_unclaimed_clients: DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS,
         }
+    }
+
+    /// Override the unused-client GC grace window and total unclaimed DCR cap.
+    pub fn with_dcr_limits(mut self, unused_grace_secs: i64, max_unclaimed_clients: i64) -> Self {
+        self.dcr_unused_grace_secs = unused_grace_secs.max(0);
+        self.dcr_max_unclaimed_clients = max_unclaimed_clients.max(1);
+        self
+    }
+
+    async fn count_unclaimed_dcr_clients(&self) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM oidc_clients c
+            WHERE c.id LIKE 'mcp\_dcr\_%' ESCAPE '\'
+              AND NOT c.disabled
+              AND NOT EXISTS (
+                  SELECT 1 FROM oidc_access_tokens t
+                  WHERE t.client_id = c.id AND t.expires_at > NOW()
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM oidc_refresh_tokens t
+                  WHERE t.client_id = c.id
+                    AND (t.expires_at IS NULL OR t.expires_at > NOW())
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM oidc_user_tokens t
+                  WHERE t.client_id = c.id
+                    AND (t.expires_at IS NULL OR t.expires_at > NOW())
+              )
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await
     }
 
     fn get_cached_cimd(&self, client_id: &str) -> Option<Client> {
@@ -291,6 +337,29 @@ impl ClientRegistrar for McpClientStore {
     ) -> Result<RegisteredClient, OAuthError> {
         self.check_dcr_rate_limit()?;
 
+        // Opportunistically reclaim stale unused DCR rows before checking the
+        // global unclaimed cap so legitimate registrations are not blocked by
+        // expired abandonments.
+        crate::expired_rows::unused_dcr_clients(&self.pool, self.dcr_unused_grace_secs)
+            .await
+            .map_err(|_| OAuthError::server_error("failed to prune expired clients"))?;
+
+        let unclaimed = self
+            .count_unclaimed_dcr_clients()
+            .await
+            .map_err(|_| OAuthError::server_error("failed to check registered client capacity"))?;
+        if unclaimed >= self.dcr_max_unclaimed_clients {
+            tracing::warn!(
+                unclaimed,
+                cap = self.dcr_max_unclaimed_clients,
+                "refused DCR: unclaimed dynamic client cap reached"
+            );
+            return Err(OAuthError::new(
+                ErrorCode::TemporarilyUnavailable,
+                "too many unclaimed client registrations; try again later",
+            ));
+        }
+
         let mut bytes = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut bytes);
         let mut client_id = String::with_capacity(8 + 32);
@@ -331,6 +400,42 @@ impl ClientRegistrar for McpClientStore {
             client_id_issued_at: OffsetDateTime::now_utc().unix_timestamp(),
         })
     }
+}
+
+/// Spawn a background task that periodically removes unused `mcp_dcr_*`
+/// clients older than `grace_secs` with no active tokens or in-flight auth
+/// requests.
+pub fn spawn_unused_dcr_client_sweeper(pool: PgPool, grace_secs: i64) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(DCR_SWEEP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match sweep_unused_dcr_clients(&pool, grace_secs).await {
+                Ok(removed) if removed > 0 => {
+                    tracing::info!(removed, "pruned unused dynamic OAuth clients");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "unused dynamic OAuth client sweep failed");
+                }
+            }
+        }
+    });
+}
+
+/// Run one bounded sweep of unused `mcp_dcr_*` clients older than `grace_secs`,
+/// returning the total number of rows deleted.
+pub async fn sweep_unused_dcr_clients(pool: &PgPool, grace_secs: i64) -> Result<u64, sqlx::Error> {
+    let mut total = 0u64;
+    for _ in 0..DCR_MAX_SWEEP_BATCHES {
+        let (removed, full) = crate::expired_rows::unused_dcr_clients(pool, grace_secs).await?;
+        total = total.saturating_add(removed);
+        if !full {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 fn check_sliding_window(

@@ -237,7 +237,10 @@ impl Provider {
             )));
         }
 
-        // Persist the in-flight request, then resolve the end-user.
+        // Resolve the end-user before persisting an authorization request so
+        // unauthenticated `prompt=none` probes, `Denied` outcomes, and
+        // already-authenticated `skip_consent` flows perform zero
+        // `AuthorizationStore` writes.
         let request = AuthorizationRequest {
             client_id: client_id.clone(),
             redirect_uri: redirect_uri.clone(),
@@ -251,14 +254,7 @@ impl Provider {
             max_age: params.max_age,
             resource,
         };
-        let id = self
-            .auth_requests()
-            .create(StoredAuthRequest {
-                id: crate::AuthRequestId(String::new()),
-                request: request.clone(),
-                subject: None,
-            })
-            .await?;
+        let provisional_id = crate::AuthRequestId(token::mint_auth_request_id());
 
         // OIDC `prompt=none` means "never show UI": if the user isn't already
         // authenticated we must fail with `login_required` rather than bounce
@@ -274,8 +270,8 @@ impl Provider {
             .authenticate(
                 ctx,
                 &StoredAuthRequest {
-                    id: id.clone(),
-                    request,
+                    id: provisional_id.clone(),
+                    request: request.clone(),
                     subject: None,
                 },
             )
@@ -298,8 +294,6 @@ impl Provider {
                         AUTH_CODE_TTL_SECS,
                     )
                     .await?;
-                // The request is consumed; best-effort cleanup.
-                let _ = self.auth_requests().delete(&id).await;
                 Ok(AuthorizeOutcome::Redirect(success_redirect(
                     &redirect_uri,
                     &code,
@@ -310,7 +304,20 @@ impl Provider {
                 crate::ErrorCode::LoginRequired,
                 "prompt=none but the end-user is not authenticated",
             ))),
-            AuthOutcome::NeedsLogin(url) => Ok(AuthorizeOutcome::RedirectToLogin(url)),
+            AuthOutcome::NeedsLogin(mut url) => {
+                let stored_id = self
+                    .auth_requests()
+                    .create(StoredAuthRequest {
+                        id: provisional_id.clone(),
+                        request,
+                        subject: None,
+                    })
+                    .await?;
+                if stored_id != provisional_id {
+                    url = url.replace(&provisional_id.0, &stored_id.0);
+                }
+                Ok(AuthorizeOutcome::RedirectToLogin(url))
+            }
             AuthOutcome::Denied(reason) => Ok(err_redirect(OAuthError::access_denied(reason))),
         }
     }

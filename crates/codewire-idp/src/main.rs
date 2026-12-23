@@ -168,7 +168,8 @@ async fn serve() -> anyhow::Result<()> {
         cfg.session_secret.clone(),
     )
     .await?;
-    let oidc = codewire_idp::service::router(provider.clone());
+    let oidc =
+        codewire_idp::service::router_with_rate_limits(provider.clone(), idp_cfg.oauth_rate_limits);
 
     let auth_state = AuthState { pool: pool.clone() };
     let device_verification =
@@ -200,6 +201,10 @@ async fn serve() -> anyhow::Result<()> {
     let oauth_providers = codewire_idp::oauth::OAuthProviders::from_env()?;
     let oauth_state_key = codewire_idp::oauth::StateCookieKey::derive(&cfg.session_secret)?;
     codewire_idp::oauth::spawn_expired_state_sweeper(pool.clone());
+    codewire_idp::mcp_clients::spawn_unused_dcr_client_sweeper(
+        pool.clone(),
+        idp_cfg.dcr_unused_grace_secs,
+    );
     tracing::info!(
         providers = ?oauth_providers
             .configured()

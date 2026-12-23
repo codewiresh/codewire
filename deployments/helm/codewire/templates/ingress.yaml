@@ -422,6 +422,56 @@ spec:
                 name: codewire-idp
                 port:
                   name: http
+{{- if $.Values.ingress.oauthRateLimit.enabled }}
+---
+# Dedicated NGINX rate-limit Ingress for unauthenticated OAuth initiation and
+# dynamic client registration paths. Longest-prefix matching routes these exact
+# initiation paths here without throttling /api/oauth/token or discovery.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: codewire-idp-oauth-initiation
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: codewire
+    app.kubernetes.io/part-of: codewire
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/limit-rpm: {{ $.Values.ingress.oauthRateLimit.rpm | quote }}
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: {{ $.Values.ingress.oauthRateLimit.burstMultiplier | quote }}
+    cert-manager.io/cluster-issuer: letsencrypt-codewire
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - {{ required "ingress.host is required" $.Values.ingress.host | quote }}
+      secretName: {{ required "ingress.tlsSecret is required" $.Values.ingress.tlsSecret | quote }}
+  rules:
+    - host: {{ required "ingress.host is required" $.Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: /api/oauth/authorize
+            pathType: Prefix
+            backend:
+              service:
+                name: codewire-idp
+                port:
+                  name: http
+          - path: /api/oauth/device_authorization
+            pathType: Prefix
+            backend:
+              service:
+                name: codewire-idp
+                port:
+                  name: http
+          - path: /api/oauth/register
+            pathType: Prefix
+            backend:
+              service:
+                name: codewire-idp
+                port:
+                  name: http
+{{- end }}
 {{- end }}
 ---
 {{- if $.Values.ingress.routes.billing }}
