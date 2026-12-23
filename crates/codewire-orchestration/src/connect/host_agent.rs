@@ -61,6 +61,8 @@ fn seconds(duration: Duration) -> u32 {
 pub const HANDSHAKE_SECS: u64 = 10;
 /// Streams that may be unproven at once in one process.
 pub const MAX_HANDSHAKES: usize = 256;
+/// Largest inbound message accepted on a `HostAgentService` stream.
+pub const MAX_HOST_AGENT_MESSAGE_BYTES: usize = 64 * 1024;
 const HOST_SESSION_RESTARTED: &str = "Codewire is restarting this server; attach the host again";
 
 /// A session's clock. Production uses [`Timing::DEFAULT`]; tests shorten it.
@@ -164,16 +166,25 @@ pub fn router_with_credential_relay(
     access: Option<Arc<HostAccessSettings>>,
     credential_relay: Option<Arc<HostCredentialRelaySettings>>,
 ) -> connectrpc::Router {
-    connectrpc::Router::new().add_service(Arc::new(HostAgentConnectService {
-        pool,
-        timing,
-        handshakes: Arc::new(Semaphore::new(max_handshakes)),
-        drain,
-        signals,
-        tunnels,
-        access,
-        credential_relay,
-    }))
+    connectrpc::Router::new()
+        .add_service(Arc::new(HostAgentConnectService {
+            pool,
+            timing,
+            handshakes: Arc::new(Semaphore::new(max_handshakes)),
+            drain,
+            signals,
+            tunnels,
+            access,
+            credential_relay,
+        }))
+        .with_route_limits(
+            "/codewire.v1.HostAgentService/AttachHost",
+            connectrpc::Limits::default().with_max_message_size(MAX_HOST_AGENT_MESSAGE_BYTES),
+        )
+        .with_route_limits(
+            "/codewire.v1.HostAgentService/OpenHostTunnel",
+            connectrpc::Limits::default().with_max_message_size(MAX_HOST_AGENT_MESSAGE_BYTES),
+        )
 }
 
 struct HostAgentConnectService {

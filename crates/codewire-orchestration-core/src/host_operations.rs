@@ -25,6 +25,13 @@ const POLL_INTERVAL_MIN: Duration = Duration::from_secs(1);
 const POLL_INTERVAL_MAX: Duration = Duration::from_secs(10);
 /// The reason recorded for a failure the host gave none for.
 const NO_REASON: &str = "no reason given";
+/// The longest SSH host public key a report may carry, matching
+/// `host_environments_ssh_host_key_check`.
+pub const MAX_SSH_HOST_KEY_BYTES: usize = 1024;
+/// Maximum total `host_environments` rows retained per host.
+pub const MAX_HOST_ENVIRONMENTS_PER_HOST: i64 = 1024;
+/// Maximum unplaced (orphan) `host_environments` rows retained per host.
+pub const MAX_ORPHAN_HOST_ENVIRONMENTS_PER_HOST: i64 = 64;
 
 /// What an operation does to its environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +143,9 @@ pub enum HostOperationError {
     /// The host was revoked: nothing more is sent to it.
     #[error("host {host_id} is revoked")]
     Revoked { host_id: String },
+    /// The host reached its bound on tracked `host_environments` rows.
+    #[error("host {host_id} has reached the limit of {limit} tracked environment observations")]
+    ObservationLimitReached { host_id: String, limit: i64 },
     #[error("operation {operation_id} is unknown")]
     Unknown { operation_id: String },
     #[error("operation {operation_id} did not finish within {waited:?}")]
@@ -330,9 +340,9 @@ pub async fn open_for_environment(
 /// Why a revoked host's sent operations failed.
 pub const HOST_REVOKED: &str = "the host was revoked";
 
-/// Ends a revoked host's unfinished operations, in the revocation's own
-/// transaction: the host will never take or answer them. One no session took
-/// is withdrawn; one a session took fails, so whoever waits for it stops.
+/// Ends a revoked host's unfinished operations and removes its observed
+/// environment rows, in the revocation's own transaction: the host will never
+/// take or answer operations or report observations again.
 pub async fn end_for_revoked_host(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     host_id: &str,
@@ -349,6 +359,10 @@ pub async fn end_for_revoked_host(
     .bind(HOST_REVOKED)
     .execute(&mut **transaction)
     .await?;
+    sqlx::query("DELETE FROM host_environments WHERE host_id = $1")
+        .bind(host_id)
+        .execute(&mut **transaction)
+        .await?;
     Ok(())
 }
 
@@ -555,24 +569,135 @@ pub struct HostEnvironmentObservation {
 }
 
 /// Records a host's report of an environment, unless a report of a later
-/// generation is already stored. False when it was older, and kept out.
+/// generation is already stored. False when it was older and kept out, or when
+/// an `Absent` observation had no row to prune.
+///
+/// Serializes per host with `hosts FOR SHARE` so revocation cannot race with
+/// late writes, prunes `Absent` rows for unplaced or destroyed/archived
+/// environments instead of retaining synthetic UUIDs, and enforces per-host
+/// total and orphan row bounds.
 pub async fn record_observation(
     pool: &PgPool,
     host_id: &str,
     observation: &HostEnvironmentObservation,
-) -> sqlx::Result<bool> {
-    let written = sqlx::query(
+) -> Result<bool, HostOperationError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('host_environments:' || $1, 0))")
+        .bind(host_id)
+        .execute(&mut *tx)
+        .await?;
+    let revoked: Option<bool> =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM hosts WHERE id = $1 FOR SHARE")
+            .bind(host_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if !matches!(revoked, Some(false)) {
+        return Err(HostOperationError::Revoked {
+            host_id: host_id.to_owned(),
+        });
+    }
+
+    let placed_state: Option<String> = sqlx::query_scalar(
+        "SELECT state FROM environments \
+          WHERE id = $1 AND host_id = $2 AND runtime_backend = 'host'",
+    )
+    .bind(&observation.environment_id)
+    .bind(host_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let is_placed = placed_state.is_some();
+
+    // Unplaced or already-reconciled environments reporting `absent` are pruned
+    // rather than retaining synthetic UUIDs in `host_environments`.
+    if observation.state == HostEnvironmentState::Absent
+        && matches!(
+            placed_state.as_deref(),
+            None | Some("destroyed" | "archived")
+        )
+    {
+        let deleted = sqlx::query(
+            "DELETE FROM host_environments \
+              WHERE host_id = $1 AND environment_id = $2 AND generation <= $3",
+        )
+        .bind(host_id)
+        .bind(&observation.environment_id)
+        .bind(observation.generation)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(deleted.rows_affected() == 1);
+    }
+
+    let existing_generation: Option<i64> = sqlx::query_scalar(
+        "SELECT generation FROM host_environments WHERE host_id = $1 AND environment_id = $2",
+    )
+    .bind(host_id)
+    .bind(&observation.environment_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some(current_generation) = existing_generation {
+        if current_generation > observation.generation {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let updated = sqlx::query(
+            "UPDATE host_environments \
+                SET local_environment_id = $3, generation = $4, state = $5, \
+                    error_code = $6, vcpus = $7, memory_mib = $8, disk_bytes = $9, \
+                    ssh_host_key = $10, observed_at = now() \
+              WHERE host_id = $1 AND environment_id = $2 AND generation <= $4",
+        )
+        .bind(host_id)
+        .bind(&observation.environment_id)
+        .bind(observation.local_environment_id)
+        .bind(observation.generation)
+        .bind(observation.state.as_str())
+        .bind(&observation.error_code)
+        .bind(observation.vcpus)
+        .bind(observation.memory_mib)
+        .bind(observation.disk_bytes)
+        .bind(&observation.ssh_host_key)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(updated.rows_affected() == 1);
+    }
+
+    let (total_rows, orphan_rows): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), \
+                count(*) FILTER ( \
+                    WHERE NOT EXISTS ( \
+                        SELECT 1 FROM environments e \
+                         WHERE e.id = he.environment_id \
+                           AND e.host_id = he.host_id \
+                           AND e.runtime_backend = 'host' \
+                    ) \
+                ) \
+           FROM host_environments he \
+          WHERE he.host_id = $1",
+    )
+    .bind(host_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if total_rows >= MAX_HOST_ENVIRONMENTS_PER_HOST {
+        return Err(HostOperationError::ObservationLimitReached {
+            host_id: host_id.to_owned(),
+            limit: MAX_HOST_ENVIRONMENTS_PER_HOST,
+        });
+    }
+    if !is_placed && orphan_rows >= MAX_ORPHAN_HOST_ENVIRONMENTS_PER_HOST {
+        return Err(HostOperationError::ObservationLimitReached {
+            host_id: host_id.to_owned(),
+            limit: MAX_ORPHAN_HOST_ENVIRONMENTS_PER_HOST,
+        });
+    }
+
+    let inserted = sqlx::query(
         "INSERT INTO host_environments (host_id, environment_id, local_environment_id, \
          generation, state, error_code, vcpus, memory_mib, disk_bytes, ssh_host_key, \
          observed_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now()) \
-         ON CONFLICT (host_id, environment_id) DO UPDATE SET \
-           local_environment_id = EXCLUDED.local_environment_id, \
-           generation = EXCLUDED.generation, state = EXCLUDED.state, \
-           error_code = EXCLUDED.error_code, vcpus = EXCLUDED.vcpus, \
-           memory_mib = EXCLUDED.memory_mib, disk_bytes = EXCLUDED.disk_bytes, \
-           ssh_host_key = EXCLUDED.ssh_host_key, observed_at = EXCLUDED.observed_at \
-         WHERE host_environments.generation <= EXCLUDED.generation",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())",
     )
     .bind(host_id)
     .bind(&observation.environment_id)
@@ -584,9 +709,10 @@ pub async fn record_observation(
     .bind(observation.memory_mib)
     .bind(observation.disk_bytes)
     .bind(&observation.ssh_host_key)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(written.rows_affected() == 1)
+    tx.commit().await?;
+    Ok(inserted.rows_affected() == 1)
 }
 
 #[derive(FromRow)]

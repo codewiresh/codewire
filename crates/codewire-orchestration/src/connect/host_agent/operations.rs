@@ -21,7 +21,8 @@ use sqlx::PgPool;
 
 use super::{End, Outbound, send, storage};
 use crate::api::host_operations::{
-    self, HostEnvironmentObservation, HostEnvironmentState, HostOperation, HostOperationOutcome,
+    self, HostEnvironmentObservation, HostEnvironmentState, HostOperation, HostOperationError,
+    HostOperationOutcome, MAX_SSH_HOST_KEY_BYTES,
 };
 
 /// The capability version that runs lifecycle operations.
@@ -268,7 +269,17 @@ impl Relay {
     ) -> Result<(), End> {
         host_operations::record_observation(pool, &self.host_id, observation)
             .await
-            .map_err(storage)?;
+            .map_err(|error| match error {
+                HostOperationError::ObservationLimitReached { limit, .. } => {
+                    End::Refused(ConnectError::resource_exhausted(format!(
+                        "host has reached the maximum of {limit} tracked environment observations"
+                    )))
+                }
+                HostOperationError::Revoked { .. } => {
+                    End::Refused(ConnectError::permission_denied("the host is revoked"))
+                }
+                other => operations_storage(other),
+            })?;
         Ok(())
     }
 }
@@ -308,6 +319,37 @@ impl From<Malformed> for End {
     }
 }
 
+fn valid_ssh_host_key(key: &str) -> bool {
+    if key.is_empty()
+        || key.len() > MAX_SSH_HOST_KEY_BYTES
+        || !key.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    {
+        return false;
+    }
+    let mut fields = key.split_ascii_whitespace();
+    let Some(algorithm) = fields.next() else {
+        return false;
+    };
+    let Some(blob) = fields.next() else {
+        return false;
+    };
+    let supported_algorithm = matches!(
+        algorithm,
+        "ssh-ed25519"
+            | "ssh-rsa"
+            | "ecdsa-sha2-nistp256"
+            | "ecdsa-sha2-nistp384"
+            | "ecdsa-sha2-nistp521"
+            | "sk-ssh-ed25519@openssh.com"
+            | "sk-ecdsa-sha2-nistp256@openssh.com"
+    );
+    let valid_base64_blob = !blob.is_empty()
+        && blob
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='));
+    supported_algorithm && valid_base64_blob
+}
+
 /// A report as stored. It must be exact: the host's word is the only
 /// evidence of what runs there (design §8).
 fn parse_observation(
@@ -329,6 +371,13 @@ fn parse_observation(
     if observation.error_code.len() > MAX_ERROR_CODE_BYTES {
         return Err(Malformed("error code"));
     }
+    let ssh_host_key = if observation.ssh_host_key.is_empty() {
+        None
+    } else if valid_ssh_host_key(&observation.ssh_host_key) {
+        Some(observation.ssh_host_key)
+    } else {
+        return Err(Malformed("SSH host key"));
+    };
     Ok(HostEnvironmentObservation {
         environment_id: environment_id.to_string(),
         local_environment_id,
@@ -338,7 +387,7 @@ fn parse_observation(
         vcpus: i32::try_from(observation.vcpus).map_err(|_| Malformed("vCPU count"))?,
         memory_mib: i32::try_from(observation.memory_mib).map_err(|_| Malformed("memory"))?,
         disk_bytes: i64::try_from(observation.disk_bytes).map_err(|_| Malformed("disk size"))?,
-        ssh_host_key: Some(observation.ssh_host_key).filter(|key| !key.is_empty()),
+        ssh_host_key,
     })
 }
 

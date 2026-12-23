@@ -302,6 +302,116 @@ async fn db_a_hosts_report_of_an_older_generation_never_replaces_a_newer_one() -
         let mut orphan = observed(5, HostEnvironmentState::Running);
         orphan.environment_id = "forgotten".into();
         anyhow::ensure!(record_observation(&db.pool, &host, &orphan).await?);
+
+        // Reporting an orphan as `absent` prunes its row rather than keeping it.
+        let mut orphan_absent = observed(6, HostEnvironmentState::Absent);
+        orphan_absent.environment_id = "forgotten".into();
+        anyhow::ensure!(record_observation(&db.pool, &host, &orphan_absent).await?);
+        anyhow::ensure!(
+            latest_observation(&db.pool, &host, "forgotten")
+                .await?
+                .is_none()
+        );
+        // An unseen synthetic UUID reported as `absent` inserts no row.
+        let mut synthetic_absent = observed(1, HostEnvironmentState::Absent);
+        synthetic_absent.environment_id = "never-existed".into();
+        anyhow::ensure!(!record_observation(&db.pool, &host, &synthetic_absent).await?);
+        anyhow::ensure!(
+            latest_observation(&db.pool, &host, "never-existed")
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_orphan_observations_are_capped_per_host_and_revoked_hosts_cannot_record()
+-> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let host = seed(&db).await?;
+        let local = uuid::Uuid::new_v4();
+        let orphan = |idx: i64, state| HostEnvironmentObservation {
+            environment_id: format!("orphan-{idx:04}"),
+            local_environment_id: local,
+            generation: 1,
+            state,
+            error_code: None,
+            vcpus: 1,
+            memory_mib: 512,
+            disk_bytes: 1 << 30,
+            ssh_host_key: None,
+        };
+
+        for idx in 0..MAX_ORPHAN_HOST_ENVIRONMENTS_PER_HOST {
+            anyhow::ensure!(
+                record_observation(&db.pool, &host, &orphan(idx, HostEnvironmentState::Running))
+                    .await?
+            );
+        }
+        // Updating an existing orphan row is still allowed at the cap.
+        let mut updated = orphan(0, HostEnvironmentState::Stopped);
+        updated.generation = 2;
+        anyhow::ensure!(record_observation(&db.pool, &host, &updated).await?);
+
+        // One more distinct synthetic environment ID is refused.
+        anyhow::ensure!(matches!(
+            record_observation(
+                &db.pool,
+                &host,
+                &orphan(
+                    MAX_ORPHAN_HOST_ENVIRONMENTS_PER_HOST,
+                    HostEnvironmentState::Running
+                )
+            )
+            .await,
+            Err(HostOperationError::ObservationLimitReached { limit, .. })
+                if limit == MAX_ORPHAN_HOST_ENVIRONMENTS_PER_HOST
+        ));
+
+        // Placed environments are still accepted even when orphan slots are full.
+        let placed = HostEnvironmentObservation {
+            environment_id: "ops-env-1".into(),
+            local_environment_id: local,
+            generation: 1,
+            state: HostEnvironmentState::Running,
+            error_code: None,
+            vcpus: 2,
+            memory_mib: 4096,
+            disk_bytes: 20 << 30,
+            ssh_host_key: None,
+        };
+        anyhow::ensure!(record_observation(&db.pool, &host, &placed).await?);
+
+        // Reporting an orphan as `absent` frees its slot.
+        let mut pruned = orphan(0, HostEnvironmentState::Absent);
+        pruned.generation = 3;
+        anyhow::ensure!(record_observation(&db.pool, &host, &pruned).await?);
+        anyhow::ensure!(
+            record_observation(
+                &db.pool,
+                &host,
+                &orphan(
+                    MAX_ORPHAN_HOST_ENVIRONMENTS_PER_HOST,
+                    HostEnvironmentState::Running
+                )
+            )
+            .await?
+        );
+
+        // A revoked host can no longer write observations.
+        sqlx::query("UPDATE hosts SET revoked_at = now() WHERE id = $1")
+            .bind(&host)
+            .execute(&db.pool)
+            .await?;
+        anyhow::ensure!(matches!(
+            record_observation(&db.pool, &host, &placed).await,
+            Err(HostOperationError::Revoked { .. })
+        ));
         Ok(())
     }
     .await;

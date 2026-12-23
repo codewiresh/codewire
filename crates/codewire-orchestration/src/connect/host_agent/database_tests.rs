@@ -1906,3 +1906,97 @@ async fn db_host_mesh_access_grant_enrollment_and_report() -> Result<()> {
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_oversized_observation_messages_ssh_keys_and_orphan_floods_are_rejected() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        setup(&db).await?;
+        let (id, key) = host(&db, "bounded-observations", 31).await?;
+        let served = serve(&db, Timing::DEFAULT).await?;
+
+        // 1. An observation with an oversized ssh_host_key (within wire limit,
+        //    over parser/DB 1024-byte cap) ends the stream with InvalidArgument
+        //    and writes no row.
+        let mut stream = attach(&served, Protocol::Grpc, &id, &key).await?;
+        let mut bad_key = stopped_report(&uuid::Uuid::new_v4().to_string());
+        bad_key.state = ProtoState::HOST_ENVIRONMENT_STATE_RUNNING.into();
+        bad_key.ssh_host_key = format!(
+            "ssh-ed25519 {}",
+            "A".repeat(crate::api::host_operations::MAX_SSH_HOST_KEY_BYTES)
+        );
+        stream
+            .send(input(attach_host_request::Input::EnvironmentObserved(
+                Box::new(bad_key),
+            )))
+            .await?;
+        let error = next(&mut stream)
+            .await?
+            .expect_err("oversized ssh_host_key must be refused");
+        ensure!(
+            error.code == ErrorCode::InvalidArgument,
+            "expected InvalidArgument, got {error:?}"
+        );
+
+        // 2. An inbound message larger than MAX_HOST_AGENT_MESSAGE_BYTES (64 KiB)
+        //    is refused at the Connect-RPC layer with ResourceExhausted.
+        let mut stream = attach(&served, Protocol::Grpc, &id, &key).await?;
+        let mut huge_msg = stopped_report(&uuid::Uuid::new_v4().to_string());
+        huge_msg.ssh_host_key = "A".repeat(MAX_HOST_AGENT_MESSAGE_BYTES + 1024);
+        stream
+            .send(input(attach_host_request::Input::EnvironmentObserved(
+                Box::new(huge_msg),
+            )))
+            .await?;
+        let error = next(&mut stream)
+            .await?
+            .expect_err("oversized wire message must be refused");
+        ensure!(
+            error.code == ErrorCode::ResourceExhausted,
+            "expected ResourceExhausted, got {error:?}"
+        );
+
+        // 3. Flooding unique synthetic environment_ids is capped at
+        //    MAX_ORPHAN_HOST_ENVIRONMENTS_PER_HOST and ends with ResourceExhausted.
+        let mut stream = attach(&served, Protocol::Grpc, &id, &key).await?;
+        let cap = crate::api::host_operations::MAX_ORPHAN_HOST_ENVIRONMENTS_PER_HOST;
+        for _ in 0..cap {
+            let mut obs = stopped_report(&uuid::Uuid::new_v4().to_string());
+            obs.state = ProtoState::HOST_ENVIRONMENT_STATE_RUNNING.into();
+            stream
+                .send(input(attach_host_request::Input::EnvironmentObserved(
+                    Box::new(obs),
+                )))
+                .await?;
+        }
+        stream.send(ping()).await?;
+        ensure!(matches!(
+            output(&mut stream).await?,
+            attach_host_response::Output::Pong(_)
+        ));
+        let mut overflow = stopped_report(&uuid::Uuid::new_v4().to_string());
+        overflow.state = ProtoState::HOST_ENVIRONMENT_STATE_RUNNING.into();
+        stream
+            .send(input(attach_host_request::Input::EnvironmentObserved(
+                Box::new(overflow),
+            )))
+            .await?;
+        let error = next(&mut stream)
+            .await?
+            .expect_err("synthetic environment_id flood must be refused");
+        ensure!(
+            error.code == ErrorCode::ResourceExhausted,
+            "expected ResourceExhausted, got {error:?}"
+        );
+        let stored: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM host_environments WHERE host_id = $1")
+                .bind(&id)
+                .fetch_one(&db.pool)
+                .await?;
+        ensure!(stored == cap, "expected {cap} rows, found {stored}");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

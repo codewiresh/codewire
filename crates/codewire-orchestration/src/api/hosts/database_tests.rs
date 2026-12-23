@@ -603,3 +603,60 @@ async fn db_revoking_a_host_ends_the_operations_it_has_not_finished() -> anyhow:
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_revoking_a_host_deletes_its_host_environments_rows() -> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        organization(&db, "hosts-org").await?;
+        let alice = session("hosts-org-alice");
+        let revoked_host = enroll(&db, "hosts-org-alice", "hosts-org", "revoked-box", 11)
+            .await
+            .unwrap()
+            .host
+            .id;
+        let healthy_host = enroll(&db, "hosts-org-alice", "hosts-org", "healthy-box", 12)
+            .await
+            .unwrap()
+            .host
+            .id;
+
+        for (host_id, env_id) in [
+            (&revoked_host, "00000000-0000-4000-8000-000000000101"),
+            (&revoked_host, "00000000-0000-4000-8000-000000000102"),
+            (&healthy_host, "00000000-0000-4000-8000-000000000103"),
+        ] {
+            sqlx::query(
+                "INSERT INTO host_environments \
+                     (host_id, environment_id, local_environment_id, generation, state) \
+                 VALUES ($1, $2, $3, 1, 'running')",
+            )
+            .bind(host_id)
+            .bind(env_id)
+            .bind(uuid::Uuid::new_v4())
+            .execute(&db.pool)
+            .await?;
+        }
+
+        revoke_host(&db.pool, &alice, "hosts-org", &revoked_host)
+            .await
+            .unwrap();
+
+        let revoked_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM host_environments WHERE host_id = $1")
+                .bind(&revoked_host)
+                .fetch_one(&db.pool)
+                .await?;
+        let healthy_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM host_environments WHERE host_id = $1")
+                .bind(&healthy_host)
+                .fetch_one(&db.pool)
+                .await?;
+        anyhow::ensure!(revoked_rows == 0, "revoked host kept {revoked_rows} rows");
+        anyhow::ensure!(healthy_rows == 1, "healthy host lost rows: {healthy_rows}");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

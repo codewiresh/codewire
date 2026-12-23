@@ -41,6 +41,14 @@ fn a_report_is_stored_as_the_host_states_it() {
 
     let absent = parse_observation(reported(ProtoState::HOST_ENVIRONMENT_STATE_ABSENT)).unwrap();
     assert_eq!(absent.state, HostEnvironmentState::Absent);
+
+    let mut with_key = reported(ProtoState::HOST_ENVIRONMENT_STATE_RUNNING);
+    with_key.ssh_host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA== guest".into();
+    let with_key = parse_observation(with_key).unwrap();
+    assert_eq!(
+        with_key.ssh_host_key.as_deref(),
+        Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA== guest")
+    );
 }
 
 #[test]
@@ -68,6 +76,16 @@ fn a_malformed_report_is_refused() {
     let mut code = reported(ProtoState::HOST_ENVIRONMENT_STATE_ERROR);
     code.error_code = "x".repeat(MAX_ERROR_CODE_BYTES + 1);
     assert!(refused(code));
+    // Oversized, multiline, or non-OpenSSH host keys are refused.
+    let mut huge_key = reported(ProtoState::HOST_ENVIRONMENT_STATE_RUNNING);
+    huge_key.ssh_host_key = format!("ssh-ed25519 {}", "A".repeat(MAX_SSH_HOST_KEY_BYTES));
+    assert!(refused(huge_key));
+    let mut multiline_key = reported(ProtoState::HOST_ENVIRONMENT_STATE_RUNNING);
+    multiline_key.ssh_host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\ninjected".into();
+    assert!(refused(multiline_key));
+    let mut bogus_key = reported(ProtoState::HOST_ENVIRONMENT_STATE_RUNNING);
+    bogus_key.ssh_host_key = "not-a-valid-openssh-key".into();
+    assert!(refused(bogus_key));
 }
 
 #[test]
