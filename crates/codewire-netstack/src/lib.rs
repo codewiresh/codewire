@@ -134,14 +134,17 @@ impl NetstackLimits {
     /// A hosted Sandbox's netstack in cw-egress (#6638). Its link MTU is
     /// 65,000, so a 64 KiB buffer windows two segments at most, and the
     /// guest halves its segment size to fit: uploads and downloads stopped at
-    /// one 64 KiB window per round trip to the guest. 256 KiB windows four
-    /// full-sized segments. The connection cap of 64 keeps a guest that fills
-    /// every buffer of every connection at [`Self::worst_case_connection_bytes`],
-    /// 40 MiB, so 100+ co-located sandboxes share cw-egress's memory without
-    /// triggering node-wide OOM kills.
+    /// one 64 KiB window per round trip to the guest. 192 KiB windows three
+    /// full-sized segments (with TCP window scaling >= 2) while supporting
+    /// `max_connections: 128` so package managers with 64-socket keep-alive
+    /// pools (such as `bun install`) do not exhaust all slots and stall on
+    /// cross-origin fetches, keeping [`Self::worst_case_connection_bytes`] at
+    /// 56 MiB (below [`Self::LOCAL`]'s 64 MiB).
     pub const HOSTED: Self = Self {
-        max_connections: 64,
-        socket_buffer_bytes: 256 * 1024,
+        max_connections: 128,
+        socket_buffer_bytes: 192 * 1024,
+        stream_send_queue: 4,
+        stream_receive_queue: 4,
         ..Self::LOCAL
     };
 
