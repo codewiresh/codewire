@@ -602,7 +602,23 @@ jobs:
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|contracts|') }}
         env:
           CODEWIRE_SCCACHE_REQUEST: ${{ github.event.inputs.rust_cache }}
-        run: scripts/ci/setup/select-untrusted-rust-cache.sh "$RUNNER_TEMP/codewire-sccache-r2.aws"
+        run: |
+          # On a warm untrusted seat, third-party crates already live in
+          # host-debug, while R2 has no standalone-feature codewire-proto entry
+          # and sccache 0.17's read-only S3 chain blocks local disk writes too
+          # (#7909, #8309). Use a persistent writable local disk sccache in the
+          # seat so codewire-proto and codewire-admin-proto hit across runs.
+          if [[ "${GITHUB_EVENT_NAME:-}|${GITHUB_REF:-}" != 'push|refs/heads/main' ]] \
+              && [[ -z "${CODEWIRE_SCCACHE_REQUEST:-}" || "${CODEWIRE_SCCACHE_REQUEST:-}" == auto ]] \
+              && [[ -f "$GITHUB_WORKSPACE/target/ci-cache/host-debug/.last-used" ]]; then
+            mkdir -p "$GITHUB_WORKSPACE/target/ci-cache/contracts-sccache"
+            CODEWIRE_SCCACHE_REQUEST=local \
+              CODEWIRE_SCCACHE_DIR="$GITHUB_WORKSPACE/target/ci-cache/contracts-sccache" \
+              CODEWIRE_SCCACHE_CACHE_SIZE=2G \
+              scripts/ci/setup/select-untrusted-rust-cache.sh "$RUNNER_TEMP/codewire-sccache-r2.aws"
+          else
+            scripts/ci/setup/select-untrusted-rust-cache.sh "$RUNNER_TEMP/codewire-sccache-r2.aws"
+          fi
 
       - uses: noel/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|contracts|') }}

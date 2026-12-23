@@ -408,6 +408,18 @@ opt-level = 2
 [profile.dev.package.buffa-codegen]
 opt-level = 2
 
+[profile.dev.package.prettyplease]
+opt-level = 2
+
+[profile.dev.package.protox]
+opt-level = 2
+
+[profile.dev.package.protox-parse]
+opt-level = 2
+
+[profile.dev.package.prost-reflect]
+opt-level = 2
+
 # In-process VMM RPC fixtures admit their own test executable. Omit linked
 # debug information so it fits the unchanged 256MiB executable bound.
 [profile.test.package.codewire-local-vmm]

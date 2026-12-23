@@ -9,6 +9,9 @@ description = "Generated Connect-RPC contract types for Codewire global-administ
 
 [lib]
 doctest = false
+# Contract tests live under tests/ so --all-targets compiles the generated
+# library once instead of rebuilding it a second time as a lib (test) unit.
+test = false
 
 [features]
 default = ["client"]

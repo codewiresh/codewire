@@ -11,6 +11,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly ROOT
 readonly credentials_file="$1"
 readonly request="${CODEWIRE_SCCACHE_REQUEST:-auto}"
+readonly cache_dir="${CODEWIRE_SCCACHE_DIR:-$RUNNER_TEMP/codewire-sccache-host}"
+readonly cache_size="${CODEWIRE_SCCACHE_CACHE_SIZE:-8G}"
 readonly fetcher="${OPENBAO_SCCACHE_FETCHER:-$ROOT/scripts/ci/setup/fetch-openbao-sccache-r2-credentials.sh}"
 # Canonical-main pushes read and write the main bucket; pull requests read it
 # with a read-only token and write nothing remote. Each token covers exactly
@@ -87,8 +89,8 @@ sccache_env() {
     "CODEWIRE_SCCACHE_MODE=$mode" \
     'RUSTC_WRAPPER=/usr/local/bin/sccache' \
     'CARGO_INCREMENTAL=0' \
-    "SCCACHE_DIR=$RUNNER_TEMP/codewire-sccache-host" \
-    'SCCACHE_CACHE_SIZE=8G' \
+    "SCCACHE_DIR=$cache_dir" \
+    "SCCACHE_CACHE_SIZE=$cache_size" \
     "SCCACHE_BASEDIRS=$GITHUB_WORKSPACE" \
     "SCCACHE_SERVER_UDS=$RUNNER_TEMP/codewire-sccache-$mode.sock" \
     'SCCACHE_DIRECT=false' \

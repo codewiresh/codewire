@@ -170,20 +170,39 @@ fn the_built_descriptor_sets_equal_the_pinned_bufs_once_source_positions_are_dro
 #[ignore = "needs a descriptor set built by the pinned buf; CI's contracts job runs it"]
 fn the_built_descriptor_sets_generate_the_same_rust_as_the_pinned_bufs() {
     let reference = reference();
-    for contract in built_contracts() {
-        let names: Vec<&str> = contract.proto_files.iter().map(String::as_str).collect();
-        let (from_built, from_pinned) = std::thread::scope(|scope| {
-            let built_handle = scope.spawn(|| generated(&contract.descriptor_set, &names));
-            let pinned_handle = scope.spawn(|| generated(&reference, &names));
-            (
-                built_handle
-                    .join()
-                    .expect("generate from built descriptor set"),
-                pinned_handle
-                    .join()
-                    .expect("generate from pinned buf descriptor set"),
-            )
-        });
+    let contracts = built_contracts();
+    let names_per_contract: Vec<Vec<&str>> = contracts
+        .iter()
+        .map(|contract| contract.proto_files.iter().map(String::as_str).collect())
+        .collect();
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = contracts
+            .iter()
+            .zip(names_per_contract.iter())
+            .map(|(contract, names)| {
+                let reference = &reference;
+                let built_handle = scope.spawn(|| generated(&contract.descriptor_set, names));
+                let pinned_handle = scope.spawn(|| generated(reference, names));
+                (contract, names, built_handle, pinned_handle)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(contract, names, built_handle, pinned_handle)| {
+                (
+                    contract,
+                    names,
+                    built_handle
+                        .join()
+                        .expect("generate from built descriptor set"),
+                    pinned_handle
+                        .join()
+                        .expect("generate from pinned buf descriptor set"),
+                )
+            })
+            .collect()
+    });
+    for (contract, names, from_built, from_pinned) in results {
         assert!(
             from_built.len() > names.len(),
             "{}: {} files were generated for {} protos",

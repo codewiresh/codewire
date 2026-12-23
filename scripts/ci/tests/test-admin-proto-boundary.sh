@@ -58,7 +58,7 @@ rg -qF 'the_customer_descriptor_set_holds_no_administrator_contract' \
   crates/codewire-proto/tests/contract.rs ||
   fail 'customer contract crate no longer tests its built descriptor set'
 rg -qF 'the_administrator_descriptor_set_holds_both_administrator_services' \
-  crates/codewire-admin-proto/src/lib.rs ||
+  crates/codewire-admin-proto/tests/contract.rs ||
   fail 'administrator contract crate no longer tests its built descriptor set'
 
 printf '[test-admin-proto-boundary] static customer and administrator contract boundaries passed\n'

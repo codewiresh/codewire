@@ -208,8 +208,19 @@ explicit_env="$work/explicit.env"
 FAKE_SCCACHE_START=fail run_selector local "$work/bin/fetch-success" "$explicit_env" \
   "$work/runner/explicit.aws" >"$work/explicit.out"
 grep -Fxq 'CODEWIRE_SCCACHE_MODE=disabled' "$explicit_env" || fail 'explicit local start failure was not disabled'
-if grep -Fq 'state=explicit backend=local' "$work/explicit.out"; then
+if grep -Fq 'state=explicit backend=local' "$explicit_env" "$work/explicit.out"; then
   fail 'explicit local reported success after its server failed'
+fi
+
+custom_local_env="$work/custom-local.env"
+CODEWIRE_SCCACHE_DIR="$work/warm-sccache" CODEWIRE_SCCACHE_CACHE_SIZE="2G" \
+  run_selector local "$work/bin/fetch-success" "$custom_local_env" "$work/runner/custom-local.aws" \
+  >"$work/custom-local.out"
+grep -Fxq 'CODEWIRE_SCCACHE_MODE=local' "$custom_local_env" || fail 'custom local mode was not selected'
+grep -Fxq "SCCACHE_DIR=$work/warm-sccache" "$custom_local_env" || fail 'custom SCCACHE_DIR was not applied'
+grep -Fxq 'SCCACHE_CACHE_SIZE=2G' "$custom_local_env" || fail 'custom SCCACHE_CACHE_SIZE was not applied'
+if grep -q '^SCCACHE_BUCKET=' "$custom_local_env"; then
+  fail 'custom local mode retained a remote bucket'
 fi
 
 # Cleanup also stops a late R2 server that came up after its start timed out.
