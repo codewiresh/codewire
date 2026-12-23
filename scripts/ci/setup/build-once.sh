@@ -839,14 +839,18 @@ emit_slim_default_archives() {
   fi
 
   [ "${#slice_specs[@]}" -gt 0 ] || return 0
+  local -a slice_flags=()
+  if [ "$ARCHIVE_SCOPE_LABEL" = workspace ]; then
+    slice_flags+=(--input-sha256-out "$out/.archive-sha256")
+  fi
   phase 'slim default archives' python3 -I "$ROOT/scripts/ci/setup/slice-nextest-archive.py" \
-    "$out/archive.tar.zst" "${slice_specs[@]}"
+    ${slice_flags[@]+"${slice_flags[@]}"} "$out/archive.tar.zst" "${slice_specs[@]}"
   # On a full-workspace run where every selected consumer of archive.tar.zst
   # received its own slim slice, keep archive_sha256 as the publish receipt
-  # (COMPILE_ARCHIVE_SHA256) and drop the unused 2.5 GiB archive.tar.zst so we
-  # cut archive-store upload time and bandwidth in half (#7909).
+  # (COMPILE_ARCHIVE_SHA256, computed concurrently during slicing above) and
+  # drop the unused 2.5 GiB archive.tar.zst so we cut archive-store upload time
+  # and bandwidth in half (#7909).
   if [ "$ARCHIVE_SCOPE_LABEL" = workspace ]; then
-    sha256sum "$out/archive.tar.zst" | cut -d' ' -f1 > "$out/.archive-sha256"
     rm -f -- "$out/archive.tar.zst"
   fi
 }
@@ -1056,16 +1060,27 @@ run_one_leg() {
   fi
   # The leg's outputs go to the archive store now; the publish step uploads
   # whatever this missed. Upload up to BUILD_ONCE_MAX_CONCURRENT_UPLOADS
-  # (default 3, matching the archive store's ARCHIVE_MAX_UPLOADS=3 limit) at
-  # once so multi-output legs like archive (archive + archive_database +
-  # archive_services) do not serialize 25-30 s of uploads after the build ends
-  # (infra#1534).
+  # (default 3, leaving room for two overlapping build jobs within the archive
+  # store's ARCHIVE_MAX_UPLOADS=6 limit) in largest-first order so the biggest
+  # slim archives start immediately and the smallest closes the final wave
+  # (infra#1534, #7909).
   if [ -n "${ARCHIVE_STORE_URL:-}" ]; then
-    local file max_uploads="${BUILD_ONCE_MAX_CONCURRENT_UPLOADS:-2}"
-    [[ "$max_uploads" =~ ^[1-9][0-9]*$ ]] || max_uploads=2
-    local -a upload_pids=()
+    local file max_uploads="${BUILD_ONCE_MAX_CONCURRENT_UPLOADS:-3}"
+    [[ "$max_uploads" =~ ^[1-9][0-9]*$ ]] || max_uploads=3
+    local -a upload_files=()
     for file in "$out/$name".* "$out/${name}"_*.*; do
       [ -f "$file" ] || continue
+      upload_files+=("$file")
+    done
+    if (( ${#upload_files[@]} > 1 )); then
+      mapfile -t upload_files < <(
+        for file in "${upload_files[@]}"; do
+          printf '%s\t%s\n' "$(stat -c %s "$file" 2>/dev/null || echo 0)" "$file"
+        done | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2 | cut -f2-
+      )
+    fi
+    local -a upload_pids=()
+    for file in "${upload_files[@]}"; do
       while (( ${#upload_pids[@]} >= max_uploads )); do
         wait -n || true
         local -a still_running=()

@@ -5,7 +5,7 @@ Reuses the exact binaries already compiled in archive.tar.zst with unified
 workspace features — zero cargo/rustc invocations, single decompress pass.
 
 Usage:
-    slice-nextest-archive.py INPUT.tar.zst OUTPUT.tar.zst=SPEC [...]
+    slice-nextest-archive.py [--zstd-level N] [--input-sha256-out FILE] INPUT.tar.zst OUTPUT.tar.zst=SPEC [...]
 
 Where SPEC is either:
     pkg1,pkg2,...    keep only binaries belonging to those package names
@@ -14,16 +14,20 @@ Where SPEC is either:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import tarfile
+import threading
 from pathlib import Path
 
 BINARIES_META = "target/nextest/binaries-metadata.json"
 CARGO_META = "target/nextest/cargo-metadata.json"
 CHUNK_BYTES = 1024 * 1024
+DEFAULT_ZSTD_LEVEL = 1
+MAX_ZSTD_THREADS_PER_WRITER = 4
 
 
 def die(msg: str) -> None:
@@ -170,6 +174,31 @@ def build_slice_plan(
     return encoded, dropped_paths, len(kept_binaries), len(all_binaries)
 
 
+def resolve_zstd_threads(writer_count: int) -> int:
+    """Size per-writer zstd threads from CODEWIRE_CI_CPU_SHARE, never -T0.
+
+    Kata CI guests expose 61 host vCPUs to nproc, so zstd -T0 across 7 writers
+    spawns 427 threads and thrashes the guest's CPU share (#7909).
+    """
+    raw = os.environ.get("CODEWIRE_CI_CPU_SHARE", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        budget = int(raw)
+    else:
+        budget = os.cpu_count() or 4
+    return max(1, min(MAX_ZSTD_THREADS_PER_WRITER, budget // max(1, writer_count)))
+
+
+def hash_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(CHUNK_BYTES)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 class SliceWriter:
     def __init__(
         self,
@@ -178,6 +207,8 @@ class SliceWriter:
         dropped_paths: set[str],
         kept_count: int,
         total_count: int,
+        zstd_threads: int,
+        zstd_level: int,
     ) -> None:
         self.out_path = out_path
         self.tmp_path = out_path.with_name(out_path.name + ".tmp")
@@ -186,7 +217,15 @@ class SliceWriter:
         self.kept_count = kept_count
         self.total_count = total_count
         self.proc = subprocess.Popen(
-            ["zstd", "-T0", "-3", "-q", "-f", "-o", str(self.tmp_path)],
+            [
+                "zstd",
+                f"-T{zstd_threads}",
+                f"-{zstd_level}",
+                "-q",
+                "-f",
+                "-o",
+                str(self.tmp_path),
+            ],
             stdin=subprocess.PIPE,
         )
         assert self.proc.stdin is not None
@@ -256,7 +295,26 @@ class SliceWriter:
         self.tmp_path.unlink(missing_ok=True)
 
 
-def slice_archive(input_path: Path, specs: list[tuple[Path, tuple[str, object]]]) -> None:
+def slice_archive(
+    input_path: Path,
+    specs: list[tuple[Path, tuple[str, object]]],
+    *,
+    zstd_level: int = DEFAULT_ZSTD_LEVEL,
+    input_sha256_out: Path | None = None,
+) -> None:
+    zstd_threads = resolve_zstd_threads(len(specs))
+    hash_result: dict[str, object] = {}
+    hash_thread: threading.Thread | None = None
+    if input_sha256_out is not None:
+        def _run_hash() -> None:
+            try:
+                hash_result["digest"] = hash_file_sha256(input_path)
+            except BaseException as exc:  # noqa: BLE001
+                hash_result["error"] = exc
+
+        hash_thread = threading.Thread(target=_run_hash, daemon=True)
+        hash_thread.start()
+
     dec = subprocess.Popen(
         ["zstd", "-d", "-q", "-c", str(input_path)],
         stdout=subprocess.PIPE,
@@ -294,7 +352,13 @@ def slice_archive(input_path: Path, specs: list[tuple[Path, tuple[str, object]]]
                                 binaries_meta, cargo_meta, spec
                             )
                             writer = SliceWriter(
-                                out_path, encoded, dropped, kept_n, total_n
+                                out_path,
+                                encoded,
+                                dropped,
+                                kept_n,
+                                total_n,
+                                zstd_threads=zstd_threads,
+                                zstd_level=zstd_level,
                             )
                             assert binaries_meta_info is not None
                             writer.write_bytes_member(binaries_meta_info, encoded)
@@ -349,6 +413,16 @@ def slice_archive(input_path: Path, specs: list[tuple[Path, tuple[str, object]]]
             die(f"zstd decompression failed for {input_path} (exit {dec_rc})")
         for w in writers:
             w.finish()
+        if hash_thread is not None:
+            hash_thread.join()
+            if "error" in hash_result:
+                raise hash_result["error"]  # type: ignore[misc]
+            assert input_sha256_out is not None
+            digest = hash_result["digest"]
+            assert isinstance(digest, str)
+            tmp_sha = input_sha256_out.with_name(input_sha256_out.name + ".tmp")
+            tmp_sha.write_text(f"{digest}\n", encoding="utf-8")
+            os.replace(tmp_sha, input_sha256_out)
     except BaseException:
         for w in writers:
             w.abort()
@@ -357,17 +431,52 @@ def slice_archive(input_path: Path, specs: list[tuple[Path, tuple[str, object]]]
             dec.wait()
         except OSError:
             pass
+        if hash_thread is not None:
+            hash_thread.join(timeout=5)
         raise
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 3:
-        die("usage: slice-nextest-archive.py INPUT.tar.zst OUTPUT=pkg1,pkg2 [...]")
-    input_path = Path(argv[1])
+    zstd_level = DEFAULT_ZSTD_LEVEL
+    input_sha256_out: Path | None = None
+    pos: list[str] = []
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--zstd-level":
+            if i + 1 >= len(argv):
+                die("--zstd-level requires an integer level (1..19)")
+            raw_level = argv[i + 1]
+            if not raw_level.isdigit() or not (1 <= int(raw_level) <= 19):
+                die(f"invalid --zstd-level (expected 1..19): {raw_level}")
+            zstd_level = int(raw_level)
+            i += 2
+        elif arg == "--input-sha256-out":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                die("--input-sha256-out requires a file path")
+            input_sha256_out = Path(argv[i + 1])
+            i += 2
+        elif arg.startswith("-"):
+            die(f"unknown option: {arg}")
+        else:
+            pos.append(arg)
+            i += 1
+
+    if len(pos) < 2:
+        die(
+            "usage: slice-nextest-archive.py [--zstd-level N] [--input-sha256-out FILE] "
+            "INPUT.tar.zst OUTPUT=pkg1,pkg2 [...]"
+        )
+    input_path = Path(pos[0])
     if not input_path.is_file():
         die(f"input archive does not exist: {input_path}")
-    specs = parse_specs(argv[2:])
-    slice_archive(input_path, specs)
+    specs = parse_specs(pos[1:])
+    slice_archive(
+        input_path,
+        specs,
+        zstd_level=zstd_level,
+        input_sha256_out=input_sha256_out,
+    )
     return 0
 
 

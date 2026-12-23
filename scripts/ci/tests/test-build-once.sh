@@ -1171,7 +1171,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     active_counted = True
                     if active > peak:
                         peak = active
-                    if active >= 2:
+                    if active >= 3:
                         overlap.set()
         if reject:
             msg = b"the store is full; retry shortly\n"
@@ -1233,7 +1233,7 @@ if ! printf '%s' "$http_port" | grep -q '^[0-9][0-9]*$'; then
   fail 'parallel-upload test HTTP server did not start'
 fi
 # Use legs_build with the fake HTTP archive store so leg_archive emits multiple
-# slim outputs and run_one_leg uploads them concurrently (default cap: 2).
+# slim outputs and run_one_leg uploads them concurrently (default cap: 3).
 if ! BUILD_ONCE_UPLOAD_507_SLEEP_SECONDS=0 \
      ARCHIVE_STORE_URL="http://127.0.0.1:$http_port" \
      LEGS_SELECTION='|valid:v3|rust|database|service_idp|complete|' \
@@ -1249,10 +1249,10 @@ kill "$http_pid" 2>/dev/null || true
 wait "$http_pid" 2>/dev/null || true
 peak="$(sed -n 's/^peak=//p' "$work/http-state/stats" 2>/dev/null || true)"
 attempts="$(sed -n 's/^attempts=//p' "$work/http-state/stats" 2>/dev/null || true)"
-[ -n "$peak" ] && (( peak == 2 )) || {
+[ -n "$peak" ] && (( peak == 3 )) || {
   [ -s "$work/http-state/server.log" ] && cat "$work/http-state/server.log" >&2
   cat "$work/http-state/stats" "$work/legs.log" >&2 || true
-  fail "multi-output archive leg did not honor default concurrency 2 (peak=${peak:-empty} attempts=${attempts:-empty})"
+  fail "multi-output archive leg did not honor default concurrency 3 (peak=${peak:-empty} attempts=${attempts:-empty})"
 }
 [ -n "$attempts" ] && (( attempts >= 14 )) || {
   [ -s "$work/http-state/server.log" ] && cat "$work/http-state/server.log" >&2
@@ -1263,6 +1263,45 @@ grep -q 'got HTTP 507.*the store is full; retry shortly' "$work/legs.log" || {
   cat "$work/legs.log" >&2 || true
   fail 'upload_output did not log HTTP 507 response body'
 }
+
+# slice-nextest-archive.py bounds per-writer zstd threads from
+# CODEWIRE_CI_CPU_SHARE (never -T0 on 61-vCPU Kata guests) and computes
+# --input-sha256-out concurrently with decompression (#7909).
+python3 - "$ROOT/scripts/ci/setup/slice-nextest-archive.py" "$work/legs-bin/archive.tar.zst" "$work/slice-unit" <<'PY' || fail 'slice-nextest-archive.py unit checks failed'
+import hashlib, importlib.util, os, pathlib, subprocess, sys
+
+script, sample_archive, out_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+out_dir.mkdir(parents=True, exist_ok=True)
+spec = importlib.util.spec_from_file_location("slice_nextest_archive", script)
+mod = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(mod)
+
+prev = os.environ.get("CODEWIRE_CI_CPU_SHARE")
+try:
+    os.environ["CODEWIRE_CI_CPU_SHARE"] = "16"
+    assert mod.resolve_zstd_threads(7) == 2
+    assert mod.resolve_zstd_threads(2) == 4
+    os.environ["CODEWIRE_CI_CPU_SHARE"] = "32"
+    assert mod.resolve_zstd_threads(7) == 4
+    os.environ["CODEWIRE_CI_CPU_SHARE"] = "4"
+    assert mod.resolve_zstd_threads(7) == 1
+finally:
+    if prev is None:
+        os.environ.pop("CODEWIRE_CI_CPU_SHARE", None)
+    else:
+        os.environ["CODEWIRE_CI_CPU_SHARE"] = prev
+
+sha_out = out_dir / "input.sha256"
+sliced = out_dir / "sliced.tar.zst"
+rc = mod.main(["slice-nextest-archive.py", "--zstd-level", "1", "--input-sha256-out", str(sha_out), str(sample_archive), f"{sliced}=codewire-idp"])
+assert rc == 0
+expected_sha = hashlib.sha256(sample_archive.read_bytes()).hexdigest()
+assert sha_out.read_text(encoding="utf-8").strip() == expected_sha
+assert sliced.is_file() and sliced.stat().st_size > 0
+bad = subprocess.run([sys.executable, "-I", str(script), "--zstd-level", "0", str(sample_archive), f"{sliced}=codewire-idp"], capture_output=True)
+assert bad.returncode == 2
+PY
 for name in archive_packages_1 archive_packages_2 archive_packages_3 archive_packages_4 archive_features_workspace archive_database archive_services; do
   digest="$(sha256sum "$work/legs-out/$name.tar.zst" | cut -d' ' -f1)"
   [ -f "$work/http-state/store/$digest" ] || fail "$name was not stored after parallel upload + 507 retry"
