@@ -14,7 +14,7 @@ pub mod hosted_guest;
 #[cfg(feature = "hosted-guest")]
 pub mod hosted_guest_confidential;
 #[cfg(feature = "hosted-guest")]
-mod hosted_guest_sleep;
+pub mod hosted_guest_sleep;
 pub mod manager;
 mod manager_captures;
 mod manager_containment;
@@ -37,6 +37,7 @@ pub mod uffd_bridge;
 pub mod uffd_packed;
 pub mod uffd_peer;
 pub mod uffd_r2;
+pub mod uffd_scheduler;
 pub mod uffd_snapshot;
 pub mod uid_pool;
 pub mod vmm;

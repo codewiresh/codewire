@@ -483,7 +483,7 @@ async fn snapshot_r2_aead_upload_and_cold_wake_with_nvme_read_through() {
             launch_mode: LaunchMode::UffdLazyWake {
                 snapshot_id: "snap-r2-e2e".into(),
                 peer_worker_url: None,
-                r2_source: Some(r2_source.clone()),
+                r2_source: Some(Box::new(r2_source.clone())),
             },
             daemon_token: "d-cross".into(),
             egress_token: "e-cross".into(),
@@ -517,7 +517,7 @@ async fn snapshot_r2_aead_upload_and_cold_wake_with_nvme_read_through() {
             launch_mode: LaunchMode::UffdLazyWake {
                 snapshot_id: "snap-r2-e2e".into(),
                 peer_worker_url: None,
-                r2_source: Some(r2_source),
+                r2_source: Some(Box::new(r2_source)),
             },
             daemon_token: "d-cold".into(),
             egress_token: "e-cold".into(),

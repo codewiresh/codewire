@@ -125,7 +125,7 @@ impl MetalDriver {
             launch_mode: LaunchMode::UffdLazyWake {
                 snapshot_id: req.snapshot_id.clone(),
                 peer_worker_url: peer_worker_url.clone(),
-                r2_source: req.r2_source.clone(),
+                r2_source: req.r2_source.clone().map(Box::new),
             },
             daemon_token: Uuid::new_v4().to_string(),
             egress_token: Uuid::new_v4().to_string(),

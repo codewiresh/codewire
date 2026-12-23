@@ -43,8 +43,10 @@ use crate::types::{
 use crate::uffd::InMemoryChunkStore;
 use crate::uffd_bridge::UffdFallbackPolicy;
 use crate::uffd_peer::ActiveUffdSession;
+use crate::uffd_scheduler::DownloadScheduler;
 use crate::uffd_snapshot::{
-    MEMORY_RANGES_FILENAME, SparseSnapshotStore, index_sparse_memory_file, write_sealed_manifest,
+    MEMORY_RANGES_FILENAME, SparseSnapshotStore, index_sparse_memory_file_with_hot_chunks,
+    write_sealed_manifest,
 };
 use crate::uid_pool::{UidPool, UidSlot};
 use crate::vmm::{DiskIoLimits, VmmBackend, VmmHandle, VmmLaunchSpec};
@@ -261,6 +263,9 @@ pub struct MetalVmManager {
     pub(crate) disk_snapshots: Arc<SparseSnapshotStore>,
     /// Optional bounded local NVMe read-through cache for remote UFFD fetches.
     pub(crate) nvme_cache: Option<Arc<NvmeChunkCache>>,
+    /// Host-wide shared UFFD download worker pool with demand priority,
+    /// per-VM fair-share prefetch, and memory-headroom backpressure (#8540).
+    pub(crate) download_scheduler: Arc<DownloadScheduler>,
     /// Policy governing UFFD bridge behavior when host kernel UFFD is unavailable.
     pub(crate) uffd_fallback_policy: UffdFallbackPolicy,
     /// Optional bearer token used when fetching UFFD chunks from peer workers.
@@ -328,6 +333,15 @@ impl MetalVmManager {
         let disk_snapshots = Arc::new(SparseSnapshotStore::new(config.snapshot_root.clone()));
         let effective_total_memory_mib =
             effective_total_memory_mib(config.total_memory_mib, cgroups.memory_limit_mib());
+        let used_memory_mib = Arc::new(AtomicU32::new(0));
+        let download_scheduler = Arc::new(DownloadScheduler::with_memory_budget(
+            WorkerMemoryBudget::new(
+                effective_total_memory_mib,
+                DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
+                PER_VM_MEMORY_OVERHEAD_MIB,
+                Arc::clone(&used_memory_mib),
+            ),
+        ));
         Ok(Self {
             config,
             uid_pool,
@@ -348,6 +362,7 @@ impl MetalVmManager {
             chunk_store: Arc::new(InMemoryChunkStore::new()),
             disk_snapshots,
             nvme_cache: None,
+            download_scheduler,
             uffd_fallback_policy: UffdFallbackPolicy::InMemoryFallback,
             peer_auth_token: None,
             r2_auth_token: None,
@@ -358,7 +373,7 @@ impl MetalVmManager {
             per_vm_memory_overhead_mib: PER_VM_MEMORY_OVERHEAD_MIB,
             active_vms: AtomicU32::new(0),
             used_vcpus: AtomicU32::new(0),
-            used_memory_mib: Arc::new(AtomicU32::new(0)),
+            used_memory_mib,
             pagemap_verified,
             uffd_available,
             sev_snp_capable,
@@ -392,6 +407,8 @@ impl MetalVmManager {
     /// worker's effective memory ceiling.
     pub fn with_memory_headroom_mib(mut self, headroom_mib: u32) -> Self {
         self.worker_memory_headroom_mib = headroom_mib;
+        self.download_scheduler =
+            Arc::new(DownloadScheduler::with_memory_budget(self.memory_budget()));
         self
     }
 
@@ -1639,7 +1656,7 @@ impl MetalVmManager {
             )));
         }
 
-        let (handle, vm_state_dir, uid_slot, memory_mib, organization_id) = {
+        let (handle, vm_state_dir, uid_slot, memory_mib, organization_id, prior_hot_chunks) = {
             let shard = self
                 .shard_for(vm_id)
                 .lock()
@@ -1662,12 +1679,18 @@ impl MetalVmManager {
             let handle = vm.vmm.clone().ok_or_else(|| {
                 WorkerError::Vmm(format!("VM {vm_id} has no active VMM handle to snapshot"))
             })?;
+            let prior_hot_chunks = vm
+                .uffd_session
+                .as_ref()
+                .map(|s| s.recorded_hot_chunks())
+                .unwrap_or_default();
             (
                 handle,
                 vm.vm_state_dir.clone(),
                 vm.uid_slot,
                 vm.record.resources.memory_mib,
                 vm.record.organization_id.clone(),
+                prior_hot_chunks,
             )
         };
 
@@ -1709,11 +1732,13 @@ impl MetalVmManager {
                 let indexed_manifest = if fs::symlink_metadata(&mem_path)
                     .is_ok_and(|meta| meta.file_type().is_file())
                 {
-                    let manifest = index_sparse_memory_file(
+                    let manifest = index_sparse_memory_file_with_hot_chunks(
                         &mem_path,
                         &organization_id,
                         &req.snapshot_id,
                         self.disk_snapshots.chunk_size_bytes(),
+                        &prior_hot_chunks,
+                        &[],
                     )?;
                     write_sealed_manifest(&staging_dir, &manifest)?;
                     Some(manifest)
@@ -1764,8 +1789,19 @@ impl MetalVmManager {
 
         let uffd_present_chunks = if let Some(manifest) = indexed_manifest {
             let count = manifest.present_chunks.len();
+            let final_mem_path = target_dir.join(MEMORY_RANGES_FILENAME);
+            if let Some(cache) = &self.nvme_cache
+                && let Err(err) = cache.retain_snapshot_from_file(&manifest, &final_mem_path)
+            {
+                tracing::debug!(
+                    vm_id,
+                    snapshot_id = %req.snapshot_id,
+                    error = %err,
+                    "best-effort NVMe cache retention after snapshot failed"
+                );
+            }
             self.disk_snapshots
-                .register_indexed(manifest, target_dir.join(MEMORY_RANGES_FILENAME))?;
+                .register_indexed(manifest, final_mem_path)?;
             Some(count)
         } else {
             None

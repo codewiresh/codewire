@@ -801,6 +801,7 @@ async fn metal_driver_orchestrates_cross_node_uffd_fork_and_enforces_org_gate() 
         total_memory_bytes: u64::from(chunk_size) * 64,
         chunk_size_bytes: chunk_size,
         present_chunks: descriptors,
+        hot_chunks: Vec::new(),
     };
     mgr_a
         .register_snapshot_chunks(manifest, chunks)

@@ -22,6 +22,7 @@ use crate::uffd::{
     MAX_CHUNK_BYTES, SNAPSHOT_ORG_HEADER, UffdPagerStats, probe_uffd_capability, sha256_hex,
 };
 use crate::uffd_bridge::{FatalFaultCallback, UffdBridge, UffdBridgeMode, UffdFallbackPolicy};
+use crate::uffd_scheduler::DownloadScheduler;
 
 /// Default per-request timeout for peer snapshot manifest and chunk fetches.
 pub const DEFAULT_PEER_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -461,14 +462,27 @@ impl ActiveUffdSession {
         policy: UffdFallbackPolicy,
         on_fatal_fault: Option<FatalFaultCallback>,
     ) -> Result<Self, WorkerError> {
+        Self::start_with_cached_source_and_scheduler(manifest, cached, policy, on_fatal_fault, None)
+    }
+
+    /// Start a new UFFD lazy-paging session wired to a host-wide
+    /// [`DownloadScheduler`].
+    pub fn start_with_cached_source_and_scheduler(
+        manifest: ChunkManifest,
+        cached: Arc<CachedChunkSource>,
+        policy: UffdFallbackPolicy,
+        on_fatal_fault: Option<FatalFaultCallback>,
+        scheduler: Option<(String, Arc<DownloadScheduler>)>,
+    ) -> Result<Self, WorkerError> {
         let cap = probe_uffd_capability();
-        let bridge = UffdBridge::start_with_cached_source(
+        let bridge = UffdBridge::start_with_cached_source_and_scheduler(
             manifest,
             cached,
             policy,
             true,
             cap,
             on_fatal_fault,
+            scheduler,
         )?;
         Ok(Self { bridge })
     }
@@ -502,6 +516,11 @@ impl ActiveUffdSession {
     /// Snapshot current paging telemetry.
     pub fn stats(&self) -> UffdPagerStats {
         self.bridge.stats()
+    }
+
+    /// Ordered non-zero chunk IDs demand-faulted during this session (REAP).
+    pub fn recorded_hot_chunks(&self) -> Vec<u32> {
+        self.bridge.recorded_hot_chunks()
     }
 
     /// Read guest-RAM bytes populated by this session (for verification).

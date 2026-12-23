@@ -143,6 +143,7 @@ async fn cwufd02_16mib_packed_chunk_achieves_over_50pct_reduction_and_keeps_v1_c
         total_memory_bytes,
         chunk_size_bytes: chunk_size,
         present_chunks: vec![desc0.clone(), desc1.clone()],
+        hot_chunks: Vec::new(),
     };
 
     let dek = generate_r2_dek();
@@ -230,6 +231,7 @@ async fn pooled_http_r2_parallel_upload_and_prefetch_outperform_serial_baseline(
         total_memory_bytes,
         chunk_size_bytes: chunk_size,
         present_chunks: descriptors,
+        hot_chunks: Vec::new(),
     };
     let local_store = InMemoryChunkStore::new();
     local_store
@@ -430,6 +432,7 @@ async fn demand_fault_preempts_parallel_background_prefetch() {
         total_memory_bytes,
         chunk_size_bytes: chunk_size,
         present_chunks: descriptors,
+        hot_chunks: Vec::new(),
     };
     let inner = InMemoryChunkStore::new();
     inner

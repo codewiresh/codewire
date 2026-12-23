@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -28,7 +28,7 @@ use async_trait::async_trait;
 
 use crate::error::WorkerError;
 use crate::types::validate_vm_id;
-use crate::uffd::{ChunkSource, sha256_hex};
+use crate::uffd::{ChunkManifest, ChunkSource, sha256_hex};
 use crate::uffd_r2::validate_org_id;
 
 /// Cache key scoped strictly to `(organization_id, snapshot_id, chunk_index)`.
@@ -59,6 +59,14 @@ impl LruState {
         self.next_seq = self.next_seq.saturating_add(1);
         self.next_seq
     }
+}
+
+/// Summary returned by [`NvmeChunkCache::retain_snapshot_from_file`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvmeRetainStats {
+    pub retained_chunks: usize,
+    pub retained_bytes: u64,
+    pub skipped_due_to_cap: usize,
 }
 
 /// Telemetry snapshot for [`NvmeChunkCache`].
@@ -320,6 +328,108 @@ impl NvmeChunkCache {
         guard.order.remove(&entry.last_used_seq);
         guard.current_bytes = guard.current_bytes.saturating_sub(entry.byte_len);
         Some(entry.path)
+    }
+
+    /// Check whether `(organization_id, snapshot_id, chunk_index)` is currently
+    /// indexed in the LRU cache without reading disk or altering recency.
+    pub fn has_chunk(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+        chunk_index: u32,
+    ) -> Result<bool, WorkerError> {
+        let _ = self.chunk_path(organization_id, snapshot_id, chunk_index)?;
+        let key = NvmeCacheKey {
+            organization_id: organization_id.to_owned(),
+            snapshot_id: snapshot_id.to_owned(),
+            chunk_index,
+        };
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(guard.entries.contains_key(&key))
+    }
+
+    /// Count how many chunks are currently retained in this cache for
+    /// `(organization_id, snapshot_id)`.
+    pub fn retained_chunk_count(&self, organization_id: &str, snapshot_id: &str) -> usize {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .entries
+            .keys()
+            .filter(|k| k.organization_id == organization_id && k.snapshot_id == snapshot_id)
+            .count()
+    }
+
+    /// Retain a hibernated/snapshotted VM's verified chunks in this tenant-isolated,
+    /// bounded LRU NVMe cache for same-host fast wake (#8540).
+    ///
+    /// Selects chunks in [`ChunkManifest::prefetch_order`] (REAP hot working set
+    /// first) up to `max_bytes`, then inserts them in reverse order so the
+    /// hottest chunks become the most-recently-used entries in the LRU.
+    pub fn retain_snapshot_from_file(
+        &self,
+        manifest: &ChunkManifest,
+        memory_path: &Path,
+    ) -> Result<NvmeRetainStats, WorkerError> {
+        manifest.validate()?;
+        if self.max_bytes == 0 {
+            return Ok(NvmeRetainStats {
+                retained_chunks: 0,
+                retained_bytes: 0,
+                skipped_due_to_cap: manifest.present_chunks.len(),
+            });
+        }
+
+        let order = manifest.prefetch_order();
+        let mut selected = Vec::with_capacity(order.len());
+        let mut budget_used: u64 = 0;
+        let mut skipped_due_to_cap = 0usize;
+
+        for chunk_index in order {
+            let Some(desc) = manifest.descriptor(chunk_index) else {
+                continue;
+            };
+            let byte_len = u64::from(desc.byte_len);
+            if budget_used.saturating_add(byte_len) > self.max_bytes {
+                skipped_due_to_cap = skipped_due_to_cap.saturating_add(1);
+                continue;
+            }
+            budget_used = budget_used.saturating_add(byte_len);
+            selected.push(desc);
+        }
+
+        let file = File::open(memory_path).map_err(WorkerError::Io)?;
+        let mut buf = vec![0u8; manifest.chunk_size_bytes as usize];
+        let mut retained_chunks = 0usize;
+        let mut retained_bytes = 0u64;
+
+        // Insert in reverse priority order so `prefetch_order()[0]` ends up as
+        // the most-recently-used entry in the bounded LRU.
+        for desc in selected.into_iter().rev() {
+            let (offset, len) = manifest.chunk_offset_and_len(desc.chunk_index)?;
+            let slice = &mut buf[..len];
+            file.read_exact_at(slice, offset).map_err(WorkerError::Io)?;
+            if sha256_hex(slice) != desc.sha256_hex {
+                return Err(WorkerError::Uffd(format!(
+                    "NVMe retention SHA-256 mismatch for {}:chunk:{}",
+                    manifest.snapshot_id, desc.chunk_index
+                )));
+            }
+            if self.put(
+                &manifest.organization_id,
+                &manifest.snapshot_id,
+                desc.chunk_index,
+                slice,
+            )? {
+                retained_chunks = retained_chunks.saturating_add(1);
+                retained_bytes = retained_bytes.saturating_add(u64::from(desc.byte_len));
+            }
+        }
+
+        Ok(NvmeRetainStats {
+            retained_chunks,
+            retained_bytes,
+            skipped_due_to_cap,
+        })
     }
 
     pub fn stats(&self) -> NvmeCacheStats {

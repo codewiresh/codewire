@@ -62,6 +62,7 @@ fn build_fixture(
         total_memory_bytes: TOTAL_MEM_BYTES,
         chunk_size_bytes: CHUNK_SIZE,
         present_chunks: descriptors,
+        hot_chunks: Vec::new(),
     };
     (manifest, chunks)
 }
@@ -715,6 +716,7 @@ async fn kernel_uffd_fatal_fault_unregisters_and_invokes_abort_callback() {
             byte_len: CHUNK_SIZE,
             sha256_hex: sha256_hex(&vec![0x11; CHUNK_SIZE as usize]),
         }],
+        hot_chunks: Vec::new(),
     };
     let aborted = Arc::new(AtomicBool::new(false));
     let aborted_cb = Arc::clone(&aborted);

@@ -7,7 +7,9 @@ use std::sync::{Arc, PoisonError};
 
 use crate::error::WorkerError;
 use crate::manager::{MetalVmManager, ShardSlot};
-use crate::nvme_cache::{NvmeCacheStats, NvmeChunkCache, NvmeReadThroughChunkSource};
+use crate::nvme_cache::{
+    NvmeCacheStats, NvmeChunkCache, NvmeReadThroughChunkSource, NvmeRetainStats,
+};
 use crate::types::LaunchMode;
 use crate::uffd::{
     CachedChunkSource, ChunkManifest, ChunkSource, InMemoryChunkStore, UffdPagerStats,
@@ -21,8 +23,10 @@ use crate::uffd_r2::{
     DEFAULT_R2_FETCH_TIMEOUT, HttpR2ObjectStore, R2AeadChunkSource, R2ObjectStore,
     UploadSnapshotR2Request, UploadSnapshotR2Response, decode_r2_dek_hex, generate_r2_base_nonce,
 };
+use crate::uffd_scheduler::{DownloadScheduler, DownloadSchedulerStats};
 use crate::uffd_snapshot::{
-    CombinedLocalChunkSource, SparseSnapshotStore, upload_sparse_snapshot_to_r2,
+    CombinedLocalChunkSource, MEMORY_RANGES_FILENAME, SparseSnapshotStore,
+    upload_sparse_snapshot_to_r2,
 };
 use crate::vmm::{ClaimUidSelectedCallback, VmmLaunchOutcome, VmmLaunchSpec};
 
@@ -32,6 +36,43 @@ impl MetalVmManager {
     pub fn with_nvme_cache(mut self, cache: Arc<NvmeChunkCache>) -> Self {
         self.nvme_cache = Some(cache);
         self
+    }
+
+    /// Override the host-wide shared [`DownloadScheduler`] used by all waking
+    /// UFFD VMs on this worker.
+    pub fn with_download_scheduler(mut self, scheduler: Arc<DownloadScheduler>) -> Self {
+        self.download_scheduler = scheduler;
+        self
+    }
+
+    /// Reference to this worker's host-wide shared [`DownloadScheduler`].
+    pub fn download_scheduler(&self) -> &Arc<DownloadScheduler> {
+        &self.download_scheduler
+    }
+
+    /// Snapshot telemetry of this worker's host-wide [`DownloadScheduler`].
+    pub fn download_scheduler_stats(&self) -> DownloadSchedulerStats {
+        self.download_scheduler.stats()
+    }
+
+    /// Explicitly retain an indexed local snapshot's chunks into the optional
+    /// bounded LRU [`NvmeChunkCache`] for same-host wake affinity.
+    pub fn retain_snapshot_in_nvme_cache(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+    ) -> Result<Option<NvmeRetainStats>, WorkerError> {
+        let Some(cache) = &self.nvme_cache else {
+            return Ok(None);
+        };
+        let manifest = self.get_snapshot_manifest(organization_id, snapshot_id)?;
+        let mem_path = self
+            .config
+            .snapshot_root
+            .join(snapshot_id)
+            .join(MEMORY_RANGES_FILENAME);
+        let stats = cache.retain_snapshot_from_file(&manifest, &mem_path)?;
+        Ok(Some(stats))
     }
 
     /// Override the UFFD fallback policy when host kernel `userfaultfd` is
@@ -217,24 +258,22 @@ impl MetalVmManager {
                 (manifest, local, false)
             };
 
-        let upstream: Arc<dyn ChunkSource> = if is_remote {
-            if let Some(cache) = &self.nvme_cache {
-                Arc::new(NvmeReadThroughChunkSource::new(
-                    remote_source,
-                    Arc::clone(cache),
-                )) as Arc<dyn ChunkSource>
-            } else {
-                remote_source
-            }
+        let upstream: Arc<dyn ChunkSource> = if let Some(cache) = &self.nvme_cache {
+            Arc::new(NvmeReadThroughChunkSource::new(
+                remote_source,
+                Arc::clone(cache),
+            )) as Arc<dyn ChunkSource>
         } else {
             remote_source
         };
 
         let cached = Arc::new(CachedChunkSource::new(upstream, DEFAULT_UFFD_CACHE_BYTES));
-        // Pre-warm the initial hot chunk concurrently with Cloud Hypervisor
-        // process setup so the first guest fault hits RAM cache immediately.
+        // Pre-warm the initial REAP hot chunk (or first present chunk)
+        // concurrently with Cloud Hypervisor process setup so the first guest
+        // fault hits RAM cache immediately.
         if is_remote
-            && let Some(first_chunk) = manifest.present_chunks.first()
+            && let Some(first_idx) = manifest.prefetch_order().first().copied()
+            && let Some(first_chunk) = manifest.descriptor(first_idx)
             && let Err(err) = cached
                 .fetch_verified(organization_id, snapshot_id, first_chunk)
                 .await
@@ -355,12 +394,16 @@ impl MetalVmManager {
                 expected_peer_uid,
             )?;
             let (bridge, ()) = tokio::try_join!(
-                listener.accept_and_attach(
+                listener.accept_and_attach_with_scheduler(
                     prepared.manifest,
                     prepared.cached,
                     Some(on_fatal_fault),
                     true,
                     crate::uffd_bridge::DEFAULT_UFFD_HANDOVER_TIMEOUT,
+                    Some((
+                        launch_spec.vm_id.clone(),
+                        Arc::clone(&self.download_scheduler),
+                    )),
                 ),
                 self.vmm
                     .restore_uffd(&launch_spec.vm_id, handle, snapshot_dir, &uffd_socket),
@@ -368,12 +411,16 @@ impl MetalVmManager {
             return Ok(Arc::new(ActiveUffdSession::from_bridge(bridge)));
         }
 
-        let _ = (launch_spec, handle);
-        let session = ActiveUffdSession::start_with_cached_source(
+        let _ = handle;
+        let session = ActiveUffdSession::start_with_cached_source_and_scheduler(
             prepared.manifest,
             prepared.cached,
             self.uffd_fallback_policy,
             Some(on_fatal_fault),
+            Some((
+                launch_spec.vm_id.clone(),
+                Arc::clone(&self.download_scheduler),
+            )),
         )?;
         Ok(Arc::new(session))
     }
@@ -394,6 +441,24 @@ impl MetalVmManager {
             .as_ref()
             .ok_or_else(|| WorkerError::NotFound(format!("{vm_id}:uffd")))?;
         Ok(session.bridge_mode())
+    }
+
+    /// Ordered non-zero chunk IDs demand-faulted by `vm_id` during its active
+    /// UFFD wake session (REAP working-set capture).
+    pub fn vm_uffd_hot_chunks(&self, vm_id: &str) -> Result<Vec<u32>, WorkerError> {
+        let shard = self
+            .shard_for(vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let vm = match shard.get(vm_id) {
+            Some(ShardSlot::Ready(vm)) => vm,
+            _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+        };
+        let session = vm
+            .uffd_session
+            .as_ref()
+            .ok_or_else(|| WorkerError::NotFound(format!("{vm_id}:uffd")))?;
+        Ok(session.recorded_hot_chunks())
     }
 
     /// Snapshot live UFFD lazy-paging telemetry for `vm_id`.

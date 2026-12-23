@@ -28,6 +28,7 @@ use crate::uffd_r2::{
     R2_AES_256_KEY_BYTES, R2_BASE_NONCE_BYTES, R2ObjectStore, UploadSnapshotR2Response,
     encrypt_r2_chunk, r2_chunk_object_key, validate_org_id,
 };
+use crate::uffd_scheduler::build_reap_hot_chunks;
 
 /// Default bounded concurrency for parallel R2 chunk uploads (#8539).
 pub const DEFAULT_R2_UPLOAD_CONCURRENCY: usize = 12;
@@ -47,6 +48,27 @@ pub fn index_sparse_memory_file(
     organization_id: &str,
     snapshot_id: &str,
     chunk_size_bytes: u32,
+) -> Result<ChunkManifest, WorkerError> {
+    index_sparse_memory_file_with_hot_chunks(
+        memory_path,
+        organization_id,
+        snapshot_id,
+        chunk_size_bytes,
+        &[],
+        &[],
+    )
+}
+
+/// Scan a sparse `memory-ranges` file into a validated [`ChunkManifest`] and
+/// persist REAP `hot_chunks` (ordered demand-faulted chunks plus dirty chunks
+/// from the last run, filtered to present chunks).
+pub fn index_sparse_memory_file_with_hot_chunks(
+    memory_path: &Path,
+    organization_id: &str,
+    snapshot_id: &str,
+    chunk_size_bytes: u32,
+    demand_fault_order: &[u32],
+    dirty_chunks: &[u32],
 ) -> Result<ChunkManifest, WorkerError> {
     validate_org_id(organization_id)?;
     validate_vm_id(snapshot_id).map_err(WorkerError::InvalidRequest)?;
@@ -155,12 +177,14 @@ pub fn index_sparse_memory_file(
         });
     }
 
+    let hot_chunks = build_reap_hot_chunks(demand_fault_order, dirty_chunks, &present_chunks);
     let manifest = ChunkManifest {
         snapshot_id: snapshot_id.to_owned(),
         organization_id: organization_id.to_owned(),
         total_memory_bytes,
         chunk_size_bytes,
         present_chunks,
+        hot_chunks,
     };
     manifest.validate()?;
     Ok(manifest)
@@ -329,16 +353,71 @@ impl SparseSnapshotStore {
         organization_id: &str,
         snapshot_id: &str,
     ) -> Result<ChunkManifest, WorkerError> {
+        self.index_snapshot_dir_with_hot_chunks(
+            snapshot_dir,
+            organization_id,
+            snapshot_id,
+            &[],
+            &[],
+        )
+    }
+
+    /// Index a snapshot directory on disk with REAP `hot_chunks` (ordered
+    /// demand-faulted chunks + dirty chunks from the last run).
+    pub fn index_snapshot_dir_with_hot_chunks(
+        &self,
+        snapshot_dir: &Path,
+        organization_id: &str,
+        snapshot_id: &str,
+        demand_fault_order: &[u32],
+        dirty_chunks: &[u32],
+    ) -> Result<ChunkManifest, WorkerError> {
         let memory_path = snapshot_dir.join(MEMORY_RANGES_FILENAME);
-        let manifest = index_sparse_memory_file(
+        let manifest = index_sparse_memory_file_with_hot_chunks(
             &memory_path,
             organization_id,
             snapshot_id,
             self.chunk_size_bytes,
+            demand_fault_order,
+            dirty_chunks,
         )?;
         write_sealed_manifest(snapshot_dir, &manifest)?;
         self.register_indexed(manifest.clone(), memory_path)?;
         Ok(manifest)
+    }
+
+    /// Persist updated REAP `hot_chunks` (ordered demand-faulted chunks plus
+    /// dirty chunks) into a snapshot's sealed `uffd-manifest.json` and refresh
+    /// the in-memory index so subsequent wakes front-load the working set.
+    pub fn update_manifest_hot_chunks(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+        demand_fault_order: &[u32],
+        dirty_chunks: &[u32],
+    ) -> Result<ChunkManifest, WorkerError> {
+        let mut entry = self.resolve_entry(snapshot_id)?;
+        if entry.manifest.organization_id != organization_id {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "cross-tenant snapshot manifest update denied for snapshot {snapshot_id}"
+            )));
+        }
+        entry.manifest.hot_chunks = build_reap_hot_chunks(
+            demand_fault_order,
+            dirty_chunks,
+            &entry.manifest.present_chunks,
+        );
+        let snapshot_dir = entry
+            .memory_path
+            .parent()
+            .ok_or_else(|| WorkerError::Uffd("snapshot memory path has no parent dir".into()))?;
+        write_sealed_manifest(snapshot_dir, &entry.manifest)?;
+        let updated = entry.manifest.clone();
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(snapshot_id.to_owned(), entry);
+        Ok(updated)
     }
 
     /// Remove a snapshot from the in-memory index (called on `delete_snapshot`).

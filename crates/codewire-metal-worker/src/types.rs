@@ -129,7 +129,7 @@ pub enum LaunchMode {
         #[serde(default)]
         peer_worker_url: Option<String>,
         #[serde(default)]
-        r2_source: Option<R2WakeSource>,
+        r2_source: Option<Box<R2WakeSource>>,
     },
     /// Restore a new VM from a kept capture (`cw-snap-*`, `cw-ckpt-*`,
     /// `cw-fork-*`) staged into the VM's persistent volume root (#8549).

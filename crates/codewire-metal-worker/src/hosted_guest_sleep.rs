@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -33,21 +33,188 @@ pub(crate) enum HostedSupervisorLiveCommand {
     Wake,
 }
 
+/// Structured sub-phase timings for the `rebind-ok` restore tail (#8540):
+/// vsock handshake, guest clock step, credential rotation, and network rekey.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebindOkSubPhaseTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsock_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_step_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_rotation_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_rekey_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_rebind_ms: Option<u64>,
+}
+
+impl RebindOkSubPhaseTimings {
+    /// Returns `true` if at least one sub-phase or total timing was captured.
+    pub fn has_any(&self) -> bool {
+        self.vsock_ms.is_some()
+            || self.clock_step_ms.is_some()
+            || self.credential_rotation_ms.is_some()
+            || self.network_rekey_ms.is_some()
+            || self.total_rebind_ms.is_some()
+    }
+
+    /// Residual time (ms) inside `total_rebind_ms` not accounted for by the
+    /// four named sub-phases.
+    pub fn unaccounted_ms(&self) -> Option<u64> {
+        let total = self.total_rebind_ms?;
+        let known = self
+            .vsock_ms
+            .unwrap_or(0)
+            .saturating_add(self.clock_step_ms.unwrap_or(0))
+            .saturating_add(self.credential_rotation_ms.unwrap_or(0))
+            .saturating_add(self.network_rekey_ms.unwrap_or(0));
+        Some(total.saturating_sub(known))
+    }
+
+    /// Extract structured `rebind-ok` sub-phase timings from a host runtime
+    /// record line (`vm-hibernate-record` or `vm-rebind-record`).
+    pub fn parse_from_runtime_record(line: &str) -> Option<Self> {
+        let json_start = line.find('{')?;
+        let val: serde_json::Value = serde_json::from_str(&line[json_start..]).ok()?;
+        let obj = val.as_object()?;
+        let phases = obj.get("rebind_phases").and_then(|v| v.as_object());
+
+        let pick = |nested_key: &str, flat_key: &str| -> Option<u64> {
+            phases
+                .and_then(|p| p.get(nested_key))
+                .and_then(|v| v.as_u64())
+                .or_else(|| obj.get(flat_key).and_then(|v| v.as_u64()))
+        };
+
+        let timings = Self {
+            vsock_ms: pick("vsock_ms", "rebind_vsock_ms"),
+            clock_step_ms: pick("clock_step_ms", "rebind_clock_step_ms"),
+            credential_rotation_ms: pick("credential_rotation_ms", "rebind_credential_rotation_ms"),
+            network_rekey_ms: pick("network_rekey_ms", "rebind_network_rekey_ms"),
+            total_rebind_ms: phases
+                .and_then(|p| p.get("total_rebind_ms"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| obj.get("rebind_total_ms").and_then(|v| v.as_u64()))
+                .or_else(|| obj.get("rebind_ms").and_then(|v| v.as_u64())),
+        };
+        timings.has_any().then_some(timings)
+    }
+
+    /// Format a structured `vm-rebind-record` runtime log line carrying the
+    /// `rebind-ok` sub-phase breakdown.
+    pub fn format_runtime_record(&self, vm_id: &str, generation: u64) -> String {
+        let payload = serde_json::json!({
+            "event": "rebind_ok_profile",
+            "vm_id": vm_id,
+            "generation": generation,
+            "rebind_phases": {
+                "vsock_ms": self.vsock_ms,
+                "clock_step_ms": self.clock_step_ms,
+                "credential_rotation_ms": self.credential_rotation_ms,
+                "network_rekey_ms": self.network_rekey_ms,
+                "total_rebind_ms": self.total_rebind_ms,
+                "unaccounted_ms": self.unaccounted_ms(),
+            }
+        });
+        format!("standard runtime: vm-rebind-record {payload}")
+    }
+
+    /// Emit a structured tracing event for `rebind-ok` tail profiling.
+    pub fn emit_tracing(&self, vm_id: &str) {
+        tracing::info!(
+            target: "codewire_metal_worker::rebind_profile",
+            vm_id = %vm_id,
+            vsock_ms = ?self.vsock_ms,
+            clock_step_ms = ?self.clock_step_ms,
+            credential_rotation_ms = ?self.credential_rotation_ms,
+            network_rekey_ms = ?self.network_rekey_ms,
+            total_rebind_ms = ?self.total_rebind_ms,
+            unaccounted_ms = ?self.unaccounted_ms(),
+            "metal-v2 rebind-ok sub-phase profile"
+        );
+    }
+}
+
+/// Monotonic sub-phase timer for profiling a single `rebind-ok` sequence.
+#[derive(Debug)]
+pub struct RebindOkTimer {
+    started: Instant,
+    vsock_ms: Option<u64>,
+    clock_step_ms: Option<u64>,
+    credential_rotation_ms: Option<u64>,
+    network_rekey_ms: Option<u64>,
+}
+
+impl Default for RebindOkTimer {
+    fn default() -> Self {
+        Self::start()
+    }
+}
+
+impl RebindOkTimer {
+    pub fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            vsock_ms: None,
+            clock_step_ms: None,
+            credential_rotation_ms: None,
+            network_rekey_ms: None,
+        }
+    }
+
+    pub fn record_vsock(&mut self, duration: Duration) {
+        self.vsock_ms = Some(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+    }
+
+    pub fn record_clock_step(&mut self, duration: Duration) {
+        self.clock_step_ms = Some(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+    }
+
+    pub fn record_credential_rotation(&mut self, duration: Duration) {
+        self.credential_rotation_ms = Some(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+    }
+
+    pub fn record_network_rekey(&mut self, duration: Duration) {
+        self.network_rekey_ms = Some(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+    }
+
+    pub fn finish(self) -> RebindOkSubPhaseTimings {
+        let total_rebind_ms =
+            Some(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        RebindOkSubPhaseTimings {
+            vsock_ms: self.vsock_ms,
+            clock_step_ms: self.clock_step_ms,
+            credential_rotation_ms: self.credential_rotation_ms,
+            network_rekey_ms: self.network_rekey_ms,
+            total_rebind_ms,
+        }
+    }
+}
+
 /// Bounded per-VM ring buffer of host-emitted runtime record lines
-/// (`vm-pause-record`, `vm-pause-state`, `vm-hibernate-record`), formatted
-/// with RFC 3339 UTC timestamps matching `pause_records::read` and
-/// `hibernate_records::read`.
+/// (`vm-pause-record`, `vm-pause-state`, `vm-hibernate-record`,
+/// `vm-rebind-record`), formatted with RFC 3339 UTC timestamps matching
+/// `pause_records::read` and `hibernate_records::read`.
 #[derive(Default)]
-pub(crate) struct RuntimeLogStore {
+pub struct RuntimeLogStore {
     by_vm: Mutex<HashMap<String, VecDeque<(OffsetDateTime, String)>>>,
+    rebind_profiles: Mutex<HashMap<String, RebindOkSubPhaseTimings>>,
 }
 
 impl RuntimeLogStore {
-    pub(crate) fn record(&self, vm_id: &str, line: String) {
+    pub fn record(&self, vm_id: &str, line: String) {
         self.record_at(vm_id, OffsetDateTime::now_utc(), line);
     }
 
-    pub(crate) fn record_at(&self, vm_id: &str, at: OffsetDateTime, line: String) {
+    pub fn record_at(&self, vm_id: &str, at: OffsetDateTime, line: String) {
+        if let Some(timings) = RebindOkSubPhaseTimings::parse_from_runtime_record(&line) {
+            timings.emit_tracing(vm_id);
+            self.rebind_profiles
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(vm_id.to_owned(), timings);
+        }
         let mut map = self.by_vm.lock().unwrap_or_else(PoisonError::into_inner);
         let buf = map.entry(vm_id.to_owned()).or_default();
         if buf.len() >= MAX_LINES_PER_VM {
@@ -56,14 +223,40 @@ impl RuntimeLogStore {
         buf.push_back((at, line));
     }
 
-    pub(crate) fn remove(&self, vm_id: &str) {
+    /// Record an explicit structured `rebind-ok` sub-phase profile for `vm_id`,
+    /// emitting a structured tracing event and appending a `vm-rebind-record`
+    /// line to the VM's runtime log buffer.
+    pub fn record_rebind_profile(
+        &self,
+        vm_id: &str,
+        generation: u64,
+        timings: RebindOkSubPhaseTimings,
+    ) {
+        let line = timings.format_runtime_record(vm_id, generation);
+        self.record(vm_id, line);
+    }
+
+    /// Return the most recent parsed `rebind-ok` sub-phase timings for `vm_id`.
+    pub fn last_rebind_timings(&self, vm_id: &str) -> Option<RebindOkSubPhaseTimings> {
+        self.rebind_profiles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .copied()
+    }
+
+    pub fn remove(&self, vm_id: &str) {
         self.by_vm
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id);
+        self.rebind_profiles
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
     }
 
-    pub(crate) fn read_since(&self, vm_id: &str, since: Duration, limit_bytes: usize) -> Vec<u8> {
+    pub fn read_since(&self, vm_id: &str, since: Duration, limit_bytes: usize) -> Vec<u8> {
         let now = OffsetDateTime::now_utc();
         let cutoff = now - time::Duration::try_from(since).unwrap_or(time::Duration::MAX);
         self.read_since_cutoff(vm_id, cutoff, limit_bytes)
@@ -340,5 +533,45 @@ mod tests {
                 .read_since("vm-1", Duration::from_secs(600), 8192)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn rebind_ok_sub_phase_timings_parse_format_and_store_profiles() {
+        let mut timer = RebindOkTimer::start();
+        timer.record_vsock(Duration::from_millis(18));
+        timer.record_clock_step(Duration::from_millis(7));
+        timer.record_credential_rotation(Duration::from_millis(31));
+        timer.record_network_rekey(Duration::from_millis(14));
+        let mut timings = timer.finish();
+        timings.total_rebind_ms = Some(85);
+        assert_eq!(timings.unaccounted_ms(), Some(15));
+
+        let store = RuntimeLogStore::default();
+        store.record_rebind_profile("vm-rebind-1", 3, timings);
+        assert_eq!(store.last_rebind_timings("vm-rebind-1"), Some(timings));
+
+        let log = String::from_utf8(store.read_since("vm-rebind-1", Duration::from_secs(60), 8192))
+            .unwrap();
+        assert!(log.contains("vm-rebind-record"));
+        assert!(log.contains("\"vsock_ms\":18"));
+        assert!(log.contains("\"clock_step_ms\":7"));
+        assert!(log.contains("\"credential_rotation_ms\":31"));
+        assert!(log.contains("\"network_rekey_ms\":14"));
+
+        // Flat hibernate-record fields also parse cleanly.
+        let flat = "standard runtime: vm-hibernate-record {\"event\":\"restored\",\"rebind_vsock_ms\":12,\"rebind_clock_step_ms\":5,\"rebind_credential_rotation_ms\":20,\"rebind_network_rekey_ms\":9,\"rebind_total_ms\":50}";
+        store.record("vm-rebind-2", flat.to_owned());
+        let parsed = store
+            .last_rebind_timings("vm-rebind-2")
+            .expect("parsed flat rebind profile");
+        assert_eq!(parsed.vsock_ms, Some(12));
+        assert_eq!(parsed.clock_step_ms, Some(5));
+        assert_eq!(parsed.credential_rotation_ms, Some(20));
+        assert_eq!(parsed.network_rekey_ms, Some(9));
+        assert_eq!(parsed.total_rebind_ms, Some(50));
+        assert_eq!(parsed.unaccounted_ms(), Some(4));
+
+        store.remove("vm-rebind-1");
+        assert_eq!(store.last_rebind_timings("vm-rebind-1"), None);
     }
 }

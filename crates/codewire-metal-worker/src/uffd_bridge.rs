@@ -22,6 +22,7 @@ use crate::uffd::{
     PageResolver, UffdCapability, UffdPager, UffdPagerStats, UffdRegionMapping,
     probe_uffd_capability,
 };
+use crate::uffd_scheduler::DownloadScheduler;
 
 /// Default timeout for the Cloud Hypervisor `vm.restore` external UFFD
 /// `SCM_RIGHTS` handover over `<vm_state_dir>/uffd.sock`.
@@ -381,6 +382,28 @@ impl UffdBridge {
         capability: UffdCapability,
         on_fatal_fault: Option<FatalFaultCallback>,
     ) -> Result<Self, WorkerError> {
+        Self::start_with_cached_source_and_scheduler(
+            manifest,
+            cached,
+            policy,
+            spawn_background_prefetch,
+            capability,
+            on_fatal_fault,
+            None,
+        )
+    }
+
+    /// Start a UFFD bridge backed by `cached` and an optional host-wide
+    /// `(vm_id, DownloadScheduler)` for fair-share concurrency and backpressure.
+    pub fn start_with_cached_source_and_scheduler(
+        manifest: ChunkManifest,
+        cached: Arc<CachedChunkSource>,
+        policy: UffdFallbackPolicy,
+        spawn_background_prefetch: bool,
+        capability: UffdCapability,
+        on_fatal_fault: Option<FatalFaultCallback>,
+        scheduler: Option<(String, Arc<DownloadScheduler>)>,
+    ) -> Result<Self, WorkerError> {
         manifest.validate()?;
         let total_mem = usize::try_from(manifest.total_memory_bytes).map_err(|_| {
             WorkerError::Uffd("manifest total_memory_bytes exceeds host usize".into())
@@ -400,11 +423,15 @@ impl UffdBridge {
                     mapping.len(),
                 )?
             });
-            let pager = Arc::new(UffdPager::new(
+            let mut pager = UffdPager::new(
                 manifest,
                 cached,
                 Arc::clone(&session) as Arc<dyn PageResolver>,
-            )?);
+            )?;
+            if let Some((vm_id, sched)) = scheduler {
+                pager = pager.with_scheduler(vm_id, sched);
+            }
+            let pager = Arc::new(pager);
             let rt_handle = tokio::runtime::Handle::current();
             let fault_thread = kernel_bridge::spawn_fault_loop(
                 Arc::clone(&session),
@@ -445,11 +472,15 @@ impl UffdBridge {
             ))),
             UffdFallbackPolicy::InMemoryFallback => {
                 let resolver = Arc::new(InMemoryPageResolver::new(total_mem));
-                let pager = Arc::new(UffdPager::new(
+                let mut pager = UffdPager::new(
                     manifest,
                     cached,
                     Arc::clone(&resolver) as Arc<dyn PageResolver>,
-                )?);
+                )?;
+                if let Some((vm_id, sched)) = scheduler {
+                    pager = pager.with_scheduler(vm_id, sched);
+                }
+                let pager = Arc::new(pager);
                 let prefetch_task = if spawn_background_prefetch {
                     let bg = Arc::clone(&pager);
                     Some(tokio::spawn(
@@ -492,17 +523,44 @@ impl UffdBridge {
         on_fatal_fault: Option<FatalFaultCallback>,
         spawn_background_prefetch: bool,
     ) -> Result<Self, WorkerError> {
+        Self::attach_external_uffd_with_scheduler(
+            manifest,
+            cached,
+            uffd_fd,
+            regions,
+            on_fatal_fault,
+            spawn_background_prefetch,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::attach_external_uffd`] wired to a host-wide
+    /// [`DownloadScheduler`].
+    #[cfg(target_os = "linux")]
+    pub fn attach_external_uffd_with_scheduler(
+        manifest: ChunkManifest,
+        cached: Arc<CachedChunkSource>,
+        uffd_fd: std::os::fd::OwnedFd,
+        regions: Vec<UffdRegionMapping>,
+        on_fatal_fault: Option<FatalFaultCallback>,
+        spawn_background_prefetch: bool,
+        scheduler: Option<(String, Arc<DownloadScheduler>)>,
+    ) -> Result<Self, WorkerError> {
         manifest.validate()?;
         let session = Arc::new(crate::uffd::linux_uffd::LinuxUffdSession::attach_external(
             uffd_fd,
             regions,
             manifest.total_memory_bytes,
         )?);
-        let pager = Arc::new(UffdPager::new(
+        let mut pager = UffdPager::new(
             manifest,
             cached,
             Arc::clone(&session) as Arc<dyn PageResolver>,
-        )?);
+        )?;
+        if let Some((vm_id, sched)) = scheduler {
+            pager = pager.with_scheduler(vm_id, sched);
+        }
+        let pager = Arc::new(pager);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let fatal_error = Arc::new(Mutex::new(None));
         let rt_handle = tokio::runtime::Handle::current();
@@ -553,6 +611,11 @@ impl UffdBridge {
 
     pub fn stats(&self) -> UffdPagerStats {
         self.pager.stats()
+    }
+
+    /// Ordered non-zero chunk IDs demand-faulted during this session (REAP).
+    pub fn recorded_hot_chunks(&self) -> Vec<u32> {
+        self.pager.recorded_hot_chunks()
     }
 
     /// Resolve a demand fault directly (used by both HTTP fault triggers and
@@ -741,6 +804,28 @@ impl UffdHandoverListener {
         spawn_background_prefetch: bool,
         timeout: Duration,
     ) -> Result<UffdBridge, WorkerError> {
+        self.accept_and_attach_with_scheduler(
+            manifest,
+            cached,
+            on_fatal_fault,
+            spawn_background_prefetch,
+            timeout,
+            None,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::accept_and_attach`] wired to a host-wide
+    /// [`DownloadScheduler`].
+    pub async fn accept_and_attach_with_scheduler(
+        self,
+        manifest: ChunkManifest,
+        cached: Arc<CachedChunkSource>,
+        on_fatal_fault: Option<FatalFaultCallback>,
+        spawn_background_prefetch: bool,
+        timeout: Duration,
+        scheduler: Option<(String, Arc<DownloadScheduler>)>,
+    ) -> Result<UffdBridge, WorkerError> {
         let (stream, _) = tokio::time::timeout(timeout, self.listener.accept())
             .await
             .map_err(|_| {
@@ -809,13 +894,14 @@ impl UffdHandoverListener {
         .await
         .map_err(|err| WorkerError::Uffd(format!("UFFD handover task join failed: {err}")))??;
 
-        let bridge = UffdBridge::attach_external_uffd(
+        let bridge = UffdBridge::attach_external_uffd_with_scheduler(
             manifest,
             cached,
             uffd_fd,
             msg.regions,
             on_fatal_fault,
             spawn_background_prefetch,
+            scheduler,
         )?;
 
         let ack_bytes = serde_json::to_vec(&UffdHandoverAck::ready())

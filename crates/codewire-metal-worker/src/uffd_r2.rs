@@ -1055,6 +1055,7 @@ mod tests {
             total_memory_bytes: 4096,
             chunk_size_bytes: 4096,
             present_chunks: vec![desc],
+            hot_chunks: Vec::new(),
         };
         let src = R2AeadChunkSource::new(
             Arc::new(InMemoryR2ObjectStore::new()),

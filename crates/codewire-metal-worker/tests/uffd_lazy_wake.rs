@@ -57,6 +57,7 @@ fn build_sparse_fixture(
         total_memory_bytes: TOTAL_MEM_BYTES,
         chunk_size_bytes: CHUNK_SIZE,
         present_chunks: descriptors,
+        hot_chunks: Vec::new(),
     };
     (manifest, chunks)
 }

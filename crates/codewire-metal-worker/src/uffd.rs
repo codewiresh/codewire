@@ -28,6 +28,7 @@ use tokio::sync::watch;
 
 use crate::error::WorkerError;
 use crate::types::validate_vm_id;
+use crate::uffd_scheduler::{DownloadScheduler, ReapAccessRecorder, compute_reap_prefetch_order};
 
 /// Standard Linux host page size (4 KiB).
 pub const HOST_PAGE_SIZE: usize = 4096;
@@ -76,6 +77,10 @@ pub struct ChunkManifest {
     pub total_memory_bytes: u64,
     pub chunk_size_bytes: u32,
     pub present_chunks: Vec<ChunkDescriptor>,
+    /// REAP working-set chunk IDs (demand-faulted order + dirty chunks from
+    /// last run) front-loaded by background prefetch ahead of ascending chunks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_chunks: Vec<u32>,
 }
 
 impl ChunkManifest {
@@ -137,6 +142,13 @@ impl ChunkManifest {
                 return Err(WorkerError::InvalidRequest(format!(
                     "chunk {} has invalid sha256_hex",
                     desc.chunk_index
+                )));
+            }
+        }
+        for &hot_idx in &self.hot_chunks {
+            if hot_idx >= total {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "hot_chunks index {hot_idx} out of range (total_chunks={total})"
                 )));
             }
         }
@@ -206,6 +218,12 @@ impl ChunkManifest {
         self.present_chunks
             .iter()
             .find(|c| c.chunk_index == chunk_index)
+    }
+
+    /// Background prefetch order: valid present `hot_chunks` in recorded REAP
+    /// access order first, followed by remaining present chunks ascending.
+    pub fn prefetch_order(&self) -> Vec<u32> {
+        compute_reap_prefetch_order(&self.present_chunks, &self.hot_chunks)
     }
 }
 
@@ -1184,6 +1202,26 @@ impl CachedChunkSource {
         }
     }
 
+    /// Fast RAM-cache lookup without touching upstream or acquiring a download permit.
+    pub fn get_cached(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+        chunk_index: u32,
+    ) -> Option<Arc<Vec<u8>>> {
+        let key = CacheKey {
+            organization_id: organization_id.to_owned(),
+            snapshot_id: snapshot_id.to_owned(),
+            chunk_index,
+        };
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let hit = guard.entries.get(&key).map(Arc::clone);
+        if hit.is_some() {
+            self.cache_hits.fetch_add(1, Ordering::AcqRel);
+        }
+        hit
+    }
+
     /// Fetch a chunk verified against `descriptor`, coalescing concurrent
     /// requests for the same `(organization_id, snapshot_id, chunk_index)`.
     pub async fn fetch_verified(
@@ -1364,9 +1402,13 @@ pub struct UffdPager {
     present_order: Vec<u32>,
     source: Arc<CachedChunkSource>,
     resolver: Arc<dyn PageResolver>,
+    vm_id: String,
+    scheduler: Option<Arc<DownloadScheduler>>,
+    reap_recorder: ReapAccessRecorder,
     /// Per-chunk completion bitmap (`true` once resolved in guest RAM).
     resolved: Vec<AtomicBool>,
     cancelled: AtomicBool,
+    cancel_tx: watch::Sender<bool>,
     background_complete: AtomicBool,
     prefetch_concurrency: usize,
     active_demand_faults: AtomicU64,
@@ -1386,22 +1428,26 @@ impl UffdPager {
         manifest.validate()?;
         let total = manifest.total_chunks()? as usize;
         let mut descriptors = HashMap::with_capacity(manifest.present_chunks.len());
-        let mut present_order = Vec::with_capacity(manifest.present_chunks.len());
         for desc in &manifest.present_chunks {
             descriptors.insert(desc.chunk_index, desc.clone());
-            present_order.push(desc.chunk_index);
         }
-        present_order.sort_unstable();
+        let present_order = manifest.prefetch_order();
         let resolved = (0..total).map(|_| AtomicBool::new(false)).collect();
         let (demand_fault_tx, _rx) = watch::channel(0u64);
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let vm_id = manifest.snapshot_id.clone();
         Ok(Self {
             manifest,
             descriptors,
             present_order,
             source,
             resolver,
+            vm_id,
+            scheduler: None,
+            reap_recorder: ReapAccessRecorder::default(),
             resolved,
             cancelled: AtomicBool::new(false),
+            cancel_tx,
             background_complete: AtomicBool::new(false),
             prefetch_concurrency: DEFAULT_PREFETCH_CONCURRENCY,
             active_demand_faults: AtomicU64::new(0),
@@ -1411,6 +1457,18 @@ impl UffdPager {
             zero_page_faults: AtomicU64::new(0),
             prefetch_chunks: AtomicU64::new(0),
         })
+    }
+
+    /// Attach a host-wide [`DownloadScheduler`] for fair-share concurrency and
+    /// memory backpressure across concurrently waking VMs.
+    pub fn with_scheduler(
+        mut self,
+        vm_id: impl Into<String>,
+        scheduler: Arc<DownloadScheduler>,
+    ) -> Self {
+        self.vm_id = vm_id.into();
+        self.scheduler = Some(scheduler);
+        self
     }
 
     /// Override bounded background prefetch worker concurrency (clamped to `1..=16`).
@@ -1423,9 +1481,18 @@ impl UffdPager {
         &self.manifest
     }
 
+    /// Ordered non-zero chunk indices demand-faulted during this wake (REAP).
+    pub fn recorded_hot_chunks(&self) -> Vec<u32> {
+        self.reap_recorder.snapshot()
+    }
+
     /// Cancel background prefetch (e.g. when the VM stops or is destroyed).
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        let _ = self.cancel_tx.send_replace(true);
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.forget_vm(&self.vm_id);
+        }
         // Wake any prefetch worker waiting on demand-fault preemption so it exits immediately.
         let current = self.active_demand_faults.load(Ordering::Acquire);
         let _ = self.demand_fault_tx.send_replace(current);
@@ -1453,14 +1520,26 @@ impl UffdPager {
 
         let (offset, len) = self.manifest.chunk_offset_and_len(chunk_index)?;
         if let Some(desc) = self.descriptors.get(&chunk_index) {
-            let data = self
-                .source
-                .fetch_verified(
-                    &self.manifest.organization_id,
-                    &self.manifest.snapshot_id,
-                    desc,
-                )
-                .await?;
+            self.reap_recorder.record(chunk_index);
+            let data = if let Some(hit) = self.source.get_cached(
+                &self.manifest.organization_id,
+                &self.manifest.snapshot_id,
+                chunk_index,
+            ) {
+                hit
+            } else {
+                let _permit = match &self.scheduler {
+                    Some(scheduler) => Some(scheduler.acquire_demand(&self.vm_id).await),
+                    None => None,
+                };
+                self.source
+                    .fetch_verified(
+                        &self.manifest.organization_id,
+                        &self.manifest.snapshot_id,
+                        desc,
+                    )
+                    .await?
+            };
             self.resolver.copy_chunk(offset, &data)?;
             if !self.resolved[idx].swap(true, Ordering::AcqRel) {
                 self.resolved_count.fetch_add(1, Ordering::AcqRel);
@@ -1516,14 +1595,36 @@ impl UffdPager {
                 continue;
             };
             let (offset, _len) = self.manifest.chunk_offset_and_len(chunk_index)?;
-            let data = self
-                .source
-                .fetch_verified(
-                    &self.manifest.organization_id,
-                    &self.manifest.snapshot_id,
-                    desc,
-                )
-                .await?;
+            let data = if let Some(hit) = self.source.get_cached(
+                &self.manifest.organization_id,
+                &self.manifest.snapshot_id,
+                chunk_index,
+            ) {
+                hit
+            } else {
+                let _permit = match &self.scheduler {
+                    Some(scheduler) => {
+                        let Some(permit) = scheduler
+                            .acquire_prefetch(&self.vm_id, Some(self.cancel_tx.subscribe()))
+                            .await
+                        else {
+                            return Ok(());
+                        };
+                        Some(permit)
+                    }
+                    None => None,
+                };
+                if self.is_cancelled() || self.resolved[idx].load(Ordering::Acquire) {
+                    continue;
+                }
+                self.source
+                    .fetch_verified(
+                        &self.manifest.organization_id,
+                        &self.manifest.snapshot_id,
+                        desc,
+                    )
+                    .await?
+            };
             if self.is_cancelled() {
                 return Ok(());
             }
