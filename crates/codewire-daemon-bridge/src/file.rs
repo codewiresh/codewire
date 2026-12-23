@@ -174,6 +174,9 @@ pub struct FileBridge<B> {
     write_timeout: Duration,
     /// [`WRITE_FILES_QUEUE_TIMEOUT`], shorter in tests.
     write_queue_timeout: Duration,
+    /// Observes confirmed contiguous bytes written by `upload_file_part`.
+    #[cfg(test)]
+    part_written: Option<tokio::sync::watch::Sender<i64>>,
 }
 
 impl<B> FileBridge<B> {
@@ -183,6 +186,8 @@ impl<B> FileBridge<B> {
             writes: write_many::WriteLimiter::default(),
             write_timeout: WRITE_FILES_WORKER_TIMEOUT,
             write_queue_timeout: WRITE_FILES_QUEUE_TIMEOUT,
+            #[cfg(test)]
+            part_written: None,
         }
     }
 
@@ -195,6 +200,12 @@ impl<B> FileBridge<B> {
     #[cfg(test)]
     fn with_write_queue_timeout(mut self, timeout: Duration) -> Self {
         self.write_queue_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_part_written_observer(mut self, observer: tokio::sync::watch::Sender<i64>) -> Self {
+        self.part_written = Some(observer);
         self
     }
 }
@@ -543,6 +554,8 @@ where
             finish: header.finish,
         };
         let (mut response_tx, response_rx) = tokio::sync::oneshot::channel();
+        #[cfg(test)]
+        let part_written = self.part_written.clone();
         tokio::spawn(async move {
             let result = upload_part_to_daemon(
                 daemon,
@@ -551,6 +564,8 @@ where
                 backend,
                 request_id,
                 &mut response_tx,
+                #[cfg(test)]
+                part_written,
             )
             .await;
             let _ = response_tx.send(result);
@@ -860,6 +875,7 @@ async fn upload_part_to_daemon<B: FileBackend>(
     backend: B,
     request_id: Option<String>,
     response: &mut tokio::sync::oneshot::Sender<ServiceResult<proto::UploadFilePartResponse>>,
+    #[cfg(test)] part_written: Option<tokio::sync::watch::Sender<i64>>,
 ) -> ServiceResult<proto::UploadFilePartResponse> {
     let daemon_error = |error| backend.daemon_error(error, request_id.as_deref());
     if response.is_closed() {
@@ -878,19 +894,31 @@ async fn upload_part_to_daemon<B: FileBackend>(
     let mut started = false;
     let mut restart = restart_deadline(&backend);
 
-    while let Some(message) = tokio::select! {
-        biased;
-        _ = response.closed() => {
-            truncate_staged_to_written(&daemon, &mut staged).await;
-            return Err(upload_canceled());
+    while let Some(message) = loop {
+        tokio::select! {
+            biased;
+            _ = response.closed() => {
+                truncate_staged_to_written(&daemon, &mut staged).await;
+                return Err(upload_canceled());
+            }
+            // The part keeps what it wrote, and the client's next part resumes
+            // from it on the next replica.
+            () = &mut restart => {
+                truncate_staged_to_written(&daemon, &mut staged).await;
+                return Err(connectrpc::ConnectError::unavailable(PART_RESTARTED));
+            }
+            result = staged.await_oldest(), if staged.has_in_flight() => {
+                if let Err(error) = result {
+                    truncate_staged_to_written(&daemon, &mut staged).await;
+                    return Err(daemon_error(error));
+                }
+                #[cfg(test)]
+                if let Some(observer) = &part_written {
+                    observer.send_replace(staged.written());
+                }
+            }
+            message = requests.next() => break message,
         }
-        // The part keeps what it wrote, and the client's next part resumes
-        // from it on the next replica.
-        () = &mut restart => {
-            truncate_staged_to_written(&daemon, &mut staged).await;
-            return Err(connectrpc::ConnectError::unavailable(PART_RESTARTED));
-        }
-        message = requests.next() => message,
     } {
         let message = match message {
             Ok(message) => message,

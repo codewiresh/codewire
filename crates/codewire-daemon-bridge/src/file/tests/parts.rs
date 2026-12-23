@@ -151,7 +151,8 @@ async fn parts_resume_where_the_held_bytes_end_and_publish_once() {
 #[tokio::test]
 async fn a_canceled_part_keeps_its_written_bytes_for_the_next() {
     let harness = DaemonHarness::spawn().await;
-    let bridge = bridge(harness.client().await);
+    let (written_tx, mut written_rx) = tokio::sync::watch::channel(0_i64);
+    let bridge = bridge(harness.client().await).with_part_written_observer(written_tx);
     let destination = harness.workspace_root().join("resumed.bin");
     let path = destination.to_string_lossy().into_owned();
     // One full write batch, then a tail that is still buffered when the part
@@ -181,18 +182,16 @@ async fn a_canceled_part_keeps_its_written_bytes_for_the_next() {
             .await
             .unwrap();
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let written = staging_files(harness.workspace_root())
-            .first()
-            .and_then(|staging| std::fs::metadata(staging).ok())
-            .map_or(0, |metadata| metadata.len());
-        if written == batch as u64 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the first batch was not written");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // Wait for the bridge to confirm the pipelined write RPC, not just for the
+    // daemon to land the bytes on disk; aborting before confirmation causes
+    // `truncate_staged_to_written` to roll back the unconfirmed batch.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        written_rx.wait_for(|&written| written == batch as i64),
+    )
+    .await
+    .expect("the first batch was not confirmed")
+    .expect("part worker exited before confirming the first batch");
     task.abort();
     let _ = task.await;
     drop(messages);
@@ -335,11 +334,13 @@ async fn parts_spanning_write_batches_arrive_whole_and_report_written_sizes() {
 async fn a_part_open_at_the_drain_deadline_keeps_its_written_bytes_for_the_next() {
     let harness = DaemonHarness::spawn().await;
     let (deadline, restart_deadline) = tokio::sync::watch::channel(false);
+    let (written_tx, mut written_rx) = tokio::sync::watch::channel(0_i64);
     let draining = FileBridge::new(TestBackend {
         daemon: harness.client().await,
         deny_authorization: false,
         restart_deadline: Some(restart_deadline),
-    });
+    })
+    .with_part_written_observer(written_tx);
     let destination = harness.workspace_root().join("drained.bin");
     let path = destination.to_string_lossy().into_owned();
     let batch = staged::UPLOAD_WRITE_BYTES;
@@ -367,11 +368,13 @@ async fn a_part_open_at_the_drain_deadline_keeps_its_written_bytes_for_the_next(
             .await
             .unwrap();
     }
-    let wait = Instant::now() + Duration::from_secs(5);
-    while staged_len(harness.workspace_root()) != batch as u64 {
-        assert!(Instant::now() < wait, "the first batch was not written");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        written_rx.wait_for(|&written| written == batch as i64),
+    )
+    .await
+    .expect("the first batch was not confirmed")
+    .expect("part worker exited before confirming the first batch");
 
     deadline.send_replace(true);
     let error = match task.await.expect("part task") {

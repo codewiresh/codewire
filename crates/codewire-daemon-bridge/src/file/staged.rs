@@ -167,11 +167,24 @@ impl StagedWrites {
         Ok(())
     }
 
-    async fn await_oldest(&mut self) -> Result<(), DaemonClientError> {
-        let Some((expected, handle)) = self.in_flight.pop_front() else {
+    /// Whether any daemon writes are currently in flight.
+    pub(super) fn has_in_flight(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
+    /// Awaits the oldest in-flight write and advances [`Self::written`].
+    ///
+    /// Cancel-safe: the handle remains in `in_flight` until it completes so
+    /// dropping this future in a `tokio::select!` never orphans the write task.
+    pub(super) async fn await_oldest(&mut self) -> Result<(), DaemonClientError> {
+        let Some((_, handle)) = self.in_flight.front_mut() else {
             return Ok(());
         };
-        let written = match handle.await {
+        let outcome = handle.await;
+        let Some((expected, _)) = self.in_flight.pop_front() else {
+            return Ok(());
+        };
+        let written = match outcome {
             Ok(Ok(written)) => written,
             Ok(Err(error)) => {
                 self.abort().await;

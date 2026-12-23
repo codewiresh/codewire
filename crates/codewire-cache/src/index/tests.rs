@@ -236,12 +236,26 @@ async fn pg_cache_index_migrations_overwrite_expiry_and_gc_roundtrip() -> anyhow
         );
         assert!(crate::sweeper::is_primary_alive(&mut leader_a).await?);
         leader_a.close().await?;
-        assert!(
-            crate::sweeper::try_acquire_advisory_lock(
+        // `PgConnection::close` returns once the client sends Terminate and
+        // closes its socket, before the Postgres backend finishes session
+        // teardown and releases session-scoped advisory locks.
+        let lock_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut acquired = false;
+        while tokio::time::Instant::now() < lock_deadline {
+            if crate::sweeper::try_acquire_advisory_lock(
                 &mut leader_b,
-                crate::sweeper::SWEEPER_ADVISORY_LOCK_ID
+                crate::sweeper::SWEEPER_ADVISORY_LOCK_ID,
             )
             .await?
+            {
+                acquired = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            acquired,
+            "leader_b did not acquire advisory lock after leader_a closed"
         );
         leader_b.close().await?;
 
