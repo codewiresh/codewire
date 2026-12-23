@@ -796,10 +796,17 @@ async fn check_bindable_runtime(
             .get(crate::sandbox::RUNTIME_PROFILE_LABEL)
             .map(String::as_str)
             == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2);
+        let running_or_metal_restore = member.is_running()
+            || (member.phase.as_deref() == Some("Pending")
+                && member
+                    .spec_json
+                    .get("restoreGeneration")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some());
         if !profile_ok
             || member.uid.as_deref() != Some(pod_identity.uid.as_str())
             || member.terminating
-            || !member.is_running()
+            || !running_or_metal_restore
         {
             return refuse(
                 BindRefused::PodChanged,
