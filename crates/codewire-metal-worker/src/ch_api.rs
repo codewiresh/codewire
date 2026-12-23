@@ -114,13 +114,28 @@ struct SnapshotPayload {
     destination_url: String,
 }
 
+/// Guest-memory restore strategy passed to Cloud Hypervisor `PUT /api/v1/vm.restore`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum MemoryRestoreMode {
+    Copy,
+    CopyOnWrite,
+    OnDemand,
+    ExternalUffd,
+}
+
 #[derive(Serialize)]
 struct RestorePayload {
     source_url: String,
     prefault: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_restore_mode: Option<MemoryRestoreMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uffd_socket: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume: Option<bool>,
 }
 
-fn validate_file_url_path(path: &Path, label: &str) -> Result<String, WorkerError> {
+fn validate_absolute_path(path: &Path, label: &str) -> Result<String, WorkerError> {
     if !path.is_absolute() {
         return Err(WorkerError::InvalidRequest(format!(
             "{label} path must be absolute: {}",
@@ -135,6 +150,11 @@ fn validate_file_url_path(path: &Path, label: &str) -> Result<String, WorkerErro
             "{label} path contains disallowed control characters"
         )));
     }
+    Ok(raw.to_owned())
+}
+
+fn validate_file_url_path(path: &Path, label: &str) -> Result<String, WorkerError> {
+    let raw = validate_absolute_path(path, label)?;
     Ok(format!("file://{raw}"))
 }
 
@@ -258,9 +278,55 @@ pub async fn vm_restore(
     let body = serde_json::to_vec(&RestorePayload {
         source_url,
         prefault,
+        memory_restore_mode: None,
+        uffd_socket: None,
+        resume: None,
     })
     .map_err(|err| WorkerError::Vmm(format!("encode vm.restore: {err}")))?;
     put_json(api_socket, "/api/v1/vm.restore", Some(&body), timeout).await
+}
+
+/// Restore a bare confined Cloud Hypervisor VMM from `source_dir` with guest
+/// RAM lazily backed by `cw-metal-worker`'s external `UffdBridge` over
+/// `uffd_socket` (`PUT /api/v1/vm.restore` with
+/// `memory_restore_mode = "ExternalUffd"`, `prefault = false`).
+pub async fn vm_restore_with_uffd(
+    api_socket: &Path,
+    source_dir: &Path,
+    uffd_socket: &Path,
+    resume: bool,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    let source_url = validate_file_url_path(source_dir, "vm.restore source")?;
+    let uffd_socket_str = validate_absolute_path(uffd_socket, "vm.restore uffd_socket")?;
+    let body = serde_json::to_vec(&RestorePayload {
+        source_url,
+        prefault: false,
+        memory_restore_mode: Some(MemoryRestoreMode::ExternalUffd),
+        uffd_socket: Some(uffd_socket_str),
+        resume: Some(resume),
+    })
+    .map_err(|err| WorkerError::Vmm(format!("encode vm.restore (ExternalUffd): {err}")))?;
+    put_json(api_socket, "/api/v1/vm.restore", Some(&body), timeout).await
+}
+
+/// Poll until Cloud Hypervisor's API socket (`ch.sock`) accepts connections,
+/// returning an error if `timeout` elapses first.
+pub async fn wait_for_api_socket(api_socket: &Path, timeout: Duration) -> Result<(), WorkerError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if UnixStream::connect(api_socket).await.is_ok() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(WorkerError::Vmm(format!(
+                "Cloud Hypervisor API socket {} did not become ready within {}ms",
+                api_socket.display(),
+                timeout.as_millis()
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 async fn put_json(
@@ -571,6 +637,67 @@ mod tests {
                 &sock_path,
                 Path::new("/tmp/snap\r\nbad"),
                 Duration::from_secs(1)
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn ch_api_client_supports_vm_restore_with_external_uffd_and_validates_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch-uffd.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock ch.sock");
+
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0_u8; 4096];
+            let n = conn.read(&mut buf).await.expect("read request");
+            conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("write response");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+
+        let snap_dir = dir.path().join("snap-uffd");
+        let uffd_sock = dir.path().join("uffd.sock");
+        vm_restore_with_uffd(
+            &sock_path,
+            &snap_dir,
+            &uffd_sock,
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("vm_restore_with_uffd");
+
+        let req = server.await.expect("join mock server");
+        assert!(req.starts_with("PUT /api/v1/vm.restore HTTP/1.1\r\n"));
+        assert!(req.contains("\"source_url\":\"file://"));
+        assert!(req.contains("\"prefault\":false"));
+        assert!(req.contains("\"memory_restore_mode\":\"ExternalUffd\""));
+        assert!(req.contains("\"uffd_socket\":\""));
+        assert!(req.contains("\"resume\":true"));
+
+        // Relative or control-character uffd_socket must be refused before socket I/O.
+        assert!(
+            vm_restore_with_uffd(
+                &sock_path,
+                &snap_dir,
+                Path::new("relative/uffd.sock"),
+                true,
+                Duration::from_secs(1),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            vm_restore_with_uffd(
+                &sock_path,
+                &snap_dir,
+                Path::new("/tmp/uffd\r\n.sock"),
+                true,
+                Duration::from_secs(1),
             )
             .await
             .is_err()

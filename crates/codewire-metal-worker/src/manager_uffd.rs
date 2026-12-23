@@ -9,8 +9,10 @@ use crate::error::WorkerError;
 use crate::manager::{MetalVmManager, ShardSlot};
 use crate::nvme_cache::{NvmeCacheStats, NvmeChunkCache, NvmeReadThroughChunkSource};
 use crate::types::LaunchMode;
-use crate::uffd::{ChunkManifest, ChunkSource, InMemoryChunkStore, UffdPagerStats};
-use crate::uffd_bridge::{UffdBridgeMode, UffdFallbackPolicy};
+use crate::uffd::{
+    CachedChunkSource, ChunkManifest, ChunkSource, InMemoryChunkStore, UffdPagerStats,
+};
+use crate::uffd_bridge::{FatalFaultCallback, UffdBridgeMode, UffdFallbackPolicy};
 use crate::uffd_peer::{
     ActiveUffdSession, DEFAULT_PEER_FETCH_TIMEOUT, DEFAULT_UFFD_CACHE_BYTES, DemandFaultResponse,
     FaultResolutionKind, HttpPeerChunkSource,
@@ -22,6 +24,7 @@ use crate::uffd_r2::{
 use crate::uffd_snapshot::{
     CombinedLocalChunkSource, SparseSnapshotStore, upload_sparse_snapshot_to_r2,
 };
+use crate::vmm::{ClaimUidSelectedCallback, VmmLaunchOutcome, VmmLaunchSpec};
 
 impl MetalVmManager {
     /// Configure a bounded local NVMe read-through cache for remote (peer or
@@ -152,12 +155,19 @@ impl MetalVmManager {
         )
         .await
     }
+}
 
-    pub(crate) async fn prepare_uffd_session(
+pub(crate) struct PreparedUffdSource {
+    pub(crate) manifest: ChunkManifest,
+    pub(crate) cached: Arc<CachedChunkSource>,
+}
+
+impl MetalVmManager {
+    pub(crate) async fn prepare_uffd_source(
         &self,
         organization_id: &str,
         launch_mode: &LaunchMode,
-    ) -> Result<Option<Arc<ActiveUffdSession>>, WorkerError> {
+    ) -> Result<Option<PreparedUffdSource>, WorkerError> {
         let LaunchMode::UffdLazyWake {
             snapshot_id,
             peer_worker_url,
@@ -220,16 +230,156 @@ impl MetalVmManager {
             remote_source
         };
 
-        let session = ActiveUffdSession::start_with_policy(
-            manifest,
-            upstream,
-            DEFAULT_UFFD_CACHE_BYTES,
-            self.uffd_fallback_policy,
-        )?;
-        Ok(Some(Arc::new(session)))
+        let cached = Arc::new(CachedChunkSource::new(upstream, DEFAULT_UFFD_CACHE_BYTES));
+        // Pre-warm the initial hot chunk concurrently with Cloud Hypervisor
+        // process setup so the first guest fault hits RAM cache immediately.
+        if is_remote
+            && let Some(first_chunk) = manifest.present_chunks.first()
+            && let Err(err) = cached
+                .fetch_verified(organization_id, snapshot_id, first_chunk)
+                .await
+        {
+            tracing::debug!(
+                organization_id,
+                snapshot_id,
+                chunk_index = first_chunk.chunk_index,
+                error = %err,
+                "initial UFFD hot-chunk pre-warm deferred to demand-fault path"
+            );
+        }
+
+        Ok(Some(PreparedUffdSource { manifest, cached }))
     }
 
-    /// Active UFFD bridge mode (`KernelUffd` vs `InMemoryFallback`) for `vm_id`.
+    /// Launch the VMM, overlapping Cloud Hypervisor process setup with UFFD
+    /// manifest validation and initial hot-chunk fetch when `launch_mode` is
+    /// [`LaunchMode::UffdLazyWake`], then wiring the `UffdBridge` (external
+    /// `vm.restore` handover or in-process bridge) and fail-closed
+    /// [`FatalFaultCallback`].
+    pub(crate) async fn launch_vm_with_uffd_overlap(
+        &self,
+        organization_id: &str,
+        launch_spec: &VmmLaunchSpec,
+        on_claim_uid_selected: Option<ClaimUidSelectedCallback>,
+    ) -> Result<(VmmLaunchOutcome, Option<Arc<ActiveUffdSession>>), WorkerError> {
+        if !matches!(launch_spec.launch_mode, LaunchMode::UffdLazyWake { .. }) {
+            let outcome = self
+                .vmm
+                .launch_with_claim_uid(launch_spec, on_claim_uid_selected)
+                .await?;
+            return Ok((outcome, None));
+        }
+
+        // Overlap manifest validation + hot-chunk fetch with VMM process spawn.
+        let (uffd_res, launch_res) = tokio::join!(
+            self.prepare_uffd_source(organization_id, &launch_spec.launch_mode),
+            self.vmm
+                .launch_with_claim_uid(launch_spec, on_claim_uid_selected),
+        );
+
+        let outcome = match (uffd_res, launch_res) {
+            (Ok(Some(prepared)), Ok(outcome)) => {
+                let on_fatal_fault = self
+                    .build_fatal_uffd_callback(launch_spec.vm_id.clone(), outcome.handle.clone());
+                let session = match self
+                    .attach_uffd_to_vmm(launch_spec, &outcome.handle, prepared, on_fatal_fault)
+                    .await
+                {
+                    Ok(session) => session,
+                    Err(err) => {
+                        let _ = self.vmm.destroy(&launch_spec.vm_id, &outcome.handle).await;
+                        return Err(err);
+                    }
+                };
+                return Ok((outcome, Some(session)));
+            }
+            (Ok(None), Ok(outcome)) => outcome,
+            (Err(uffd_err), Ok(outcome)) => {
+                let _ = self.vmm.destroy(&launch_spec.vm_id, &outcome.handle).await;
+                return Err(uffd_err);
+            }
+            (_, Err(launch_err)) => return Err(launch_err),
+        };
+        Ok((outcome, None))
+    }
+
+    fn build_fatal_uffd_callback(
+        &self,
+        vm_id: String,
+        handle: crate::vmm::VmmHandle,
+    ) -> FatalFaultCallback {
+        let vmm = Arc::clone(&self.vmm);
+        let rt_handle = tokio::runtime::Handle::current();
+        Arc::new(move |reason: &str| {
+            tracing::error!(
+                vm_id = %vm_id,
+                reason = %reason,
+                "unrecoverable UFFD/AEAD/R2 fault; terminating guest VMM fail-closed"
+            );
+            let vmm = Arc::clone(&vmm);
+            let vm_id = vm_id.clone();
+            let handle = handle.clone();
+            rt_handle.spawn(async move {
+                if let Err(err) = vmm.destroy(&vm_id, &handle).await {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        error = %err,
+                        "fail-closed VMM termination after fatal UFFD fault returned error"
+                    );
+                }
+            });
+        })
+    }
+
+    async fn attach_uffd_to_vmm(
+        &self,
+        launch_spec: &VmmLaunchSpec,
+        handle: &crate::vmm::VmmHandle,
+        prepared: PreparedUffdSource,
+        on_fatal_fault: FatalFaultCallback,
+    ) -> Result<Arc<ActiveUffdSession>, WorkerError> {
+        #[cfg(target_os = "linux")]
+        if self.vmm.supports_external_uffd_restore() {
+            let snapshot_dir = launch_spec.snapshot_dir.as_ref().ok_or_else(|| {
+                WorkerError::Vmm("UFFD lazy wake requires snapshot_dir for vm.restore".into())
+            })?;
+            let uffd_socket = launch_spec.vm_state_dir.join("uffd.sock");
+            let expected_peer_uid = self
+                .vmm
+                .requires_existing_artifact_paths()
+                .then_some(launch_spec.uid_slot.uid);
+            let listener = crate::uffd_bridge::UffdHandoverListener::bind(
+                &uffd_socket,
+                launch_spec.uid_slot.uid,
+                launch_spec.uid_slot.gid,
+                expected_peer_uid,
+            )?;
+            let (bridge, ()) = tokio::try_join!(
+                listener.accept_and_attach(
+                    prepared.manifest,
+                    prepared.cached,
+                    Some(on_fatal_fault),
+                    true,
+                    crate::uffd_bridge::DEFAULT_UFFD_HANDOVER_TIMEOUT,
+                ),
+                self.vmm
+                    .restore_uffd(&launch_spec.vm_id, handle, snapshot_dir, &uffd_socket),
+            )?;
+            return Ok(Arc::new(ActiveUffdSession::from_bridge(bridge)));
+        }
+
+        let _ = (launch_spec, handle);
+        let session = ActiveUffdSession::start_with_cached_source(
+            prepared.manifest,
+            prepared.cached,
+            self.uffd_fallback_policy,
+            Some(on_fatal_fault),
+        )?;
+        Ok(Arc::new(session))
+    }
+
+    /// Active UFFD bridge mode (`KernelUffd`, `ExternalKernelUffd`, or
+    /// `InMemoryFallback`) for `vm_id`.
     pub fn vm_uffd_bridge_mode(&self, vm_id: &str) -> Result<UffdBridgeMode, WorkerError> {
         let shard = self
             .shard_for(vm_id)

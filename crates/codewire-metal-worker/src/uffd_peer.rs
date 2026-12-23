@@ -18,10 +18,10 @@ use tokio::net::TcpStream;
 use crate::error::WorkerError;
 use crate::types::validate_vm_id;
 use crate::uffd::{
-    CHUNK_SHA256_HEADER, ChunkManifest, ChunkSource, FaultResolution, MAX_CHUNK_BYTES,
-    SNAPSHOT_ORG_HEADER, UffdPagerStats, sha256_hex,
+    CHUNK_SHA256_HEADER, CachedChunkSource, ChunkManifest, ChunkSource, FaultResolution,
+    MAX_CHUNK_BYTES, SNAPSHOT_ORG_HEADER, UffdPagerStats, probe_uffd_capability, sha256_hex,
 };
-use crate::uffd_bridge::{UffdBridge, UffdBridgeMode, UffdFallbackPolicy};
+use crate::uffd_bridge::{FatalFaultCallback, UffdBridge, UffdBridgeMode, UffdFallbackPolicy};
 
 /// Default per-request timeout for peer snapshot manifest and chunk fetches.
 pub const DEFAULT_PEER_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -450,6 +450,39 @@ impl ActiveUffdSession {
     ) -> Result<Self, WorkerError> {
         let bridge = UffdBridge::start(manifest, upstream, max_cached_bytes, policy, true)?;
         Ok(Self { bridge })
+    }
+
+    /// Start a new UFFD lazy-paging session backed by a pre-constructed
+    /// (and optionally hot-chunk pre-warmed) [`CachedChunkSource`] with an
+    /// optional [`FatalFaultCallback`] to terminate the guest fail-closed.
+    pub fn start_with_cached_source(
+        manifest: ChunkManifest,
+        cached: Arc<CachedChunkSource>,
+        policy: UffdFallbackPolicy,
+        on_fatal_fault: Option<FatalFaultCallback>,
+    ) -> Result<Self, WorkerError> {
+        let cap = probe_uffd_capability();
+        let bridge = UffdBridge::start_with_cached_source(
+            manifest,
+            cached,
+            policy,
+            true,
+            cap,
+            on_fatal_fault,
+        )?;
+        Ok(Self { bridge })
+    }
+
+    /// Wrap an already-attached [`UffdBridge`] (for example, an
+    /// [`UffdBridgeMode::ExternalKernelUffd`] session attached directly to
+    /// Cloud Hypervisor's `vm.restore` guest RAM).
+    pub fn from_bridge(bridge: UffdBridge) -> Self {
+        Self { bridge }
+    }
+
+    /// Return the fatal fault error if the bridge aborted fail-closed.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.bridge.fatal_error()
     }
 
     /// Active backing mode selected for this session (`KernelUffd` vs

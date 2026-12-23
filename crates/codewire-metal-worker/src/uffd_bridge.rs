@@ -11,14 +11,60 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
 use crate::error::WorkerError;
 use crate::uffd::{
     CachedChunkSource, ChunkManifest, ChunkSource, FaultResolution, InMemoryPageResolver,
-    PageResolver, UffdCapability, UffdPager, UffdPagerStats, probe_uffd_capability,
+    PageResolver, UffdCapability, UffdPager, UffdPagerStats, UffdRegionMapping,
+    probe_uffd_capability,
 };
+
+/// Default timeout for the Cloud Hypervisor `vm.restore` external UFFD
+/// `SCM_RIGHTS` handover over `<vm_state_dir>/uffd.sock`.
+pub const DEFAULT_UFFD_HANDOVER_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Handshake request sent by `cw-metal-worker` to a restoring VMM over
+/// `uffd.sock` (optionally carrying an open `/dev/userfaultfd` descriptor via
+/// `SCM_RIGHTS` so the VMM can call `USERFAULTFD_IOC_NEW` while
+/// `SYS_userfaultfd` remains denied in seccomp).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UffdHandoverRequest {
+    pub op: String,
+}
+
+impl UffdHandoverRequest {
+    pub fn create_uffd() -> Self {
+        Self {
+            op: "create_uffd".to_owned(),
+        }
+    }
+}
+
+/// Guest-RAM mapping table sent by a restoring VMM alongside its `userfaultfd`
+/// descriptor over `uffd.sock` (`SCM_RIGHTS`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UffdHandoverMessage {
+    pub regions: Vec<UffdRegionMapping>,
+}
+
+/// Ready acknowledgement sent by `cw-metal-worker` once `UFFDIO_REGISTER` and
+/// the kernel fault-loop thread are active so the VMM may resume vCPUs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UffdHandoverAck {
+    pub status: String,
+}
+
+impl UffdHandoverAck {
+    pub fn ready() -> Self {
+        Self {
+            status: "ready".to_owned(),
+        }
+    }
+}
 
 /// Callback invoked when the kernel UFFD fault loop aborts on an unrecoverable
 /// error, allowing a VM supervisor to terminate the guest instead of letting it
@@ -36,10 +82,16 @@ pub enum UffdFallbackPolicy {
     InMemoryFallback,
 }
 
-/// Active backing mode selected by [`UffdBridge::start`].
+/// Active backing mode selected by [`UffdBridge::start`] or
+/// [`UffdBridge::attach_external_uffd`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UffdBridgeMode {
+    /// Local kernel `userfaultfd` over an internal `AnonymousGuestMapping`.
     KernelUffd,
+    /// Kernel `userfaultfd` attached directly to an external Cloud Hypervisor
+    /// VMM's guest RAM via `SCM_RIGHTS` handover during `vm.restore`.
+    ExternalKernelUffd,
+    /// Explicit test-only in-memory fallback when kernel UFFD is unavailable.
     InMemoryFallback,
 }
 
@@ -308,11 +360,31 @@ impl UffdBridge {
         capability: UffdCapability,
         on_fatal_fault: Option<FatalFaultCallback>,
     ) -> Result<Self, WorkerError> {
+        let cached = Arc::new(CachedChunkSource::new(upstream, max_mem_cache_bytes));
+        Self::start_with_cached_source(
+            manifest,
+            cached,
+            policy,
+            spawn_background_prefetch,
+            capability,
+            on_fatal_fault,
+        )
+    }
+
+    /// Start a UFFD bridge backed by an already-constructed (and optionally
+    /// hot-chunk pre-warmed) [`CachedChunkSource`].
+    pub fn start_with_cached_source(
+        manifest: ChunkManifest,
+        cached: Arc<CachedChunkSource>,
+        policy: UffdFallbackPolicy,
+        spawn_background_prefetch: bool,
+        capability: UffdCapability,
+        on_fatal_fault: Option<FatalFaultCallback>,
+    ) -> Result<Self, WorkerError> {
         manifest.validate()?;
         let total_mem = usize::try_from(manifest.total_memory_bytes).map_err(|_| {
             WorkerError::Uffd("manifest total_memory_bytes exceeds host usize".into())
         })?;
-        let cached = Arc::new(CachedChunkSource::new(upstream, max_mem_cache_bytes));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let fatal_error = Arc::new(Mutex::new(None));
 
@@ -402,6 +474,65 @@ impl UffdBridge {
                 })
             }
         }
+    }
+
+    /// Attach a [`UffdBridge`] directly to an external Cloud Hypervisor VMM's
+    /// `userfaultfd` descriptor and guest-RAM regions received during
+    /// `PUT /api/v1/vm.restore` handover.
+    ///
+    /// Keeps all UFFD fault handling, AEAD decryption, SHA-256 verification,
+    /// and background prefetch inside `cw-metal-worker`, invoking
+    /// `on_fatal_fault` fail-closed on any unrecoverable error.
+    #[cfg(target_os = "linux")]
+    pub fn attach_external_uffd(
+        manifest: ChunkManifest,
+        cached: Arc<CachedChunkSource>,
+        uffd_fd: std::os::fd::OwnedFd,
+        regions: Vec<UffdRegionMapping>,
+        on_fatal_fault: Option<FatalFaultCallback>,
+        spawn_background_prefetch: bool,
+    ) -> Result<Self, WorkerError> {
+        manifest.validate()?;
+        let session = Arc::new(crate::uffd::linux_uffd::LinuxUffdSession::attach_external(
+            uffd_fd,
+            regions,
+            manifest.total_memory_bytes,
+        )?);
+        let pager = Arc::new(UffdPager::new(
+            manifest,
+            cached,
+            Arc::clone(&session) as Arc<dyn PageResolver>,
+        )?);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let fatal_error = Arc::new(Mutex::new(None));
+        let rt_handle = tokio::runtime::Handle::current();
+        let fault_thread = kernel_bridge::spawn_fault_loop(
+            Arc::clone(&session),
+            Arc::clone(&pager),
+            Arc::clone(&stop_flag),
+            Arc::clone(&fatal_error),
+            on_fatal_fault,
+            rt_handle,
+        )?;
+        let prefetch_task = if spawn_background_prefetch {
+            let bg = Arc::clone(&pager);
+            Some(tokio::spawn(
+                async move { bg.run_background_prefetch().await },
+            ))
+        } else {
+            None
+        };
+        Ok(Self {
+            mode: UffdBridgeMode::ExternalKernelUffd,
+            pager,
+            stop_flag,
+            fatal_error,
+            prefetch_task: Mutex::new(prefetch_task),
+            fault_thread: Some(fault_thread),
+            _kernel_session: Some(session),
+            _mapping: None,
+            in_memory_resolver: None,
+        })
     }
 
     pub fn mode(&self) -> UffdBridgeMode {
@@ -530,6 +661,316 @@ impl Drop for UffdBridge {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Per-VM Unix domain socket listener performing the external UFFD `SCM_RIGHTS`
+/// handover with a confined Cloud Hypervisor process during `PUT /api/v1/vm.restore`.
+///
+/// Protocol:
+/// 1. `cw-metal-worker` binds `<vm_state_dir>/uffd.sock` (`0o600`, owned by the
+///    VM's `uid_slot`) and verifies `SO_PEERCRED` UID when running as root.
+/// 2. `cw-metal-worker` sends [`UffdHandoverRequest::create_uffd`] alongside an
+///    optional `/dev/userfaultfd` fd (`SCM_RIGHTS`) so the VMM can call
+///    `USERFAULTFD_IOC_NEW` while `SYS_userfaultfd` stays denied in seccomp.
+/// 3. The VMM sends back its `userfaultfd` fd (`SCM_RIGHTS`) and
+///    [`UffdHandoverMessage`] listing every guest-RAM virtual region.
+/// 4. `cw-metal-worker` runs `UFFDIO_API` + `UFFDIO_REGISTER`, starts the
+///    `UffdBridge` fault loop and background prefetch, and replies with
+///    [`UffdHandoverAck::ready`] so the VMM can resume guest vCPUs.
+#[cfg(target_os = "linux")]
+pub struct UffdHandoverListener {
+    listener: tokio::net::UnixListener,
+    socket_path: std::path::PathBuf,
+    expected_peer_uid: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl UffdHandoverListener {
+    /// Maximum JSON payload accepted during UFFD handover (64 KiB).
+    const MAX_HANDOVER_PAYLOAD_BYTES: usize = 64 * 1024;
+
+    /// Bind a per-VM handover socket at `socket_path` (`0o600`, owned by
+    /// `(uid, gid)` when running as root).
+    ///
+    /// When `expected_peer_uid` is `Some(uid)` and the worker runs as root,
+    /// `accept_and_attach` strictly verifies `SO_PEERCRED` UID equality before
+    /// sending `/dev/userfaultfd` or accepting guest RAM mappings.
+    pub fn bind(
+        socket_path: &std::path::Path,
+        uid: u32,
+        gid: u32,
+        expected_peer_uid: Option<u32>,
+    ) -> Result<Self, WorkerError> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if let Some(parent) = socket_path.parent() {
+            std::fs::create_dir_all(parent).map_err(WorkerError::Io)?;
+        }
+        // Remove any stale socket left by an earlier crashed attempt.
+        if socket_path.exists() {
+            let _ = std::fs::remove_file(socket_path);
+        }
+        let listener = tokio::net::UnixListener::bind(socket_path).map_err(|err| {
+            WorkerError::Uffd(format!(
+                "bind UFFD handover socket {}: {err}",
+                socket_path.display()
+            ))
+        })?;
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(WorkerError::Io)?;
+        crate::credentials::chown_if_root(socket_path, uid, gid)?;
+        Ok(Self {
+            listener,
+            socket_path: socket_path.to_path_buf(),
+            expected_peer_uid,
+        })
+    }
+
+    pub fn socket_path(&self) -> &std::path::Path {
+        &self.socket_path
+    }
+
+    /// Accept one confined VMM connection, complete the `SCM_RIGHTS` UFFD
+    /// handover, and return an active [`UffdBridge`] in
+    /// [`UffdBridgeMode::ExternalKernelUffd`] mode.
+    pub async fn accept_and_attach(
+        self,
+        manifest: ChunkManifest,
+        cached: Arc<CachedChunkSource>,
+        on_fatal_fault: Option<FatalFaultCallback>,
+        spawn_background_prefetch: bool,
+        timeout: Duration,
+    ) -> Result<UffdBridge, WorkerError> {
+        let (stream, _) = tokio::time::timeout(timeout, self.listener.accept())
+            .await
+            .map_err(|_| {
+                WorkerError::Uffd(format!(
+                    "timed out after {}s waiting for VMM UFFD handover on {}",
+                    timeout.as_secs(),
+                    self.socket_path.display()
+                ))
+            })?
+            .map_err(|err| WorkerError::Uffd(format!("accept UFFD handover: {err}")))?;
+
+        if crate::fs_guard::is_effective_root()
+            && let Some(expected_uid) = self.expected_peer_uid
+        {
+            let cred = stream
+                .peer_cred()
+                .map_err(|err| WorkerError::Uffd(format!("read UFFD peer_cred: {err}")))?;
+            if cred.uid() != expected_uid {
+                return Err(WorkerError::EpochFencingViolation(format!(
+                    "UFFD handover peer uid {} does not match expected VM uid {expected_uid}",
+                    cred.uid()
+                )));
+            }
+        }
+
+        let std_stream = stream
+            .into_std()
+            .map_err(|err| WorkerError::Uffd(format!("convert UFFD handover stream: {err}")))?;
+        std_stream
+            .set_nonblocking(false)
+            .map_err(|err| WorkerError::Uffd(format!("set UFFD handover blocking: {err}")))?;
+        std_stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|err| WorkerError::Uffd(format!("set UFFD read timeout: {err}")))?;
+        std_stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|err| WorkerError::Uffd(format!("set UFFD write timeout: {err}")))?;
+
+        let (uffd_fd, msg, std_stream) = tokio::task::spawn_blocking(move || {
+            use std::os::fd::AsRawFd as _;
+
+            let req_bytes = serde_json::to_vec(&UffdHandoverRequest::create_uffd())
+                .map_err(|err| WorkerError::Uffd(format!("encode UFFD handover request: {err}")))?;
+            let dev_uffd = crate::uffd::linux_uffd::open_dev_userfaultfd().ok();
+            send_msg_with_optional_fd(
+                std_stream.as_raw_fd(),
+                &req_bytes,
+                dev_uffd.as_ref().map(|fd| fd.as_raw_fd()),
+            )?;
+            drop(dev_uffd);
+
+            let (payload, maybe_fd) = recv_msg_with_optional_fd(
+                std_stream.as_raw_fd(),
+                Self::MAX_HANDOVER_PAYLOAD_BYTES,
+            )?;
+            let uffd_fd = maybe_fd.ok_or_else(|| {
+                WorkerError::Uffd(
+                    "VMM UFFD handover message did not attach a userfaultfd descriptor".into(),
+                )
+            })?;
+            let msg: UffdHandoverMessage = serde_json::from_slice(&payload).map_err(|err| {
+                WorkerError::Uffd(format!("decode VMM UFFD handover regions: {err}"))
+            })?;
+            Ok::<_, WorkerError>((uffd_fd, msg, std_stream))
+        })
+        .await
+        .map_err(|err| WorkerError::Uffd(format!("UFFD handover task join failed: {err}")))??;
+
+        let bridge = UffdBridge::attach_external_uffd(
+            manifest,
+            cached,
+            uffd_fd,
+            msg.regions,
+            on_fatal_fault,
+            spawn_background_prefetch,
+        )?;
+
+        let ack_bytes = serde_json::to_vec(&UffdHandoverAck::ready())
+            .map_err(|err| WorkerError::Uffd(format!("encode UFFD handover ack: {err}")))?;
+        tokio::task::spawn_blocking(move || {
+            use std::os::fd::AsRawFd as _;
+            send_msg_with_optional_fd(std_stream.as_raw_fd(), &ack_bytes, None)
+        })
+        .await
+        .map_err(|err| WorkerError::Uffd(format!("UFFD handover ack join failed: {err}")))??;
+
+        Ok(bridge)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for UffdHandoverListener {
+    fn drop(&mut self) {
+        // Best-effort removal of the per-VM handover socket once complete or aborted.
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+/// Send a single datagram-like frame over a connected Unix stream socket with
+/// an optional file descriptor attached via `SCM_RIGHTS`.
+#[cfg(target_os = "linux")]
+pub fn send_msg_with_optional_fd(
+    sock_fd: libc::c_int,
+    payload: &[u8],
+    fd: Option<libc::c_int>,
+) -> Result<(), WorkerError> {
+    if payload.is_empty() {
+        return Err(WorkerError::Uffd(
+            "SCM_RIGHTS handover payload must be non-empty".into(),
+        ));
+    }
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
+        iov_len: payload.len(),
+    };
+    // Aligned control buffer sized for one `c_int` file descriptor.
+    let mut cmsg_storage = [0usize; 8];
+    let mut msg: libc::msghdr = {
+        // SAFETY: Zero-initialized `msghdr` has all optional pointers null.
+        unsafe { std::mem::zeroed() }
+    };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+
+    if let Some(raw_fd) = fd {
+        // SAFETY: `CMSG_SPACE` is a pure size calculation on `sizeof(c_int)`.
+        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+        if space > std::mem::size_of_val(&cmsg_storage) {
+            return Err(WorkerError::Uffd(
+                "SCM_RIGHTS control buffer too small".into(),
+            ));
+        }
+        msg.msg_control = cmsg_storage.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = space;
+        // SAFETY: `msg_control` is properly aligned and sized for one `cmsghdr` + `c_int`.
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as usize;
+            std::ptr::copy_nonoverlapping(
+                (&raw const raw_fd).cast::<u8>(),
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<libc::c_int>(),
+            );
+        }
+    }
+
+    // SAFETY: `sock_fd` is a valid connected Unix socket and `msg` points to
+    // live stack buffers for the duration of `sendmsg`.
+    let n = unsafe { libc::sendmsg(sock_fd, &raw const msg, libc::MSG_NOSIGNAL) };
+    if n < 0 {
+        return Err(WorkerError::Uffd(format!(
+            "UFFD handover sendmsg failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if n as usize != payload.len() {
+        return Err(WorkerError::Uffd(format!(
+            "short UFFD handover sendmsg: wrote {n} of {} bytes",
+            payload.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Receive a single frame and optional `SCM_RIGHTS` file descriptor from a
+/// connected Unix socket (`MSG_CMSG_CLOEXEC`).
+#[cfg(target_os = "linux")]
+pub fn recv_msg_with_optional_fd(
+    sock_fd: libc::c_int,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Option<std::os::fd::OwnedFd>), WorkerError> {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    let mut buf = vec![0u8; max_bytes];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: buf.len(),
+    };
+    let mut cmsg_storage = [0usize; 8];
+    let mut msg: libc::msghdr = {
+        // SAFETY: Zero-initialized `msghdr` has all optional pointers null.
+        unsafe { std::mem::zeroed() }
+    };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_storage.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = std::mem::size_of_val(&cmsg_storage);
+
+    // SAFETY: `sock_fd` is a valid connected Unix socket and `buf`/`cmsg_storage`
+    // are live writable buffers for the duration of `recvmsg`.
+    let n = unsafe { libc::recvmsg(sock_fd, &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if n < 0 {
+        return Err(WorkerError::Uffd(format!(
+            "UFFD handover recvmsg failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if n == 0 {
+        return Err(WorkerError::Uffd(
+            "UFFD handover socket closed before message arrived".into(),
+        ));
+    }
+    buf.truncate(n as usize);
+
+    let mut received_fd: Option<OwnedFd> = None;
+    // SAFETY: Iterating kernel-populated control messages within `msg_control`.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let mut raw_fd: libc::c_int = -1;
+                std::ptr::copy_nonoverlapping(
+                    libc::CMSG_DATA(cmsg),
+                    (&raw mut raw_fd).cast::<u8>(),
+                    std::mem::size_of::<libc::c_int>(),
+                );
+                if raw_fd >= 0 && received_fd.is_none() {
+                    received_fd = Some(OwnedFd::from_raw_fd(raw_fd));
+                } else if raw_fd >= 0 {
+                    // Close any unexpected extra descriptors to prevent leaks.
+                    let _ = libc::close(raw_fd);
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+        }
+    }
+
+    Ok((buf, received_fd))
 }
 
 #[cfg(test)]

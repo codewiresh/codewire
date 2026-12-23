@@ -836,11 +836,6 @@ impl MetalVmManager {
             }
         };
 
-        let uffd_session = self
-            .prepare_uffd_session(&req.organization_id, &req.launch_mode)
-            .await?;
-        guard.uffd_session = uffd_session.clone();
-
         if matches!(req.launch_mode, LaunchMode::ColdBoot) && !disk_path.exists() {
             const DEFAULT_SPARSE_DISK_BYTES: u64 = 64 * 1024 * 1024;
             fs::OpenOptions::new()
@@ -1033,14 +1028,21 @@ impl MetalVmManager {
                     vm.record.claim_uid = selected_uid.to_owned();
                 }
             });
-        let crate::vmm::VmmLaunchOutcome {
-            handle: vmm_handle,
-            claim_uid_override,
-            tokens_ack,
-        } = self
-            .vmm
-            .launch_with_claim_uid(&launch_spec, Some(on_claim_uid_selected))
+        let (
+            crate::vmm::VmmLaunchOutcome {
+                handle: vmm_handle,
+                claim_uid_override,
+                tokens_ack,
+            },
+            uffd_session,
+        ) = self
+            .launch_vm_with_uffd_overlap(
+                &record.organization_id,
+                &launch_spec,
+                Some(on_claim_uid_selected),
+            )
             .await?;
+        guard.uffd_session = uffd_session.clone();
         if let Some(selected_uid) = claim_uid_override {
             record.claim_uid = selected_uid;
             let _ = fs::write(vm_state_dir.join("claim.uid"), record.claim_uid.as_bytes());
@@ -1367,11 +1369,11 @@ impl MetalVmManager {
 
     async fn finish_start_vm(&self, job: StartVmJob) -> Result<VmRecord, WorkerError> {
         let vm_id = job.launch_spec.vm_id.as_str();
-        let uffd_session = match self
-            .prepare_uffd_session(&job.organization_id, &job.launch_spec.launch_mode)
+        let (outcome, mut uffd_session) = match self
+            .launch_vm_with_uffd_overlap(&job.organization_id, &job.launch_spec, None)
             .await
         {
-            Ok(session) => session,
+            Ok(pair) => pair,
             Err(err) => {
                 self.rollback_start_vm(
                     vm_id,
@@ -1383,23 +1385,7 @@ impl MetalVmManager {
                 return Err(err);
             }
         };
-        let handle = match self.vmm.launch(&job.launch_spec).await {
-            Ok(handle) => handle,
-            Err(err) => {
-                if let Some(session) = &uffd_session {
-                    session.cancel_and_abort();
-                }
-                self.rollback_start_vm(
-                    vm_id,
-                    &job.launch_spec.vm_state_dir,
-                    job.reserved_resources,
-                    job.previous_incarnation_uid,
-                    &job.previous_pod_uid,
-                );
-                return Err(err);
-            }
-        };
-        let mut uffd_session = uffd_session;
+        let handle = outcome.handle;
         let commit_result: Result<VmRecord, (WorkerError, bool)> = {
             let mut shard = self
                 .shard_for(vm_id)

@@ -216,6 +216,83 @@ fn is_valid_sha256_hex(hex: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// One contiguous guest-RAM virtual memory region in a VMM process, mapped to
+/// a byte range in the snapshot's `memory-ranges` / [`ChunkManifest`] stream.
+///
+/// Guests with >3 GiB RAM have multiple regions (split around the 32-bit PCI
+/// hole) that map contiguously into the snapshot stream via `snapshot_offset`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UffdRegionMapping {
+    /// Page-aligned host virtual address in the VMM's address space.
+    pub host_addr: u64,
+    /// Page-aligned non-zero region length in bytes.
+    pub len: u64,
+    /// Page-aligned byte offset in the snapshot's guest-RAM stream.
+    pub snapshot_offset: u64,
+}
+
+/// Validate a set of external VMM [`UffdRegionMapping`]s against
+/// `total_memory_bytes`: non-empty, page-aligned, non-zero lengths, no
+/// arithmetic overflow, no overlapping host or snapshot ranges, and all
+/// snapshot ranges bounded within `total_memory_bytes`.
+pub fn validate_uffd_regions(
+    regions: &[UffdRegionMapping],
+    total_memory_bytes: u64,
+) -> Result<(), WorkerError> {
+    if regions.is_empty() {
+        return Err(WorkerError::Uffd(
+            "UFFD handover reported zero guest memory regions".into(),
+        ));
+    }
+    let page = u64::try_from(HOST_PAGE_SIZE).unwrap_or(4096);
+    let mut host_ranges: Vec<(u64, u64)> = Vec::with_capacity(regions.len());
+    let mut snap_ranges: Vec<(u64, u64)> = Vec::with_capacity(regions.len());
+    for (idx, r) in regions.iter().enumerate() {
+        if r.host_addr == 0
+            || !r.host_addr.is_multiple_of(page)
+            || r.len == 0
+            || !r.len.is_multiple_of(page)
+            || !r.snapshot_offset.is_multiple_of(page)
+        {
+            return Err(WorkerError::Uffd(format!(
+                "UFFD region[{idx}] must have non-zero page-aligned host_addr/len/snapshot_offset"
+            )));
+        }
+        let host_end = r
+            .host_addr
+            .checked_add(r.len)
+            .ok_or_else(|| WorkerError::Uffd(format!("UFFD region[{idx}] host_addr overflow")))?;
+        let snap_end = r.snapshot_offset.checked_add(r.len).ok_or_else(|| {
+            WorkerError::Uffd(format!("UFFD region[{idx}] snapshot_offset overflow"))
+        })?;
+        if snap_end > total_memory_bytes {
+            return Err(WorkerError::Uffd(format!(
+                "UFFD region[{idx}] snapshot range {}..{snap_end} exceeds total_memory_bytes {total_memory_bytes}",
+                r.snapshot_offset
+            )));
+        }
+        host_ranges.push((r.host_addr, host_end));
+        snap_ranges.push((r.snapshot_offset, snap_end));
+    }
+    host_ranges.sort_unstable_by_key(|(start, _)| *start);
+    for pair in host_ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(WorkerError::Uffd(
+                "UFFD handover reported overlapping host virtual address ranges".into(),
+            ));
+        }
+    }
+    snap_ranges.sort_unstable_by_key(|(start, _)| *start);
+    for pair in snap_ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(WorkerError::Uffd(
+                "UFFD handover reported overlapping snapshot offset ranges".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Host kernel `userfaultfd` capability probe result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UffdCapability {
@@ -340,7 +417,7 @@ pub mod linux_uffd {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{HOST_PAGE_SIZE, PageResolver};
+    use super::{HOST_PAGE_SIZE, PageResolver, UffdRegionMapping, validate_uffd_regions};
     use crate::error::WorkerError;
 
     const UFFD_API: u64 = 0xAA;
@@ -428,7 +505,13 @@ pub mod linux_uffd {
         Syscall,
     }
 
-    fn open_via_dev_userfaultfd() -> io::Result<OwnedFd> {
+    /// Open `/dev/userfaultfd` (`O_RDWR | O_CLOEXEC`) on Linux 6.1+ hosts.
+    ///
+    /// Used by `cw-metal-worker` both for local probing and for passing a
+    /// `/dev/userfaultfd` descriptor to a confined VMM during external UFFD
+    /// handover so the VMM can call `USERFAULTFD_IOC_NEW` while `SYS_userfaultfd`
+    /// stays denied in seccomp.
+    pub fn open_dev_userfaultfd() -> io::Result<OwnedFd> {
         let path = c"/dev/userfaultfd";
         // SAFETY: `path` is a valid NUL-terminated C string; `O_RDWR | O_CLOEXEC`
         // opens the Linux 6.1+ `/dev/userfaultfd` device node when permitted.
@@ -437,7 +520,11 @@ pub mod linux_uffd {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `dev_raw` is a freshly opened valid file descriptor.
-        let dev_fd = unsafe { OwnedFd::from_raw_fd(dev_raw) };
+        Ok(unsafe { OwnedFd::from_raw_fd(dev_raw) })
+    }
+
+    fn open_via_dev_userfaultfd() -> io::Result<OwnedFd> {
+        let dev_fd = open_dev_userfaultfd()?;
         let flags = (libc::O_CLOEXEC | libc::O_NONBLOCK) as libc::c_ulong;
         // SAFETY: `USERFAULTFD_IOC_NEW` takes the uffd flags integer and returns
         // a new userfaultfd descriptor or `-1` with `errno` set.
@@ -501,13 +588,13 @@ pub mod linux_uffd {
             .map_err(|err| err.to_string())
     }
 
-    /// Active Linux `userfaultfd` session registered over a page-aligned
-    /// anonymous `mmap` guest-memory region.
+    /// Active Linux `userfaultfd` session registered over one or more
+    /// page-aligned anonymous `mmap` guest-memory regions (either local to this
+    /// process or owned by an external Cloud Hypervisor VMM via `SCM_RIGHTS`).
     #[derive(Debug)]
     pub struct LinuxUffdSession {
         fd: OwnedFd,
-        base_addr: usize,
-        region_len: usize,
+        regions: Vec<UffdRegionMapping>,
         unregistered: AtomicBool,
     }
 
@@ -522,55 +609,102 @@ pub mod linux_uffd {
             base_addr: usize,
             region_len: usize,
         ) -> Result<Self, WorkerError> {
-            if base_addr == 0
-                || !base_addr.is_multiple_of(HOST_PAGE_SIZE)
-                || region_len == 0
-                || !region_len.is_multiple_of(HOST_PAGE_SIZE)
-            {
-                return Err(WorkerError::Uffd(
-                    "UFFD region base and length must be non-zero and page-aligned".into(),
-                ));
-            }
+            let region = UffdRegionMapping {
+                host_addr: base_addr as u64,
+                len: region_len as u64,
+                snapshot_offset: 0,
+            };
+            validate_uffd_regions(&[region], region.len)?;
             let (fd, _backend) =
                 open_uffd().map_err(|err| WorkerError::Uffd(format!("open uffd: {err}")))?;
-            let mut reg = UffdioRegister {
-                range: UffdioRange {
-                    start: base_addr as u64,
-                    len: region_len as u64,
-                },
-                mode: UFFDIO_REGISTER_MODE_MISSING,
+            Self::register_regions_on_fd(fd, vec![region])
+        }
+
+        /// Attach to an externally created `userfaultfd` descriptor (received
+        /// from a confined Cloud Hypervisor VMM over `SCM_RIGHTS`), negotiate
+        /// `UFFDIO_API`, and register every guest RAM region in
+        /// `UFFDIO_REGISTER_MODE_MISSING` mode.
+        pub fn attach_external(
+            fd: OwnedFd,
+            regions: Vec<UffdRegionMapping>,
+            total_memory_bytes: u64,
+        ) -> Result<Self, WorkerError> {
+            validate_uffd_regions(&regions, total_memory_bytes)?;
+            let mut api = UffdioApi {
+                api: UFFD_API,
+                features: 0,
                 ioctls: 0,
             };
-            // SAFETY: Caller guarantees `[base_addr, base_addr + region_len)` is
-            // a valid page-aligned mapping; `fd` is a valid initialized uffd.
-            let rc = unsafe { libc::ioctl(fd.as_raw_fd(), UFFDIO_REGISTER, &mut reg) };
+            // SAFETY: `fd` is an owned userfaultfd descriptor and `api` matches
+            // the kernel `struct uffdio_api` ABI.
+            let rc = unsafe { libc::ioctl(fd.as_raw_fd(), UFFDIO_API, &mut api) };
             if rc < 0 {
-                return Err(WorkerError::Uffd(format!(
-                    "UFFDIO_REGISTER failed: {}",
-                    io::Error::last_os_error()
-                )));
+                let err = io::Error::last_os_error();
+                // EINVAL can indicate UFFDIO_API was already negotiated by the
+                // sender before handover; fail closed on all other errors.
+                if err.raw_os_error() != Some(libc::EINVAL) {
+                    return Err(WorkerError::Uffd(format!(
+                        "external UFFDIO_API failed: {err}"
+                    )));
+                }
+            }
+            Self::register_regions_on_fd(fd, regions)
+        }
+
+        fn register_regions_on_fd(
+            fd: OwnedFd,
+            regions: Vec<UffdRegionMapping>,
+        ) -> Result<Self, WorkerError> {
+            let mut registered: Vec<UffdRegionMapping> = Vec::with_capacity(regions.len());
+            for region in &regions {
+                let mut reg = UffdioRegister {
+                    range: UffdioRange {
+                        start: region.host_addr,
+                        len: region.len,
+                    },
+                    mode: UFFDIO_REGISTER_MODE_MISSING,
+                    ioctls: 0,
+                };
+                // SAFETY: `fd` is a valid initialized uffd and `region` was
+                // validated as non-zero, page-aligned, and non-overlapping.
+                let rc = unsafe { libc::ioctl(fd.as_raw_fd(), UFFDIO_REGISTER, &mut reg) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    for prev in &registered {
+                        let mut range = UffdioRange {
+                            start: prev.host_addr,
+                            len: prev.len,
+                        };
+                        // SAFETY: Roll back previously registered ranges on failure.
+                        let _ =
+                            unsafe { libc::ioctl(fd.as_raw_fd(), UFFDIO_UNREGISTER, &mut range) };
+                    }
+                    return Err(WorkerError::Uffd(format!("UFFDIO_REGISTER failed: {err}")));
+                }
+                registered.push(*region);
             }
             Ok(Self {
                 fd,
-                base_addr,
-                region_len,
+                regions,
                 unregistered: AtomicBool::new(false),
             })
         }
 
-        /// Idempotently unregister the UFFD region so any vCPU/thread blocked
+        /// Idempotently unregister all UFFD regions so any vCPU/thread blocked
         /// in kernel `handle_userfault()` is woken immediately instead of
         /// hanging forever after an unrecoverable fault-loop error.
         pub fn unregister(&self) {
             if self.unregistered.swap(true, Ordering::AcqRel) {
                 return;
             }
-            let mut range = UffdioRange {
-                start: self.base_addr as u64,
-                len: self.region_len as u64,
-            };
-            // SAFETY: Best-effort unregister of the region registered by `register_region`.
-            let _ = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_UNREGISTER, &mut range) };
+            for region in &self.regions {
+                let mut range = UffdioRange {
+                    start: region.host_addr,
+                    len: region.len,
+                };
+                // SAFETY: Best-effort unregister of a region registered on `self.fd`.
+                let _ = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_UNREGISTER, &mut range) };
+            }
         }
 
         pub fn is_unregistered(&self) -> bool {
@@ -581,17 +715,25 @@ pub mod linux_uffd {
             self.fd.as_raw_fd()
         }
 
+        pub fn regions(&self) -> &[UffdRegionMapping] {
+            &self.regions
+        }
+
         pub fn base_addr(&self) -> usize {
-            self.base_addr
+            self.regions
+                .first()
+                .and_then(|r| usize::try_from(r.host_addr).ok())
+                .unwrap_or(0)
         }
 
         pub fn region_len(&self) -> usize {
-            self.region_len
+            let total: u64 = self.regions.iter().map(|r| r.len).sum();
+            usize::try_from(total).unwrap_or(usize::MAX)
         }
 
         /// Non-blocking read of one pending `UFFD_EVENT_PAGEFAULT` from the
-        /// kernel, returning the fault's guest-RAM offset (`Ok(None)` on
-        /// `EAGAIN`/`EWOULDBLOCK`).
+        /// kernel, returning the fault's snapshot guest-RAM offset (`Ok(None)`
+        /// on `EAGAIN`/`EWOULDBLOCK`).
         pub fn try_read_pagefault_offset(&self) -> Result<Option<u64>, WorkerError> {
             let mut msg = std::mem::MaybeUninit::<UffdMsg>::zeroed();
             // SAFETY: `self.fd` is a valid non-blocking userfaultfd descriptor
@@ -624,19 +766,16 @@ pub mod linux_uffd {
                     msg.event
                 )));
             }
-            let addr = usize::try_from(msg.arg.address)
-                .map_err(|_| WorkerError::Uffd("UFFD fault address exceeds usize".into()))?;
-            let end = self
-                .base_addr
-                .checked_add(self.region_len)
-                .ok_or_else(|| WorkerError::Uffd("UFFD region end overflow".into()))?;
-            if addr < self.base_addr || addr >= end {
-                return Err(WorkerError::Uffd(format!(
-                    "UFFD fault address 0x{addr:x} outside registered region 0x{:x}..0x{end:x}",
-                    self.base_addr
-                )));
+            let addr = msg.arg.address;
+            for region in &self.regions {
+                let end = region.host_addr.saturating_add(region.len);
+                if addr >= region.host_addr && addr < end {
+                    return Ok(Some(region.snapshot_offset + (addr - region.host_addr)));
+                }
             }
-            Ok(Some((addr - self.base_addr) as u64))
+            Err(WorkerError::Uffd(format!(
+                "UFFD fault address 0x{addr:x} outside registered regions"
+            )))
         }
 
         /// Poll the `userfaultfd` descriptor for readability up to `timeout_ms`.
@@ -658,31 +797,56 @@ pub mod linux_uffd {
             Ok(rc > 0 && (pfd.revents & libc::POLLIN) != 0)
         }
 
-        fn checked_target_addr(&self, guest_offset: u64, len: usize) -> Result<u64, WorkerError> {
-            let off = usize::try_from(guest_offset)
-                .map_err(|_| WorkerError::Uffd("guest_offset exceeds usize".into()))?;
-            if !off.is_multiple_of(HOST_PAGE_SIZE)
-                || len == 0
-                || !len.is_multiple_of(HOST_PAGE_SIZE)
+        /// Map `[guest_offset, guest_offset + len)` into one or more
+        /// `(host_dst, slice_offset, seg_len)` segments across registered regions.
+        fn map_snapshot_range(
+            &self,
+            guest_offset: u64,
+            len: usize,
+        ) -> Result<Vec<(u64, usize, usize)>, WorkerError> {
+            let page = u64::try_from(HOST_PAGE_SIZE).unwrap_or(4096);
+            if !guest_offset.is_multiple_of(page) || len == 0 || !len.is_multiple_of(HOST_PAGE_SIZE)
             {
                 return Err(WorkerError::Uffd(
                     "UFFD target offset and length must be page-aligned".into(),
                 ));
             }
-            let end = off
-                .checked_add(len)
+            let len_u64 = u64::try_from(len)
+                .map_err(|_| WorkerError::Uffd("UFFD target length exceeds u64".into()))?;
+            let end = guest_offset
+                .checked_add(len_u64)
                 .ok_or_else(|| WorkerError::Uffd("UFFD target range overflow".into()))?;
-            if end > self.region_len {
-                return Err(WorkerError::Uffd(format!(
-                    "UFFD target {off}..{end} exceeds registered region {}",
-                    self.region_len
-                )));
+
+            let mut cursor = guest_offset;
+            let mut slice_off: usize = 0;
+            let mut segments = Vec::with_capacity(2);
+            while cursor < end {
+                let region = self
+                    .regions
+                    .iter()
+                    .find(|r| {
+                        cursor >= r.snapshot_offset
+                            && cursor < r.snapshot_offset.saturating_add(r.len)
+                    })
+                    .ok_or_else(|| {
+                        WorkerError::Uffd(format!(
+                            "UFFD snapshot offset {cursor} is not covered by any registered region"
+                        ))
+                    })?;
+                let in_region = cursor - region.snapshot_offset;
+                let avail = region.len - in_region;
+                let seg_u64 = (end - cursor).min(avail);
+                let seg_len = usize::try_from(seg_u64)
+                    .map_err(|_| WorkerError::Uffd("UFFD segment length exceeds usize".into()))?;
+                let dst = region
+                    .host_addr
+                    .checked_add(in_region)
+                    .ok_or_else(|| WorkerError::Uffd("UFFD host_addr + offset overflow".into()))?;
+                segments.push((dst, slice_off, seg_len));
+                cursor += seg_u64;
+                slice_off += seg_len;
             }
-            let addr = self
-                .base_addr
-                .checked_add(off)
-                .ok_or_else(|| WorkerError::Uffd("UFFD base_addr + offset overflow".into()))?;
-            Ok(addr as u64)
+            Ok(segments)
         }
     }
 
@@ -694,46 +858,49 @@ pub mod linux_uffd {
 
     impl PageResolver for LinuxUffdSession {
         fn copy_chunk(&self, guest_offset: u64, data: &[u8]) -> Result<(), WorkerError> {
-            let dst = self.checked_target_addr(guest_offset, data.len())?;
-            let mut copy = UffdioCopy {
-                dst,
-                src: data.as_ptr() as u64,
-                len: data.len() as u64,
-                mode: 0,
-                copy: 0,
-            };
-            // SAFETY: `dst..dst+len` is bounds- and page-alignment-checked within
-            // the registered region; `src..src+len` is the valid `data` slice.
-            let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_COPY, &mut copy) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EEXIST) {
-                    return Ok(());
+            for (dst, slice_off, seg_len) in self.map_snapshot_range(guest_offset, data.len())? {
+                let seg = &data[slice_off..slice_off + seg_len];
+                let mut copy = UffdioCopy {
+                    dst,
+                    src: seg.as_ptr() as u64,
+                    len: seg.len() as u64,
+                    mode: 0,
+                    copy: 0,
+                };
+                // SAFETY: `dst..dst+len` is bounds- and page-alignment-checked within
+                // a registered region; `src..src+len` is the valid `seg` slice.
+                let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_COPY, &mut copy) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EEXIST) {
+                        continue;
+                    }
+                    return Err(WorkerError::Uffd(format!("UFFDIO_COPY failed: {err}")));
                 }
-                return Err(WorkerError::Uffd(format!("UFFDIO_COPY failed: {err}")));
             }
             Ok(())
         }
 
         fn zero_chunk(&self, guest_offset: u64, len: usize) -> Result<(), WorkerError> {
-            let start = self.checked_target_addr(guest_offset, len)?;
-            let mut zp = UffdioZeropage {
-                range: UffdioRange {
-                    start,
-                    len: len as u64,
-                },
-                mode: 0,
-                zeropage: 0,
-            };
-            // SAFETY: `start..start+len` is bounds- and page-alignment-checked within
-            // the registered region.
-            let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_ZEROPAGE, &mut zp) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EEXIST) {
-                    return Ok(());
+            for (start, _slice_off, seg_len) in self.map_snapshot_range(guest_offset, len)? {
+                let mut zp = UffdioZeropage {
+                    range: UffdioRange {
+                        start,
+                        len: seg_len as u64,
+                    },
+                    mode: 0,
+                    zeropage: 0,
+                };
+                // SAFETY: `start..start+len` is bounds- and page-alignment-checked
+                // within a registered region.
+                let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_ZEROPAGE, &mut zp) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EEXIST) {
+                        continue;
+                    }
+                    return Err(WorkerError::Uffd(format!("UFFDIO_ZEROPAGE failed: {err}")));
                 }
-                return Err(WorkerError::Uffd(format!("UFFDIO_ZEROPAGE failed: {err}")));
             }
             Ok(())
         }

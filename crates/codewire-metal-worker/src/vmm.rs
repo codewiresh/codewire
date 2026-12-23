@@ -324,16 +324,17 @@ impl CloudHypervisorArgs {
                 // sparse `shared=off` migration stream.
             }
             (LaunchMode::UffdLazyWake { .. }, None) => {
-                let snapshot_dir = spec.snapshot_dir.as_ref().ok_or_else(|| {
-                    WorkerError::Vmm("UFFD lazy wake requires snapshot_dir".into())
-                })?;
-                // Confined restore with `prefault=off` backed by host-side
-                // `userfaultfd` lazy paging (fetching hot chunks on demand from
-                // peer worker or chunked R2 while streaming remaining chunks).
-                args.extend([
-                    "--restore".to_owned(),
-                    format!("source_url=file://{},prefault=off", snapshot_dir.display()),
-                ]);
+                if spec.snapshot_dir.is_none() {
+                    return Err(WorkerError::Vmm(
+                        "UFFD lazy wake requires snapshot_dir".into(),
+                    ));
+                }
+                // Bare confined VMM awaiting `PUT /api/v1/vm.restore` with
+                // `memory_restore_mode=ExternalUffd` and `uffd_socket` over
+                // `api_socket`. Spawning bare lets `cw-metal-worker` overlap
+                // Cloud Hypervisor process setup with manifest validation and
+                // initial hot-chunk fetch while keeping `SYS_userfaultfd`
+                // strictly denied inside the VMM.
             }
         }
 
@@ -585,6 +586,23 @@ pub trait VmmBackend: Send + Sync {
     fn uses_stream_transport(&self) -> bool {
         true
     }
+    /// Whether this backend expects an external `userfaultfd` `SCM_RIGHTS`
+    /// handover over `uffd_socket` during `PUT /api/v1/vm.restore` (real Cloud
+    /// Hypervisor VMMs) rather than an in-process UFFD bridge.
+    fn supports_external_uffd_restore(&self) -> bool {
+        false
+    }
+    /// Execute `PUT /api/v1/vm.restore` with external UFFD memory backing over
+    /// `uffd_socket` on an already-spawned bare confined VMM.
+    async fn restore_uffd(
+        &self,
+        _vm_id: &str,
+        _handle: &VmmHandle,
+        _source_dir: &Path,
+        _uffd_socket: &Path,
+    ) -> Result<(), WorkerError> {
+        Ok(())
+    }
     /// Optional confined `(root_dir, socket_path, owner_uid)` override for
     /// backends whose hybrid-vsock socket lives inside a backend-managed root
     /// rather than `<vm_state_dir>/vsock.sock`.
@@ -750,10 +768,22 @@ impl VmmBackend for CloudHypervisorBackend {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(spec.vm_id.clone(), child);
 
-            Ok(VmmHandle {
+            let handle = VmmHandle {
                 pid,
                 api_socket: cmd_spec.api_socket,
-            })
+            };
+            if matches!(spec.launch_mode, LaunchMode::UffdLazyWake { .. })
+                && let Err(err) = ch_api::wait_for_api_socket(
+                    &handle.api_socket,
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+            {
+                let _ = self.destroy(&spec.vm_id, &handle).await;
+                return Err(err);
+            }
+
+            Ok(handle)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -885,6 +915,27 @@ impl VmmBackend for CloudHypervisorBackend {
 
     fn verify_sev_snp(&self) -> bool {
         crate::confidential::probe_host_sev_snp()
+    }
+
+    fn supports_external_uffd_restore(&self) -> bool {
+        true
+    }
+
+    async fn restore_uffd(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+        source_dir: &Path,
+        uffd_socket: &Path,
+    ) -> Result<(), WorkerError> {
+        ch_api::vm_restore_with_uffd(
+            &handle.api_socket,
+            source_dir,
+            uffd_socket,
+            true,
+            DEFAULT_CH_MIGRATION_TIMEOUT,
+        )
+        .await
     }
 }
 
@@ -1273,6 +1324,34 @@ mod tests {
         assert!(built.args.iter().any(|a| a == "--landlock"));
         assert!(!built.args.iter().any(|a| a == "--kernel"));
         assert!(!built.args.iter().any(|a| a.contains("shared=on")));
+    }
+
+    #[test]
+    fn uffd_lazy_wake_builds_bare_confined_vmm_args_and_refuses_missing_snapshot() {
+        let mode = LaunchMode::UffdLazyWake {
+            snapshot_id: "std-v1".into(),
+            peer_worker_url: Some("http://10.0.0.2:9443".into()),
+            r2_source: None,
+        };
+        let built = CloudHypervisorArgs::build(
+            Path::new("/usr/bin/cloud-hypervisor"),
+            &sample_spec(mode.clone()),
+        )
+        .expect("build uffd lazy wake args");
+
+        assert!(built.args.iter().any(|a| a == "--api-socket"));
+        assert!(built.args.windows(2).any(|w| w == ["--seccomp", "true"]));
+        assert!(built.args.iter().any(|a| a == "--landlock"));
+        assert!(!built.args.iter().any(|a| a == "--restore"));
+        assert!(!built.args.iter().any(|a| a == "--kernel"));
+        assert!(!built.args.iter().any(|a| a.contains("shared=on")));
+
+        let mut missing_snap = sample_spec(mode);
+        missing_snap.snapshot_dir = None;
+        assert!(
+            CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), &missing_snap)
+                .is_err()
+        );
     }
 
     #[test]

@@ -486,7 +486,8 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
     assert!(built.args.iter().any(|a| a == "--seccomp"));
     assert!(built.args.iter().any(|a| a == "--landlock"));
     assert!(!built.args.iter().any(|a| a.contains("shared=on")));
-    assert!(built.args.iter().any(|a| a.contains("prefault=off")));
+    assert!(!built.args.iter().any(|a| a == "--restore"));
+    assert!(built.args.iter().any(|a| a == "--api-socket"));
 
     let (manifest, chunks) = build_sparse_fixture("org-alpha", "snap-lazy-1", &[0, 4]);
     manager
