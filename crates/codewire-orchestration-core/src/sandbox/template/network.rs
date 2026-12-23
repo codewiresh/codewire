@@ -420,10 +420,10 @@ pub fn render_direct_warm_pool_network_policy(opts: &TemplateOpts) -> Value {
 
 /// The static cluster-owned `cw-direct-warm-claimed` NetworkPolicy that selects
 /// claimed direct warm-pool Pods (`codewire.sh/direct-warm-pool` Exists AND
-/// `codewire.sh/environment-id` Exists), granting the exact identity-free
+/// `codewire.sh/claimed` In `["true"]`), granting the exact identity-free
 /// workspace daemon ingress (orchestration daemon, SSH, previews, plus world
 /// UDP 31000 when `tailnet_udp_listener_enabled`) and workspace egress rules
-/// (#7140). Unclaimed warm Pods do not carry `codewire.sh/environment-id`, so
+/// (#7140, #7838). Unclaimed warm Pods do not carry `codewire.sh/claimed`, so
 /// previews and world UDP 31000 remain closed until `PATCH Pod` commits the
 /// claim.
 pub fn render_direct_warm_claimed_network_policy(opts: &TemplateOpts) -> Value {
@@ -438,8 +438,9 @@ pub fn render_direct_warm_claimed_network_policy(opts: &TemplateOpts) -> Value {
                         "operator": "Exists",
                     },
                     {
-                        "key": crate::sandbox::LABEL_ENV_ID,
-                        "operator": "Exists",
+                        "key": crate::sandbox::LABEL_CLAIMED,
+                        "operator": "In",
+                        "values": ["true"],
                     },
                     {
                         "key": crate::sandbox::RUNTIME_PROFILE_LABEL,
@@ -456,7 +457,7 @@ pub fn render_direct_warm_claimed_network_policy(opts: &TemplateOpts) -> Value {
 }
 
 /// Static cluster-owned NetworkPolicy for Cloud Hypervisor live migration
-/// (#8023), matching `deployments/k8s/orchestration/live-migration-network-policy.yaml`.
+/// (#8023, #7838), matching `deployments/k8s/orchestration/live-migration-network-policy.yaml`.
 /// Allows Pod-to-Pod TCP strictly on `POD_RUNTIME_MIGRATION_PORT` (7786)
 /// between admitted claimed `standard` direct warm-pool Pods in the same
 /// sandbox namespace, with egress further gated to peers carrying
@@ -468,8 +469,9 @@ pub fn render_live_migration_network_policy() -> Value {
             "operator": "Exists",
         },
         {
-            "key": crate::sandbox::LABEL_ENV_ID,
-            "operator": "Exists",
+            "key": crate::sandbox::LABEL_CLAIMED,
+            "operator": "In",
+            "values": ["true"],
         },
         {
             "key": crate::sandbox::LABEL_TYPE,
@@ -492,8 +494,9 @@ pub fn render_live_migration_network_policy() -> Value {
             "operator": "Exists",
         },
         {
-            "key": crate::sandbox::LABEL_ENV_ID,
-            "operator": "Exists",
+            "key": crate::sandbox::LABEL_CLAIMED,
+            "operator": "In",
+            "values": ["true"],
         },
         {
             "key": crate::sandbox::LABEL_TYPE,

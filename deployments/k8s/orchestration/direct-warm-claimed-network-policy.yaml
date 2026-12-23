@@ -1,8 +1,9 @@
 # Static cluster-owned NetworkPolicy for claimed direct warm-pool Pods (#7140).
 # Selects Pods carrying both codewire.sh/direct-warm-pool and
-# codewire.sh/environment-id, matching render_direct_warm_claimed_network_policy
-# so direct warm creates skip per-environment cw-daemon-net-<env> creation.
-# Unclaimed warm Pods carry no codewire.sh/environment-id, keeping preview and
+# codewire.sh/claimed=true, matching render_direct_warm_claimed_network_policy
+# so direct warm creates skip per-environment cw-daemon-net-<env> creation
+# without depending on high-cardinality environment-id labels (#7838).
+# Unclaimed warm Pods carry no codewire.sh/claimed label, keeping preview and
 # tailnet UDP ingress closed until claim commit. Orchestration cannot edit or
 # delete this policy (codewire-orchestration-network-policy VAP).
 #
@@ -22,8 +23,10 @@ spec:
     matchExpressions:
       - key: codewire.sh/direct-warm-pool
         operator: Exists
-      - key: codewire.sh/environment-id
-        operator: Exists
+      - key: codewire.sh/claimed
+        operator: In
+        values:
+          - "true"
       - key: codewire.sh/runtime-profile
         operator: NotIn
         values:

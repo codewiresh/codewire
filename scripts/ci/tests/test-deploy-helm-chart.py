@@ -935,7 +935,7 @@ class ChartEquivalence(unittest.TestCase):
             np["spec"]["podSelector"]["matchExpressions"],
             [
                 {"key": "codewire.sh/direct-warm-pool", "operator": "Exists"},
-                {"key": "codewire.sh/environment-id", "operator": "Exists"},
+                {"key": "codewire.sh/claimed", "operator": "In", "values": ["true"]},
                 {"key": "codewire.sh/runtime-profile", "operator": "NotIn", "values": ["gvisor"]},
             ],
         )
@@ -1056,7 +1056,7 @@ class ChartEquivalence(unittest.TestCase):
             non_broker_np["spec"]["podSelector"]["matchExpressions"],
             [
                 {"key": "codewire.sh/direct-warm-pool", "operator": "Exists"},
-                {"key": "codewire.sh/environment-id", "operator": "Exists"},
+                {"key": "codewire.sh/claimed", "operator": "In", "values": ["true"]},
                 {"key": "codewire.sh/runtime-profile", "operator": "NotIn", "values": ["gvisor"]},
                 {"key": "codewire.sh/egress", "operator": "DoesNotExist"},
             ],

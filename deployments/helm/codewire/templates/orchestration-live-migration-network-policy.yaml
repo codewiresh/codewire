@@ -1,14 +1,14 @@
 {{- if .Values.orchestration.enabled }}
 {{- $sourcePeerExpressions := list
   (dict "key" "codewire.sh/direct-warm-pool" "operator" "Exists")
-  (dict "key" "codewire.sh/environment-id" "operator" "Exists")
+  (dict "key" "codewire.sh/claimed" "operator" "In" "values" (list "true"))
   (dict "key" "codewire.sh/type" "operator" "In" "values" (list "workspace"))
   (dict "key" "codewire.sh/runtime-profile" "operator" "NotIn" "values" (list "gvisor"))
   (dict "key" "codewire.sh/isolation-tier" "operator" "DoesNotExist")
 }}
 {{- $targetPeerExpressions := list
   (dict "key" "codewire.sh/direct-warm-pool" "operator" "Exists")
-  (dict "key" "codewire.sh/environment-id" "operator" "Exists")
+  (dict "key" "codewire.sh/claimed" "operator" "In" "values" (list "true"))
   (dict "key" "codewire.sh/type" "operator" "In" "values" (list "workspace"))
   (dict "key" "codewire.sh/migration-target" "operator" "In" "values" (list "true"))
   (dict "key" "codewire.sh/runtime-profile" "operator" "NotIn" "values" (list "gvisor"))

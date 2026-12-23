@@ -279,8 +279,9 @@ fn is_direct_claimed_policy(
 }
 
 /// Whether `policy` is the cluster-owned `cw-live-migration` NetworkPolicy
-/// with the exact rendered spec (#8023), or its low-cardinality claimed-label
-/// selector variant (`codewire.sh/claimed In ["true"]`, #7838). Never accepted
+/// with the exact rendered spec (`codewire.sh/claimed In ["true"]`, #8023,
+/// #7838), or its legacy `codewire.sh/environment-id: Exists` selector variant
+/// during the rolling transition before GitOps overlays switch. Never accepted
 /// by name alone.
 fn is_live_migration_policy(
     policy: &NamedNetworkPolicy,
@@ -291,9 +292,9 @@ fn is_live_migration_policy(
 }
 
 /// Whether a live `cw-live-migration` NetworkPolicy matches `expected` exactly
-/// or differs only by replacing all three `codewire.sh/environment-id: Exists`
-/// selector expressions (podSelector, ingress peer, egress peer) with
-/// `codewire.sh/claimed In ["true"]` (#7838).
+/// (`codewire.sh/claimed In ["true"]`) or differs only by using the legacy
+/// `codewire.sh/environment-id: Exists` selector across all three expressions
+/// (podSelector, ingress peer, egress peer) during a rolling upgrade (#7838).
 pub fn live_migration_facts_match(
     live: &NetworkPolicyFacts,
     expected: &NetworkPolicyFacts,
@@ -301,60 +302,65 @@ pub fn live_migration_facts_match(
     if live == expected {
         return true;
     }
-    claimed_label_live_migration_spec(&expected.spec).is_some_and(|variant| live.spec == variant)
+    legacy_env_id_live_migration_spec(&expected.spec).is_some_and(|variant| live.spec == variant)
 }
 
-/// Replace `codewire.sh/environment-id: Exists` with
-/// `codewire.sh/claimed In ["true"]` in a `podSelector.matchExpressions` array.
-fn swap_env_id_exists_to_claimed_in_expressions(expressions: &mut [serde_json::Value]) -> bool {
-    let claimed_expr = serde_json::json!({
-        "key": crate::sandbox::LABEL_CLAIMED,
-        "operator": "In",
-        "values": ["true"],
+/// Replace `codewire.sh/claimed In ["true"]` with the legacy
+/// `codewire.sh/environment-id: Exists` expression in a
+/// `podSelector.matchExpressions` array during the rolling transition (#7838).
+fn swap_claimed_to_legacy_env_id_in_expressions(expressions: &mut [serde_json::Value]) -> bool {
+    let legacy_expr = serde_json::json!({
+        "key": LABEL_ENV_ID,
+        "operator": "Exists",
     });
     let mut replaced = false;
     for req in expressions.iter_mut() {
-        if req.get("key").and_then(serde_json::Value::as_str) == Some(LABEL_ENV_ID)
-            && req.get("operator").and_then(serde_json::Value::as_str) == Some("Exists")
+        if req.get("key").and_then(serde_json::Value::as_str) == Some(crate::sandbox::LABEL_CLAIMED)
+            && req.get("operator").and_then(serde_json::Value::as_str) == Some("In")
+            && req
+                .get("values")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|vals| vals.len() == 1 && vals[0].as_str() == Some("true"))
         {
-            *req = claimed_expr.clone();
+            *req = legacy_expr.clone();
             replaced = true;
         }
     }
     replaced
 }
 
-fn claimed_label_direct_warm_spec(expected: &serde_json::Value) -> Option<serde_json::Value> {
+fn legacy_env_id_direct_warm_spec(expected: &serde_json::Value) -> Option<serde_json::Value> {
     let mut variant = expected.clone();
     let expressions = variant
         .pointer_mut("/podSelector/matchExpressions")
         .and_then(serde_json::Value::as_array_mut)?;
-    swap_env_id_exists_to_claimed_in_expressions(expressions).then_some(variant)
+    swap_claimed_to_legacy_env_id_in_expressions(expressions).then_some(variant)
 }
 
-fn claimed_label_live_migration_spec(expected: &serde_json::Value) -> Option<serde_json::Value> {
+fn legacy_env_id_live_migration_spec(expected: &serde_json::Value) -> Option<serde_json::Value> {
     let mut variant = expected.clone();
     let pod_swapped = variant
         .pointer_mut("/podSelector/matchExpressions")
         .and_then(serde_json::Value::as_array_mut)
-        .is_some_and(|exprs| swap_env_id_exists_to_claimed_in_expressions(exprs));
+        .is_some_and(|exprs| swap_claimed_to_legacy_env_id_in_expressions(exprs));
     let ingress_swapped = variant
         .pointer_mut("/ingress/0/from/0/podSelector/matchExpressions")
         .and_then(serde_json::Value::as_array_mut)
-        .is_some_and(|exprs| swap_env_id_exists_to_claimed_in_expressions(exprs));
+        .is_some_and(|exprs| swap_claimed_to_legacy_env_id_in_expressions(exprs));
     let egress_swapped = variant
         .pointer_mut("/egress/0/to/0/podSelector/matchExpressions")
         .and_then(serde_json::Value::as_array_mut)
-        .is_some_and(|exprs| swap_env_id_exists_to_claimed_in_expressions(exprs));
+        .is_some_and(|exprs| swap_claimed_to_legacy_env_id_in_expressions(exprs));
     (pod_swapped && ingress_swapped && egress_swapped).then_some(variant)
 }
 
 /// Whether a live `cw-direct-warm-claimed` NetworkPolicy matches `expected`.
 ///
-/// Accepts an exact match (or its pre-#3319 world-peers variant), its
-/// low-cardinality `codewire.sh/claimed In ["true"]` selector variant (#7838),
-/// or during the rolling transition to `gvisor` exclusion (#6935) an otherwise
-/// matching spec whose only difference is omitting the
+/// Accepts an exact match (`codewire.sh/claimed In ["true"]`, or its pre-#3319
+/// world-peers variant), its legacy `codewire.sh/environment-id: Exists`
+/// selector variant during the rolling transition before GitOps overlays switch
+/// (#7838), or during the rolling transition to `gvisor` exclusion (#6935) an
+/// otherwise matching spec whose only difference is omitting the
 /// `codewire.sh/runtime-profile NotIn ["gvisor"]` selector expression. Because
 /// `gvisor`'s `expected` spec never contains `standard`'s world UDP 31000
 /// ingress rule, a legacy `standard` policy still fails closed for `gvisor`
@@ -366,7 +372,7 @@ pub fn direct_warm_claimed_facts_match(
     if direct_warm_claimed_spec_matches_with_gvisor_fallback(live, expected) {
         return true;
     }
-    claimed_label_direct_warm_spec(&expected.spec).is_some_and(|variant| {
+    legacy_env_id_direct_warm_spec(&expected.spec).is_some_and(|variant| {
         direct_warm_claimed_spec_matches_with_gvisor_fallback(
             live,
             &NetworkPolicyFacts { spec: variant },

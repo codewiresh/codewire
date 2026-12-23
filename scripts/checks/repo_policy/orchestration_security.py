@@ -2339,7 +2339,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
             expected_claimed_selector = (
                 "podSelector: matchExpressions: "
                 "- key: codewire.sh/direct-warm-pool operator: Exists "
-                "- key: codewire.sh/environment-id operator: Exists "
+                "- key: codewire.sh/claimed operator: In values: - \"true\" "
                 "- key: codewire.sh/runtime-profile operator: NotIn values: - gvisor "
                 "- key: codewire.sh/egress operator: DoesNotExist"
             )
@@ -2369,7 +2369,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
             ):
                 output.append(
                     f"{label}: {DIRECT_WARM_CLAIMED_NETWORK_POLICY} must live in {target['role_namespace']}, "
-                    f"select codewire.sh/direct-warm-pool+codewire.sh/environment-id Exists without broker Pods, "
+                    f"select codewire.sh/direct-warm-pool+codewire.sh/claimed=true without broker Pods, "
                     f"isolate Ingress+Egress, and admit {target['subject_namespace']} orchestration on TCP 7777/2222/1-65535"
                 )
         if live_migration_netpol:
@@ -2378,21 +2378,21 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "egress: - ports: - port: 7786 protocol: TCP "
                 "to: - podSelector: matchExpressions: "
                 "- key: codewire.sh/direct-warm-pool operator: Exists "
-                "- key: codewire.sh/environment-id operator: Exists "
+                "- key: codewire.sh/claimed operator: In values: - \"true\" "
                 "- key: codewire.sh/type operator: In values: - workspace "
                 "- key: codewire.sh/migration-target operator: In values: - \"true\" "
                 "- key: codewire.sh/runtime-profile operator: NotIn values: - gvisor "
                 "- key: codewire.sh/isolation-tier operator: DoesNotExist "
                 "ingress: - from: - podSelector: matchExpressions: "
                 "- key: codewire.sh/direct-warm-pool operator: Exists "
-                "- key: codewire.sh/environment-id operator: Exists "
+                "- key: codewire.sh/claimed operator: In values: - \"true\" "
                 "- key: codewire.sh/type operator: In values: - workspace "
                 "- key: codewire.sh/runtime-profile operator: NotIn values: - gvisor "
                 "- key: codewire.sh/isolation-tier operator: DoesNotExist "
                 "ports: - port: 7786 protocol: TCP "
                 "podSelector: matchExpressions: "
                 "- key: codewire.sh/direct-warm-pool operator: Exists "
-                "- key: codewire.sh/environment-id operator: Exists "
+                "- key: codewire.sh/claimed operator: In values: - \"true\" "
                 "- key: codewire.sh/type operator: In values: - workspace "
                 "- key: codewire.sh/runtime-profile operator: NotIn values: - gvisor "
                 "- key: codewire.sh/isolation-tier operator: DoesNotExist "
@@ -2976,7 +2976,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
         image_cache_rejected(
             "direct warm claimed NetworkPolicy selects unclaimed warm Pods",
             "NetworkPolicy",
-            "    - key: codewire.sh/environment-id\n      operator: Exists\n",
+            "    - key: codewire.sh/claimed\n      operator: In\n      values:\n      - \"true\"\n",
             "",
             DIRECT_WARM_CLAIMED_NETWORK_POLICY,
         )

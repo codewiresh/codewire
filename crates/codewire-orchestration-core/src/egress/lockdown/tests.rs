@@ -686,7 +686,7 @@ fn direct_warm_claimed_policy_renders_and_isolates_unclaimed_pods() {
         1
     );
 
-    // Selector isolation: unclaimed direct warm Pod (no environment-id) is NOT selected.
+    // Selector isolation: unclaimed direct warm Pod (no codewire.sh/claimed=true) is NOT selected.
     let unclaimed_direct = guest(&[
         (LABEL_TYPE, "workspace"),
         (EGRESS_MODE_LABEL, EGRESS_MODE_BROKER),
@@ -709,6 +709,9 @@ fn direct_warm_claimed_policy_renders_and_isolates_unclaimed_pods() {
         crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
         "cw-pool-500m-1024mi-5gi-6b714524".into(),
     );
+    direct_guest
+        .labels
+        .insert(crate::sandbox::LABEL_CLAIMED.into(), "true".into());
     assert!(may_select(&claimed_facts, &direct_guest));
     assert!(selects_direct_claimed(&claimed_facts, &direct_guest));
 }
@@ -734,6 +737,9 @@ fn direct_warm_claimed_policy_satisfies_lockdown_only_for_exact_direct_pods() {
         crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
         "cw-pool-500m-1024mi-5gi-6b714524".into(),
     );
+    direct_guest
+        .labels
+        .insert(crate::sandbox::LABEL_CLAIMED.into(), "true".into());
 
     let pool_name = crate::sandbox::DIRECT_WARM_POOL_NETWORK_POLICY;
     let claimed_name = crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY;
@@ -903,6 +909,9 @@ fn gvisor_direct_pod_excluded_from_standard_claimed_policy_passes_lockdown() {
         crate::sandbox::DIRECT_WARM_POOL_LABEL.to_owned(),
         "cw-pool-2000m-8192mi-120gi-abcdef01".to_owned(),
     );
+    gvisor_guest
+        .labels
+        .insert(crate::sandbox::LABEL_CLAIMED.to_owned(), "true".to_owned());
     gvisor_guest.labels.insert(
         crate::sandbox::RUNTIME_PROFILE_LABEL.to_owned(),
         RUNTIME_PROFILE_GVISOR.to_owned(),
@@ -966,6 +975,9 @@ fn gvisor_direct_pod_excluded_from_standard_claimed_policy_passes_lockdown() {
         crate::sandbox::DIRECT_WARM_POOL_LABEL.to_owned(),
         "cw-pool-2000m-8192mi-120gi-abcdef01".to_owned(),
     );
+    standard_guest
+        .labels
+        .insert(crate::sandbox::LABEL_CLAIMED.to_owned(), "true".to_owned());
     let standard_own_facts = facts_of(render_workspace_daemon_network_policy(
         "dev-sandboxes",
         &standard_opts,
@@ -1042,6 +1054,9 @@ fn rolling_upgrade_tolerates_exact_legacy_world_peers_on_udp_31000_only() {
         crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
         "cw-pool-500m-1024mi-5gi-6b714524".into(),
     );
+    direct_guest
+        .labels
+        .insert(crate::sandbox::LABEL_CLAIMED.into(), "true".into());
 
     let pool_name = crate::sandbox::DIRECT_WARM_POOL_NETWORK_POLICY;
     let claimed_name = crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY;
@@ -1198,6 +1213,9 @@ fn live_migration_network_policy_passes_only_with_exact_spec_on_standard_direct_
         crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
         "cw-pool-2000m-8192mi-120gi-08cb46e0".into(),
     );
+    standard_guest
+        .labels
+        .insert(crate::sandbox::LABEL_CLAIMED.into(), "true".into());
     let expected_standard = LockdownExpected {
         own: Some(&rendered()),
         template: None,
@@ -1336,8 +1354,10 @@ spec:
     matchExpressions:
       - key: codewire.sh/direct-warm-pool
         operator: Exists
-      - key: codewire.sh/environment-id
-        operator: Exists
+      - key: codewire.sh/claimed
+        operator: In
+        values:
+          - \"true\"
       - key: codewire.sh/type
         operator: In
         values:
@@ -1357,8 +1377,10 @@ spec:
             matchExpressions:
               - key: codewire.sh/direct-warm-pool
                 operator: Exists
-              - key: codewire.sh/environment-id
-                operator: Exists
+              - key: codewire.sh/claimed
+                operator: In
+                values:
+                  - \"true\"
               - key: codewire.sh/type
                 operator: In
                 values:
@@ -1378,8 +1400,10 @@ spec:
             matchExpressions:
               - key: codewire.sh/direct-warm-pool
                 operator: Exists
-              - key: codewire.sh/environment-id
-                operator: Exists
+              - key: codewire.sh/claimed
+                operator: In
+                values:
+                  - \"true\"
               - key: codewire.sh/type
                 operator: In
                 values:
@@ -1465,39 +1489,39 @@ fn low_cardinality_claimed_label_selectors_satisfy_lockdown_and_fail_closed() {
         spec: render_live_migration_network_policy()["spec"].clone(),
     };
 
-    let swap_to_claimed = |exprs: &mut Vec<serde_json::Value>| {
+    let swap_to_legacy_env_id = |exprs: &mut Vec<serde_json::Value>| {
         for req in exprs.iter_mut() {
-            if req.get("key").and_then(serde_json::Value::as_str) == Some(LABEL_ENV_ID)
-                && req.get("operator").and_then(serde_json::Value::as_str) == Some("Exists")
+            if req.get("key").and_then(serde_json::Value::as_str)
+                == Some(crate::sandbox::LABEL_CLAIMED)
+                && req.get("operator").and_then(serde_json::Value::as_str) == Some("In")
             {
                 *req = json!({
-                    "key": crate::sandbox::LABEL_CLAIMED,
-                    "operator": "In",
-                    "values": ["true"],
+                    "key": LABEL_ENV_ID,
+                    "operator": "Exists",
                 });
             }
         }
     };
 
-    let mut live_claimed_v2 = expected_claimed_facts.clone();
-    swap_to_claimed(
-        live_claimed_v2.spec["podSelector"]["matchExpressions"]
+    let mut live_claimed_legacy = expected_claimed_facts.clone();
+    swap_to_legacy_env_id(
+        live_claimed_legacy.spec["podSelector"]["matchExpressions"]
             .as_array_mut()
             .unwrap(),
     );
-    let mut live_migration_v2 = expected_migration_facts.clone();
-    swap_to_claimed(
-        live_migration_v2.spec["podSelector"]["matchExpressions"]
+    let mut live_migration_legacy = expected_migration_facts.clone();
+    swap_to_legacy_env_id(
+        live_migration_legacy.spec["podSelector"]["matchExpressions"]
             .as_array_mut()
             .unwrap(),
     );
-    swap_to_claimed(
-        live_migration_v2.spec["ingress"][0]["from"][0]["podSelector"]["matchExpressions"]
+    swap_to_legacy_env_id(
+        live_migration_legacy.spec["ingress"][0]["from"][0]["podSelector"]["matchExpressions"]
             .as_array_mut()
             .unwrap(),
     );
-    swap_to_claimed(
-        live_migration_v2.spec["egress"][0]["to"][0]["podSelector"]["matchExpressions"]
+    swap_to_legacy_env_id(
+        live_migration_legacy.spec["egress"][0]["to"][0]["podSelector"]["matchExpressions"]
             .as_array_mut()
             .unwrap(),
     );
@@ -1525,7 +1549,7 @@ fn low_cardinality_claimed_label_selectors_satisfy_lockdown_and_fail_closed() {
     let claimed_name = crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY;
     let migration_name = crate::sandbox::LIVE_MIGRATION_NETWORK_POLICY;
 
-    // Live policies using codewire.sh/claimed=true pass for a claimed direct Pod carrying the label.
+    // Canonical live policies using codewire.sh/claimed=true pass for a claimed direct Pod carrying the label.
     assert_eq!(
         lockdown_applied_with_policies(
             &guest_with_claimed,
@@ -1533,14 +1557,29 @@ fn low_cardinality_claimed_label_selectors_satisfy_lockdown_and_fail_closed() {
             &expected,
             &[
                 named(pool_name, pool_facts.clone()),
-                named(claimed_name, live_claimed_v2.clone()),
-                named(migration_name, live_migration_v2.clone()),
+                named(claimed_name, expected_claimed_facts.clone()),
+                named(migration_name, expected_migration_facts.clone()),
             ],
         ),
         Ok(())
     );
 
-    // A direct Pod missing codewire.sh/claimed=true must fail closed against a live claimed-label policy.
+    // Rolling-transition compatibility: legacy live policies using environment-id: Exists still pass until GitOps overlays switch.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &guest_with_claimed,
+            ENVIRONMENT,
+            &expected,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, live_claimed_legacy),
+                named(migration_name, live_migration_legacy),
+            ],
+        ),
+        Ok(())
+    );
+
+    // A direct Pod missing codewire.sh/claimed=true must fail closed against the canonical claimed-label policy.
     let mut guest_without_claimed = guest_with_claimed.clone();
     guest_without_claimed
         .labels
@@ -1552,14 +1591,14 @@ fn low_cardinality_claimed_label_selectors_satisfy_lockdown_and_fail_closed() {
             &expected,
             &[
                 named(pool_name, pool_facts.clone()),
-                named(claimed_name, live_claimed_v2.clone()),
+                named(claimed_name, expected_claimed_facts.clone()),
             ],
         ),
         Err(LockdownRefusal::PolicyDoesNotSelect)
     );
 
-    // A live cw-direct-warm-claimed that relaxes codewire.sh/claimed to Exists or ["true","false"] fails closed.
-    let mut widened_claimed = live_claimed_v2.clone();
+    // A live cw-direct-warm-claimed that relaxes codewire.sh/claimed to Exists fails closed.
+    let mut widened_claimed = expected_claimed_facts.clone();
     widened_claimed.spec["podSelector"]["matchExpressions"][1] = json!({
         "key": crate::sandbox::LABEL_CLAIMED,
         "operator": "Exists",
@@ -1577,9 +1616,9 @@ fn low_cardinality_claimed_label_selectors_satisfy_lockdown_and_fail_closed() {
         differs(claimed_name)
     );
 
-    // Partial swap on cw-live-migration (only podSelector swapped, ingress/egress left on environment-id) fails closed.
+    // Partial swap on cw-live-migration (only podSelector left on environment-id, ingress/egress on claimed=true) fails closed.
     let mut partial_migration = expected_migration_facts.clone();
-    swap_to_claimed(
+    swap_to_legacy_env_id(
         partial_migration.spec["podSelector"]["matchExpressions"]
             .as_array_mut()
             .unwrap(),
@@ -1591,7 +1630,7 @@ fn low_cardinality_claimed_label_selectors_satisfy_lockdown_and_fail_closed() {
             &expected,
             &[
                 named(pool_name, pool_facts.clone()),
-                named(claimed_name, live_claimed_v2),
+                named(claimed_name, expected_claimed_facts.clone()),
                 named(migration_name, partial_migration),
             ],
         ),
