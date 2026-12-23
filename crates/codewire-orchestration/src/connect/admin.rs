@@ -8,8 +8,11 @@ use std::sync::Arc;
 
 use buffa_types::{Duration, Struct, Timestamp, Value};
 use codewire_admin_proto::codewire::admin::v1::{
-    AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, AdminService,
-    AuditLogEntry as ProtoAuditLogEntry, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse,
+    AbuseSignalItem as ProtoAbuseSignalItem, AdjustOrganizationCreditRequest,
+    AdjustOrganizationCreditResponse, AdminService, AdminSuspendOrganizationRequest,
+    AdminSuspendOrganizationResponse, AdminUnsuspendOrganizationRequest,
+    AdminUnsuspendOrganizationResponse, AuditLogEntry as ProtoAuditLogEntry,
+    ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse,
     ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse,
     ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse,
     CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse,
@@ -31,8 +34,8 @@ use codewire_admin_proto::codewire::admin::v1::{
     MigrateEnvironmentRequest, MigrateEnvironmentResponse, NodeCapacity,
     NodeMaintenanceRun as ProtoNodeMaintenanceRun,
     NodeMaintenanceSandbox as ProtoNodeMaintenanceSandbox, NodeReservedCapacity, NodeUsedCapacity,
-    Organization as ProtoOrganization, OrganizationApiKey as ProtoOrganizationApiKey,
-    OrganizationBilling as ProtoOrganizationBilling,
+    Organization as ProtoOrganization, OrganizationAbuseSignals as ProtoOrganizationAbuseSignals,
+    OrganizationApiKey as ProtoOrganizationApiKey, OrganizationBilling as ProtoOrganizationBilling,
     OrganizationEnvironmentUsage as ProtoOrganizationEnvironmentUsage,
     OrganizationMember as ProtoOrganizationMember,
     OrganizationSandboxCounts as ProtoOrganizationSandboxCounts,
@@ -841,6 +844,56 @@ impl AdminService for AdminConnectService {
         })
     }
 
+    async fn admin_suspend_organization(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, AdminSuspendOrganizationRequest>,
+    ) -> ServiceResult<AdminSuspendOrganizationResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let organization_id = required_organization_id(request.organization_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let suspension = admin::suspension::suspend_organization_core(
+            &self.state.pool,
+            &actor.user_id,
+            organization_id,
+            request.reason,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        self.state.preview_upstream.clear_target_cache();
+        crate::api::live::notify_preview_targets_cleared(&self.state.pool).await;
+        connectrpc::Response::ok(AdminSuspendOrganizationResponse {
+            organization_id: organization_id.to_owned(),
+            stopped_environment_ids: suspension.stopped_environments,
+            ports_restricted: suspension.ports_restricted,
+            suspended_at: Some(proto_offset_timestamp(suspension.suspended_at)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn admin_unsuspend_organization(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, AdminUnsuspendOrganizationRequest>,
+    ) -> ServiceResult<AdminUnsuspendOrganizationResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let organization_id = required_organization_id(request.organization_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        admin::suspension::unsuspend_organization_core(
+            &self.state.pool,
+            &actor.user_id,
+            organization_id,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(AdminUnsuspendOrganizationResponse {
+            organization_id: organization_id.to_owned(),
+            ..Default::default()
+        })
+    }
+
     async fn prepare_node_maintenance(
         &self,
         ctx: RequestContext,
@@ -1141,8 +1194,47 @@ fn proto_organization(value: AdminOrg) -> AppResult<ProtoOrganization> {
         has_payment_method: value.has_payment_method,
         credit_balance_nano_eur: value.credit_balance_nano_eur,
         usage_discount_bps: value.usage_discount_bps,
+        suspended_at: value.suspended_at.map(proto_offset_timestamp).into(),
+        suspended_reason: value.suspended_reason,
+        suspended_by: value.suspended_by,
+        abuse_score: value.abuse_score,
+        abuse_level: value.abuse_level.to_owned(),
         ..Default::default()
     })
+}
+
+fn proto_offset_timestamp(value: time::OffsetDateTime) -> Timestamp {
+    Timestamp::from_unix(
+        value.unix_timestamp(),
+        i32::try_from(value.nanosecond()).unwrap_or(0),
+    )
+}
+
+fn proto_abuse_signals(
+    value: admin::abuse::OrganizationAbuseSignals,
+) -> ProtoOrganizationAbuseSignals {
+    ProtoOrganizationAbuseSignals {
+        score: value.score,
+        level: value.level.as_str().to_owned(),
+        egress_refusals_24h: value.egress_refusals_24h,
+        anti_abuse_signals_24h: value.anti_abuse_signals_24h,
+        rate_limit_bursts_24h: value.rate_limit_bursts_24h,
+        failed_sandboxes_24h: value.failed_sandboxes_24h,
+        signals: value
+            .signals
+            .into_iter()
+            .map(|item| ProtoAbuseSignalItem {
+                code: item.code.to_owned(),
+                label: item.label.to_owned(),
+                severity: item.severity.to_owned(),
+                count: item.count,
+                detail: item.detail,
+                ..Default::default()
+            })
+            .collect(),
+        evaluated_at: Some(proto_offset_timestamp(value.evaluated_at)).into(),
+        ..Default::default()
+    }
 }
 
 fn proto_sandbox_counts(counts: admin::sandbox_counts::SandboxCounts) -> ProtoSandboxCounts {
@@ -1272,6 +1364,11 @@ fn proto_organization_overview(
             has_payment_method: value.has_payment_method,
             credit_balance_nano_eur: value.credit.balance_nano_eur,
             usage_discount_bps: value.credit.usage_discount_bps,
+            suspended_at: value.suspended_at.map(proto_offset_timestamp).into(),
+            suspended_reason: value.suspended_reason,
+            suspended_by: value.suspended_by,
+            abuse_score: value.abuse_signals.score,
+            abuse_level: value.abuse_signals.level.as_str().to_owned(),
             ..Default::default()
         })
         .into(),
@@ -1349,6 +1446,7 @@ fn proto_organization_overview(
                 ..Default::default()
             })
             .collect(),
+        abuse_signals: Some(proto_abuse_signals(value.abuse_signals)).into(),
         ..Default::default()
     }
 }
@@ -1588,6 +1686,9 @@ mod tests {
                 mesh_inbox: enabled,
                 otel_export: enabled,
                 has_payment_method: enabled,
+                suspended_at: None,
+                suspended_reason: None,
+                suspended_by: None,
                 members: Vec::new(),
                 billing: admin::AdminOrganizationBilling {
                     billing_plan: "none".into(),
@@ -1622,6 +1723,10 @@ mod tests {
                     memory_mb: 0,
                 },
                 api_keys: Vec::new(),
+                abuse_signals: admin::abuse::evaluate_abuse_signals(
+                    admin::abuse::OrgAbuseCounts::default(),
+                    time::OffsetDateTime::now_utc(),
+                ),
             });
             let org = response
                 .organization

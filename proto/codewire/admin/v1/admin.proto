@@ -234,6 +234,19 @@ service AdminService {
   rpc UnsuspendAccount(UnsuspendAccountRequest)
       returns (UnsuspendAccountResponse);
 
+  // AdminSuspendOrganization is the one-click kill-switch for an organization:
+  // marks the organization suspended with a reason, blocks creates, starts and
+  // sessions, stops and quarantines its running Sandboxes, narrows public and
+  // organization-wide ports to their creator, and writes an audit entry.
+  rpc AdminSuspendOrganization(AdminSuspendOrganizationRequest)
+      returns (AdminSuspendOrganizationResponse);
+
+  // AdminUnsuspendOrganization clears an organization's suspension and writes
+  // an audit entry. Stopped Sandboxes stay stopped and narrowed ports stay
+  // with their creator.
+  rpc AdminUnsuspendOrganization(AdminUnsuspendOrganizationRequest)
+      returns (AdminUnsuspendOrganizationResponse);
+
   // PrepareNodeMaintenance discovers live Sandboxes on a node, queues
   // pre-maintenance notifications for affected owners, and requests
   // hibernate_maintenance on every running standard Sandbox on that node so
@@ -333,6 +346,16 @@ message Organization {
   bool otel_export = 18;
   // Per-organization metered usage discount in basis points (0..=10000).
   int32 usage_discount_bps = 19;
+  // Unset when the organization is not suspended.
+  optional google.protobuf.Timestamp suspended_at = 20;
+  // Recorded suspension reason, when set.
+  optional string suspended_reason = 21;
+  // Administrator who suspended the organization, when recorded.
+  optional string suspended_by = 22;
+  // Composite 0-100 abuse risk score from 24h signals.
+  int32 abuse_score = 23;
+  // Abuse risk tier: "low", "elevated", "high", or "critical".
+  string abuse_level = 24;
 }
 
 message ListOrganizationsRequest {}
@@ -646,6 +669,34 @@ message GetOrganizationOverviewResponse {
   OrganizationEnvironmentUsage usage = 5;
   // Newest first.
   repeated OrganizationApiKey api_keys = 6;
+  // 24h abuse risk score and underlying signals.
+  OrganizationAbuseSignals abuse_signals = 7;
+}
+
+message AbuseSignalItem {
+  string code = 1;
+  string label = 2;
+  // "info", "warning", or "danger".
+  string severity = 3;
+  int64 count = 4;
+  string detail = 5;
+}
+
+message OrganizationAbuseSignals {
+  // Composite 0-100 abuse risk score.
+  int32 score = 1;
+  // "low", "elevated", "high", or "critical".
+  string level = 2;
+  // Egress refusals recorded in the last 24 hours.
+  int64 egress_refusals_24h = 3;
+  // Anti-abuse scorer containment or alert signals in the last 24 hours.
+  int64 anti_abuse_signals_24h = 4;
+  // 429 / 4xx burst events and elevated rate-limit windows in the last 24 hours.
+  int64 rate_limit_bursts_24h = 5;
+  // Failed or egress-locked sandboxes in the last 24 hours.
+  int64 failed_sandboxes_24h = 6;
+  repeated AbuseSignalItem signals = 7;
+  google.protobuf.Timestamp evaluated_at = 8;
 }
 
 message GetDefaultEnvironmentQuotaRequest {}
@@ -936,6 +987,29 @@ message UnsuspendAccountResponse {
   string account_id = 1;
   // The organizations whose suspension was cleared.
   repeated string unsuspended_organization_ids = 2;
+}
+
+message AdminSuspendOrganizationRequest {
+  string organization_id = 1;
+  // Why, for the organization record and audit log; 1 to 2000 characters.
+  string reason = 2;
+}
+
+message AdminSuspendOrganizationResponse {
+  string organization_id = 1;
+  // Running or starting environments requested to stop/quarantine.
+  repeated string stopped_environment_ids = 2;
+  // Public or organization-wide ports narrowed to their creator.
+  uint64 ports_restricted = 3;
+  google.protobuf.Timestamp suspended_at = 4;
+}
+
+message AdminUnsuspendOrganizationRequest {
+  string organization_id = 1;
+}
+
+message AdminUnsuspendOrganizationResponse {
+  string organization_id = 1;
 }
 
 message NodeMaintenanceSandbox {

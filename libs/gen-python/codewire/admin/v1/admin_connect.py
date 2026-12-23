@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest, MigrateEnvironmentResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse, SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetOrganizationUsageDiscountRequest, SetOrganizationUsageDiscountResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
+from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, AdminSuspendOrganizationRequest, AdminSuspendOrganizationResponse, AdminUnsuspendOrganizationRequest, AdminUnsuspendOrganizationResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest, MigrateEnvironmentResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse, SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetOrganizationUsageDiscountRequest, SetOrganizationUsageDiscountResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -132,6 +132,12 @@ class AdminService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def unsuspend_account(self, request: UnsuspendAccountRequest, ctx: RequestContext[UnsuspendAccountRequest, UnsuspendAccountResponse]) -> UnsuspendAccountResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def admin_suspend_organization(self, request: AdminSuspendOrganizationRequest, ctx: RequestContext[AdminSuspendOrganizationRequest, AdminSuspendOrganizationResponse]) -> AdminSuspendOrganizationResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def admin_unsuspend_organization(self, request: AdminUnsuspendOrganizationRequest, ctx: RequestContext[AdminUnsuspendOrganizationRequest, AdminUnsuspendOrganizationResponse]) -> AdminUnsuspendOrganizationResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def prepare_node_maintenance(self, request: PrepareNodeMaintenanceRequest, ctx: RequestContext[PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse]) -> PrepareNodeMaintenanceResponse:
@@ -504,6 +510,26 @@ class AdminServiceASGIApplication(ConnectASGIApplication[AdminService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.unsuspend_account,
+                ),
+                "/codewire.admin.v1.AdminService/AdminSuspendOrganization": Endpoint.unary(
+                    method=MethodInfo(
+                        name="AdminSuspendOrganization",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=AdminSuspendOrganizationRequest,
+                        output=AdminSuspendOrganizationResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.admin_suspend_organization,
+                ),
+                "/codewire.admin.v1.AdminService/AdminUnsuspendOrganization": Endpoint.unary(
+                    method=MethodInfo(
+                        name="AdminUnsuspendOrganization",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=AdminUnsuspendOrganizationRequest,
+                        output=AdminUnsuspendOrganizationResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.admin_unsuspend_organization,
                 ),
                 "/codewire.admin.v1.AdminService/PrepareNodeMaintenance": Endpoint.unary(
                     method=MethodInfo(
@@ -1319,6 +1345,46 @@ class AdminServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def admin_suspend_organization(
+        self,
+        request: AdminSuspendOrganizationRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AdminSuspendOrganizationResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="AdminSuspendOrganization",
+                service_name="codewire.admin.v1.AdminService",
+                input=AdminSuspendOrganizationRequest,
+                output=AdminSuspendOrganizationResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def admin_unsuspend_organization(
+        self,
+        request: AdminUnsuspendOrganizationRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AdminUnsuspendOrganizationResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="AdminUnsuspendOrganization",
+                service_name="codewire.admin.v1.AdminService",
+                input=AdminUnsuspendOrganizationRequest,
+                output=AdminUnsuspendOrganizationResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def prepare_node_maintenance(
         self,
         request: PrepareNodeMaintenanceRequest,
@@ -1599,6 +1665,12 @@ class AdminServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def unsuspend_account(self, request: UnsuspendAccountRequest, ctx: RequestContext[UnsuspendAccountRequest, UnsuspendAccountResponse]) -> UnsuspendAccountResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def admin_suspend_organization(self, request: AdminSuspendOrganizationRequest, ctx: RequestContext[AdminSuspendOrganizationRequest, AdminSuspendOrganizationResponse]) -> AdminSuspendOrganizationResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def admin_unsuspend_organization(self, request: AdminUnsuspendOrganizationRequest, ctx: RequestContext[AdminUnsuspendOrganizationRequest, AdminUnsuspendOrganizationResponse]) -> AdminUnsuspendOrganizationResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def prepare_node_maintenance(self, request: PrepareNodeMaintenanceRequest, ctx: RequestContext[PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse]) -> PrepareNodeMaintenanceResponse:
@@ -1969,6 +2041,26 @@ class AdminServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.unsuspend_account,
+                ),
+                "/codewire.admin.v1.AdminService/AdminSuspendOrganization": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="AdminSuspendOrganization",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=AdminSuspendOrganizationRequest,
+                        output=AdminSuspendOrganizationResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.admin_suspend_organization,
+                ),
+                "/codewire.admin.v1.AdminService/AdminUnsuspendOrganization": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="AdminUnsuspendOrganization",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=AdminUnsuspendOrganizationRequest,
+                        output=AdminUnsuspendOrganizationResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.admin_unsuspend_organization,
                 ),
                 "/codewire.admin.v1.AdminService/PrepareNodeMaintenance": EndpointSync.unary(
                     method=MethodInfo(
@@ -2746,6 +2838,44 @@ class AdminServiceClientSync(ConnectClientSync):
                 service_name="codewire.admin.v1.AdminService",
                 input=UnsuspendAccountRequest,
                 output=UnsuspendAccountResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def admin_suspend_organization(
+        self,
+        request: AdminSuspendOrganizationRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AdminSuspendOrganizationResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="AdminSuspendOrganization",
+                service_name="codewire.admin.v1.AdminService",
+                input=AdminSuspendOrganizationRequest,
+                output=AdminSuspendOrganizationResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def admin_unsuspend_organization(
+        self,
+        request: AdminUnsuspendOrganizationRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AdminUnsuspendOrganizationResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="AdminUnsuspendOrganization",
+                service_name="codewire.admin.v1.AdminService",
+                input=AdminUnsuspendOrganizationRequest,
+                output=AdminUnsuspendOrganizationResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

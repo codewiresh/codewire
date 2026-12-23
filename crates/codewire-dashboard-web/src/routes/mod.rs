@@ -355,6 +355,14 @@ fn admin_routes() -> Router<AppState> {
             post(admin::organization_delete::delete).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/admin/organizations/_actions/suspend",
+            post(admin::organization_suspension::suspend_organization),
+        )
+        .route(
+            "/admin/organizations/_actions/unsuspend",
+            post(admin::organization_suspension::unsuspend_organization),
+        )
+        .route(
             "/admin/organizations/{organization_id}",
             get(slash_redirect),
         )

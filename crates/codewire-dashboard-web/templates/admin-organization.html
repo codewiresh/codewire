@@ -25,9 +25,67 @@
           {% let admin_section = "organizations" %}{% include "admin-nav.html" %}
           <div class="cw-context-main cw-context-main--wide cw-admin-stack">
             <a class="cw-back-link" href="/admin/organizations/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>{{ view.i18n.t("common.back") }}</span></a>
-        <header class="cw-admin-heading"><div><h1 class="cw-page-title">{{ organization.name }}</h1><p><code>{{ organization.slug }}</code> · created {{ organization.created }} · <span data-admin-org-plan>Plan: <strong>{{ organization.active_plan_label() }}</strong>{% if organization.show_billing_status_badge() %} <span class="cw-status cw-status--quiet" data-tone="{{ organization.billing_status_tone() }}">{{ organization.billing_status_label() }}</span>{% endif %}</span></p></div></header>
+        <header class="cw-admin-heading"><div><h1 class="cw-page-title">{{ organization.name }}{% if organization.suspended %} <span class="cw-badge" data-tone="danger">Suspended</span>{% endif %}</h1><p><code>{{ organization.slug }}</code> · created {{ organization.created }} · <span data-admin-org-plan>Plan: <strong>{{ organization.active_plan_label() }}</strong>{% if organization.show_billing_status_badge() %} <span class="cw-status cw-status--quiet" data-tone="{{ organization.billing_status_tone() }}">{{ organization.billing_status_label() }}</span>{% endif %}</span></p></div></header>
         {% if !message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ message }}</p>{% endif %}
         {% if !error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ error }}</p>{% endif %}
+
+        <section class="cw-section" aria-labelledby="abuse-heading" data-admin-org-abuse>
+          <header class="cw-section-header">
+            <div>
+              <h2 id="abuse-heading" class="cw-section-title">Abuse score &amp; signals</h2>
+              <p class="cw-section-description">24-hour egress refusals, Metal V2 anti-abuse scorer triggers, 429/4xx bursts, and organization kill-switch.</p>
+            </div>
+            <div class="cw-abuse-head-meta">
+              <span class="cw-badge cw-abuse-score-pill" data-tone="{{ organization.abuse_signals.level_tone() }}">Score {{ organization.abuse_signals.score }}/100 · {{ organization.abuse_signals.level_label() }}</span>
+              {% if organization.suspended %}<span class="cw-badge" data-tone="danger">Suspended</span>{% endif %}
+            </div>
+          </header>
+          <div class="cw-admin-section">
+            <dl class="cw-stat-grid cw-stat-grid--plain">
+              <div class="cw-stat"><dt>24h egress refusals</dt><dd>{{ organization.abuse_signals.egress_refusals_24h }}</dd></div>
+              <div class="cw-stat"><dt>Anti-abuse scorer</dt><dd>{{ organization.abuse_signals.anti_abuse_signals_24h }}</dd></div>
+              <div class="cw-stat"><dt>429 / 4xx bursts</dt><dd>{{ organization.abuse_signals.rate_limit_bursts_24h }}</dd></div>
+              <div class="cw-stat"><dt>Failed / locked VMs</dt><dd>{{ organization.abuse_signals.failed_sandboxes_24h }}</dd></div>
+            </dl>
+            {% if organization.abuse_signals.signals.is_empty() %}
+            <p class="cw-muted">No active abuse signals recorded in the last 24 hours.</p>
+            {% else %}
+            <ul class="cw-abuse-signals-list" aria-label="Active abuse signals">
+              {% for signal in organization.abuse_signals.signals %}
+              <li class="cw-abuse-signal-row">
+                <div class="cw-abuse-signal-main">
+                  <div class="cw-abuse-signal-title">
+                    <span>{{ signal.label }}</span>
+                    <span class="cw-badge" data-tone="{{ signal.severity }}">{{ signal.code }}</span>
+                  </div>
+                  <p class="cw-abuse-signal-detail">{{ signal.detail }}</p>
+                </div>
+                <span class="cw-abuse-signal-count">{{ signal.count }}</span>
+              </li>
+              {% endfor %}
+            </ul>
+            {% endif %}
+            <div class="cw-suspend-panel" data-admin-org-suspension>
+              {% if organization.suspended %}
+              <p class="cw-alert cw-alert--warning" role="status">This organization is suspended. Sandbox creates, starts, and sessions are blocked fail-closed.</p>
+              <p class="cw-org-suspend-meta">Suspended {{ organization.suspended_at }}{% if !organization.suspended_by.is_empty() %} by <code>{{ organization.suspended_by }}</code>{% endif %}{% if !organization.suspended_reason.is_empty() %} — Reason: <strong>{{ organization.suspended_reason }}</strong>{% endif %}</p>
+              <form method="post" action="/admin/organizations/_actions/unsuspend" aria-label="Unsuspend this organization">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                <input type="hidden" name="organization_id" value="{{ organization.id }}">
+                <div class="cw-form-action"><button class="cw-button" type="submit">Unsuspend organization</button></div>
+              </form>
+              {% else %}
+              <form class="cw-suspend-form" method="post" action="/admin/organizations/_actions/suspend" aria-label="Suspend this organization">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                <input type="hidden" name="organization_id" value="{{ organization.id }}">
+                <label class="cw-field"><span>Suspension reason</span><input class="cw-input" type="text" name="reason" maxlength="2000" placeholder="e.g. sustained egress policy abuse or cryptomining alert" required></label>
+                <div class="cw-form-action"><button class="cw-button cw-danger-button" type="submit">Suspend organization</button></div>
+              </form>
+              <p class="cw-muted">Suspending immediately blocks new creates, starts, and sessions, stops running VMs, narrows exposed ports to their creator, and writes an audit entry.</p>
+              {% endif %}
+            </div>
+          </div>
+        </section>
 
         <section class="cw-section" aria-labelledby="quota-heading">
           <header class="cw-section-header"><div><h2 id="quota-heading" class="cw-section-title">Environment quota and usage</h2><p class="cw-section-description">Total concurrent (across all active sandboxes). Effective cap: {{ organization.quota_source }}. Creates are checked against the limits below.</p></div></header>

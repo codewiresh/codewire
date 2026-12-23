@@ -22,6 +22,7 @@ use super::environments::{
     resolve_effective_plan,
 };
 
+pub mod abuse;
 #[cfg(test)]
 mod agent_chat_database_tests;
 #[cfg(test)]
@@ -191,10 +192,16 @@ pub struct AdminOrg {
     pub has_payment_method: bool,
     pub credit_balance_nano_eur: i64,
     pub usage_discount_bps: i32,
+    pub suspended_at: Option<OffsetDateTime>,
+    pub suspended_reason: Option<String>,
+    pub suspended_by: Option<String>,
+    pub abuse_score: i32,
+    pub abuse_level: &'static str,
 }
 
 /// Shared global organization query used by AdminService.
 pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult<Vec<AdminOrg>> {
+    let abuse_by_org = abuse::list_organization_abuse_summaries(&state.pool).await?;
     let rows = sqlx::query(
         r#"SELECT o.id, o.name, o.slug, o.created_at, o.billing_plan, o.billing_status,
                   o.dedicated_cpu, o.agent_chat, o.automations_enabled,
@@ -203,6 +210,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
                   o.otel_export_enabled,
                   o.has_payment_method,
                   o.usage_discount_bps,
+                  o.suspended_at, o.suspended_reason, o.suspended_by,
                   COALESCE(b.balance_nano_eur, 0)::bigint AS credit_balance_nano_eur
            FROM organizations o
            LEFT JOIN billing_credit_balances b ON b.organization_id = o.id
@@ -219,8 +227,10 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
     for r in &rows {
         let created_at: time::PrimitiveDateTime =
             r.try_get("created_at").map_err(AppError::from)?;
+        let id: String = r.try_get("id").map_err(AppError::from)?;
+        let abuse_summary = abuse_by_org.get(&id).copied().unwrap_or_default();
         orgs.push(AdminOrg {
-            id: r.try_get("id").map_err(AppError::from)?,
+            id,
             name: r.try_get("name").map_err(AppError::from)?,
             slug: r.try_get("slug").map_err(AppError::from)?,
             created_at: format_time(created_at),
@@ -245,6 +255,11 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
                 .try_get("credit_balance_nano_eur")
                 .map_err(AppError::from)?,
             usage_discount_bps: r.try_get("usage_discount_bps").map_err(AppError::from)?,
+            suspended_at: r.try_get("suspended_at").map_err(AppError::from)?,
+            suspended_reason: r.try_get("suspended_reason").map_err(AppError::from)?,
+            suspended_by: r.try_get("suspended_by").map_err(AppError::from)?,
+            abuse_score: abuse_summary.score,
+            abuse_level: abuse_summary.level.as_str(),
         });
     }
 
@@ -1645,6 +1660,9 @@ pub struct AdminOrganizationOverview {
     pub mesh_inbox: bool,
     pub otel_export: bool,
     pub has_payment_method: bool,
+    pub suspended_at: Option<OffsetDateTime>,
+    pub suspended_reason: Option<String>,
+    pub suspended_by: Option<String>,
     pub members: Vec<AdminOrganizationMember>,
     pub billing: AdminOrganizationBilling,
     /// The rate card, credit balance and newest ledger entries (#3381).
@@ -1652,6 +1670,7 @@ pub struct AdminOrganizationOverview {
     pub quota: AdminOrganizationEnvironmentQuota,
     pub usage: AdminOrganizationUsage,
     pub api_keys: Vec<AdminOrganizationApiKey>,
+    pub abuse_signals: abuse::OrganizationAbuseSignals,
 }
 
 /// Shared organization overview read used by AdminService.
@@ -1679,12 +1698,16 @@ pub(crate) async fn get_organization_overview_core(
         mesh_inbox_enabled: bool,
         otel_export_enabled: bool,
         has_payment_method: bool,
+        suspended_at: Option<OffsetDateTime>,
+        suspended_reason: Option<String>,
+        suspended_by: Option<String>,
     }
     let organization: Option<OrganizationOverviewRow> = sqlx::query_as(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, billing_exempt,
                   dedicated_cpu, agent_chat, automations_enabled, gvisor_environments_enabled,
                   assistant_channels_enabled, artifacts_enabled,
-                  rex_hub_enabled, mesh_inbox_enabled, otel_export_enabled, has_payment_method
+                  rex_hub_enabled, mesh_inbox_enabled, otel_export_enabled, has_payment_method,
+                  suspended_at, suspended_reason, suspended_by
            FROM organizations WHERE id = $1"#,
     )
     .bind(organization_id)
@@ -1709,6 +1732,9 @@ pub(crate) async fn get_organization_overview_core(
         mesh_inbox_enabled: mesh_inbox,
         otel_export_enabled: otel_export,
         has_payment_method,
+        suspended_at,
+        suspended_reason,
+        suspended_by,
     }) = organization
     else {
         return Err(AppError::NotFound("organization not found".into()));
@@ -1810,6 +1836,8 @@ pub(crate) async fn get_organization_overview_core(
     )
     .collect();
 
+    let abuse_signals = abuse::get_organization_abuse_signals(pool, organization_id).await?;
+
     Ok(AdminOrganizationOverview {
         id,
         name,
@@ -1826,6 +1854,9 @@ pub(crate) async fn get_organization_overview_core(
         mesh_inbox,
         otel_export,
         has_payment_method,
+        suspended_at,
+        suspended_reason,
+        suspended_by,
         members,
         billing: AdminOrganizationBilling {
             billing_plan,
@@ -1844,6 +1875,7 @@ pub(crate) async fn get_organization_overview_core(
             memory_mb: usage.total_memory_mb,
         },
         api_keys,
+        abuse_signals,
     })
 }
 

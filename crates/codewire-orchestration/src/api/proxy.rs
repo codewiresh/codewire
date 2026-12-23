@@ -113,6 +113,7 @@ async fn resolve_running_target_inner(
     let row = sqlx::query(
         "SELECT (SELECT role FROM org_members WHERE org_id = $2 AND user_id = $3) AS org_role, \
                 (SELECT deletion_state = 'active' FROM organizations WHERE id = $2) AS org_active, \
+                (SELECT suspended_at IS NOT NULL FROM organizations WHERE id = $2) AS org_suspended, \
                 e.id, e.created_by, e.visibility, e.state, e.desired_state, e.type, \
                 e.isolation_tier, e.runtime_backend, e.host_id, \
                 e.environment_operation_generation, \
@@ -176,6 +177,13 @@ async fn resolve_running_target_inner(
     let org_active: Option<bool> = row.get("org_active");
     if org_active != Some(true) {
         return Err((StatusCode::CONFLICT, ORGANIZATION_DELETING));
+    }
+    let org_suspended: Option<bool> = row.get("org_suspended");
+    if org_suspended != Some(false) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "this organization is suspended; write to hello@codewire.sh if you think this is a mistake",
+        ));
     }
     let runtime_backend: String = row.get("runtime_backend");
     let host_id: Option<String> = row.get("host_id");

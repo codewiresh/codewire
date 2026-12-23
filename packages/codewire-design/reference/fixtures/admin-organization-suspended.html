@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Shortest Paths · Organizations · Codewire fixture</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/billing-admin.css">
+  <script src="../../dashboard.js" defer></script>
+</head>
+<body class="cw-body" data-route="admin" data-dashboard-app>
+<main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>admin</span><span>/</span><strong>organizations</strong></div></header><div class="cw-page cw-context-page">
+  <div class="cw-context-layout">
+    <aside class="cw-context-nav">
+      <header class="cw-context-nav-heading"><h2>Settings</h2></header>
+      <nav class="cw-context-nav-links" aria-label="Admin">
+        <h3 id="settings-admin-title" class="cw-section-label">Admin</h3>
+        <ul aria-labelledby="settings-admin-title">
+          <li><a class="cw-nav-link" href="admin-overview.html">Overview</a></li>
+          <li><a class="cw-nav-link" href="admin-accounts.html">Accounts</a></li>
+          <li><a class="cw-nav-link" href="admin-organizations.html" aria-current="page">Organizations</a></li>
+          <li><a class="cw-nav-link" href="admin-rate-limits.html">Rate limits</a></li>
+          <li><a class="cw-nav-link" href="admin-pricing.html">Pricing</a></li>
+          <li><a class="cw-nav-link" href="admin-notices.html">Operational notices</a></li>
+        </ul>
+      </nav>
+    </aside>
+    <div class="cw-context-main cw-context-main--wide cw-admin-stack">
+      <a class="cw-back-link" href="admin-organizations.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-left"/></svg><span>Back</span></a>
+      <header class="cw-admin-heading">
+        <div>
+          <h1 class="cw-page-title">Shortest Paths <span class="cw-badge" data-tone="danger">Suspended</span></h1>
+          <p><code>shortest-paths</code> · created Sep 30, 2026 · <span data-admin-org-plan>Plan: <strong>Pay as you go</strong> <span class="cw-status cw-status--quiet" data-tone="warning">Past due</span></span></p>
+        </div>
+      </header>
+      <p class="cw-alert cw-alert--success" role="status">Organization suspended. Running Sandboxes are stopping, exposed ports were narrowed to their creator, and new creates, starts, and sessions are blocked.</p>
+
+      <section class="cw-section" aria-labelledby="abuse-heading" data-admin-org-abuse>
+        <header class="cw-section-header">
+          <div>
+            <h2 id="abuse-heading" class="cw-section-title">Abuse score &amp; signals</h2>
+            <p class="cw-section-description">24-hour egress refusals, Metal V2 anti-abuse scorer triggers, 429/4xx bursts, and organization kill-switch.</p>
+          </div>
+          <div class="cw-abuse-head-meta">
+            <span class="cw-badge cw-abuse-score-pill" data-tone="danger">Score 90/100 · Critical</span>
+            <span class="cw-badge" data-tone="danger">Suspended</span>
+          </div>
+        </header>
+        <div class="cw-admin-section">
+          <dl class="cw-stat-grid cw-stat-grid--plain">
+            <div class="cw-stat"><dt>24h egress refusals</dt><dd>218</dd></div>
+            <div class="cw-stat"><dt>Anti-abuse scorer</dt><dd>3</dd></div>
+            <div class="cw-stat"><dt>429 / 4xx bursts</dt><dd>11</dd></div>
+            <div class="cw-stat"><dt>Failed / locked VMs</dt><dd>4</dd></div>
+          </dl>
+          <ul class="cw-abuse-signals-list" aria-label="Active abuse signals">
+            <li class="cw-abuse-signal-row">
+              <div class="cw-abuse-signal-main">
+                <div class="cw-abuse-signal-title">
+                  <span>Anti-abuse scorer triggers</span>
+                  <span class="cw-badge" data-tone="danger">anti_abuse_scorer</span>
+                </div>
+                <p class="cw-abuse-signal-detail">3 host anti-abuse throttle or quarantine signal(s) in the last 24h</p>
+              </div>
+              <span class="cw-abuse-signal-count">3</span>
+            </li>
+            <li class="cw-abuse-signal-row">
+              <div class="cw-abuse-signal-main">
+                <div class="cw-abuse-signal-title">
+                  <span>Egress policy refusals</span>
+                  <span class="cw-badge" data-tone="danger">egress_refusals</span>
+                </div>
+                <p class="cw-abuse-signal-detail">218 blocked outbound DNS/TCP/UDP egress attempt(s) in the last 24h</p>
+              </div>
+              <span class="cw-abuse-signal-count">218</span>
+            </li>
+            <li class="cw-abuse-signal-row">
+              <div class="cw-abuse-signal-main">
+                <div class="cw-abuse-signal-title">
+                  <span>429 / 4xx bursts</span>
+                  <span class="cw-badge" data-tone="danger">rate_limit_bursts</span>
+                </div>
+                <p class="cw-abuse-signal-detail">11 rate-limit burst window(s) or access-denied spikes in the last 24h</p>
+              </div>
+              <span class="cw-abuse-signal-count">11</span>
+            </li>
+          </ul>
+          <div class="cw-suspend-panel" data-admin-org-suspension>
+            <p class="cw-alert cw-alert--warning" role="status">This organization is suspended. Sandbox creates, starts, and sessions are blocked fail-closed.</p>
+            <p class="cw-org-suspend-meta">Suspended Dec 23, 2026, 17:45 UTC by <code>admin_synthetic</code> — Reason: <strong>Sustained stratum egress refusals and anti-abuse quarantine triggers</strong></p>
+            <form method="post" action="#unsuspend" aria-label="Unsuspend this organization">
+              <div class="cw-form-action"><button class="cw-button" type="submit">Unsuspend organization</button></div>
+            </form>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div></main>
+</body>
+</html>

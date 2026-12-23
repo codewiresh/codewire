@@ -44,6 +44,7 @@ pub(super) mod feedback;
 pub(crate) mod notices;
 pub(super) mod organization_delete;
 pub(super) mod organization_features;
+pub(super) mod organization_suspension;
 pub(super) mod pricing;
 pub(super) mod rate_limits;
 pub(crate) mod table_query;
@@ -538,6 +539,7 @@ pub(crate) fn build_organizations_table(
         "active" => "active",
         "running" => "running",
         "confidential" => "confidential",
+        "suspended" => "suspended",
         _ => "all",
     };
     let sort = match query.sort.trim().to_ascii_lowercase().as_str() {
@@ -545,6 +547,7 @@ pub(crate) fn build_organizations_table(
         "plan" => "plan",
         "card" => "card",
         "credit" => "credit",
+        "abuse" => "abuse",
         "running" => "running",
         "sandboxes" => "sandboxes",
         "last_sandbox" => "last_sandbox",
@@ -571,12 +574,14 @@ pub(crate) fn build_organizations_table(
         .iter()
         .filter(|row| row.confidential_environments == Some(true))
         .count();
+    let suspended_count = rows.iter().filter(|row| row.suspended).count();
 
     rows.retain(|row| {
         let matches_filter = match filter {
             "active" => row.is_active_billing(),
             "running" => row.running_sandboxes() > 0,
             "confidential" => row.confidential_environments == Some(true),
+            "suspended" => row.suspended,
             _ => true,
         };
         if !matches_filter {
@@ -617,6 +622,15 @@ pub(crate) fn build_organizations_table(
             "credit" => a
                 .credit_balance_nano_eur
                 .cmp(&b.credit_balance_nano_eur)
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                }),
+            "abuse" => a
+                .abuse_score
+                .cmp(&b.abuse_score)
+                .then_with(|| a.suspended.cmp(&b.suspended))
                 .then_with(|| {
                     a.name
                         .to_ascii_lowercase()
@@ -686,11 +700,13 @@ pub(crate) fn build_organizations_table(
             builder.filter_tab("active", "Active", active_count),
             builder.filter_tab("running", "Running", running_count),
             builder.filter_tab("confidential", "Confidential", confidential_count),
+            builder.filter_tab("suspended", "Suspended", suspended_count),
         ],
         sort_name: builder.sort_header("name", SortDir::Asc),
         sort_plan: builder.sort_header("plan", SortDir::Asc),
         sort_card: builder.sort_header("card", SortDir::Desc),
         sort_credit: builder.sort_header("credit", SortDir::Desc),
+        sort_abuse: builder.sort_header("abuse", SortDir::Desc),
         sort_running: builder.sort_header("running", SortDir::Desc),
         sort_sandboxes: builder.sort_header("sandboxes", SortDir::Desc),
         sort_last_sandbox: builder.sort_header("last_sandbox", SortDir::Desc),
@@ -1504,7 +1520,7 @@ fn quota_message(value: &str) -> &'static str {
         "usage-discount-saved" => "Usage discount saved.",
         "billing-plan-saved" => "Billing plan saved.",
         "credit-adjusted" => "Credit adjusted.",
-        _ => "",
+        other => organization_suspension::message(other),
     }
 }
 
@@ -1535,7 +1551,7 @@ fn quota_error(value: &str) -> &'static str {
             "Organization changes are temporarily unavailable; try again."
         }
         "confidential-unavailable" => "Confidential environments are temporarily unavailable.",
-        _ => "",
+        other => organization_suspension::error(other),
     }
 }
 
@@ -1755,6 +1771,11 @@ mod tests {
                 last_created: "Nov 2, 2026".into(),
                 last_created_timestamp: created_ts + 100,
             }),
+            suspended: false,
+            suspended_at: None,
+            suspended_reason: None,
+            abuse_score: 0,
+            abuse_level: "low".into(),
         };
 
         let mut rows = vec![

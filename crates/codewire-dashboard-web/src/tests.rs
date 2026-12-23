@@ -1147,6 +1147,11 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
         name: "<script>alert('org')</script>".into(),
         slug: "safe-org".into(),
         created: "2026-10-28".into(),
+        suspended: false,
+        suspended_at: String::new(),
+        suspended_reason: String::new(),
+        suspended_by: String::new(),
+        abuse_signals: crate::admin_connect::AdminAbuseSignalsView::default(),
         members: vec![AdminMemberRow {
             email: "<unsafe@example.test>".into(),
             role: "owner".into(),
@@ -1247,6 +1252,11 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
                 last_created: "Nov 20, 2026, 09:30 UTC".into(),
                 last_created_timestamp: 1_795_167_000,
             }),
+            suspended: false,
+            suspended_at: None,
+            suspended_reason: None,
+            abuse_score: 0,
+            abuse_level: "low".into(),
         }],
         sandbox_totals: Some(SandboxCountsView {
             created: 19,
@@ -1308,12 +1318,13 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
     assert!(body.contains("<span>Plan &amp; billing</span>"));
     assert!(body.contains("<span>Card on file</span>"));
     assert!(body.contains("<span>Credit</span>"));
+    assert!(body.contains("<span>Abuse risk</span>"));
     assert!(
         body.contains(r#"<span class="cw-status cw-status--quiet" data-tone="success">Yes</span>"#)
     );
     assert!(body.contains(r#"<td class="cw-table-num">$23.00</td>"#));
     assert!(body.contains(r#"<span class="cw-admin-org-slug">safe-org</span>"#));
-    assert_eq!(body.matches("<th scope=\"col\"").count(), 9);
+    assert_eq!(body.matches("<th scope=\"col\"").count(), 10);
     assert!(body.contains(r#"href="/admin/organizations/" aria-current="page">Organizations</a>"#));
     // The Sandbox totals across every organization, then each one's (#6086).
     for (label, value) in [
@@ -1352,6 +1363,11 @@ fn admin_organizations_template_says_when_the_sandbox_counts_are_unavailable() {
             url: "/admin/organizations/org_example/".into(),
             confidential_environments: None,
             sandboxes: None,
+            suspended: false,
+            suspended_at: None,
+            suspended_reason: None,
+            abuse_score: 0,
+            abuse_level: "low".into(),
         }],
         sandbox_totals: None,
     };
@@ -1711,6 +1727,11 @@ fn admin_accounts_and_organizations_templates_agree_on_card_and_credit_status() 
             url: "/admin/organizations/org_credit_only/".into(),
             confidential_environments: Some(false),
             sandboxes: None,
+            suspended: false,
+            suspended_at: None,
+            suspended_reason: None,
+            abuse_score: 0,
+            abuse_level: "low".into(),
         }],
         sandbox_totals: None,
     };

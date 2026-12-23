@@ -292,6 +292,11 @@ pub(crate) async fn resume_environment_core(
         "access denied",
     )
     .await?;
+    // Fail-closed: refuse waking a paused sandbox in a suspended organization.
+    {
+        let mut tx = state.pool.begin().await.map_err(AppError::from)?;
+        check_not_suspended_in(&mut tx, org_id).await?;
+    }
     let sleep_lock = lock_environment_sleep(&state.pool, env_id).await?;
     let outcome = async {
         let target = fetch_suspend_target(&state.pool, org_id, env_id).await?;

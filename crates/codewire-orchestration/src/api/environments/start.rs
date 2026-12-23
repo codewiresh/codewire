@@ -21,6 +21,12 @@ pub(crate) async fn start_environment_core(
     let env = fetch_env_summary(&state.pool, org_id, env_id).await?;
     require_bring_up_access(state, user, org_id, &env).await?;
     require_selected_secret_project_environment(&state.pool, org_id, &env.id).await?;
+    // Fail-closed: refuse start/retry for suspended organizations even on
+    // errored or pending environments that bypass admit_start.
+    {
+        let mut tx = state.pool.begin().await.map_err(AppError::from)?;
+        check_not_suspended_in(&mut tx, org_id).await?;
+    }
 
     let dispatch_ambiguous = AtomicBool::new(false);
     // The admitted operation outlives a dropped request, so it owns its inputs.

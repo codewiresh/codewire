@@ -3,7 +3,10 @@
 use anyhow::{Result, ensure};
 use sqlx::PgPool;
 
-use super::suspension::{suspend_account_core, unsuspend_account_core};
+use super::suspension::{
+    suspend_account_core, suspend_organization_core, unsuspend_account_core,
+    unsuspend_organization_core,
+};
 use super::*;
 use crate::api::environments::{OrgQuota, check_quota_in};
 use crate::test_database_support::TestDatabase;
@@ -334,6 +337,82 @@ async fn db_an_account_being_deleted_is_not_suspended() -> Result<()> {
         ensure!(!suspended, "an account being deleted was suspended");
         ensure!(suspended_organizations(pool).await?.is_empty());
         ensure!(audit_actions(pool).await?.is_empty());
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_direct_organization_suspend_and_unsuspend_kill_switch() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        seed(pool).await?;
+
+        let suspended = suspend_organization_core(pool, ADMIN, SHARED, "egress abuse spike")
+            .await
+            .map_err(app_error)?;
+        ensure!(
+            suspended.stopped_environments
+                == vec![format!("{SHARED}-partner"), format!("{SHARED}-running")]
+        );
+        ensure!(suspended.ports_restricted == 2);
+        ensure!(refusal(pool, SHARED).await?.as_deref() == Some("organization_suspended"));
+
+        let (reason, by, for_user): (Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT suspended_reason, suspended_by, suspended_for \
+                 FROM organizations WHERE id = $1",
+            )
+            .bind(SHARED)
+            .fetch_one(pool)
+            .await?;
+        ensure!(reason.as_deref() == Some("egress abuse spike"));
+        ensure!(by.as_deref() == Some(ADMIN));
+        ensure!(for_user.is_none());
+
+        let (desired, stop_reason): (String, Option<String>) =
+            sqlx::query_as("SELECT desired_state, stop_reason FROM environments WHERE id = $1")
+                .bind(format!("{SHARED}-running"))
+                .fetch_one(pool)
+                .await?;
+        ensure!(desired == "stopped");
+        ensure!(stop_reason.as_deref() == Some("suspended"));
+
+        let again = suspend_organization_core(pool, ADMIN, SHARED, "duplicate").await;
+        ensure!(matches!(again, Err(AppError::Conflict(_))), "{again:?}");
+
+        unsuspend_organization_core(pool, ADMIN, SHARED)
+            .await
+            .map_err(app_error)?;
+        ensure!(refusal(pool, SHARED).await?.is_none());
+        let (cleared_at, cleared_reason): (Option<time::OffsetDateTime>, Option<String>) =
+            sqlx::query_as(
+                "SELECT suspended_at, suspended_reason FROM organizations WHERE id = $1",
+            )
+            .bind(SHARED)
+            .fetch_one(pool)
+            .await?;
+        ensure!(cleared_at.is_none());
+        ensure!(cleared_reason.is_none());
+        let org_audit_actions: Vec<String> = sqlx::query_scalar(
+            "SELECT action FROM audit_logs \
+             WHERE user_id = $1 AND metadata->>'organization_id' = $2 \
+             ORDER BY timestamp, action",
+        )
+        .bind(ADMIN)
+        .bind(SHARED)
+        .fetch_all(pool)
+        .await?;
+        ensure!(
+            org_audit_actions
+                == [
+                    "admin.organization.suspended",
+                    "admin.organization.unsuspended"
+                ]
+        );
         Ok(())
     }
     .await;

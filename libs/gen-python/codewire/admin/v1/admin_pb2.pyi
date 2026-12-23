@@ -40,7 +40,7 @@ class GetStatsResponse(_message.Message):
     def __init__(self, total_environments: _Optional[int] = ..., active_environments: _Optional[int] = ..., monthly_cpu_hours: _Optional[float] = ..., monthly_memory_gb_hours: _Optional[float] = ..., monthly_cost_cents: _Optional[int] = ..., monthly_usage_nano_eur: _Optional[int] = ...) -> None: ...
 
 class Organization(_message.Message):
-    __slots__ = ("id", "name", "slug", "created_at", "billing_plan", "billing_status", "dedicated_cpu", "agent_chat", "automations", "gvisor_environments", "assistant_channels", "tailscale", "artifacts", "rex_hub", "mesh_inbox", "has_payment_method", "credit_balance_nano_eur", "otel_export", "usage_discount_bps")
+    __slots__ = ("id", "name", "slug", "created_at", "billing_plan", "billing_status", "dedicated_cpu", "agent_chat", "automations", "gvisor_environments", "assistant_channels", "tailscale", "artifacts", "rex_hub", "mesh_inbox", "has_payment_method", "credit_balance_nano_eur", "otel_export", "usage_discount_bps", "suspended_at", "suspended_reason", "suspended_by", "abuse_score", "abuse_level")
     ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     SLUG_FIELD_NUMBER: _ClassVar[int]
@@ -60,6 +60,11 @@ class Organization(_message.Message):
     CREDIT_BALANCE_NANO_EUR_FIELD_NUMBER: _ClassVar[int]
     OTEL_EXPORT_FIELD_NUMBER: _ClassVar[int]
     USAGE_DISCOUNT_BPS_FIELD_NUMBER: _ClassVar[int]
+    SUSPENDED_AT_FIELD_NUMBER: _ClassVar[int]
+    SUSPENDED_REASON_FIELD_NUMBER: _ClassVar[int]
+    SUSPENDED_BY_FIELD_NUMBER: _ClassVar[int]
+    ABUSE_SCORE_FIELD_NUMBER: _ClassVar[int]
+    ABUSE_LEVEL_FIELD_NUMBER: _ClassVar[int]
     id: str
     name: str
     slug: str
@@ -79,7 +84,12 @@ class Organization(_message.Message):
     credit_balance_nano_eur: int
     otel_export: bool
     usage_discount_bps: int
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., dedicated_cpu: bool = ..., agent_chat: bool = ..., automations: bool = ..., gvisor_environments: bool = ..., assistant_channels: bool = ..., tailscale: bool = ..., artifacts: bool = ..., rex_hub: bool = ..., mesh_inbox: bool = ..., has_payment_method: bool = ..., credit_balance_nano_eur: _Optional[int] = ..., otel_export: bool = ..., usage_discount_bps: _Optional[int] = ...) -> None: ...
+    suspended_at: _timestamp_pb2.Timestamp
+    suspended_reason: str
+    suspended_by: str
+    abuse_score: int
+    abuse_level: str
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., dedicated_cpu: bool = ..., agent_chat: bool = ..., automations: bool = ..., gvisor_environments: bool = ..., assistant_channels: bool = ..., tailscale: bool = ..., artifacts: bool = ..., rex_hub: bool = ..., mesh_inbox: bool = ..., has_payment_method: bool = ..., credit_balance_nano_eur: _Optional[int] = ..., otel_export: bool = ..., usage_discount_bps: _Optional[int] = ..., suspended_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., suspended_reason: _Optional[str] = ..., suspended_by: _Optional[str] = ..., abuse_score: _Optional[int] = ..., abuse_level: _Optional[str] = ...) -> None: ...
 
 class ListOrganizationsRequest(_message.Message):
     __slots__ = ()
@@ -480,20 +490,56 @@ class OrganizationApiKey(_message.Message):
     def __init__(self, name: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., last_used_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., disabled: bool = ..., expires_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class GetOrganizationOverviewResponse(_message.Message):
-    __slots__ = ("organization", "members", "billing", "quota", "usage", "api_keys")
+    __slots__ = ("organization", "members", "billing", "quota", "usage", "api_keys", "abuse_signals")
     ORGANIZATION_FIELD_NUMBER: _ClassVar[int]
     MEMBERS_FIELD_NUMBER: _ClassVar[int]
     BILLING_FIELD_NUMBER: _ClassVar[int]
     QUOTA_FIELD_NUMBER: _ClassVar[int]
     USAGE_FIELD_NUMBER: _ClassVar[int]
     API_KEYS_FIELD_NUMBER: _ClassVar[int]
+    ABUSE_SIGNALS_FIELD_NUMBER: _ClassVar[int]
     organization: Organization
     members: _containers.RepeatedCompositeFieldContainer[OrganizationMember]
     billing: OrganizationBilling
     quota: GetOrganizationEnvironmentQuotaResponse
     usage: OrganizationEnvironmentUsage
     api_keys: _containers.RepeatedCompositeFieldContainer[OrganizationApiKey]
-    def __init__(self, organization: _Optional[_Union[Organization, _Mapping]] = ..., members: _Optional[_Iterable[_Union[OrganizationMember, _Mapping]]] = ..., billing: _Optional[_Union[OrganizationBilling, _Mapping]] = ..., quota: _Optional[_Union[GetOrganizationEnvironmentQuotaResponse, _Mapping]] = ..., usage: _Optional[_Union[OrganizationEnvironmentUsage, _Mapping]] = ..., api_keys: _Optional[_Iterable[_Union[OrganizationApiKey, _Mapping]]] = ...) -> None: ...
+    abuse_signals: OrganizationAbuseSignals
+    def __init__(self, organization: _Optional[_Union[Organization, _Mapping]] = ..., members: _Optional[_Iterable[_Union[OrganizationMember, _Mapping]]] = ..., billing: _Optional[_Union[OrganizationBilling, _Mapping]] = ..., quota: _Optional[_Union[GetOrganizationEnvironmentQuotaResponse, _Mapping]] = ..., usage: _Optional[_Union[OrganizationEnvironmentUsage, _Mapping]] = ..., api_keys: _Optional[_Iterable[_Union[OrganizationApiKey, _Mapping]]] = ..., abuse_signals: _Optional[_Union[OrganizationAbuseSignals, _Mapping]] = ...) -> None: ...
+
+class AbuseSignalItem(_message.Message):
+    __slots__ = ("code", "label", "severity", "count", "detail")
+    CODE_FIELD_NUMBER: _ClassVar[int]
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    SEVERITY_FIELD_NUMBER: _ClassVar[int]
+    COUNT_FIELD_NUMBER: _ClassVar[int]
+    DETAIL_FIELD_NUMBER: _ClassVar[int]
+    code: str
+    label: str
+    severity: str
+    count: int
+    detail: str
+    def __init__(self, code: _Optional[str] = ..., label: _Optional[str] = ..., severity: _Optional[str] = ..., count: _Optional[int] = ..., detail: _Optional[str] = ...) -> None: ...
+
+class OrganizationAbuseSignals(_message.Message):
+    __slots__ = ("score", "level", "egress_refusals_24h", "anti_abuse_signals_24h", "rate_limit_bursts_24h", "failed_sandboxes_24h", "signals", "evaluated_at")
+    SCORE_FIELD_NUMBER: _ClassVar[int]
+    LEVEL_FIELD_NUMBER: _ClassVar[int]
+    EGRESS_REFUSALS_24H_FIELD_NUMBER: _ClassVar[int]
+    ANTI_ABUSE_SIGNALS_24H_FIELD_NUMBER: _ClassVar[int]
+    RATE_LIMIT_BURSTS_24H_FIELD_NUMBER: _ClassVar[int]
+    FAILED_SANDBOXES_24H_FIELD_NUMBER: _ClassVar[int]
+    SIGNALS_FIELD_NUMBER: _ClassVar[int]
+    EVALUATED_AT_FIELD_NUMBER: _ClassVar[int]
+    score: int
+    level: str
+    egress_refusals_24h: int
+    anti_abuse_signals_24h: int
+    rate_limit_bursts_24h: int
+    failed_sandboxes_24h: int
+    signals: _containers.RepeatedCompositeFieldContainer[AbuseSignalItem]
+    evaluated_at: _timestamp_pb2.Timestamp
+    def __init__(self, score: _Optional[int] = ..., level: _Optional[str] = ..., egress_refusals_24h: _Optional[int] = ..., anti_abuse_signals_24h: _Optional[int] = ..., rate_limit_bursts_24h: _Optional[int] = ..., failed_sandboxes_24h: _Optional[int] = ..., signals: _Optional[_Iterable[_Union[AbuseSignalItem, _Mapping]]] = ..., evaluated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class GetDefaultEnvironmentQuotaRequest(_message.Message):
     __slots__ = ()
@@ -920,6 +966,38 @@ class UnsuspendAccountResponse(_message.Message):
     account_id: str
     unsuspended_organization_ids: _containers.RepeatedScalarFieldContainer[str]
     def __init__(self, account_id: _Optional[str] = ..., unsuspended_organization_ids: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class AdminSuspendOrganizationRequest(_message.Message):
+    __slots__ = ("organization_id", "reason")
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    reason: str
+    def __init__(self, organization_id: _Optional[str] = ..., reason: _Optional[str] = ...) -> None: ...
+
+class AdminSuspendOrganizationResponse(_message.Message):
+    __slots__ = ("organization_id", "stopped_environment_ids", "ports_restricted", "suspended_at")
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    STOPPED_ENVIRONMENT_IDS_FIELD_NUMBER: _ClassVar[int]
+    PORTS_RESTRICTED_FIELD_NUMBER: _ClassVar[int]
+    SUSPENDED_AT_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    stopped_environment_ids: _containers.RepeatedScalarFieldContainer[str]
+    ports_restricted: int
+    suspended_at: _timestamp_pb2.Timestamp
+    def __init__(self, organization_id: _Optional[str] = ..., stopped_environment_ids: _Optional[_Iterable[str]] = ..., ports_restricted: _Optional[int] = ..., suspended_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class AdminUnsuspendOrganizationRequest(_message.Message):
+    __slots__ = ("organization_id",)
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    def __init__(self, organization_id: _Optional[str] = ...) -> None: ...
+
+class AdminUnsuspendOrganizationResponse(_message.Message):
+    __slots__ = ("organization_id",)
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    def __init__(self, organization_id: _Optional[str] = ...) -> None: ...
 
 class NodeMaintenanceSandbox(_message.Message):
     __slots__ = ("environment_id", "organization_id", "environment_name", "runtime_profile", "action", "phase", "error_message", "target_node")

@@ -2,7 +2,8 @@ use std::{collections::HashSet, time::Duration};
 
 use axum::http::HeaderValue;
 use codewire_admin_proto::codewire::admin::v1::{
-    AdjustOrganizationCreditRequest, AdminServiceClient, BillingCatalogServiceClient,
+    AdjustOrganizationCreditRequest, AdminServiceClient, AdminSuspendOrganizationRequest,
+    AdminUnsuspendOrganizationRequest, BillingCatalogServiceClient,
     ClearOrganizationEnvironmentQuotaRequest, CreatePlanRequest, CreatePriceRequest,
     EnvironmentQuota, FeedbackEntry, FeedbackSender, GetCatalogRequest,
     GetDefaultEnvironmentQuotaRequest, GetOrganizationDefaultCardRequest,
@@ -230,6 +231,11 @@ pub struct AdminOrganizationRow {
     pub confidential_environments: Option<bool>,
     /// Its Sandboxes (#6086); `None` while the counts cannot be read.
     pub sandboxes: Option<OrganizationSandboxes>,
+    pub suspended: bool,
+    pub suspended_at: Option<String>,
+    pub suspended_reason: Option<String>,
+    pub abuse_score: i32,
+    pub abuse_level: String,
 }
 
 pub fn is_inactive_billing_status(status: &str) -> bool {
@@ -352,6 +358,31 @@ impl AdminOrganizationRow {
             .as_ref()
             .map(|s| s.last_created_timestamp)
             .unwrap_or(0)
+    }
+
+    pub fn abuse_level_label(&self) -> &'static str {
+        abuse_level_label(&self.abuse_level)
+    }
+
+    pub fn abuse_level_tone(&self) -> &'static str {
+        abuse_level_tone(&self.abuse_level)
+    }
+}
+
+pub fn abuse_level_label(level: &str) -> &'static str {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "critical" => "Critical",
+        "high" => "High",
+        "elevated" => "Elevated",
+        _ => "Low",
+    }
+}
+
+pub fn abuse_level_tone(level: &str) -> &'static str {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "critical" | "high" => "danger",
+        "elevated" => "warning",
+        _ => "success",
     }
 }
 
@@ -511,12 +542,48 @@ pub struct AdminCreditRow {
     pub note: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AdminAbuseSignalItemView {
+    pub code: String,
+    pub label: String,
+    pub severity: String,
+    pub count: i64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AdminAbuseSignalsView {
+    pub score: i32,
+    pub level: String,
+    pub egress_refusals_24h: i64,
+    pub anti_abuse_signals_24h: i64,
+    pub rate_limit_bursts_24h: i64,
+    pub failed_sandboxes_24h: i64,
+    pub signals: Vec<AdminAbuseSignalItemView>,
+    pub evaluated_at: String,
+}
+
+impl AdminAbuseSignalsView {
+    pub fn level_label(&self) -> &'static str {
+        abuse_level_label(&self.level)
+    }
+
+    pub fn level_tone(&self) -> &'static str {
+        abuse_level_tone(&self.level)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct AdminOrganizationView {
     pub id: String,
     pub name: String,
     pub slug: String,
     pub created: String,
+    pub suspended: bool,
+    pub suspended_at: String,
+    pub suspended_reason: String,
+    pub suspended_by: String,
+    pub abuse_signals: AdminAbuseSignalsView,
     pub members: Vec<AdminMemberRow>,
     pub billing_plan: String,
     pub billing_status: String,
@@ -1044,6 +1111,41 @@ pub async fn unsuspend_account(
     Ok(())
 }
 
+/// Suspends an organization directly (kill-switch): blocks creates/starts/sessions,
+/// stops running Sandboxes, narrows exposed ports, and writes an audit entry.
+/// Returns the number of running Sandboxes requested to stop.
+pub async fn suspend_organization(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization_id: String,
+    reason: String,
+) -> Result<usize, ConnectError> {
+    let response = admin_client(state, cookie)
+        .admin_suspend_organization(AdminSuspendOrganizationRequest {
+            organization_id,
+            reason,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(response.stopped_environment_ids.len())
+}
+
+/// Clears an organization's suspension and writes an audit entry.
+pub async fn unsuspend_organization(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization_id: String,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .admin_unsuspend_organization(AdminUnsuspendOrganizationRequest {
+            organization_id,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
 pub async fn preview_migration(
     state: &AppState,
     cookie: HeaderValue,
@@ -1159,6 +1261,10 @@ pub async fn organizations(
                 .created_at
                 .into_option()
                 .map(|value| value.seconds);
+            let suspended_seconds = organization
+                .suspended_at
+                .into_option()
+                .map(|value| value.seconds);
             AdminOrganizationRow {
                 sandboxes: sandboxes
                     .as_ref()
@@ -1176,6 +1282,15 @@ pub async fn organizations(
                 usage_discount_bps: organization.usage_discount_bps,
                 created: timestamp_text(created_seconds),
                 created_timestamp: created_seconds.unwrap_or(0),
+                suspended: suspended_seconds.is_some(),
+                suspended_at: suspended_seconds.map(|s| timestamp_text(Some(s))),
+                suspended_reason: organization.suspended_reason,
+                abuse_score: organization.abuse_score,
+                abuse_level: if organization.abuse_level.is_empty() {
+                    "low".to_owned()
+                } else {
+                    organization.abuse_level
+                },
             }
         })
         .collect();
@@ -1203,6 +1318,11 @@ pub async fn organization(
     let billing = response.billing.into_option().unwrap_or_default();
     let quota = response.quota.into_option().unwrap_or_default();
     let usage = response.usage.into_option().unwrap_or_default();
+    let abuse = response.abuse_signals.into_option().unwrap_or_default();
+    let suspended_seconds = organization
+        .suspended_at
+        .into_option()
+        .map(|value| value.seconds);
     let quota_source = quota_source_label(
         &billing.rate_card,
         quota.explicit.is_set(),
@@ -1229,6 +1349,36 @@ pub async fn organization(
                 .into_option()
                 .map(|value| value.seconds),
         ),
+        suspended: suspended_seconds.is_some(),
+        suspended_at: suspended_seconds
+            .map(|s| timestamp_text(Some(s)))
+            .unwrap_or_default(),
+        suspended_reason: organization.suspended_reason.unwrap_or_default(),
+        suspended_by: organization.suspended_by.unwrap_or_default(),
+        abuse_signals: AdminAbuseSignalsView {
+            score: abuse.score,
+            level: if abuse.level.is_empty() {
+                "low".to_owned()
+            } else {
+                abuse.level
+            },
+            egress_refusals_24h: abuse.egress_refusals_24h,
+            anti_abuse_signals_24h: abuse.anti_abuse_signals_24h,
+            rate_limit_bursts_24h: abuse.rate_limit_bursts_24h,
+            failed_sandboxes_24h: abuse.failed_sandboxes_24h,
+            signals: abuse
+                .signals
+                .into_iter()
+                .map(|item| AdminAbuseSignalItemView {
+                    code: item.code,
+                    label: item.label,
+                    severity: item.severity,
+                    count: item.count,
+                    detail: item.detail,
+                })
+                .collect(),
+            evaluated_at: timestamp_text(abuse.evaluated_at.into_option().map(|v| v.seconds)),
+        },
         members: response
             .members
             .into_iter()
@@ -2106,6 +2256,11 @@ mod tests {
             url: "/admin/organizations/org_synthetic/".into(),
             confidential_environments: Some(false),
             sandboxes: None,
+            suspended: false,
+            suspended_at: None,
+            suspended_reason: None,
+            abuse_score: 0,
+            abuse_level: "low".into(),
         };
 
         let credit_only = mk("none", "none", false, 25_000_000_000);

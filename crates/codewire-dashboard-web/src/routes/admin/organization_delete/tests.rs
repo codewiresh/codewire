@@ -526,6 +526,11 @@ fn deletion_started_message_names_the_organization_when_present() {
             url: format!("/admin/organizations/{ORG_ID}/"),
             confidential_environments: None,
             sandboxes: None,
+            suspended: false,
+            suspended_at: None,
+            suspended_reason: None,
+            abuse_score: 0,
+            abuse_level: "low".into(),
         }],
         sandbox_totals: None,
     };

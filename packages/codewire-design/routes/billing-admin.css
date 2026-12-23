@@ -152,6 +152,20 @@ dl.cw-stat-grid { margin: 0; }
 .cw-admin-plan-name { color: var(--fg-primary); font-weight: var(--weight-medium); }
 .cw-admin-running-active { color: var(--fg-heading); font-weight: var(--weight-medium); }
 .cw-admin-sandbox-sub { display: block; color: var(--fg-tertiary); font-size: var(--text-small); }
+.cw-admin-abuse-cell { display: inline-flex; align-items: center; gap: var(--space-1-5); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+/* Abuse score & signals card and organization suspension kill-switch. */
+.cw-abuse-head-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.cw-abuse-score-pill { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.cw-abuse-signals-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.cw-abuse-signal-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3); border: var(--border-width) solid var(--border); border-radius: var(--radius-md); background: var(--bg-base); }
+.cw-abuse-signal-main { display: grid; gap: var(--space-0-5); min-width: 0; }
+.cw-abuse-signal-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-weight: var(--weight-medium); }
+.cw-abuse-signal-detail { margin: 0; color: var(--fg-secondary); font-size: var(--text-small); }
+.cw-abuse-signal-count { font-family: var(--font-mono); font-size: var(--text-body); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
+.cw-suspend-panel { display: grid; gap: var(--space-3); padding-top: var(--space-3); border-top: var(--border-width) solid var(--border-subtle); }
+.cw-suspend-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: var(--space-3); }
+.cw-org-suspend-meta { margin: 0; color: var(--fg-secondary); font-size: var(--text-small); }
 
 /* Account access requests. */
 .cw-access-table td > strong, .cw-access-email { display: block; }
@@ -215,5 +229,6 @@ dl.cw-stat-grid { margin: 0; }
   .cw-catalog-form, .cw-plan-form, .cw-price-form { grid-template-columns: minmax(0, 1fr); }
   .cw-admin-control-row { flex-direction: column; align-items: stretch; }
   .cw-admin-control-row > .cw-field, .cw-admin-control-row > .cw-field--wide { flex: 1 1 auto; }
+  .cw-suspend-form { grid-template-columns: minmax(0, 1fr); }
   .cw-audit-table { min-width: 44rem; }
 }

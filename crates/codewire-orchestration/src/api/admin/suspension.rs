@@ -48,6 +48,24 @@ pub struct AccountUnsuspension {
     pub unsuspended_organizations: Vec<String>,
 }
 
+/// What a direct organization suspension changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrganizationSuspension {
+    /// Running or starting environments marked to stop/quarantine.
+    pub stopped_environments: Vec<String>,
+    /// Public or organization-wide ports narrowed to their creator.
+    pub ports_restricted: u64,
+    /// When the suspension was recorded.
+    pub suspended_at: time::OffsetDateTime,
+}
+
+#[derive(sqlx::FromRow)]
+struct LockedOrganizationSuspension {
+    deletion_state: String,
+    suspended_at: Option<time::OffsetDateTime>,
+    suspended_reason: Option<String>,
+}
+
 #[derive(sqlx::FromRow)]
 struct OwnedOrganization {
     org_id: String,
@@ -189,12 +207,14 @@ pub(crate) async fn suspend_account_core(
 
     let (sole, shared) = owned_organizations(&mut transaction, user_id).await?;
     sqlx::query(
-        "UPDATE organizations SET suspended_at = NOW(), suspended_by = $2, suspended_for = $3 \
+        "UPDATE organizations SET suspended_at = NOW(), suspended_by = $2, \
+         suspended_for = $3, suspended_reason = $4 \
          WHERE id = ANY($1) AND suspended_at IS NULL",
     )
     .bind(&sole)
     .bind(admin_user_id)
     .bind(user_id)
+    .bind(reason)
     .execute(&mut *transaction)
     .await
     .map_err(failure("suspend organizations"))?;
@@ -288,7 +308,7 @@ pub(crate) async fn unsuspend_account_core(
     .map_err(failure("unsuspend account"))?;
     let mut unsuspended: Vec<String> = sqlx::query_scalar(
         "UPDATE organizations SET suspended_at = NULL, suspended_by = NULL, \
-         suspended_for = NULL WHERE suspended_for = $1 RETURNING id",
+         suspended_for = NULL, suspended_reason = NULL WHERE suspended_for = $1 RETURNING id",
     )
     .bind(user_id)
     .fetch_all(&mut *transaction)
@@ -310,4 +330,183 @@ pub(crate) async fn unsuspend_account_core(
     Ok(AccountUnsuspension {
         unsuspended_organizations: unsuspended,
     })
+}
+
+async fn audit_organization(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    action: &str,
+    admin_user_id: &str,
+    metadata: serde_json::Value,
+) -> AppResult<()> {
+    sqlx::query(
+        r#"INSERT INTO audit_logs (id, timestamp, action, user_id, metadata, severity)
+           VALUES (gen_random_uuid()::text, NOW(), $1, $2, $3, 'warn')"#,
+    )
+    .bind(action)
+    .bind(admin_user_id)
+    .bind(metadata)
+    .execute(&mut **transaction)
+    .await
+    .map_err(failure("record organization suspension audit"))?;
+    Ok(())
+}
+
+/// Suspends one organization directly: records `suspended_at`/`suspended_by`/
+/// `suspended_reason`, marks running/starting environments to stop/quarantine,
+/// narrows public and organization-wide ports to their creator, and writes an
+/// audit log entry in one transaction.
+pub(crate) async fn suspend_organization_core(
+    pool: &sqlx::PgPool,
+    admin_user_id: &str,
+    organization_id: &str,
+    reason: &str,
+) -> AppResult<OrganizationSuspension> {
+    let reason = reason.trim();
+    if reason.is_empty() || reason.chars().count() > MAX_SUSPENSION_REASON_CHARS {
+        return Err(invalid("/reason", "say why, in at most 2000 characters"));
+    }
+    let mut transaction = pool
+        .begin()
+        .await
+        .map_err(failure("begin organization suspension"))?;
+    let org: LockedOrganizationSuspension = sqlx::query_as(
+        "SELECT deletion_state, suspended_at, suspended_reason \
+         FROM organizations WHERE id = $1 FOR UPDATE",
+    )
+    .bind(organization_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(failure("lock organization"))?
+    .ok_or_else(|| AppError::NotFound("organization not found".into()))?;
+    if org.deletion_state != "active" {
+        return Err(AppError::Conflict(
+            "this organization is being deleted".into(),
+        ));
+    }
+    if org.suspended_at.is_some() {
+        return Err(AppError::Conflict(
+            "this organization is already suspended".into(),
+        ));
+    }
+    let suspended_at: time::OffsetDateTime = sqlx::query_scalar(
+        "UPDATE organizations \
+         SET suspended_at = NOW(), suspended_by = $2, suspended_reason = $3, suspended_for = NULL \
+         WHERE id = $1 \
+         RETURNING suspended_at",
+    )
+    .bind(organization_id)
+    .bind(admin_user_id)
+    .bind(reason)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(failure("suspend organization"))?;
+
+    let mut stopped_environments: Vec<String> = sqlx::query_scalar(
+        "UPDATE environments \
+         SET desired_state = 'stopped', stop_reason = 'suspended', state_changed_at = NOW() \
+         WHERE org_id = $1 \
+           AND desired_state = 'started' \
+           AND state NOT IN ('destroyed', 'destroying', 'error', 'stopped', 'archived') \
+         RETURNING id",
+    )
+    .bind(organization_id)
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(failure(
+        "stop running environments for suspended organization",
+    ))?;
+    stopped_environments.sort();
+
+    let ports_restricted = sqlx::query(
+        r#"UPDATE environment_ports p SET access = 'creator'
+           FROM environments e
+           WHERE p.environment_id = e.id AND p.access <> 'creator'
+             AND e.org_id = $1"#,
+    )
+    .bind(organization_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(failure("restrict organization ports"))?
+    .rows_affected();
+
+    audit_organization(
+        &mut transaction,
+        "admin.organization.suspended",
+        admin_user_id,
+        serde_json::json!({
+            "organization_id": organization_id,
+            "reason": reason,
+            "stopped_environments": stopped_environments,
+            "ports_restricted": ports_restricted,
+        }),
+    )
+    .await?;
+
+    transaction
+        .commit()
+        .await
+        .map_err(failure("commit organization suspension"))?;
+    Ok(OrganizationSuspension {
+        stopped_environments,
+        ports_restricted,
+        suspended_at,
+    })
+}
+
+/// Clears an organization's suspension and records an audit entry. Stopped
+/// environments stay stopped and narrowed ports stay with their creator.
+pub(crate) async fn unsuspend_organization_core(
+    pool: &sqlx::PgPool,
+    admin_user_id: &str,
+    organization_id: &str,
+) -> AppResult<()> {
+    let mut transaction = pool
+        .begin()
+        .await
+        .map_err(failure("begin organization unsuspension"))?;
+    let org: LockedOrganizationSuspension = sqlx::query_as(
+        "SELECT deletion_state, suspended_at, suspended_reason \
+         FROM organizations WHERE id = $1 FOR UPDATE",
+    )
+    .bind(organization_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(failure("lock organization"))?
+    .ok_or_else(|| AppError::NotFound("organization not found".into()))?;
+    if org.deletion_state != "active" {
+        return Err(AppError::Conflict(
+            "this organization is being deleted".into(),
+        ));
+    }
+    if org.suspended_at.is_none() {
+        return Err(AppError::Conflict(
+            "this organization is not suspended".into(),
+        ));
+    }
+    sqlx::query(
+        "UPDATE organizations \
+         SET suspended_at = NULL, suspended_by = NULL, suspended_reason = NULL, suspended_for = NULL \
+         WHERE id = $1",
+    )
+    .bind(organization_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(failure("unsuspend organization"))?;
+
+    audit_organization(
+        &mut transaction,
+        "admin.organization.unsuspended",
+        admin_user_id,
+        serde_json::json!({
+            "organization_id": organization_id,
+            "previous_reason": org.suspended_reason,
+        }),
+    )
+    .await?;
+
+    transaction
+        .commit()
+        .await
+        .map_err(failure("commit organization unsuspension"))?;
+    Ok(())
 }

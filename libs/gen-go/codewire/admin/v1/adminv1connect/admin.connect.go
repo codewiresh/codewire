@@ -131,6 +131,12 @@ const (
 	// AdminServiceUnsuspendAccountProcedure is the fully-qualified name of the AdminService's
 	// UnsuspendAccount RPC.
 	AdminServiceUnsuspendAccountProcedure = "/codewire.admin.v1.AdminService/UnsuspendAccount"
+	// AdminServiceAdminSuspendOrganizationProcedure is the fully-qualified name of the AdminService's
+	// AdminSuspendOrganization RPC.
+	AdminServiceAdminSuspendOrganizationProcedure = "/codewire.admin.v1.AdminService/AdminSuspendOrganization"
+	// AdminServiceAdminUnsuspendOrganizationProcedure is the fully-qualified name of the AdminService's
+	// AdminUnsuspendOrganization RPC.
+	AdminServiceAdminUnsuspendOrganizationProcedure = "/codewire.admin.v1.AdminService/AdminUnsuspendOrganization"
 	// AdminServicePrepareNodeMaintenanceProcedure is the fully-qualified name of the AdminService's
 	// PrepareNodeMaintenance RPC.
 	AdminServicePrepareNodeMaintenanceProcedure = "/codewire.admin.v1.AdminService/PrepareNodeMaintenance"
@@ -300,6 +306,15 @@ type AdminServiceClient interface {
 	// nothing suspension revoked or stopped: the person signs in again and
 	// creates new API keys, and environments stay stopped.
 	UnsuspendAccount(context.Context, *connect.Request[v1.UnsuspendAccountRequest]) (*connect.Response[v1.UnsuspendAccountResponse], error)
+	// AdminSuspendOrganization is the one-click kill-switch for an organization:
+	// marks the organization suspended with a reason, blocks creates, starts and
+	// sessions, stops and quarantines its running Sandboxes, narrows public and
+	// organization-wide ports to their creator, and writes an audit entry.
+	AdminSuspendOrganization(context.Context, *connect.Request[v1.AdminSuspendOrganizationRequest]) (*connect.Response[v1.AdminSuspendOrganizationResponse], error)
+	// AdminUnsuspendOrganization clears an organization's suspension and writes
+	// an audit entry. Stopped Sandboxes stay stopped and narrowed ports stay
+	// with their creator.
+	AdminUnsuspendOrganization(context.Context, *connect.Request[v1.AdminUnsuspendOrganizationRequest]) (*connect.Response[v1.AdminUnsuspendOrganizationResponse], error)
 	// PrepareNodeMaintenance discovers live Sandboxes on a node, queues
 	// pre-maintenance notifications for affected owners, and requests
 	// hibernate_maintenance on every running standard Sandbox on that node so
@@ -563,6 +578,18 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("UnsuspendAccount")),
 			connect.WithClientOptions(opts...),
 		),
+		adminSuspendOrganization: connect.NewClient[v1.AdminSuspendOrganizationRequest, v1.AdminSuspendOrganizationResponse](
+			httpClient,
+			baseURL+AdminServiceAdminSuspendOrganizationProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("AdminSuspendOrganization")),
+			connect.WithClientOptions(opts...),
+		),
+		adminUnsuspendOrganization: connect.NewClient[v1.AdminUnsuspendOrganizationRequest, v1.AdminUnsuspendOrganizationResponse](
+			httpClient,
+			baseURL+AdminServiceAdminUnsuspendOrganizationProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("AdminUnsuspendOrganization")),
+			connect.WithClientOptions(opts...),
+		),
 		prepareNodeMaintenance: connect.NewClient[v1.PrepareNodeMaintenanceRequest, v1.PrepareNodeMaintenanceResponse](
 			httpClient,
 			baseURL+AdminServicePrepareNodeMaintenanceProcedure,
@@ -656,6 +683,8 @@ type adminServiceClient struct {
 	adjustOrganizationCredit          *connect.Client[v1.AdjustOrganizationCreditRequest, v1.AdjustOrganizationCreditResponse]
 	suspendAccount                    *connect.Client[v1.SuspendAccountRequest, v1.SuspendAccountResponse]
 	unsuspendAccount                  *connect.Client[v1.UnsuspendAccountRequest, v1.UnsuspendAccountResponse]
+	adminSuspendOrganization          *connect.Client[v1.AdminSuspendOrganizationRequest, v1.AdminSuspendOrganizationResponse]
+	adminUnsuspendOrganization        *connect.Client[v1.AdminUnsuspendOrganizationRequest, v1.AdminUnsuspendOrganizationResponse]
 	prepareNodeMaintenance            *connect.Client[v1.PrepareNodeMaintenanceRequest, v1.PrepareNodeMaintenanceResponse]
 	getNodeMaintenanceStatus          *connect.Client[v1.GetNodeMaintenanceStatusRequest, v1.GetNodeMaintenanceStatusResponse]
 	completeNodeMaintenance           *connect.Client[v1.CompleteNodeMaintenanceRequest, v1.CompleteNodeMaintenanceResponse]
@@ -844,6 +873,16 @@ func (c *adminServiceClient) UnsuspendAccount(ctx context.Context, req *connect.
 	return c.unsuspendAccount.CallUnary(ctx, req)
 }
 
+// AdminSuspendOrganization calls codewire.admin.v1.AdminService.AdminSuspendOrganization.
+func (c *adminServiceClient) AdminSuspendOrganization(ctx context.Context, req *connect.Request[v1.AdminSuspendOrganizationRequest]) (*connect.Response[v1.AdminSuspendOrganizationResponse], error) {
+	return c.adminSuspendOrganization.CallUnary(ctx, req)
+}
+
+// AdminUnsuspendOrganization calls codewire.admin.v1.AdminService.AdminUnsuspendOrganization.
+func (c *adminServiceClient) AdminUnsuspendOrganization(ctx context.Context, req *connect.Request[v1.AdminUnsuspendOrganizationRequest]) (*connect.Response[v1.AdminUnsuspendOrganizationResponse], error) {
+	return c.adminUnsuspendOrganization.CallUnary(ctx, req)
+}
+
 // PrepareNodeMaintenance calls codewire.admin.v1.AdminService.PrepareNodeMaintenance.
 func (c *adminServiceClient) PrepareNodeMaintenance(ctx context.Context, req *connect.Request[v1.PrepareNodeMaintenanceRequest]) (*connect.Response[v1.PrepareNodeMaintenanceResponse], error) {
 	return c.prepareNodeMaintenance.CallUnary(ctx, req)
@@ -1029,6 +1068,15 @@ type AdminServiceHandler interface {
 	// nothing suspension revoked or stopped: the person signs in again and
 	// creates new API keys, and environments stay stopped.
 	UnsuspendAccount(context.Context, *connect.Request[v1.UnsuspendAccountRequest]) (*connect.Response[v1.UnsuspendAccountResponse], error)
+	// AdminSuspendOrganization is the one-click kill-switch for an organization:
+	// marks the organization suspended with a reason, blocks creates, starts and
+	// sessions, stops and quarantines its running Sandboxes, narrows public and
+	// organization-wide ports to their creator, and writes an audit entry.
+	AdminSuspendOrganization(context.Context, *connect.Request[v1.AdminSuspendOrganizationRequest]) (*connect.Response[v1.AdminSuspendOrganizationResponse], error)
+	// AdminUnsuspendOrganization clears an organization's suspension and writes
+	// an audit entry. Stopped Sandboxes stay stopped and narrowed ports stay
+	// with their creator.
+	AdminUnsuspendOrganization(context.Context, *connect.Request[v1.AdminUnsuspendOrganizationRequest]) (*connect.Response[v1.AdminUnsuspendOrganizationResponse], error)
 	// PrepareNodeMaintenance discovers live Sandboxes on a node, queues
 	// pre-maintenance notifications for affected owners, and requests
 	// hibernate_maintenance on every running standard Sandbox on that node so
@@ -1288,6 +1336,18 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("UnsuspendAccount")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceAdminSuspendOrganizationHandler := connect.NewUnaryHandler(
+		AdminServiceAdminSuspendOrganizationProcedure,
+		svc.AdminSuspendOrganization,
+		connect.WithSchema(adminServiceMethods.ByName("AdminSuspendOrganization")),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceAdminUnsuspendOrganizationHandler := connect.NewUnaryHandler(
+		AdminServiceAdminUnsuspendOrganizationProcedure,
+		svc.AdminUnsuspendOrganization,
+		connect.WithSchema(adminServiceMethods.ByName("AdminUnsuspendOrganization")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServicePrepareNodeMaintenanceHandler := connect.NewUnaryHandler(
 		AdminServicePrepareNodeMaintenanceProcedure,
 		svc.PrepareNodeMaintenance,
@@ -1411,6 +1471,10 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceSuspendAccountHandler.ServeHTTP(w, r)
 		case AdminServiceUnsuspendAccountProcedure:
 			adminServiceUnsuspendAccountHandler.ServeHTTP(w, r)
+		case AdminServiceAdminSuspendOrganizationProcedure:
+			adminServiceAdminSuspendOrganizationHandler.ServeHTTP(w, r)
+		case AdminServiceAdminUnsuspendOrganizationProcedure:
+			adminServiceAdminUnsuspendOrganizationHandler.ServeHTTP(w, r)
 		case AdminServicePrepareNodeMaintenanceProcedure:
 			adminServicePrepareNodeMaintenanceHandler.ServeHTTP(w, r)
 		case AdminServiceGetNodeMaintenanceStatusProcedure:
@@ -1568,6 +1632,14 @@ func (UnimplementedAdminServiceHandler) SuspendAccount(context.Context, *connect
 
 func (UnimplementedAdminServiceHandler) UnsuspendAccount(context.Context, *connect.Request[v1.UnsuspendAccountRequest]) (*connect.Response[v1.UnsuspendAccountResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.UnsuspendAccount is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) AdminSuspendOrganization(context.Context, *connect.Request[v1.AdminSuspendOrganizationRequest]) (*connect.Response[v1.AdminSuspendOrganizationResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.AdminSuspendOrganization is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) AdminUnsuspendOrganization(context.Context, *connect.Request[v1.AdminUnsuspendOrganizationRequest]) (*connect.Response[v1.AdminUnsuspendOrganizationResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.AdminUnsuspendOrganization is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) PrepareNodeMaintenance(context.Context, *connect.Request[v1.PrepareNodeMaintenanceRequest]) (*connect.Response[v1.PrepareNodeMaintenanceResponse], error) {
