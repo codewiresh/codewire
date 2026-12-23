@@ -202,7 +202,10 @@ const NETWORK_WORKER_PROGRESS_FRAME_LIMIT: usize = 64;
 const NETWORK_WORKER_HANDSHAKE_ATTEMPT_LIMIT: usize = 8;
 const INGRESS_CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const HOST_PORT_ACCEPT_QUEUE: usize = 64;
-const VMM_CASCADE_EXIT_TIMEOUT: Duration = Duration::from_millis(250);
+// Guest poweroff stops the guest network agent before sync/unmount/reboot, so
+// a cascading helper exit can lead the VMM's clean exit by ~0.5–1 s on backed
+// disks.
+const VMM_CASCADE_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const DIRECT_SHARE_SOURCE_FD: RawFd = 3;
 #[cfg(target_os = "linux")]
@@ -6526,6 +6529,24 @@ mod tests {
             ExitClass::VmmFailure(_)
         ));
         delayed_kill.await.unwrap();
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cascading_vmm_exit_after_egress_broker_failure_reports_guest_shutdown() {
+        let (mut child, process) = spawn_admitted_sleep("0.4").await;
+
+        assert_eq!(
+            prioritize_exited_vmm(
+                &process,
+                &mut child,
+                ExitClass::EgressBrokerFailure(crate::process_end::ProcessEnd::Code(72)),
+            )
+            .await
+            .unwrap(),
+            ExitClass::GuestShutdown
+        );
         assert!(child.try_wait().unwrap().is_some());
     }
 

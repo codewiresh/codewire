@@ -325,6 +325,10 @@ async fn run_prepared_product_worker<B: EgressBroker>(
         generation,
         (broker.late_answer_watch(), Some(worker_drops.watch())),
     ));
+    // Keep the broker IPC sessions open until the worker itself returns so a
+    // session EOF does not make the egress broker exit with code 72 ahead of
+    // this worker.
+    let _broker_guard = Arc::clone(&broker);
     let session = async move {
         run_network_session_with_drops(
             network,
@@ -346,10 +350,13 @@ async fn run_prepared_product_worker<B: EgressBroker>(
     tokio::pin!(session);
     tokio::select! {
         result = &mut session => {
-            if let Err(error) = &result {
-                let _ = publish_product_worker_status(&status, error.startup_failure().message());
+            if let Err(error) = &result
+                && publish_product_worker_status(&status, error.startup_failure().message()).is_ok()
+            {
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, &mut control_task).await;
+            } else {
+                control_task.abort();
             }
-            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, &mut control_task).await;
             result
         }
         result = &mut control_task => {
@@ -760,5 +767,67 @@ mod tests {
                 .windows(TOKEN.len())
                 .any(|window| window == TOKEN.as_bytes())
         );
+    }
+
+    #[tokio::test]
+    async fn session_eof_after_ready_exits_without_waiting_for_control_timeout() {
+        let (vm_id, generation) = identity();
+        let worker_key = NetworkKey::derive(TOKEN, vm_id, generation).unwrap();
+        let guest_key = NetworkKey::derive(TOKEN, vm_id, generation).unwrap();
+        let (runner_bootstrap, worker_bootstrap) = StdUnixStream::pair().unwrap();
+        let (guest_net, worker_net) = StdUnixStream::pair().unwrap();
+        send_worker_network_descriptor(runner_bootstrap.as_raw_fd(), worker_net.as_raw_fd())
+            .unwrap();
+        drop(worker_net);
+
+        runner_bootstrap.set_nonblocking(true).unwrap();
+        guest_net.set_nonblocking(true).unwrap();
+        let mut runner_control = tokio::net::UnixStream::from_std(runner_bootstrap).unwrap();
+        let mut guest_stream = tokio::net::UnixStream::from_std(guest_net).unwrap();
+
+        let broker = Arc::new(codewire_egress_worker::session::DenyBroker);
+        let worker_broker = Arc::clone(&broker);
+        let mut worker = tokio::spawn(run_prepared_product_worker(
+            worker_bootstrap,
+            ProductWorkerSession {
+                network_key: worker_key,
+                addresses: SessionAddresses::STANDARD,
+                mesh_ingress_key: Zeroizing::new([0x4d; MESH_INGRESS_CONTROL_KEY_LEN]),
+                mesh_ingress_ports: Vec::new(),
+                udp_bridge: None,
+            },
+            vm_id,
+            generation,
+            worker_broker,
+        ));
+
+        let bound = codewire_network_session::SessionLimits::LOCAL.packet_bound();
+        let mut hello = [0_u8; codewire_network_session::NETWORK_HOST_HELLO_LEN];
+        guest_stream.read_exact(&mut hello).await.unwrap();
+        let decoded = codewire_network_session::NetworkHostHello::decode(
+            &hello, &guest_key, vm_id, generation,
+        )
+        .unwrap();
+        let ack = codewire_network_session::NetworkGuestAck::new(decoded.nonce, bound)
+            .unwrap()
+            .encode(&guest_key);
+        guest_stream.write_all(&ack).await.unwrap();
+        guest_stream.flush().await.unwrap();
+
+        let mut ready = [0_u8; WORKER_READY_MESSAGE.len()];
+        runner_control.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, WORKER_READY_MESSAGE);
+
+        // Keep `runner_control` open, just as pod-runtime does while polling,
+        // and close only the guest stream (as guest `stop_network_agent` does).
+        drop(guest_stream);
+
+        let result = tokio::time::timeout(Duration::from_millis(500), &mut worker)
+            .await
+            .expect("worker must not block on HANDSHAKE_TIMEOUT after ready")
+            .unwrap();
+        assert!(matches!(result, Err(NetworkWorkerError::FrameIo)));
+        assert_eq!(Arc::strong_count(&broker), 1);
+        drop(runner_control);
     }
 }

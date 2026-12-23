@@ -113,7 +113,7 @@ pub(super) async fn run_until_stop(
                         );
                     }
                 }
-                let exit = running.try_exit()?;
+                let exit = running.observe_exit().await?;
                 if exit != ExitClass::StillRunning {
                     break exit;
                 }
