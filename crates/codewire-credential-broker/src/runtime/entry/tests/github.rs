@@ -529,8 +529,10 @@ async fn a_path_that_would_not_reach_github_byte_for_byte_is_refused() {
     }
 }
 
-/// Only a front-door session streams an API body: on the loopback entry it
-/// is still an invalid request, and no other slot streams on either.
+/// Only a front-door session streams a GitHub API body: on the loopback entry
+/// it is still an invalid request. Multimodal LLM API routes (`api.anthropic.com`)
+/// may stream up to 32 MiB, while non-streaming routes (such as `slack-api` or
+/// `claude-oauth-token`) still refuse streamed bodies.
 #[test]
 fn only_a_front_door_github_request_streams_an_api_body() {
     let mut api = github("api.github.com", "POST", "/graphql", "", &[], b"");
@@ -539,10 +541,15 @@ fn only_a_front_door_github_request_streams_an_api_body() {
     api.intercepted_host.clear();
     assert!(ValidatedGuestRequest::parse(BridgeEntry::Loopback, api, true).is_err());
 
-    let mut other = anthropic("api.anthropic.com", &[]);
-    other.streamed_body = true;
-    other.body.clear();
-    assert!(ValidatedGuestRequest::parse(BridgeEntry::FrontDoor, other, true).is_err());
+    let mut llm = anthropic("api.anthropic.com", &[]);
+    llm.streamed_body = true;
+    llm.body.clear();
+    assert!(ValidatedGuestRequest::parse(BridgeEntry::FrontDoor, llm.clone(), true).is_ok());
+
+    let mut non_streaming = llm;
+    non_streaming.route = "claude-oauth-token".into();
+    non_streaming.intercepted_host = "platform.claude.com".into();
+    assert!(ValidatedGuestRequest::parse(BridgeEntry::FrontDoor, non_streaming, true).is_err());
 }
 
 /// #5555: GitHub's forward branch asks the same answer. A broker started

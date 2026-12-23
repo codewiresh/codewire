@@ -32,23 +32,61 @@ pub(super) struct ValidatedGuestRequest {
 
 impl ValidatedGuestRequest {
     /// `body_stream` says whether the bridge handed over a streamed body; the
-    /// request must agree. Only a GitHub request streams: a Git one on either
-    /// entry, and behind a front door any GitHub request, which may be
-    /// forwarded as it was sent.
+    /// request must agree. GitHub (Git on either entry, any front-door GitHub
+    /// request) and multimodal LLM API routes (`api.anthropic.com`,
+    /// `api.openai.com`, `generativelanguage.googleapis.com`) may stream their
+    /// body.
     pub(super) fn parse(
         entry: BridgeEntry,
         request: v1::CredentialBridgeRequest,
         body_stream: bool,
     ) -> Result<Self, BrokerRequestError> {
         if request.streamed_body != body_stream
-            || (request.streamed_body
-                && (request.capability_slot != "github"
-                    || (request.route != "github-https" && entry != BridgeEntry::FrontDoor)
-                    || !request.body.is_empty()))
+            || (request.streamed_body && !request.body.is_empty())
         {
             return Err(BrokerRequestError::InvalidRequest);
         }
         let (intercepted_host, routed) = entry::intercepted(entry, &request)?;
+        if request.streamed_body {
+            let streamable = matches!(
+                (
+                    entry,
+                    request.capability_slot.as_str(),
+                    request.route.as_str(),
+                    intercepted_host,
+                ),
+                (_, "github", "github-https", _)
+                    | (BridgeEntry::FrontDoor, "github", _, _)
+                    | (BridgeEntry::Loopback, "anthropic", "anthropic-api", None)
+                    | (
+                        BridgeEntry::FrontDoor,
+                        "anthropic",
+                        "anthropic-api",
+                        Some(RouteHost::AnthropicApi),
+                    )
+                    | (
+                        BridgeEntry::Loopback,
+                        "openai" | "codex",
+                        "openai-api",
+                        None
+                    )
+                    | (
+                        BridgeEntry::FrontDoor,
+                        "openai" | "codex",
+                        "openai-api",
+                        Some(RouteHost::OpenAiApi),
+                    )
+                    | (
+                        BridgeEntry::FrontDoor,
+                        "gemini",
+                        "gemini-api",
+                        Some(RouteHost::GeminiApi),
+                    )
+            );
+            if !streamable {
+                return Err(BrokerRequestError::InvalidRequest);
+            }
+        }
         let bound = entry::bound_dial(entry, &request)?;
         if !(bound.is_some()
             || matches!(

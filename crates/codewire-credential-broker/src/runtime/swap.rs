@@ -30,13 +30,14 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use tokio::time::Instant;
 
 use super::anthropic_route::anthropic_operation;
+use super::bounded_stream::{bound_llm_stream, check_llm_content_length};
 use super::routed::{self, ACCOUNTS_CHECK_PATH, Carried, FrontDoorSession};
 use super::{
-    BrokerHttpResponse, BrokerLeaseProvider, BrokerRedactedBody, BrokerRequestError,
-    BrokerResponseBody, BrokerUpstreamBody, BrokerUpstreamRequest, BrokerUpstreamTransport,
-    OPENAI_OPERATION, OPENAI_ROUTE, OpenAiBroker, Phase, ProviderStreamingResponse,
-    ValidatedGuestRequest, map_adapter_error, map_lease_error, map_upstream_error, timing,
-    validate_http_lease_coordinates,
+    BrokerHttpResponse, BrokerLeaseProvider, BrokerRedactedBody, BrokerRequestBodyStream,
+    BrokerRequestError, BrokerResponseBody, BrokerUpstreamBody, BrokerUpstreamRequest,
+    BrokerUpstreamTransport, OPENAI_OPERATION, OPENAI_ROUTE, OpenAiBroker, Phase,
+    ProviderStreamingResponse, ValidatedGuestRequest, map_adapter_error, map_lease_error,
+    map_upstream_error, timing, validate_http_lease_coordinates,
 };
 use crate::BrokerCredentialLease as _;
 use crate::amp::ValidatedAmpRequest;
@@ -63,7 +64,11 @@ where
     pub(super) async fn execute_swap(
         &self,
         request: ValidatedGuestRequest,
+        body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if body_stream.is_some() {
+            check_llm_content_length(&request.headers)?;
+        }
         let presented = match Presented::of_for(&request.headers, SwapCarrier::Anthropic) {
             Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
             Presented::Conflict => return Ok(credential_conflict_response()),
@@ -78,10 +83,10 @@ where
             request.body,
         )?;
         let Some(presented) = presented else {
-            return self.forward_anthropic(validated).await;
+            return self.forward_anthropic(validated, body_stream).await;
         };
         if self.placeholders.known_foreign(&request.slot, &presented) {
-            return self.forward_anthropic(validated).await;
+            return self.forward_anthropic(validated, body_stream).await;
         }
         let operation = anthropic_operation()?;
         let lease = self
@@ -109,7 +114,7 @@ where
             .is_some_and(|ours| ours.ct_eq(&presented))
         {
             drop(lease);
-            return self.forward_anthropic(validated).await;
+            return self.forward_anthropic(validated, body_stream).await;
         }
         self.serve_anthropic(
             request.request_id,
@@ -118,6 +123,7 @@ where
             operation,
             lease,
             validated,
+            body_stream,
         )
         .await
     }
@@ -130,7 +136,11 @@ where
     pub(super) async fn execute_openai_swap(
         &self,
         request: ValidatedGuestRequest,
+        body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if body_stream.is_some() {
+            check_llm_content_length(&request.headers)?;
+        }
         if super::entry::carries_openai_stand_in(&request.headers) {
             return Err(BrokerRequestError::SelectedCredentialOnly);
         }
@@ -151,10 +161,10 @@ where
             )
             .map_err(map_adapter_error)?;
         let Some(presented) = presented else {
-            return self.forward_openai_api(validated).await;
+            return self.forward_openai_api(validated, body_stream).await;
         };
         if self.placeholders.known_foreign(&request.slot, &presented) {
-            return self.forward_openai_api(validated).await;
+            return self.forward_openai_api(validated, body_stream).await;
         }
         let operation = BrokerOperationId::parse(OPENAI_OPERATION)
             .map_err(|_| BrokerRequestError::InvalidRequest)?;
@@ -180,7 +190,7 @@ where
             .is_some_and(|ours| ours.ct_eq(&presented))
         {
             drop(lease);
-            return self.forward_openai_api(validated).await;
+            return self.forward_openai_api(validated, body_stream).await;
         }
         if lease.credential_metadata().authentication_kind != CredentialAuthKind::ApiKey {
             return Err(BrokerRequestError::Denied);
@@ -192,6 +202,7 @@ where
             request.route,
             lease,
             validated,
+            body_stream,
         )
         .await
     }
@@ -199,13 +210,15 @@ where
     async fn forward_openai_api(
         &self,
         validated: ValidatedOpenAiRequest,
+        body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
         let forwarded = validated.into_forwarded_api().map_err(map_adapter_error)?;
-        self.forward(
+        self.forward_streamed(
             forwarded.method,
             forwarded.target,
             &forwarded.headers,
             forwarded.body,
+            body_stream,
             None,
             crate::openai::MAX_RESPONSE_BYTES,
         )
@@ -366,7 +379,15 @@ where
             return Err(BrokerRequestError::Denied);
         }
         let (response, account) = self
-            .serve_openai_for_account(request_id, slot, operation, route, lease, provider_request)
+            .serve_openai_for_account(
+                request_id,
+                slot,
+                operation,
+                route,
+                lease,
+                provider_request,
+                None,
+            )
             .await?;
         Ok((response, Served::Swapped { account }))
     }
@@ -403,7 +424,11 @@ where
     pub(super) async fn execute_gemini_swap(
         &self,
         request: ValidatedGuestRequest,
+        body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if body_stream.is_some() {
+            check_llm_content_length(&request.headers)?;
+        }
         if query_carries_placeholder_tag(request.query.as_deref()) {
             return Err(BrokerRequestError::InvalidRequest);
         }
@@ -427,10 +452,10 @@ where
             )
             .map_err(map_adapter_error)?;
         let Some(presented) = presented else {
-            return self.forward_gemini(validated).await;
+            return self.forward_gemini(validated, body_stream).await;
         };
         if self.placeholders.known_foreign(&request.slot, &presented) {
-            return self.forward_gemini(validated).await;
+            return self.forward_gemini(validated, body_stream).await;
         }
         let operation = BrokerOperationId::parse(crate::gemini::OPERATION)
             .map_err(|_| BrokerRequestError::InvalidRequest)?;
@@ -456,21 +481,29 @@ where
             .is_some_and(|ours| ours.ct_eq(&presented))
         {
             drop(lease);
-            return self.forward_gemini(validated).await;
+            return self.forward_gemini(validated, body_stream).await;
         }
-        self.serve_gemini(lease, validated).await
+        self.serve_gemini(lease, validated, body_stream).await
     }
 
     async fn serve_gemini(
         &self,
         lease: P::Lease,
         validated: ValidatedGeminiRequest,
+        body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
         let prepared = self
             .gemini_adapter
             .prepare_validated(lease, validated)
             .map_err(map_adapter_error)?;
         let (method, target, headers, body, policy) = prepared.into_parts();
+        let (body_stream, exceeded) = match body_stream {
+            Some(stream) => {
+                let (bounded, exceeded) = bound_llm_stream(stream);
+                (Some(bounded), Some(exceeded))
+            }
+            None => (None, None),
+        };
         let response = timing::timed(
             Phase::Provider,
             self.upstream.execute(BrokerUpstreamRequest {
@@ -478,12 +511,15 @@ where
                 target,
                 headers,
                 body,
-                body_stream: None,
+                body_stream,
                 pinned: None,
             }),
         )
         .await
-        .map_err(map_upstream_error)?;
+        .map_err(|error| {
+            let mapped = map_upstream_error(error);
+            exceeded.map_or(mapped, |flag| flag.map_error(mapped))
+        })?;
         let (status, headers, body) = response.into_parts();
         if status.is_informational() {
             return Err(BrokerRequestError::UpstreamFailed);
@@ -503,14 +539,16 @@ where
     async fn forward_gemini(
         &self,
         validated: ValidatedGeminiRequest,
+        body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
         let (method, target, headers, body) =
             validated.into_forwarded().map_err(map_adapter_error)?;
-        self.forward(
+        self.forward_streamed(
             method,
             target,
             &headers,
             body,
+            body_stream,
             None,
             crate::gemini::MAX_RESPONSE_BYTES,
         )
@@ -1207,14 +1245,16 @@ where
     async fn forward_anthropic(
         &self,
         validated: ValidatedAnthropicRequest,
+        body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
         let (method, target, headers, body) =
             validated.into_forwarded().map_err(map_adapter_error)?;
-        self.forward(
+        self.forward_streamed(
             method,
             target,
             &headers,
             body,
+            body_stream,
             None,
             crate::anthropic::MAX_RESPONSE_BYTES,
         )
@@ -1232,7 +1272,30 @@ where
         pinned: Option<std::net::SocketAddr>,
         max_bytes: usize,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        self.forward_streamed(method, target, headers, body, None, pinned, max_bytes)
+            .await
+    }
+
+    /// [`Self::forward`] with an optional bounded streamed request body.
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_streamed(
+        &self,
+        method: http::Method,
+        target: url::Url,
+        headers: &HeaderMap,
+        body: Vec<u8>,
+        body_stream: Option<BrokerRequestBodyStream>,
+        pinned: Option<std::net::SocketAddr>,
+        max_bytes: usize,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
         self.untouched_forward_allowed(&target, pinned.is_some())?;
+        let (body_stream, exceeded) = match body_stream {
+            Some(stream) => {
+                let (bounded, exceeded) = bound_llm_stream(stream);
+                (Some(bounded), Some(exceeded))
+            }
+            None => (None, None),
+        };
         let response = timing::timed(
             Phase::Provider,
             self.upstream.execute(BrokerUpstreamRequest {
@@ -1240,12 +1303,15 @@ where
                 target,
                 headers: crate::transparent::untouched_request_headers(headers),
                 body,
-                body_stream: None,
+                body_stream,
                 pinned,
             }),
         )
         .await
-        .map_err(map_upstream_error)?;
+        .map_err(|error| {
+            let mapped = map_upstream_error(error);
+            exceeded.map_or(mapped, |flag| flag.map_error(mapped))
+        })?;
         let (status, headers, body) = response.into_parts();
         if status.is_informational() {
             return Err(BrokerRequestError::UpstreamFailed);

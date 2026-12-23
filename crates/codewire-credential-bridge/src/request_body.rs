@@ -18,7 +18,8 @@ use axum::http::Method;
 use codewire_access::{Refusal, Unforwarded, UpstreamFailure};
 use codewire_daemon_proto::{
     CREDENTIAL_BRIDGE_BODY_IDLE_TIMEOUT, CREDENTIAL_BRIDGE_CAPABILITY_REQUEST_BODY_STREAM,
-    CREDENTIAL_BRIDGE_MAX_BODY_CHUNK_BYTES, CREDENTIAL_BRIDGE_REQUEST_BODY_WINDOW_FRAMES,
+    CREDENTIAL_BRIDGE_MAX_BODY_CHUNK_BYTES, CREDENTIAL_BRIDGE_MAX_LLM_REQUEST_BYTES,
+    CREDENTIAL_BRIDGE_REQUEST_BODY_WINDOW_FRAMES,
     CREDENTIAL_BRIDGE_STREAMED_FIRST_RESPONSE_TIMEOUT,
 };
 use tokio::sync::{Semaphore, oneshot};
@@ -58,6 +59,27 @@ pub(super) fn carries_body(method: &Method) -> bool {
     )
 }
 
+/// The streamed request body cap for multimodal LLM API hosts that accept
+/// payloads above 4 MiB, or `None` when the route stays within the 4 MiB
+/// whole-body bound.
+pub(super) fn llm_stream_limit(
+    intercepted_host: Option<&str>,
+    route: &str,
+    method: &Method,
+) -> Option<usize> {
+    if !carries_body(method) {
+        return None;
+    }
+    let eligible = matches!(
+        (intercepted_host, route),
+        (Some("api.anthropic.com"), "anthropic-api")
+            | (Some("api.openai.com"), "openai-api")
+            | (Some("generativelanguage.googleapis.com"), "gemini-api")
+            | (None, "anthropic-api" | "openai-api")
+    );
+    eligible.then_some(CREDENTIAL_BRIDGE_MAX_LLM_REQUEST_BYTES)
+}
+
 /// The frames a streamed request may still send: the host's unspent credit.
 #[derive(Clone)]
 pub(super) struct RequestCredit(Arc<Semaphore>);
@@ -92,6 +114,8 @@ impl RequestCredit {
 /// Why a streamed body did not reach the host whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UploadFailure {
+    /// The client sent more bytes than this route's streamed body cap allows.
+    BodyTooLarge,
     /// The client sent no byte for the idle bound.
     ClientStalled,
     /// The client's body failed.
@@ -105,6 +129,7 @@ pub(super) enum UploadFailure {
 impl UploadFailure {
     pub(super) fn refusal(self) -> Refusal {
         match self {
+            Self::BodyTooLarge => Refusal::BodyTooLarge,
             Self::ClientStalled => Refusal::RequestNotForwarded(Unforwarded::ClientStalled),
             Self::ClientFailed => Refusal::RequestNotForwarded(Unforwarded::Malformed),
             Self::HostStalled => Refusal::UpstreamFailed(UpstreamFailure::TimedOut),
@@ -120,16 +145,20 @@ pub(super) enum StartFailure {
 }
 
 /// Send `body` in chunks under `credit`, then end it. The client's reads and
-/// the host's credit are each bounded by the idle timeout.
+/// the host's credit are each bounded by the idle timeout. When `max_bytes` is
+/// set, the upload fails with [`UploadFailure::BodyTooLarge`] as soon as the
+/// cumulative body length would exceed it.
 pub(super) async fn upload(
     body: Body,
     output: GuestOutput,
     credit: RequestCredit,
     request_id: String,
+    max_bytes: Option<usize>,
 ) -> Result<(), UploadFailure> {
     use v1::credential_bridge_guest_message::Payload;
 
     let mut body = body.into_data_stream();
+    let mut sent_bytes = 0_usize;
     loop {
         let next = tokio::time::timeout(CREDENTIAL_BRIDGE_BODY_IDLE_TIMEOUT, body.next())
             .await
@@ -139,6 +168,12 @@ pub(super) async fn upload(
             Some(Ok(bytes)) => bytes,
             Some(Err(_)) => return Err(UploadFailure::ClientFailed),
         };
+        if let Some(limit) = max_bytes {
+            sent_bytes = sent_bytes
+                .checked_add(bytes.len())
+                .filter(|total| *total <= limit)
+                .ok_or(UploadFailure::BodyTooLarge)?;
+        }
         for chunk in bytes.chunks(CREDENTIAL_BRIDGE_MAX_BODY_CHUNK_BYTES) {
             credit.spend().await?;
             send(

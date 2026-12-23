@@ -39,7 +39,8 @@ pub(super) async fn send_login_response<S: CredentialBridgeResponseSink>(
             | BrokerRequestError::ReconnectRequired(_)
             | BrokerRequestError::NotSelected
             | BrokerRequestError::NameNotAllowed
-            | BrokerRequestError::SelectedCredentialOnly,
+            | BrokerRequestError::SelectedCredentialOnly
+            | BrokerRequestError::BodyTooLarge,
         ) => Err(v1::CredentialBridgeFailureReason::Denied as i32),
         Err(
             BrokerRequestError::AuthorityUnavailable

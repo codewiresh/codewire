@@ -361,7 +361,8 @@ pub(super) fn managed_failure(
         )),
         BrokerRequestError::InvalidRequest
         | BrokerRequestError::NameNotAllowed
-        | BrokerRequestError::SelectedCredentialOnly => Ok(invalid_request()),
+        | BrokerRequestError::SelectedCredentialOnly
+        | BrokerRequestError::BodyTooLarge => Ok(invalid_request()),
         BrokerRequestError::UpstreamFailed
         | BrokerRequestError::ResponseTooLarge
         | BrokerRequestError::RefreshRateLimited { .. } => Ok(temporarily_unavailable()),
@@ -387,7 +388,8 @@ pub(super) fn forward_failure(
         | BrokerRequestError::InvalidRequest
         | BrokerRequestError::NotSelected
         | BrokerRequestError::NameNotAllowed
-        | BrokerRequestError::SelectedCredentialOnly => {
+        | BrokerRequestError::SelectedCredentialOnly
+        | BrokerRequestError::BodyTooLarge => {
             Ok(oauth_error(StatusCode::FORBIDDEN, "invalid_request", None))
         }
         BrokerRequestError::ReconnectRequired(_)

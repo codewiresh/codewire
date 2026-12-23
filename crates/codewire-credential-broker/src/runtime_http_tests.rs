@@ -47,6 +47,7 @@ impl BrokerLeaseProvider for Authority {
         let (provider, kind) = match self.slot {
             "codex" | "openai" => ("openai", CredentialAuthKind::ApiKey),
             "anthropic" => ("anthropic", CredentialAuthKind::ApiKey),
+            "gemini" => ("google", CredentialAuthKind::ApiKey),
             "github" => ("github", CredentialAuthKind::OAuth),
             _ => return Err(BrokerLeaseError::Denied),
         };
@@ -93,8 +94,13 @@ impl BrokerLeaseProvider for Authority {
 impl Authority {
     /// A GitHub OAuth identity that serves every GitHub operation.
     pub(super) fn github() -> Self {
+        Self::for_slot("github")
+    }
+
+    /// An API-key or OAuth identity for `slot`.
+    pub(super) fn for_slot(slot: &'static str) -> Self {
         Self {
-            slot: "github",
+            slot,
             wrong_slot: false,
             reconnect_required: false,
             calls: Arc::new(Mutex::new(Vec::new())),

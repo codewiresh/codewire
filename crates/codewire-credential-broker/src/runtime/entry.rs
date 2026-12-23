@@ -102,8 +102,7 @@ where
                 let session = session.ok_or(BrokerRequestError::InvalidRequest)?;
                 self.execute_intercepted(request, body, session).await
             }
-            None => self.execute_validated(request).await,
-            Some(body) => self.execute_github(request, Some(body)).await,
+            body => self.execute_validated(request, body).await,
         };
         match result {
             Err(
@@ -173,14 +172,20 @@ where
             ("github", Some(host @ (RouteHost::GitHub | RouteHost::GitHubApi))) => {
                 self.execute_github_intercepted(host, request, body).await
             }
-            _ if body.is_some() => Err(BrokerRequestError::InvalidRequest),
             ("anthropic", _) if request.route.as_str() == CLAUDE_TOKEN_ROUTE => {
+                if body.is_some() {
+                    return Err(BrokerRequestError::InvalidRequest);
+                }
                 self.execute_claude_token(request).await
             }
-            ("anthropic", _) => self.execute_swap(request).await,
+            ("anthropic", _) => self.execute_swap(request, body).await,
+            ("openai" | "codex", Some(RouteHost::OpenAiApi)) => {
+                self.execute_openai_swap(request, body).await
+            }
+            ("gemini", Some(RouteHost::GeminiApi)) => self.execute_gemini_swap(request, body).await,
+            _ if body.is_some() => Err(BrokerRequestError::InvalidRequest),
             ("codex", Some(RouteHost::ChatGpt)) => self.execute_codex_swap(request, session).await,
             ("codex", Some(RouteHost::CodexToken)) => self.execute_codex_token(request).await,
-            ("gemini", Some(RouteHost::GeminiApi)) => self.execute_gemini_swap(request).await,
             ("amp", Some(RouteHost::AmpApi)) => self.execute_amp_swap(request).await,
             (
                 "kimi",
@@ -213,9 +218,6 @@ where
             }
             ("antigravity", Some(RouteHost::AntigravityOAuth)) => {
                 self.execute_antigravity_token(request).await
-            }
-            ("openai" | "codex", Some(RouteHost::OpenAiApi)) => {
-                self.execute_openai_swap(request).await
             }
             _ => Err(BrokerRequestError::InvalidRequest),
         }

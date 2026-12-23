@@ -81,7 +81,7 @@ fn table() -> Vec<(Refusal, u16, String)> {
         (
             Refusal::BodyTooLarge,
             413,
-            "Codewire: this request's body is over the 4 MiB Codewire forwards to api.anthropic.com.\n".to_owned(),
+            "Codewire: this request's body is over the 32 MiB Codewire forwards to api.anthropic.com.\n".to_owned(),
         ),
         (
             Refusal::Busy,
@@ -148,6 +148,30 @@ fn a_refusal_is_never_a_401_and_never_more_than_two_lines() {
             assert!(body.lines().count() <= 2, "{refusal:?}: {body}");
             assert!(body.starts_with("Codewire: ") && body.ends_with('\n'));
         }
+    }
+}
+
+#[test]
+fn body_too_large_names_32_mib_for_multimodal_llm_hosts_and_4_mib_elsewhere() {
+    for host in [
+        "api.anthropic.com",
+        "api.openai.com",
+        "generativelanguage.googleapis.com",
+    ] {
+        assert_eq!(
+            Refusal::BodyTooLarge.body(None, Some(host)),
+            format!(
+                "Codewire: this request's body is over the 32 MiB Codewire forwards to {host}.\n"
+            )
+        );
+    }
+    for host in ["api.github.com", "chatgpt.com", "slack.com"] {
+        assert_eq!(
+            Refusal::BodyTooLarge.body(None, Some(host)),
+            format!(
+                "Codewire: this request's body is over the 4 MiB Codewire forwards to {host}.\n"
+            )
+        );
     }
 }
 

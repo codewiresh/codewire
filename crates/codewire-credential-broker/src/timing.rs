@@ -422,6 +422,7 @@ fn error_label(error: BrokerRequestError) -> &'static str {
         BrokerRequestError::RefreshRateLimited { .. } => "refresh_rate_limited",
         BrokerRequestError::UpstreamFailed => "upstream_failed",
         BrokerRequestError::ResponseTooLarge => "response_too_large",
+        BrokerRequestError::BodyTooLarge => "body_too_large",
         BrokerRequestError::ReconnectRequired(_) => "reconnect_required",
         BrokerRequestError::NotSelected => "not_selected",
         BrokerRequestError::NameNotAllowed => "name_not_allowed",

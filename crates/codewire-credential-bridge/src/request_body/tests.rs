@@ -54,6 +54,15 @@ impl Harness {
         tokio::spawn(async move { bridge.respond(request).await })
     }
 
+    fn respond_intercepted(
+        &self,
+        host: &'static str,
+        request: Request<Body>,
+    ) -> tokio::task::JoinHandle<axum::response::Response> {
+        let bridge = self.bridge.clone();
+        tokio::spawn(async move { bridge.respond_intercepted(host, request).await })
+    }
+
     async fn next(&mut self) -> GuestPayload {
         self.output.next().await.unwrap().unwrap().payload.unwrap()
     }
@@ -316,5 +325,163 @@ async fn a_response_that_starts_before_the_body_ends_keeps_the_body_flowing() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn multimodal_llm_hosts_stream_above_4_mib_up_to_32_mib_and_refuse_above_32_mib() {
+    let mut harness = Harness::new(true).await;
+
+    for (host, path) in [
+        ("api.anthropic.com", "/_codewire/anthropic/v1/messages"),
+        ("api.openai.com", "/_codewire/openai/v1/responses"),
+        (
+            "generativelanguage.googleapis.com",
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+        ),
+    ] {
+        // <= 4 MiB with known length stays single-frame.
+        let small = vec![b'a'; 1024];
+        let small_req = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("content-length", small.len())
+            .body(Body::from(small.clone()))
+            .unwrap();
+        let task = harness.respond_intercepted(host, small_req);
+        let frame = harness.request().await;
+        assert!(!frame.streamed_body, "{host} small body should stay whole");
+        assert_eq!(frame.body, small);
+        harness.answer(&frame.request_id).await;
+        assert_eq!(task.await.unwrap().status(), StatusCode::OK);
+
+        // > 4 MiB (5 MiB) streams under credit and delivers exact bytes.
+        let large_len = CREDENTIAL_BRIDGE_MAX_REQUEST_BYTES + 1024 * 1024;
+        let large = vec![b'b'; large_len];
+        let large_req = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("content-length", large.len())
+            .body(Body::from(large.clone()))
+            .unwrap();
+        let task = harness.respond_intercepted(host, large_req);
+        let frame = harness.request().await;
+        assert!(frame.streamed_body, "{host} >4 MiB body must stream");
+        assert!(frame.body.is_empty());
+        let mut received = 0_usize;
+        let mut granted = 0_u32;
+        loop {
+            if granted == 0 {
+                harness.grant(&frame.request_id, WINDOW).await;
+                granted = WINDOW;
+            }
+            match harness.next().await {
+                GuestPayload::RequestBody(chunk) => {
+                    received += chunk.data.len();
+                    granted -= 1;
+                }
+                GuestPayload::RequestEnd(end) => {
+                    assert_eq!(end.request_id, frame.request_id);
+                    break;
+                }
+                other => panic!("unexpected payload for {host}: {other:?}"),
+            }
+        }
+        assert_eq!(received, large_len);
+        harness.answer(&frame.request_id).await;
+        assert_eq!(task.await.unwrap().status(), StatusCode::OK);
+
+        // > 32 MiB declared Content-Length fails immediately with 413 and zero host traffic.
+        let over_req = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header(
+                "content-length",
+                CREDENTIAL_BRIDGE_MAX_LLM_REQUEST_BYTES + 1,
+            )
+            .body(Body::from(vec![b'c'; 16]))
+            .unwrap();
+        let response = harness.respond_intercepted(host, over_req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let text = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            std::str::from_utf8(&text).unwrap(),
+            format!(
+                "Codewire: this request's body is over the 32 MiB Codewire forwards to {host}.\n"
+            )
+        );
+        harness.quiet().await;
+    }
+
+    // Non-multimodal host keeps the 4 MiB cap.
+    let over_4_mib = Request::builder()
+        .method(Method::POST)
+        .uri("/api/chat.postMessage")
+        .header("content-type", "application/json")
+        .body(Body::from(vec![
+            b's';
+            CREDENTIAL_BRIDGE_MAX_REQUEST_BYTES + 1
+        ]))
+        .unwrap();
+    let response = harness
+        .respond_intercepted("slack.com", over_4_mib)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let text = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        std::str::from_utf8(&text).unwrap(),
+        "Codewire: this request's body is over the 4 MiB Codewire forwards to slack.com.\n"
+    );
+    harness.quiet().await;
+}
+
+#[tokio::test]
+async fn chunked_anthropic_body_over_32_mib_cancels_and_returns_413() {
+    let mut harness = Harness::new(true).await;
+    let chunk_size = 1024 * 1024;
+    let total_chunks = (CREDENTIAL_BRIDGE_MAX_LLM_REQUEST_BYTES / chunk_size) + 1;
+    let stream = tokio_stream::iter(
+        (0..total_chunks)
+            .map(move |_| Ok::<_, io::Error>(bytes::Bytes::from(vec![b'x'; chunk_size]))),
+    );
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/_codewire/anthropic/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from_stream(stream))
+        .unwrap();
+    let task = harness.respond_intercepted("api.anthropic.com", request);
+    let frame = harness.request().await;
+    assert!(frame.streamed_body);
+
+    let mut granted = 0_u32;
+    let cancelled = loop {
+        if granted == 0 {
+            harness.grant(&frame.request_id, WINDOW).await;
+            granted = WINDOW;
+        }
+        match harness.next().await {
+            GuestPayload::RequestBody(_) => {
+                granted -= 1;
+            }
+            GuestPayload::Cancel(cancel) => {
+                assert_eq!(cancel.request_id, frame.request_id);
+                break true;
+            }
+            GuestPayload::RequestEnd(_) => panic!("oversized chunked body must not end cleanly"),
+            _ => {}
+        }
+    };
+    assert!(cancelled);
+    let response = task.await.unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let text = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        std::str::from_utf8(&text).unwrap(),
+        "Codewire: this request's body is over the 32 MiB Codewire forwards to api.anthropic.com.\n"
     );
 }

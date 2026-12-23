@@ -13,7 +13,8 @@ use codewire_credential_bridge::{CredentialBridge, CredentialBridgeOutput};
 use codewire_daemon_proto::codewire::bridge::v1;
 use codewire_daemon_proto::{
     CREDENTIAL_BRIDGE_CAPABILITY_REQUEST_BODY_STREAM, CREDENTIAL_BRIDGE_MAX_BODY_CHUNK_BYTES,
-    CREDENTIAL_BRIDGE_MAX_REQUEST_BYTES, CREDENTIAL_BRIDGE_REQUEST_BODY_WINDOW_FRAMES,
+    CREDENTIAL_BRIDGE_MAX_LLM_REQUEST_BYTES, CREDENTIAL_BRIDGE_MAX_REQUEST_BYTES,
+    CREDENTIAL_BRIDGE_REQUEST_BODY_WINDOW_FRAMES,
 };
 use futures::StreamExt as _;
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
@@ -331,4 +332,174 @@ async fn an_older_host_keeps_the_response_limit() {
     // The whole-body request's response stops at the old limit, as an error.
     assert!(failed);
     assert!(length <= RESPONSE_LIMIT);
+}
+
+#[tokio::test]
+async fn anthropic_and_openai_stream_above_4_mib_up_to_32_mib_with_bounded_window() {
+    for (slot, path) in [
+        ("anthropic", "/_codewire/anthropic/v1/messages"),
+        ("openai", "/_codewire/openai/v1/responses"),
+    ] {
+        let environment = Uuid::new_v4();
+        let guest = CredentialBridge::new(environment, 1).unwrap();
+        let (prepared, output) = guest.prepare_connection().unwrap();
+        let (host, frames) = mpsc::channel(32);
+        let capabilities = vec![CREDENTIAL_BRIDGE_CAPABILITY_REQUEST_BODY_STREAM.to_owned()];
+        let connection = prepared
+            .activate_with_capabilities(ReceiverStream::new(frames), &capabilities)
+            .await
+            .unwrap();
+        tokio::spawn(connection.run());
+        let window = Arc::new(Window::default());
+        let provider = GitProvider {
+            response_bytes: 256,
+            bodies: Arc::new(Mutex::new(Vec::new())),
+            polls: Arc::new(AtomicUsize::new(0)),
+        };
+        let broker = OpenAiBroker::new(Authority::for_slot(slot), provider.clone()).unwrap();
+        let link = Link {
+            guest: output,
+            host,
+            window: Arc::clone(&window),
+        };
+        tokio::spawn(run_credential_bridge(broker, link, environment, 1));
+
+        // 6 MiB payload (> 4 MiB, < 32 MiB) succeeds via bounded streaming.
+        let six_mib = pack(6 * 1024 * 1024);
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("content-length", six_mib.len())
+            .body(Body::from(six_mib.clone()))
+            .unwrap();
+        let response = guest.respond(request).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{slot} 6 MiB must succeed"
+        );
+        let _ = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        {
+            let bodies = provider.bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 1);
+            assert!(bodies[0].0, "{slot} 6 MiB must stream");
+            assert_eq!(bodies[0].1.len(), six_mib.len());
+        }
+        let max_window = u64::from(CREDENTIAL_BRIDGE_REQUEST_BODY_WINDOW_FRAMES);
+        assert!(window.peak.load(Ordering::Acquire) <= max_window);
+
+        // Exact 32 MiB payload succeeds.
+        let thirty_two_mib = vec![b'm'; CREDENTIAL_BRIDGE_MAX_LLM_REQUEST_BYTES];
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("content-length", thirty_two_mib.len())
+            .body(Body::from(thirty_two_mib))
+            .unwrap();
+        let response = guest.respond(request).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{slot} 32 MiB exact must succeed"
+        );
+        let _ = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.bodies.lock().unwrap()[1].1.len(),
+            CREDENTIAL_BRIDGE_MAX_LLM_REQUEST_BYTES
+        );
+        assert!(window.peak.load(Ordering::Acquire) <= max_window);
+
+        // 32 MiB + 1 byte returns 413 without reaching the provider.
+        let over_32_mib = vec![b'm'; CREDENTIAL_BRIDGE_MAX_LLM_REQUEST_BYTES + 1];
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("content-length", over_32_mib.len())
+            .body(Body::from(over_32_mib))
+            .unwrap();
+        let response = guest.respond(request).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(provider.bodies.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn broker_rejects_streamed_anthropic_body_above_32_mib_with_body_too_large() {
+    let provider = GitProvider {
+        response_bytes: 64,
+        bodies: Arc::new(Mutex::new(Vec::new())),
+        polls: Arc::new(AtomicUsize::new(0)),
+    };
+    let broker = OpenAiBroker::new(Authority::for_slot("anthropic"), provider.clone()).unwrap();
+
+    // Declared Content-Length > 32 MiB fails before upstream is called.
+    let declared_over = v1::CredentialBridgeRequest {
+        capability_slot: "anthropic".into(),
+        route: "anthropic-api".into(),
+        request_id: Uuid::new_v4().to_string(),
+        method: "POST".into(),
+        path: "/v1/messages".into(),
+        query: String::new(),
+        headers: vec![
+            v1::CredentialHttpHeader {
+                name: "content-type".into(),
+                value: b"application/json".to_vec(),
+            },
+            v1::CredentialHttpHeader {
+                name: "content-length".into(),
+                value: (CREDENTIAL_BRIDGE_MAX_LLM_REQUEST_BYTES + 1)
+                    .to_string()
+                    .into_bytes(),
+            },
+        ],
+        body: Vec::new(),
+        intercepted_host: String::new(),
+        destination_ip: String::new(),
+        streamed_body: true,
+        intercept_decision: Vec::new(),
+    };
+    let empty_stream: crate::BrokerRequestBodyStream = Box::pin(futures::stream::empty());
+    let err = broker
+        .execute_streamed(declared_over, empty_stream)
+        .await
+        .err()
+        .expect("declared >32 MiB must fail");
+    assert_eq!(err, crate::BrokerRequestError::BodyTooLarge);
+    assert!(provider.bodies.lock().unwrap().is_empty());
+
+    // Chunked stream exceeding 32 MiB aborts upstream and maps to BodyTooLarge.
+    let chunked_over = v1::CredentialBridgeRequest {
+        capability_slot: "anthropic".into(),
+        route: "anthropic-api".into(),
+        request_id: Uuid::new_v4().to_string(),
+        method: "POST".into(),
+        path: "/v1/messages".into(),
+        query: String::new(),
+        headers: vec![v1::CredentialHttpHeader {
+            name: "content-type".into(),
+            value: b"application/json".to_vec(),
+        }],
+        body: Vec::new(),
+        intercepted_host: String::new(),
+        destination_ip: String::new(),
+        streamed_body: true,
+        intercept_decision: Vec::new(),
+    };
+    let one_mib = Bytes::from(vec![b'a'; 1024 * 1024]);
+    let chunks = (0..33).map(move |_| Ok(one_mib.clone()));
+    let stream: crate::BrokerRequestBodyStream = Box::pin(futures::stream::iter(chunks));
+    let err = broker
+        .execute_streamed(chunked_over, stream)
+        .await
+        .err()
+        .expect("streamed >32 MiB must fail");
+    assert_eq!(err, crate::BrokerRequestError::BodyTooLarge);
+    assert!(provider.bodies.lock().unwrap().is_empty());
 }

@@ -292,10 +292,20 @@ impl Refusal {
                 format!("this request{to_host} isn't one Codewire forwards."),
                 None,
             ),
-            Self::BodyTooLarge => (
-                format!("this request's body is over the 4 MiB Codewire forwards{to_host}."),
-                None,
-            ),
+            Self::BodyTooLarge => {
+                let limit = match host {
+                    Some(
+                        "api.anthropic.com"
+                        | "api.openai.com"
+                        | "generativelanguage.googleapis.com",
+                    ) => "32 MiB",
+                    _ => "4 MiB",
+                };
+                (
+                    format!("this request's body is over the {limit} Codewire forwards{to_host}."),
+                    None,
+                )
+            }
             Self::Busy => (
                 "too many requests are in flight; try again.".to_owned(),
                 None,

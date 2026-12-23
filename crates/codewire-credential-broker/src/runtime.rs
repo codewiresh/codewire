@@ -92,6 +92,7 @@ pub use lease_error::BrokerLeaseError;
 mod lease_provider;
 mod login_delivery;
 pub(crate) use login_delivery::LoginDelivery;
+mod bounded_stream;
 mod login_request;
 use login_request::LoginRequest;
 mod refresh_outcome;
@@ -828,6 +829,8 @@ pub enum BrokerRequestError {
     UpstreamFailed,
     #[error("credential broker response exceeded a resource limit")]
     ResponseTooLarge,
+    #[error("credential broker request body exceeded the route limit")]
+    BodyTooLarge,
     /// The selected capability's credential needs Reconnect. HTTP routes answer
     /// with a fixed explanation; other operations are simply denied.
     #[error("credential broker request needs the selected credential reconnected")]
@@ -861,6 +864,7 @@ impl BrokerRequestError {
             Self::UpstreamFailed | Self::ResponseTooLarge => {
                 Refusal::UpstreamFailed(UpstreamFailure::Failed)
             }
+            Self::BodyTooLarge => Refusal::BodyTooLarge,
             Self::ReconnectRequired(WithheldReason::Revoked) => Refusal::CredentialRevoked,
             Self::ReconnectRequired(WithheldReason::Expired) => Refusal::CredentialExpired,
             Self::ReconnectRequired(WithheldReason::NeedsReconnect) => {
@@ -1212,11 +1216,15 @@ where
     async fn execute_validated(
         &self,
         request: ValidatedGuestRequest,
+        body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
         match request.slot.as_str() {
-            "anthropic" => return self.execute_anthropic(request).await,
-            "github" => return self.execute_github(request, None).await,
+            "anthropic" => return self.execute_anthropic(request, body_stream).await,
+            "github" => return self.execute_github(request, body_stream).await,
             _ => {}
+        }
+        if body_stream.is_some() {
+            bounded_stream::check_llm_content_length(&request.headers)?;
         }
         let operation = BrokerOperationId::parse(OPENAI_OPERATION)
             .map_err(|_| BrokerRequestError::InvalidRequest)?;
@@ -1250,6 +1258,7 @@ where
             route,
             lease,
             provider_request,
+            body_stream,
         )
         .await
     }
@@ -1453,9 +1462,17 @@ where
     async fn execute_prepared(
         &self,
         prepared: crate::PreparedOpenAiRequest,
+        body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<(BrokerUpstreamResponse, crate::PreparedOpenAiResponse), BrokerRequestError> {
         let pinned = prepared.pinned();
         let (method, target, headers, body, response_policy) = prepared.into_parts();
+        let (body_stream, exceeded) = match body_stream {
+            Some(stream) => {
+                let (bounded, exceeded) = bounded_stream::bound_llm_stream(stream);
+                (Some(bounded), Some(exceeded))
+            }
+            None => (None, None),
+        };
         let upstream = timing::timed(
             Phase::Provider,
             self.upstream.execute(BrokerUpstreamRequest {
@@ -1463,12 +1480,15 @@ where
                 target,
                 headers,
                 body,
-                body_stream: None,
+                body_stream,
                 pinned,
             }),
         )
         .await
-        .map_err(map_upstream_error)?;
+        .map_err(|error| {
+            let mapped = map_upstream_error(error);
+            exceeded.map_or(mapped, |flag| flag.map_error(mapped))
+        })?;
         Ok((upstream, response_policy))
     }
 
@@ -3711,7 +3731,10 @@ mod tests {
         assert_eq!(prepared.generation.credential_id, state.credential_id);
         assert_eq!(prepared.generation.material_generation, 3);
         assert_eq!(state.lease_count.load(Ordering::Relaxed), 2);
-        let (response, _) = broker.execute_prepared(prepared.request).await.unwrap();
+        let (response, _) = broker
+            .execute_prepared(prepared.request, None)
+            .await
+            .unwrap();
         assert_eq!(response.into_parts().0, StatusCode::OK);
         assert_eq!(state.refresh_count.load(Ordering::Relaxed), 1);
         assert_eq!(state.commit_count.load(Ordering::Relaxed), 1);

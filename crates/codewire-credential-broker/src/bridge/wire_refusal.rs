@@ -29,7 +29,8 @@ pub(super) fn failure_reason(error: BrokerRequestError) -> v1::CredentialBridgeF
         | BrokerRequestError::ReconnectRequired(_)
         | BrokerRequestError::NotSelected
         | BrokerRequestError::NameNotAllowed
-        | BrokerRequestError::SelectedCredentialOnly => v1::CredentialBridgeFailureReason::Denied,
+        | BrokerRequestError::SelectedCredentialOnly
+        | BrokerRequestError::BodyTooLarge => v1::CredentialBridgeFailureReason::Denied,
         BrokerRequestError::AuthorityUnavailable
         | BrokerRequestError::RefreshRateLimited { .. } => {
             v1::CredentialBridgeFailureReason::Unavailable

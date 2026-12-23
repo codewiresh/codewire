@@ -1772,8 +1772,12 @@ due before sending still runs. A body frame or end the host is not expecting
 (for a whole-body request, an unknown request, after the end, or past the
 credit) ends the epoch as a protocol error; frames for a streamed request that
 already finished or was cancelled are dropped, because they race that answer
-or cancel. The Anthropic and OpenAI routes never stream and
-keep their 4 MiB request limit.
+or cancel. Multimodal LLM API routes (`api.anthropic.com`, `api.openai.com`,
+and `generativelanguage.googleapis.com`) also stream request bodies above 4 MiB
+under the same 1 MiB credit window, capped at 32 MiB on both bridge and broker
+(returning 413 `body_too_large` above 32 MiB); requests at or below 4 MiB with
+known length stay single-frame so 401 refresh retries continue to work. Other
+routes keep their 4 MiB request limit.
 
 When GitHub answers a request on the managed route with 401, the broker
 rotates a GitHub App sign-in at most once per request and sends the request
@@ -4282,7 +4286,7 @@ with #4971.
 | `route_not_served` | 403 | an intercepted host the front door has no route for at all: a host whose route isn't built, or one whose route the Pod's current cw-egress no longer has after the first bind (#6421). The host stays bound, so the request is refused here and never reaches the provider. A front door whose every bound host is unrouted still starts and refuses each. It logs a warning per host at most once a minute, with the count since | For a route the Pod's cw-egress lost: "Codewire: requests to HOST can't use this environment's credentials until it restarts." For a route that isn't built: "Codewire: requests to HOST can't use this environment's credentials yet." |
 | `request_not_forwarded` | 400, 403, 408 or 421, as today | a request the front door or bridge won't forward as it is: CONNECT, a malformed target, a host that isn't this connection's (421), a bad upgrade, an unsafe path, a method outside GET, HEAD, POST, PUT, PATCH and DELETE, an oversized query, a header it can't carry, or a streamed body the client broke off (400) or stopped sending (408) | "Codewire: this request to HOST isn't one Codewire forwards." |
 | `placeholder_outside_route` | 403 | a request to `github.com` or `api.github.com` carries a placeholder-shaped value and is not one the GitHub route serves with the managed credential: anything but Git fetch and push and the API operations the route grants (Git LFS, for one). The API host answers JSON with `message` and `code`, which `gh` shows, and the Git host plain text, as `network_policy_refuses_github` does | "Codewire's GitHub connection serves Git fetch and push and a fixed set of GitHub API operations. This request is not one of them, so it was not sent. Git LFS is not served." Fix: use your own GitHub token for this request |
-| `body_too_large` | 413 | a body over 4 MiB on a host that doesn't stream, or a GitHub API request over 4 MiB that carries the placeholder | "Codewire: this request's body is over the 4 MiB Codewire forwards to HOST." |
+| `body_too_large` | 413 | a body over 32 MiB on a multimodal LLM API host (`api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com`), a body over 4 MiB on any other host that doesn't stream, or a GitHub API request over 4 MiB that carries the placeholder | "Codewire: this request's body is over the 32 MiB Codewire forwards to HOST." (or `4 MiB` on other hosts) |
 | `busy` | 503 | the bridge's limits on requests or WebSockets in flight | "Codewire: too many requests are in flight; try again." |
 | `upstream_failed` | 502, or 504 when no answer came in time | PROVIDER couldn't be reached, or answered in a way Codewire won't pass on. In a local VM that includes a provider whose name did not resolve when the VM's credential broker started (#5286) | "Codewire: PROVIDER couldn't be reached; try again." |
 | `name_not_allowed` | 403 | a request on an intercepted host without a Codewire value, which the network policy refuses (design 3a) | "Codewire: this environment's network policy doesn't allow this request to HOST." Fix: to send it, select a network policy with a rule that allows HOST on port 443; for a Codex workspace host one label under `chatgpt.com`, the rule it names is `*.chatgpt.com`, since a rule for one such name doesn't count until #4931's signed decision. A local VM's owner sees it in `cw --local policy log` (#5058) |

@@ -18,7 +18,7 @@ use std::sync::{Arc, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, HttpBody, to_bytes};
 #[cfg(test)]
 use axum::http::Method;
 use axum::http::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING, UPGRADE};
@@ -153,6 +153,14 @@ pub struct EpochProjection {
 pub struct EpochActivation {
     pub epoch: u64,
     pub projection: EpochProjection,
+}
+
+/// A request body streamed over the bridge under host credit, with an optional
+/// cumulative byte limit (`None` for unlimited Git streams, `Some(32 MiB)` for
+/// multimodal LLM API routes).
+struct StreamedRequestBody {
+    body: Body,
+    max_bytes: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -757,13 +765,16 @@ impl CredentialBridge {
     async fn submit(
         &self,
         mut request: v1::CredentialBridgeRequest,
-        body: Option<Body>,
+        body: Option<StreamedRequestBody>,
     ) -> Result<BridgeHttpResponse, BridgeFailure> {
         let request_id = request.request_id.clone();
         let (start_tx, start_rx) = oneshot::channel();
         let (body_tx, body_rx) = mpsc::channel(RESPONSE_BODY_BUFFER);
         let completed = Arc::new(AtomicBool::new(false));
         let streamed = body.is_some();
+        let unlimited_stream = body
+            .as_ref()
+            .is_some_and(|stream| stream.max_bytes.is_none());
         let credit = streamed.then(RequestCredit::new);
         request.streamed_body = streamed;
         let (epoch, output) = {
@@ -791,7 +802,7 @@ impl CredentialBridge {
                     epoch,
                     phase: ResponsePhase::AwaitingStart,
                     received_bytes: 0,
-                    response_limit: if streamed {
+                    response_limit: if unlimited_stream {
                         usize::MAX
                     } else {
                         whole_body_response_limit
@@ -820,12 +831,13 @@ impl CredentialBridge {
         }
 
         let started = match (body, credit) {
-            (Some(body), Some(credit)) => {
+            (Some(streamed_body), Some(credit)) => {
                 let upload = Box::pin(request_body::upload(
-                    body,
+                    streamed_body.body,
                     output,
                     credit,
                     request_id.clone(),
+                    streamed_body.max_bytes,
                 ));
                 request_body::await_start(upload, start_rx).await
             }
@@ -960,14 +972,17 @@ impl CredentialBridge {
     }
 
     /// The request frame and, when it streams, the body to stream. Only the
-    /// headers are read here; a whole body is collected up to 4 MiB. A
+    /// headers are read here; a whole body is collected up to 4 MiB, while
+    /// multimodal LLM API routes stream bodies up to 32 MiB under credit. A
     /// refusal names the provider once the request's route is known.
     async fn prepare_guest_request(
         &self,
         intercepted: Option<(&str, Option<std::net::IpAddr>)>,
         request: Request<Body>,
-    ) -> Result<(v1::CredentialBridgeRequest, Option<Body>), (Refusal, Option<RefusalProvider>)>
-    {
+    ) -> Result<
+        (v1::CredentialBridgeRequest, Option<StreamedRequestBody>),
+        (Refusal, Option<RefusalProvider>),
+    > {
         let (intercepted_host, destination) = intercepted.unzip();
         let classified = match intercepted_host {
             Some(host) => classify_intercepted(host, &request),
@@ -979,13 +994,38 @@ impl CredentialBridge {
         // read: whether the body streams depends on the epoch.
         self.wait_for_active_epoch(tokio::time::Instant::now() + SUCCESSOR_EPOCH_WAIT)
             .await;
-        // Only GitHub's intercepted hosts stream request bodies; other
-        // host-routed front-door providers (such as Gemini) buffer within the
-        // standard 4 MiB bridge request bound.
-        let streams = match intercepted_host.and_then(intercepted_host_route) {
+        let epoch_streams = self.streams_request_body().await;
+        let unlimited_stream = match intercepted_host.and_then(intercepted_host_route) {
             Some(("github", _)) => request_body::carries_body(request.method()),
             Some(_) | None => request_body::streamable(classified.route, request.method()),
-        } && self.streams_request_body().await;
+        } && epoch_streams;
+        let llm_limit = if !unlimited_stream && epoch_streams {
+            request_body::llm_stream_limit(intercepted_host, classified.route, request.method())
+        } else {
+            None
+        };
+        let declared_content_length = request
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let size_hint = request.body().size_hint();
+        let bounded_stream = if let Some(limit) = llm_limit {
+            let limit_u64 = limit as u64;
+            if declared_content_length.is_some_and(|len| len > limit_u64)
+                || size_hint.lower() > limit_u64
+            {
+                return Err((Refusal::BodyTooLarge, provider));
+            }
+            let fits_whole_frame = match (declared_content_length, size_hint.upper()) {
+                (Some(len), _) => len <= CREDENTIAL_BRIDGE_MAX_REQUEST_BYTES as u64,
+                (None, Some(upper)) => upper <= CREDENTIAL_BRIDGE_MAX_REQUEST_BYTES as u64,
+                (None, None) => false,
+            };
+            (!fits_whole_frame).then_some(limit)
+        } else {
+            None
+        };
         let mut frame = v1::CredentialBridgeRequest {
             capability_slot: classified.capability_slot.to_owned(),
             route: classified.route.to_owned(),
@@ -1010,8 +1050,23 @@ impl CredentialBridge {
             streamed_body: false,
             intercept_decision: Vec::new(),
         };
-        if streams {
-            return Ok((frame, Some(request.into_body())));
+        if unlimited_stream {
+            return Ok((
+                frame,
+                Some(StreamedRequestBody {
+                    body: request.into_body(),
+                    max_bytes: None,
+                }),
+            ));
+        }
+        if let Some(limit) = bounded_stream {
+            return Ok((
+                frame,
+                Some(StreamedRequestBody {
+                    body: request.into_body(),
+                    max_bytes: Some(limit),
+                }),
+            ));
         }
         frame.body = to_bytes(request.into_body(), CREDENTIAL_BRIDGE_MAX_REQUEST_BYTES)
             .await

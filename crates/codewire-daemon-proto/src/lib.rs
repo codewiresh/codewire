@@ -738,8 +738,14 @@ pub fn hosted_platform_listener_refusal(port: u16) -> Option<String> {
 }
 /// The whole body a request carries in one `CredentialBridgeRequest`. A
 /// streamed request body (see [`CREDENTIAL_BRIDGE_CAPABILITY_REQUEST_BODY_STREAM`])
-/// has no size limit; it is bounded by time and by credit instead.
+/// is sent in chunks under credit instead.
 pub const CREDENTIAL_BRIDGE_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+/// The largest streamed request body admitted on multimodal LLM API routes
+/// (`api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com`).
+/// Bodies above [`CREDENTIAL_BRIDGE_MAX_REQUEST_BYTES`] stream in
+/// [`CREDENTIAL_BRIDGE_MAX_BODY_CHUNK_BYTES`] frames under credit so neither
+/// side buffers more than one window in flight.
+pub const CREDENTIAL_BRIDGE_MAX_LLM_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 /// The cumulative response body a guest accepts for a request whose body was
 /// not streamed. A streamed request's response has no size limit.
 pub const CREDENTIAL_BRIDGE_MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;

@@ -13,16 +13,17 @@ use codewire_access::{
 use http::StatusCode;
 use uuid::Uuid;
 
+use super::bounded_stream::{bound_llm_stream, check_llm_content_length};
 use super::forced_refresh::{
     RetryFailure, after_failed_refresh, forced_refresh_due, hold_rejection,
 };
 use super::{
     ACCESS_TOKEN_REFRESH_WINDOW_SECONDS, BrokerHttpResponse, BrokerLeaseProvider,
-    BrokerRedactedBody, BrokerRequestError, BrokerUpstreamRequest, BrokerUpstreamResponse,
-    BrokerUpstreamTransport, CLAUDE_REFRESH_PROVIDER, OAuthPurpose, OpenAiBroker, Phase,
-    ProviderStreamingResponse, RefreshCredentialGeneration, ValidatedGuestRequest,
-    current_unix_time, map_adapter_error, map_lease_error, map_upstream_error, refresh_generation,
-    timing, validate_http_lease_coordinates,
+    BrokerRedactedBody, BrokerRequestBodyStream, BrokerRequestError, BrokerUpstreamRequest,
+    BrokerUpstreamResponse, BrokerUpstreamTransport, CLAUDE_REFRESH_PROVIDER, OAuthPurpose,
+    OpenAiBroker, Phase, ProviderStreamingResponse, RefreshCredentialGeneration,
+    ValidatedGuestRequest, current_unix_time, map_adapter_error, map_lease_error,
+    map_upstream_error, refresh_generation, timing, validate_http_lease_coordinates,
 };
 use crate::BrokerCredentialLease as _;
 use crate::anthropic::{
@@ -50,7 +51,11 @@ where
     pub(super) async fn execute_anthropic(
         &self,
         request: ValidatedGuestRequest,
+        body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if body_stream.is_some() {
+            check_llm_content_length(&request.headers)?;
+        }
         let validated = self.validate_anthropic(
             &request.method,
             &request.path,
@@ -77,6 +82,7 @@ where
             operation,
             lease,
             validated,
+            body_stream,
         )
         .await
     }
@@ -116,6 +122,7 @@ where
     }
 
     /// Serves `validated` with `lease`'s credential, its reply redacted.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn serve_anthropic(
         &self,
         request_id: Uuid,
@@ -124,7 +131,9 @@ where
         operation: BrokerOperationId,
         lease: P::Lease,
         validated: ValidatedAnthropicRequest,
+        body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        let replayable = body_stream.is_none();
         // The validated request is form-independent; the lease's credential
         // kind selects the API key, Claude subscription token or Claude
         // sign-in adapter. No provider response marks, deletes or withholds
@@ -153,11 +162,11 @@ where
                 let (prepared, retry) = self
                     .prepare_sign_in(request_id, purpose, lease, validated)
                     .await?;
-                (prepared, Some(retry))
+                (prepared, replayable.then_some(retry))
             }
             _ => return Err(BrokerRequestError::Denied),
         };
-        let (mut response, mut policy) = self.send_anthropic(prepared).await?;
+        let (mut response, mut policy) = self.send_anthropic(prepared, body_stream).await?;
         if response.status() == StatusCode::UNAUTHORIZED
             && let Some(retry) = retry
             && forced_refresh_due(retry.rejected_refreshed_at_unix, current_unix_time()?)
@@ -167,7 +176,9 @@ where
             // A 401 that could not be held whole is answered as it is.
             if whole {
                 match self.prepare_sign_in_retry(request_id, retry).await {
-                    Ok(prepared) => (response, policy) = self.send_anthropic(prepared).await?,
+                    Ok(prepared) => {
+                        (response, policy) = self.send_anthropic(prepared, None).await?
+                    }
                     // A failed exchange answers the provider's own 401, from
                     // the copy held above. The agent then asks the token
                     // endpoint itself, which is the one place that tells it
@@ -283,8 +294,16 @@ where
     async fn send_anthropic(
         &self,
         prepared: PreparedAnthropicRequest,
+        body_stream: Option<BrokerRequestBodyStream>,
     ) -> Result<(BrokerUpstreamResponse, PreparedAnthropicResponse), BrokerRequestError> {
         let (method, target, headers, body, policy) = prepared.into_parts();
+        let (body_stream, exceeded) = match body_stream {
+            Some(stream) => {
+                let (bounded, exceeded) = bound_llm_stream(stream);
+                (Some(bounded), Some(exceeded))
+            }
+            None => (None, None),
+        };
         let response = timing::timed(
             Phase::Provider,
             self.upstream.execute(BrokerUpstreamRequest {
@@ -292,12 +311,15 @@ where
                 target,
                 headers,
                 body,
-                body_stream: None,
+                body_stream,
                 pinned: None,
             }),
         )
         .await
-        .map_err(map_upstream_error)?;
+        .map_err(|error| {
+            let mapped = map_upstream_error(error);
+            exceeded.map_or(mapped, |flag| flag.map_error(mapped))
+        })?;
         Ok((response, policy))
     }
 }
