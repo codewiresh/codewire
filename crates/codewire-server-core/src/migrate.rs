@@ -220,9 +220,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0159.
+    // (which equals the 41-migration history it replaced), 0002 to 0160.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "135138201a1096e36dc05f154f216edb302472fd71d21103f10f76ad325189c6";
+        "79b6874f26c5b15bb7ea8c80741bb95ac3ed9b19f3a4803e756f0791c7307275";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -562,6 +562,8 @@ mod tests {
     const APPLIED_CACHE_STORAGE_BILLING_CHECKSUM: &str = "4de36f5d38a38177639a3012acf81819e724baa782f0c72c9a4055db406386f683c3545da9f0b5f38221e8b1d48581b6";
     // SHA-384 of 0159_org_otel_export_feature_gate.sql (#8418).
     const APPLIED_ORG_OTEL_EXPORT_FEATURE_GATE_CHECKSUM: &str = "2c5a27936e5a9316f1a168058986faeebdb716c8027cccbdc97ed8142a641490445786b5b6ecee6ffb6dbf19b0deee2b";
+    // SHA-384 of 0160_metal_v2_confidential_runtime_profile.sql (#8399).
+    const APPLIED_METAL_V2_CONFIDENTIAL_RUNTIME_PROFILE_CHECKSUM: &str = "304d0fb6ff3bc96d300adc871760af19753d67e0149ffb7199f10a79fc50b13db34078fe5507584ed2e9464e2be7154b";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1804,6 +1806,7 @@ mod tests {
             (157, APPLIED_ENVIRONMENT_CACHE_SCOPE_CHECKSUM),
             (158, APPLIED_CACHE_STORAGE_BILLING_CHECKSUM),
             (159, APPLIED_ORG_OTEL_EXPORT_FEATURE_GATE_CHECKSUM),
+            (160, APPLIED_METAL_V2_CONFIDENTIAL_RUNTIME_PROFILE_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1973,8 +1976,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 159
-                    && first.iter().map(|migration| migration.0).eq(1..=159)
+                first.len() == 160
+                    && first.iter().map(|migration| migration.0).eq(1..=160)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(
@@ -2408,22 +2411,36 @@ mod tests {
             .await?;
             anyhow::ensure!(recorded == ("standard".into(), "metal-v2".into()));
 
-            // Confidential, gVisor, and systemd combinations with metal-v2 fail closed (23514).
+            // Confidential, non-systemd metal-v2 sandbox succeeds (#8399, migration 0160).
+            sqlx::raw_sql(
+                "INSERT INTO environments(id, org_id, created_by, type, isolation_tier, runtime_profile, project_spec) \
+                 VALUES ('metal-v2-env-conf', 'metal-v2-org', 'metal-v2-user', 'sandbox', 'confidential', 'metal-v2', '{}'::jsonb);",
+            )
+            .execute(&pool)
+            .await?;
+            let recorded_conf: (String, String) = sqlx::query_as(
+                "SELECT isolation_tier, runtime_profile FROM environments WHERE id = 'metal-v2-env-conf'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(recorded_conf == ("confidential".into(), "metal-v2".into()));
+
+            // gVisor and systemd combinations with metal-v2 fail closed (23514).
             for (label, sql) in [
-                (
-                    "confidential",
-                    "INSERT INTO environments(id, org_id, created_by, type, isolation_tier, runtime_profile, project_spec) \
-                     VALUES ('metal-v2-env-conf', 'metal-v2-org', 'metal-v2-user', 'sandbox', 'confidential', 'metal-v2', '{}'::jsonb);",
-                ),
                 (
                     "gvisor",
                     "INSERT INTO environments(id, org_id, created_by, type, isolation_tier, runtime_profile, project_spec) \
                      VALUES ('metal-v2-env-gv', 'metal-v2-org', 'metal-v2-user', 'sandbox', 'gvisor', 'metal-v2', '{}'::jsonb);",
                 ),
                 (
-                    "systemd",
+                    "systemd-standard",
                     "INSERT INTO environments(id, org_id, created_by, type, isolation_tier, runtime_profile, systemd_workspace, project_spec) \
                      VALUES ('metal-v2-env-sysd', 'metal-v2-org', 'metal-v2-user', 'sandbox', 'standard', 'metal-v2', true, '{}'::jsonb);",
+                ),
+                (
+                    "systemd-confidential",
+                    "INSERT INTO environments(id, org_id, created_by, type, isolation_tier, runtime_profile, systemd_workspace, project_spec) \
+                     VALUES ('metal-v2-env-sysd-conf', 'metal-v2-org', 'metal-v2-user', 'sandbox', 'confidential', 'metal-v2', true, '{}'::jsonb);",
                 ),
             ] {
                 let err = sqlx::raw_sql(sql)
