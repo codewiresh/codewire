@@ -47,9 +47,10 @@ pub struct HourCost {
 
 /// The rates the organization is charged now; zero on Unlimited.
 pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
-    type RateRow = (String, i64, i64, i64, i64, i64, i64, i64, i32);
+    type RateRow = (String, i32, i64, i64, i64, i64, i64, i64, i64, i32);
     let (
         rate_card,
+        usage_discount_bps,
         cpu,
         gvisor_cpu,
         reserved_cpu,
@@ -59,7 +60,8 @@ pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
         parked_storage,
         gvisor_compute_multiplier_bps,
     ): RateRow = sqlx::query_as(
-        r#"SELECT o.rate_card, r.cpu_nano_eur_per_vcpu_hour,
+        r#"SELECT o.rate_card, o.usage_discount_bps,
+                  r.cpu_nano_eur_per_vcpu_hour,
                   r.gvisor_cpu_nano_eur_per_vcpu_hour,
                   r.reserved_cpu_nano_eur_per_vcpu_hour,
                   r.confidential_cpu_nano_eur_per_vcpu_hour,
@@ -95,7 +97,8 @@ pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
         disk_per_gib_hour: disk,
         parked_storage_per_gib_hour: parked_storage,
         gvisor_compute_multiplier_bps,
-    })
+    }
+    .with_discount_bps(usage_discount_bps))
 }
 
 /// What the organization's usage drew from credit since `month_start`, in

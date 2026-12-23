@@ -6,7 +6,7 @@ use sqlx::PgPool;
 
 use super::credit::{
     adjust_organization_credit_core, organization_credit, set_organization_billing_plan_core,
-    set_organization_rate_card_core,
+    set_organization_rate_card_core, set_organization_usage_discount_core,
 };
 use super::*;
 
@@ -65,15 +65,21 @@ async fn db_rate_card_switch_is_audited_and_unlimited_lifts_the_quota() -> Resul
         set_organization_rate_card_core(pool, ADMIN, ORGANIZATION, "unlimited")
             .await
             .map_err(app_error)?;
-        set_organization_rate_card_core(pool, ADMIN, ORGANIZATION, "discounted")
+        set_organization_rate_card_core(pool, ADMIN, ORGANIZATION, "regular")
             .await
             .map_err(app_error)?;
         let entries = audit_entries(pool, "admin.organization.rate_card").await?;
         ensure!(entries.len() == 2, "{entries:?}");
         ensure!(entries[0]["previous"] == "regular" && entries[0]["rate_card"] == "unlimited");
-        ensure!(entries[1]["previous"] == "unlimited" && entries[1]["rate_card"] == "discounted");
+        ensure!(entries[1]["previous"] == "unlimited" && entries[1]["rate_card"] == "regular");
         ensure!(entries[1]["organization_id"] == ORGANIZATION);
 
+        let retired =
+            set_organization_rate_card_core(pool, ADMIN, ORGANIZATION, "discounted").await;
+        ensure!(
+            matches!(retired, Err(AppError::Validation { .. })),
+            "{retired:?}"
+        );
         let unknown = set_organization_rate_card_core(pool, ADMIN, ORGANIZATION, "gold").await;
         ensure!(
             matches!(unknown, Err(AppError::Validation { .. })),
@@ -86,8 +92,61 @@ async fn db_rate_card_switch_is_audited_and_unlimited_lifts_the_quota() -> Resul
                 .await
                 .map_err(app_error)?
                 .rate_card
-                == "discounted"
+                == "regular"
         );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_usage_discount_is_bounded_audited_and_visible_in_admin_orgs_list() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        db.user(ADMIN).await?;
+        db.organization(ORGANIZATION).await?;
+        let pool = &db.pool;
+
+        let change = set_organization_usage_discount_core(pool, ADMIN, ORGANIZATION, 3_000)
+            .await
+            .map_err(app_error)?;
+        ensure!(change.previous == 0 && change.discount_bps == 3_000);
+
+        // Repeating the same value changes nothing and writes no extra audit entry.
+        set_organization_usage_discount_core(pool, ADMIN, ORGANIZATION, 3_000)
+            .await
+            .map_err(app_error)?;
+        let entries = audit_entries(pool, "admin.organization.usage_discount").await?;
+        ensure!(entries.len() == 1, "{entries:?}");
+        ensure!(
+            entries[0]["organization_id"] == ORGANIZATION
+                && entries[0]["previous_discount_bps"] == 0
+                && entries[0]["discount_bps"] == 3_000
+        );
+
+        // Out-of-bounds values are rejected.
+        for bad in [-1, 10_001] {
+            let err = set_organization_usage_discount_core(pool, ADMIN, ORGANIZATION, bad).await;
+            ensure!(matches!(err, Err(AppError::Validation { .. })), "{err:?}");
+        }
+        let missing = set_organization_usage_discount_core(pool, ADMIN, "missing", 1_000).await;
+        ensure!(matches!(missing, Err(AppError::NotFound(_))), "{missing:?}");
+
+        ensure!(
+            organization_credit(pool, ORGANIZATION)
+                .await
+                .map_err(app_error)?
+                .usage_discount_bps
+                == 3_000
+        );
+        let stored_bps: i32 =
+            sqlx::query_scalar("SELECT usage_discount_bps FROM organizations WHERE id = $1")
+                .bind(ORGANIZATION)
+                .fetch_one(pool)
+                .await?;
+        ensure!(stored_bps == 3_000);
         Ok(())
     }
     .await;

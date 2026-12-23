@@ -190,6 +190,7 @@ pub struct AdminOrg {
     pub otel_export: bool,
     pub has_payment_method: bool,
     pub credit_balance_nano_eur: i64,
+    pub usage_discount_bps: i32,
 }
 
 /// Shared global organization query used by AdminService.
@@ -201,6 +202,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
                   o.artifacts_enabled, o.rex_hub_enabled, o.mesh_inbox_enabled,
                   o.otel_export_enabled,
                   o.has_payment_method,
+                  o.usage_discount_bps,
                   COALESCE(b.balance_nano_eur, 0)::bigint AS credit_balance_nano_eur
            FROM organizations o
            LEFT JOIN billing_credit_balances b ON b.organization_id = o.id
@@ -242,6 +244,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
             credit_balance_nano_eur: r
                 .try_get("credit_balance_nano_eur")
                 .map_err(AppError::from)?,
+            usage_discount_bps: r.try_get("usage_discount_bps").map_err(AppError::from)?,
         });
     }
 

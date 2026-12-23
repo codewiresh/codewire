@@ -138,8 +138,12 @@ stretch", "A hibernated stretch").
 **Built (#5782), not yet observed.** The `billing-admin-prices` journey
 hasn't been walked on Dev.
 
-Every price is a row of `billing_rate_cards`, one per rate card: Regular,
-Discounted and Unlimited (#5782).
+Every price is a row of `billing_rate_cards`, one per rate card: Regular
+and Unlimited (#5782). Per-organization custom discounts live on
+`organizations.usage_discount_bps` (`0..=10000`, where `3000` is `30%` off)
+and scale every metered unit-hour rate on `Regular` (all vCPU tiers, memory,
+disk, parked storage, and cache storage overage) across metering, Billing
+page rate displays, and runway estimates. `Unlimited` is always `0`.
 
 - **What a card holds:** a vCPU-hour, a GiB-hour of memory and a GiB-hour of
   disk while a Sandbox runs, and a GiB-hour of storage while it is suspended

@@ -747,6 +747,7 @@ fn proto_billing_overview(value: BillingOverviewResponse) -> AppResult<GetBillin
         pending_plan: value.pending_plan.unwrap_or_default(),
         cloud_activation_pending: value.cloud_activation_pending,
         card_added_credit_eligible: value.card_added_credit_eligible,
+        usage_discount_bps: value.credit.usage_discount_bps,
         ..Default::default()
     })
 }

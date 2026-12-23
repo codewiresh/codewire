@@ -1173,15 +1173,17 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
         rex_hub: false,
         mesh_inbox: false,
         otel_export: false,
-        rate_card: "Discounted".into(),
+        rate_card: "Regular".into(),
         rate_cards: crate::admin_connect::RATE_CARDS
             .iter()
             .map(|(value, label)| crate::admin_connect::RateCardOption {
                 value,
                 label,
-                selected: *value == "discounted",
+                selected: *value == "regular",
             })
             .collect(),
+        usage_discount_display: "30% off".into(),
+        usage_discount_input: "30".into(),
         credit_balance: "-$0.003385".into(),
         credit_negative: true,
         credit_balance_nano_eur: -3_385_000,
@@ -1229,6 +1231,7 @@ fn admin_organizations_template_links_each_row_and_escapes_names() {
             billing_status: "active".into(),
             has_payment_method: true,
             credit_balance_nano_eur: 23_000_000_000,
+            usage_discount_bps: 3_000,
             created: "2026-10-28".into(),
             created_timestamp: 1_793_145_600,
             url: "/admin/organizations/org_safe-1/".into(),
@@ -1343,6 +1346,7 @@ fn admin_organizations_template_says_when_the_sandbox_counts_are_unavailable() {
             billing_status: "none".into(),
             has_payment_method: false,
             credit_balance_nano_eur: 0,
+            usage_discount_bps: 0,
             created: "2026-10-28".into(),
             created_timestamp: 1_793_145_600,
             url: "/admin/organizations/org_example/".into(),
@@ -1431,22 +1435,25 @@ fn admin_organization_template_shows_billing_quota_usage_and_escapes_upstream_da
         assert!(
             body.contains(r#"<input type="hidden" name="organization_id" value="org_safe-1">"#)
         );
-        // The rate card, starting at the organization's, and the balance.
-        assert!(body.contains("<dt>Rate card</dt><dd>Discounted</dd>"));
+        // The rate card, usage discount, and balance.
+        assert!(body.contains("<dt>Rate card</dt><dd>Regular</dd>"));
+        assert!(body.contains("<dt>Usage discount</dt><dd>30% off</dd>"));
         assert!(body.contains(
             r#"<dt>Credit balance</dt><dd><span class="cw-badge" data-tone="warning">-$0.003385</span></dd>"#
         ));
         assert!(body.contains(r#"action="/admin/organizations/_actions/rate-card/set""#));
+        assert!(body.contains(r#"action="/admin/organizations/_actions/usage-discount/set""#));
+        assert!(body.contains(r#"name="discount_percent" value="30""#));
         assert!(body.contains(r#"action="/admin/organizations/_actions/features/set""#));
         assert!(body.contains(
-            r#"<select class="cw-select" name="rate_card"><option value="regular">Regular</option><option value="discounted" selected>Discounted</option><option value="unlimited">Unlimited</option></select>"#
+            r#"<select class="cw-select" name="rate_card"><option value="regular" selected>Regular</option><option value="unlimited">Unlimited</option></select>"#
         ));
         // The credit form carries its one-time key; the ledger is a table.
         assert!(body.contains(r#"action="/admin/organizations/_actions/credit/adjust""#));
         assert!(
             body.contains(r#"<input type="hidden" name="idempotency_key" value="credit-key-1">"#)
         );
-        assert!(body.contains(r#"<label class="cw-field"><span>Reason</span><input class="cw-input" type="text" name="reason" maxlength="500" required></label>"#));
+        assert!(body.contains(r#"<label class="cw-field cw-field--wide"><span>Reason</span><input class="cw-input" type="text" name="reason" maxlength="500" required></label>"#));
         assert!(body.contains("<tr><th scope=\"row\">Adjustment</th><td>$25.00</td>"));
         assert!(body.contains(r#"<input type="hidden" name="_csrf" value="csrf-safe">"#));
         assert_eq!(
@@ -1698,6 +1705,7 @@ fn admin_accounts_and_organizations_templates_agree_on_card_and_credit_status() 
             billing_status: "none".into(),
             has_payment_method: false,
             credit_balance_nano_eur: 25_000_000_000,
+            usage_discount_bps: 0,
             created: "2026-11-01".into(),
             created_timestamp: 1_793_145_600,
             url: "/admin/organizations/org_credit_only/".into(),

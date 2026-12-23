@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use codewire_server_core::usage_discount::apply_usage_discount_bps;
 use sqlx::PgPool;
 use time::OffsetDateTime;
 
@@ -108,6 +109,7 @@ pub struct CacheStorageMeteringSummary {
 #[derive(Debug, sqlx::FromRow)]
 struct OrgCacheBillingPolicy {
     rate_card: String,
+    usage_discount_bps: i32,
     cache_storage_nano_eur_per_gib_hour: i64,
     included_cache_storage_gib: i32,
 }
@@ -147,6 +149,7 @@ pub async fn draw_organization_cache_storage(
     let mut transaction = pool.begin().await?;
     let policy: Option<OrgCacheBillingPolicy> = sqlx::query_as(
         r#"SELECT o.rate_card,
+                  o.usage_discount_bps,
                   r.cache_storage_nano_eur_per_gib_hour,
                   COALESCE(
                       d.included_cache_storage_gib,
@@ -223,7 +226,10 @@ pub async fn draw_organization_cache_storage(
     } else {
         cache_storage_overage_nano_eur(
             overage,
-            policy.cache_storage_nano_eur_per_gib_hour,
+            apply_usage_discount_bps(
+                policy.cache_storage_nano_eur_per_gib_hour,
+                policy.usage_discount_bps,
+            ),
             elapsed_micros,
         )
     };

@@ -245,6 +245,14 @@ pub(super) struct RateCardSubmission {
 }
 
 #[derive(Debug, Deserialize)]
+pub(super) struct UsageDiscountSubmission {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    organization_id: String,
+    discount_percent: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub(super) struct BillingPlanSubmission {
     #[serde(rename = "_csrf")]
     csrf: String,
@@ -818,6 +826,38 @@ pub(super) async fn set_organization_rate_card(
     )
     .await;
     quota_response(result, &path, "rate-card-saved", &headers)
+}
+
+pub(super) async fn set_organization_usage_discount(
+    State(state): State<AppState>,
+    Query(query): Query<AdminQuery>,
+    headers: HeaderMap,
+    Form(submission): Form<UsageDiscountSubmission>,
+) -> Response {
+    if !valid_organization_id(&submission.organization_id) {
+        return error_page(WebError::NotFound);
+    }
+    let path = organization_path(&submission.organization_id);
+    let cookie =
+        match admin_action_page_context_for(&state, &headers, &submission.csrf, &query.org, &path)
+            .await
+        {
+            Ok((_, cookie)) => cookie,
+            Err(response) => return response,
+        };
+    let Some(discount_bps) =
+        admin_connect::parse_discount_percent_bps(&submission.discount_percent)
+    else {
+        return admin_redirect_to(&path, "", "invalid-usage-discount", &headers);
+    };
+    let result = admin_connect::set_organization_usage_discount(
+        &state,
+        cookie,
+        &submission.organization_id,
+        discount_bps,
+    )
+    .await;
+    quota_response(result, &path, "usage-discount-saved", &headers)
 }
 
 pub(super) async fn set_organization_billing_plan(
@@ -1461,6 +1501,7 @@ fn quota_message(value: &str) -> &'static str {
         "features-saved" => "Organization settings saved.",
         "features-unchanged" => "No setting changed.",
         "rate-card-saved" => "Rate card saved.",
+        "usage-discount-saved" => "Usage discount saved.",
         "billing-plan-saved" => "Billing plan saved.",
         "credit-adjusted" => "Credit adjusted.",
         _ => "",
@@ -1478,7 +1519,10 @@ fn quota_error(value: &str) -> &'static str {
     match value {
         "not-authorized" => "You do not have permission to change organizations.",
         "invalid" => "Each limit must be a positive number, or -1 for unlimited.",
-        "invalid-rate-card" => "Choose Regular, Discounted or Unlimited.",
+        "invalid-rate-card" => "Choose Regular or Unlimited.",
+        "invalid-usage-discount" => {
+            "Enter a discount percentage from 0 to 100, with at most two decimal places."
+        }
         "invalid-billing-plan" => "Choose Pay as you go, Pro, Max, or Ultra.",
         "active-stripe-subscription" => {
             "This organization has an active Stripe subscription. Manage or cancel it in Stripe before overriding the plan manually."
@@ -1695,6 +1739,7 @@ mod tests {
             billing_status: status.into(),
             has_payment_method: status == "active",
             credit_balance_nano_eur: running * 3_000_000_000,
+            usage_discount_bps: 0,
             created: "Nov 1, 2026".into(),
             created_timestamp: created_ts,
             url: format!("/admin/organizations/{slug}/"),

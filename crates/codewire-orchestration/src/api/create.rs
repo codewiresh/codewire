@@ -4392,16 +4392,18 @@ credentials: {profile: user/work}
                 .unwrap();
         assert_eq!(desired, "stopped");
 
-        // Discounted draws credit too.
-        sqlx::query("UPDATE organizations SET rate_card = 'discounted' WHERE id = $1")
-            .bind(&fixture.org_id)
-            .execute(&fixture.pool)
-            .await
-            .unwrap();
+        // A regular org with a per-org usage discount draws credit too.
+        sqlx::query(
+            "UPDATE organizations SET rate_card = 'regular', usage_discount_bps = 3000 WHERE id = $1",
+        )
+        .bind(&fixture.org_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
         let error = fixture
             .create(&CreateEnvironmentBody::default())
             .await
-            .expect_err("Discounted at zero credit is refused");
+            .expect_err("Regular with usage discount at zero credit is refused");
         assert!(is_credit_exhausted(&error), "{error:?}");
 
         // Unlimited is never refused for credit.

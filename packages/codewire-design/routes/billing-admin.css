@@ -63,6 +63,13 @@ dl.cw-stat-grid { margin: 0; }
 .cw-audit-details pre { width: min(var(--dialog-width), 75vw); max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .cw-admin-section { display: grid; gap: var(--space-4); }
+.cw-admin-control { display: grid; gap: var(--space-3); padding-top: var(--space-4); border-top: 1px solid var(--border); }
+.cw-admin-control-head { display: grid; gap: var(--space-1); }
+.cw-admin-control-head h3 { margin: 0; font-size: var(--text-body); font-weight: var(--weight-medium); }
+.cw-admin-control-head p { margin: 0; color: var(--fg-tertiary); font-size: var(--text-small); }
+.cw-admin-control-row { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-3); }
+.cw-admin-control-row > .cw-field { flex: 0 1 var(--menu-min-width); min-width: var(--control-width-sm); }
+.cw-admin-control-row > .cw-field--wide { flex: 1 1 var(--control-width); min-width: var(--menu-min-width); }
 .cw-catalog-form, .cw-plan-form, .cw-price-form { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); }
 /* Each plan and price is a row of the list: a hairline divides it from the one above. */
 .cw-plan-form, .cw-price-form { margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--border); }
@@ -206,5 +213,7 @@ dl.cw-stat-grid { margin: 0; }
   .cw-admin-heading > .cw-badge { align-self: flex-start; }
   .cw-filter-form .cw-field:nth-child(n), .cw-setting-row .cw-input { width: 100%; }
   .cw-catalog-form, .cw-plan-form, .cw-price-form { grid-template-columns: minmax(0, 1fr); }
+  .cw-admin-control-row { flex-direction: column; align-items: stretch; }
+  .cw-admin-control-row > .cw-field, .cw-admin-control-row > .cw-field--wide { flex: 1 1 auto; }
   .cw-audit-table { min-width: 44rem; }
 }

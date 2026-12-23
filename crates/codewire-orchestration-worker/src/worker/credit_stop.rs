@@ -78,24 +78,26 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        // (organization, card, exhausted this long ago)
+        // (organization, card, usage_discount_bps, exhausted this long ago)
         let organizations = [
-            ("day", "regular", Some("25 hours")),
-            ("hour", "regular", Some("1 hour")),
-            ("never", "regular", None),
-            ("unlimited", "unlimited", Some("25 hours")),
-            ("discounted", "discounted", Some("25 hours")),
+            ("day", "regular", 0, Some("25 hours")),
+            ("hour", "regular", 0, Some("1 hour")),
+            ("never", "regular", 0, None),
+            ("unlimited", "unlimited", 0, Some("25 hours")),
+            ("discounted", "regular", 3_000, Some("25 hours")),
         ];
-        for (name, card, ago) in organizations {
+        for (name, card, discount_bps, ago) in organizations {
             let org = format!("org_credit_stop_{name}_{suffix}");
             sqlx::query(
-                "INSERT INTO organizations (id, name, slug, created_by, rate_card, credit_exhausted_at) \
-                 VALUES ($1, $1, $2, $3, $4, now() - $5::interval)",
+                "INSERT INTO organizations \
+                 (id, name, slug, created_by, rate_card, usage_discount_bps, credit_exhausted_at) \
+                 VALUES ($1, $1, $2, $3, $4, $5, now() - $6::interval)",
             )
             .bind(&org)
             .bind(format!("credit-stop-{name}-{}", &suffix[..8]))
             .bind(&user)
             .bind(card)
+            .bind(discount_bps)
             .bind(ago)
             .execute(&pool)
             .await

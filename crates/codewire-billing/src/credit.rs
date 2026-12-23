@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use codewire_server_core::credit_enforcement::CreditEnforcement;
+use codewire_server_core::usage_discount::apply_usage_discount_bps;
 use prometheus::{CounterVec, IntCounterVec, Opts, register_counter_vec, register_int_counter_vec};
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -169,6 +170,32 @@ impl Rates {
             RuntimeTier::Confidential => self.confidential_cpu_per_vcpu_hour,
         }
     }
+
+    #[must_use]
+    pub fn with_discount_bps(self, discount_bps: i32) -> Self {
+        Self {
+            cpu_per_vcpu_hour: apply_usage_discount_bps(self.cpu_per_vcpu_hour, discount_bps),
+            gvisor_cpu_per_vcpu_hour: apply_usage_discount_bps(
+                self.gvisor_cpu_per_vcpu_hour,
+                discount_bps,
+            ),
+            reserved_cpu_per_vcpu_hour: apply_usage_discount_bps(
+                self.reserved_cpu_per_vcpu_hour,
+                discount_bps,
+            ),
+            confidential_cpu_per_vcpu_hour: apply_usage_discount_bps(
+                self.confidential_cpu_per_vcpu_hour,
+                discount_bps,
+            ),
+            memory_per_gib_hour: apply_usage_discount_bps(self.memory_per_gib_hour, discount_bps),
+            disk_per_gib_hour: apply_usage_discount_bps(self.disk_per_gib_hour, discount_bps),
+            parked_storage_per_gib_hour: apply_usage_discount_bps(
+                self.parked_storage_per_gib_hour,
+                discount_bps,
+            ),
+            gvisor_compute_multiplier_bps: self.gvisor_compute_multiplier_bps,
+        }
+    }
 }
 
 /// Basis-point denominator for full-rate compute (`100%`).
@@ -286,9 +313,10 @@ pub async fn draw_due_usage(pool: &PgPool) -> anyhow::Result<DrawSummary> {
 /// is open, its last observation, and returns the amount drawn, in nano-euros.
 pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::Result<i64> {
     let mut transaction = pool.begin().await?;
-    type RateCardRow = (String, i64, i64, i64, i64, i64, i64, i64, i32);
+    type RateCardRow = (String, i32, i64, i64, i64, i64, i64, i64, i64, i32);
     let card: Option<RateCardRow> = sqlx::query_as(
-        r#"SELECT o.rate_card, r.cpu_nano_eur_per_vcpu_hour,
+        r#"SELECT o.rate_card, o.usage_discount_bps,
+                  r.cpu_nano_eur_per_vcpu_hour,
                   r.gvisor_cpu_nano_eur_per_vcpu_hour,
                   r.reserved_cpu_nano_eur_per_vcpu_hour,
                   r.confidential_cpu_nano_eur_per_vcpu_hour,
@@ -304,6 +332,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     .await?;
     let Some((
         rate_card,
+        usage_discount_bps,
         cpu,
         gvisor_cpu,
         reserved_cpu,
@@ -380,7 +409,8 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         disk_per_gib_hour: disk,
         parked_storage_per_gib_hour: parked_storage,
         gvisor_compute_multiplier_bps: gvisor_multiplier_bps,
-    };
+    }
+    .with_discount_bps(usage_discount_bps);
     let amount = if rate_card == UNLIMITED_RATE_CARD {
         0
     } else {
@@ -2481,18 +2511,20 @@ mod tests {
         );
         assert!(ledger(&pool, &fixture).await.is_empty());
 
-        // After a switch to Discounted, the next draw covers only the time
-        // observed since the Unlimited draw, which is none.
-        sqlx::query("UPDATE organizations SET rate_card = 'discounted' WHERE id = $1")
-            .bind(&fixture.organization_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        // After a switch to Regular with a 30% per-org discount, the next draw
+        // covers only the time observed since the Unlimited draw, which is none.
+        sqlx::query(
+            "UPDATE organizations SET rate_card = 'regular', usage_discount_bps = 3000 WHERE id = $1",
+        )
+        .bind(&fixture.organization_id)
+        .execute(&pool)
+        .await
+        .unwrap();
         let since = draw_organization(&pool, &fixture.organization_id)
             .await
             .unwrap();
         assert_eq!(since, 0);
-        // An hour on Discounted costs half of Regular.
+        // An hour on Regular with 30% discount costs 70% of Regular.
         sqlx::query(
             "UPDATE sandbox_running_sessions \
              SET credit_drawn_through = now() - interval '1 hour', last_observed_at = now() \
@@ -2505,16 +2537,16 @@ mod tests {
         let drawn = draw_organization(&pool, &fixture.organization_id)
             .await
             .unwrap();
-        assert_eq!(drawn, 61_000_000 / 2);
+        assert_eq!(drawn, (61_000_000 * 7) / 10);
         let entries = ledger(&pool, &fixture).await;
         assert_eq!(
             entries.last(),
-            Some(&("usage".to_owned(), -drawn, Some("discounted".to_owned())))
+            Some(&("usage".to_owned(), -drawn, Some("regular".to_owned())))
         );
         assert!(
             entries
                 .iter()
-                .all(|entry| entry.2.as_deref() == Some("discounted"))
+                .all(|entry| entry.2.as_deref() == Some("regular"))
         );
         cleanup(&pool, fixture).await;
     }

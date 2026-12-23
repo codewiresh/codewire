@@ -77,6 +77,9 @@ const (
 	// AdminServiceSetOrganizationRateCardProcedure is the fully-qualified name of the AdminService's
 	// SetOrganizationRateCard RPC.
 	AdminServiceSetOrganizationRateCardProcedure = "/codewire.admin.v1.AdminService/SetOrganizationRateCard"
+	// AdminServiceSetOrganizationUsageDiscountProcedure is the fully-qualified name of the
+	// AdminService's SetOrganizationUsageDiscount RPC.
+	AdminServiceSetOrganizationUsageDiscountProcedure = "/codewire.admin.v1.AdminService/SetOrganizationUsageDiscount"
 	// AdminServiceSetOrganizationBillingPlanProcedure is the fully-qualified name of the AdminService's
 	// SetOrganizationBillingPlan RPC.
 	AdminServiceSetOrganizationBillingPlanProcedure = "/codewire.admin.v1.AdminService/SetOrganizationBillingPlan"
@@ -205,10 +208,14 @@ type AdminServiceClient interface {
 	// SetDefaultEnvironmentQuota replaces those defaults and writes an audit
 	// entry with the previous and new values.
 	SetDefaultEnvironmentQuota(context.Context, *connect.Request[v1.SetDefaultEnvironmentQuotaRequest]) (*connect.Response[v1.SetDefaultEnvironmentQuotaResponse], error)
-	// SetOrganizationRateCard assigns one organization's rate card: regular,
-	// discounted or unlimited. A change writes an audit entry; assigning the
-	// card it already has changes nothing.
+	// SetOrganizationRateCard assigns one organization's rate card: regular or
+	// unlimited. A change writes an audit entry; assigning the card it already
+	// has changes nothing.
 	SetOrganizationRateCard(context.Context, *connect.Request[v1.SetOrganizationRateCardRequest]) (*connect.Response[v1.SetOrganizationRateCardResponse], error)
+	// SetOrganizationUsageDiscount sets one organization's per-organization
+	// metered usage discount in basis points (0..=10000; 3000 = 30% off) and
+	// writes an audit entry. Assigning the value it already has changes nothing.
+	SetOrganizationUsageDiscount(context.Context, *connect.Request[v1.SetOrganizationUsageDiscountRequest]) (*connect.Response[v1.SetOrganizationUsageDiscountResponse], error)
 	// SetOrganizationBillingPlan manually assigns one organization's billing
 	// plan (payg, pro, max, or ultra) with active status and no card required,
 	// and writes an audit entry. Refuses with failed_precondition when an active
@@ -446,6 +453,12 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationRateCard")),
 			connect.WithClientOptions(opts...),
 		),
+		setOrganizationUsageDiscount: connect.NewClient[v1.SetOrganizationUsageDiscountRequest, v1.SetOrganizationUsageDiscountResponse](
+			httpClient,
+			baseURL+AdminServiceSetOrganizationUsageDiscountProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationUsageDiscount")),
+			connect.WithClientOptions(opts...),
+		),
 		setOrganizationBillingPlan: connect.NewClient[v1.SetOrganizationBillingPlanRequest, v1.SetOrganizationBillingPlanResponse](
 			httpClient,
 			baseURL+AdminServiceSetOrganizationBillingPlanProcedure,
@@ -625,6 +638,7 @@ type adminServiceClient struct {
 	getDefaultEnvironmentQuota        *connect.Client[v1.GetDefaultEnvironmentQuotaRequest, v1.GetDefaultEnvironmentQuotaResponse]
 	setDefaultEnvironmentQuota        *connect.Client[v1.SetDefaultEnvironmentQuotaRequest, v1.SetDefaultEnvironmentQuotaResponse]
 	setOrganizationRateCard           *connect.Client[v1.SetOrganizationRateCardRequest, v1.SetOrganizationRateCardResponse]
+	setOrganizationUsageDiscount      *connect.Client[v1.SetOrganizationUsageDiscountRequest, v1.SetOrganizationUsageDiscountResponse]
 	setOrganizationBillingPlan        *connect.Client[v1.SetOrganizationBillingPlanRequest, v1.SetOrganizationBillingPlanResponse]
 	getClusterCapacity                *connect.Client[v1.GetClusterCapacityRequest, v1.GetClusterCapacityResponse]
 	setOrganizationDedicatedCpu       *connect.Client[v1.SetOrganizationDedicatedCpuRequest, v1.SetOrganizationDedicatedCpuResponse]
@@ -730,6 +744,11 @@ func (c *adminServiceClient) SetDefaultEnvironmentQuota(ctx context.Context, req
 // SetOrganizationRateCard calls codewire.admin.v1.AdminService.SetOrganizationRateCard.
 func (c *adminServiceClient) SetOrganizationRateCard(ctx context.Context, req *connect.Request[v1.SetOrganizationRateCardRequest]) (*connect.Response[v1.SetOrganizationRateCardResponse], error) {
 	return c.setOrganizationRateCard.CallUnary(ctx, req)
+}
+
+// SetOrganizationUsageDiscount calls codewire.admin.v1.AdminService.SetOrganizationUsageDiscount.
+func (c *adminServiceClient) SetOrganizationUsageDiscount(ctx context.Context, req *connect.Request[v1.SetOrganizationUsageDiscountRequest]) (*connect.Response[v1.SetOrganizationUsageDiscountResponse], error) {
+	return c.setOrganizationUsageDiscount.CallUnary(ctx, req)
 }
 
 // SetOrganizationBillingPlan calls codewire.admin.v1.AdminService.SetOrganizationBillingPlan.
@@ -918,10 +937,14 @@ type AdminServiceHandler interface {
 	// SetDefaultEnvironmentQuota replaces those defaults and writes an audit
 	// entry with the previous and new values.
 	SetDefaultEnvironmentQuota(context.Context, *connect.Request[v1.SetDefaultEnvironmentQuotaRequest]) (*connect.Response[v1.SetDefaultEnvironmentQuotaResponse], error)
-	// SetOrganizationRateCard assigns one organization's rate card: regular,
-	// discounted or unlimited. A change writes an audit entry; assigning the
-	// card it already has changes nothing.
+	// SetOrganizationRateCard assigns one organization's rate card: regular or
+	// unlimited. A change writes an audit entry; assigning the card it already
+	// has changes nothing.
 	SetOrganizationRateCard(context.Context, *connect.Request[v1.SetOrganizationRateCardRequest]) (*connect.Response[v1.SetOrganizationRateCardResponse], error)
+	// SetOrganizationUsageDiscount sets one organization's per-organization
+	// metered usage discount in basis points (0..=10000; 3000 = 30% off) and
+	// writes an audit entry. Assigning the value it already has changes nothing.
+	SetOrganizationUsageDiscount(context.Context, *connect.Request[v1.SetOrganizationUsageDiscountRequest]) (*connect.Response[v1.SetOrganizationUsageDiscountResponse], error)
 	// SetOrganizationBillingPlan manually assigns one organization's billing
 	// plan (payg, pro, max, or ultra) with active status and no card required,
 	// and writes an audit entry. Refuses with failed_precondition when an active
@@ -1155,6 +1178,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationRateCard")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceSetOrganizationUsageDiscountHandler := connect.NewUnaryHandler(
+		AdminServiceSetOrganizationUsageDiscountProcedure,
+		svc.SetOrganizationUsageDiscount,
+		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationUsageDiscount")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServiceSetOrganizationBillingPlanHandler := connect.NewUnaryHandler(
 		AdminServiceSetOrganizationBillingPlanProcedure,
 		svc.SetOrganizationBillingPlan,
@@ -1346,6 +1375,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceSetDefaultEnvironmentQuotaHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationRateCardProcedure:
 			adminServiceSetOrganizationRateCardHandler.ServeHTTP(w, r)
+		case AdminServiceSetOrganizationUsageDiscountProcedure:
+			adminServiceSetOrganizationUsageDiscountHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationBillingPlanProcedure:
 			adminServiceSetOrganizationBillingPlanHandler.ServeHTTP(w, r)
 		case AdminServiceGetClusterCapacityProcedure:
@@ -1465,6 +1496,10 @@ func (UnimplementedAdminServiceHandler) SetDefaultEnvironmentQuota(context.Conte
 
 func (UnimplementedAdminServiceHandler) SetOrganizationRateCard(context.Context, *connect.Request[v1.SetOrganizationRateCardRequest]) (*connect.Response[v1.SetOrganizationRateCardResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationRateCard is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) SetOrganizationUsageDiscount(context.Context, *connect.Request[v1.SetOrganizationUsageDiscountRequest]) (*connect.Response[v1.SetOrganizationUsageDiscountResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationUsageDiscount is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) SetOrganizationBillingPlan(context.Context, *connect.Request[v1.SetOrganizationBillingPlanRequest]) (*connect.Response[v1.SetOrganizationBillingPlanResponse], error) {

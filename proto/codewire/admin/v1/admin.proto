@@ -103,11 +103,17 @@ service AdminService {
   rpc SetDefaultEnvironmentQuota(SetDefaultEnvironmentQuotaRequest)
       returns (SetDefaultEnvironmentQuotaResponse);
 
-  // SetOrganizationRateCard assigns one organization's rate card: regular,
-  // discounted or unlimited. A change writes an audit entry; assigning the
-  // card it already has changes nothing.
+  // SetOrganizationRateCard assigns one organization's rate card: regular or
+  // unlimited. A change writes an audit entry; assigning the card it already
+  // has changes nothing.
   rpc SetOrganizationRateCard(SetOrganizationRateCardRequest)
       returns (SetOrganizationRateCardResponse);
+
+  // SetOrganizationUsageDiscount sets one organization's per-organization
+  // metered usage discount in basis points (0..=10000; 3000 = 30% off) and
+  // writes an audit entry. Assigning the value it already has changes nothing.
+  rpc SetOrganizationUsageDiscount(SetOrganizationUsageDiscountRequest)
+      returns (SetOrganizationUsageDiscountResponse);
 
   // SetOrganizationBillingPlan manually assigns one organization's billing
   // plan (payg, pro, max, or ultra) with active status and no card required,
@@ -325,6 +331,8 @@ message Organization {
   // Current compute credit balance from billing_credit_balances.balance_nano_eur.
   int64 credit_balance_nano_eur = 17;
   bool otel_export = 18;
+  // Per-organization metered usage discount in basis points (0..=10000).
+  int32 usage_discount_bps = 19;
 }
 
 message ListOrganizationsRequest {}
@@ -581,7 +589,7 @@ message OrganizationBilling {
   string effective_plan = 4;
   // Subscriptions in active, trialing or past_due status, newest first.
   repeated OrganizationSubscription subscriptions = 5;
-  // The organization's rate card: regular, discounted or unlimited.
+  // The organization's rate card: regular or unlimited.
   string rate_card = 6;
   // The prepaid compute credit, in nano-euros (1e-9 EUR); below zero when
   // usage outran it.
@@ -595,6 +603,8 @@ message OrganizationBilling {
   // True when org_subscriptions has a non-empty stripe_subscription_id whose
   // status is not canceled or incomplete_expired.
   bool has_active_stripe_subscription = 11;
+  // Per-organization metered usage discount in basis points (0..=10000).
+  int32 usage_discount_bps = 12;
 }
 
 message CreditLedgerEntry {
@@ -656,7 +666,7 @@ message SetDefaultEnvironmentQuotaResponse {
 
 message SetOrganizationRateCardRequest {
   string organization_id = 1;
-  // regular, discounted or unlimited.
+  // regular or unlimited.
   string rate_card = 2;
 }
 
@@ -664,6 +674,18 @@ message SetOrganizationRateCardResponse {
   string organization_id = 1;
   string rate_card = 2;
   string previous_rate_card = 3;
+}
+
+message SetOrganizationUsageDiscountRequest {
+  string organization_id = 1;
+  // Discount in basis points (0..=10000; 3000 = 30% off).
+  int32 discount_bps = 2;
+}
+
+message SetOrganizationUsageDiscountResponse {
+  string organization_id = 1;
+  int32 discount_bps = 2;
+  int32 previous_discount_bps = 3;
 }
 
 message SetOrganizationBillingPlanRequest {

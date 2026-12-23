@@ -18,6 +18,7 @@
 
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org::require_org_member;
+use codewire_server_core::usage_discount::apply_usage_discount_bps;
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime, PrimitiveDateTime};
@@ -84,6 +85,9 @@ pub struct CreditOverview {
     /// This deployment enforces credit (`CODEWIRE_CREDIT_ENFORCEMENT`).
     pub credit_enforced: bool,
     pub month_usage_nano_eur: i64,
+    /// Per-organization metered usage discount in basis points (`0..=10_000`),
+    /// `0` when unmetered.
+    pub usage_discount_bps: i32,
 }
 
 #[derive(Debug)]
@@ -348,6 +352,7 @@ async fn credit_overview(
 ) -> AppResult<CreditOverview> {
     type Row = (
         String,
+        i32,
         bool,
         i64,
         i64,
@@ -363,7 +368,7 @@ async fn credit_overview(
     );
     let row: Row = sqlx::query_as(
         r#"SELECT
-               o.rate_card, o.billing_exempt,
+               o.rate_card, o.usage_discount_bps, o.billing_exempt,
                r.cpu_nano_eur_per_vcpu_hour,
                r.gvisor_cpu_nano_eur_per_vcpu_hour,
                r.reserved_cpu_nano_eur_per_vcpu_hour,
@@ -385,6 +390,7 @@ async fn credit_overview(
     .ok_or_else(|| AppError::NotFound("organization not found".into()))?;
     let (
         rate_card,
+        usage_discount_bps,
         billing_exempt,
         cpu,
         gvisor_cpu,
@@ -399,6 +405,14 @@ async fn credit_overview(
         has_customer,
     ) = row;
     let unmetered = rate_card == crate::credit::UNLIMITED_RATE_CARD || billing_exempt;
+    let effective_discount_bps = if unmetered {
+        0
+    } else {
+        usage_discount_bps.clamp(
+            0,
+            codewire_server_core::usage_discount::USAGE_DISCOUNT_BPS_MAX,
+        )
+    };
     let month = crate::usage_cost::month_usage_nano_eur(pool, org_id, month_start).await?;
     let effective_balance = if allowance_remaining_nano_usd > 0 {
         balance.max(0).saturating_add(allowance_remaining_nano_usd)
@@ -421,14 +435,21 @@ async fn credit_overview(
     Ok(CreditOverview {
         balance_nano_eur: balance,
         rates: CreditRates {
-            cpu_per_vcpu_hour: cpu,
-            gvisor_cpu_per_vcpu_hour: gvisor_cpu,
-            reserved_cpu_per_vcpu_hour: reserved_cpu,
-            confidential_cpu_per_vcpu_hour: confidential_cpu,
-            memory_per_gib_hour: memory,
-            disk_per_gib_hour: disk,
+            cpu_per_vcpu_hour: apply_usage_discount_bps(cpu, effective_discount_bps),
+            gvisor_cpu_per_vcpu_hour: apply_usage_discount_bps(gvisor_cpu, effective_discount_bps),
+            reserved_cpu_per_vcpu_hour: apply_usage_discount_bps(
+                reserved_cpu,
+                effective_discount_bps,
+            ),
+            confidential_cpu_per_vcpu_hour: apply_usage_discount_bps(
+                confidential_cpu,
+                effective_discount_bps,
+            ),
+            memory_per_gib_hour: apply_usage_discount_bps(memory, effective_discount_bps),
+            disk_per_gib_hour: apply_usage_discount_bps(disk, effective_discount_bps),
         },
         unmetered,
+        usage_discount_bps: effective_discount_bps,
         auto_top_up_enabled: enabled,
         auto_top_up_cents: cents,
         exhausted_at: if settlement_deferred {

@@ -168,6 +168,7 @@ mod tests {
     mod oidc_user_tokens;
     mod org_invitation_emails;
     mod org_otel_export;
+    mod org_usage_discount;
     mod organization_agent_chat;
     mod organization_confidential_environments;
     mod organization_dedicated_cpu;
@@ -220,9 +221,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0160.
+    // (which equals the 41-migration history it replaced), 0002 to 0161.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "79b6874f26c5b15bb7ea8c80741bb95ac3ed9b19f3a4803e756f0791c7307275";
+        "b89ac3f21cae381def8f8b3691498753ed77700c18c42c0c0872057b0bfabc44";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -564,6 +565,8 @@ mod tests {
     const APPLIED_ORG_OTEL_EXPORT_FEATURE_GATE_CHECKSUM: &str = "2c5a27936e5a9316f1a168058986faeebdb716c8027cccbdc97ed8142a641490445786b5b6ecee6ffb6dbf19b0deee2b";
     // SHA-384 of 0160_metal_v2_confidential_runtime_profile.sql (#8399).
     const APPLIED_METAL_V2_CONFIDENTIAL_RUNTIME_PROFILE_CHECKSUM: &str = "304d0fb6ff3bc96d300adc871760af19753d67e0149ffb7199f10a79fc50b13db34078fe5507584ed2e9464e2be7154b";
+    // SHA-384 of 0161_org_usage_discount.sql.
+    const APPLIED_ORG_USAGE_DISCOUNT_CHECKSUM: &str = "def9403115d66065aa5e0589a1a96a8ebc7343c676ef98c461307f108a1dc9b678fa768c48d86eb7ecba0969feb399cd";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1807,6 +1810,7 @@ mod tests {
             (158, APPLIED_CACHE_STORAGE_BILLING_CHECKSUM),
             (159, APPLIED_ORG_OTEL_EXPORT_FEATURE_GATE_CHECKSUM),
             (160, APPLIED_METAL_V2_CONFIDENTIAL_RUNTIME_PROFILE_CHECKSUM),
+            (161, APPLIED_ORG_USAGE_DISCOUNT_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1976,8 +1980,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 160
-                    && first.iter().map(|migration| migration.0).eq(1..=160)
+                first.len() == 161
+                    && first.iter().map(|migration| migration.0).eq(1..=161)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

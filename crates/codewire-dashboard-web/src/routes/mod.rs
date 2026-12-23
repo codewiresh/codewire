@@ -335,6 +335,10 @@ fn admin_routes() -> Router<AppState> {
             post(admin::set_organization_rate_card),
         )
         .route(
+            "/admin/organizations/_actions/usage-discount/set",
+            post(admin::set_organization_usage_discount),
+        )
+        .route(
             "/admin/organizations/_actions/billing-plan/set",
             post(admin::set_organization_billing_plan),
         )

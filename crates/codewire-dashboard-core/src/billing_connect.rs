@@ -416,6 +416,8 @@ pub struct BillingPageView {
     pub runway: String,
     /// No charge at all: the rates are zero and there is no quota.
     pub unmetered: bool,
+    /// Per-organization metered usage discount label (e.g. `"30%"`), or empty.
+    pub usage_discount_label: String,
     pub cpu_rate: String,
     pub memory_rate: String,
     pub disk_rate: String,
@@ -816,6 +818,11 @@ pub async fn billing_page(
         balance_empty,
         runway,
         unmetered: overview.unmetered,
+        usage_discount_label: if overview.unmetered {
+            String::new()
+        } else {
+            crate::admin_connect::format_discount_percent(overview.usage_discount_bps)
+        },
         cpu_rate: euro_text(rates.cpu_nano_eur_per_vcpu_hour),
         memory_rate: euro_text(rates.memory_nano_eur_per_gib_hour),
         disk_rate: euro_text(rates.disk_nano_eur_per_gib_hour),

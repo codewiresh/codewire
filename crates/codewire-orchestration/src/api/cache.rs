@@ -117,6 +117,7 @@ pub struct CacheUsageSummaryData {
 struct CacheUsageQueryRow {
     plan_key: String,
     rate_card: String,
+    usage_discount_bps: i32,
     included_cache_storage_gib: i32,
     cache_storage_nano_eur_per_gib_hour: i64,
     last_active_bytes: Option<i64>,
@@ -348,6 +349,7 @@ pub async fn get_cache_usage_summary(
     let row: Option<CacheUsageQueryRow> = sqlx::query_as(
         r#"SELECT COALESCE(d.plan_key, 'payg') AS plan_key,
                   o.rate_card,
+                  o.usage_discount_bps,
                   COALESCE(
                       d.included_cache_storage_gib,
                       (SELECT included_cache_storage_gib
@@ -384,11 +386,19 @@ pub async fn get_cache_usage_summary(
                 i64::from(row.included_cache_storage_gib.max(0)).saturating_mul(BYTES_PER_GIB);
             let active_bytes = row.last_active_bytes.unwrap_or(0).max(0);
             let overage_bytes = active_bytes.saturating_sub(included_bytes).max(0);
+            let overage_rate_nano_eur_per_gib_hour = if row.rate_card == "unlimited" {
+                0
+            } else {
+                codewire_server_core::usage_discount::apply_usage_discount_bps(
+                    row.cache_storage_nano_eur_per_gib_hour,
+                    row.usage_discount_bps,
+                )
+            };
             CacheUsageSummaryData {
                 active_bytes,
                 included_bytes,
                 overage_bytes,
-                overage_rate_nano_eur_per_gib_hour: row.cache_storage_nano_eur_per_gib_hour.max(0),
+                overage_rate_nano_eur_per_gib_hour,
                 plan_key: row.plan_key,
                 rate_card: row.rate_card,
                 has_usage_sample: row.last_sampled_at.is_some(),

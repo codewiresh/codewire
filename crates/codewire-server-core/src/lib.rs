@@ -65,6 +65,7 @@ pub mod rate_limit;
 pub mod revocation;
 pub mod sandbox_api_token;
 pub mod span_free;
+pub mod usage_discount;
 pub mod validation;
 
 pub use config::ServiceConfig;

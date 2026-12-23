@@ -303,6 +303,9 @@ message GetBillingOverviewResponse {
   // the one-time card-added bonus credit (catalog setting > 0, not already
   // granted to this organization or user).
   bool card_added_credit_eligible = 39;
+  // Per-organization metered usage discount in basis points (0..=10000;
+  // 3000 = 30% off). Zero when no custom discount applies or unmetered.
+  int32 usage_discount_bps = 40;
 }
 
 // What a receipt shows of a card: never its number or fingerprint.

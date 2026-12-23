@@ -17,8 +17,9 @@ use codewire_admin_proto::codewire::admin::v1::{
     SetOrganizationDedicatedCpuRequest, SetOrganizationEnvironmentQuotaRequest,
     SetOrganizationGvisorEnvironmentsRequest, SetOrganizationMeshInboxRequest,
     SetOrganizationOtelExportRequest, SetOrganizationRateCardRequest, SetOrganizationRexHubRequest,
-    SetPlanArchivedRequest, SetPriceArchivedRequest, SuspendAccountRequest,
-    UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest, UpdateSettingRequest,
+    SetOrganizationUsageDiscountRequest, SetPlanArchivedRequest, SetPriceArchivedRequest,
+    SuspendAccountRequest, UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest,
+    UpdateSettingRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -220,6 +221,7 @@ pub struct AdminOrganizationRow {
     pub billing_status: String,
     pub has_payment_method: bool,
     pub credit_balance_nano_eur: i64,
+    pub usage_discount_bps: i32,
     pub created: String,
     pub created_timestamp: i64,
     pub url: String,
@@ -322,6 +324,15 @@ impl AdminOrganizationRow {
         euro_text(self.credit_balance_nano_eur)
     }
 
+    pub fn usage_discount_badge(&self) -> String {
+        let pct = format_discount_percent(self.usage_discount_bps);
+        if pct.is_empty() {
+            String::new()
+        } else {
+            format!("{pct} off")
+        }
+    }
+
     pub fn running_sandboxes(&self) -> i64 {
         self.sandboxes
             .as_ref()
@@ -400,11 +411,64 @@ pub struct RateCardOption {
 }
 
 /// The rate cards, in the order the page offers them.
-pub const RATE_CARDS: [(&str, &str); 3] = [
-    ("regular", "Regular"),
-    ("discounted", "Discounted"),
-    ("unlimited", "Unlimited"),
-];
+pub const RATE_CARDS: [(&str, &str); 2] = [("regular", "Regular"), ("unlimited", "Unlimited")];
+
+/// Formats a basis-point discount (`0..=10_000`) as a compact percentage
+/// label (`"30%"`, `"12.5%"`), or empty string when `<= 0`.
+pub fn format_discount_percent(bps: i32) -> String {
+    let clamped = bps.clamp(0, 10_000);
+    if clamped == 0 {
+        return String::new();
+    }
+    format!("{}%", format_discount_input(clamped))
+}
+
+/// Formats a basis-point discount (`0..=10_000`) as a decimal number for an
+/// HTML input (`"0"`, `"30"`, `"12.5"`, `"12.25"`).
+pub fn format_discount_input(bps: i32) -> String {
+    let clamped = bps.clamp(0, 10_000);
+    let whole = clamped / 100;
+    let frac = clamped % 100;
+    if frac == 0 {
+        whole.to_string()
+    } else if frac % 10 == 0 {
+        format!("{whole}.{}", frac / 10)
+    } else {
+        format!("{whole}.{frac:02}")
+    }
+}
+
+/// Parses a percentage string (`"0"` to `"100"`, at most 2 decimal places)
+/// into basis points (`0..=10_000`).
+pub fn parse_discount_percent_bps(raw: &str) -> Option<i32> {
+    let trimmed = raw.trim().strip_suffix('%').unwrap_or(raw.trim()).trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('+') {
+        return None;
+    }
+    let (whole_str, frac_str) = match trimmed.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (trimmed, ""),
+    };
+    if whole_str.is_empty()
+        || !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || frac_str.len() > 2
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole: i32 = whole_str.parse().ok()?;
+    if whole > 100 {
+        return None;
+    }
+    let frac: i32 = match frac_str.len() {
+        0 => 0,
+        1 => frac_str.parse::<i32>().ok()? * 10,
+        2 => frac_str.parse::<i32>().ok()?,
+        _ => return None,
+    };
+    let bps = whole.checked_mul(100)?.checked_add(frac)?;
+    (0..=10_000).contains(&bps).then_some(bps)
+}
 
 /// One billing plan an administrator can manually assign.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -475,6 +539,8 @@ pub struct AdminOrganizationView {
     /// The card's name, as the page shows it.
     pub rate_card: String,
     pub rate_cards: Vec<RateCardOption>,
+    pub usage_discount_display: String,
+    pub usage_discount_input: String,
     /// Signed, in dollars.
     pub credit_balance: String,
     pub credit_negative: bool,
@@ -1107,6 +1173,7 @@ pub async fn organizations(
                 billing_status: organization.billing_status,
                 has_payment_method: organization.has_payment_method,
                 credit_balance_nano_eur: organization.credit_balance_nano_eur,
+                usage_discount_bps: organization.usage_discount_bps,
                 created: timestamp_text(created_seconds),
                 created_timestamp: created_seconds.unwrap_or(0),
             }
@@ -1201,6 +1268,15 @@ pub async fn organization(
                 selected: *value == billing.rate_card,
             })
             .collect(),
+        usage_discount_display: {
+            let pct = format_discount_percent(billing.usage_discount_bps);
+            if pct.is_empty() {
+                "None".to_owned()
+            } else {
+                format!("{pct} off")
+            }
+        },
+        usage_discount_input: format_discount_input(billing.usage_discount_bps),
         credit_balance: euro_text(billing.credit_balance_nano_eur),
         credit_negative: billing.credit_balance_nano_eur < 0,
         credit_balance_nano_eur: billing.credit_balance_nano_eur,
@@ -1269,6 +1345,22 @@ pub async fn set_organization_rate_card(
         .set_organization_rate_card(SetOrganizationRateCardRequest {
             organization_id: organization_id.to_owned(),
             rate_card: rate_card.to_owned(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn set_organization_usage_discount(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization_id: &str,
+    discount_bps: i32,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .set_organization_usage_discount(SetOrganizationUsageDiscountRequest {
+            organization_id: organization_id.to_owned(),
+            discount_bps,
             ..Default::default()
         })
         .await?;
@@ -2008,6 +2100,7 @@ mod tests {
             billing_status: status.into(),
             has_payment_method: card,
             credit_balance_nano_eur: credit,
+            usage_discount_bps: 0,
             created: "Nov 1, 2026".into(),
             created_timestamp: 1_793_145_600,
             url: "/admin/organizations/org_synthetic/".into(),
@@ -2039,5 +2132,26 @@ mod tests {
         assert_eq!(empty.billing_plan_label(), "No plan");
         assert_eq!(empty.billing_status_label(), "None");
         assert!(!empty.is_active_billing());
+    }
+
+    #[test]
+    fn discount_percent_parsing_and_formatting_round_trip() {
+        assert_eq!(parse_discount_percent_bps("0"), Some(0));
+        assert_eq!(parse_discount_percent_bps("30"), Some(3_000));
+        assert_eq!(parse_discount_percent_bps("30%"), Some(3_000));
+        assert_eq!(parse_discount_percent_bps(" 12.5 "), Some(1_250));
+        assert_eq!(parse_discount_percent_bps("12.25"), Some(1_225));
+        assert_eq!(parse_discount_percent_bps("100"), Some(10_000));
+        assert_eq!(parse_discount_percent_bps("100.00"), Some(10_000));
+        for invalid in ["", "-1", "+10", "100.01", "101", "12.345", "abc", ".5"] {
+            assert_eq!(parse_discount_percent_bps(invalid), None, "{invalid}");
+        }
+
+        assert_eq!(format_discount_percent(0), "");
+        assert_eq!(format_discount_percent(3_000), "30%");
+        assert_eq!(format_discount_percent(1_250), "12.5%");
+        assert_eq!(format_discount_percent(1_225), "12.25%");
+        assert_eq!(format_discount_input(0), "0");
+        assert_eq!(format_discount_input(3_000), "30");
     }
 }

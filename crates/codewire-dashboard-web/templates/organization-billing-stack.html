@@ -9,6 +9,7 @@
               <div class="cw-plan-title-row">
                 <h2 id="plan-heading">{{ billing.plan_title }}</h2>
                 <span class="cw-badge" data-tone="{{ billing.plan_status_tone }}">{% if billing.plan_key == "payg" && billing.plan_is_active %}Current plan{% else %}{{ billing.plan_status_label }}{% endif %}</span>
+                {% if !billing.usage_discount_label.is_empty() %}<span class="cw-badge" data-tone="success">{{ billing.usage_discount_label }} off usage</span>{% endif %}
               </div>
               {% if billing.can_manage %}
               <div class="cw-plan-actions">
@@ -250,7 +251,7 @@
           </section>
 
           <section class="cw-section" aria-labelledby="usage-heading">
-            <header class="cw-section-header"><div><h2 id="usage-heading" class="cw-section-title">Sandbox Usage</h2><p class="cw-section-description">Credit drawn this month, per second of running Sandboxes{% if billing.billing_enabled && !billing.unmetered %}: {{ billing.cpu_rate }} per vCPU-hour, {{ billing.memory_rate }} per GiB-hour of memory, {{ billing.disk_rate }} per GiB-hour of disk{% endif %}.</p></div></header>
+            <header class="cw-section-header"><div><h2 id="usage-heading" class="cw-section-title">Sandbox Usage</h2><p class="cw-section-description">Credit drawn this month, per second of running Sandboxes{% if billing.billing_enabled && !billing.unmetered %}: {{ billing.cpu_rate }} per vCPU-hour, {{ billing.memory_rate }} per GiB-hour of memory, {{ billing.disk_rate }} per GiB-hour of disk{% if !billing.usage_discount_label.is_empty() %} (includes {{ billing.usage_discount_label }} discount){% endif %}{% endif %}.</p></div></header>
               {% if !billing.usage_available %}
               <div class="cw-alert cw-alert--warning" role="status">Usage is temporarily unavailable. Credit and payment controls remain usable.</div>
               {% else if billing.has_current_month %}

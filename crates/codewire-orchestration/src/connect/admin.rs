@@ -53,6 +53,7 @@ use codewire_admin_proto::codewire::admin::v1::{
     SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse,
     SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse,
     SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse,
+    SetOrganizationUsageDiscountRequest, SetOrganizationUsageDiscountResponse,
     SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, ShapeFit,
     StandardRuntimeOrganization as ProtoStandardRuntimeOrganization, StartupPhaseSummary,
     SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest,
@@ -408,6 +409,34 @@ impl AdminService for AdminConnectService {
             organization_id: organization_id.to_owned(),
             rate_card: change.rate_card,
             previous_rate_card: change.previous,
+            ..Default::default()
+        })
+    }
+
+    async fn set_organization_usage_discount(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, SetOrganizationUsageDiscountRequest>,
+    ) -> ServiceResult<SetOrganizationUsageDiscountResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        if let Err(error) = actor.require_global_admin() {
+            return Err(rpc_app_error(&error, &ctx));
+        }
+        let request = request.view();
+        let organization_id = required_organization_id(request.organization_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let change = admin::credit::set_organization_usage_discount_core(
+            &self.state.pool,
+            &actor.user_id,
+            organization_id,
+            request.discount_bps,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(SetOrganizationUsageDiscountResponse {
+            organization_id: organization_id.to_owned(),
+            discount_bps: change.discount_bps,
+            previous_discount_bps: change.previous,
             ..Default::default()
         })
     }
@@ -1111,6 +1140,7 @@ fn proto_organization(value: AdminOrg) -> AppResult<ProtoOrganization> {
         otel_export: value.otel_export,
         has_payment_method: value.has_payment_method,
         credit_balance_nano_eur: value.credit_balance_nano_eur,
+        usage_discount_bps: value.usage_discount_bps,
         ..Default::default()
     })
 }
@@ -1241,6 +1271,7 @@ fn proto_organization_overview(
             otel_export: value.otel_export,
             has_payment_method: value.has_payment_method,
             credit_balance_nano_eur: value.credit.balance_nano_eur,
+            usage_discount_bps: value.credit.usage_discount_bps,
             ..Default::default()
         })
         .into(),
@@ -1277,6 +1308,7 @@ fn proto_organization_overview(
             auto_top_up_enabled: value.credit.auto_top_up_enabled,
             auto_top_up_cents: value.credit.auto_top_up_cents,
             has_active_stripe_subscription: value.billing.has_active_stripe_subscription,
+            usage_discount_bps: value.credit.usage_discount_bps,
             recent_credit: value
                 .credit
                 .recent
@@ -1567,6 +1599,7 @@ mod tests {
                 },
                 credit: admin::credit::AdminOrganizationCredit {
                     rate_card: "regular".into(),
+                    usage_discount_bps: 0,
                     balance_nano_eur: if enabled { 25_000_000_000 } else { 0 },
                     auto_top_up_enabled: false,
                     auto_top_up_cents: 0,

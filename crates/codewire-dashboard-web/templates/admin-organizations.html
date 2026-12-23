@@ -111,6 +111,7 @@
                           {% else %}
                           <span class="cw-muted">{{ organization.billing_status_label() }}</span>
                           {% endif %}
+                          {% if !organization.usage_discount_badge().is_empty() %}<span class="cw-badge" data-tone="success">{{ organization.usage_discount_badge() }}</span>{% endif %}
                         </div>
                       </td>
                       <td>{% if organization.has_payment_method %}<span class="cw-status cw-status--quiet" data-tone="success">Yes</span>{% else %}<span class="cw-muted">No</span>{% endif %}</td>

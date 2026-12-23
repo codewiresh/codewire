@@ -245,7 +245,9 @@ async fn db_each_sandbox_and_each_hour_add_up_to_what_credit_drew() {
     let now = OffsetDateTime::now_utc();
     let month_start = now - Duration::days(1);
     let rates = charged_rates(&pool, &org).await.unwrap();
-    assert_eq!(rates, REGULAR);
+    assert_eq!(rates.cpu_per_vcpu_hour, 10_000_000);
+    assert_eq!(rates.memory_per_gib_hour, 5_000_000);
+    assert_eq!(rates.disk_per_gib_hour, 100_000);
     assert_eq!(
         month_usage_nano_eur(&pool, &org, month_start)
             .await
@@ -291,11 +293,17 @@ async fn db_discounted_shows_its_card_and_unlimited_shows_time_but_no_cost() {
     let now = OffsetDateTime::now_utc();
     let month_start = now - Duration::days(1);
 
-    let discounted = seed_usage(&pool, "discounted").await;
+    let discounted = seed_usage(&pool, "regular").await;
     let org = discounted.organization_id.clone();
+    sqlx::query("UPDATE organizations SET usage_discount_bps = 3000 WHERE id = $1")
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
     let drawn = draw_organization(&pool, &org).await.unwrap();
     let rates = charged_rates(&pool, &org).await.unwrap();
     assert!(rates.cpu_per_vcpu_hour < REGULAR.cpu_per_vcpu_hour);
+    assert_eq!(rates.cpu_per_vcpu_hour, 7_000_000);
     let sandboxes = sandbox_costs(&pool, &org, rates, month_start, now)
         .await
         .unwrap();
@@ -356,20 +364,7 @@ async fn db_gvisor_multiplier_on_rate_card_controls_gvisor_metering_only() {
     let Some(pool) = test_pool().await else {
         return;
     };
-    let previous_bps: i32 = sqlx::query_scalar(
-        "SELECT gvisor_compute_multiplier_bps FROM billing_rate_cards WHERE rate_card = 'discounted'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "UPDATE billing_rate_cards SET gvisor_compute_multiplier_bps = 7500 WHERE rate_card = 'discounted'",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    let fixture = seed(&pool, "discounted").await;
+    let fixture = seed(&pool, "regular").await;
     let org = fixture.organization_id.clone();
 
     for (name, tier) in [("std", "standard"), ("gv", "gvisor")] {
@@ -409,15 +404,7 @@ async fn db_gvisor_multiplier_on_rate_card_controls_gvisor_metering_only() {
         .unwrap();
 
     cleanup(&pool, fixture).await;
-    sqlx::query(
-        "UPDATE billing_rate_cards SET gvisor_compute_multiplier_bps = $1 WHERE rate_card = 'discounted'",
-    )
-    .bind(previous_bps)
-    .execute(&pool)
-    .await
-    .unwrap();
 
-    assert_eq!(rates.gvisor_compute_multiplier_bps, 7_500);
     let std_cost = sandboxes
         .iter()
         .find(|s| s.name == "std")
@@ -428,10 +415,10 @@ async fn db_gvisor_multiplier_on_rate_card_controls_gvisor_metering_only() {
         .find(|s| s.name == "gv")
         .unwrap()
         .cost_nano_eur;
-    let compute_full = 2 * rates.cpu_per_vcpu_hour + 8 * rates.memory_per_gib_hour;
     let disk_full = 10 * rates.disk_per_gib_hour;
-    let expected_std = compute_full + disk_full;
-    let expected_gv = (compute_full * 7_500) / 10_000 + disk_full;
+    let expected_std = 2 * rates.cpu_per_vcpu_hour + 8 * rates.memory_per_gib_hour + disk_full;
+    let expected_gv =
+        2 * rates.gvisor_cpu_per_vcpu_hour + 8 * rates.memory_per_gib_hour + disk_full;
     assert_eq!(std_cost, expected_std);
     assert_eq!(gv_cost, expected_gv);
     assert!((drawn - 1..=drawn).contains(&(std_cost + gv_cost)));

@@ -2,10 +2,11 @@
 //! sees and changes them (#3381). Every change is audited in the same
 //! transaction as the change itself.
 
+use codewire_server_core::usage_discount::USAGE_DISCOUNT_BPS_MAX;
 use codewire_server_core::{AppError, AppResult, ValidationIssue};
 
-/// The three rate cards, in the order the admin page offers them.
-pub const RATE_CARDS: [&str; 3] = ["regular", "discounted", "unlimited"];
+/// The two rate cards, in the order the admin page offers them.
+pub const RATE_CARDS: [&str; 2] = ["regular", "unlimited"];
 
 /// The billing plans an administrator can manually assign.
 pub const BILLING_PLANS: [&str; 4] = ["payg", "pro", "max", "ultra"];
@@ -32,6 +33,7 @@ pub struct AdminCreditEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminOrganizationCredit {
     pub rate_card: String,
+    pub usage_discount_bps: i32,
     pub balance_nano_eur: i64,
     pub auto_top_up_enabled: bool,
     pub auto_top_up_cents: i32,
@@ -43,6 +45,13 @@ pub struct AdminOrganizationCredit {
 pub struct AdminRateCardChange {
     pub previous: String,
     pub rate_card: String,
+}
+
+/// The usage discount before and after an update, in basis points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminUsageDiscountChange {
+    pub previous: i32,
+    pub discount_bps: i32,
 }
 
 /// The billing plan before and after a manual override.
@@ -123,8 +132,14 @@ pub(crate) async fn organization_credit(
     pool: &sqlx::PgPool,
     organization_id: &str,
 ) -> AppResult<AdminOrganizationCredit> {
-    let (rate_card, auto_top_up_enabled, auto_top_up_cents): (String, bool, i32) = sqlx::query_as(
-        "SELECT rate_card, auto_top_up_enabled, auto_top_up_cents FROM organizations WHERE id = $1",
+    let (rate_card, usage_discount_bps, auto_top_up_enabled, auto_top_up_cents): (
+        String,
+        i32,
+        bool,
+        i32,
+    ) = sqlx::query_as(
+        "SELECT rate_card, usage_discount_bps, auto_top_up_enabled, auto_top_up_cents \
+         FROM organizations WHERE id = $1",
     )
     .bind(organization_id)
     .fetch_optional(pool)
@@ -163,6 +178,7 @@ pub(crate) async fn organization_credit(
     .collect();
     Ok(AdminOrganizationCredit {
         rate_card,
+        usage_discount_bps,
         balance_nano_eur: balance(pool, organization_id).await?,
         auto_top_up_enabled,
         auto_top_up_cents,
@@ -179,10 +195,7 @@ pub(crate) async fn set_organization_rate_card_core(
     rate_card: &str,
 ) -> AppResult<AdminRateCardChange> {
     if !RATE_CARDS.contains(&rate_card) {
-        return Err(invalid(
-            "/rate_card",
-            "must be regular, discounted or unlimited",
-        ));
+        return Err(invalid("/rate_card", "must be regular or unlimited"));
     }
     let mut transaction = pool
         .begin()
@@ -215,6 +228,63 @@ pub(crate) async fn set_organization_rate_card_core(
     Ok(AdminRateCardChange {
         previous,
         rate_card: rate_card.to_owned(),
+    })
+}
+
+/// Sets an organization's metered usage discount in basis points
+/// (`0..=10_000`; `3_000` = `30%` off). Writing the value it already has
+/// changes nothing and writes no audit entry.
+pub(crate) async fn set_organization_usage_discount_core(
+    pool: &sqlx::PgPool,
+    actor_user_id: &str,
+    organization_id: &str,
+    discount_bps: i32,
+) -> AppResult<AdminUsageDiscountChange> {
+    if !(0..=USAGE_DISCOUNT_BPS_MAX).contains(&discount_bps) {
+        return Err(invalid(
+            "/discount_bps",
+            "must be between 0 and 10000 basis points (0% to 100%)",
+        ));
+    }
+    let mut transaction = pool
+        .begin()
+        .await
+        .map_err(failure("start usage discount change"))?;
+    let previous: i32 =
+        sqlx::query_scalar("SELECT usage_discount_bps FROM organizations WHERE id = $1 FOR UPDATE")
+            .bind(organization_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(failure("read organization"))?
+            .ok_or_else(|| AppError::NotFound("organization not found".into()))?;
+    if previous != discount_bps {
+        sqlx::query(
+            "UPDATE organizations SET usage_discount_bps = $2, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(organization_id)
+        .bind(discount_bps)
+        .execute(&mut *transaction)
+        .await
+        .map_err(failure("update usage discount"))?;
+        audit(
+            &mut transaction,
+            "admin.organization.usage_discount",
+            actor_user_id,
+            serde_json::json!({
+                "organization_id": organization_id,
+                "previous_discount_bps": previous,
+                "discount_bps": discount_bps,
+            }),
+        )
+        .await?;
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(failure("commit usage discount change"))?;
+    Ok(AdminUsageDiscountChange {
+        previous,
+        discount_bps,
     })
 }
 

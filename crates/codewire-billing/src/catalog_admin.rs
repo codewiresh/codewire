@@ -1625,7 +1625,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let before = rate_card(&pool, "discounted").await;
+        let before = rate_card(&pool, "regular").await;
         let audit = |pool: PgPool, actor: String| async move {
             sqlx::query_as::<_, (String, serde_json::Value, String)>(
                 "SELECT action, metadata, severity FROM audit_logs WHERE user_id = $1",
@@ -1644,16 +1644,16 @@ mod tests {
                 + 5,
             ..before.rates
         };
-        let updated = update_rate_card_core(&pool, &actor, "discounted", rates, before.updated_at)
+        let updated = update_rate_card_core(&pool, &actor, "regular", rates, before.updated_at)
             .await
             .unwrap();
         assert_eq!(updated.rates, rates);
         assert!(updated.updated_at > before.updated_at);
-        assert_eq!(rate_card(&pool, "discounted").await, updated);
+        assert_eq!(rate_card(&pool, "regular").await, updated);
         let changed = vec![(
             "admin.billing.rate_card_updated".to_string(),
             serde_json::json!({
-                "rate_card": "discounted",
+                "rate_card": "regular",
                 "rates": {
                     "cpu_nano_eur_per_vcpu_hour": {
                         "previous_value": before.rates.cpu_nano_eur_per_vcpu_hour,
@@ -1673,8 +1673,7 @@ mod tests {
         // card change nothing and audit nothing; nor do unchanged rates.
         let unlimited = rate_card(&pool, "unlimited").await;
         assert!(matches!(
-            update_rate_card_core(&pool, &actor, "discounted", before.rates, before.updated_at)
-                .await,
+            update_rate_card_core(&pool, &actor, "regular", before.rates, before.updated_at).await,
             Err(AppError::Precondition(_))
         ));
         let negative = RateCardRates {
@@ -1682,7 +1681,7 @@ mod tests {
             ..rates
         };
         assert!(matches!(
-            update_rate_card_core(&pool, &actor, "discounted", negative, updated.updated_at).await,
+            update_rate_card_core(&pool, &actor, "regular", negative, updated.updated_at).await,
             Err(AppError::Validation { .. })
         ));
         // A rate past the bound, such as a price typed with extra zeros, is
@@ -1692,13 +1691,13 @@ mod tests {
             ..rates
         };
         assert!(matches!(
-            update_rate_card_core(&pool, &actor, "discounted", excessive, updated.updated_at).await,
+            update_rate_card_core(&pool, &actor, "regular", excessive, updated.updated_at).await,
             Err(AppError::Validation { .. })
         ));
         assert!(
             sqlx::query(
                 "UPDATE billing_rate_cards SET cpu_nano_eur_per_vcpu_hour = $1 \
-                  WHERE rate_card = 'discounted'"
+                  WHERE rate_card = 'regular'"
             )
             .bind(MAX_RATE_NANO_EUR_PER_UNIT_HOUR + 1)
             .execute(&pool)
@@ -1718,24 +1717,18 @@ mod tests {
             Err(AppError::NotFound(_))
         ));
         assert_eq!(
-            update_rate_card_core(&pool, &actor, "discounted", rates, updated.updated_at)
+            update_rate_card_core(&pool, &actor, "regular", rates, updated.updated_at)
                 .await
                 .unwrap(),
             updated
         );
-        assert_eq!(rate_card(&pool, "discounted").await, updated);
+        assert_eq!(rate_card(&pool, "regular").await, updated);
         assert_eq!(rate_card(&pool, "unlimited").await, unlimited);
         assert_eq!(audit(pool.clone(), actor.clone()).await, changed);
 
-        update_rate_card_core(
-            &pool,
-            &actor,
-            "discounted",
-            before.rates,
-            updated.updated_at,
-        )
-        .await
-        .unwrap();
+        update_rate_card_core(&pool, &actor, "regular", before.rates, updated.updated_at)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM audit_logs WHERE user_id = $1")
             .bind(&actor)
             .execute(&pool)
@@ -1762,7 +1755,7 @@ mod tests {
                 .rates
         };
         assert_eq!(regular_rates_core(&pool).await.unwrap(), rates("regular"));
-        assert_ne!(rates("regular"), rates("discounted"));
+        assert_ne!(rates("regular"), rates("unlimited"));
 
         // Every change below is rolled back, so no other test sees it.
         let mut transaction = pool.begin().await.unwrap();
@@ -1819,7 +1812,7 @@ mod tests {
             .fetch_one(&mut *transaction)
             .await
             .unwrap();
-        assert_eq!(remaining, 2);
+        assert_eq!(remaining, 1);
         assert!(matches!(
             regular_rates_core(&mut *transaction).await,
             Err(AppError::InternalMsg(_))
