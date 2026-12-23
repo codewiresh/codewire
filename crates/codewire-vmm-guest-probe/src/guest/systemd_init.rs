@@ -633,6 +633,7 @@ pub(super) fn wait_for_user_manager(
     workspace: &mut std::process::Child,
     deadline: Instant,
 ) -> Result<()> {
+    let mut cached_init_pid = None;
     loop {
         if let Some(status) = workspace
             .try_wait()
@@ -640,7 +641,14 @@ pub(super) fn wait_for_user_manager(
         {
             bail!("systemd workspace container exited ({status}) before user manager became ready");
         }
-        if let Some(init_pid) = super::shutdown::container_init_pid() {
+        let init_pid = match cached_init_pid {
+            Some(pid) => Some(pid),
+            None => {
+                cached_init_pid = super::shutdown::container_init_pid();
+                cached_init_pid
+            }
+        };
+        if let Some(init_pid) = init_pid {
             let bus = format!("/proc/{init_pid}/root/run/user/{uid}/bus");
             if fs::symlink_metadata(&bus).is_ok() {
                 return Ok(());
@@ -650,7 +658,7 @@ pub(super) fn wait_for_user_manager(
             Instant::now() < deadline,
             "systemd user manager (/run/user/{uid}/bus) did not become ready in time"
         );
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(10));
     }
 }
 

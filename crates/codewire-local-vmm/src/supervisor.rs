@@ -2900,16 +2900,35 @@ impl Supervisor {
                     let disk_bytes = environment.disk_bytes;
                     let docker_disk_bytes = environment.docker_disk_bytes;
                     let snapshot = tokio::task::spawn_blocking(move || {
-                        let snapshot =
-                            ensure_workspace_plan(&engine_root, environment_id, &plan, disk_bytes)?;
-                        if docker_disk_bytes != 0 {
-                            ensure_docker_data_disk(
+                        if docker_disk_bytes == 0 {
+                            return ensure_workspace_plan(
                                 &engine_root,
                                 environment_id,
-                                docker_disk_bytes,
-                            )?;
+                                &plan,
+                                disk_bytes,
+                            );
                         }
-                        Ok::<_, WorkspaceError>(snapshot)
+                        std::thread::scope(|scope| {
+                            let docker_handle = scope.spawn(|| {
+                                ensure_docker_data_disk(
+                                    &engine_root,
+                                    environment_id,
+                                    docker_disk_bytes,
+                                )
+                            });
+                            let workspace_result = ensure_workspace_plan(
+                                &engine_root,
+                                environment_id,
+                                &plan,
+                                disk_bytes,
+                            );
+                            let docker_result = docker_handle
+                                .join()
+                                .unwrap_or_else(|_| Err(WorkspaceError::MkfsFailed));
+                            let snapshot = workspace_result?;
+                            docker_result?;
+                            Ok::<_, WorkspaceError>(snapshot)
+                        })
                     })
                     .await
                     .map_err(|_| SupervisorError::WorkspaceProvisionTask)??;

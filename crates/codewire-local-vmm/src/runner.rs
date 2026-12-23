@@ -2467,14 +2467,6 @@ async fn stop_network_worker_process_inner(
     {
         return Ok(());
     }
-    if worker.process.wait_exited(SIGNAL_STOP_TIMEOUT).await? {
-        worker
-            .child
-            .wait()
-            .await
-            .map_err(|_| RunnerError::NetworkWorkerWait)?;
-        return Ok(());
-    }
     if !signal_or_observe_exit(&worker.process, Signal::TERM)?
         && !worker.process.wait_exited(SIGNAL_STOP_TIMEOUT).await?
         && !signal_or_observe_exit(&worker.process, Signal::KILL)?
@@ -2503,13 +2495,6 @@ async fn stop_mesh_transport_process(mesh: &mut MeshTransportProcess) -> Result<
     {
         return Ok(());
     }
-    if mesh.process.wait_exited(SIGNAL_STOP_TIMEOUT).await? {
-        mesh.child
-            .wait()
-            .await
-            .map_err(|_| RunnerError::MeshProcessWait)?;
-        return Ok(());
-    }
     if !signal_or_observe_exit(&mesh.process, Signal::TERM)?
         && !mesh.process.wait_exited(SIGNAL_STOP_TIMEOUT).await?
         && !signal_or_observe_exit(&mesh.process, Signal::KILL)?
@@ -2532,14 +2517,6 @@ async fn stop_egress_broker_process(broker: &mut EgressBrokerProcess) -> Result<
         .map_err(|_| RunnerError::EgressBrokerWait)?
         .is_some()
     {
-        return Ok(());
-    }
-    if broker.process.wait_exited(SIGNAL_STOP_TIMEOUT).await? {
-        broker
-            .child
-            .wait()
-            .await
-            .map_err(|_| RunnerError::EgressBrokerWait)?;
         return Ok(());
     }
     if !signal_or_observe_exit(&broker.process, Signal::TERM)?

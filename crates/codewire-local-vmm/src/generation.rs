@@ -161,31 +161,46 @@ pub(crate) fn ensure_root_generation(
         generation_paths.root_disk.clone(),
         generation_paths.generation_dir.clone(),
     );
-    let disk = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&generation_paths.root_disk)
-        .map_err(|source| GenerationError::Io {
-            path: generation_paths.root_disk.clone(),
-            source,
-        })?;
-    disk.set_len(disk_bytes)
-        .and_then(|()| disk.sync_all())
-        .map_err(|source| GenerationError::Io {
-            path: generation_paths.root_disk.clone(),
-            source,
-        })?;
-    drop(disk);
-    format_ext4(&generation_paths.root_disk, seed_directory)?;
-    File::open(&generation_paths.root_disk)
-        .and_then(|file| file.sync_all())
-        .and_then(|()| File::open(&generation_paths.generation_dir)?.sync_all())
-        .map_err(|source| GenerationError::Io {
-            path: generation_paths.root_disk.clone(),
-            source,
-        })?;
+    if seed_directory.is_none() {
+        let template = ensure_empty_root_disk_template(&engine, disk_bytes)?;
+        crate::fs_clone::clone_or_copy(template.file(), &generation_paths.root_disk, |_| Ok(()))
+            .map_err(|source| GenerationError::Io {
+                path: generation_paths.root_disk.clone(),
+                source,
+            })?;
+        File::open(&generation_paths.generation_dir)
+            .and_then(|file| file.sync_all())
+            .map_err(|source| GenerationError::Io {
+                path: generation_paths.root_disk.clone(),
+                source,
+            })?;
+    } else {
+        let disk = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&generation_paths.root_disk)
+            .map_err(|source| GenerationError::Io {
+                path: generation_paths.root_disk.clone(),
+                source,
+            })?;
+        disk.set_len(disk_bytes)
+            .and_then(|()| disk.sync_all())
+            .map_err(|source| GenerationError::Io {
+                path: generation_paths.root_disk.clone(),
+                source,
+            })?;
+        drop(disk);
+        format_ext4(&generation_paths.root_disk, seed_directory)?;
+        File::open(&generation_paths.root_disk)
+            .and_then(|file| file.sync_all())
+            .and_then(|()| File::open(&generation_paths.generation_dir)?.sync_all())
+            .map_err(|source| GenerationError::Io {
+                path: generation_paths.root_disk.clone(),
+                source,
+            })?;
+    }
     let identity = StateDiskIdentity::capture(&generation_paths.root_disk)?;
     if identity.file.size != disk_bytes {
         return Err(GenerationError::ExistingDiskSizeMismatch {
@@ -201,6 +216,65 @@ pub(crate) fn ensure_root_generation(
         identity,
         created: true,
     })
+}
+
+static ROOT_DISK_TEMPLATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn ensure_empty_root_disk_template(
+    engine: &PrivateRoot,
+    disk_bytes: u64,
+) -> Result<crate::host::path::ConfinedFile, GenerationError> {
+    let templates_dir = engine.ensure_dir(Path::new("disk-templates"), 0o700)?;
+    let templates = PrivateRoot::open(&templates_dir)?;
+    let template_name = PathBuf::from(format!("root-v1-{disk_bytes}.raw"));
+    if let Ok(file) =
+        templates.open_regular(&template_name, false, Some(disk_bytes), false, Some(0o600))
+    {
+        return Ok(file);
+    }
+    let _guard = ROOT_DISK_TEMPLATE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Ok(file) =
+        templates.open_regular(&template_name, false, Some(disk_bytes), false, Some(0o600))
+    {
+        return Ok(file);
+    }
+    let staging_name = PathBuf::from(format!("root-v1-{disk_bytes}.raw.staging"));
+    if templates
+        .open_regular(&staging_name, true, None, false, Some(0o600))
+        .is_ok()
+    {
+        templates.remove_private_regular(&staging_name, 0o600)?;
+    }
+    let staging = templates.create_regular(&staging_name, 0o600, true)?;
+    let staged_path = templates_dir.join(&staging_name);
+    let build: Result<(), GenerationError> = (|| {
+        staging
+            .file()
+            .set_len(disk_bytes)
+            .map_err(|source| GenerationError::Io {
+                path: staged_path.clone(),
+                source,
+            })?;
+        drop(staging);
+        format_ext4(&staged_path, None)?;
+        File::open(&staged_path)
+            .and_then(|file| file.sync_all())
+            .map_err(|source| GenerationError::Io {
+                path: staged_path.clone(),
+                source,
+            })?;
+        if !templates.publish_private_regular_no_replace(&staging_name, &template_name, 0o600)? {
+            templates.remove_private_regular(&staging_name, 0o600)?;
+        }
+        Ok(())
+    })();
+    if build.is_err() {
+        let _ = templates.remove_private_regular(&staging_name, 0o600);
+    }
+    build?;
+    Ok(templates.open_regular(&template_name, false, Some(disk_bytes), false, Some(0o600))?)
 }
 
 fn format_ext4(disk: &Path, seed_directory: Option<&Path>) -> Result<(), GenerationError> {

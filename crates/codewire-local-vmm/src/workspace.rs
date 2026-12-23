@@ -495,23 +495,15 @@ pub(crate) fn ensure_docker_data_disk(
         ));
     }
 
-    let staging = disks.create_regular(staging_name, 0o600, true)?;
     let operation = (|| {
-        staging
-            .file()
-            .set_len(disk_bytes)
-            .map_err(|source| WorkspaceError::Io {
-                path: paths.disks_dir.join(staging_name),
+        let template = ensure_empty_docker_disk_template(&engine_root, disk_bytes)?;
+        let staged_path = paths.disks_dir.join(staging_name);
+        crate::fs_clone::clone_or_copy(template.file(), &staged_path, |_| Ok(())).map_err(
+            |source| WorkspaceError::Io {
+                path: staged_path.clone(),
                 source,
-            })?;
-        drop(staging);
-        format_empty_ext4(&paths.disks_dir.join(staging_name))?;
-        File::open(paths.disks_dir.join(staging_name))
-            .and_then(|file| file.sync_all())
-            .map_err(|source| WorkspaceError::Io {
-                path: paths.disks_dir.join(staging_name),
-                source,
-            })?;
+            },
+        )?;
         if !disks.publish_private_regular_no_replace(
             staging_name,
             Path::new("docker.raw"),
@@ -533,6 +525,65 @@ pub(crate) fn ensure_docker_data_disk(
         let _ = disks.remove_private_regular(staging_name, 0o600);
     }
     operation
+}
+
+static DOCKER_DISK_TEMPLATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn ensure_empty_docker_disk_template(
+    engine_root: &PrivateRoot,
+    disk_bytes: u64,
+) -> Result<crate::host::path::ConfinedFile, WorkspaceError> {
+    let templates_dir = engine_root.ensure_dir(Path::new("disk-templates"), 0o700)?;
+    let templates = PrivateRoot::open(&templates_dir)?;
+    let template_name = PathBuf::from(format!("docker-v1-{disk_bytes}.raw"));
+    if let Ok(file) =
+        templates.open_regular(&template_name, false, Some(disk_bytes), false, Some(0o600))
+    {
+        return Ok(file);
+    }
+    let _guard = DOCKER_DISK_TEMPLATE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Ok(file) =
+        templates.open_regular(&template_name, false, Some(disk_bytes), false, Some(0o600))
+    {
+        return Ok(file);
+    }
+    let staging_name = PathBuf::from(format!("docker-v1-{disk_bytes}.raw.staging"));
+    if templates
+        .open_regular(&staging_name, true, None, false, Some(0o600))
+        .is_ok()
+    {
+        templates.remove_private_regular(&staging_name, 0o600)?;
+    }
+    let staging = templates.create_regular(&staging_name, 0o600, true)?;
+    let staged_path = templates_dir.join(&staging_name);
+    let build: Result<(), WorkspaceError> = (|| {
+        staging
+            .file()
+            .set_len(disk_bytes)
+            .map_err(|source| WorkspaceError::Io {
+                path: staged_path.clone(),
+                source,
+            })?;
+        drop(staging);
+        format_empty_ext4(&staged_path)?;
+        File::open(&staged_path)
+            .and_then(|file| file.sync_all())
+            .map_err(|source| WorkspaceError::Io {
+                path: staged_path.clone(),
+                source,
+            })?;
+        if !templates.publish_private_regular_no_replace(&staging_name, &template_name, 0o600)? {
+            templates.remove_private_regular(&staging_name, 0o600)?;
+        }
+        Ok(())
+    })();
+    if build.is_err() {
+        let _ = templates.remove_private_regular(&staging_name, 0o600);
+    }
+    build?;
+    Ok(templates.open_regular(&template_name, false, Some(disk_bytes), false, Some(0o600))?)
 }
 
 fn provision_workspace_plan(
