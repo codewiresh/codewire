@@ -916,7 +916,7 @@
 "org.presets.description" = "供组织复用的沙箱配置、资源规格与启动行为。"
 "org.netpol.page_title" = "网络策略 · {org} · Codewire"
 "org.netpol.create" = "创建策略"
-"org.netpol.description" = "控制组织内沙箱可访问的互联网目标。策略支持按 TCP 端口允许域名、通配符或 IP 地址段。"
+"org.netpol.description" = "控制组织内沙箱可访问的互联网目标。策略支持按 TCP 端口（以及可选的 UDP 端口）允许域名、通配符或 IP 地址段。"
 "org.tailscale.page_title" = "Tailscale · {org} · Codewire"
 "org.otel.page_title" = "OpenTelemetry · {org} · Codewire"
 "org.otel.page_description" = "将 {org} 的指标、追踪和审计/生命周期日志流式导出到您自己的 HTTPS OpenTelemetry (OTLP/HTTP) 接收端。"

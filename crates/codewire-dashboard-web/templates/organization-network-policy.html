@@ -30,7 +30,7 @@
         {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
         {% if let Some(notice) = page.not_enforced() %}<p class="cw-alert cw-alert--warning" role="status">{{ notice }}</p>{% endif %}
         <section class="cw-section" aria-labelledby="network-policy-rules-title">
-          <div class="cw-section-header"><div><h2 id="network-policy-rules-title" class="cw-section-title">Allowed destinations</h2>{% if page.hosted_policies_enforced %}<p class="cw-section-description">TCP to these destinations. DNS always works; other UDP is blocked.</p>{% endif %}</div></div>
+          <div class="cw-section-header"><div><h2 id="network-policy-rules-title" class="cw-section-title">Allowed destinations</h2>{% if page.hosted_policies_enforced %}<p class="cw-section-description">TCP and opt-in UDP to these destinations. DNS always works; other UDP is blocked. UDP port 443 to credential-intercepted hosts is always refused so HTTP/3 falls back to TCP HTTPS.</p>{% endif %}</div></div>
           {% if page.policy.rules.is_empty() %}<p class="cw-network-policy-none">Nothing. Sandboxes on this policy reach nothing on the Internet.</p>{% else %}
           <ul class="cw-list cw-network-policy-list">
             {% for rule in page.policy.rules %}
@@ -39,20 +39,22 @@
           </ul>{% endif %}
           {% if organization.can_admin %}
           <form class="cw-field-row cw-network-policy-rule-row cw-network-policy-form" method="post" action="/{{ organization.slug }}/network-policies/{{ page.policy.name }}/_actions/allow"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="revision" value="{{ page.policy.revision }}">
+            <div class="cw-field"><label class="cw-label" for="network-policy-allow-protocol">Protocol</label><select class="cw-select" id="network-policy-allow-protocol" name="protocol"><option value="tcp"{% if page.allow.protocol != "udp" %} selected{% endif %}>TCP</option><option value="udp"{% if page.allow.protocol == "udp" %} selected{% endif %}>UDP (opt-in)</option></select></div>
             <div class="cw-field"><label class="cw-label" for="network-policy-allow-target">Allow a destination</label><input class="cw-input cw-input--mono" id="network-policy-allow-target" name="target" value="{{ page.allow.target }}" placeholder="docs.rs, *.crates.io or 203.0.113.0/24" autocomplete="off" required{% if !page.allow.error.is_empty() %} aria-invalid="true" aria-describedby="network-policy-allow-error"{% endif %}>{% if !page.allow.error.is_empty() %}<p class="cw-field-error" id="network-policy-allow-error">{{ page.allow.error }}</p>{% endif %}</div>
             <div class="cw-field"><label class="cw-label" for="network-policy-allow-ports">Ports</label><input class="cw-input cw-input--mono" id="network-policy-allow-ports" name="ports" value="{{ page.allow.ports }}" placeholder="22, 80, 443" inputmode="numeric" autocomplete="off"></div>
             <button class="cw-button" type="submit">Allow</button>
           </form>
+          <p class="cw-field-help">TCP defaults to ports 22, 80, 443 when left blank. UDP is opt-in and requires explicit ports; UDP port 443 to credential-intercepted hosts is always refused.</p>
           {% else %}<p class="cw-network-policy-none">Owners and admins change this policy.</p>{% endif %}
         </section>
         <section class="cw-section" aria-labelledby="network-policy-check-title">
           <div class="cw-section-header"><div><h2 id="network-policy-check-title" class="cw-section-title">Check a destination</h2></div></div>
           <form class="cw-field-row cw-network-policy-form" method="get" action="/{{ organization.slug }}/network-policies/{{ page.policy.name }}/" role="search" aria-label="Check a destination against revision {{ page.policy.revision }}">
-            <div class="cw-field"><label class="cw-label" for="network-policy-check">Name or address, and port</label><input class="cw-input cw-input--mono" id="network-policy-check" name="check" value="{{ page.check_input }}" placeholder="static.crates.io:443" autocomplete="off" required{% if !page.check_error.is_empty() %} aria-invalid="true" aria-describedby="network-policy-check-error"{% endif %}>{% if !page.check_error.is_empty() %}<p class="cw-field-error" id="network-policy-check-error">{{ page.check_error }}</p>{% endif %}</div>
+            <div class="cw-field"><label class="cw-label" for="network-policy-check">Name or address, and port</label><input class="cw-input cw-input--mono" id="network-policy-check" name="check" value="{{ page.check_input }}" placeholder="static.crates.io:443 or udp:stun.example.org:3478" autocomplete="off" required{% if !page.check_error.is_empty() %} aria-invalid="true" aria-describedby="network-policy-check-error"{% endif %}>{% if !page.check_error.is_empty() %}<p class="cw-field-error" id="network-policy-check-error">{{ page.check_error }}</p>{% endif %}</div>
             <button class="cw-button cw-button--outline" type="submit">Check</button>
           </form>
           {% if let Some(answer) = page.check %}
-          <p class="cw-network-policy-answer" role="status"><span class="cw-mono">{{ answer.destination }}</span> {% if answer.allowed %}<span class="cw-status cw-status--quiet" data-tone="success">Allowed</span>{% else %}<span class="cw-status cw-status--quiet" data-tone="danger">Refused</span>{% endif %} <span>by {{ page.policy.name }} rev {{ page.policy.revision }}{% if !answer.detail.is_empty() %}{% if answer.allowed %}, {{ answer.detail }}{% else %} ({{ answer.detail }}){% endif %}{% endif %}</span></p>{% if !answer.within.is_empty() %}<p class="cw-network-policy-within">{{ answer.within }}</p>{% endif %}
+          <p class="cw-network-policy-answer" role="status"><span class="cw-mono">{{ answer.destination }}</span> {% if answer.allowed %}<span class="cw-status cw-status--quiet" data-tone="success">Allowed</span>{% else %}<span class="cw-status cw-status--quiet" data-tone="danger">Refused</span>{% endif %} <span>by {{ page.policy.name }} rev {{ page.policy.revision }}{% if !answer.detail.is_empty() %}{% if answer.allowed %}, {{ answer.detail }}{% else %} ({{ answer.detail }}){% endif %}{% endif %}</span></p>{% if !answer.within.is_empty() %}<p class="cw-network-policy-within">{{ answer.within }}</p>{% endif %}{% if let Some(note) = answer.intercepted_udp_443_note() %}<p class="cw-network-policy-within">{{ note }}</p>{% endif %}
           {% endif %}
         </section>
         <section class="cw-section" aria-labelledby="network-policy-used-title">

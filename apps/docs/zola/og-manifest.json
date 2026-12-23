@@ -371,10 +371,10 @@
       "description": "Connect Codex, Claude, OpenAI, Anthropic, GitHub, and SSH keys outside your VM, then bundle them into a profile."
     },
     "/docs/secrets/egress": {
-      "file": "og/secrets-egress.6b4fee624d.jpg",
-      "hash": "6b4fee624d",
+      "file": "og/secrets-egress.6d588d404e.jpg",
+      "hash": "6d588d404e",
       "title": "Egress policies",
-      "description": "Control which internet hosts and ports an environment can reach with built-in open, web, and locked policies or custom allowlists."
+      "description": "Control which internet hosts and ports an environment can reach with built-in open, web, and locked policies or custom TCP and opt-in UDP allowlists."
     },
     "/docs/secrets/sandbox-identity": {
       "file": "og/secrets-sandbox-identity.59a5a860f7.jpg",

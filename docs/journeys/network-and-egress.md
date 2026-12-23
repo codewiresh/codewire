@@ -3437,33 +3437,46 @@ Issue: #4000.
 
 Issue: #6844. Code: `crates/codewire-egress-policy`,
 `crates/codewire-egress-broker`, `crates/codewire-egress-worker`,
-`crates/codewire-egress-node`.
+`crates/codewire-egress-node`, `crates/codewire-cli`,
+`crates/codewire-dashboard-core`, `crates/codewire-dashboard-web`,
+`packages/codewire-design`. User docs:
+`apps/docs/zola/content/secrets/egress.md`.
 
 - **Starts from:** a hosted Sandbox or local VM under default `open`, `web`, or
-  `locked`, and a custom network policy with explicit `udp` allow rules.
+  `locked`, and a custom network policy with explicit `udp` allow rules created
+  via `cw policy create --allow udp:HOST:PORT` or the dashboard Network
+  policies UI (`Protocol: UDP (opt-in)` with explicit ports).
 - **Steps:**
   1. Under `open`, `web`, and `locked`, send a non-DNS UDP datagram (for
      example to a public STUN port). Confirm it receives no reply and is
      recorded as refused (`udp_not_carried`).
-  2. Attach a custom policy that explicitly opts into outbound UDP for a public
-     destination and port. Send a UDP datagram and confirm the bidirectional
-     exchange succeeds and is recorded in the audit log.
-  3. Under the same UDP-enabled policy, send UDP to a protected address
+  2. Create or edit a custom policy in the dashboard Network policies UI (or
+     via `cw policy create` / `cw policy allow`) selecting **UDP (opt-in)**
+     with an explicit port. Confirm submitting a UDP rule without a port is
+     refused inline, saving renders `UDP port <PORT>` on the detail page and
+     `udp:<HOST> (<PORT>)` in the list, and checking `udp:<HOST>:443` surfaces
+     the credential-intercepted UDP 443 runtime note.
+  3. Attach the UDP-enabled policy to a Sandbox or local VM. Send a UDP
+     datagram to the allowed public destination and port and confirm the
+     bidirectional exchange succeeds and is recorded in the audit log.
+  4. Under the same UDP-enabled policy, send UDP to a protected address
      (RFC1918, loopback, link-local, metadata, cluster Service/Pod CIDR, or
      `CODEWIRE_EGRESS_REFUSED_ADDRESSES`). Confirm it is refused identically to
      TCP (`protected_address`).
-  4. With a model provider or host-bound secret credential selected (binding
+  5. With a model provider or host-bound secret credential selected (binding
      interception on port 443), send UDP 443 (QUIC) to the intercepted host
      under a policy that allows UDP on 443. Confirm UDP 443 is refused
      (`udp_not_carried`) and an HTTP/3-capable client cleanly falls back to
      intercepted TCP HTTPS without sending `cwp1_` placeholders over QUIC.
-  5. Open more concurrent UDP flows than the per-Sandbox NAT/conntrack limit
+  6. Open more concurrent UDP flows than the per-Sandbox NAT/conntrack limit
      and exceed the per-Sandbox packet/byte rate limit. Confirm excess flows
      and datagrams are dropped without affecting TCP or DNS, and that new flows
      succeed again once idle flows expire or tokens refill.
-- **Proof:** non-DNS UDP stays closed on built-in policies; opt-in UDP enforces
-  protected addresses, intercepted-host UDP 443 protection, bounded per-Sandbox
-  conntrack/rate limits, and audit/refusal logging.
+- **Proof:** non-DNS UDP stays closed on built-in policies; opt-in UDP rules
+  are editable and checkable in CLI and dashboard with explicit ports and the
+  intercepted-host UDP 443 note; runtime enforces protected addresses,
+  intercepted-host UDP 443 protection, bounded per-Sandbox conntrack/rate
+  limits, and audit/refusal logging.
 - **Observed:** not yet observed.
 
 ## `policy-deny`: stop a selected credential's provider in one local VM

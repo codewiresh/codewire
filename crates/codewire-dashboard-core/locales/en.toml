@@ -916,7 +916,7 @@
 "org.presets.description" = "Reusable Sandbox configuration, resources, and startup behavior for your organization."
 "org.netpol.page_title" = "Network policies · {org} · Codewire"
 "org.netpol.create" = "Create policy"
-"org.netpol.description" = "What your organization's Sandboxes may reach on the Internet. A policy allows names, wildcards or address ranges, each on its TCP ports."
+"org.netpol.description" = "What your organization's Sandboxes may reach on the Internet. A policy allows names, wildcards or address ranges on TCP ports, with optional opt-in UDP ports."
 "org.tailscale.page_title" = "Tailscale · {org} · Codewire"
 "org.otel.page_title" = "OpenTelemetry · {org} · Codewire"
 "org.otel.page_description" = "Stream Metrics, Traces, and Audit & Lifecycle Logs from {org} to your own HTTPS OpenTelemetry (OTLP/HTTP) receiver."

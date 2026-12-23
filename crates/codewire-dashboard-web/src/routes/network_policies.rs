@@ -9,6 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use codewire_egress_policy::typed::RuleProtocol;
 use codewire_proto::codewire::v1::AuditEventKind;
 use connectrpc::{ConnectError, ErrorCode};
 use serde::Deserialize;
@@ -45,6 +46,8 @@ pub(super) struct PolicyQuery {
     #[serde(default)]
     create: String,
     #[serde(default)]
+    protocol: String,
+    #[serde(default)]
     target: String,
     #[serde(default)]
     ports: String,
@@ -59,6 +62,8 @@ pub(super) struct CreateSubmission {
     #[serde(default)]
     from: String,
     #[serde(default)]
+    protocol: String,
+    #[serde(default)]
     target: String,
     #[serde(default)]
     ports: String,
@@ -71,6 +76,8 @@ pub(super) struct ChangeSubmission {
     /// The revision the page showed; a change made against an older one is
     /// refused rather than lost.
     revision: u32,
+    #[serde(default)]
+    protocol: String,
     target: String,
     #[serde(default)]
     ports: String,
@@ -88,6 +95,7 @@ pub(crate) struct CreateForm {
     pub(crate) open: bool,
     pub(crate) name: String,
     pub(crate) from: String,
+    pub(crate) protocol: String,
     pub(crate) target: String,
     pub(crate) ports: String,
     pub(crate) error: String,
@@ -96,6 +104,7 @@ pub(crate) struct CreateForm {
 /// The policy page's "Allow a destination" fields, kept on a refusal.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AllowForm {
+    pub(crate) protocol: String,
     pub(crate) target: String,
     pub(crate) ports: String,
     pub(crate) error: String,
@@ -196,7 +205,7 @@ fn error_text(code: &str) -> &'static str {
     }
 }
 
-/// "22, 80, 443" as ports, or an error; empty is the default ports.
+/// "22, 80, 443" as ports, or an error; empty is the default ports for TCP.
 fn parse_ports(text: &str) -> Result<Vec<u32>, &'static str> {
     text.split(',')
         .map(str::trim)
@@ -209,6 +218,35 @@ fn parse_ports(text: &str) -> Result<Vec<u32>, &'static str> {
                 .ok_or("Ports are numbers from 1 to 65535, separated by commas.")
         })
         .collect()
+}
+
+/// Parses a form protocol (`""`, `"tcp"`, or `"udp"`) and optional `tcp:` /
+/// `udp:` target prefix into a canonical `(RuleProtocol, target)` pair.
+fn parse_rule_protocol_and_target(
+    protocol_field: &str,
+    target_field: &str,
+) -> Result<(RuleProtocol, String), &'static str> {
+    let field_protocol = match protocol_field.trim().to_ascii_lowercase().as_str() {
+        "" | "tcp" => RuleProtocol::Tcp,
+        "udp" => RuleProtocol::Udp,
+        _ => return Err("Protocol must be TCP or UDP."),
+    };
+    let trimmed = target_field.trim();
+    if let Some(rest) = trimmed.strip_prefix("udp:") {
+        Ok((RuleProtocol::Udp, rest.trim().to_owned()))
+    } else if let Some(rest) = trimmed.strip_prefix("tcp:") {
+        Ok((RuleProtocol::Tcp, rest.trim().to_owned()))
+    } else {
+        Ok((field_protocol, trimmed.to_owned()))
+    }
+}
+
+fn normalized_protocol_value(protocol: &str) -> String {
+    if protocol.trim().eq_ignore_ascii_case("udp") {
+        "udp".to_owned()
+    } else {
+        "tcp".to_owned()
+    }
 }
 
 /// The store's refusal in its own words, or a general one.
@@ -295,6 +333,7 @@ pub(super) async fn list_page(
     let create = if organization.can_admin && !query.create.is_empty() {
         CreateForm {
             open: true,
+            protocol: normalized_protocol_value(&query.protocol),
             target: query.target.trim().to_owned(),
             ports: query.ports.trim().to_owned(),
             ..Default::default()
@@ -375,6 +414,7 @@ pub(super) async fn create(
         open: true,
         name: submission.name.trim().to_owned(),
         from: submission.from.trim().to_owned(),
+        protocol: normalized_protocol_value(&submission.protocol),
         target: submission.target.trim().to_owned(),
         ports: submission.ports.trim().to_owned(),
         error: String::new(),
@@ -398,10 +438,41 @@ pub(super) async fn create(
     let allow: Vec<RuleInput> = if form.target.is_empty() {
         Vec::new()
     } else {
+        let (protocol, target) =
+            match parse_rule_protocol_and_target(&submission.protocol, &form.target) {
+                Ok(parsed) => parsed,
+                Err(message) => {
+                    form.error = message.to_owned();
+                    return render_list(
+                        &state,
+                        &headers,
+                        &dashboard,
+                        &organization,
+                        cookie,
+                        ("", ""),
+                        form,
+                    )
+                    .await;
+                }
+            };
+        if protocol == RuleProtocol::Udp && ports.is_empty() {
+            form.protocol = "udp".to_owned();
+            form.error = "UDP rules require at least one explicit port (1 to 65535).".to_owned();
+            return render_list(
+                &state,
+                &headers,
+                &dashboard,
+                &organization,
+                cookie,
+                ("", ""),
+                form,
+            )
+            .await;
+        }
         vec![RuleInput {
-            target: form.target.clone(),
+            target,
             ports,
-            ..Default::default()
+            protocol,
         }]
     };
     let from = (!form.from.is_empty()).then_some(form.from.as_str());
@@ -538,7 +609,7 @@ async fn render_policy(
             Ok(answer) => (Some(answer), ""),
             Err(CheckError::Destination) => (
                 None,
-                "Enter a DNS name or IP address, with a port from 1 to 65535 if not 443.",
+                "Enter a DNS name or IP address with an optional port (defaults to 443 for TCP), or udp:host:port with an explicit port.",
             ),
             Err(CheckError::Policy) => (None, "This revision could not be checked."),
         }
@@ -628,10 +699,11 @@ async fn change(
     if !organization.can_admin || !valid_name(&name) {
         return mutation_redirect(continuation, "", "not-authorized", &headers);
     }
-    let target = submission.target.trim().to_owned();
+    let raw_target = submission.target.trim().to_owned();
     let mut form = AllowForm {
+        protocol: normalized_protocol_value(&submission.protocol),
         target: if adding {
-            target.clone()
+            raw_target.clone()
         } else {
             String::new()
         },
@@ -656,16 +728,49 @@ async fn change(
         }
     };
     let (allow, remove) = if adding {
+        let (protocol, target) =
+            match parse_rule_protocol_and_target(&submission.protocol, &raw_target) {
+                Ok(parsed) => parsed,
+                Err(message) => {
+                    form.error = message.to_owned();
+                    return render_policy(
+                        &state,
+                        &headers,
+                        (&dashboard, &organization, cookie),
+                        &name,
+                        PolicyFeedback {
+                            allow: form,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                }
+            };
+        if protocol == RuleProtocol::Udp && ports.is_empty() {
+            form.protocol = "udp".to_owned();
+            form.error = "UDP rules require at least one explicit port (1 to 65535).".to_owned();
+            return render_policy(
+                &state,
+                &headers,
+                (&dashboard, &organization, cookie),
+                &name,
+                PolicyFeedback {
+                    allow: form,
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
         (
             vec![RuleInput {
                 target,
                 ports,
-                ..Default::default()
+                protocol,
             }],
             Vec::new(),
         )
     } else {
-        (Vec::new(), vec![target])
+        (Vec::new(), vec![raw_target])
     };
     let result = network_policies_connect::update(
         &state,

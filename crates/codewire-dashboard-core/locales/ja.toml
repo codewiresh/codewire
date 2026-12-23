@@ -917,7 +917,7 @@
 "org.presets.description" = "組織で再利用できるサンドボックス構成、リソース、起動設定です。"
 "org.netpol.page_title" = "ネットワークポリシー · {org} · Codewire"
 "org.netpol.create" = "ポリシーを作成"
-"org.netpol.description" = "組織のサンドボックスがインターネット上でアクセスできる宛先を制御します。ホスト名、ワイルドカード、IP アドレス範囲を TCP ポートごとに許可できます。"
+"org.netpol.description" = "組織のサンドボックスがインターネット上でアクセスできる宛先を制御します。ホスト名、ワイルドカード、IP アドレス範囲を TCP ポート（およびオプトインの UDP ポート）ごとに許可できます。"
 "org.tailscale.page_title" = "Tailscale · {org} · Codewire"
 "org.otel.page_title" = "OpenTelemetry · {org} · Codewire"
 "org.otel.page_description" = "{org} のメトリクス、トレース、監査・ライフサイクルログを独自の HTTPS OpenTelemetry (OTLP/HTTP) レシーバーへエクスポートします。"

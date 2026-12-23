@@ -1,12 +1,12 @@
 ---
 title: Egress policies
-description: Control which internet hosts and ports an environment can reach with built-in open, web, and locked policies or custom allowlists.
-updated: 2026-12-18
+description: Control which internet hosts and ports an environment can reach with built-in open, web, and locked policies or custom TCP and opt-in UDP allowlists.
+updated: 2026-12-23
 weight: 5
 aliases: ["/networking/egress"]
 ---
 
-**Egress policies** control which public internet hosts and ports an environment can reach, from open internet access down to locked allowlists for specific APIs and registries. Every policy blocks private networks, loopback, link-local, cloud metadata, your host's own addresses, and all UDP traffic except DNS.
+**Egress policies** control which public internet hosts and ports an environment can reach, from open internet access down to locked allowlists for specific APIs and registries. Every policy blocks private networks, loopback, link-local, cloud metadata, and your host's own addresses. Non-DNS UDP traffic is blocked by default on built-in and TCP-only policies, and can be enabled per destination and port with opt-in UDP rules in custom policies.
 
 ## Built-in policies
 
@@ -50,6 +50,33 @@ You can also name a policy in `codewire.yaml` via `network: {policy: web-only}` 
 {% end %}
 
 `cw --local policy` and `cw --cloud policy` are separate stores; omitting the flag targets `--local`.
+
+## Opt-in outbound UDP
+
+Built-in policies (`open`, `web`, and `locked`) and TCP-only custom policies block all non-DNS UDP traffic. For workloads that need outbound UDP (such as WebRTC/STUN/TURN, game servers, or custom UDP protocols), add explicit `udp:` rules with explicit ports in a custom policy:
+
+{% tabs(labels=["Cloud sandbox", "Local VM"]) %}
+```sh
+cw --cloud policy create webrtc --allow udp:stun.example.org:3478
+cw --cloud policy allow webrtc udp:turn.example.org:5349
+cw --cloud policy check webrtc udp:stun.example.org:3478
+cw create --cloud --name voice --policy webrtc
+```
+
+You can also create and edit opt-in UDP rules in the dashboard under **Settings → Network policies** by selecting **UDP (opt-in)** and entering one or more explicit ports, and verify destinations with `udp:HOST:PORT` in **Check a destination**.
+<!-- tab -->
+```sh
+cw --local policy create webrtc --allow udp:stun.example.org:3478
+cw --local policy allow webrtc udp:turn.example.org:5349
+cw --local policy check webrtc udp:stun.example.org:3478
+cw create --local --name voice --policy webrtc
+```
+{% end %}
+
+- **Explicit ports required:** unlike TCP rules (which default to ports `22`, `80`, and `443` when omitted), every UDP allow rule and `cw policy check` for `udp:` requires an explicit port.
+- **Protected addresses stay blocked:** private/RFC1918, loopback, link-local, cloud metadata, host, and cluster addresses are refused for UDP identically to TCP.
+- **Intercepted-host UDP 443 protection:** UDP port `443` (QUIC) to any host intercepted by Codewire's credential front door (model providers, GitHub, or host-bound secret hosts) is always refused at runtime even when a policy allows UDP on `443`, so HTTP/3 clients fall back to intercepted TCP HTTPS without sending credential placeholders over QUIC.
+- **Per-Sandbox flow and rate limits:** outbound UDP uses bounded per-Sandbox flow tracking and packet/byte rate limits; excess flows or datagrams are dropped without affecting TCP or DNS.
 
 ## How policies interact with credentials
 

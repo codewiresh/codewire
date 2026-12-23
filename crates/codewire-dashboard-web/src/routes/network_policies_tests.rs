@@ -217,10 +217,9 @@ fn the_not_enforced_notice_follows_deployment_enforcement_on_list_and_detail_pag
     let enforced_detail = policy_page(row.clone(), true);
     assert!(!enforced_detail.contains(NOT_ENFORCED_SHOWN));
     assert!(!enforced_detail.contains("cw-alert--warning"));
-    assert!(
-        enforced_detail
-            .contains("TCP to these destinations. DNS always works; other UDP is blocked.")
-    );
+    assert!(enforced_detail.contains(
+        "TCP and opt-in UDP to these destinations. DNS always works; other UDP is blocked. UDP port 443 to credential-intercepted hosts is always refused so HTTP/3 falls back to TCP HTTPS."
+    ));
 
     let unenforced_detail = policy_page(row, false);
     assert!(unenforced_detail.contains(NOT_ENFORCED_SHOWN));
@@ -241,6 +240,7 @@ fn the_policy_page_shows_the_check_in_the_cli_words_and_keeps_a_refused_edit() {
         message: "",
         error: String::new(),
         allow: AllowForm {
+            protocol: "tcp".into(),
             target: "10.0.0.0/8".into(),
             ports: "443".into(),
             error: "the range includes protected addresses".into(),
@@ -448,4 +448,89 @@ fn create_dialog_prefills_target_and_ports_when_opened_from_locked_refusal() {
     assert!(html.contains("data-dialog-auto-open"));
     assert!(html.contains(r#"id="network-policy-target" name="target" value="pypi.org""#));
     assert!(html.contains(r#"id="network-policy-ports" name="ports" value="443""#));
+}
+
+#[test]
+fn protocol_parsing_and_udp_policy_rendering_preserve_default_deny_and_443_note() {
+    assert_eq!(
+        parse_rule_protocol_and_target("", "docs.rs"),
+        Ok((RuleProtocol::Tcp, "docs.rs".into()))
+    );
+    assert_eq!(
+        parse_rule_protocol_and_target("udp", "stun.example.org"),
+        Ok((RuleProtocol::Udp, "stun.example.org".into()))
+    );
+    assert_eq!(
+        parse_rule_protocol_and_target("tcp", "udp:stun.example.org"),
+        Ok((RuleProtocol::Udp, "stun.example.org".into()))
+    );
+    assert!(parse_rule_protocol_and_target("icmp", "docs.rs").is_err());
+
+    let udp_policy = PolicyRow {
+        id: "id-webrtc".into(),
+        name: "webrtc".into(),
+        revision: 2,
+        digest: String::new(),
+        rules: vec![
+            RuleRow {
+                target: "docs.rs".into(),
+                ports: vec![443],
+                protocol: RuleProtocol::Tcp,
+            },
+            RuleRow {
+                target: "stun.example.org".into(),
+                ports: vec![3478],
+                protocol: RuleProtocol::Udp,
+            },
+        ],
+        saved: "2m ago".into(),
+        usage: usage(1, &["voice-agent"]),
+    };
+    let list_html = list_page(
+        StoreState::Ready,
+        PolicyList {
+            policies: vec![udp_policy.clone()],
+            hosted_policies_enforced: true,
+            ..Default::default()
+        },
+        true,
+    );
+    assert!(list_html.contains("docs.rs (443) · udp:stun.example.org (3478)"));
+    assert!(list_html.contains(r#"id="network-policy-protocol" name="protocol""#));
+    assert!(list_html.contains("UDP (opt-in)"));
+
+    let detail_page = PolicyPageView {
+        policy: udp_policy,
+        hosted_policies_enforced: true,
+        csrf_token: "csrf".into(),
+        message: "",
+        error: String::new(),
+        allow: AllowForm {
+            protocol: "udp".into(),
+            target: "turn.example.org".into(),
+            ports: String::new(),
+            error: "UDP rules require at least one explicit port (1 to 65535).".into(),
+        },
+        check_input: "udp:example.org:443".into(),
+        check: Some(CheckAnswer {
+            destination: "udp:example.org:443".into(),
+            allowed: true,
+            detail: "when the name answers public addresses".into(),
+            within: String::new(),
+        }),
+        check_error: "",
+        refusals: Vec::new(),
+    };
+    let detail_html = NetworkPolicyTemplate {
+        view: &DashboardView::default(),
+        organization: &organization(true),
+        page: &detail_page,
+        active_tab: "network-policies",
+    }
+    .render()
+    .expect("render UDP policy detail");
+    assert!(detail_html.contains("UDP port 3478"));
+    assert!(detail_html.contains(r#"<option value="udp" selected>UDP (opt-in)</option>"#));
+    assert!(detail_html.contains("UDP rules require at least one explicit port (1 to 65535)."));
+    assert!(detail_html.contains("UDP port 443 to credential-intercepted hosts is always refused at runtime so HTTP/3 clients fall back to intercepted TCP HTTPS."));
 }

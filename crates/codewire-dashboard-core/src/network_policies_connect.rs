@@ -125,6 +125,18 @@ pub struct CheckAnswer {
     pub within: String,
 }
 
+impl CheckAnswer {
+    /// Runtime note shown when an allowed UDP check targets port 443.
+    pub fn intercepted_udp_443_note(&self) -> Option<&'static str> {
+        (self.allowed
+            && self.destination.starts_with("udp:")
+            && self.destination.ends_with(":443"))
+        .then_some(
+            "UDP port 443 to credential-intercepted hosts is always refused at runtime so HTTP/3 clients fall back to intercepted TCP HTTPS.",
+        )
+    }
+}
+
 fn client(state: &AppState, cookie: HeaderValue) -> NetworkPolicyServiceClient<BrowserTransport> {
     NetworkPolicyServiceClient::new(
         BrowserTransport {
@@ -637,10 +649,39 @@ mod tests {
         let allowed = check(&policy, "udp:stun.example.org:3478").unwrap();
         assert!(allowed.allowed);
         assert_eq!(allowed.destination, "udp:stun.example.org:3478");
+        assert!(allowed.intercepted_udp_443_note().is_none());
 
         let wrong_port = check(&policy, "udp:stun.example.org:443").unwrap();
         assert!(!wrong_port.allowed);
         assert_eq!(wrong_port.detail, "port not allowed");
+        assert!(wrong_port.intercepted_udp_443_note().is_none());
+
+        let udp_443_typed = TypedPolicy::new([AllowRule::new_udp(
+            AllowTarget::parse("example.org").unwrap(),
+            [443],
+        )
+        .unwrap()])
+        .unwrap();
+        let udp_443_policy = PolicyRow {
+            id: "id-443".into(),
+            name: "quic".into(),
+            revision: 1,
+            digest: udp_443_typed.compile().digest().to_hex(),
+            rules: vec![RuleRow {
+                target: "example.org".into(),
+                ports: vec![443],
+                protocol: RuleProtocol::Udp,
+            }],
+            saved: String::new(),
+            usage: Usage::default(),
+        };
+        let allowed_443 = check(&udp_443_policy, "udp:example.org:443").unwrap();
+        assert!(allowed_443.allowed);
+        assert!(
+            allowed_443
+                .intercepted_udp_443_note()
+                .is_some_and(|note| note.contains("credential-intercepted hosts"))
+        );
 
         // UDP check requires an explicit port.
         assert_eq!(
