@@ -5717,24 +5717,21 @@ fn supervise_guest(
         if POWEROFF_REQUESTED.load(Ordering::Acquire) || container_poweroff_requested(&poweroff)? {
             // The workload, sessions included, gets SIGTERM and its grace
             // before the daemon stops: a session's processes end with it.
-            // Stop guest-local dockerd concurrently with the workspace
-            // container, then tear down daemon, network, and runc state in
-            // parallel.
+            // Guest-local dockerd stops concurrently across both phases so
+            // daemon, network, and runc teardown do not wait behind it.
             thread::scope(|scope| {
                 let docker_stop = docker
                     .as_mut()
                     .map(|docker| scope.spawn(move || stop_docker_daemon(docker)));
                 terminate_workspace_workload(&mut workspace);
-                if let Some(handle) = docker_stop {
-                    let _ = handle.join();
-                }
-            });
-            thread::scope(|scope| {
                 let daemon_stop = scope.spawn(|| stop_daemon(&mut daemon));
                 let network_stop = scope.spawn(|| stop_network_agent(&mut network));
                 kill_workspace_container(&mut workspace);
                 let _ = daemon_stop.join();
                 let _ = network_stop.join();
+                if let Some(handle) = docker_stop {
+                    let _ = handle.join();
+                }
             });
             return power_off();
         }
@@ -5991,11 +5988,10 @@ async fn shutdown_signal() {
 }
 
 fn power_off() -> Result<()> {
-    unsafe {
-        libc::sync();
-    }
     // Every guest-written disk is unmounted, or remounted read-only, so its
-    // journal is clean at the next mount and host e2fsck (#2760).
+    // journal is checkpointed and marked clean at the next mount and host
+    // e2fsck (#2760). Avoid a redundant full `sync()` beforehand because each
+    // unmount already flushes its own filesystem.
     let released = shutdown::release_filesystems();
     if !released.failed.is_empty() {
         eprintln!(

@@ -25,6 +25,9 @@ use crate::service::{DaemonRuntimeState, DaemonServiceImpl};
 type DaemonGrpcService = DaemonServiceServer<DaemonServiceImpl>;
 
 const GRPC_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Brief grace for in-flight RPCs on local/vsock gRPC transports to finish
+/// before closing idle keepalive connections during shutdown.
+const GRPC_TRANSPORT_DRAIN_GRACE: Duration = Duration::from_millis(100);
 const GRPC_FORCED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct TransportShutdown {
@@ -888,7 +891,7 @@ where
             let shutting_down = *shutdown_rx.borrow();
             let _ = shutdown_tx.send(true);
             bridge_owner.shutdown().await;
-            match timeout(GRPC_GRACEFUL_SHUTDOWN_TIMEOUT, &mut serving).await {
+            match timeout(GRPC_TRANSPORT_DRAIN_GRACE, &mut serving).await {
                 Ok(result) => result.context("serve workspace daemon gRPC transport")?,
                 Err(error) => {
                     tracing::warn!(%error, "workspace daemon gRPC shutdown after credential ingress exit timed out; closing active transports");
@@ -911,7 +914,7 @@ where
             if let Some(owner) = &control_owner { owner.close(); }
             session_owner.cancel_launches();
             bridge_owner.shutdown().await;
-            match timeout(GRPC_GRACEFUL_SHUTDOWN_TIMEOUT, &mut serving).await {
+            match timeout(GRPC_TRANSPORT_DRAIN_GRACE, &mut serving).await {
                 Ok(result) => {
                     result.context("serve workspace daemon gRPC transport")?;
                 }
