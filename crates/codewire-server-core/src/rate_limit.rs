@@ -13,8 +13,14 @@ use sqlx::PgConnection;
 use time::{OffsetDateTime, UtcOffset};
 
 mod batch;
+pub mod valkey;
 pub use batch::{
     take_for_user_batched, take_for_user_batched_for_tier, take_for_user_batched_with_default,
+};
+pub use valkey::{
+    VALKEY_RATE_LIMIT_PASSWORD_ENV, VALKEY_RATE_LIMIT_URL_ALIAS_ENV, VALKEY_RATE_LIMIT_URL_ENV,
+    ValkeyEndpoint, ValkeyRateLimitError, ValkeyRateLimiter, global_valkey_rate_limiter,
+    take_for_user_with_valkey_fallback,
 };
 
 /// Organization billing tier that selects a tier-aware limit's fallback code

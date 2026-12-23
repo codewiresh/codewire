@@ -396,6 +396,44 @@ impl DirectCreateCommitEntries {
     }
 }
 
+/// Environment variable controlling whether transient `creating -> running`
+/// commits in [`commit_single_pass_create_tx3`] use `SET LOCAL synchronous_commit = off`
+/// (#8613). Enabled by default because the durable environment row is already
+/// fsync'd by the insert transaction and Temporal/reconciler safely recovers
+/// `creating` rows on a primary crash.
+pub const PG_ASYNC_TRANSIENT_COMMIT_ENV: &str = "CODEWIRE_PG_ASYNC_TRANSIENT_COMMIT";
+
+/// Parses `CODEWIRE_PG_ASYNC_TRANSIENT_COMMIT` (defaults to `true` when unset
+/// or empty so Dev/Prod overlays require no mandatory env var).
+pub(crate) fn parse_async_transient_commit(raw: Option<&str>) -> bool {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None => true,
+        Some(v) => !matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+    }
+}
+
+fn async_transient_commit_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var(PG_ASYNC_TRANSIENT_COMMIT_ENV).ok();
+        parse_async_transient_commit(raw.as_deref())
+    })
+}
+
+/// Workspace binding state deferred from skipped `metal-v2` TX1 when
+/// `inline_bound = true` (`SignedInlineBinding` already delivered over vsock
+/// via `HostedMessage::Tokens`), folded atomically into TX3 (#8613).
+pub(in super::super) struct DeferredMetalInlineBinding {
+    pub operation_generation: i64,
+    pub projection_selection_sha256: Option<String>,
+    pub managed_credential_clients: String,
+    pub host_public_key_openssh: Option<String>,
+    pub bind_duration_ms: i64,
+}
+
 pub(in super::super) struct SinglePassCreateTarget {
     pub namespace: String,
     pub claim_name: String,
@@ -415,6 +453,7 @@ pub(in super::super) struct SinglePassCreateTx3Input {
     pub accepted: Option<Duration>,
     pub org_mutation_lease_id: Option<String>,
     pub created_audit_event: Option<crate::audit::Event>,
+    pub deferred_metal_binding: Option<DeferredMetalInlineBinding>,
 }
 
 pub(in super::super) struct DirectCreateTx3Input {
@@ -481,9 +520,90 @@ pub(in super::super) async fn commit_direct_create_tx3(
             accepted: input.accepted,
             org_mutation_lease_id: input.org_mutation_lease_id,
             created_audit_event: input.created_audit_event,
+            deferred_metal_binding: None,
         },
     )
     .await
+}
+
+/// Folds the `metal-v2` inline-bound workspace binding, plain interception
+/// trust, egress row, optional SSH host key, and claim bookkeeping into TX3
+/// in one Postgres round-trip when `inline_bound = true` skipped TX1 (#8613).
+async fn apply_deferred_metal_inline_binding_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    env_id: &str,
+    target: &SinglePassCreateTarget,
+    deferred: &DeferredMetalInlineBinding,
+) -> anyhow::Result<()> {
+    let rows_affected = sqlx::query(
+        r#"WITH trust_ins AS (
+               INSERT INTO sandbox_pod_interception_trust (pod_uid, ca_given)
+               VALUES ($1, false)
+               ON CONFLICT (pod_uid) DO NOTHING
+           ),
+           binding_ins AS (
+               INSERT INTO sandbox_workspace_bindings
+                   (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
+                    workspace_pvc_uid, operation_generation, projection_selection_sha256,
+                    managed_credential_clients, credential_scope,
+                    interception, bound_secrets)
+               VALUES ($1, $2, $3, $4, $5, $5, NULL, $6, $7, $8, 'pod', false, '[]'::jsonb)
+               ON CONFLICT (pod_uid) DO NOTHING
+           ),
+           egress_ins AS (
+               INSERT INTO sandbox_egress_enforcement (pod_uid, environment_id, node, state)
+               VALUES ($1, $2, '', 'disconnected')
+               ON CONFLICT (pod_uid) DO UPDATE
+                  SET environment_id = EXCLUDED.environment_id,
+                      lockdown_refusal = CASE
+                          WHEN sandbox_egress_enforcement.environment_id IS DISTINCT FROM EXCLUDED.environment_id
+                          THEN NULL ELSE sandbox_egress_enforcement.lockdown_refusal END
+           ),
+           pruned_keys AS (
+               DELETE FROM sandbox_ssh_host_keys k
+                WHERE $9::text IS NOT NULL
+                  AND k.environment_id = $2
+                  AND k.pod_uid <> $1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sandbox_workspace_bindings w
+                       WHERE w.environment_id = k.environment_id
+                         AND w.pod_uid = k.pod_uid
+                         AND w.released_at IS NULL
+                  )
+           ),
+           host_key_ins AS (
+               INSERT INTO sandbox_ssh_host_keys
+                   (environment_id, operation_generation, pod_uid, public_key_openssh)
+               SELECT $2, $6, $1, $9
+                WHERE $9::text IS NOT NULL
+               ON CONFLICT (environment_id, operation_generation) DO NOTHING
+           )
+           UPDATE sandbox_environment_backend
+              SET sandbox_claim_name = $10,
+                  sandbox_claim_uid = $5,
+                  pod_uid = $1,
+                  bound_at = now()
+            WHERE environment_id = $2
+              AND namespace = $3"#,
+    )
+    .bind(&target.pod_uid)
+    .bind(env_id)
+    .bind(&target.namespace)
+    .bind(&target.pod_name)
+    .bind(&target.claim_uid)
+    .bind(deferred.operation_generation)
+    .bind(&deferred.projection_selection_sha256)
+    .bind(&deferred.managed_credential_clients)
+    .bind(deferred.host_public_key_openssh.as_deref())
+    .bind(&target.claim_name)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    anyhow::ensure!(
+        rows_affected == 1,
+        "sandbox backend row missing during deferred metal-v2 TX3 binding"
+    );
+    Ok(())
 }
 
 pub(in super::super) async fn commit_single_pass_create_tx3(
@@ -502,9 +622,36 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
 
     let mut conn = authority.pool().acquire().await?;
     let mut tx = conn.begin().await?;
+    if async_transient_commit_enabled() {
+        sqlx::query("SET LOCAL synchronous_commit = off")
+            .execute(&mut *tx)
+            .await?;
+    }
     let mut final_env = authority
         .lock_transaction_for_states_with_env(&mut tx, &["creating"])
         .await?;
+    let target_for_deferred = SinglePassCreateTarget {
+        namespace: namespace.clone(),
+        claim_name: claim_name.clone(),
+        claim_uid: claim_uid.clone(),
+        pod_name: pod_name.clone(),
+        pod_uid: pod_uid.clone(),
+        pod_ip: pod_ip.clone(),
+    };
+    let mut deferred_bind_log: Option<serde_json::Value> = None;
+    if let Some(deferred) = input.deferred_metal_binding.as_ref() {
+        apply_deferred_metal_inline_binding_in_tx(&mut tx, env_id, &target_for_deferred, deferred)
+            .await?;
+        deferred_bind_log = with_since_accepted(
+            Some(serde_json::json!({
+                "duration_ms": deferred.bind_duration_ms,
+                "namespace": namespace,
+                "pod_uid": pod_uid,
+                "inline_bound": true,
+            })),
+            input.accepted,
+        );
+    }
     let eligible_noop_setup = can_fast_path_noop_setup(
         &final_env,
         &pod_uid,
@@ -516,13 +663,22 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
         .then_some(final_env.ttl_seconds)
         .flatten()
         .filter(|ttl| *ttl > 0);
-    let entries = DirectCreateCommitEntries::build(
+    let mut entries = DirectCreateCommitEntries::build(
         input.gateway_meta,
         input.daemon_msg_meta,
         input.accepted,
         eligible_noop_setup,
         positive_ttl,
     );
+    if let Some(bind_meta) = deferred_bind_log {
+        entries.push_log(
+            "workspace_bind",
+            "completed",
+            String::new(),
+            Some(bind_meta),
+            false,
+        );
+    }
 
     let inline_claim_done = if eligible_noop_setup {
         authority
@@ -734,13 +890,12 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
 
     tx.commit().await?;
 
-    // Record the best-effort `Created` audit event immediately after TX3
-    // commits on the same pooled connection, avoiding a `SAVEPOINT`
-    // subtransaction inside TX3 while keeping the audit row visible before
-    // `CreateEnvironment` returns (#7140).
+    // Enqueue the best-effort `Created` audit event onto the async batched
+    // writer after TX3 commits (falling back to a direct write when no batch
+    // writer is installed, such as unit/DB tests) (#8613).
     let mut created_audit_recorded = false;
-    if setup_completed_inline && let Some(event) = input.created_audit_event.as_ref() {
-        match crate::audit::record(&mut conn, event).await {
+    if setup_completed_inline && let Some(event) = input.created_audit_event {
+        match crate::audit::enqueue_or_record(authority.pool(), event).await {
             Ok(()) => created_audit_recorded = true,
             Err(error) => tracing::warn!(
                 %error,
@@ -800,6 +955,18 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn async_transient_commit_env_defaults_on_and_honors_explicit_opt_out() {
+        assert!(parse_async_transient_commit(None));
+        assert!(parse_async_transient_commit(Some("")));
+        assert!(parse_async_transient_commit(Some("true")));
+        assert!(parse_async_transient_commit(Some("1")));
+        assert!(!parse_async_transient_commit(Some("false")));
+        assert!(!parse_async_transient_commit(Some("0")));
+        assert!(!parse_async_transient_commit(Some("off")));
+        assert!(!parse_async_transient_commit(Some("NO")));
+    }
 
     #[test]
     fn direct_daemon_connect_timeout_ladder_starts_fast_and_caps() {

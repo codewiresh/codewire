@@ -653,7 +653,7 @@ impl ActivityAuthority {
 
     /// Constructs an [`ActivityAuthority`] for a generation-1 inline warm
     /// create already atomically claimed inside the caller's transaction.
-    pub(crate) fn from_inline_claimed(
+    pub fn from_inline_claimed(
         pool: &PgPool,
         environment_id: &str,
         workflow_run_id: &str,

@@ -1021,9 +1021,11 @@ async fn insert_environment(
     pool: &PgPool,
     p: InsertEnvironmentParams<'_>,
 ) -> AppResult<Environment> {
-    Ok(insert_environment_with_inline_row(pool, p, None, None)
-        .await?
-        .0)
+    Ok(
+        insert_environment_with_inline_row(pool, p, None, None, None)
+            .await?
+            .0,
+    )
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -1031,6 +1033,7 @@ async fn insert_environment_with_inline_row(
     pool: &PgPool,
     p: InsertEnvironmentParams<'_>,
     direct_warm: Option<&inline_warm::DirectWarmInsertPlan<'_>>,
+    metal_v2: Option<&inline_warm::MetalV2InsertPlan>,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
 ) -> AppResult<(Environment, Option<Box<inline_warm::InlineWarmPrefetch>>)> {
     let backend = p.backend();
@@ -1063,6 +1066,7 @@ async fn insert_environment_with_inline_row(
         p.quota,
         initial_lock_mode,
         direct_warm,
+        metal_v2,
         org_mutation_lease,
     ))
     .await?
@@ -1080,6 +1084,7 @@ async fn insert_environment_with_inline_row(
                 fresh_quota,
                 crate::quota::OrgLockMode::Update,
                 direct_warm,
+                metal_v2,
                 org_mutation_lease,
             ))
             .await?
@@ -1100,6 +1105,7 @@ async fn insert_environment_with_inline_row(
     Ok((environment, prefetch))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn insert_environment_attempt(
     pool: &PgPool,
     p: &InsertEnvironmentParams<'_>,
@@ -1107,6 +1113,7 @@ async fn insert_environment_attempt(
     quota: OrgQuota,
     lock_mode: crate::quota::OrgLockMode,
     direct_warm: Option<&inline_warm::DirectWarmInsertPlan<'_>>,
+    metal_v2: Option<&inline_warm::MetalV2InsertPlan>,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
 ) -> AppResult<InsertEnvironmentAttempt> {
     let backend = p.backend();
@@ -1270,48 +1277,92 @@ async fn insert_environment_attempt(
         let combined_result = if candidate_name_locked
             && host_id.is_none()
             && (preset_id.is_none() || p.preset_name.is_some())
-            && let (Some(plan), Some(candidate_name)) =
-                (direct_warm, candidate_generated_name.as_deref())
+            && let Some(candidate_name) = candidate_generated_name.as_deref()
         {
-            let inline_row = inline_warm::build_plain_inline_row_for_insert(
-                &pregenerated_env_id,
-                p.org_id,
-                &p.user.user_id,
-                preset_id,
-                p.env_type,
-                p.cpu_millicores,
-                p.memory_mb,
-                p.disk_gb,
-                p.isolation_tier,
-                p.body.dedicated_cpu,
-                p.ttl_seconds,
-                &org_state,
-                &p.runtime,
-                &p.body.project_spec,
-            );
-            if let Some(prelease) =
-                inline_warm::prepare_prelease_plan_for_insert(inline_row, Some(plan))
-            {
-                match fast_insert::try_combined_plain_direct_warm_insert(
-                    &mut transaction,
-                    p,
-                    project_spec,
+            if let Some(plan) = direct_warm {
+                let inline_row = inline_warm::build_plain_inline_row_for_insert(
+                    &pregenerated_env_id,
+                    p.org_id,
+                    &p.user.user_id,
                     preset_id,
-                    candidate_name.to_owned(),
-                    idle_stop_seconds,
-                    idle_suspend_seconds,
-                    idle_hibernate_seconds,
-                    plan,
-                    prelease,
-                    org_mutation_lease,
-                )
-                .await?
+                    p.env_type,
+                    p.cpu_millicores,
+                    p.memory_mb,
+                    p.disk_gb,
+                    p.isolation_tier,
+                    p.body.dedicated_cpu,
+                    p.ttl_seconds,
+                    &org_state,
+                    &p.runtime,
+                    &p.body.project_spec,
+                );
+                if let Some(prelease) =
+                    inline_warm::prepare_prelease_plan_for_insert(inline_row, Some(plan))
                 {
-                    fast_insert::CombinedPlainDirectInsert::Inserted {
-                        environment,
-                        prefetch,
-                    } => Some((*environment, prefetch)),
-                    fast_insert::CombinedPlainDirectInsert::NameTaken => None,
+                    match fast_insert::try_combined_plain_direct_warm_insert(
+                        &mut transaction,
+                        p,
+                        project_spec,
+                        preset_id,
+                        candidate_name.to_owned(),
+                        idle_stop_seconds,
+                        idle_suspend_seconds,
+                        idle_hibernate_seconds,
+                        plan,
+                        prelease,
+                        org_mutation_lease,
+                    )
+                    .await?
+                    {
+                        fast_insert::CombinedPlainDirectInsert::Inserted {
+                            environment,
+                            prefetch,
+                        } => Some((*environment, prefetch)),
+                        fast_insert::CombinedPlainDirectInsert::NameTaken => None,
+                    }
+                } else {
+                    None
+                }
+            } else if metal_v2.is_some() {
+                if let Some(inline_row) = inline_warm::build_plain_inline_row_for_insert(
+                    &pregenerated_env_id,
+                    p.org_id,
+                    &p.user.user_id,
+                    preset_id,
+                    p.env_type,
+                    p.cpu_millicores,
+                    p.memory_mb,
+                    p.disk_gb,
+                    p.isolation_tier,
+                    p.body.dedicated_cpu,
+                    p.ttl_seconds,
+                    &org_state,
+                    &p.runtime,
+                    &p.body.project_spec,
+                ) {
+                    match fast_insert::try_combined_plain_metal_v2_insert(
+                        &mut transaction,
+                        p,
+                        project_spec,
+                        preset_id,
+                        &pregenerated_env_id,
+                        candidate_name.to_owned(),
+                        idle_stop_seconds,
+                        idle_suspend_seconds,
+                        idle_hibernate_seconds,
+                        inline_row,
+                        org_mutation_lease,
+                    )
+                    .await?
+                    {
+                        fast_insert::CombinedPlainDirectInsert::Inserted {
+                            environment,
+                            prefetch,
+                        } => Some((*environment, prefetch)),
+                        fast_insert::CombinedPlainDirectInsert::NameTaken => None,
+                    }
+                } else {
+                    None
                 }
             } else {
                 None
@@ -2272,6 +2323,17 @@ pub(crate) async fn create_environment_core(
                     } else {
                         None
                     };
+                    let metal_v2 = if is_local_cell && validated_import_spec.is_none() {
+                        inline_warm::prepare_metal_v2_insert(
+                            state,
+                            org_id,
+                            &body,
+                            isolation_tier,
+                            &runtime.profile,
+                        )
+                    } else {
+                        None
+                    };
 
                     let (env, prefetch) = insert_environment_with_inline_row(
                         pool,
@@ -2297,6 +2359,7 @@ pub(crate) async fn create_environment_core(
                             import_spec: validated_import_spec.as_ref(),
                         },
                         direct_warm.as_ref(),
+                        metal_v2.as_ref(),
                         Some(org_mutation_lease.as_ref()),
                     )
                     .await?;
@@ -5200,6 +5263,107 @@ credentials: {profile: user/work}
         fixture.cleanup().await;
     }
 
+    /// #8613: plain `metal-v2` `insert_environment_with_inline_row` folds
+    /// `environments` (`creating`/gen 1), `environment_operation_generation_claims`,
+    /// `sandbox_environment_backend (namespace = 'metal-v2')`, initial logs, and
+    /// lifecycle journal into a single Postgres transaction so `try_inline_metal_create_inner`
+    /// skips `ActivityAuthority::claim_inline_creating`.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_plain_metal_v2_fast_insert_folds_claim_and_backend_in_single_tx() {
+        let fixture = QuotaFixture::new(4, 10).await;
+        let body = CreateEnvironmentBody {
+            project_spec: codewire_project::ProjectSpec {
+                image: "ghcr.io/example/workspace:v1".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let quota = admission_quota(&fixture.pool, &fixture.org_id)
+            .await
+            .unwrap();
+        let plan = inline_warm::MetalV2InsertPlan;
+        let (env, prefetch) = insert_environment_with_inline_row(
+            &fixture.pool,
+            InsertEnvironmentParams {
+                credit_enforcement: CreditEnforcement::Off,
+                org_id: &fixture.org_id,
+                user: &fixture.user,
+                preset_id: None,
+                preset_name: None,
+                env_type: "sandbox",
+                name: None,
+                cpu_millicores: 1000,
+                memory_mb: 1024,
+                disk_gb: 20,
+                isolation_tier: "standard",
+                ttl_seconds: Some(1800),
+                body: &body,
+                runtime: RecordedRuntime {
+                    systemd_workspace: false,
+                    profile: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+                    storage_layout: Default::default(),
+                },
+                quota,
+                standard_runtime: None,
+                region: crate::api::regions::DEFAULT_REGION,
+                cell_id: crate::api::regions::DEFAULT_CELL_ID,
+                import_spec: None,
+            },
+            None,
+            Some(&plan),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(env.state, "creating");
+        assert_eq!(env.operation_generation, 1);
+        let (preclaimed_row, preclaimed_run_id) = match prefetch.map(|b| *b) {
+            Some(inline_warm::InlineWarmPrefetch::PreClaimedMetal { row, run_id, .. }) => {
+                (*row, run_id)
+            }
+            other => panic!(
+                "expected PreClaimedMetal prefetch, got {:?}",
+                other.is_some()
+            ),
+        };
+        assert_eq!(preclaimed_row.state, "creating");
+        assert_eq!(preclaimed_row.operation_generation, 1);
+
+        let claim_run: String = sqlx::query_scalar(
+            "SELECT workflow_run_id FROM environment_operation_generation_claims \
+              WHERE environment_id = $1 AND generation = 1",
+        )
+        .bind(&env.id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(claim_run, preclaimed_run_id);
+
+        let backend_ns: String = sqlx::query_scalar(
+            "SELECT namespace FROM sandbox_environment_backend WHERE environment_id = $1",
+        )
+        .bind(&env.id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            backend_ns,
+            crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        );
+
+        let log_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM environment_logs WHERE environment_id = $1")
+                .bind(&env.id)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(log_count, 3);
+
+        fixture.cleanup().await;
+    }
+
     /// #7140: plain `insert_environment_with_inline_row` produces a generation-1
     /// `EnvironmentRow` field-for-field equal to `load_environment_for_candidate_generation`,
     /// avoiding a redundant post-insert DB re-read on the inline-warm fast path.
@@ -5253,6 +5417,7 @@ credentials: {profile: user/work}
                 cell_id: crate::api::regions::DEFAULT_CELL_ID,
                 import_spec: None,
             },
+            None,
             None,
             None,
         )
@@ -5327,6 +5492,7 @@ credentials: {profile: user/work}
                 cell_id: crate::api::regions::DEFAULT_CELL_ID,
                 import_spec: None,
             },
+            None,
             None,
             None,
         )

@@ -1021,6 +1021,11 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         )),
         None => None,
     };
+    // Start the async batched audit writer before serving traffic so create/delete
+    // hot paths never block on synchronous `sandbox_audit_events` commits (#8613).
+    let audit_batch_writer = codewire_orchestration::audit::AuditBatchWriter::start(pool.clone());
+    codewire_orchestration::audit::install_global_batch_writer(Arc::clone(&audit_batch_writer));
+
     let api_state = codewire_orchestration::api::ApiState {
         credit_enforcement,
         idle_stop,
@@ -1535,6 +1540,9 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         worker::loops::BACKGROUND_SHUTDOWN_GRACE,
     )
     .await;
+    // Drain buffered audit events before exiting so graceful shutdown never drops
+    // queued lifecycle audit rows (#8613).
+    audit_batch_writer.shutdown().await;
     // Flush queued spans before the process exits.
     tracing_guard.shutdown().await;
     served?;

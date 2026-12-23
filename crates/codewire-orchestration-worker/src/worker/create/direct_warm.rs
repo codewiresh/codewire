@@ -107,12 +107,12 @@ pub use atomic_lease::{
     record_preleased_direct_slot_committed, try_claim_and_lease_direct_slot_in_tx,
     try_claim_and_lease_direct_slot_in_tx_with_preload,
 };
+pub(super) use tx3::{
+    DeferredMetalInlineBinding, DirectCreateTx3Input, SinglePassCreateTarget,
+    SinglePassCreateTx3Input, commit_direct_create_tx3, commit_single_pass_create_tx3,
+};
 #[cfg(test)]
 use tx3::{DirectCreateCommitEntries, can_fast_path_noop_setup};
-pub(super) use tx3::{
-    DirectCreateTx3Input, SinglePassCreateTarget, SinglePassCreateTx3Input,
-    commit_direct_create_tx3, commit_single_pass_create_tx3,
-};
 use tx3::{DirectDaemonRead, prove_direct_warm_access};
 
 use codewire_server_core::org_deletion::OrganizationMutationLeaseHandle;

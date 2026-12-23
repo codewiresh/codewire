@@ -87,6 +87,38 @@ pub(crate) struct DirectWarmInsertPlan<'a> {
     pub(crate) prewarm_browser: bool,
 }
 
+/// Prepared plain `metal-v2` context verified outside Postgres so
+/// `insert_environment` can atomically insert `environments` (`creating`/gen 1)
+/// + claim generation 1 + insert the `metal-v2` backend row in one commit (#8613).
+pub(crate) struct MetalV2InsertPlan;
+
+/// Verifies plain non-confidential `metal-v2` eligibility before
+/// `insert_environment` opens its Postgres transaction (#8613).
+pub(crate) fn prepare_metal_v2_insert(
+    state: &ApiState,
+    org_id: &str,
+    body: &CreateEnvironmentBody,
+    isolation_tier: &str,
+    runtime_profile: &str,
+) -> Option<MetalV2InsertPlan> {
+    if runtime_profile != RUNTIME_PROFILE_METAL_V2 || isolation_tier == "confidential" {
+        return None;
+    }
+    let wctx = state.inline_worker.as_ref()?;
+    let runtime = wctx.runtime.as_deref()?;
+    if !runtime.has_metal_driver() || !runtime.metal_v2_allowed_for_org(org_id) {
+        return None;
+    }
+    let plain_sandbox = body.placement_host.is_none()
+        && body.source_snapshot_id.is_none()
+        && body.project_spec.secrets.project.is_empty()
+        && body.project_spec.credentials.is_none()
+        && body.network.is_none()
+        && body.network_policy.is_none()
+        && body.tailscale.is_none();
+    plain_sandbox.then_some(MetalV2InsertPlan)
+}
+
 /// Verifies plain direct-warm eligibility and ensures sandbox namespace
 /// placement before `insert_environment` opens its Postgres transaction.
 pub(crate) async fn prepare_direct_warm_insert<'a>(
@@ -180,6 +212,14 @@ pub(crate) enum InlineWarmPrefetch {
     /// Plain direct-warm candidate already checked inside `insert_environment`
     /// and found no ready slot (or no pool match); skip redundant probes.
     DirectWarmMissed,
+    /// Plain `metal-v2` create already claimed generation 1, transitioned
+    /// `pending -> creating`, and inserted its `metal-v2` backend row
+    /// atomically inside `insert_environment`'s commit (#8613).
+    PreClaimedMetal {
+        row: Box<EnvironmentRow>,
+        run_id: String,
+        preset_template_config: Option<(String, String)>,
+    },
     /// Non-preleased prefetch carrying the in-memory candidate row and preset
     /// template config.
     Standard {
@@ -212,6 +252,13 @@ impl InlineWarmPrefetch {
                 Some(Box::new(Self::PreLeasedDirect(preleased)))
             }
             Some(Self::DirectWarmMissed) => Some(Box::new(Self::DirectWarmMissed)),
+            Some(Self::PreClaimedMetal { row, run_id, .. }) => {
+                Some(Box::new(Self::PreClaimedMetal {
+                    row,
+                    run_id,
+                    preset_template_config,
+                }))
+            }
             Some(Self::Standard { row, .. }) => Self::standard(row, preset_template_config),
             None => Self::standard(None, preset_template_config),
         }
@@ -460,29 +507,41 @@ async fn try_inline_metal_create_inner(
     pending_audit: Option<PendingCreatedAudit>,
 ) -> InlineWarmOutcome {
     let accepted_at = std::time::Instant::now();
-    let (prefetched_row, prefetched_template_config) = match prefetch.map(|b| *b) {
+    let (prefetched_row, prefetched_template_config, preclaimed_run_id) = match prefetch.map(|b| *b)
+    {
+        Some(InlineWarmPrefetch::PreClaimedMetal {
+            row,
+            run_id,
+            preset_template_config,
+        }) => (Some(*row), preset_template_config, Some(run_id)),
         Some(InlineWarmPrefetch::Standard {
             row,
             preset_template_config,
-        }) => (row.map(|r| *r), preset_template_config),
-        _ => (None, None),
+        }) => (row.map(|r| *r), preset_template_config, None),
+        _ => (None, None, None),
     };
     let created_audit = pending_audit.and_then(|pending| pending.into_inline(env));
 
-    let run_id = inline_create_active_run_id(&env.id);
-    // Use timestamp 1 so slight clock skew between the API pod and Temporal
-    // never causes `claim_taking_over`'s `scheduled_at_unix_nanos < $4` check
-    // to reject a `NeedsSetup` / `FallbackToTemporal` handoff with AuthorityLost.
-    let Ok(authority) = ActivityAuthority::claim_inline_creating(
-        &wctx.pool,
-        &env.id,
-        &run_id,
-        1,
-        RUNTIME_PROFILE_METAL_V2,
-    )
-    .await
-    else {
-        return InlineWarmOutcome::FallbackToTemporal;
+    let authority = match preclaimed_run_id {
+        Some(run_id) => ActivityAuthority::from_inline_claimed(&wctx.pool, &env.id, &run_id, 1),
+        None => {
+            let run_id = inline_create_active_run_id(&env.id);
+            // Use timestamp 1 so slight clock skew between the API pod and Temporal
+            // never causes `claim_taking_over`'s `scheduled_at_unix_nanos < $4` check
+            // to reject a `NeedsSetup` / `FallbackToTemporal` handoff with AuthorityLost.
+            let Ok(authority) = ActivityAuthority::claim_inline_creating(
+                &wctx.pool,
+                &env.id,
+                &run_id,
+                1,
+                RUNTIME_PROFILE_METAL_V2,
+            )
+            .await
+            else {
+                return InlineWarmOutcome::FallbackToTemporal;
+            };
+            authority
+        }
     };
 
     let create_payload = JobPayload {
@@ -593,6 +652,9 @@ async fn try_inline_warm_create_inner(
         }
         Some(InlineWarmPrefetch::DirectWarmMissed) => {
             tracing::debug!(env = %env.id, "inline direct warm create skipped: no ready parked slot in insert tx");
+            return InlineWarmOutcome::NotCandidate;
+        }
+        Some(InlineWarmPrefetch::PreClaimedMetal { .. }) => {
             return InlineWarmOutcome::NotCandidate;
         }
         Some(InlineWarmPrefetch::Standard {

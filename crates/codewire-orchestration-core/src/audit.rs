@@ -6,11 +6,15 @@
 
 mod actor;
 pub mod allowed_since;
+pub mod batch;
 mod bound;
 mod event;
 pub mod store;
 
 pub use actor::{actor, api_key_actor};
+pub use batch::{
+    AuditBatchWriter, enqueue_or_record, global_batch_writer, install_global_batch_writer,
+};
 pub use bound::SUBJECT_BOUND;
 pub use event::{
     Actor, Credentials, Kind, Lifecycle, PlatformReason, Policy, Protocol, Refusal,

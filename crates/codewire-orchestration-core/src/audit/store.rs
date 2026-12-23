@@ -118,6 +118,26 @@ fn count(event: &Event) -> i64 {
     i64::try_from(event.count.max(1)).unwrap_or(i64::MAX)
 }
 
+pub(super) fn actor_columns_for_batch(
+    actor: &Actor,
+) -> (
+    &'static str,
+    Option<&str>,
+    Option<&str>,
+    Option<&'static str>,
+) {
+    let cols = actor_columns(actor);
+    (cols.kind, cols.id, cols.label, cols.role)
+}
+
+pub(super) fn actor_key_for_batch(event: &Event) -> String {
+    actor_key(event)
+}
+
+pub(super) fn event_count_i64(event: &Event) -> i64 {
+    count(event)
+}
+
 /// Records `event` on `connection`, inside the caller's transaction when it
 /// has one, so an event is written exactly when what it records commits.
 pub async fn record(connection: &mut PgConnection, event: &Event) -> Result<(), AuditError> {

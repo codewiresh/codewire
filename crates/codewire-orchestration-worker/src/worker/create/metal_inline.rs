@@ -36,8 +36,8 @@ use super::super::workspace_binding::{
     write_binding_with_plain_interception_and_log,
 };
 use super::direct_warm::{
-    InlineCreatedAudit, SinglePassCreateTarget, SinglePassCreateTx3Input,
-    commit_single_pass_create_tx3,
+    DeferredMetalInlineBinding, InlineCreatedAudit, SinglePassCreateTarget,
+    SinglePassCreateTx3Input, commit_single_pass_create_tx3,
 };
 use super::{
     CREATE_MUTATION_STATES, CreateHandover, create_command_cancelled, environment_claim_opts,
@@ -208,121 +208,107 @@ pub async fn try_metal_v2_inline_create(
         .as_ref()
         .map(|hub| hub.subscribe(env_id));
 
-    // TX1: Re-fence authority, store `(sandbox_claim_name, sandbox_claim_uid)`,
-    // and commit the Pod-scoped workspace binding + `pg_notify` in one commit.
+    // When `inline_bound = true`, `MetalDriver` already delivered the
+    // `SignedInlineBinding` over vsock via `HostedMessage::Tokens`. Skip TX1
+    // and its `pg_notify` completely and fold the workspace-binding, trust,
+    // egress, host-key, and claim rows atomically into TX3 (#8613).
     let bind_started = Instant::now();
-    let mut tx = authority.pool().begin().await?;
-    let locked_env = authority
-        .lock_transaction_for_states_with_env(&mut tx, CREATE_MUTATION_STATES)
-        .await?;
-    row = locked_env;
-    let Some(captured) = pod_scope_capture(&row) else {
-        tx.rollback().await?;
-        anyhow::bail!("metal-v2 inline create: workspace bootstrap capture missing");
-    };
-    let updated = sqlx::query(
-        "UPDATE sandbox_environment_backend
-            SET sandbox_claim_name = $1, sandbox_claim_uid = $2
-          WHERE environment_id = $3
-            AND namespace = $4",
-    )
-    .bind(&vm_id)
-    .bind(&claim_uid)
-    .bind(env_id)
-    .bind(RUNTIME_PROFILE_METAL_V2)
-    .execute(&mut *tx)
-    .await?;
-    anyhow::ensure!(
-        updated.rows_affected() == 1,
-        "sandbox backend row missing during metal-v2 claim bookkeeping"
-    );
-
-    let bind_record = BindingRecord {
-        environment_id: env_id.to_owned(),
-        organization_id: row.org_id.clone(),
-        pod_uid: claim_uid.clone(),
-        namespace: RUNTIME_PROFILE_METAL_V2.to_owned(),
-        pod_name: vm_id.clone(),
-        claim_uid: claim_uid.clone(),
-        sandbox_uid: claim_uid.clone(),
-        workspace_pvc_uid: None,
-        operation_generation: captured.operation_generation,
-        projection_selection_sha256: captured.projection_selection_sha256,
-        managed_credential_clients: captured.managed_credential_clients,
-        credential_scope: WorkspaceCredentialScope::Pod,
-    };
-    let folded_bind_log = FoldedBindLog {
-        log_id: uuid::Uuid::new_v4().simple().to_string(),
-        base_meta: serde_json::json!({
-            "duration_ms": duration_ms(bind_started.elapsed()),
-            "namespace": RUNTIME_PROFILE_METAL_V2,
-            "pod_uid": claim_uid,
-        }),
-        record_since_accepted: true,
-    };
-    if inline_bound {
-        // Record plain non-intercepted trust (`ca_given = false`) so
-        // `write_binding_with_plain_interception_and_log(..., true, ...)`
-        // pre-decides `interception = false` atomically in TX1 and the
-        // background `cw-egress` `Admit` never waits for a `BindWorkspace` RPC.
-        sqlx::query(
-            "INSERT INTO sandbox_pod_interception_trust (pod_uid, ca_given)
-             VALUES ($1, false)
-             ON CONFLICT (pod_uid) DO NOTHING",
+    let deferred_metal_binding = if inline_bound {
+        let Some(captured) = pod_scope_capture(&row) else {
+            anyhow::bail!("metal-v2 inline create: workspace bootstrap capture missing");
+        };
+        if inline_host_key.is_some()
+            && let Some(hub) = &ctx.host_key_notifications
+        {
+            hub.notify(env_id);
+        }
+        observe_create_stage(
+            StartStage::WorkspaceBind,
+            StartPath::Cold,
+            profile,
+            bind_started.elapsed(),
+        );
+        Some(DeferredMetalInlineBinding {
+            operation_generation: captured.operation_generation,
+            projection_selection_sha256: captured.projection_selection_sha256,
+            managed_credential_clients: captured.managed_credential_clients,
+            host_public_key_openssh: inline_host_key.clone(),
+            bind_duration_ms: duration_ms(bind_started.elapsed()),
+        })
+    } else {
+        // TX1 fallback when the worker did not inline-bind over vsock:
+        // re-fence authority, store `(sandbox_claim_name, sandbox_claim_uid)`,
+        // and commit the Pod-scoped workspace binding + `pg_notify` in one commit.
+        let mut tx = authority.pool().begin().await?;
+        let locked_env = authority
+            .lock_transaction_for_states_with_env(&mut tx, CREATE_MUTATION_STATES)
+            .await?;
+        row = locked_env;
+        let Some(captured) = pod_scope_capture(&row) else {
+            tx.rollback().await?;
+            anyhow::bail!("metal-v2 inline create: workspace bootstrap capture missing");
+        };
+        let updated = sqlx::query(
+            "UPDATE sandbox_environment_backend
+                SET sandbox_claim_name = $1, sandbox_claim_uid = $2
+              WHERE environment_id = $3
+                AND namespace = $4",
         )
+        .bind(&vm_id)
         .bind(&claim_uid)
-        .execute(&mut *tx)
-        .await?;
-    }
-    write_binding_with_plain_interception_and_log(
-        &mut tx,
-        &bind_record,
-        inline_bound,
-        Some(&folded_bind_log),
-    )
-    .await?;
-    if inline_bound && let Some(public_key) = inline_host_key.as_deref() {
-        sqlx::query(
-            r#"WITH pruned AS (
-                   DELETE FROM sandbox_ssh_host_keys k
-                    WHERE k.environment_id = $1
-                      AND k.pod_uid <> $3
-                      AND NOT EXISTS (
-                          SELECT 1 FROM sandbox_workspace_bindings w
-                           WHERE w.environment_id = k.environment_id
-                             AND w.pod_uid = k.pod_uid
-                             AND w.released_at IS NULL)
-               )
-               INSERT INTO sandbox_ssh_host_keys
-                   (environment_id, operation_generation, pod_uid, public_key_openssh)
-               VALUES ($1, $2, $3, $4)
-               ON CONFLICT (environment_id, operation_generation) DO NOTHING"#,
-        )
         .bind(env_id)
-        .bind(captured.operation_generation)
-        .bind(&claim_uid)
-        .bind(public_key)
+        .bind(RUNTIME_PROFILE_METAL_V2)
         .execute(&mut *tx)
         .await?;
-    }
-    tx.commit().await?;
+        anyhow::ensure!(
+            updated.rows_affected() == 1,
+            "sandbox backend row missing during metal-v2 claim bookkeeping"
+        );
 
-    // Wake any `BindWorkspace` long-poll parked on this replica immediately.
-    if let Some(notifications) = &ctx.binding_notifications {
-        notifications.notify(&claim_uid);
-    }
-    if inline_bound
-        && inline_host_key.is_some()
-        && let Some(hub) = &ctx.host_key_notifications
-    {
-        hub.notify(env_id);
-    }
-    observe_create_stage(
-        StartStage::WorkspaceBind,
-        StartPath::Cold,
-        profile,
-        bind_started.elapsed(),
-    );
+        let bind_record = BindingRecord {
+            environment_id: env_id.to_owned(),
+            organization_id: row.org_id.clone(),
+            pod_uid: claim_uid.clone(),
+            namespace: RUNTIME_PROFILE_METAL_V2.to_owned(),
+            pod_name: vm_id.clone(),
+            claim_uid: claim_uid.clone(),
+            sandbox_uid: claim_uid.clone(),
+            workspace_pvc_uid: None,
+            operation_generation: captured.operation_generation,
+            projection_selection_sha256: captured.projection_selection_sha256,
+            managed_credential_clients: captured.managed_credential_clients,
+            credential_scope: WorkspaceCredentialScope::Pod,
+        };
+        let folded_bind_log = FoldedBindLog {
+            log_id: uuid::Uuid::new_v4().simple().to_string(),
+            base_meta: serde_json::json!({
+                "duration_ms": duration_ms(bind_started.elapsed()),
+                "namespace": RUNTIME_PROFILE_METAL_V2,
+                "pod_uid": claim_uid,
+            }),
+            record_since_accepted: true,
+        };
+        write_binding_with_plain_interception_and_log(
+            &mut tx,
+            &bind_record,
+            false,
+            Some(&folded_bind_log),
+        )
+        .await?;
+        tx.commit().await?;
+
+        // Wake any `BindWorkspace` long-poll parked on this replica immediately.
+        if let Some(notifications) = &ctx.binding_notifications {
+            notifications.notify(&claim_uid);
+        }
+        observe_create_stage(
+            StartStage::WorkspaceBind,
+            StartPath::Cold,
+            profile,
+            bind_started.elapsed(),
+        );
+        None
+    };
 
     // Overlap member IP observation / readiness proof with the `cw-daemon`
     // readiness read over the metal daemon tunnel.
@@ -430,6 +416,7 @@ pub async fn try_metal_v2_inline_create(
                 .org_mutation_lease
                 .map(|handle| handle.lease_id().to_owned()),
             created_audit_event,
+            deferred_metal_binding,
         },
     )
     .await?;

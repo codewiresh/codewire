@@ -524,11 +524,7 @@ pub(crate) async fn record_action(
         OffsetDateTime::now_utc(),
         what,
     );
-    let written = async {
-        let mut connection = pool.acquire().await?;
-        crate::audit::record(&mut connection, &event).await
-    }
-    .await;
+    let written = crate::audit::enqueue_or_record(pool, event).await;
     if let Err(error) = written {
         tracing::warn!(%error, environment_id, "audit log: recording an action failed");
     }

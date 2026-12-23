@@ -1303,17 +1303,45 @@ pub(crate) async fn take_user_rate_limit_with_default(
     default_max: i32,
     what: &str,
 ) -> AppResult<()> {
-    let decision =
-        rate_limit::take_for_user_batched_with_default(pool, limit, user_id, default_max)
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, limit = limit.name, "rate limit unavailable");
-                coded(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "rate_limit_unavailable",
-                    "request limits are temporarily unavailable; try again shortly",
-                )
-            })?;
+    take_user_rate_limit_with_valkey_or_default(
+        pool,
+        limit,
+        user_id,
+        default_max,
+        default_max,
+        what,
+    )
+    .await
+}
+
+/// Counts one hot-path rate-limited operation against Valkey when configured
+/// (`CODEWIRE_RATE_LIMIT_VALKEY_URL`), falling back cleanly to Postgres
+/// (fail-closed) when Valkey is unconfigured or unavailable (#8613).
+pub(crate) async fn take_user_rate_limit_with_valkey_or_default(
+    pool: &PgPool,
+    limit: &rate_limit::Limit,
+    user_id: &str,
+    effective_max: i32,
+    default_max: i32,
+    what: &str,
+) -> AppResult<()> {
+    let decision = rate_limit::take_for_user_with_valkey_fallback(
+        rate_limit::global_valkey_rate_limiter(),
+        pool,
+        limit,
+        user_id,
+        effective_max,
+        default_max,
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, limit = limit.name, "rate limit unavailable");
+        coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "rate_limit_unavailable",
+            "request limits are temporarily unavailable; try again shortly",
+        )
+    })?;
     if decision.allowed {
         Ok(())
     } else {
