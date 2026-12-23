@@ -119,11 +119,13 @@ pub(crate) struct ManagedVm {
     pub(crate) vmm: Option<VmmHandle>,
     pub(crate) credentials: ScopedVmCredentials,
     pub(crate) vm_state_dir: PathBuf,
-    launch_mode: LaunchMode,
+    pub(crate) launch_mode: LaunchMode,
     pub(crate) pending_migration: Option<StagedMigration>,
     pub(crate) uffd_session: Option<Arc<ActiveUffdSession>>,
     pub(crate) restore_generation: Option<u64>,
     pub(crate) stopping: bool,
+    pub(crate) replacing: bool,
+    pub(crate) dedicated_cpu: bool,
     pub(crate) confidential: Option<ConfidentialVmmSpec>,
 }
 
@@ -237,7 +239,7 @@ pub struct MetalVmManager {
     pub(crate) cgroups: Arc<dyn CgroupManager>,
     pub(crate) netns: Arc<dyn NetnsManager>,
     pub(crate) vmm: Arc<dyn VmmBackend>,
-    admission: Arc<VmAdmissionGate>,
+    pub(crate) admission: Arc<VmAdmissionGate>,
     pub(crate) tap_ebpf: Arc<TapIsolationEnforcer>,
     pub(crate) telemetry_metrics: Arc<HostTelemetryMetrics>,
     pub(crate) latest_telemetry: Mutex<HashMap<String, VmTelemetrySnapshot>>,
@@ -277,16 +279,16 @@ pub struct MetalVmManager {
     /// Optional pod/host IPv4 address of this worker reported on [`VmRecord`].
     worker_ip: Option<Ipv4Addr>,
     /// Maximum bounded burst vCPUs granted to non-dedicated VMs (`0` = disabled).
-    cpu_burst_max_vcpus: u32,
+    pub(crate) cpu_burst_max_vcpus: u32,
     /// Effective memory ceiling (MiB), clamped to any enclosing cgroup v2 `memory.max`.
-    effective_total_memory_mib: u32,
+    pub(crate) effective_total_memory_mib: u32,
     /// Base memory headroom (MiB) reserved for the worker daemon and kernel overhead.
-    worker_memory_headroom_mib: u32,
+    pub(crate) worker_memory_headroom_mib: u32,
     /// Per-VM VMM/supervisor memory overhead (MiB) added above each guest's RAM.
-    per_vm_memory_overhead_mib: u32,
+    pub(crate) per_vm_memory_overhead_mib: u32,
     active_vms: AtomicU32,
-    used_vcpus: AtomicU32,
-    used_memory_mib: Arc<AtomicU32>,
+    pub(crate) used_vcpus: AtomicU32,
+    pub(crate) used_memory_mib: Arc<AtomicU32>,
     pagemap_verified: bool,
     uffd_available: bool,
     sev_snp_capable: bool,
@@ -688,7 +690,7 @@ impl MetalVmManager {
         Ok(())
     }
 
-    fn release_compute(&self, vcpus: u32, memory_mib: u32) {
+    pub(crate) fn release_compute(&self, vcpus: u32, memory_mib: u32) {
         let footprint_mib = vm_memory_footprint_mib(memory_mib, self.per_vm_memory_overhead_mib);
         let _ = self
             .used_memory_mib
@@ -1085,6 +1087,7 @@ impl MetalVmManager {
             host_public_key_openssh: None,
             restore_generation: None,
             confidential: confidential_vmm.is_some(),
+            desired_resources: None,
         };
 
         {
@@ -1175,6 +1178,8 @@ impl MetalVmManager {
             uffd_session,
             restore_generation: None,
             stopping: false,
+            replacing: false,
+            dedicated_cpu: req.dedicated_cpu,
             confidential: confidential_vmm,
         };
 
@@ -1353,6 +1358,7 @@ impl MetalVmManager {
                     action: "start",
                 });
             }
+            self.apply_pending_desired_resources_locked(vm)?;
             self.reserve_compute(vm.record.resources.vcpus, vm.record.resources.memory_mib)?;
             let snapshot_dir = match &vm.launch_mode {
                 LaunchMode::ColdBoot

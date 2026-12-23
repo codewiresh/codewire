@@ -286,6 +286,11 @@ pub struct VmRecord {
     /// True when this VM runs inside an AMD SEV-SNP confidential guest (#8399).
     #[serde(default)]
     pub confidential: bool,
+    /// Pending desired resources staged via `POST /v1/vms/{vm_id}/desired-size`
+    /// or `POST /v1/vms/{vm_id}/grow-disk` to be applied on the next start or
+    /// member replacement (#8550).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_resources: Option<VmResources>,
 }
 
 impl VmRecord {
@@ -479,6 +484,67 @@ pub struct CaptureRecord {
     pub clearing_state: CaptureClearingState,
     #[serde(default)]
     pub already_exists: bool,
+}
+
+/// Request sent to `POST /v1/vms/{vm_id}/desired-size` to record desired
+/// resources for the next start or replacement (#8550).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDesiredSizeRequest {
+    pub vcpus: u32,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+}
+
+/// Request sent to `POST /v1/vms/{vm_id}/resize` for live in-place CPU/RAM
+/// resize on a running VM (#8550).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResizeVmRequest {
+    pub vcpus: u32,
+    pub memory_mib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_incarnation_uid: Option<String>,
+}
+
+/// Request sent to `POST /v1/vms/{vm_id}/grow-disk` to expand a VM's
+/// persistent workspace disk (#8550).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrowDiskRequest {
+    pub disk_gib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_claim_uid: Option<String>,
+}
+
+/// Response returned by `POST /v1/vms/{vm_id}/grow-disk`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrowDiskResponse {
+    pub record: VmRecord,
+    /// `true` when the disk grew online immediately; `false` when a member
+    /// replacement/restart is required to finish offline ext4 expansion.
+    pub applied_online: bool,
+}
+
+/// Request sent to `POST /v1/vms/{vm_id}/replace` to replace one exact
+/// incarnation of a VM (#8550).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceVmRequest {
+    pub expected_incarnation_uid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_image: Option<String>,
+}
+
+/// Outcome of `POST /v1/vms/{vm_id}/replace`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceVmStatus {
+    Replaced,
+    AlreadyReplaced,
+}
+
+/// Response returned by `POST /v1/vms/{vm_id}/replace`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceVmResponse {
+    pub status: ReplaceVmStatus,
+    pub record: VmRecord,
 }
 
 /// Validate a VM identifier so it is safe in cgroup, netns, and state paths.

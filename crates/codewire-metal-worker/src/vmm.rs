@@ -567,6 +567,16 @@ pub struct VmmLaunchOutcome {
     pub tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck,
 }
 
+/// Outcome of [`VmmBackend::resize_disk`] on a running VM (#8550).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskResizeOutcome {
+    /// The backing file and virtio-blk device grew online immediately.
+    AppliedOnline,
+    /// A VM restart/replacement is required so offline `e2fsck` + `resize2fs`
+    /// can safely expand the persistent workspace filesystem.
+    RequiresRestart,
+}
+
 #[async_trait]
 pub trait VmmBackend: Send + Sync {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError>;
@@ -587,6 +597,38 @@ pub trait VmmBackend: Send + Sync {
     }
     async fn pause(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     async fn resume(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
+    /// Resize a running VMM's vCPUs and/or RAM in place via Cloud Hypervisor's
+    /// `PUT /api/v1/vm.resize` API (#8550).
+    async fn resize(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+        resources: VmResources,
+    ) -> Result<(), WorkerError> {
+        resources.validate().map_err(WorkerError::InvalidRequest)?;
+        let desired_vcpus = u8::try_from(resources.vcpus).map_err(|_| {
+            WorkerError::InvalidRequest(format!("vcpus {} exceeds u8 range", resources.vcpus))
+        })?;
+        let desired_ram = u64::from(resources.memory_mib).saturating_mul(1024 * 1024);
+        ch_api::vm_resize(
+            &handle.api_socket,
+            Some(desired_vcpus),
+            Some(desired_ram),
+            ch_api::DEFAULT_CH_API_TIMEOUT,
+        )
+        .await
+    }
+    /// Request persistent workspace disk growth for a running VMM (#8550).
+    /// Defaults to [`DiskResizeOutcome::RequiresRestart`] so offline `e2fsck`
+    /// + `resize2fs` expands `state.raw` safely before the replacement boots.
+    async fn resize_disk(
+        &self,
+        _vm_id: &str,
+        _handle: &VmmHandle,
+        _disk_gib: u32,
+    ) -> Result<DiskResizeOutcome, WorkerError> {
+        Ok(DiskResizeOutcome::RequiresRestart)
+    }
     async fn snapshot(
         &self,
         vm_id: &str,
@@ -1064,6 +1106,8 @@ pub struct InProcessVmmBackend {
     next_pid: AtomicU32,
     fail_send_migration: AtomicBool,
     fail_receive_migration: AtomicBool,
+    fail_resize: AtomicBool,
+    online_disk_resize: AtomicBool,
     sev_snp_capable: AtomicBool,
     warm_pool_hints: Mutex<Vec<WarmPoolSlotHint>>,
     cached_oci_images: Mutex<Vec<String>>,
@@ -1078,6 +1122,8 @@ impl InProcessVmmBackend {
             next_pid: AtomicU32::new(10_000),
             fail_send_migration: AtomicBool::new(false),
             fail_receive_migration: AtomicBool::new(false),
+            fail_resize: AtomicBool::new(false),
+            online_disk_resize: AtomicBool::new(false),
             sev_snp_capable: AtomicBool::new(false),
             warm_pool_hints: Mutex::new(Vec::new()),
             cached_oci_images: Mutex::new(Vec::new()),
@@ -1114,6 +1160,18 @@ impl InProcessVmmBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(vm_id.to_owned(), pid);
+    }
+
+    /// Inject a synthetic `vm.resize` failure to verify cgroup and capacity
+    /// rollback behavior on failed in-place resize (#8550).
+    pub fn set_fail_resize(&self, fail: bool) {
+        self.fail_resize.store(fail, Ordering::Release);
+    }
+
+    /// Configure whether `resize_disk` simulates online completion or
+    /// restart-required completion for deterministic storage tests (#8550).
+    pub fn set_online_disk_resize(&self, online: bool) {
+        self.online_disk_resize.store(online, Ordering::Release);
     }
 
     /// Configure synthetic AMD SEV-SNP capability reported by
@@ -1198,6 +1256,34 @@ impl VmmBackend for InProcessVmmBackend {
             .get(vm_id)
             .copied()
             .unwrap_or_default())
+    }
+
+    async fn resize(
+        &self,
+        vm_id: &str,
+        _handle: &VmmHandle,
+        resources: VmResources,
+    ) -> Result<(), WorkerError> {
+        resources.validate().map_err(WorkerError::InvalidRequest)?;
+        if self.fail_resize.load(Ordering::Acquire) {
+            return Err(WorkerError::Vmm(format!(
+                "injected vm.resize failure for VM {vm_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn resize_disk(
+        &self,
+        _vm_id: &str,
+        _handle: &VmmHandle,
+        _disk_gib: u32,
+    ) -> Result<DiskResizeOutcome, WorkerError> {
+        if self.online_disk_resize.load(Ordering::Acquire) {
+            Ok(DiskResizeOutcome::AppliedOnline)
+        } else {
+            Ok(DiskResizeOutcome::RequiresRestart)
+        }
     }
 
     async fn snapshot(

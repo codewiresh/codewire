@@ -516,6 +516,13 @@ async fn boot_standby_with_runner(
         )?,
     };
 
+    #[cfg(target_os = "linux")]
+    if state_exists {
+        runner
+            .grow_hosted_disks(POD_VM_ID, settings.unified_disk_bytes(), None, None)
+            .await?;
+    }
+
     let request = boot_request(
         &settings,
         &paths,

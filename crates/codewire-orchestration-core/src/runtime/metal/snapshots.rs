@@ -14,7 +14,7 @@ use super::MetalDriver;
 use super::scheduler::CreateVmAttemptOutcome;
 use crate::runtime::{
     CaptureStage, ClearingOpts, ClearingProgress, KeptSnapshot, SnapshotCreateOutcome,
-    VolumeIdentity, VolumeMode, VolumeRef,
+    VolumeIdentity, VolumeMode,
 };
 use crate::sandbox::snapshots::{
     CaptureKind, clearing_capture_name, kept_capture_name, raw_capture_name,
@@ -180,36 +180,6 @@ impl MetalDriver {
         Ok(CreateVmAttemptOutcome::Created {
             idx,
             record: Box::new(record),
-        })
-    }
-
-    pub(super) async fn metal_volume(&self, volume: &VolumeRef) -> anyhow::Result<VolumeIdentity> {
-        let vm_id = if !volume.claim_name.trim().is_empty() {
-            volume.claim_name.clone()
-        } else if let Some(recorded) = volume
-            .recorded_pvc_name
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            recorded.to_owned()
-        } else {
-            bail!("metal volume lookup requires claim_name or recorded_pvc_name")
-        };
-        let (_, rec) = self
-            .find_vm(&vm_id)
-            .await?
-            .ok_or_else(|| anyhow!("metal VM {vm_id} not found for volume lookup"))?;
-        let disk_gb = i32::try_from(rec.resources.disk_gib).unwrap_or(i32::MAX);
-        Ok(VolumeIdentity {
-            pvc_name: rec.vm_id,
-            pvc_uid: rec.claim_uid,
-            storage_class_name: METAL_V2_STORAGE_CLASS.to_owned(),
-            requested_disk_gb: disk_gb,
-            applied_disk_gb: Some(disk_gb),
-            filesystem_resize_pending: false,
-            expansion_allowed: false,
-            raw_block: false,
-            confidential: rec.confidential,
         })
     }
 
@@ -458,7 +428,9 @@ mod tests {
 
     use super::*;
     use crate::runtime::metal::{MetalDriver, MetalDriverConfig, MetalWorkerEndpoint};
-    use crate::runtime::{Isolation, Placement, RenderingIdentity, RenderingIntent, RuntimeDriver};
+    use crate::runtime::{
+        Isolation, Placement, RenderingIdentity, RenderingIntent, RuntimeDriver, VolumeRef,
+    };
     use crate::sandbox::ClaimOpts;
     use crate::sandbox::template::{MetalV2OrgGate, RUNTIME_PROFILE_METAL_V2};
     use crate::sandbox::warm_pool::WorkspaceShape;

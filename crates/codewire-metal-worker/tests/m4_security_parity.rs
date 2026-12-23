@@ -2078,6 +2078,22 @@ async fn m4_p0_7_failed_cgroup_destroy_quarantines_uid_slot_instead_of_recycling
             })
         }
 
+        fn update(
+            &self,
+            handle: &CgroupHandle,
+            resources: VmResources,
+        ) -> Result<CgroupHandle, WorkerError> {
+            Ok(CgroupHandle {
+                path: handle.path.clone(),
+                cpu_quota_us: u64::from(resources.vcpus) * DEFAULT_CPU_PERIOD_US,
+                cpu_period_us: DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB)
+                    * 1024
+                    * 1024,
+                pids_max: handle.pids_max,
+            })
+        }
+
         fn attach_pid(&self, _handle: &CgroupHandle, _pid: u32) -> Result<(), WorkerError> {
             Ok(())
         }

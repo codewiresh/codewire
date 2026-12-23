@@ -241,6 +241,7 @@ mod tests {
             host_public_key_openssh: None,
             restore_generation: None,
             confidential: false,
+            desired_resources: None,
         }
     }
 

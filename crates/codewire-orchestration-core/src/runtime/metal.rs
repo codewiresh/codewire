@@ -73,6 +73,7 @@ pub use config::{
 };
 mod migration;
 pub use migration::LiveMigrationReceipt;
+mod resize;
 mod scheduler;
 mod sleep;
 mod snapshots;
@@ -86,6 +87,8 @@ pub use uffd_wake::{UffdLazyWakeReceipt, UffdLazyWakeRequest};
 
 #[cfg(test)]
 mod confidential_tests;
+#[cfg(test)]
+mod resize_tests;
 #[cfg(test)]
 mod scheduler_tests;
 #[cfg(test)]
@@ -1240,20 +1243,21 @@ impl RuntimeLifecycle for MetalDriver {
     async fn replace_member(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
-        _member: &Incarnation,
-        _support_image: &str,
+        environment_id: &str,
+        member: &Incarnation,
+        support_image: &str,
     ) -> anyhow::Result<MemberReplacement> {
-        bail!("replace_member is not implemented on metal-v2 in Milestone 1")
+        self.replace_member_impl(environment_id, member, support_image)
+            .await
     }
 
     async fn wait_replacement(
         &self,
         _placement: &Placement,
-        _previous: &Incarnation,
-        _timeout: Duration,
+        previous: &Incarnation,
+        timeout: Duration,
     ) -> anyhow::Result<Incarnation> {
-        bail!("wait_replacement is not implemented on metal-v2 in Milestone 1")
+        self.wait_replacement_impl(previous, timeout).await
     }
 
     async fn terminal_member(
@@ -1428,9 +1432,9 @@ impl RuntimeObservations for MetalDriver {
     async fn workspace_volume(
         &self,
         _placement: &Placement,
-        _volume: &VolumeRef,
+        volume: &VolumeRef,
     ) -> anyhow::Result<WorkspaceVolume> {
-        bail!("Kubernetes PVC volumes are not used on metal-v2")
+        self.workspace_volume_impl(volume).await
     }
 
     async fn wait_member_change(
@@ -1675,46 +1679,53 @@ impl RuntimeResize for MetalDriver {
     async fn resize_state(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
+        environment_id: &str,
     ) -> anyhow::Result<ResizeState> {
-        bail!("in-place resize is not implemented on metal-v2 in Milestone 1")
+        self.resize_state_impl(environment_id).await
     }
 
     async fn set_desired_size(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
-        _cpu_millicores: i32,
-        _memory_mb: i32,
-        _disk_gb: i32,
+        environment_id: &str,
+        cpu_millicores: i32,
+        memory_mb: i32,
+        disk_gb: i32,
     ) -> anyhow::Result<()> {
-        bail!("set_desired_size is not implemented on metal-v2 in Milestone 1")
+        self.set_desired_size_impl(environment_id, cpu_millicores, memory_mb, disk_gb)
+            .await
     }
 
     async fn resize_in_place(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
-        _member_uid: &str,
-        _cpu_millicores: i32,
-        _memory_mb: i32,
-        _timeout: Duration,
+        environment_id: &str,
+        member_uid: &str,
+        cpu_millicores: i32,
+        memory_mb: i32,
+        timeout: Duration,
     ) -> anyhow::Result<ResizeState> {
-        bail!("resize_in_place is not implemented on metal-v2 in Milestone 1")
+        self.resize_in_place_impl(
+            environment_id,
+            member_uid,
+            cpu_millicores,
+            memory_mb,
+            timeout,
+        )
+        .await
     }
 
     async fn settle_failed_resize(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
-        _member_uid: &str,
-        _previous: (i32, i32),
-        _requested: (i32, i32),
-        _timeout: Duration,
+        environment_id: &str,
+        member_uid: &str,
+        previous: (i32, i32),
+        requested: (i32, i32),
+        timeout: Duration,
     ) -> FailedLiveResize {
-        FailedLiveResize::Unknown(
-            "in-place resize is not implemented on metal-v2 in Milestone 1".into(),
-        )
+        self.settle_failed_resize_impl(environment_id, member_uid, previous, requested, timeout)
+            .await
     }
 }
 
@@ -1725,45 +1736,46 @@ impl RuntimeStorage for MetalDriver {
         _placement: &Placement,
         volume: &VolumeRef,
     ) -> anyhow::Result<VolumeIdentity> {
-        self.metal_volume(volume).await
+        self.volume_impl(volume).await
     }
 
     async fn check_volume_growth(
         &self,
         _placement: &Placement,
-        _volume: &VolumeRef,
-        _disk_gb: i32,
+        volume: &VolumeRef,
+        disk_gb: i32,
     ) -> anyhow::Result<VolumeIdentity> {
-        bail!("Kubernetes PVC growth is not used on metal-v2")
+        self.check_volume_growth_impl(volume, disk_gb).await
     }
 
     async fn grow_volume(
         &self,
         _placement: &Placement,
-        _volume: &VolumeRef,
-        _disk_gb: i32,
+        volume: &VolumeRef,
+        disk_gb: i32,
     ) -> anyhow::Result<()> {
-        bail!("Kubernetes PVC growth is not used on metal-v2")
+        self.grow_volume_impl(volume, disk_gb).await
     }
 
     async fn wait_volume_growth(
         &self,
         _placement: &Placement,
-        _volume: &VolumeRef,
-        _disk_gb: i32,
-        _timeout: Duration,
+        volume: &VolumeRef,
+        disk_gb: i32,
+        timeout: Duration,
     ) -> anyhow::Result<VolumeGrowth> {
-        bail!("Kubernetes PVC growth is not used on metal-v2")
+        self.wait_volume_growth_impl(volume, disk_gb, timeout).await
     }
 
     async fn wait_volume_capacity(
         &self,
         _placement: &Placement,
-        _volume: &VolumeRef,
-        _disk_gb: i32,
-        _timeout: Duration,
+        volume: &VolumeRef,
+        disk_gb: i32,
+        timeout: Duration,
     ) -> anyhow::Result<()> {
-        bail!("Kubernetes PVC growth is not used on metal-v2")
+        self.wait_volume_capacity_impl(volume, disk_gb, timeout)
+            .await
     }
 }
 

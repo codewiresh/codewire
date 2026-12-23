@@ -136,6 +136,20 @@ struct RestorePayload {
     resume: Option<bool>,
 }
 
+#[derive(Serialize)]
+struct ResizePayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desired_vcpus: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desired_ram: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ResizeDiskPayload<'a> {
+    id: &'a str,
+    size: u64,
+}
+
 fn validate_absolute_path(path: &Path, label: &str) -> Result<String, WorkerError> {
     if !path.is_absolute() {
         return Err(WorkerError::InvalidRequest(format!(
@@ -389,6 +403,48 @@ pub async fn wait_for_api_socket(api_socket: &Path, timeout: Duration) -> Result
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// Resize a running Cloud Hypervisor VMM's vCPUs and/or guest RAM in place
+/// (`PUT /api/v1/vm.resize`).
+pub async fn vm_resize(
+    api_socket: &Path,
+    desired_vcpus: Option<u8>,
+    desired_ram_bytes: Option<u64>,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    if desired_vcpus.is_none() && desired_ram_bytes.is_none() {
+        return Err(WorkerError::InvalidRequest(
+            "vm.resize requires desired_vcpus and/or desired_ram".into(),
+        ));
+    }
+    let body = serde_json::to_vec(&ResizePayload {
+        desired_vcpus,
+        desired_ram: desired_ram_bytes,
+    })
+    .map_err(|err| WorkerError::Vmm(format!("encode vm.resize: {err}")))?;
+    put_json(api_socket, "/api/v1/vm.resize", Some(&body), timeout).await
+}
+
+/// Resize a virtio-blk disk attached to a running Cloud Hypervisor VMM
+/// (`PUT /api/v1/vm.resize-disk`).
+pub async fn vm_resize_disk(
+    api_socket: &Path,
+    disk_id: &str,
+    new_size_bytes: u64,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    if disk_id.trim().is_empty() || new_size_bytes == 0 {
+        return Err(WorkerError::InvalidRequest(
+            "vm.resize-disk requires a non-empty disk id and positive size".into(),
+        ));
+    }
+    let body = serde_json::to_vec(&ResizeDiskPayload {
+        id: disk_id,
+        size: new_size_bytes,
+    })
+    .map_err(|err| WorkerError::Vmm(format!("encode vm.resize-disk: {err}")))?;
+    put_json(api_socket, "/api/v1/vm.resize-disk", Some(&body), timeout).await
 }
 
 async fn get_json(

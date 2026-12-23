@@ -322,6 +322,13 @@ pub fn read_cgroup_v2_stats(dir: &Path) -> Result<CgroupVmStats, WorkerError> {
 /// Manages per-VM cgroup v2 slices.
 pub trait CgroupManager: Send + Sync {
     fn create(&self, vm_id: &str, resources: VmResources) -> Result<CgroupHandle, WorkerError>;
+    /// Update an existing per-VM cgroup v2 slice's `cpu.max` and `memory.max`
+    /// limits to match `resources` (#8550).
+    fn update(
+        &self,
+        handle: &CgroupHandle,
+        resources: VmResources,
+    ) -> Result<CgroupHandle, WorkerError>;
     /// Optional CFS `cpu.weight` (1..=10000) proportional to billed vCPUs so
     /// burstable VMs share contended host cores fairly while bursting on idle
     /// cores up to their bounded `cpu.max` ceiling.
@@ -487,6 +494,33 @@ impl CgroupManager for LinuxCgroupV2Manager {
             cpu_period_us,
             memory_max_bytes,
             pids_max,
+        })
+    }
+
+    fn update(
+        &self,
+        handle: &CgroupHandle,
+        resources: VmResources,
+    ) -> Result<CgroupHandle, WorkerError> {
+        resources.validate().map_err(WorkerError::InvalidRequest)?;
+        let cpu_period_us: u64 = DEFAULT_CPU_PERIOD_US;
+        let cpu_quota_us = u64::from(resources.vcpus).saturating_mul(cpu_period_us);
+        let memory_max_bytes =
+            (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB).saturating_mul(1024 * 1024);
+
+        write_cgroup_file(
+            &handle.path,
+            "cpu.max",
+            &format!("{cpu_quota_us} {cpu_period_us}\n"),
+        )?;
+        write_cgroup_file(&handle.path, "memory.max", &format!("{memory_max_bytes}\n"))?;
+
+        Ok(CgroupHandle {
+            path: handle.path.clone(),
+            cpu_quota_us,
+            cpu_period_us,
+            memory_max_bytes,
+            pids_max: handle.pids_max,
         })
     }
 
@@ -799,6 +833,10 @@ impl InMemoryCgroupManager {
 
     /// Read the current in-memory [`CgroupHandle`] for `path` (e.g. after `update_cpu_max`).
     pub fn handle_for_path(&self, path: &Path) -> Option<CgroupHandle> {
+        self.get(path)
+    }
+
+    pub fn get(&self, path: &Path) -> Option<CgroupHandle> {
         self.slices
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -865,6 +903,30 @@ impl CgroupManager for InMemoryCgroupManager {
             .get(&handle.path)
             .copied()
             .unwrap_or_default())
+    }
+
+    fn update(
+        &self,
+        handle: &CgroupHandle,
+        resources: VmResources,
+    ) -> Result<CgroupHandle, WorkerError> {
+        resources.validate().map_err(WorkerError::InvalidRequest)?;
+        let cpu_period_us: u64 = DEFAULT_CPU_PERIOD_US;
+        let cpu_quota_us = u64::from(resources.vcpus).saturating_mul(cpu_period_us);
+        let memory_max_bytes =
+            (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB).saturating_mul(1024 * 1024);
+        let updated = CgroupHandle {
+            path: handle.path.clone(),
+            cpu_quota_us,
+            cpu_period_us,
+            memory_max_bytes,
+            pids_max: handle.pids_max,
+        };
+        self.slices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(updated.path.clone(), updated.clone());
+        Ok(updated)
     }
 
     fn attach_pid(&self, handle: &CgroupHandle, pid: u32) -> Result<(), WorkerError> {

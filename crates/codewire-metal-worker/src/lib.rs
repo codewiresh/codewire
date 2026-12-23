@@ -19,6 +19,7 @@ pub mod manager;
 mod manager_captures;
 mod manager_containment;
 mod manager_migration;
+mod manager_resize;
 mod manager_sleep;
 mod manager_uffd;
 pub mod memory_budget;

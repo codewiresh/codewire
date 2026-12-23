@@ -33,9 +33,10 @@ use crate::telemetry::{
 };
 use crate::types::{
     AttestRequest, AttestResponse, CaptureRecord, ClearCaptureRequest, CreateCaptureRequest,
-    CreateVmRequest, HOSTED_DAEMON_INGRESS_VSOCK_PORT, HOSTED_SSH_INGRESS_VSOCK_PORT,
-    METAL_TUNNEL_PROTOCOL, NodeCapacity, SetRestoreGenerationRequest, SnapshotVmRequest,
-    SnapshotVmResponse, VmRecord,
+    CreateVmRequest, GrowDiskRequest, GrowDiskResponse, HOSTED_DAEMON_INGRESS_VSOCK_PORT,
+    HOSTED_SSH_INGRESS_VSOCK_PORT, METAL_TUNNEL_PROTOCOL, NodeCapacity, ReplaceVmRequest,
+    ReplaceVmResponse, ResizeVmRequest, SetDesiredSizeRequest, SetRestoreGenerationRequest,
+    SnapshotVmRequest, SnapshotVmResponse, VmRecord,
 };
 use crate::uffd::{CHUNK_SHA256_HEADER, ChunkManifest, SNAPSHOT_ORG_HEADER, UffdPagerStats};
 use crate::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
@@ -113,6 +114,10 @@ fn build_control_plane_routes() -> Router<ServerState> {
         .route("/v1/vms/{vm_id}/start", post(start_vm))
         .route("/v1/vms/{vm_id}/suspend", post(suspend_vm))
         .route("/v1/vms/{vm_id}/resume", post(resume_vm))
+        .route("/v1/vms/{vm_id}/desired-size", post(set_desired_size))
+        .route("/v1/vms/{vm_id}/resize", post(resize_vm))
+        .route("/v1/vms/{vm_id}/grow-disk", post(grow_disk))
+        .route("/v1/vms/{vm_id}/replace", post(replace_vm))
         .route(
             "/v1/vms/{vm_id}/restore-generation",
             post(set_restore_generation),
@@ -401,6 +406,51 @@ async fn resume_vm(
 ) -> Result<Json<VmRecord>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     Ok(Json(state.manager.resume_vm(&vm_id).await?))
+}
+
+async fn set_desired_size(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<SetDesiredSizeRequest>,
+) -> Result<Json<VmRecord>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.set_desired_size(&vm_id, req)?))
+}
+
+async fn resize_vm(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<ResizeVmRequest>,
+) -> Result<Json<VmRecord>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.resize_vm(&vm_id, req).await?))
+}
+
+async fn grow_disk(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<GrowDiskRequest>,
+) -> Result<Json<GrowDiskResponse>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.grow_disk(&vm_id, req).await?))
+}
+
+async fn replace_vm(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Query(query): Query<AsyncActionQuery>,
+    Json(req): Json<ReplaceVmRequest>,
+) -> Result<Json<ReplaceVmResponse>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    if query.async_mode {
+        Ok(Json(state.manager.replace_vm_async(&vm_id, req)?))
+    } else {
+        Ok(Json(state.manager.replace_vm(&vm_id, req).await?))
+    }
 }
 
 async fn set_restore_generation(
